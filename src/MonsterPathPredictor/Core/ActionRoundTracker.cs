@@ -58,7 +58,7 @@ namespace MonsterPathPredictor.Core
         private int _lastConsumedDiceEpoch;
 
         public long ActiveActorId => _activeActorId;
-        public long EffectiveActiveActorId => (_staleActorRoundPending || _pendingNullRoundReset) ? 0L : _activeActorId;
+        public long EffectiveActiveActorId => (_staleActorRoundPending || _pendingNullRoundReset || _activeActorIncarnationRetired) ? 0L : _activeActorId;
         public bool IsCurrentActorStalePendingRound => _staleActorRoundPending;
         public bool IsPendingNullRoundReset => _pendingNullRoundReset;
         public bool IsProvisionalNextRoundActive => _hasProvisionalNextRound;
@@ -312,7 +312,12 @@ namespace MonsterPathPredictor.Core
             }
 
             bool roundChanged = _lastObservedRound >= 0 && newRound > _lastObservedRound;
+            bool wasUnobservedRound = _lastObservedRound < 0;
             _lastObservedRound = newRound;
+            if (wasUnobservedRound && _activeActorId != 0 && _activeActorStartedRound < 0)
+            {
+                _activeActorStartedRound = newRound;
+            }
 
             if (_hasProvisionalNextRound && newRound >= _provisionalNextRoundNumber)
             {

@@ -278,38 +278,69 @@ namespace MonsterPathPredictor.Runtime
                                         prevSurvivorSeq = sList[si];
                                 }
                             }
-                            long maxExplicitDisSeq = meta.LastExplicitDisappearSeq;
+                            List<long> earlierDisSeqs = null;
                             List<QueuedPresenceEvent> foldedSpawns = null;
+                            void AddEarlierDisappearSeq(long dSeq)
+                            {
+                                if (dSeq <= 0 || dSeq >= c.Sequence) return;
+                                if (earlierDisSeqs == null) earlierDisSeqs = new List<long>(4);
+                                earlierDisSeqs.Add(dSeq);
+                            }
                             for (int ui = 0; ui < uList.Count; ui++)
                             {
                                 var rawEv = uList[ui];
                                 if (rawEv.Seq <= prevSurvivorSeq || rawEv.Seq >= c.Sequence) continue;
+                                if (rawEv.CompactionEarlierDisappearSeqs != null)
+                                {
+                                    for (int di = 0; di < rawEv.CompactionEarlierDisappearSeqs.Count; di++)
+                                        AddEarlierDisappearSeq(rawEv.CompactionEarlierDisappearSeqs[di]);
+                                }
+                                if (rawEv.CompactionSupersededSpawns != null)
+                                {
+                                    if (foldedSpawns == null) foldedSpawns = new List<QueuedPresenceEvent>(4);
+                                    foldedSpawns.AddRange(rawEv.CompactionSupersededSpawns);
+                                }
                                 if (rawEv.Kind == PresenceEventKind.Disappear)
                                 {
                                     long dSeq = rawEv.ClosureSeq > 0 ? rawEv.ClosureSeq : rawEv.Seq;
-                                    if (dSeq > maxExplicitDisSeq) maxExplicitDisSeq = dSeq;
+                                    AddEarlierDisappearSeq(dSeq);
                                 }
                                 else if (rawEv.Kind == PresenceEventKind.Spawn)
                                 {
-                                    if (rawEv.LastExplicitDisappearSeq > maxExplicitDisSeq)
-                                        maxExplicitDisSeq = rawEv.LastExplicitDisappearSeq;
-                                    if (rawEv.CompactionSupersededSpawns != null)
-                                    {
-                                        if (foldedSpawns == null) foldedSpawns = new List<QueuedPresenceEvent>(4);
-                                        foldedSpawns.AddRange(rawEv.CompactionSupersededSpawns);
-                                    }
+                                    if (rawEv.ClosesPriorIncarnation && rawEv.ClosureSeq > 0)
+                                        AddEarlierDisappearSeq(rawEv.ClosureSeq);
                                     var flatCopy = rawEv;
+                                    flatCopy.ClosesPriorIncarnation = false;
+                                    flatCopy.ClosureSeq = 0;
+                                    flatCopy.CompactionEarlierDisappearSeqs = null;
                                     flatCopy.CompactionSupersededSpawns = null;
                                     if (foldedSpawns == null) foldedSpawns = new List<QueuedPresenceEvent>(4);
                                     foldedSpawns.Add(flatCopy);
                                 }
+                            }
+                            if (meta.CompactionEarlierDisappearSeqs != null)
+                            {
+                                for (int di = 0; di < meta.CompactionEarlierDisappearSeqs.Count; di++)
+                                    AddEarlierDisappearSeq(meta.CompactionEarlierDisappearSeqs[di]);
                             }
                             if (meta.CompactionSupersededSpawns != null && meta.CompactionSupersededSpawns.Count > 0)
                             {
                                 if (foldedSpawns == null) foldedSpawns = new List<QueuedPresenceEvent>(meta.CompactionSupersededSpawns);
                                 else foldedSpawns.AddRange(meta.CompactionSupersededSpawns);
                             }
-                            meta.LastExplicitDisappearSeq = maxExplicitDisSeq;
+                            if (earlierDisSeqs != null && earlierDisSeqs.Count > 1)
+                            {
+                                earlierDisSeqs.Sort();
+                                int writeIdx = 1;
+                                for (int ri = 1; ri < earlierDisSeqs.Count; ri++)
+                                {
+                                    if (earlierDisSeqs[ri] != earlierDisSeqs[writeIdx - 1])
+                                        earlierDisSeqs[writeIdx++] = earlierDisSeqs[ri];
+                                }
+                                if (writeIdx < earlierDisSeqs.Count)
+                                    earlierDisSeqs.RemoveRange(writeIdx, earlierDisSeqs.Count - writeIdx);
+                            }
+                            meta.CompactionEarlierDisappearSeqs = earlierDisSeqs;
                             if (foldedSpawns != null && foldedSpawns.Count > 1)
                                 foldedSpawns.Sort((a, b) => a.Seq.CompareTo(b.Seq));
                             meta.CompactionSupersededSpawns = foldedSpawns;
@@ -580,6 +611,85 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        private static int FindFirstLandIndex(List<int> list, int landId)
+        {
+            if (list == null) return int.MaxValue;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i] == landId) return i;
+            }
+            return int.MaxValue;
+        }
+
+        private void OnUnitArrivedAtTile(long playerId, int landId)
+        {
+            if (!_acceptEvents || playerId <= 0 || landId < 0) return;
+            lock (_eventOrderLock)
+            {
+                if (_activeSkillMoveWatches.Count == 0) return;
+                for (int wi = 0; wi < _activeSkillMoveWatches.Count; wi++)
+                {
+                    var w = _activeSkillMoveWatches[wi];
+                    if (w != null &&
+                        w.MoverId == playerId &&
+                        IsMatchingEventStamp(w.MatchRoomId, w.MatchStartTime, w.MatchGeneration))
+                    {
+                        if (w.ObservedArrivalOrder.Count < 128)
+                            w.ObservedArrivalOrder.Add(landId);
+                    }
+                }
+                ProbeConsumedSkillMoveTilesLocked();
+            }
+        }
+
+        private void OnRawAction(RawActionEvent ev)
+        {
+            if (!_acceptEvents || ev.Id != 5028 || ev.Data == null || ev.Data.Length == 0) return;
+            MoveS2C mv;
+            try
+            {
+                mv = new MoveS2C();
+                using (var cis = new Google.Protobuf.CodedInputStream(ev.Data))
+                {
+                    mv.MergeFrom(cis);
+                }
+            }
+            catch { return; }
+            if (mv == null || mv.PlayerId <= 0 || mv.NodeIds == null || mv.NodeIds.Count == 0) return;
+            TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
+            int matchGen = Volatile.Read(ref _matchGeneration);
+            RecordSkillMoveWalkOrder(mv.PlayerId, mv.NodeIds, matchRoomId, matchStartTime, matchGen);
+        }
+
+        private void RecordSkillMoveWalkOrder(
+            long moverId,
+            IReadOnlyList<int> orderedLandIds,
+            long matchRoomId,
+            long matchStartTime,
+            int matchGen)
+        {
+            if (moverId <= 0 || orderedLandIds == null || orderedLandIds.Count == 0) return;
+            lock (_eventOrderLock)
+            {
+                if (_activeSkillMoveWatches.Count == 0) return;
+                for (int wi = 0; wi < _activeSkillMoveWatches.Count; wi++)
+                {
+                    var w = _activeSkillMoveWatches[wi];
+                    if (w == null || w.MoverId != moverId) continue;
+                    bool sameMatch = (matchRoomId != 0 || matchStartTime != 0)
+                        ? (w.MatchRoomId == matchRoomId && w.MatchStartTime == matchStartTime)
+                        : (w.MatchGeneration == matchGen);
+                    if (!sameMatch) continue;
+                    for (int ni = 0; ni < orderedLandIds.Count && w.PlannedMoveNodeOrder.Count < 128; ni++)
+                    {
+                        int landId = orderedLandIds[ni];
+                        if (landId >= 0) w.PlannedMoveNodeOrder.Add(landId);
+                    }
+                }
+                ProbeConsumedSkillMoveTilesLocked();
+            }
+        }
+
         private void ProbeConsumedSkillMoveTilesLocked()
         {
             if (_activeSkillMoveWatches.Count == 0) return;
@@ -603,8 +713,9 @@ namespace MonsterPathPredictor.Runtime
                         removedFromClientDict = true;
                     }
                 }
-                // Traverse RemainingLandIds in FORWARD receipt order so consuming tile A then tile B before
-                // one probe always stamps tile A before tile B!
+                // Collect newly missing tiles; if multiple disappeared between probes, order them by actual
+                // tile-arrival order (BattleSignal.minimapMove), then 5028 MoveS2C walk order, then packet order.
+                List<(int LandId, int PacketOrder)> newlyMissing = null;
                 int li = 0;
                 while (li < w.RemainingLandIds.Count)
                 {
@@ -621,18 +732,39 @@ namespace MonsterPathPredictor.Runtime
                     }
                     if (missing)
                     {
-                        long consumedSeq = ++_nextEventSeq;
-                        w.ConsumedStampsByLand[landId] = new ConsumedTileStamp
-                        {
-                            OrderSeq = consumedSeq,
-                            DuringPendingTransition = _pendingMapLayoutTransition,
-                            MapTransitionVersion = Volatile.Read(ref _mapIndexTransitionVersion)
-                        };
+                        if (newlyMissing == null) newlyMissing = new List<(int, int)>(4);
+                        newlyMissing.Add((landId, newlyMissing.Count));
                         w.RemainingLandIds.RemoveAt(li);
                     }
                     else
                     {
                         li++;
+                    }
+                }
+                if (newlyMissing != null)
+                {
+                    if (newlyMissing.Count > 1 && (w.ObservedArrivalOrder.Count > 0 || w.PlannedMoveNodeOrder.Count > 0))
+                    {
+                        newlyMissing.Sort((a, b) =>
+                        {
+                            int oa = FindFirstLandIndex(w.ObservedArrivalOrder, a.LandId);
+                            int ob = FindFirstLandIndex(w.ObservedArrivalOrder, b.LandId);
+                            if (oa != ob) return oa.CompareTo(ob);
+                            int pa = FindFirstLandIndex(w.PlannedMoveNodeOrder, a.LandId);
+                            int pb = FindFirstLandIndex(w.PlannedMoveNodeOrder, b.LandId);
+                            if (pa != pb) return pa.CompareTo(pb);
+                            return a.PacketOrder.CompareTo(b.PacketOrder);
+                        });
+                    }
+                    for (int ni = 0; ni < newlyMissing.Count; ni++)
+                    {
+                        long consumedSeq = ++_nextEventSeq;
+                        w.ConsumedStampsByLand[newlyMissing[ni].LandId] = new ConsumedTileStamp
+                        {
+                            OrderSeq = consumedSeq,
+                            DuringPendingTransition = _pendingMapLayoutTransition,
+                            MapTransitionVersion = Volatile.Read(ref _mapIndexTransitionVersion)
+                        };
                     }
                 }
             }
@@ -717,6 +849,8 @@ namespace MonsterPathPredictor.Runtime
             {
                 var w = _activeSkillMoveWatches[wi];
                 if (w == null || w.ConsumedStampsByLand.Count == 0) continue;
+                // Keep incoming other-match consumed stamps intact on their watch until ResetForNewMatch adopts them!
+                if (!IsMatchingEventStamp(w.MatchRoomId, w.MatchStartTime, w.MatchGeneration)) continue;
                 List<int> takenKeys = null;
                 foreach (var kv in w.ConsumedStampsByLand)
                 {
@@ -1242,14 +1376,20 @@ namespace MonsterPathPredictor.Runtime
             int curDiceSeq = CommittedDiceSequence;
             long curPlaceSeq = LatestPlaceSequence;
             long orderSeq = Interlocked.Increment(ref _bossOrderSeq);
-            TryReadUnitBossMarks(snap.AttackerPlayerId, out bool? atkPs, out bool? atkMd);
-            TryReadUnitBossMarks(snap.DefenderPlayerId, out bool? defPs, out bool? defMd);
-            int atkLand = TryReadLiveUnitLandId(snap.AttackerPlayerId);
-            int defLand = TryReadLiveUnitLandId(snap.DefenderPlayerId);
+            bool? atkPs = null, atkMd = null, defPs = null, defMd = null;
+            int atkLand = -1, defLand = -1;
+            if (IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen))
+            {
+                TryReadLiveBuffContainerBossMarks(snap.AttackerPlayerId, out atkPs, out atkMd);
+                TryReadLiveBuffContainerBossMarks(snap.DefenderPlayerId, out defPs, out defMd);
+                atkLand = TryReadLiveUnitLandId(snap.AttackerPlayerId);
+                defLand = TryReadLiveUnitLandId(snap.DefenderPlayerId);
+            }
             long liveActor = TryReadCurrentActorId();
             int curRound = TryReadCurrentRound();
             lock (_eventOrderLock)
             {
+                ProbeConsumedSkillMoveTilesLocked();
                 long seq = ++_nextEventSeq;
                 if (_combatQueue.Count >= MaxQueuedEvents) _combatQueue.Dequeue();
                 _combatQueue.Enqueue(new CombatRecord
@@ -1296,14 +1436,20 @@ namespace MonsterPathPredictor.Runtime
                 int curDiceSeq = CommittedDiceSequence;
                 long curPlaceSeq = LatestPlaceSequence;
                 long orderSeq = Interlocked.Increment(ref _bossOrderSeq);
-                TryReadUnitBossMarks(atk, out bool? atkPs, out bool? atkMd);
-                TryReadUnitBossMarks(def, out bool? defPs, out bool? defMd);
-                int atkLand = TryReadLiveUnitLandId(atk);
-                int defLand = TryReadLiveUnitLandId(def);
+                bool? atkPs = null, atkMd = null, defPs = null, defMd = null;
+                int atkLand = -1, defLand = -1;
+                if (IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen))
+                {
+                    TryReadLiveBuffContainerBossMarks(atk, out atkPs, out atkMd);
+                    TryReadLiveBuffContainerBossMarks(def, out defPs, out defMd);
+                    atkLand = TryReadLiveUnitLandId(atk);
+                    defLand = TryReadLiveUnitLandId(def);
+                }
                 long liveActor = TryReadCurrentActorId();
                 int curRound = TryReadCurrentRound();
                 lock (_eventOrderLock)
                 {
+                    ProbeConsumedSkillMoveTilesLocked();
                     long seq = ++_nextEventSeq;
                     if (_combatQueue.Count >= MaxQueuedEvents) _combatQueue.Dequeue();
                     _combatQueue.Enqueue(new CombatRecord

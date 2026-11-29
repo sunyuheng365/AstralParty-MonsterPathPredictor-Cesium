@@ -160,6 +160,63 @@ namespace MonsterPathPredictor.Tests
             Assert.False(rec2.IsAwaitingReplacement(801));
         }
 
+        [Fact]
+        public void R4_CoreFixes_BuffLedgerUpdateKeyAndLiveCatchup_And_ActionRoundTracker()
+        {
+            // R4-M7: Buff op 3 (Update) for absent UID 42 against a complete empty inventory must NOT invent Warden reveal!
+            var map = new LiveBuffMap();
+            map.ApplyFullReplace(Array.Empty<LiveBuffEntry>());
+            map.ApplyOperation(3, new[] { new LiveBuffEntry(42, 10671303, 1, 0) });
+            Assert.False(map.WardenRevealedLatched);
+            Assert.Equal(0, map.Count);
+            map.ApplyFullReplace(Array.Empty<LiveBuffEntry>());
+            Assert.False(map.WardenRevealedLatched);
+
+            // R4-M7 (seed replay): Buffered op 3 for absent UID 42 replayed on empty baseline must also not latch!
+            var mapSeed = new LiveBuffMap();
+            mapSeed.ApplyOperation(3, new[] { new LiveBuffEntry(42, 10671303, 1, 0) });
+            mapSeed.SeedBaselineIfIncomplete(Array.Empty<LiveBuffEntry>());
+            Assert.False(mapSeed.WardenRevealedLatched);
+            Assert.Equal(0, mapSeed.Count);
+
+            // R4-M5 (Core): ReconcileLiveSnapshot must NOT let a lagging empty BuffContainer erase received stealth 1270202
+            // or let a lagging pre-removal BuffContainer resurrect a removed stealth buff!
+            var stealthMap = new LiveBuffMap();
+            stealthMap.ApplyOperation(1, new[] { new LiveBuffEntry(99, 1270202, 1, 0) });
+            stealthMap.ReconcileLiveSnapshot(Array.Empty<LiveBuffEntry>());
+            Assert.True(stealthMap.BuildSummary().HasUnchallengeableStealth);
+            Assert.True(stealthMap.IsAwaitingLiveCatchup);
+            stealthMap.ReconcileLiveSnapshot(new[] { new LiveBuffEntry(99, 1270202, 1, 0) });
+            Assert.True(stealthMap.BuildSummary().HasUnchallengeableStealth);
+            Assert.False(stealthMap.IsAwaitingLiveCatchup);
+
+            stealthMap.ApplyOperation(2, new[] { new LiveBuffEntry(99, 1270202, 0, 0) });
+            stealthMap.ReconcileLiveSnapshot(new[] { new LiveBuffEntry(99, 1270202, 1, 0) });
+            Assert.False(stealthMap.BuildSummary().HasUnchallengeableStealth);
+            Assert.True(stealthMap.IsAwaitingLiveCatchup);
+            stealthMap.ReconcileLiveSnapshot(Array.Empty<LiveBuffEntry>());
+            Assert.False(stealthMap.IsAwaitingLiveCatchup);
+
+            // R4-M8: Same-ID replacement after retiring active monster 101 must NOT inherit active turn before first action!
+            var rtRetire = new ActionRoundTracker();
+            rtRetire.ObserveExplicitActionStart(101, 1, id => id == 101, _ => false);
+            Assert.Equal(101, rtRetire.EffectiveActiveActorId);
+            rtRetire.RemoveDeadMonster(101);
+            var pollRes = rtRetire.ObserveWithOwnedRolls(true, 101, 1, 0, id => id == 101, _ => false);
+            Assert.False(pollRes.BoundaryAdvanced);
+            Assert.Equal(1, rtRetire.TurnSequence);
+            Assert.Equal(0, rtRetire.EffectiveActiveActorId);
+
+            // R4-L1: ActionStart(101, round=-1) -> RoundStart(4) -> RoundStart(5) -> ActionStart(102)
+            // must initialize 101's started round to 4 so switching to 102 in round 5 does NOT credit 101 in round 5!
+            var rtUndated = new ActionRoundTracker();
+            rtUndated.ObserveExplicitActionStart(101, -1, id => id == 101 || id == 102, _ => false);
+            rtUndated.ObserveExplicitRoundChange(4);
+            rtUndated.ObserveExplicitRoundChange(5);
+            rtUndated.ObserveExplicitActionStart(102, 5, id => id == 101 || id == 102, _ => false);
+            Assert.False(rtUndated.HasActedThisRound(101));
+        }
+
 #if HAS_GAME_REFS
         [Fact]
         public void R1_TrackerFixes_Canceled1086_Repeated1086_And_RetiredDuplicateSpawn()
@@ -758,6 +815,230 @@ namespace MonsterPathPredictor.Tests
             var pendingCombats = (System.Collections.IDictionary)fPendingCombat.GetValue(tr);
             Assert.True(pendingCombats.Contains(701L));
             Assert.Single((System.Collections.IEnumerable)pendingCombats[701L]);
+        }
+
+        [Fact]
+        public void R4_HighFixes_CompactedEarlierClosure_CrossRoomWatchStamp_TileArrivalOrder_And_CombatEventSeqMarks()
+        {
+            var t = typeof(MonsterStateTracker);
+            var mSkillMove = t.GetMethod("OnSkillMoveEffectsNotify", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mAttr = t.GetMethod("OnHeroAttrUpdated", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mSpawn = t.GetMethod("OnMonsterRefreshNotify", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mDrain = t.GetMethod("DrainLiveAttrAndRelocationQueues", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mDrainEv = t.GetMethod("DrainEventQueues", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mResetMatch = t.GetMethod("ResetForNewMatch", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mArrivedTile = t.GetMethod("OnUnitArrivedAtTile", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mRawAction = t.GetMethod("OnRawAction", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mBattleUpdate = t.GetMethod("OnBattleUpdate", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fEventHp = t.GetField("_eventHpByUnit", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fBuffLedgers = t.GetField("_unitBuffLedgers", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fPendingCombat = t.GetField("_pendingCombatByMonster", BindingFlags.Instance | BindingFlags.NonPublic);
+
+            MonsterStateTracker NewTracker(long roomId = 100L, long startTime = 1000L)
+            {
+                var tr = new MonsterStateTracker();
+                t.GetField("_acceptEvents", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tr, true);
+                t.GetField("_layoutGeneration", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tr, 1);
+                t.GetField("_matchRoomId", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tr, roomId);
+                t.GetField("_matchStartTime", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tr, startTime);
+                return tr;
+            }
+            UpdateHeroAttrS2C MakeHp(long uid, int hp)
+            {
+                var u = new UpdateHeroAttrS2C { PlayerId = uid };
+                u.EffectDatas.Add(new HeroAttrEffect { PlayerId = uid, Hp = new HeroHpChangeS2C { PlayerId = uid, RealHp = hp, MaxHp = 10 } });
+                return u;
+            }
+            UpdateHeroAttrS2C MakeDisappear(long uid)
+            {
+                var u = new UpdateHeroAttrS2C { PlayerId = uid };
+                u.EffectDatas.Add(new HeroAttrEffect { PlayerId = uid, Disappear = new HeroDisappearS2C { PlayerId = uid } });
+                return u;
+            }
+            HeroSkillMoveEffectS2C MakeHpBundle(long moverId, int tile, long targetUid, int hp)
+            {
+                var msg = new HeroSkillMoveEffectS2C { PlayerId = moverId };
+                var eff = new HeroSkillMoveEffect();
+                eff.Effects.Add(MakeHp(targetUid, hp));
+                msg.EffectData[tile] = eff;
+                return msg;
+            }
+            var msgEmptyB = new HeroSkillMoveEffectS2C { PlayerId = 202 };
+            msgEmptyB.EffectData[9] = new HeroSkillMoveEffect();
+
+            // R4-H1: Compacted [bundle(101), Disappear(101), Spawn(101), 1096(202), Disappear(101), +260 disappears]
+            // MUST preserve the earlier closure cutoff so 1096(202) NEVER flushes dead incarnation 1's bundle!
+            var trH1 = NewTracker();
+            mSkillMove.Invoke(trH1, new object[] { MakeHpBundle(101, 5, 501, 2) });
+            mAttr.Invoke(trH1, new object[] { MakeDisappear(101) });
+            mSpawn.Invoke(trH1, new object[] { new MonsterRefreshS2C { Monster = new party.model.Player { Id = 101, Hero = new party.model.Hero { HeroId = 1001, UniqueNum = 2, NodeId = 2, Hp = 8, MaxHp = 10 } } } });
+            mSkillMove.Invoke(trH1, new object[] { msgEmptyB });
+            mAttr.Invoke(trH1, new object[] { MakeDisappear(101) });
+            for (int i = 0; i < 260; i++) mAttr.Invoke(trH1, new object[] { MakeDisappear(9000 + i) });
+            mDrain.Invoke(trH1, null);
+            Assert.False(((Dictionary<long, int>)fEventHp.GetValue(trH1)).ContainsKey(501L));
+
+            // R4-H2: Outgoing room A drains while room B's consumed watch stamp is pending -> room B switch + superseding 1096
+            // MUST preserve room B's tile consumption order before ordinary HP(501)=9 -> final HP=9!
+            var trH2 = NewTracker(roomId: 100L, startTime: 1000L);
+            var bMsg = MakeHpBundle(101, 5, 501, 2);
+            // Queue room B's 1096, consume tile 5, then receive room B's ordinary HP(501)=9 (stamping tile 5 < HP=9).
+            var fWatches = t.GetField("_activeSkillMoveWatches", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fSkillQ = t.GetField("_skillMoveQueue", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fAttrQ = t.GetField("_liveAttrQueue", BindingFlags.Instance | BindingFlags.NonPublic);
+            mSkillMove.Invoke(trH2, new object[] { bMsg });
+            // Re-stamp the watch & queued 1096 record as incoming room B (200, 2000).
+            var watches = (System.Collections.IList)fWatches.GetValue(trH2);
+            var wObj = watches[0];
+            wObj.GetType().GetField("MatchRoomId").SetValue(wObj, 200L);
+            wObj.GetType().GetField("MatchStartTime").SetValue(wObj, 2000L);
+            var sqObj = fSkillQ.GetValue(trH2);
+            var smArr = ((System.Collections.IEnumerable)sqObj).Cast<object>().ToArray();
+            sqObj.GetType().GetMethod("Clear").Invoke(sqObj, null);
+            foreach (var smItem in smArr)
+            {
+                smItem.GetType().GetField("MatchRoomId").SetValue(smItem, 200L);
+                smItem.GetType().GetField("MatchStartTime").SetValue(smItem, 2000L);
+                sqObj.GetType().GetMethod("Enqueue").Invoke(sqObj, new[] { smItem });
+            }
+            bMsg.EffectData.Remove(5);
+            mAttr.Invoke(trH2, new object[] { MakeHp(501, 9) });
+            var aqObj = fAttrQ.GetValue(trH2);
+            var attrArr = ((System.Collections.IEnumerable)aqObj).Cast<object>().ToArray();
+            aqObj.GetType().GetMethod("Clear").Invoke(aqObj, null);
+            foreach (var laItem in attrArr)
+            {
+                laItem.GetType().GetField("MatchRoomId").SetValue(laItem, 200L);
+                laItem.GetType().GetField("MatchStartTime").SetValue(laItem, 2000L);
+                aqObj.GetType().GetMethod("Enqueue").Invoke(aqObj, new[] { laItem });
+            }
+            // Outgoing room A drains ONCE before match switch!
+            mDrain.Invoke(trH2, null);
+            // Switch A -> B, receive superseding 1096 in room B, drain -> HP MUST stay 9 (not overwritten by 2)!
+            mResetMatch.Invoke(trH2, new object[] { 200L, 2000L, true });
+            mSkillMove.Invoke(trH2, new object[] { msgEmptyB });
+            mDrain.Invoke(trH2, null);
+            Assert.Equal(9, ((Dictionary<long, int>)fEventHp.GetValue(trH2))[501L]);
+
+            // R4-H3: Packet order [5: HP=2, 6: HP=7], mover arrives & consumes 6 then 5 before single drain -> final HP=2!
+            var trH3a = NewTracker();
+            var mRevA = MakeHpBundle(101, 5, 501, 2);
+            var t6a = new HeroSkillMoveEffect();
+            t6a.Effects.Add(MakeHp(501, 7));
+            mRevA.EffectData[6] = t6a;
+            mSkillMove.Invoke(trH3a, new object[] { mRevA });
+            mDrain.Invoke(trH3a, null);
+            mArrivedTile.Invoke(trH3a, new object[] { 101L, 6 });
+            mRevA.EffectData.Remove(6);
+            mArrivedTile.Invoke(trH3a, new object[] { 101L, 5 });
+            mRevA.EffectData.Remove(5);
+            mDrain.Invoke(trH3a, null);
+            Assert.Equal(2, ((Dictionary<long, int>)fEventHp.GetValue(trH3a))[501L]);
+
+            // R4-H3 via 5028 MoveS2C planned path [6, 5] when both keys are removed before one single probe -> final HP=2!
+            var trH3b = NewTracker();
+            var mRevB = MakeHpBundle(101, 5, 501, 2);
+            var t6b = new HeroSkillMoveEffect();
+            t6b.Effects.Add(MakeHp(501, 7));
+            mRevB.EffectData[6] = t6b;
+            mSkillMove.Invoke(trH3b, new object[] { mRevB });
+            mDrain.Invoke(trH3b, null);
+            var movePkt = new MoveS2C { PlayerId = 101, End = true };
+            movePkt.NodeIds.Add(6);
+            movePkt.NodeIds.Add(5);
+            byte[] moveBytes = new byte[movePkt.CalculateSize()];
+            using (var cos = new Google.Protobuf.CodedOutputStream(moveBytes)) { movePkt.WriteTo(cos); }
+            var rawEv = new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5028, Sn = 1L, PlayerId = 101L, Data = moveBytes };
+            mRawAction.Invoke(trH3b, new object[] { rawEv });
+            mRevB.EffectData.Remove(6);
+            mRevB.EffectData.Remove(5);
+            mDrain.Invoke(trH3b, null);
+            Assert.Equal(2, ((Dictionary<long, int>)fEventHp.GetValue(trH3b))[501L]);
+
+            // R4-H4: Complete empty hero ledger -> queued 1040 insert Problem Student -> BattleUpdate -> queued 1040 remove Problem Student
+            // -> Combat record MUST resolve OpponentHadProblemStudent=true at EventSeq while final ledger has Problem Student=false!
+            var trH4 = NewTracker();
+            var ledgers = (Dictionary<long, LiveBuffMap>)fBuffLedgers.GetValue(trH4);
+            var emptyHeroLedger = new LiveBuffMap();
+            emptyHeroLedger.ApplyFullReplace(Array.Empty<LiveBuffEntry>());
+            ledgers[501L] = emptyHeroLedger;
+
+            var addPs = new UpdateHeroAttrS2C { PlayerId = 501 };
+            var addBuffEff = new HeroBuffChangeS2C { Op = (HeroBuffChangeS2C.Types.Oper)1 };
+            addBuffEff.Buffs[777] = new party.model.Buff { UniqueId = 777, BuffId = 2101001, Progress = 1 };
+            addPs.EffectDatas.Add(new HeroAttrEffect { PlayerId = 501, Buff = addBuffEff });
+            mAttr.Invoke(trH4, new object[] { addPs });
+
+            var battle = new party.model.Battle
+            {
+                BattleId = 9001,
+                Attacker = new party.model.BattleRole { PlayerId = 101 },
+                Defender = new party.model.BattleRole { PlayerId = 501 }
+            };
+            mBattleUpdate.Invoke(trH4, new object[] { battle });
+
+            var remPs = new UpdateHeroAttrS2C { PlayerId = 501 };
+            var remBuffEff = new HeroBuffChangeS2C { Op = (HeroBuffChangeS2C.Types.Oper)2 };
+            remBuffEff.Buffs[777] = new party.model.Buff { UniqueId = 777, BuffId = 2101001 };
+            remPs.EffectDatas.Add(new HeroAttrEffect { PlayerId = 501, Buff = remBuffEff });
+            mAttr.Invoke(trH4, new object[] { remPs });
+
+            mDrain.Invoke(trH4, null);
+            mDrainEv.Invoke(trH4, null);
+            var pcDict = (System.Collections.IDictionary)fPendingCombat.GetValue(trH4);
+            var atkList = (System.Collections.IList)pcDict[101L];
+            object pc0 = Assert.Single(atkList.Cast<object>());
+            Assert.Equal((bool?)true, (bool?)pc0.GetType().GetField("OpponentHadProblemStudent").GetValue(pc0));
+            Assert.False(ledgers[501L].BuildSummary().HasProblemStudent);
+        }
+
+        [Fact]
+        public void R4_MediumAndLowFixes_PendingLethalValidator_ComposedRpcHook_And_PursuitCatchup()
+        {
+            var t = typeof(MonsterStateTracker);
+
+            // R4-M1: Pending deferred lethal in _arrivalLethalHpSeqByUnit must be recognized by IsHeroConfirmedLethalByEvent
+            // BEFORE SyncAndSnapshot populates _confirmedLethalHeroByUnit!
+            var trM1 = new MonsterStateTracker();
+            ((Dictionary<long, int>)t.GetField("_eventHpByUnit", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(trM1))[501L] = 0;
+            ((Dictionary<long, long>)t.GetField("_arrivalLethalHpSeqByUnit", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(trM1))[501L] = 10L;
+            var mIsLethal = t.GetMethod("IsHeroConfirmedLethalByEvent", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.True((bool)mIsLethal.Invoke(trM1, new object[] { 501L, null }));
+
+            // R4-M3: Multicast-composed RPC slot Ensure + Restore must fire bridge ONCE and preserve external callback!
+            var slotType = typeof(RpcProtocolHookBridge).GetNestedType("Slot`1", BindingFlags.NonPublic).MakeGenericType(typeof(Action));
+            object slot = Activator.CreateInstance(slotType);
+            var mEnsure = slotType.GetMethod("Ensure");
+            var mRestore = slotType.GetMethod("Restore");
+            object owner = new object();
+            int bridgeCalls = 0, gameCalls = 0, externalCalls = 0;
+            Action field = () => gameCalls++;
+            Func<Action, Action> wrap = orig => () => { bridgeCalls++; orig(); };
+            Action<Action> assign = d => field = d;
+            mEnsure.Invoke(slot, new object[] { owner, field, wrap, assign });
+            field += () => externalCalls++;
+            // Re-ensuring on a multicast delegate containing our wrapper MUST be a no-op!
+            mEnsure.Invoke(slot, new object[] { owner, field, wrap, assign });
+            field();
+            Assert.Equal(1, bridgeCalls);
+            Assert.Equal(1, gameCalls);
+            Assert.Equal(1, externalCalls);
+            // Restoring MUST remove ONLY our wrapper while preserving game + external callbacks!
+            mRestore.Invoke(slot, new object[] { owner, field, assign });
+            field();
+            Assert.Equal(1, bridgeCalls);
+            Assert.Equal(2, gameCalls);
+            Assert.Equal(2, externalCalls);
+
+            // R4-L2: All-exit Pursuit catch-up requires rawFromLandId < 0 (raw 0 does NOT clear HasPendingExpectedFrom)!
+            var memType = t.GetNestedType("MonsterMemory", BindingFlags.NonPublic);
+            object mem = Activator.CreateInstance(memType);
+            memType.GetField("HasPendingExpectedFrom").SetValue(mem, true);
+            memType.GetField("PendingExpectedCoversAll").SetValue(mem, true);
+            memType.GetField("PendingExpectedIsPursuit").SetValue(mem, true);
+            var mCaughtUp = t.GetMethod("IsPendingExpectedFromCaughtUp", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.False((bool)mCaughtUp.Invoke(null, new object[] { mem, -1, 0 }));
+            Assert.True((bool)mCaughtUp.Invoke(null, new object[] { mem, -1, -1 }));
         }
 #endif
     }

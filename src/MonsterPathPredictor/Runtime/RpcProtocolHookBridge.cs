@@ -25,7 +25,23 @@ namespace MonsterPathPredictor.Runtime
         public event Action<HeroSkillMoveEffectS2C> SkillMoveEffectsQueued;
         public event Action<party.model.Room> FullRoomSnapshotReceived;
 
-        public object CurrentActionLogic => _skillMoveEffect.Original?.Target;
+        public object CurrentActionLogic => FindActionLogicTarget(_skillMoveEffect.Original);
+
+        private static object FindActionLogicTarget(Delegate d)
+        {
+            if (d == null) return null;
+            if (d.Target is GameLogic.ActionLogic) return d.Target;
+            var list = d.GetInvocationList();
+            if (list != null && list.Length > 1)
+            {
+                for (int i = 0; i < list.Length; i++)
+                {
+                    if (list[i] != null && list[i].Target is GameLogic.ActionLogic)
+                        return list[i].Target;
+                }
+            }
+            return d.Target;
+        }
 
         private sealed class Slot<TDelegate> where TDelegate : Delegate
         {
@@ -33,10 +49,17 @@ namespace MonsterPathPredictor.Runtime
             public TDelegate Original;
             public TDelegate Wrapped;
 
+            public bool IsAlreadyInstalled(object owner, TDelegate current)
+            {
+                if (owner == null || current == null) return true;
+                if (!ReferenceEquals(Owner, owner) || Wrapped == null) return false;
+                if (ReferenceEquals(current, Wrapped)) return true;
+                return ContainsDelegate(current, Wrapped);
+            }
+
             public void Ensure(object owner, TDelegate current, Func<TDelegate, TDelegate> wrap, Action<TDelegate> assign)
             {
-                if (owner == null || current == null) return;
-                if (ReferenceEquals(Owner, owner) && ReferenceEquals(current, Wrapped)) return;
+                if (IsAlreadyInstalled(owner, current)) return;
                 Owner = owner;
                 Original = current;
                 Wrapped = wrap(current);
@@ -45,13 +68,50 @@ namespace MonsterPathPredictor.Runtime
 
             public void Restore(object owner, TDelegate current, Action<TDelegate> assign)
             {
-                if (owner != null && ReferenceEquals(Owner, owner) && ReferenceEquals(current, Wrapped))
+                if (owner != null && current != null && ReferenceEquals(Owner, owner) && Wrapped != null)
                 {
-                    assign(Original);
+                    if (ReferenceEquals(current, Wrapped))
+                    {
+                        assign(Original);
+                    }
+                    else if (ContainsDelegate(current, Wrapped))
+                    {
+                        assign(ReplaceInMulticast(current, Wrapped, Original));
+                    }
                 }
                 Owner = null;
                 Original = null;
                 Wrapped = null;
+            }
+
+            private static bool ContainsDelegate(TDelegate haystack, TDelegate needle)
+            {
+                if (haystack == null || needle == null) return false;
+                if (ReferenceEquals(haystack, needle) || haystack.Equals(needle)) return true;
+                var list = haystack.GetInvocationList();
+                if (list == null || list.Length <= 1) return false;
+                for (int i = 0; i < list.Length; i++)
+                {
+                    if (ReferenceEquals(list[i], needle) || (list[i] != null && list[i].Equals(needle)))
+                        return true;
+                }
+                return false;
+            }
+
+            private static TDelegate ReplaceInMulticast(TDelegate current, TDelegate wrapped, TDelegate original)
+            {
+                var list = current.GetInvocationList();
+                if (list == null || list.Length == 0) return original;
+                Delegate combined = null;
+                for (int i = 0; i < list.Length; i++)
+                {
+                    var item = list[i];
+                    if (item == null) continue;
+                    bool isWrapped = ReferenceEquals(item, wrapped) || item.Equals(wrapped);
+                    Delegate toAdd = isWrapped ? (Delegate)original : item;
+                    if (toAdd != null) combined = Delegate.Combine(combined, toAdd);
+                }
+                return (TDelegate)combined;
             }
         }
 
@@ -85,76 +145,87 @@ namespace MonsterPathPredictor.Runtime
 
             try
             {
-                if (rpc.ActionStartNotifyS2C != null)
-                    _actionStart.Ensure(rpc.ActionStartNotifyS2C, rpc.ActionStartNotifyS2C.OnActionStartNotifyS2CServerCallBackAsync,
+                var actionStartOwner = rpc.ActionStartNotifyS2C;
+                if (actionStartOwner != null && !_actionStart.IsAlreadyInstalled(actionStartOwner, actionStartOwner.OnActionStartNotifyS2CServerCallBackAsync))
+                    _actionStart.Ensure(actionStartOwner, actionStartOwner.OnActionStartNotifyS2CServerCallBackAsync,
                         orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(ActionStarted, m); return orig(m, err, d); },
-                        w => rpc.ActionStartNotifyS2C.OnActionStartNotifyS2CServerCallBackAsync = w);
+                        w => actionStartOwner.OnActionStartNotifyS2CServerCallBackAsync = w);
 
-                if (rpc.RoundStartS2C != null)
-                    _roundStart.Ensure(rpc.RoundStartS2C, rpc.RoundStartS2C.OnRoundStartS2CServerCallBackAsync,
+                var roundStartOwner = rpc.RoundStartS2C;
+                if (roundStartOwner != null && !_roundStart.IsAlreadyInstalled(roundStartOwner, roundStartOwner.OnRoundStartS2CServerCallBackAsync))
+                    _roundStart.Ensure(roundStartOwner, roundStartOwner.OnRoundStartS2CServerCallBackAsync,
                         orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(RoundStarted, m); return orig(m, err, d); },
-                        w => rpc.RoundStartS2C.OnRoundStartS2CServerCallBackAsync = w);
+                        w => roundStartOwner.OnRoundStartS2CServerCallBackAsync = w);
 
-                if (rpc.GameRoundChangeS2C != null)
-                    _gameRoundChange.Ensure(rpc.GameRoundChangeS2C, rpc.GameRoundChangeS2C.OnGameRoundChangeS2CServerCallBackAsync,
+                var gameRoundOwner = rpc.GameRoundChangeS2C;
+                if (gameRoundOwner != null && !_gameRoundChange.IsAlreadyInstalled(gameRoundOwner, gameRoundOwner.OnGameRoundChangeS2CServerCallBackAsync))
+                    _gameRoundChange.Ensure(gameRoundOwner, gameRoundOwner.OnGameRoundChangeS2CServerCallBackAsync,
                         orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(GameRoundChanged, m); return orig(m, err, d); },
-                        w => rpc.GameRoundChangeS2C.OnGameRoundChangeS2CServerCallBackAsync = w);
+                        w => gameRoundOwner.OnGameRoundChangeS2CServerCallBackAsync = w);
 
-                if (rpc.ThrowDiceS2C != null)
-                    _throwDice.Ensure(rpc.ThrowDiceS2C, rpc.ThrowDiceS2C.OnThrowDiceS2CServerCallBackAsync,
+                var throwDiceOwner = rpc.ThrowDiceS2C;
+                if (throwDiceOwner != null && !_throwDice.IsAlreadyInstalled(throwDiceOwner, throwDiceOwner.OnThrowDiceS2CServerCallBackAsync))
+                    _throwDice.Ensure(throwDiceOwner, throwDiceOwner.OnThrowDiceS2CServerCallBackAsync,
                         orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(DiceThrown, m); return orig(m, err, d); },
-                        w => rpc.ThrowDiceS2C.OnThrowDiceS2CServerCallBackAsync = w);
+                        w => throwDiceOwner.OnThrowDiceS2CServerCallBackAsync = w);
 
-                if (rpc.MonsterPursuitS2C != null)
-                    _monsterPursuit.Ensure(rpc.MonsterPursuitS2C, rpc.MonsterPursuitS2C.OnMonsterPursuitS2CServerCallBackAsync,
+                var pursuitOwner = rpc.MonsterPursuitS2C;
+                if (pursuitOwner != null && !_monsterPursuit.IsAlreadyInstalled(pursuitOwner, pursuitOwner.OnMonsterPursuitS2CServerCallBackAsync))
+                    _monsterPursuit.Ensure(pursuitOwner, pursuitOwner.OnMonsterPursuitS2CServerCallBackAsync,
                         orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(MonsterPursuit, m); return orig(m, err, d); },
-                        w => rpc.MonsterPursuitS2C.OnMonsterPursuitS2CServerCallBackAsync = w);
+                        w => pursuitOwner.OnMonsterPursuitS2CServerCallBackAsync = w);
 
-                if (rpc.MapIndexChangeS2C != null)
-                    _mapIndexChange.Ensure(rpc.MapIndexChangeS2C, rpc.MapIndexChangeS2C.OnMapIndexChangeS2CServerCallBackAsync,
+                var mapIdxOwner = rpc.MapIndexChangeS2C;
+                if (mapIdxOwner != null && !_mapIndexChange.IsAlreadyInstalled(mapIdxOwner, mapIdxOwner.OnMapIndexChangeS2CServerCallBackAsync))
+                    _mapIndexChange.Ensure(mapIdxOwner, mapIdxOwner.OnMapIndexChangeS2CServerCallBackAsync,
                         orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(MapIndexChanged, m); return orig(m, err, d); },
-                        w => rpc.MapIndexChangeS2C.OnMapIndexChangeS2CServerCallBackAsync = w);
+                        w => mapIdxOwner.OnMapIndexChangeS2CServerCallBackAsync = w);
 
-                if (rpc.MonsterRefreshS2C != null)
-                    _monsterRefresh.Ensure(rpc.MonsterRefreshS2C, rpc.MonsterRefreshS2C.OnMonsterRefreshS2CServerCallBackAsync,
+                var refreshOwner = rpc.MonsterRefreshS2C;
+                if (refreshOwner != null && !_monsterRefresh.IsAlreadyInstalled(refreshOwner, refreshOwner.OnMonsterRefreshS2CServerCallBackAsync))
+                    _monsterRefresh.Ensure(refreshOwner, refreshOwner.OnMonsterRefreshS2CServerCallBackAsync,
                         orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(MonsterRefreshed, m); return orig(m, err, d); },
-                        w => rpc.MonsterRefreshS2C.OnMonsterRefreshS2CServerCallBackAsync = w);
+                        w => refreshOwner.OnMonsterRefreshS2CServerCallBackAsync = w);
 
-                if (rpc.HeroSkillMoveEffectS2C != null)
-                    _skillMoveEffect.Ensure(rpc.HeroSkillMoveEffectS2C, rpc.HeroSkillMoveEffectS2C.OnHeroSkillMoveEffectS2CServerCallBackAsync,
+                var skillMoveOwner = rpc.HeroSkillMoveEffectS2C;
+                if (skillMoveOwner != null && !_skillMoveEffect.IsAlreadyInstalled(skillMoveOwner, skillMoveOwner.OnHeroSkillMoveEffectS2CServerCallBackAsync))
+                    _skillMoveEffect.Ensure(skillMoveOwner, skillMoveOwner.OnHeroSkillMoveEffectS2CServerCallBackAsync,
                         orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(SkillMoveEffectsQueued, m); return orig(m, err, d); },
-                        w => rpc.HeroSkillMoveEffectS2C.OnHeroSkillMoveEffectS2CServerCallBackAsync = w);
+                        w => skillMoveOwner.OnHeroSkillMoveEffectS2CServerCallBackAsync = w);
 
                 // Hook ONLY roster-bearing full room snapshot callbacks (RunningGameS2C=1003, SyncRoomS2C,
                 // WatchRefreshRoomStateS2C) and require a non-null Room in State.Running (matching shipped
                 // RoomLogic.OnRunningGameS2CServerCallBack / OnSyncRoomS2CServerCallBack IL where Ready1/Wait/Finish
                 // do NOT start/sync a battle roster!). Never hook RefreshRoomStateS2C (non-roster metadata ack).
-                if (rpc.RunningGameS2C != null)
-                    _runningGame.Ensure(rpc.RunningGameS2C, rpc.RunningGameS2C.OnRunningGameS2CServerCallBackAsync,
+                var runningGameOwner = rpc.RunningGameS2C;
+                if (runningGameOwner != null && !_runningGame.IsAlreadyInstalled(runningGameOwner, runningGameOwner.OnRunningGameS2CServerCallBackAsync))
+                    _runningGame.Ensure(runningGameOwner, runningGameOwner.OnRunningGameS2CServerCallBackAsync,
                         orig => (m, err, d) =>
                         {
                             if (TryExtractRunningRoom(m, err, out var room)) SafeInvoke(FullRoomSnapshotReceived, room);
                             return orig(m, err, d);
                         },
-                        w => rpc.RunningGameS2C.OnRunningGameS2CServerCallBackAsync = w);
+                        w => runningGameOwner.OnRunningGameS2CServerCallBackAsync = w);
 
-                if (rpc.SyncRoomS2C != null)
-                    _syncRoom.Ensure(rpc.SyncRoomS2C, rpc.SyncRoomS2C.OnSyncRoomS2CServerCallBackAsync,
+                var syncRoomOwner = rpc.SyncRoomS2C;
+                if (syncRoomOwner != null && !_syncRoom.IsAlreadyInstalled(syncRoomOwner, syncRoomOwner.OnSyncRoomS2CServerCallBackAsync))
+                    _syncRoom.Ensure(syncRoomOwner, syncRoomOwner.OnSyncRoomS2CServerCallBackAsync,
                         orig => (m, err, d) =>
                         {
                             if (TryExtractSyncRoom(m, err, out var room)) SafeInvoke(FullRoomSnapshotReceived, room);
                             return orig(m, err, d);
                         },
-                        w => rpc.SyncRoomS2C.OnSyncRoomS2CServerCallBackAsync = w);
+                        w => syncRoomOwner.OnSyncRoomS2CServerCallBackAsync = w);
 
-                if (rpc.WatchRefreshRoomStateS2C != null)
-                    _watchRefreshRoom.Ensure(rpc.WatchRefreshRoomStateS2C, rpc.WatchRefreshRoomStateS2C.OnWatchRefreshRoomStateS2CServerCallBackAsync,
+                var watchRoomOwner = rpc.WatchRefreshRoomStateS2C;
+                if (watchRoomOwner != null && !_watchRefreshRoom.IsAlreadyInstalled(watchRoomOwner, watchRoomOwner.OnWatchRefreshRoomStateS2CServerCallBackAsync))
+                    _watchRefreshRoom.Ensure(watchRoomOwner, watchRoomOwner.OnWatchRefreshRoomStateS2CServerCallBackAsync,
                         orig => (m, err, d) =>
                         {
                             if (TryExtractWatchRoom(m, err, out var room)) SafeInvoke(FullRoomSnapshotReceived, room);
                             return orig(m, err, d);
                         },
-                        w => rpc.WatchRefreshRoomStateS2C.OnWatchRefreshRoomStateS2CServerCallBackAsync = w);
+                        w => watchRoomOwner.OnWatchRefreshRoomStateS2CServerCallBackAsync = w);
             }
             catch { }
         }

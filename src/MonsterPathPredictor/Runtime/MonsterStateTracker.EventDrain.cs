@@ -423,21 +423,15 @@ namespace MonsterPathPredictor.Runtime
                 }
                 else if (pe.Kind == PresenceEventKind.Disappear && pe.UnitId > 0)
                 {
+                    if ((pe.CompactionSupersededSpawns != null && pe.CompactionSupersededSpawns.Count > 0) ||
+                        (pe.CompactionEarlierDisappearSeqs != null && pe.CompactionEarlierDisappearSeqs.Count > 0))
+                    {
+                        ReplayCompactedPresenceHistory(pe.UnitId, pe.CompactionEarlierDisappearSeqs, pe.CompactionSupersededSpawns, nowSec);
+                    }
                     // Guard against a stale deferred 1096 Disappear arriving after the target unit already respawned!
                     if (pe.FromDeferredEffect && _incarnationGate.IsSupersededByClosure(pe.UnitId, pe.Seq))
                     {
                         continue;
-                    }
-                    if (pe.CompactionSupersededSpawns != null && pe.CompactionSupersededSpawns.Count > 0)
-                    {
-                        for (int fi = 0; fi < pe.CompactionSupersededSpawns.Count; fi++)
-                        {
-                            var fsp = pe.CompactionSupersededSpawns[fi];
-                            if (fsp.Kind == PresenceEventKind.Spawn && fsp.UnitId == pe.UnitId)
-                            {
-                                ArchiveSpawnFingerprintAsRetired(pe.UnitId, CreateFingerprintFromSpawnEvent(fsp, nowSec));
-                            }
-                        }
                     }
                     // Close the disappearing incarnation IMMEDIATELY at its actual Disappear sequence BEFORE any
                     // later Spawn so a same-batch Spawn -> Buff is NEVER discarded!
@@ -447,32 +441,13 @@ namespace MonsterPathPredictor.Runtime
                 else if (pe.Kind == PresenceEventKind.Spawn && pe.UnitId > 0)
                 {
                     bool hasFoldedHistory = (pe.CompactionSupersededSpawns != null && pe.CompactionSupersededSpawns.Count > 0) ||
-                                            pe.LastExplicitDisappearSeq > 0;
+                                            (pe.CompactionEarlierDisappearSeqs != null && pe.CompactionEarlierDisappearSeqs.Count > 0);
                     if (hasFoldedHistory)
                     {
-                        var folded = pe.CompactionSupersededSpawns;
-                        long expDisSeq = pe.LastExplicitDisappearSeq;
-                        bool disApplied = expDisSeq <= 0;
-                        if (folded != null)
-                        {
-                            for (int fi = 0; fi < folded.Count; fi++)
-                            {
-                                var fsp = folded[fi];
-                                if (!disApplied && expDisSeq <= fsp.Seq)
-                                {
-                                    ApplyPresenceDisappearCore(pe.UnitId, expDisSeq, nowSec);
-                                    disApplied = true;
-                                }
-                                ApplyPresenceSpawnCore(fsp, nowSec, foldedAlreadyReplayed: true);
-                            }
-                        }
-                        if (!disApplied)
-                        {
-                            ApplyPresenceDisappearCore(pe.UnitId, expDisSeq, nowSec);
-                        }
+                        ReplayCompactedPresenceHistory(pe.UnitId, pe.CompactionEarlierDisappearSeqs, pe.CompactionSupersededSpawns, nowSec);
                         pe.ClosesPriorIncarnation = false;
                         pe.ClosureSeq = 0;
-                        pe.LastExplicitDisappearSeq = 0;
+                        pe.CompactionEarlierDisappearSeqs = null;
                         pe.CompactionSupersededSpawns = null;
                     }
                     ApplyPresenceSpawnCore(pe, nowSec, foldedAlreadyReplayed: hasFoldedHistory);
@@ -481,6 +456,35 @@ namespace MonsterPathPredictor.Runtime
             _drainTurnsBuf.Clear();
             _drainPresenceBuf.Clear();
             if (appliedAnyPresence) _appliedStateRevision++;
+        }
+
+        private void ReplayCompactedPresenceHistory(
+            long unitId,
+            List<long> earlierDisSeqs,
+            List<QueuedPresenceEvent> foldedSpawns,
+            double nowSec)
+        {
+            int dCount = earlierDisSeqs != null ? earlierDisSeqs.Count : 0;
+            int fCount = foldedSpawns != null ? foldedSpawns.Count : 0;
+            int di = 0, fi = 0;
+            while (di < dCount || fi < fCount)
+            {
+                long nextD = di < dCount ? earlierDisSeqs[di] : long.MaxValue;
+                long nextF = fi < fCount ? foldedSpawns[fi].Seq : long.MaxValue;
+                if (nextD <= nextF)
+                {
+                    ApplyPresenceDisappearCore(unitId, nextD, nowSec);
+                    di++;
+                }
+                else
+                {
+                    var fsp = foldedSpawns[fi++];
+                    if (fsp.Kind == PresenceEventKind.Spawn && fsp.UnitId == unitId)
+                    {
+                        ApplyPresenceSpawnCore(fsp, nowSec, foldedAlreadyReplayed: true);
+                    }
+                }
+            }
         }
 
         private ExplicitSpawnFingerprint CreateFingerprintFromSpawnEvent(QueuedPresenceEvent pe, double nowSec)
@@ -610,14 +614,15 @@ namespace MonsterPathPredictor.Runtime
             _drainRelocsBuf.Clear();
             _drainSkillMovesBuf.Clear();
             _drainAttrsBuf.Clear();
+            _drainCombatsForMarksBuf.Clear();
             _deferredBatchBuf.Clear();
             _preRetiredFlushedBundlesBuf.Clear();
             _preRetiredConsumedTilesBuf.Clear();
             _snapshottedConsumedTilesBuf.Clear();
             _closedUnitCutoffsThisDrain.Clear();
 
-            // Detach turns, presence, dependent streams, AND already-consumed tile stamps ATOMICALLY
-            // under ONE _eventOrderLock acquisition up to seqWatermark!
+            // Detach turns, presence, dependent streams, combats (for exact EventSeq mark resolution), AND
+            // already-consumed tile stamps ATOMICALLY under ONE _eventOrderLock acquisition up to seqWatermark!
             long seqWatermark;
             lock (_eventOrderLock)
             {
@@ -636,6 +641,7 @@ namespace MonsterPathPredictor.Runtime
                 while (_relocationQueue.Count > 0) _drainRelocsBuf.Add(_relocationQueue.Dequeue());
                 while (_skillMoveQueue.Count > 0) _drainSkillMovesBuf.Add(_skillMoveQueue.Dequeue());
                 while (_liveAttrQueue.Count > 0) _drainAttrsBuf.Add(_liveAttrQueue.Dequeue());
+                while (_combatQueue.Count > 0) _drainCombatsForMarksBuf.Add(_combatQueue.Dequeue());
             }
 
             // Apply ALL turn & presence barriers through seqWatermark in strict unified Seq order FIRST!
@@ -643,6 +649,7 @@ namespace MonsterPathPredictor.Runtime
 
             if (_drainWalksBuf.Count == 0 && _drainRelocsBuf.Count == 0 &&
                 _drainSkillMovesBuf.Count == 0 && _drainAttrsBuf.Count == 0 &&
+                _drainCombatsForMarksBuf.Count == 0 &&
                 _preRetiredFlushedBundlesBuf.Count == 0 && _preRetiredConsumedTilesBuf.Count == 0 &&
                 _snapshottedConsumedTilesBuf.Count == 0)
             {
@@ -1112,9 +1119,54 @@ namespace MonsterPathPredictor.Runtime
                     _drainAttrsBuf[j + 1] = key;
                 }
             }
-            for (int i = 0; i < _drainAttrsBuf.Count; i++)
+            if (_drainCombatsForMarksBuf.Count > 1)
             {
-                var la = _drainAttrsBuf[i];
+                _drainCombatsForMarksBuf.Sort((a, b) => a.EventSeq.CompareTo(b.EventSeq));
+            }
+            int ai = 0, ci = 0;
+            while (ai < _drainAttrsBuf.Count || ci < _drainCombatsForMarksBuf.Count)
+            {
+                long nextAttrSeq = ai < _drainAttrsBuf.Count
+                    ? (_drainAttrsBuf[ai].OrderSeq > 0 ? _drainAttrsBuf[ai].OrderSeq : _drainAttrsBuf[ai].Seq)
+                    : long.MaxValue;
+                long nextCombatSeq = ci < _drainCombatsForMarksBuf.Count
+                    ? _drainCombatsForMarksBuf[ci].EventSeq
+                    : long.MaxValue;
+
+                if (ci < _drainCombatsForMarksBuf.Count && nextCombatSeq < nextAttrSeq)
+                {
+                    var c = _drainCombatsForMarksBuf[ci++];
+                    if (!IsMatchingEventStamp(c.MatchRoomId, c.MatchStartTime, c.MatchGeneration))
+                    {
+                        if (IsIncomingOtherMatchStamp(c.MatchRoomId, c.MatchStartTime))
+                            ParkOtherMatchRecord(_parkedOtherMatchCombats, c);
+                        continue;
+                    }
+                    if (_lastFullSnapshotResetSeq > 0 && c.EventSeq <= _lastFullSnapshotResetSeq) continue;
+                    if (c.AttackerId != 0 && !_incarnationGate.IsSupersededByClosure(c.AttackerId, c.EventSeq))
+                    {
+                        ResolveUnitBossMarksAtDrain(
+                            c.AttackerId,
+                            c.AttackerHadProblemStudent,
+                            c.AttackerHadMandarinDuck,
+                            out c.AttackerHadProblemStudent,
+                            out c.AttackerHadMandarinDuck);
+                    }
+                    if (c.DefenderId != 0 && !_incarnationGate.IsSupersededByClosure(c.DefenderId, c.EventSeq))
+                    {
+                        ResolveUnitBossMarksAtDrain(
+                            c.DefenderId,
+                            c.DefenderHadProblemStudent,
+                            c.DefenderHadMandarinDuck,
+                            out c.DefenderHadProblemStudent,
+                            out c.DefenderHadMandarinDuck);
+                    }
+                    if (_markResolvedCombatsBuf.Count >= MaxQueuedEvents) _markResolvedCombatsBuf.RemoveAt(0);
+                    _markResolvedCombatsBuf.Add(c);
+                    continue;
+                }
+
+                var la = _drainAttrsBuf[ai++];
                 if (!IsMatchingEventStamp(la.MatchRoomId, la.MatchStartTime, la.MatchGeneration))
                 {
                     if (IsIncomingOtherMatchStamp(la.MatchRoomId, la.MatchStartTime))
@@ -1175,16 +1227,19 @@ namespace MonsterPathPredictor.Runtime
                 {
                     _eventGoldByUnit[uid] = Math.Max(0, la.CurrGold);
                     _eventGoldOrderSeqByUnit[uid] = orderSeq;
+                    _pendingEventGoldUnits.Add(uid);
                 }
                 if (la.HasCrimeNum && (!_eventCrimeOrderSeqByUnit.TryGetValue(uid, out long lastCrimeOrder) || orderSeq >= lastCrimeOrder))
                 {
                     _eventCrimeByUnit[uid] = la.CrimeNum;
                     _eventCrimeOrderSeqByUnit[uid] = orderSeq;
+                    _pendingEventCrimeUnits.Add(uid);
                 }
                 if (la.HasNotSelect && (!_eventNotSelectOrderSeqByUnit.TryGetValue(uid, out long lastNsOrder) || orderSeq >= lastNsOrder))
                 {
                     _eventNotSelectByUnit[uid] = la.NotSelect;
                     _eventNotSelectOrderSeqByUnit[uid] = orderSeq;
+                    _pendingEventNotSelectUnits.Add(uid);
                 }
                 if (la.HasBuff)
                 {
@@ -1201,6 +1256,7 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
             _drainAttrsBuf.Clear();
+            _drainCombatsForMarksBuf.Clear();
         }
 
 
@@ -1440,11 +1496,26 @@ namespace MonsterPathPredictor.Runtime
                 list.Add(entry);
             }
 
-            _drainCombatsBuf.Clear();
-            _drainStealsBuf.Clear();
+            // Ensure any combats queued after ObserveTurnBoundary pass through unified attr/buff-ordered mark resolution!
+            bool hasPendingRawCombats;
             lock (_eventOrderLock)
             {
-                while (_combatQueue.Count > 0) _drainCombatsBuf.Add(_combatQueue.Dequeue());
+                hasPendingRawCombats = _combatQueue.Count > 0;
+            }
+            if (hasPendingRawCombats)
+            {
+                DrainLiveAttrAndRelocationQueues();
+            }
+
+            _drainCombatsBuf.Clear();
+            _drainStealsBuf.Clear();
+            for (int mi = 0; mi < _markResolvedCombatsBuf.Count; mi++)
+            {
+                _drainCombatsBuf.Add(_markResolvedCombatsBuf[mi]);
+            }
+            _markResolvedCombatsBuf.Clear();
+            lock (_eventOrderLock)
+            {
                 while (_thiefStealQueue.Count > 0) _drainStealsBuf.Add(_thiefStealQueue.Dequeue());
             }
 

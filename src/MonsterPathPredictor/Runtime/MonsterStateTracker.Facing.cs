@@ -60,11 +60,73 @@ namespace MonsterPathPredictor.Runtime
             out VisualArrowReadStatus readStatus,
             out int firstEffectInstanceId)
         {
+            TryReadLiveArrowsCore(
+                ch, board, landId,
+                computeDirectionHash: true,
+                out arrowCount,
+                out directionHash,
+                out resolvedArrowsHash,
+                out readStatus,
+                out firstEffectInstanceId);
+        }
+
+        private int[] TryReadLiveWalkDirectionArrows(
+            BoardGraph board,
+            Character ch,
+            int landId,
+            long monsterId,
+            out int rawArrowCount,
+            out VisualArrowReadStatus readStatus,
+            out int firstEffectInstanceId)
+        {
+            TryReadLiveArrowsCore(
+                ch, board, landId,
+                computeDirectionHash: true,
+                out rawArrowCount,
+                out int directionHash,
+                out int resolvedArrowsHash,
+                out readStatus,
+                out firstEffectInstanceId);
+            if (monsterId > 0)
+            {
+                _snapshotArrowReadsByMonster[monsterId] = new SnapshotArrowReadCacheEntry
+                {
+                    CharRef = ch,
+                    BoardRef = board,
+                    LandId = landId,
+                    ArrowCount = rawArrowCount,
+                    DirectionHash = directionHash,
+                    ResolvedArrowsHash = resolvedArrowsHash,
+                    ReadStatus = readStatus,
+                    FirstEffectInstanceId = firstEffectInstanceId
+                };
+            }
+            if (readStatus != VisualArrowReadStatus.Matched || _probeOrderedOut.Count == 0)
+            {
+                return null;
+            }
+            var result = new int[_probeOrderedOut.Count];
+            for (int i = 0; i < result.Length; i++) result[i] = _probeOrderedOut[i];
+            return result;
+        }
+
+        private void TryReadLiveArrowsCore(
+            Character ch,
+            BoardGraph board,
+            int landId,
+            bool computeDirectionHash,
+            out int arrowCount,
+            out int directionHash,
+            out int resolvedArrowsHash,
+            out VisualArrowReadStatus readStatus,
+            out int firstEffectInstanceId)
+        {
             arrowCount = 0;
             directionHash = 0;
             resolvedArrowsHash = 0;
             readStatus = VisualArrowReadStatus.Unreadable;
             firstEffectInstanceId = 0;
+            _probeOrderedOut.Clear();
             if (!UnityObject.IsAlive(ch) || CharacterMoveField == null) return;
             try
             {
@@ -124,18 +186,24 @@ namespace MonsterPathPredictor.Runtime
                     }
                     Vector3 fwd = TransformService.GetForward(tr);
                     if (canMatch) _probeForwardsBuf.Add((fwd.x, fwd.z));
-                    int tok = UnitSyncDirtyTracker.QuantizeDirectionToken(fwd.x, fwd.z);
-                    unchecked
+                    if (computeDirectionHash)
                     {
-                        sum += tok;
-                        xor ^= tok;
+                        int tok = UnitSyncDirtyTracker.QuantizeDirectionToken(fwd.x, fwd.z);
+                        unchecked
+                        {
+                            sum += tok;
+                            xor ^= tok;
+                        }
                     }
                 }
-                directionHash = UnitSyncDirtyTracker.CombineDirectionSignature(sum, xor);
+                if (computeDirectionHash)
+                {
+                    directionHash = UnitSyncDirtyTracker.CombineDirectionSignature(sum, xor);
+                }
                 if (canMatch && _probeForwardsBuf.Count == arrows.Count)
                 {
-                    // Zero-allocation unquantized resolver output hash so threshold crossings around
-                    // MinArrowCosine=0.85 always trigger sync without allocating on idle frames!
+                    // Zero-allocation unquantized resolver output so both dirty probes and snapshot reads
+                    // share one exact traversal without allocating scratch Lists/HashSets!
                     bool matchedOk = LiveFacingResolver.MatchVisualArrowsToNeighborsInto(
                         board, landId, _probeForwardsBuf, _probeScratchMatched, _probeOrderedOut);
                     resolvedArrowsHash = matchedOk
@@ -151,93 +219,31 @@ namespace MonsterPathPredictor.Runtime
             catch
             {
                 readStatus = VisualArrowReadStatus.Unreadable;
+                directionHash = 0;
+                resolvedArrowsHash = 0;
+                _probeOrderedOut.Clear();
             }
         }
 
-        private static int[] TryReadLiveWalkDirectionArrows(
-            BoardGraph board,
-            Character ch,
-            int landId,
-            out int rawArrowCount,
-            out VisualArrowReadStatus readStatus,
-            out int firstEffectInstanceId)
+        private static bool IsPendingExpectedFromCaughtUp(MonsterMemory mem, int fromLandId, int rawFromLandId)
         {
-            rawArrowCount = 0;
-            readStatus = VisualArrowReadStatus.Unreadable;
-            firstEffectInstanceId = 0;
-            if (board == null || !UnityObject.IsAlive(ch) || CharacterMoveField == null) return null;
-            try
+            if (mem == null || !mem.HasPendingExpectedFrom) return false;
+            if (mem.PendingExpectedCoversAll)
             {
-                object moveComp = CharacterMoveField.GetValue(ch);
-                if (moveComp == null) return null;
-                if (!_walkDirectionsFieldResolved)
-                {
-                    _walkDirectionsFieldResolved = true;
-                    _walkDirectionsField = moveComp.GetType().GetField(
-                        "_walkDirections",
-                        BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                }
-                if (_walkDirectionsField == null) return null;
-                object rawVal = _walkDirectionsField.GetValue(moveComp);
-                if (rawVal == null)
-                {
-                    readStatus = VisualArrowReadStatus.Empty;
-                    return null;
-                }
-                if (!(rawVal is System.Collections.IList arrows))
-                {
-                    readStatus = VisualArrowReadStatus.Unreadable;
-                    return null;
-                }
-                if (arrows.Count == 0)
-                {
-                    readStatus = VisualArrowReadStatus.Empty;
-                    return null;
-                }
-                rawArrowCount = arrows.Count;
+                return mem.PendingExpectedIsPursuit
+                    ? (rawFromLandId < 0)
+                    : (fromLandId < 0 && rawFromLandId <= 0);
+            }
+            return mem.PendingExpectedVisualFromLandId >= 0 && fromLandId == mem.PendingExpectedVisualFromLandId;
+        }
 
-                var forwards = new List<(float ForwardX, float ForwardZ)>(arrows.Count);
-                for (int i = 0; i < arrows.Count; i++)
-                {
-                    // NEVER silently skip a destroyed or transform-less entry in a multi-arrow list: report Unreadable
-                    // so a completed tracker never narrows a 2-way fork to 1 exit!
-                    if (!(arrows[i] is UnityEngine.Object uObj) || !UnityObject.IsAlive(uObj))
-                    {
-                        readStatus = VisualArrowReadStatus.Unreadable;
-                        return null;
-                    }
-                    if (i == 0)
-                    {
-                        try { firstEffectInstanceId = uObj.GetInstanceID(); } catch { }
-                    }
-                    var tr = UnityObject.GetTransform(uObj);
-                    if (tr == null)
-                    {
-                        readStatus = VisualArrowReadStatus.Unreadable;
-                        return null;
-                    }
-                    Vector3 fwd = TransformService.GetForward(tr);
-                    forwards.Add((fwd.x, fwd.z));
-                }
-                if (forwards.Count != arrows.Count)
-                {
-                    readStatus = VisualArrowReadStatus.Unreadable;
-                    return null;
-                }
-                int[] matched = LiveFacingResolver.MatchVisualArrowsToNeighbors(board, landId, forwards);
-                if (matched == null || matched.Length == 0)
-                {
-                    readStatus = VisualArrowReadStatus.Ambiguous;
-                    return null;
-                }
-                readStatus = VisualArrowReadStatus.Matched;
-                return matched;
-            }
-            catch
-            {
-                readStatus = VisualArrowReadStatus.Unreadable;
-                return null;
-            }
+        private static void ClearPendingExpectedFrom(MonsterMemory mem)
+        {
+            if (mem == null) return;
+            mem.HasPendingExpectedFrom = false;
+            mem.PendingExpectedCoversAll = false;
+            mem.PendingExpectedIsPursuit = false;
+            mem.PendingExpectedVisualFromLandId = -1;
         }
 
         private static int[] ResolveMonsterFrontNodeIds(
@@ -289,16 +295,10 @@ namespace MonsterPathPredictor.Runtime
                         }
                         else
                         {
-                            bool caughtUp = mem.PendingExpectedCoversAll
-                                ? (mem.PendingExpectedIsPursuit ? (rawFromLandId < 0) : (fromLandId < 0 && rawFromLandId <= 0))
-                                : (fromLandId == mem.PendingExpectedVisualFromLandId);
-                            if (caughtUp)
+                            if (IsPendingExpectedFromCaughtUp(mem, fromLandId, rawFromLandId))
                             {
                                 if (fromLandId >= 0) mem.ExplicitFrontFromLandId = fromLandId;
-                                mem.HasPendingExpectedFrom = false;
-                                mem.PendingExpectedCoversAll = false;
-                                mem.PendingExpectedIsPursuit = false;
-                                mem.PendingExpectedVisualFromLandId = -1;
+                                ClearPendingExpectedFrom(mem);
                             }
                         }
                     }

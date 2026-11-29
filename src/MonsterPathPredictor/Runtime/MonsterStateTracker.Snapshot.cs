@@ -84,6 +84,7 @@ namespace MonsterPathPredictor.Runtime
                 return;
             }
             snapshotValid = true;
+            _snapshotArrowReadsByMonster.Clear();
 
             DrainEventQueues();
 
@@ -703,7 +704,7 @@ namespace MonsterPathPredictor.Runtime
                 int firstArrowInstanceId = 0;
                 // Only sample live walk-direction arrows & visual fromLandId when standLand is verified on current LandManager!
                 int[] liveVisualArrows = (onBoard && visualConfirmed)
-                    ? TryReadLiveWalkDirectionArrows(board, chForFacing, landId, out liveArrowCount, out arrowReadStatus, out firstArrowInstanceId)
+                    ? TryReadLiveWalkDirectionArrows(board, chForFacing, landId, mid, out liveArrowCount, out arrowReadStatus, out firstArrowInstanceId)
                     : null;
                 int rawBackNodeId = onBoard ? SafeRoomPlayerBackNodeId(pd) : -1;
                 int rawFromLandId = onBoard
@@ -739,7 +740,7 @@ namespace MonsterPathPredictor.Runtime
                     zeroIndependentlyCorroborated =
                         rawBackNodeId == 0 ||
                         (nextStandLandId >= 0 && nextStandLandId != landId && board.IsValidNeighbor(landId, nextStandLandId)) ||
-                        (isTileMove && mem.LastVisualLandId == 0 && board.IsValidNeighbor(0, landId)) ||
+                        (!isSuspectedNonWalkTileMove && isTileMove && mem.LastVisualLandId == 0 && board.IsValidNeighbor(0, landId)) ||
                         (!isTileMove && !isBaselineObservation && mem.ArrivedByNormalWalk && mem.LastFromLandId == 0) ||
                         (sameOccurrenceArrowCompleteBeforePeek && board.IsValidNeighbor(landId, 0) && visExcludesZero);
                 }
@@ -1096,15 +1097,10 @@ namespace MonsterPathPredictor.Runtime
                                     mem.ExplicitFrontNodeIds != null &&
                                     mem.ExplicitFrontLandId == landId)
                                 {
-                                    bool caughtUp = mem.PendingExpectedCoversAll
-                                        ? (fromLandId < 0 && rawFromLandId <= 0)
-                                        : (mem.PendingExpectedVisualFromLandId >= 0 && fromLandId == mem.PendingExpectedVisualFromLandId);
-                                    if (caughtUp)
+                                    if (IsPendingExpectedFromCaughtUp(mem, fromLandId, rawFromLandId))
                                     {
                                         mem.ExplicitFrontFromLandId = fromLandId >= 0 ? fromLandId : -1;
-                                        mem.HasPendingExpectedFrom = false;
-                                        mem.PendingExpectedCoversAll = false;
-                                        mem.PendingExpectedVisualFromLandId = -1;
+                                        ClearPendingExpectedFrom(mem);
                                         mem.LastFromLandId = fromLandId;
                                         boundPendingExplicit = true;
                                     }
@@ -1119,9 +1115,7 @@ namespace MonsterPathPredictor.Runtime
                                         mem.ExplicitFrontLandId = -1;
                                         mem.ExplicitFrontFromLandId = -1;
                                         mem.ExplicitFrontFromUpdateLand = false;
-                                        mem.HasPendingExpectedFrom = false;
-                                        mem.PendingExpectedCoversAll = false;
-                                        mem.PendingExpectedVisualFromLandId = -1;
+                                        ClearPendingExpectedFrom(mem);
                                         mem.FacingOccurrenceEpoch++;
                                         mem.ArrowLoad.Reset();
                                         mem.LastFromLandId = fromLandId;
@@ -1501,8 +1495,11 @@ namespace MonsterPathPredictor.Runtime
                                                 _activeActorStartLandId >= 0 &&
                                                 board.Contains(_activeActorStartLandId)));
 
-                bool isTaunted = TryReadTauntTarget(pd, mid, heroIdToPlayerId, out long tauntTargetId);
-                bool requiresCrimeTarget = IsCrimeRestrictedMonster(pd, mid, mem, heroId, anyPlayerHasTrueCulprit);
+                LiveBuffMap monsterBuffLedger = TryEnsureMonsterBuffLedger(pd, mid, out var ensuredMonsterLedger)
+                    ? ensuredMonsterLedger
+                    : null;
+                bool isTaunted = TryReadTauntTargetFromLedger(monsterBuffLedger, heroIdToPlayerId, out long tauntTargetId);
+                bool requiresCrimeTarget = IsCrimeRestrictedMonster(monsterBuffLedger, mem, heroId, anyPlayerHasTrueCulprit);
                 SafeHp(pd, out int hp, out int maxHp, out bool hasHp, out _);
                 bool bossTargetClearedThisTurn = (curActorId == mid) && (mem.BossLock.ClearedTurnSequence == turnSeq);
 
@@ -1775,6 +1772,7 @@ namespace MonsterPathPredictor.Runtime
             }
 
             RecordRosterObservations(curLayoutGen, preProjectionRevision, conflictingUnitIds.Count > 0, curActorId, acceptedRound, turnSeq);
+            _snapshotArrowReadsByMonster.Clear();
             RecordUnappliedBundleWatermarks(hpBaselineObservedSeq);
         }
 
@@ -2011,7 +2009,7 @@ namespace MonsterPathPredictor.Runtime
                     if (entry.CharType == CharacterType.Hero && recordedHeroIds.Add(entry.UnitId))
                         _syncDirtyTracker.RecordHero(entry.UnitId, ReadRawHeroSyncObservation(entry.UnitId, entry.Pd));
                     else if (entry.CharType == CharacterType.Monster && recordedMonsterIds.Add(entry.UnitId))
-                        _syncDirtyTracker.RecordMonster(entry.UnitId, ReadRawMonsterSyncObservation(entry.UnitId, entry.Pd));
+                        _syncDirtyTracker.RecordMonster(entry.UnitId, ReadRawMonsterSyncObservation(entry.UnitId, entry.Pd, useSnapshotArrowCache: true));
                 }
                 catch { }
             }

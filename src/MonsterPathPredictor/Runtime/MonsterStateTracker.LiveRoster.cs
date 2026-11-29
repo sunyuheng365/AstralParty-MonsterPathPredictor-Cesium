@@ -95,7 +95,27 @@ namespace MonsterPathPredictor.Runtime
         private bool IsHeroConfirmedLethalByEvent(long playerId, BattlePlayerData pd)
         {
             if (playerId <= 0) return false;
-            if (!_confirmedLethalHeroByUnit.TryGetValue(playerId, out var rec)) return false;
+            if (!_confirmedLethalHeroByUnit.TryGetValue(playerId, out var rec))
+            {
+                if (!_arrivalLethalHpSeqByUnit.TryGetValue(playerId, out long pendingLethalSeq)) return false;
+                if (!_eventHpByUnit.TryGetValue(playerId, out int pendingEvHp) || pendingEvHp > 0)
+                {
+                    _arrivalLethalHpSeqByUnit.Remove(playerId);
+                    return false;
+                }
+                if (_incarnationGate.IsSupersededByClosure(playerId, pendingLethalSeq))
+                {
+                    _arrivalLethalHpSeqByUnit.Remove(playerId);
+                    return false;
+                }
+                var pendingLiveVerdict = TryEvaluateUnitLiveness(pd);
+                if (pendingLiveVerdict.HasValue && !pendingLiveVerdict.Value)
+                {
+                    // Live roster already transitioned to dead: yield to live liveness.
+                    return false;
+                }
+                return true;
+            }
             if (!_eventHpByUnit.TryGetValue(playerId, out int evHp) || evHp > 0)
             {
                 _confirmedLethalHeroByUnit.Remove(playerId);
@@ -368,6 +388,7 @@ namespace MonsterPathPredictor.Runtime
             }
             if (!rosterUnavailable)
             {
+                if (_markResolvedCombatsBuf.Count > 0) return true;
                 lock (_placeQueueLock)
                 {
                     if (_placeQueue.Count > 0) return true;
@@ -498,7 +519,7 @@ namespace MonsterPathPredictor.Runtime
                 livenessReadable: liveness.HasValue);
         }
 
-        private MonsterSyncObservation ReadRawMonsterSyncObservation(long uid, BattlePlayerData pd)
+        private MonsterSyncObservation ReadRawMonsterSyncObservation(long uid, BattlePlayerData pd, bool useSnapshotArrowCache = false)
         {
             Character ch = null;
             object heroRef = null;
@@ -524,7 +545,22 @@ namespace MonsterPathPredictor.Runtime
                     }
                     rawFrom = ch.fromLandId;
                     rawNext = TryReadNextStandLandId(ch);
-                    TryReadLiveArrowSignature(ch, _lastValidatedBoard, rawLand, out arrowCount, out arrowHash, out resolvedHash, out arrowReadStatus, out firstEffectInstanceId);
+                    if (useSnapshotArrowCache &&
+                        _snapshotArrowReadsByMonster.TryGetValue(uid, out var cachedArrows) &&
+                        ReferenceEquals(cachedArrows.CharRef, ch) &&
+                        ReferenceEquals(cachedArrows.BoardRef, _lastValidatedBoard) &&
+                        cachedArrows.LandId == rawLand)
+                    {
+                        arrowCount = cachedArrows.ArrowCount;
+                        arrowHash = cachedArrows.DirectionHash;
+                        resolvedHash = cachedArrows.ResolvedArrowsHash;
+                        arrowReadStatus = cachedArrows.ReadStatus;
+                        firstEffectInstanceId = cachedArrows.FirstEffectInstanceId;
+                    }
+                    else
+                    {
+                        TryReadLiveArrowSignature(ch, _lastValidatedBoard, rawLand, out arrowCount, out arrowHash, out resolvedHash, out arrowReadStatus, out firstEffectInstanceId);
+                    }
                 }
                 else
                 {
@@ -860,16 +896,31 @@ namespace MonsterPathPredictor.Runtime
             "_buffDict",
             BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
 
-        private static bool TryReadDirectLiveBuffEntries(BattlePlayerData pd, out List<LiveBuffEntry> entries)
+        private static bool TryReadDirectLiveBuffEntriesInto(BattlePlayerData pd, List<LiveBuffEntry> dest)
         {
-            entries = null;
-            if (pd == null) return false;
+            if (dest != null) dest.Clear();
+            if (pd == null || dest == null) return false;
             try
             {
                 var bc = pd.buffContainer;
                 if (bc == null || BuffContainerDictField == null) return false;
-                if (!(BuffContainerDictField.GetValue(bc) is System.Collections.IDictionary dict)) return false;
-                var list = new List<LiveBuffEntry>(dict.Count);
+                object rawDict = BuffContainerDictField.GetValue(bc);
+                if (rawDict is Dictionary<long, Buff> typedDict)
+                {
+                    foreach (var kv in typedDict)
+                    {
+                        var b = kv.Value;
+                        if (b == null) continue;
+                        int bid = b.BuffId;
+                        if (bid <= 0) continue;
+                        int prog = b.Progress;
+                        int srcSkill = b.Source != null ? b.Source.Id : 0;
+                        long uid = b.UniqueId != 0 ? b.UniqueId : kv.Key;
+                        dest.Add(new LiveBuffEntry(uid, bid, prog, srcSkill));
+                    }
+                    return true;
+                }
+                if (!(rawDict is System.Collections.IDictionary dict)) return false;
                 foreach (System.Collections.DictionaryEntry de in dict)
                 {
                     if (!(de.Value is Buff b)) continue;
@@ -878,51 +929,79 @@ namespace MonsterPathPredictor.Runtime
                     int prog = b.Progress;
                     int srcSkill = b.Source != null ? b.Source.Id : 0;
                     long uid = b.UniqueId != 0 ? b.UniqueId : (de.Key is long lk ? lk : 0L);
-                    list.Add(new LiveBuffEntry(uid, bid, prog, srcSkill));
+                    dest.Add(new LiveBuffEntry(uid, bid, prog, srcSkill));
                 }
-                entries = list;
                 return true;
             }
             catch
             {
-                entries = null;
+                dest.Clear();
                 return false;
             }
         }
 
-        private void TryReadUnitBossMarks(long unitId, out bool? hasProblemStudent, out bool? hasMandarinDuck)
+        private void TryReadLiveBuffContainerBossMarks(long unitId, out bool? hasProblemStudent, out bool? hasMandarinDuck)
         {
             hasProblemStudent = null;
             hasMandarinDuck = null;
             if (unitId == 0) return;
 
-            // 1. Direct live BuffContainer._buffDict read (skip outgoing Hero while awaiting 1003 replacement!).
-            bool awaitingReplacement = _reconnectReconciler.IsAwaitingReplacement(unitId);
-            if (!awaitingReplacement)
+            // Direct live BuffContainer._buffDict read only (skip outgoing Hero while awaiting 1003 replacement!).
+            // Event-driven buff ledger & cached hero fallbacks are resolved at exact c.EventSeq during drain so
+            // earlier queued 1040/1096 buff operations are applied BEFORE capturing combat marks!
+            if (_reconnectReconciler.IsAwaitingReplacement(unitId)) return;
+            try
             {
-                try
+                var pd = Players.Get(unitId);
+                var bc = pd != null ? pd.buffContainer : null;
+                if (bc == null || BuffContainerDictField == null) return;
+                object rawDict = BuffContainerDictField.GetValue(bc);
+                if (rawDict is Dictionary<long, Buff> typedDict)
                 {
-                    var pd = Players.Get(unitId);
-                    if (TryReadDirectLiveBuffEntries(pd, out var directEntries))
+                    bool foundPs = false;
+                    bool foundMd = false;
+                    foreach (var kv in typedDict)
                     {
-                        bool foundPs = false;
-                        bool foundMd = false;
-                        for (int i = 0; i < directEntries.Count; i++)
-                        {
-                            int bid = directEntries[i].BuffId;
-                            if (bid == 2101001) foundPs = true;
-                            else if (bid == 10470101) foundMd = true;
-                        }
-                        hasProblemStudent = foundPs;
-                        hasMandarinDuck = foundMd;
-                        return;
+                        var b = kv.Value;
+                        if (b == null) continue;
+                        int bid = b.BuffId;
+                        if (bid == 2101001) foundPs = true;
+                        else if (bid == 10470101) foundMd = true;
                     }
+                    hasProblemStudent = foundPs;
+                    hasMandarinDuck = foundMd;
                 }
-                catch { }
+                else if (rawDict is System.Collections.IDictionary dict)
+                {
+                    bool foundPs = false;
+                    bool foundMd = false;
+                    foreach (System.Collections.DictionaryEntry de in dict)
+                    {
+                        if (!(de.Value is Buff b)) continue;
+                        int bid = b.BuffId;
+                        if (bid == 2101001) foundPs = true;
+                        else if (bid == 10470101) foundMd = true;
+                    }
+                    hasProblemStudent = foundPs;
+                    hasMandarinDuck = foundMd;
+                }
             }
+            catch { }
+        }
 
-            // 2. Event-driven live buff ledger: report absence (false) ONLY from a complete inventory!
-            //    On a partial incremental ledger, removing one keyed instance cannot prove no other stack exists.
+        private void ResolveUnitBossMarksAtDrain(
+            long unitId,
+            bool? liveProblemStudent,
+            bool? liveMandarinDuck,
+            out bool? hasProblemStudent,
+            out bool? hasMandarinDuck)
+        {
+            hasProblemStudent = null;
+            hasMandarinDuck = null;
+            if (unitId == 0) return;
+
+            // 1. Event-driven live buff ledger at exact combat EventSeq: complete inventory is authoritative
+            //    (even when presentation BuffContainer.UpdateBuff lagged); partial inventory contributes positives.
             if (_unitBuffLedgers.TryGetValue(unitId, out var ledger) && ledger.HasConfirmedState)
             {
                 var summary = ledger.BuildSummary();
@@ -936,8 +1015,14 @@ namespace MonsterPathPredictor.Runtime
                 if (summary.HasMandarinDuck) hasMandarinDuck = true;
             }
 
+            // 2. Callback-time live BuffContainer observation for any mark still unresolved by the protocol ledger.
+            if (!hasProblemStudent.HasValue && liveProblemStudent.HasValue) hasProblemStudent = liveProblemStudent;
+            if (!hasMandarinDuck.HasValue && liveMandarinDuck.HasValue) hasMandarinDuck = liveMandarinDuck;
+
             // 3. Fallback to last confirmed hero cache ONLY for still-unknown marks and when NOT awaiting replacement.
-            if (!awaitingReplacement && _confirmedHeroFields.TryGetValue(unitId, out var hc) && hc.HasBuffRead)
+            if (!_reconnectReconciler.IsAwaitingReplacement(unitId) &&
+                _confirmedHeroFields.TryGetValue(unitId, out var hc) &&
+                hc.HasBuffRead)
             {
                 if (!hasProblemStudent.HasValue) hasProblemStudent = hc.HasProblemStudentMark;
                 if (!hasMandarinDuck.HasValue) hasMandarinDuck = hc.HasMandarinDuckMark;

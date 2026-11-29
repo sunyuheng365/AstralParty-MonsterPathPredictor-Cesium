@@ -87,8 +87,11 @@ namespace MonsterPathPredictor.Runtime
 
                 // Cache raw NotSelect and excluded-buff targetability INDEPENDENTLY so an empty readable
                 // buff list can NEVER erase an independently confirmed Property.NotSelect=true!
+                // Honor pending protocol NotSelect updates while presentation Property.NotSelect lags behind!
                 bool rawNotSelect = false;
                 bool rawNotSelectReadOk = false;
+                bool liveNotSelect = false;
+                bool liveNotSelectReadOk = false;
                 if (!awaitingHeroReplacement)
                 {
                     try
@@ -96,13 +99,31 @@ namespace MonsterPathPredictor.Runtime
                         var prop = pd.Property;
                         if (prop != null && prop.NotSelect != null)
                         {
-                            rawNotSelect = prop.NotSelect.Value;
-                            rawNotSelectReadOk = true;
+                            liveNotSelect = prop.NotSelect.Value;
+                            liveNotSelectReadOk = true;
                         }
                     }
                     catch { }
                 }
-                if (!rawNotSelectReadOk && _eventNotSelectByUnit.TryGetValue(p.Id, out bool evNs))
+                if (_pendingEventNotSelectUnits.Contains(p.Id) && _eventNotSelectByUnit.TryGetValue(p.Id, out bool pendingEvNs))
+                {
+                    if (liveNotSelectReadOk && liveNotSelect == pendingEvNs)
+                    {
+                        _pendingEventNotSelectUnits.Remove(p.Id);
+                        rawNotSelect = liveNotSelect;
+                    }
+                    else
+                    {
+                        rawNotSelect = pendingEvNs;
+                    }
+                    rawNotSelectReadOk = true;
+                }
+                else if (liveNotSelectReadOk)
+                {
+                    rawNotSelect = liveNotSelect;
+                    rawNotSelectReadOk = true;
+                }
+                else if (_eventNotSelectByUnit.TryGetValue(p.Id, out bool evNs))
                 {
                     rawNotSelect = evNs;
                     rawNotSelectReadOk = true;
@@ -128,17 +149,17 @@ namespace MonsterPathPredictor.Runtime
                 int crimeFromBuff = 0;
                 bool anyBuffSourceRead = false;
 
-                // Read live BuffContainer._buffDict directly into a temporary list (atomic full traversal!),
-                // distinguishing confirmed-empty dictionary from unavailable and seeding persistent ledgers from
-                // the authoritative snapshot baseline so partial incremental ops NEVER erase unrelated buffs!
-                if (!awaitingHeroReplacement && TryReadDirectLiveBuffEntries(pd, out var directEntries))
+                // Read live BuffContainer._buffDict directly into reusable scratch buffer (zero-boxing typed path!),
+                // reconciling with the protocol ledger so lagging BuffContainer.UpdateBuff VFX awaits NEVER erase
+                // or resurrect received protocol buff mutations!
+                if (!awaitingHeroReplacement && TryReadDirectLiveBuffEntriesInto(pd, _liveBuffScratchBuf))
                 {
                     if (!_unitBuffLedgers.TryGetValue(p.Id, out var ledger))
                     {
                         ledger = new LiveBuffMap();
                         _unitBuffLedgers[p.Id] = ledger;
                     }
-                    ledger.ApplyFullReplace(directEntries);
+                    ledger.ReconcileLiveSnapshot(_liveBuffScratchBuf);
                     var summary = ledger.BuildSummary();
                     anyBuffSourceRead = summary.HasConfirmedData;
                     hasProblemStudent = summary.HasProblemStudent;
@@ -298,28 +319,15 @@ namespace MonsterPathPredictor.Runtime
                 }
 
                 int? crimeOpt = TryReadCrimeNumLiveFirst(pd, p.Id, cache, awaitingHeroReplacement);
-                bool hasPositiveCrimeBuff = crimeFromBuff > 0;
-                int crimeNum;
-                if (crimeOpt.HasValue || anyBuffSourceRead || hasPositiveCrimeBuff)
+                // Cache ONLY the raw crime value independently so removing crime buff 10013 never leaves
+                // the combined Max(rawCrime, crimeFromBuff) permanently stuck in cache!
+                if (crimeOpt.HasValue && !awaitingHeroReplacement)
                 {
-                    int baselineCrime = (!crimeOpt.HasValue && !anyBuffSourceRead && cache.HasCrimeNum)
-                        ? cache.CrimeNum
-                        : (crimeOpt ?? 0);
-                    crimeNum = Math.Max(baselineCrime, crimeFromBuff);
-                    if (!awaitingHeroReplacement)
-                    {
-                        cache.HasCrimeNum = true;
-                        cache.CrimeNum = crimeNum;
-                    }
+                    cache.HasCrimeNum = true;
+                    cache.CrimeNum = crimeOpt.Value;
                 }
-                else if (cache.HasCrimeNum)
-                {
-                    crimeNum = cache.CrimeNum;
-                }
-                else
-                {
-                    crimeNum = 0;
-                }
+                int rawCrimeBaseline = crimeOpt ?? (cache.HasCrimeNum ? cache.CrimeNum : 0);
+                int crimeNum = Math.Max(rawCrimeBaseline, crimeFromBuff);
 
                 return new TrackedPlayer
                 {
@@ -364,15 +372,26 @@ namespace MonsterPathPredictor.Runtime
 
         private int SafeGoldLiveFirst(BattlePlayerData pd, long unitId, ConfirmedHeroCache cache, bool awaitingHeroReplacement = false)
         {
+            int liveGold = -1;
             if (!awaitingHeroReplacement)
             {
                 try
                 {
                     var prop = pd.Property;
-                    if (prop != null && prop.gold != null) return prop.gold.Value;
+                    if (prop != null && prop.gold != null) liveGold = prop.gold.Value;
                 }
                 catch { }
             }
+            if (_pendingEventGoldUnits.Contains(unitId) && _eventGoldByUnit.TryGetValue(unitId, out int pendingEvGold))
+            {
+                if (liveGold >= 0 && liveGold == pendingEvGold)
+                {
+                    _pendingEventGoldUnits.Remove(unitId);
+                    return liveGold;
+                }
+                return pendingEvGold;
+            }
+            if (liveGold >= 0) return liveGold;
             if (_eventGoldByUnit.TryGetValue(unitId, out int evGold)) return evGold;
             if (cache != null && cache.HasGold) return cache.Gold;
             if (!awaitingHeroReplacement && _hasSeenFreshFullSnapshot)
@@ -441,22 +460,20 @@ namespace MonsterPathPredictor.Runtime
 
         private int? TryReadCrimeNumLiveFirst(BattlePlayerData pd, long unitId, ConfirmedHeroCache cache, bool awaitingHeroReplacement = false)
         {
-            if (_eventCrimeByUnit.TryGetValue(unitId, out int evCrime))
+            int? liveProp = !awaitingHeroReplacement ? TryReadLiveCrimeProperty(pd) : null;
+            if (_pendingEventCrimeUnits.Contains(unitId) && _eventCrimeByUnit.TryGetValue(unitId, out int pendingEvCrime))
             {
-                // If live BattleProperty.CrimeNum.property.Value already caught up, prefer live property;
+                // If live BattleProperty.CrimeNum.property.Value already caught up, clear pending and prefer live property;
                 // during OnCrimeNumChanged's async presentation await, honor the newer 1040 event value!
-                if (!awaitingHeroReplacement)
+                if (liveProp.HasValue && liveProp.Value == pendingEvCrime)
                 {
-                    int? liveProp = TryReadLiveCrimeProperty(pd);
-                    if (liveProp.HasValue && liveProp.Value == evCrime) return liveProp.Value;
+                    _pendingEventCrimeUnits.Remove(unitId);
+                    return liveProp.Value;
                 }
-                return evCrime;
+                return pendingEvCrime;
             }
-            if (!awaitingHeroReplacement)
-            {
-                int? propVal = TryReadLiveCrimeProperty(pd);
-                if (propVal.HasValue) return propVal.Value;
-            }
+            if (liveProp.HasValue) return liveProp.Value;
+            if (_eventCrimeByUnit.TryGetValue(unitId, out int evCrime)) return evCrime;
             if (cache != null && cache.HasCrimeNum) return cache.CrimeNum;
             if (!awaitingHeroReplacement && _hasSeenFreshFullSnapshot)
             {
@@ -567,20 +584,21 @@ namespace MonsterPathPredictor.Runtime
             return false;
         }
 
-        private bool IsCrimeRestrictedMonster(BattlePlayerData pd, long monsterId, MonsterMemory mem, int heroId, bool anyPlayerHasTrueCulprit)
+        private bool IsCrimeRestrictedMonster(LiveBuffMap monsterLedger, MonsterMemory mem, int heroId, bool anyPlayerHasTrueCulprit)
         {
             if (heroId == 1067) // 典狱长: restricted to CrimeNum > 0 until 真凶揭露
             {
                 // ALWAYS evaluate and latch direct/ledger monster reveal evidence BEFORE checking anyPlayerHasTrueCulprit
                 // so concurrent reveal evidence is never dropped if the player flag later clears!
-                bool revealed = (mem != null && mem.WardenRevealedLatched) || IsWardenTrueCulpritRevealed(pd, monsterId);
+                bool revealed = (mem != null && mem.WardenRevealedLatched) ||
+                                (monsterLedger != null && monsterLedger.BuildSummary().HasWardenReveal);
                 if (revealed && mem != null) mem.WardenRevealedLatched = true;
                 if (revealed || anyPlayerHasTrueCulprit) return false;
                 return true;
             }
             if (heroId == 1068) // 看守: restricted to CrimeNum > 0 until 5 cumulative damage (buff 10681202)
             {
-                return !HasMonsterBuff(pd, monsterId, 10681202);
+                return monsterLedger == null || !monsterLedger.ContainsBuff(10681202);
             }
             return false;
         }
@@ -590,14 +608,14 @@ namespace MonsterPathPredictor.Runtime
             ledger = null;
             if (monsterId <= 0) return false;
             bool awaitingReplacement = _reconnectReconciler.IsAwaitingReplacement(monsterId);
-            if (!awaitingReplacement && TryReadDirectLiveBuffEntries(pd, out var directEntries))
+            if (!awaitingReplacement && TryReadDirectLiveBuffEntriesInto(pd, _liveBuffScratchBuf))
             {
                 if (!_unitBuffLedgers.TryGetValue(monsterId, out ledger))
                 {
                     ledger = new LiveBuffMap();
                     _unitBuffLedgers[monsterId] = ledger;
                 }
-                ledger.ApplyFullReplace(directEntries);
+                ledger.ReconcileLiveSnapshot(_liveBuffScratchBuf);
                 return true;
             }
             if (!awaitingReplacement && _hasSeenFreshFullSnapshot &&
@@ -634,15 +652,10 @@ namespace MonsterPathPredictor.Runtime
             return TryEnsureMonsterBuffLedger(pd, monsterId, out var ledger) && ledger.BuildSummary().HasWardenReveal;
         }
 
-        private bool HasMonsterBuff(BattlePlayerData pd, long monsterId, int buffId)
-        {
-            return TryEnsureMonsterBuffLedger(pd, monsterId, out var ledger) && ledger.ContainsBuff(buffId);
-        }
-
-        private bool TryReadTauntTarget(BattlePlayerData pd, long monsterId, Dictionary<int, long> heroIdToPlayerId, out long targetPlayerId)
+        private static bool TryReadTauntTargetFromLedger(LiveBuffMap ledger, Dictionary<int, long> heroIdToPlayerId, out long targetPlayerId)
         {
             targetPlayerId = 0;
-            if (!TryEnsureMonsterBuffLedger(pd, monsterId, out var ledger)) return false;
+            if (ledger == null) return false;
             var summary = ledger.BuildSummary();
             if (!summary.HasConfirmedData || !summary.HasTaunt) return false;
             if (summary.TauntSourceSkillId >= 10000 && heroIdToPlayerId.TryGetValue(summary.TauntSourceSkillId / 100, out long tpid))

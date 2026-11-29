@@ -164,7 +164,7 @@ namespace MonsterPathPredictor.Runtime
             public int SnapshotMapIndex;
             public long SnapshotBossOrderSeq;
             public double TimestampSec;
-            public long LastExplicitDisappearSeq;
+            public List<long> CompactionEarlierDisappearSeqs;
             public List<QueuedPresenceEvent> CompactionSupersededSpawns;
         }
 
@@ -483,6 +483,8 @@ namespace MonsterPathPredictor.Runtime
             public HeroSkillMoveEffectS2C RawMsgRef;
             public bool ObservedInstalledInClient;
             public readonly List<int> RemainingLandIds = new List<int>(4);
+            public readonly List<int> ObservedArrivalOrder = new List<int>(8);
+            public readonly List<int> PlannedMoveNodeOrder = new List<int>(8);
             public readonly Dictionary<int, ConsumedTileStamp> ConsumedStampsByLand = new Dictionary<int, ConsumedTileStamp>(4);
         }
 
@@ -540,7 +542,11 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<LiveAttrEvent> _drainAttrsBuf = new List<LiveAttrEvent>(8);
         private readonly List<SkillMoveQueueRecord> _drainSkillMovesBuf = new List<SkillMoveQueueRecord>(8);
         private readonly List<CombatRecord> _drainCombatsBuf = new List<CombatRecord>(8);
+        private readonly List<CombatRecord> _drainCombatsForMarksBuf = new List<CombatRecord>(8);
+        private readonly List<CombatRecord> _markResolvedCombatsBuf = new List<CombatRecord>(8);
         private readonly List<ThiefStealRecord> _drainStealsBuf = new List<ThiefStealRecord>(8);
+        private Tools.Signal<long, int> _hookedMinimapMoveSignal;
+        private Action<long, int> _minimapMoveHandler;
         private readonly DeferredDrainBatch _deferredBatchBuf = new DeferredDrainBatch();
         private readonly List<(SkillMoveBundle<List<UpdateHeroAttrS2C>> Bundle, long FlushOrderSeq, bool DuringPendingTransition, int MapTransitionVersion, bool PreValidatedBeforeMoverClosure)> _preRetiredFlushedBundlesBuf =
             new List<(SkillMoveBundle<List<UpdateHeroAttrS2C>>, long, bool, int, bool)>(4);
@@ -570,8 +576,6 @@ namespace MonsterPathPredictor.Runtime
         private bool _pendingReseedRoundTracker;
         private bool _pendingExplicitActionReset;
         private bool _hasSnapshotBoundary;
-        private static FieldInfo _actionLogicMoveAttrDictField;
-        private static bool _actionLogicMoveAttrDictResolved;
         private int _lastSnapshotBoundaryRound = -1;
         private int _lastSnapshotBoundaryTurnSeq;
         private long _lastSnapshotBoundaryBossOrderSeq;
@@ -603,6 +607,25 @@ namespace MonsterPathPredictor.Runtime
         private readonly Dictionary<long, long> _eventGoldOrderSeqByUnit = new Dictionary<long, long>();
         private readonly Dictionary<long, long> _eventCrimeOrderSeqByUnit = new Dictionary<long, long>();
         private readonly Dictionary<long, long> _eventNotSelectOrderSeqByUnit = new Dictionary<long, long>();
+        private readonly HashSet<long> _pendingEventGoldUnits = new HashSet<long>();
+        private readonly HashSet<long> _pendingEventCrimeUnits = new HashSet<long>();
+        private readonly HashSet<long> _pendingEventNotSelectUnits = new HashSet<long>();
+        private readonly List<LiveBuffEntry> _liveBuffScratchBuf = new List<LiveBuffEntry>(8);
+
+        private struct SnapshotArrowReadCacheEntry
+        {
+            public object CharRef;
+            public BoardGraph BoardRef;
+            public int LandId;
+            public int ArrowCount;
+            public int DirectionHash;
+            public int ResolvedArrowsHash;
+            public VisualArrowReadStatus ReadStatus;
+            public int FirstEffectInstanceId;
+        }
+
+        private readonly Dictionary<long, SnapshotArrowReadCacheEntry> _snapshotArrowReadsByMonster =
+            new Dictionary<long, SnapshotArrowReadCacheEntry>(16);
         private readonly Dictionary<long, (int LandId, long Seq, int SubIndex, int LayoutGen)> _latestLogicalLandByUnit =
             new Dictionary<long, (int, long, int, int)>();
         private readonly Dictionary<long, double> _lastWalkEventSecByUnit = new Dictionary<long, double>();
@@ -768,6 +791,7 @@ namespace MonsterPathPredictor.Runtime
             GameEvents.SkillUsed += OnSkillUsed;
             GameEvents.HeroAttrUpdated += OnHeroAttrUpdated;
             GameEvents.Move += OnGameMove;
+            GameEvents.RawAction += OnRawAction;
             _rpcHooks.ActionStarted += OnActionStartNotify;
             _rpcHooks.RoundStarted += OnRoundStartNotify;
             _rpcHooks.GameRoundChanged += OnGameRoundChangedNotify;
@@ -792,6 +816,8 @@ namespace MonsterPathPredictor.Runtime
             GameEvents.SkillUsed -= OnSkillUsed;
             GameEvents.HeroAttrUpdated -= OnHeroAttrUpdated;
             GameEvents.Move -= OnGameMove;
+            GameEvents.RawAction -= OnRawAction;
+            UnhookMinimapMove();
             _rpcHooks.ActionStarted -= OnActionStartNotify;
             _rpcHooks.RoundStarted -= OnRoundStartNotify;
             _rpcHooks.GameRoundChanged -= OnGameRoundChangedNotify;
@@ -943,11 +969,17 @@ namespace MonsterPathPredictor.Runtime
             _eventGoldOrderSeqByUnit.Clear();
             _eventCrimeOrderSeqByUnit.Clear();
             _eventNotSelectOrderSeqByUnit.Clear();
+            _pendingEventGoldUnits.Clear();
+            _pendingEventCrimeUnits.Clear();
+            _pendingEventNotSelectUnits.Clear();
+            _snapshotArrowReadsByMonster.Clear();
             _deferredBatchBuf.Clear();
             _preRetiredFlushedBundlesBuf.Clear();
             _preRetiredConsumedTilesBuf.Clear();
             _snapshottedConsumedTilesBuf.Clear();
             _closedUnitCutoffsThisDrain.Clear();
+            _drainCombatsForMarksBuf.Clear();
+            _markResolvedCombatsBuf.Clear();
             _latestLogicalLandByUnit.Clear();
             _lastWalkEventSecByUnit.Clear();
             _freshSpawnedMonsterIds.Clear();

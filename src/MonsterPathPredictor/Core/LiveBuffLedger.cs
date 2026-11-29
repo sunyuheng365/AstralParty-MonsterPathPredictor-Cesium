@@ -68,10 +68,12 @@ namespace MonsterPathPredictor.Core
         private bool _hasConfirmedState;
         private bool _hasCompleteInventory;
         private bool _wardenRevealedLatched;
+        private bool _awaitingLiveCatchup;
 
         public bool HasConfirmedState => _hasConfirmedState;
         public bool HasCompleteInventory => _hasCompleteInventory;
         public bool WardenRevealedLatched => _wardenRevealedLatched;
+        public bool IsAwaitingLiveCatchup => _awaitingLiveCatchup;
         public int Count => _byUniqueId.Count;
 
         public bool WasBuffExplicitlyRemoved(int buffId) => _explicitlyRemovedBuffIds.Contains(buffId);
@@ -84,6 +86,7 @@ namespace MonsterPathPredictor.Core
             _hasConfirmedState = false;
             _hasCompleteInventory = false;
             _wardenRevealedLatched = false;
+            _awaitingLiveCatchup = false;
         }
 
         public void ApplyFullReplace(IReadOnlyList<LiveBuffEntry> entries)
@@ -93,6 +96,7 @@ namespace MonsterPathPredictor.Core
             _explicitlyRemovedBuffIds.Clear();
             _hasConfirmedState = true;
             _hasCompleteInventory = true;
+            _awaitingLiveCatchup = false;
             if (entries == null) return;
             for (int i = 0; i < entries.Count; i++)
             {
@@ -111,6 +115,7 @@ namespace MonsterPathPredictor.Core
             _byUniqueId.Clear();
             _hasCompleteInventory = true;
             _hasConfirmedState = true;
+            _wardenRevealedLatched = false;
             if (baselineEntries != null)
             {
                 for (int i = 0; i < baselineEntries.Count; i++)
@@ -132,11 +137,97 @@ namespace MonsterPathPredictor.Core
             if (op == 0)
             {
                 ApplyFullReplace(entries);
+                _awaitingLiveCatchup = true;
                 return;
             }
             if (entries == null) return;
             _hasConfirmedState = true;
+            _awaitingLiveCatchup = true;
             ApplyIncrementalEntries(op, entries, recordPending: !_hasCompleteInventory);
+        }
+
+        /// <summary>
+        /// Reconciles a live presentation <c>BuffContainer._buffDict</c> read against the protocol-driven
+        /// ledger so a lagging presentation read (e.g. during <c>BuffContainer.UpdateBuff</c>'s VFX await)
+        /// never erases or resurrects a received protocol buff change.
+        /// </summary>
+        public void ReconcileLiveSnapshot(IReadOnlyList<LiveBuffEntry> liveEntries)
+        {
+            if (!_awaitingLiveCatchup)
+            {
+                ApplyFullReplace(liveEntries);
+                return;
+            }
+            if (!_hasCompleteInventory)
+            {
+                SeedBaselineIfIncomplete(liveEntries);
+            }
+            if (MatchesLiveSnapshot(liveEntries))
+            {
+                _awaitingLiveCatchup = false;
+            }
+        }
+
+        public bool MatchesLiveSnapshot(IReadOnlyList<LiveBuffEntry> liveEntries)
+        {
+            int liveCount = 0;
+            if (liveEntries != null)
+            {
+                for (int i = 0; i < liveEntries.Count; i++)
+                {
+                    if (liveEntries[i].BuffId > 0) liveCount++;
+                }
+            }
+            if (liveCount != _byUniqueId.Count) return false;
+            if (liveCount == 0) return true;
+
+            int unmatchedSyntheticCount = 0;
+            for (int i = 0; i < liveEntries.Count; i++)
+            {
+                var e = liveEntries[i];
+                if (e.BuffId <= 0) continue;
+                if (e.UniqueId != 0)
+                {
+                    if (!_byUniqueId.TryGetValue(e.UniqueId, out var cur) ||
+                        cur.BuffId != e.BuffId ||
+                        cur.Progress != e.Progress ||
+                        cur.SourceSkillId != e.SourceSkillId)
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    unmatchedSyntheticCount++;
+                }
+            }
+            if (unmatchedSyntheticCount == 0) return true;
+
+            // Rare fallback when a live entry has UniqueId == 0: verify exact multiset match for zero-UID entries.
+            var remaining = new List<LiveBuffEntry>(_byUniqueId.Count);
+            foreach (var kv in _byUniqueId)
+            {
+                if (kv.Key <= 0) remaining.Add(kv.Value);
+            }
+            if (remaining.Count != unmatchedSyntheticCount) return false;
+            for (int i = 0; i < liveEntries.Count; i++)
+            {
+                var e = liveEntries[i];
+                if (e.BuffId <= 0 || e.UniqueId != 0) continue;
+                bool matched = false;
+                for (int r = 0; r < remaining.Count; r++)
+                {
+                    var cur = remaining[r];
+                    if (cur.BuffId == e.BuffId && cur.Progress == e.Progress && cur.SourceSkillId == e.SourceSkillId)
+                    {
+                        remaining.RemoveAt(r);
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return false;
+            }
+            return remaining.Count == 0;
         }
 
         private void ApplyIncrementalEntries(int op, IReadOnlyList<LiveBuffEntry> entries, bool recordPending)
@@ -155,8 +246,16 @@ namespace MonsterPathPredictor.Core
                     if (recordPending && e.BuffId > 0) _explicitlyRemovedBuffIds.Add(e.BuffId);
                     RemoveEntry(e);
                 }
-                else if (op == 1 || op == 3)
+                else if (op == 1)
                 {
+                    if (e.BuffId > 0) _explicitlyRemovedBuffIds.Remove(e.BuffId);
+                    PutEntry(e);
+                }
+                else if (op == 3)
+                {
+                    // Shipped BuffContainer.ChangeBuff requires ContainsKey(UniqueId) before updating an entry.
+                    if (_hasCompleteInventory && e.UniqueId != 0 && !_byUniqueId.ContainsKey(e.UniqueId))
+                        continue;
                     if (e.BuffId > 0) _explicitlyRemovedBuffIds.Remove(e.BuffId);
                     PutEntry(e);
                 }

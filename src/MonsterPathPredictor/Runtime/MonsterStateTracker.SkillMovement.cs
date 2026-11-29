@@ -17,6 +17,10 @@ namespace MonsterPathPredictor.Runtime
 {
     internal sealed partial class MonsterStateTracker
     {
+        private static readonly FieldInfo ActionLogicMoveAttrDictField = typeof(ActionLogic).GetField(
+            "_MoveAttrDict",
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
         private bool TryReadActionLogicMoveAttrDict(out IDictionary<long, HeroSkillMoveEffectS2C> moveAttrDict)
         {
             moveAttrDict = null;
@@ -24,15 +28,11 @@ namespace MonsterPathPredictor.Runtime
             if (actionLogic == null) return false;
             try
             {
-                if (!_actionLogicMoveAttrDictResolved)
-                {
-                    _actionLogicMoveAttrDictResolved = true;
-                    _actionLogicMoveAttrDictField = actionLogic.GetType().GetField(
-                        "_MoveAttrDict",
-                        BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                }
-                if (_actionLogicMoveAttrDictField == null) return false;
-                moveAttrDict = _actionLogicMoveAttrDictField.GetValue(actionLogic) as IDictionary<long, HeroSkillMoveEffectS2C>;
+                FieldInfo field = (ActionLogicMoveAttrDictField != null && ActionLogicMoveAttrDictField.DeclaringType.IsInstanceOfType(actionLogic))
+                    ? ActionLogicMoveAttrDictField
+                    : actionLogic.GetType().GetField("_MoveAttrDict", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                if (field == null) return false;
+                moveAttrDict = field.GetValue(actionLogic) as IDictionary<long, HeroSkillMoveEffectS2C>;
                 return moveAttrDict != null;
             }
             catch

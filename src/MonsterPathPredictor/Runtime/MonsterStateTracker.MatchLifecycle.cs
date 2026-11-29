@@ -74,6 +74,10 @@ namespace MonsterPathPredictor.Runtime
             _eventGoldOrderSeqByUnit.Clear();
             _eventCrimeOrderSeqByUnit.Clear();
             _eventNotSelectOrderSeqByUnit.Clear();
+            _pendingEventGoldUnits.Clear();
+            _pendingEventCrimeUnits.Clear();
+            _pendingEventNotSelectUnits.Clear();
+            _snapshotArrowReadsByMonster.Clear();
             _preRetiredFlushedBundlesBuf.Clear();
             _preRetiredConsumedTilesBuf.Clear();
             _unitBuffLedgers.Clear();
@@ -174,6 +178,14 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
             // Discard pre-boundary buffered combat & steal records (including resetSeq==0 inferred reconnects!).
+            if (_markResolvedCombatsBuf.Count > 0)
+            {
+                for (int i = _markResolvedCombatsBuf.Count - 1; i >= 0; i--)
+                {
+                    if (resetSeq <= 0 || _markResolvedCombatsBuf[i].EventSeq <= resetSeq)
+                        _markResolvedCombatsBuf.RemoveAt(i);
+                }
+            }
             if (_pendingCombatByMonster.Count > 0)
             {
                 List<long> emptyCombatKeys = null;
@@ -325,6 +337,32 @@ namespace MonsterPathPredictor.Runtime
 
 
 
+        private void EnsureMinimapMoveHooked(BattleLogic battle)
+        {
+            Tools.Signal<long, int> sig = null;
+            try { sig = battle != null && battle.signal != null ? battle.signal.minimapMove : null; } catch { }
+            if (ReferenceEquals(sig, _hookedMinimapMoveSignal)) return;
+            UnhookMinimapMove();
+            if (sig == null) return;
+            if (_minimapMoveHandler == null) _minimapMoveHandler = OnUnitArrivedAtTile;
+            try
+            {
+                sig.AddListener(_minimapMoveHandler);
+                _hookedMinimapMoveSignal = sig;
+            }
+            catch { }
+        }
+
+        private void UnhookMinimapMove()
+        {
+            var sig = _hookedMinimapMoveSignal;
+            _hookedMinimapMoveSignal = null;
+            if (sig != null && _minimapMoveHandler != null)
+            {
+                try { sig.RemoveListener(_minimapMoveHandler); } catch { }
+            }
+        }
+
         public MatchSyncResult ObserveTurnBoundary(BattleLogic battle)
         {
             return ObserveTurnBoundary(battle, out _, out _);
@@ -335,6 +373,7 @@ namespace MonsterPathPredictor.Runtime
             sampleRejected = false;
             sampledRound = -1;
             _rpcHooks.EnsureHooked();
+            EnsureMinimapMoveHooked(battle);
             var matchSync = EnsureSameMatch();
             // Do NOT drain queues when match identity is temporarily Unavailable: otherwise positively
             // stamped incoming-room events can be discarded before ResetForNewMatch adopts them!
@@ -530,6 +569,9 @@ namespace MonsterPathPredictor.Runtime
             _eventGoldOrderSeqByUnit.Remove(unitId);
             _eventCrimeOrderSeqByUnit.Remove(unitId);
             _eventNotSelectOrderSeqByUnit.Remove(unitId);
+            _pendingEventGoldUnits.Remove(unitId);
+            _pendingEventCrimeUnits.Remove(unitId);
+            _pendingEventNotSelectUnits.Remove(unitId);
             _latestLogicalLandByUnit.Remove(unitId);
             _pendingLogicalRelocByUnit.Remove(unitId);
             _observedWalkSinceSnapshotIds.Remove(unitId);
@@ -697,11 +739,17 @@ namespace MonsterPathPredictor.Runtime
             _eventGoldOrderSeqByUnit.Clear();
             _eventCrimeOrderSeqByUnit.Clear();
             _eventNotSelectOrderSeqByUnit.Clear();
+            _pendingEventGoldUnits.Clear();
+            _pendingEventCrimeUnits.Clear();
+            _pendingEventNotSelectUnits.Clear();
+            _snapshotArrowReadsByMonster.Clear();
             _deferredBatchBuf.Clear();
             _preRetiredFlushedBundlesBuf.Clear();
             _preRetiredConsumedTilesBuf.Clear();
             _snapshottedConsumedTilesBuf.Clear();
             _closedUnitCutoffsThisDrain.Clear();
+            _drainCombatsForMarksBuf.Clear();
+            _markResolvedCombatsBuf.Clear();
             _latestLogicalLandByUnit.Clear();
             _lastWalkEventSecByUnit.Clear();
             _freshSpawnedMonsterIds.Clear();
@@ -784,6 +832,17 @@ namespace MonsterPathPredictor.Runtime
                     if (w != null && IsIncomingMatchRecord(w.MatchRoomId, w.MatchStartTime, w.MatchGeneration))
                     {
                         w.MatchGeneration = newMatchGen;
+                        w.DuringPendingTransition = false;
+                        if (w.ConsumedStampsByLand.Count > 0)
+                        {
+                            var landKeys = new List<int>(w.ConsumedStampsByLand.Keys);
+                            for (int ki = 0; ki < landKeys.Count; ki++)
+                            {
+                                var st = w.ConsumedStampsByLand[landKeys[ki]];
+                                st.DuringPendingTransition = false;
+                                w.ConsumedStampsByLand[landKeys[ki]] = st;
+                            }
+                        }
                     }
                     else
                     {
@@ -888,6 +947,7 @@ namespace MonsterPathPredictor.Runtime
                     {
                         sm.MatchGeneration = newMatchGen;
                         sm.LayoutGeneration = newLayoutGen;
+                        sm.DuringPendingTransition = false;
                         if (_skillMoveQueue.Count >= MaxQueuedEvents) _skillMoveQueue.Dequeue();
                         _skillMoveQueue.Enqueue(sm);
                     }

@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $tmp = New-E2ETempDir -Prefix 'e2e05'
-$distZip = Join-Path $Ctx.RepoRoot 'dist\MonsterPathPredictor-1.0.0.zip'
+$distZip = Join-Path $Ctx.RepoRoot (Join-Path 'dist' $Ctx.DistZipName)
 $zipBackup = Join-Path $tmp 'backup-dist.zip'
 $hadDistZip = Test-Path -LiteralPath $distZip -PathType Leaf
 if ($hadDistZip) { Copy-Item -LiteralPath $distZip -Destination $zipBackup -Force }

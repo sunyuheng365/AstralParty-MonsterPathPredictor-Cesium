@@ -5,7 +5,7 @@ Set-StrictMode -Version Latest
 
 $tmp = New-E2ETempDir -Prefix 'e2e09'
 $distDir = Join-Path $Ctx.RepoRoot 'dist'
-$distZip = Join-Path $distDir 'MonsterPathPredictor-1.0.0.zip'
+$distZip = Join-Path $distDir $Ctx.DistZipName
 $zipBackup = Join-Path $tmp 'backup-dist.zip'
 $hadDistZip = Test-Path -LiteralPath $distZip -PathType Leaf
 if ($hadDistZip) { Copy-Item -LiteralPath $distZip -Destination $zipBackup -Force }
@@ -73,7 +73,7 @@ try {
     Copy-Item -LiteralPath $Ctx.PackageScript -Destination (Join-Path $sbRoot 'scripts\package.ps1') -Force
     Copy-Item -LiteralPath (Join-Path $Ctx.RepoRoot 'src\MonsterPathPredictor\MonsterPathPredictor.json') -Destination (Join-Path $sbRoot 'src\MonsterPathPredictor\MonsterPathPredictor.json') -Force
 
-    $sbZip = Join-Path $sbRoot 'dist\MonsterPathPredictor-1.0.0.zip'
+    $sbZip = Join-Path $sbRoot (Join-Path 'dist' $Ctx.DistZipName)
     [System.IO.File]::WriteAllText($sbZip, 'SENTINEL-EXISTING-PACKAGE-ARCHIVE-DO-NOT-CLOBBER', [System.Text.UTF8Encoding]::new($false))
     $sbHashBefore = Get-FileSha256 $sbZip
 

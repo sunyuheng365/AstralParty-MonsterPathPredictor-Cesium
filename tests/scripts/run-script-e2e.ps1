@@ -17,8 +17,12 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $ScriptDir)
 Assert-True (-not [string]::IsNullOrWhiteSpace($CacheSourceDir)) "Specify -CacheSourceDir (or set MPP_CACHE_DIR) pointing to an offline replay cache directory"
 Assert-True (-not [string]::IsNullOrWhiteSpace($MapsSourceDir)) "Specify -MapsSourceDir (or set MPP_MAPS_DIR) pointing to the map JSON directory"
 
+$manifest = Get-Content -LiteralPath (Join-Path $RepoRoot 'src\MonsterPathPredictor\MonsterPathPredictor.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $Context = [pscustomobject]@{
     RepoRoot       = $RepoRoot
+    ModId          = [string]$manifest.id
+    ModVersion     = [string]$manifest.version
+    DistZipName    = "$($manifest.id)-$($manifest.version).zip"
     CertifyScript  = Join-Path $RepoRoot 'scripts\certify-replays.ps1'
     PackageScript  = Join-Path $RepoRoot 'scripts\package.ps1'
     ProtocolDir    = Join-Path $RepoRoot 'refs'

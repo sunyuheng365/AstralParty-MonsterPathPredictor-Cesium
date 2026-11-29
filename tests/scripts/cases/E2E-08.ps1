@@ -8,7 +8,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $tmp = New-E2ETempDir -Prefix 'e2e08'
 $distDir = Join-Path $Ctx.RepoRoot 'dist'
-$distZip = Join-Path $distDir 'MonsterPathPredictor-1.0.0.zip'
+$distZip = Join-Path $distDir $Ctx.DistZipName
 $zipBackup = Join-Path $tmp 'backup-dist.zip'
 $hadDistZip = Test-Path -LiteralPath $distZip -PathType Leaf
 if ($hadDistZip) { Copy-Item -LiteralPath $distZip -Destination $zipBackup -Force }
@@ -17,7 +17,7 @@ try {
     $res = Invoke-PsScriptFile -ScriptPath $Ctx.PackageScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @('-Configuration', 'Release')
     Assert-Equal 0 $res.ExitCode "E2E-08 package.ps1 should exit 0. Output:`n$($res.Combined)"
     Assert-Contains $res.StdOut '=== Running unit tests ===' "E2E-08 package.ps1 ran unit tests"
-    Assert-Contains $res.StdOut '=== Building MonsterPathPredictor v1.0.0 (Release) ===' "E2E-08 package.ps1 built Release mod"
+    Assert-Contains $res.StdOut "=== Building $($Ctx.ModId) v$($Ctx.ModVersion) (Release) ===" "E2E-08 package.ps1 built Release mod"
     Assert-Contains $res.StdOut '=== Package created ===' "E2E-08 package.ps1 banner"
     Assert-True (Test-Path -LiteralPath $distZip -PathType Leaf) "E2E-08 dist ZIP missing"
     Assert-NoMatchingFiles -Directory $distDir -Patterns @('stage-*', '*.tmp', '*.bak') -Message "E2E-08 no staging/temp leftovers in dist"
@@ -61,8 +61,8 @@ try {
     Assert-Equal (Get-FileSha256 (Join-Path $binDir 'config.json')) (Get-FileSha256 $extConfig) "Packaged config.json SHA-256 matches build output"
 
     $manifestObj = [System.IO.File]::ReadAllText($extManifest, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-    Assert-Equal 'MonsterPathPredictor' $manifestObj.id "Manifest id"
-    Assert-Equal '1.0.0' $manifestObj.version "Manifest version"
+    Assert-Equal $Ctx.ModId $manifestObj.id "Manifest id"
+    Assert-Equal $Ctx.ModVersion $manifestObj.version "Manifest version"
     $configObj = [System.IO.File]::ReadAllText($extConfig, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
     Assert-True ($null -ne $configObj) "config.json parses as valid JSON"
 

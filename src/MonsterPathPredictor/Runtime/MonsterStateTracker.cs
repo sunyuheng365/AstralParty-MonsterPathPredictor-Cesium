@@ -195,6 +195,9 @@ namespace MonsterPathPredictor.Runtime
             public long BoundaryBossOrderSeq;
             public double TimestampSec;
             public bool ObservedOnBoard;
+            public bool Retired;
+            public WeakReference BoundHeroRef;
+            public bool HasBoundHeroRef;
         }
 
         private struct LethalIncarnationRecord
@@ -2575,6 +2578,10 @@ namespace MonsterPathPredictor.Runtime
                 }
                 return;
             }
+            if (_pendingMapLayoutTransition && msg.NewIndex == _pendingTargetMapIndex)
+            {
+                return;
+            }
             _pendingTargetMapIndex = msg.NewIndex;
             Interlocked.Increment(ref _mapIndexTransitionVersion);
             _pendingMapLayoutTransition = true;
@@ -3238,25 +3245,38 @@ namespace MonsterPathPredictor.Runtime
                                prev.UniqueNum == pe.SpawnUniqueNum &&
                                AreIntArraysEqual(prev.FrontNodeIds, pe.SpawnFrontNodeIds);
             if (!samePayload) return false;
-            if (!_memories.TryGetValue(pe.UnitId, out var existingMem))
-            {
-                return !prev.ObservedOnBoard;
-            }
+            bool hasMem = _memories.TryGetValue(pe.UnitId, out var existingMem);
+            object boundHeroRef = (hasMem && existingMem.LastHeroRef != null)
+                ? existingMem.LastHeroRef
+                : (prev.HasBoundHeroRef && prev.BoundHeroRef != null ? prev.BoundHeroRef.Target : null);
             // Use authoritative Hero reference identity (NEVER post-spawn movement or HP changes!)
-            // so a redelivered spawn after the unit moved does not falsely retire it, while a replaced
-            // Hero object is always recognized as a distinct replacement incarnation!
-            if (existingMem.LastHeroRef != null)
+            // so a redelivered spawn after movement or retirement does not falsely reopen/retire it,
+            // while a genuinely replaced Hero object is recognized as a new incarnation!
+            if (boundHeroRef != null)
             {
                 try
                 {
                     var pd = Players.Get(pe.UnitId);
                     object liveHeroRef = pd != null && pd.player != null ? pd.player.Hero : null;
-                    if (liveHeroRef != null && !ReferenceEquals(liveHeroRef, existingMem.LastHeroRef))
+                    if (liveHeroRef != null && !ReferenceEquals(liveHeroRef, boundHeroRef))
                         return false;
                 }
                 catch { }
             }
+            if (prev.Retired)
+            {
+                return true;
+            }
+            if (!hasMem)
+            {
+                return !prev.ObservedOnBoard;
+            }
             return true;
+        }
+
+        private bool IsRetiredSpawnFingerprint(long unitId)
+        {
+            return unitId > 0 && _lastExplicitSpawnByUnit.TryGetValue(unitId, out var fp) && fp.Retired;
         }
 
         private void ResetOccurrenceScopedStateOnFullSnapshot(
@@ -3543,7 +3563,7 @@ namespace MonsterPathPredictor.Runtime
                     _incarnationGate.RecordIncarnationClosed(pe.UnitId, disCutoff);
                     _presenceLedger.MarkDisappeared(pe.UnitId);
                     _retiredLethalMonsterByUnit.Remove(pe.UnitId);
-                    ClearUnitIncarnationState(pe.UnitId);
+                    ClearUnitIncarnationState(pe.UnitId, preserveRetiredSpawnFingerprint: true);
                     if (_memories.ContainsKey(pe.UnitId) || _rosterAliveMonsterIds.Contains(pe.UnitId))
                     {
                         RetireMonster(pe.UnitId, nowSec, preserveReconnectBaselineForSpawn: false, retirementCutoffSeq: disCutoff);
@@ -3557,7 +3577,8 @@ namespace MonsterPathPredictor.Runtime
                         // Strictly idempotent duplicate delivery: preserve current incarnation AND preserve ALL
                         // subsequent lifecycle mutations (lethal retirement, Warden retirement, visibility)!
                         _duplicateSpawnSeqsThisDrain.Add(pe.Seq);
-                        if (!_retiredLethalMonsterByUnit.ContainsKey(pe.UnitId) &&
+                        if (!IsRetiredSpawnFingerprint(pe.UnitId) &&
+                            !_retiredLethalMonsterByUnit.ContainsKey(pe.UnitId) &&
                             !_retiredZeroHpWardenIds.Contains(pe.UnitId) &&
                             !_retiredMonsterSec.ContainsKey(pe.UnitId) &&
                             !_presenceLedger.IsMarkedDisappeared(pe.UnitId))
@@ -3687,14 +3708,43 @@ namespace MonsterPathPredictor.Runtime
             int curLayoutGen = Volatile.Read(ref _layoutGeneration);
             int curSnapshotGen = _rosterSnapshotGeneration;
             var flushedBundles = ApplyDrainedWalkRelocationAndSkillMoveEvents(curLayoutGen, curSnapshotGen, nowSec);
-            ApplyDrainedAttrEvents();
+            bool anyFlushed = false;
             if (flushedBundles != null && flushedBundles.Count > 0)
             {
-                IngestFlushedSkillMoveBundles(flushedBundles, curLayoutGen);
+                anyFlushed = IngestFlushedSkillMoveBundlesIntoQueues(flushedBundles, curLayoutGen);
+                if (anyFlushed)
+                {
+                    // Pull flushed presence/attr/relocation records before reducing attributes so flushed effects
+                    // merge with ordinary attributes in exact superseding OrderSeq order instead of overwriting newer attrs!
+                    lock (_eventOrderLock)
+                    {
+                        if (_presenceEventQueue.Count > 0)
+                        {
+                            for (int i = 0; i < _presenceEventQueue.Count; i++) _drainPresenceBuf.Add(_presenceEventQueue[i]);
+                            _presenceEventQueue.Clear();
+                            _presenceCompactionThreshold = MaxQueuedEvents;
+                        }
+                        while (_liveAttrQueue.Count > 0) _drainAttrsBuf.Add(_liveAttrQueue.Dequeue());
+                        while (_relocationQueue.Count > 0) _drainRelocsBuf.Add(_relocationQueue.Dequeue());
+                    }
+                    if (_drainPresenceBuf.Count > 0)
+                    {
+                        ApplyDrainedTurnsAndPresenceMerged(nowSec);
+                    }
+                    if (_drainRelocsBuf.Count > 0)
+                    {
+                        ApplyDrainedWalkRelocationAndSkillMoveEvents(curLayoutGen, _rosterSnapshotGeneration, nowSec);
+                    }
+                }
+            }
+            ApplyDrainedAttrEvents();
+            if (anyFlushed)
+            {
+                DrainPlaceQueue();
             }
         }
 
-        private List<SkillMoveBundle<List<UpdateHeroAttrS2C>>> ApplyDrainedWalkRelocationAndSkillMoveEvents(
+        private List<(SkillMoveBundle<List<UpdateHeroAttrS2C>> Bundle, long FlushOrderSeq)> ApplyDrainedWalkRelocationAndSkillMoveEvents(
             int curLayoutGen,
             int curSnapshotGen,
             double nowSec)
@@ -3731,12 +3781,14 @@ namespace MonsterPathPredictor.Runtime
                 // compacted and uncompacted drains: accept only the relocation paired with the active spawn seq!
                 if (rel.IsSpawn &&
                     (!_lastExplicitSpawnByUnit.TryGetValue(rel.UnitId, out var activeSpawnFp) ||
+                     activeSpawnFp.Retired ||
                      activeSpawnFp.Seq != rel.SpawnPayloadHash))
                 {
                     continue;
                 }
                 if (_incarnationGate.IsSupersededByClosure(rel.UnitId, rel.Seq)) continue;
                 if (_lastFullSnapshotResetSeq > 0 && rel.Seq <= _lastFullSnapshotResetSeq) continue;
+                if (rel.DuringPendingTransition && IsCanceledMapTransitionVersion(rel.MapTransitionVersion)) continue;
                 // Hold transition-period relocations arriving after 1086 until the replacement board is captured!
                 if (_pendingMapLayoutTransition && rel.MapTransitionVersion > _ackedMapIndexTransitionVersion)
                 {
@@ -3778,8 +3830,9 @@ namespace MonsterPathPredictor.Runtime
                         ParkOtherMatchRecord(_parkedOtherMatchSkillMoves, sm);
                     continue;
                 }
-                if (sm.MoverId <= 0 || sm.LayoutGeneration != curLayoutGen || sm.EntriesByLand == null || sm.EntriesByLand.Count == 0) continue;
-                if (_incarnationGate.IsSupersededByClosure(sm.MoverId, sm.EventSeq)) continue;
+                bool hasEntries = sm.EntriesByLand != null && sm.EntriesByLand.Count > 0;
+                if (sm.LayoutGeneration != curLayoutGen || (!hasEntries && !sm.HasNonEmptyEffectMap)) continue;
+                if (sm.MoverId > 0 && _incarnationGate.IsSupersededByClosure(sm.MoverId, sm.EventSeq)) continue;
                 if (_lastFullSnapshotResetSeq > 0 && sm.EventSeq <= _lastFullSnapshotResetSeq) continue;
                 _drainSkillMovesBuf[validSkillMoveCount++] = sm;
             }
@@ -3798,8 +3851,9 @@ namespace MonsterPathPredictor.Runtime
             if (_drainSkillMovesBuf.Count > 1) _drainSkillMovesBuf.Sort((a, b) => a.EventSeq.CompareTo(b.EventSeq));
 
             // 3-way Seq-ordered merge of Walk, Relocation, and 1096 SkillMove bundles so 1096 arrival vs
-            // Move.End and superseding 1096 flush ALWAYS execute in exact client receipt order!
-            List<SkillMoveBundle<List<UpdateHeroAttrS2C>>> flushedBundles = null;
+            // Move.End and superseding global 1096 flush ALWAYS execute in exact client receipt order!
+            List<(SkillMoveBundle<List<UpdateHeroAttrS2C>> Bundle, long FlushOrderSeq)> flushedBundles = null;
+            List<SkillMoveBundle<List<UpdateHeroAttrS2C>>> flushedThisEvent = null;
             int wi = 0, ri = 0, si = 0;
             while (wi < _drainWalksBuf.Count || ri < _drainRelocsBuf.Count || si < _drainSkillMovesBuf.Count)
             {
@@ -3810,35 +3864,51 @@ namespace MonsterPathPredictor.Runtime
                 if (nextS <= nextW && nextS <= nextR)
                 {
                     var sm = _drainSkillMovesBuf[si++];
-                    int moverSpawnSeq = _memories.TryGetValue(sm.MoverId, out var moverMem) ? moverMem.SpawnSequence : 0;
-                    var bundle = new SkillMoveBundle<List<UpdateHeroAttrS2C>>
+                    SkillMoveBundle<List<UpdateHeroAttrS2C>> bundle = null;
+                    if (sm.MoverId > 0 && sm.EntriesByLand != null && sm.EntriesByLand.Count > 0)
                     {
-                        BundleSeq = sm.EventSeq,
-                        MoverId = sm.MoverId,
-                        MoverSpawnSequence = moverSpawnSeq,
-                        LayoutGeneration = sm.LayoutGeneration,
-                        MatchRoomId = sm.MatchRoomId,
-                        MatchStartTime = sm.MatchStartTime,
-                        MatchGeneration = sm.MatchGeneration,
-                        RawMsgRef = sm.RawMsgRef
-                    };
-                    for (int ei = 0; ei < sm.EntriesByLand.Count; ei++)
-                    {
-                        var pair = sm.EntriesByLand[ei];
-                        if (pair.LandId >= 0 && pair.Attrs != null && pair.Attrs.Count > 0)
+                        int moverSpawnSeq = _memories.TryGetValue(sm.MoverId, out var moverMem) ? moverMem.SpawnSequence : 0;
+                        var candidate = new SkillMoveBundle<List<UpdateHeroAttrS2C>>
                         {
-                            bundle.RemainingByLandId[pair.LandId] = pair.Attrs;
+                            BundleSeq = sm.EventSeq,
+                            MoverId = sm.MoverId,
+                            MoverSpawnSequence = moverSpawnSeq,
+                            LayoutGeneration = sm.LayoutGeneration,
+                            MatchRoomId = sm.MatchRoomId,
+                            MatchStartTime = sm.MatchStartTime,
+                            MatchGeneration = sm.MatchGeneration,
+                            RawMsgRef = sm.RawMsgRef
+                        };
+                        for (int ei = 0; ei < sm.EntriesByLand.Count; ei++)
+                        {
+                            var pair = sm.EntriesByLand[ei];
+                            if (pair.LandId >= 0 && pair.Attrs != null && pair.Attrs.Count > 0)
+                            {
+                                candidate.RemainingByLandId[pair.LandId] = pair.Attrs;
+                            }
+                        }
+                        if (candidate.RemainingByLandId.Count > 0)
+                        {
+                            bundle = candidate;
                         }
                     }
-                    if (bundle.RemainingByLandId.Count > 0)
+                    if (bundle != null || sm.HasNonEmptyEffectMap)
                     {
-                        _skillMoveBundles.InstallBundle(bundle, out var supersededPrev);
-                        if (supersededPrev != null)
+                        if (flushedThisEvent == null) flushedThisEvent = new List<SkillMoveBundle<List<UpdateHeroAttrS2C>>>(2);
+                        else flushedThisEvent.Clear();
+                        _skillMoveBundles.InstallBundleGlobal(bundle, flushedThisEvent);
+                        if (flushedThisEvent.Count > 0)
                         {
-                            if (flushedBundles == null) flushedBundles = new List<SkillMoveBundle<List<UpdateHeroAttrS2C>>>(2);
-                            flushedBundles.Add(supersededPrev);
+                            if (flushedBundles == null) flushedBundles = new List<(SkillMoveBundle<List<UpdateHeroAttrS2C>>, long)>(flushedThisEvent.Count);
+                            for (int fi = 0; fi < flushedThisEvent.Count; fi++)
+                            {
+                                flushedBundles.Add((flushedThisEvent[fi], sm.EventSeq));
+                            }
                         }
-                        _appliedStateRevision++;
+                        if (bundle != null || flushedThisEvent.Count > 0)
+                        {
+                            _appliedStateRevision++;
+                        }
                     }
                 }
                 else if (nextW <= nextR)
@@ -3948,6 +4018,24 @@ namespace MonsterPathPredictor.Runtime
 
         private void ApplyDrainedAttrEvents()
         {
+            if (_drainAttrsBuf.Count > 1)
+            {
+                // Preserve relative arrival order on equal OrderSeq via insertion sort (small per-frame queue).
+                for (int i = 1; i < _drainAttrsBuf.Count; i++)
+                {
+                    var key = _drainAttrsBuf[i];
+                    long keyOrder = key.OrderSeq > 0 ? key.OrderSeq : key.Seq;
+                    int j = i - 1;
+                    while (j >= 0)
+                    {
+                        long curOrder = _drainAttrsBuf[j].OrderSeq > 0 ? _drainAttrsBuf[j].OrderSeq : _drainAttrsBuf[j].Seq;
+                        if (curOrder <= keyOrder) break;
+                        _drainAttrsBuf[j + 1] = _drainAttrsBuf[j];
+                        j--;
+                    }
+                    _drainAttrsBuf[j + 1] = key;
+                }
+            }
             for (int i = 0; i < _drainAttrsBuf.Count; i++)
             {
                 var la = _drainAttrsBuf[i];
@@ -4099,6 +4187,7 @@ namespace MonsterPathPredictor.Runtime
             out long boundaryBossOrderSeq)
         {
             bool hasPostSnapshotSpawn = _lastExplicitSpawnByUnit.TryGetValue(unitId, out var spFp) &&
+                                        !spFp.Retired &&
                                         spFp.Seq > _lastFullSnapshotResetSeq;
             if (hasPostSnapshotSpawn && (isSpawnReplaced || !isSnapshotReplaced))
             {
@@ -4182,7 +4271,8 @@ namespace MonsterPathPredictor.Runtime
         private bool IngestSkillMoveBundleAttrs(
             SkillMoveBundle<List<UpdateHeroAttrS2C>> b,
             List<UpdateHeroAttrS2C> attrs,
-            long cutoffSeq)
+            long cutoffSeq,
+            long overrideOrderSeq = 0)
         {
             if (b == null || attrs == null || attrs.Count == 0) return false;
             bool any = false;
@@ -4195,34 +4285,32 @@ namespace MonsterPathPredictor.Runtime
                     allowThiefSteal: false,
                     overrideEventSeq: b.BundleSeq,
                     fromDeferredEffect: true,
-                    overrideBaselineCutoffSeq: cutoffSeq);
+                    overrideBaselineCutoffSeq: cutoffSeq,
+                    overrideOrderSeq: overrideOrderSeq);
                 any = true;
             }
             return any;
         }
 
-        private void IngestFlushedSkillMoveBundles(
-            List<SkillMoveBundle<List<UpdateHeroAttrS2C>>> flushedBundles,
+        private bool IngestFlushedSkillMoveBundlesIntoQueues(
+            List<(SkillMoveBundle<List<UpdateHeroAttrS2C>> Bundle, long FlushOrderSeq)> flushedBundles,
             int curLayoutGen)
         {
-            if (flushedBundles == null || flushedBundles.Count == 0) return;
+            if (flushedBundles == null || flushedBundles.Count == 0) return false;
             bool anyIngested = false;
             for (int bi = 0; bi < flushedBundles.Count; bi++)
             {
-                var b = flushedBundles[bi];
+                var b = flushedBundles[bi].Bundle;
+                long flushOrderSeq = flushedBundles[bi].FlushOrderSeq;
                 if (!IsSkillMoveBundleValid(b, curLayoutGen)) continue;
                 long cutoffSeq = b.LastConfirmedUnappliedSeq > 0 ? b.LastConfirmedUnappliedSeq + 1 : b.BundleSeq;
                 foreach (var kv in b.RemainingByLandId)
                 {
-                    if (IngestSkillMoveBundleAttrs(b, kv.Value, cutoffSeq)) anyIngested = true;
+                    if (IngestSkillMoveBundleAttrs(b, kv.Value, cutoffSeq, flushOrderSeq)) anyIngested = true;
                 }
                 b.RemainingByLandId.Clear();
             }
-            if (anyIngested)
-            {
-                DrainLiveAttrAndRelocationQueues();
-                DrainPlaceQueue();
-            }
+            return anyIngested;
         }
 
         private bool SyncDeferredSkillMoveBundlesWithClient(
@@ -4255,6 +4343,7 @@ namespace MonsterPathPredictor.Runtime
                         liveMsg != null &&
                         ReferenceEquals(liveMsg, b.RawMsgRef))
                     {
+                        b.ObservedInstalledInClient = true;
                         List<int> triggeredKeys = null;
                         foreach (int landKey in b.RemainingByLandId.Keys)
                         {
@@ -4275,10 +4364,12 @@ namespace MonsterPathPredictor.Runtime
                             }
                         }
                     }
-                    else
+                    else if (b.ObservedInstalledInClient ||
+                             (b.MoveEndRpcReceived && !IsUnitVisuallyMoving(b.MoverId)))
                     {
-                        // Client removed or replaced this bundle in _MoveAttrDict (Character.StopMove ->
-                        // HandleOtherMoveSkillAttr or newer 1096 flush): apply ALL remaining entries once!
+                        // Flush ONLY after we positively saw the client install b.RawMsgRef in _MoveAttrDict
+                        // (and it was subsequently removed), or on independent completion evidence (MoveEnd + stopped),
+                        // so a poll while the original 1096 callback awaits an older flush never fires effects early!
                         if (_skillMoveBundles.TryRemoveBundle(b.MoverId, out var removed))
                         {
                             foreach (var kv in removed.RemainingByLandId)
@@ -5415,7 +5506,8 @@ namespace MonsterPathPredictor.Runtime
                 {
                     mem.LastObservedSnapshotGen = curSnapshotGen;
                     GetReplacementBoundary(mid, heroRefReplacedThisSample, spawnRefReplacedThisSample, acceptedRound, turnSeq, out _, out int lfBoundaryTurn, out _);
-                    if (!anyRefReplacedThisSample && !_hasSnapshotBoundary && !_lastExplicitSpawnByUnit.ContainsKey(mid))
+                    if (!anyRefReplacedThisSample && !_hasSnapshotBoundary &&
+                        (!_lastExplicitSpawnByUnit.TryGetValue(mid, out var lfSpFp) || lfSpFp.Retired))
                         lfBoundaryTurn = turnSeq;
                     mem.LaunchFightGuard.SeedFromFreshSnapshot(curSnapshotGen, lfBoundaryTurn, SafeIsLaunchFight(pd), curActorId == mid && lfBoundaryTurn == turnSeq);
                 }
@@ -5430,10 +5522,22 @@ namespace MonsterPathPredictor.Runtime
                 var chForFacing = pd.CharacterInst;
                 bool hasLiveChar = UnityObject.IsAlive(chForFacing);
                 bool visualConfirmed = landFromVisual && hasLiveChar;
-                if (onBoard && _lastExplicitSpawnByUnit.TryGetValue(mid, out var spFp) && !spFp.ObservedOnBoard)
+                if (onBoard && _lastExplicitSpawnByUnit.TryGetValue(mid, out var spFp) && !spFp.Retired)
                 {
-                    spFp.ObservedOnBoard = true;
-                    _lastExplicitSpawnByUnit[mid] = spFp;
+                    bool fpChanged = false;
+                    if (!spFp.ObservedOnBoard)
+                    {
+                        spFp.ObservedOnBoard = true;
+                        fpChanged = true;
+                    }
+                    if (!awaitingHeroReplacement && curHeroRef != null &&
+                        (!spFp.HasBoundHeroRef || spFp.BoundHeroRef == null || !ReferenceEquals(spFp.BoundHeroRef.Target, curHeroRef)))
+                    {
+                        spFp.BoundHeroRef = new WeakReference(curHeroRef);
+                        spFp.HasBoundHeroRef = true;
+                        fpChanged = true;
+                    }
+                    if (fpChanged) _lastExplicitSpawnByUnit[mid] = spFp;
                 }
                 // Visibility is recorded strictly through EvaluateMonsterPresence (gated on !awaitingReplacement
                 // and keyed to (HeroRef, CharRef, SnapshotGen)) so an outgoing visible Hero can never leak visibility!
@@ -5555,6 +5659,7 @@ namespace MonsterPathPredictor.Runtime
                     }
                     if ((knownUpdateLandExplicitForTile == null || knownUpdateLandExplicitForTile.Length == 0) &&
                         _lastExplicitSpawnByUnit.TryGetValue(mid, out var initSpFp) &&
+                        !initSpFp.Retired &&
                         initSpFp.NodeId == landId &&
                         initSpFp.FrontNodeIds != null &&
                         initSpFp.FrontNodeIds.Length > 0)
@@ -5663,6 +5768,7 @@ namespace MonsterPathPredictor.Runtime
                         // Retain the 1018 spawn packet's destination and fronts if RoomPlayer.FrontIds lags or is empty!
                         if ((rawProtoFront.Length == 0 || serverNodeId != landId) &&
                             _lastExplicitSpawnByUnit.TryGetValue(mid, out var spawnProtoFp) &&
+                            !spawnProtoFp.Retired &&
                             spawnProtoFp.NodeId == landId &&
                             spawnProtoFp.FrontNodeIds != null &&
                             spawnProtoFp.FrontNodeIds.Length > 0)
@@ -6086,7 +6192,9 @@ namespace MonsterPathPredictor.Runtime
 
                 // Evaluate nearest marked target UNCONDITIONALLY at each actual turn start (even if an older
                 // BossTargetId was retained!) so a closer marked target replaces the old lock (1795616950353775).
+                // Gate on !awaitingHeroReplacement so outgoing pre-1003 state never blocks delayed replacement seeding!
                 if (usesBossTarget &&
+                    !awaitingHeroReplacement &&
                     onBoard &&
                     curActorId == mid &&
                     mem.BossLock.LastEvaluatedTurnSequence != turnSeq &&
@@ -6223,11 +6331,12 @@ namespace MonsterPathPredictor.Runtime
                                               (isThief && mem.StolenTurnSequence == turnSeq));
                 bool hasStartedMovingThisTurn = (curActorId == mid) &&
                                                 (_activeActorSteppedThisTurn || mem.JustFoughtOnFork || launchedFightThisTurn);
-                bool bossLockInferenceReady = (curActorId != mid) ||
-                                              (playersAuthoritative &&
-                                               playerPositionsReady &&
-                                               _activeActorStartLandId >= 0 &&
-                                               board.Contains(_activeActorStartLandId));
+                bool bossLockInferenceReady = !awaitingHeroReplacement &&
+                                              ((curActorId != mid) ||
+                                               (playersAuthoritative &&
+                                                playerPositionsReady &&
+                                                _activeActorStartLandId >= 0 &&
+                                                board.Contains(_activeActorStartLandId)));
 
                 bool isTaunted = TryReadTauntTarget(pd, mid, heroIdToPlayerId, out long tauntTargetId);
                 bool requiresCrimeTarget = IsCrimeRestrictedMonster(pd, mid, mem, heroId, anyPlayerHasTrueCulprit);
@@ -6249,7 +6358,7 @@ namespace MonsterPathPredictor.Runtime
                 mem.LastHp = hp;
                 mem.LastMaxHp = maxHp;
                 mem.LastHasHp = hasHp;
-                if (hasHp && (hp > 0 || maxHp > 0))
+                if (!awaitingHeroReplacement && hasHp && (hp > 0 || maxHp > 0))
                 {
                     _observedHpBaselineByUnit[mid] = (hp, maxHp, hpBaselineObservedSeq);
                 }
@@ -6938,7 +7047,7 @@ namespace MonsterPathPredictor.Runtime
             return true;
         }
 
-        private void ClearUnitIncarnationState(long unitId)
+        private void ClearUnitIncarnationState(long unitId, bool preserveRetiredSpawnFingerprint = false)
         {
             if (unitId <= 0) return;
             _pendingPlaceByMonster.Remove(unitId);
@@ -6966,7 +7075,25 @@ namespace MonsterPathPredictor.Runtime
             _observedVisibleMonsters.Remove(unitId);
             _observedHpBaselineByUnit.Remove(unitId);
             _confirmedLethalHeroByUnit.Remove(unitId);
-            _lastExplicitSpawnByUnit.Remove(unitId);
+            if (preserveRetiredSpawnFingerprint)
+            {
+                if (_lastExplicitSpawnByUnit.TryGetValue(unitId, out var retiredFp))
+                {
+                    retiredFp.Retired = true;
+                    if (!retiredFp.HasBoundHeroRef &&
+                        _memories.TryGetValue(unitId, out var retMem) &&
+                        retMem.LastHeroRef != null)
+                    {
+                        retiredFp.BoundHeroRef = new WeakReference(retMem.LastHeroRef);
+                        retiredFp.HasBoundHeroRef = true;
+                    }
+                    _lastExplicitSpawnByUnit[unitId] = retiredFp;
+                }
+            }
+            else
+            {
+                _lastExplicitSpawnByUnit.Remove(unitId);
+            }
             _skillMoveBundles.ClearForMover(unitId);
             if (_knownPlayerIds.Contains(unitId))
             {
@@ -6995,7 +7122,7 @@ namespace MonsterPathPredictor.Runtime
 
         private void RetireMonster(long monsterId, double nowSec, bool preserveReconnectBaselineForSpawn = false, long retirementCutoffSeq = -1)
         {
-            ClearUnitIncarnationState(monsterId);
+            ClearUnitIncarnationState(monsterId, preserveRetiredSpawnFingerprint: !preserveReconnectBaselineForSpawn);
             _memories.Remove(monsterId);
             _rosterAliveMonsterIds.Remove(monsterId);
             _confirmedHeroFields.Remove(monsterId);
@@ -10280,6 +10407,9 @@ namespace MonsterPathPredictor.Runtime
                     nowSec,
                     rawFromLandId: rawFromLandId);
 
+            bool isSkillDisplacedOnTile = mem != null &&
+                                          mem.SkillMoveKind != SkillMoveKind.None &&
+                                          mem.SkillMoveLandId == landId;
             return LiveFacingResolver.ResolveLiveFrontNodeIds(
                 board,
                 landId,
@@ -10289,7 +10419,8 @@ namespace MonsterPathPredictor.Runtime
                 explicitFront,
                 arrivedByNormalWalk,
                 allowPartialVisualGuard,
-                hasPendingExpectedBack: mem != null && mem.HasPendingExpectedFrom);
+                hasPendingExpectedBack: mem != null && mem.HasPendingExpectedFrom,
+                allowTopologicalFallback: !isSkillDisplacedOnTile);
         }
 
         private static int[] SafeRawProtocolFrontNodeIds(BattlePlayerData pd)

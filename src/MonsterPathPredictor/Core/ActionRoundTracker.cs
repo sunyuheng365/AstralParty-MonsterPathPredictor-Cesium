@@ -52,6 +52,7 @@ namespace MonsterPathPredictor.Core
         private bool _hasProvisionalNextRound;
         private int _provisionalNextRoundNumber = -1;
         private bool _activeActorSawServerActionEndTrue;
+        private bool _activeActorIncarnationRetired;
         private bool _actorAwaitingFirstDice;
         private int _turnSequence;
         private int _lastConsumedDiceEpoch;
@@ -83,6 +84,7 @@ namespace MonsterPathPredictor.Core
             _hasProvisionalNextRound = false;
             _provisionalNextRoundNumber = -1;
             _activeActorSawServerActionEndTrue = false;
+            _activeActorIncarnationRetired = false;
             _actorAwaitingFirstDice = false;
             _turnSequence = 0;
             _lastConsumedDiceEpoch = currentDiceEpoch;
@@ -375,7 +377,7 @@ namespace MonsterPathPredictor.Core
                  (outgoingWasAliveMonster && incomingIsHero) ||
                  (outgoingWasAliveMonster && isEarlierRoundPriorityThanPrevious));
 
-            if ((!roundChanged || promotedProvisional) && actorChanged && outgoingWasAliveMonster)
+            if ((!roundChanged || promotedProvisional) && actorChanged && outgoingWasAliveMonster && !_activeActorIncarnationRetired)
             {
                 bool startedInActiveRound = !_staleActorRoundPending &&
                                             !_pendingNullRoundReset &&
@@ -432,6 +434,7 @@ namespace MonsterPathPredictor.Core
             _pendingNullRoundReset = false;
             _staleActorRoundPending = false;
             _activeActorSawServerActionEndTrue = false;
+            _activeActorIncarnationRetired = false;
             _actorAwaitingFirstDice = true;
 
             _inferredActedSawServerTrue.Remove(actorId);
@@ -479,6 +482,11 @@ namespace MonsterPathPredictor.Core
         public void RemoveDeadMonster(long monsterId)
         {
             if (monsterId == 0) return;
+            if (monsterId == _activeActorId)
+            {
+                _activeActorIncarnationRetired = true;
+                _activeActorSawServerActionEndTrue = false;
+            }
             _inferredActedSawServerTrue.Remove(monsterId);
             _serverActedMonsterIdsThisRound.Remove(monsterId);
             _provisionalInferredActedSawServerTrue.Remove(monsterId);
@@ -687,7 +695,7 @@ namespace MonsterPathPredictor.Core
                  (outgoingWasAliveMonster && incomingIsHero) ||
                  (outgoingWasAliveMonster && isEarlierRoundPriorityThanPrevious));
 
-            if ((!roundChanged || promotedProvisionalRound) && actorChanged && outgoingWasAliveMonster)
+            if ((!roundChanged || promotedProvisionalRound) && actorChanged && outgoingWasAliveMonster && !_activeActorIncarnationRetired)
             {
                 bool startedInActiveRound = !_staleActorRoundPending &&
                                             !_pendingNullRoundReset &&
@@ -747,6 +755,7 @@ namespace MonsterPathPredictor.Core
             _pendingNullRoundReset = false;
             _staleActorRoundPending = false;
             _activeActorSawServerActionEndTrue = false;
+            _activeActorIncarnationRetired = false;
 
             // Every confirmed turn started WITHOUT consuming a roll awaits its first owned roll.
             _actorAwaitingFirstDice = hasCurrentActor && !hasNewOwnedDice;

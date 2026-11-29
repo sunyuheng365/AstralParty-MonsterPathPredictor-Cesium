@@ -375,115 +375,129 @@ namespace MonsterPathPredictor.Core
                         }
                     }
 
-                    StepOutcome outcome = step == 0
-                        ? DecideFirstStep(board, monster, players, trackablePlayers, activePlayers, turnBossTargetId, freshMarkedAtTurnStart, bossTargetClearedNow, shortestPathCache, options.PostCombatMode)
-                        : DecideMidWalkStep(
-                            board,
-                            monster,
-                            state.LandId,
-                            state.FromLandId,
-                            players,
-                            trackablePlayers,
-                            activePlayers,
-                            encounteredOnThisTile,
-                            postCombatNow,
-                            clearedMarkLandId,
-                            turnBossTargetId,
-                            bossTargetClearedNow,
-                            shortestPathCache,
-                            options);
-
-                    if (outcome.Transitions == null || outcome.Transitions.Count == 0)
+                    int subBranchCount = splitMixedMarkedCombat ? 2 : 1;
+                    for (int sb = 0; sb < subBranchCount; sb++)
                     {
-                        hasEarlyTerminationOrPruning = true;
-                        AccumulateEndpoint(endpointMap, state.LandId, step, true, false, postCombatNow, arrivalProb);
-                        continue;
-                    }
-
-                    if (outcome.IsForkDecision)
-                    {
-                        int forkIncomingLandId = (step == 0 &&
-                                                  monster.SkillMoveKind == SkillMoveKind.LinglingPush &&
-                                                  monster.SkillMovePushFromLandId >= 0)
-                            ? monster.SkillMovePushFromLandId
-                            : state.FromLandId;
-                        var recordedFork = RecordFork(board, forkMap, state.LandId, forkIncomingLandId, step, arrivalProb, arrivalLogProb, postCombatNow, clearedMarkLandId, bossTargetClearedNow, outcome);
-                        stepForkHitCount++;
-                        if (soleStepFork == null) soleStepFork = recordedFork;
-                        else if (!ReferenceEquals(soleStepFork, recordedFork)) multipleStepForks = true;
-                        if (step == 0 && string.IsNullOrEmpty(plan.HeadlineNote))
-                        {
-                            plan.HeadlineNote = outcome.SummaryLabel;
-                        }
-                    }
-                    else if (step == 0 && string.IsNullOrEmpty(plan.HeadlineNote) && !string.IsNullOrEmpty(outcome.SummaryLabel))
-                    {
-                        plan.HeadlineNote = outcome.SummaryLabel;
-                    }
-
-                    for (int i = 0; i < outcome.Transitions.Count; i++)
-                    {
-                        var tr = outcome.Transitions[i];
-                        int nextId = tr.NextLandId;
-                        double branchLogProb = arrivalLogProb + tr.LogProb;
-                        if (double.IsNegativeInfinity(branchLogProb)) continue;
-                        double branchProb = arrivalProb * tr.Prob;
-
-                        var ek = new EdgeKey(state.LandId, nextId);
-                        if (!edgeMap.TryGetValue(ek, out var pe))
-                        {
-                            pe = new PredictedEdge
-                            {
-                                FromLandId = state.LandId,
-                                ToLandId = nextId,
-                                Probability = 0.0,
-                                EarliestStep = step,
-                                IsAfterCombat = postCombatNow
-                            };
-                            edgeMap[ek] = pe;
-                        }
-                        if (!postCombatNow)
-                        {
-                            edgeHasPreCombat.Add(ek);
-                            pe.IsAfterCombat = false;
-                        }
-                        else if (!edgeHasPreCombat.Contains(ek))
-                        {
-                            pe.IsAfterCombat = true;
-                        }
-
-                        pe.StepProbabilities.TryGetValue(step, out double prevEdgeStepProb);
-                        double nextEdgeStepProb = Math.Min(1.0, prevEdgeStepProb + branchProb);
-                        pe.StepProbabilities[step] = nextEdgeStepProb;
-                        if (nextEdgeStepProb > pe.Probability) pe.Probability = nextEdgeStepProb;
-                        if (step < pe.EarliestStep) pe.EarliestStep = step;
-
-                        stepPositiveEdges.Add(ek);
-                        stepPositiveTiles.Add(nextId);
-                        RecordTileStep(tileStepMap, tileStepHasPreCombat, nextId, step + 1, branchProb, postCombatNow);
-
+                        double subProb;
+                        double subLogProb;
+                        int subClearedMarkLandId;
+                        bool subBossTargetCleared;
                         if (splitMixedMarkedCombat)
                         {
-                            double pCleared = branchProb * markedCombatShare;
-                            double logPCleared = branchLogProb + Math.Log(markedCombatShare);
-                            var clearedKey = new WalkStateKey(nextId, state.LandId, postCombatNow, clearedMarkLandIfMarked, true);
-                            if (nextLayer.TryGetValue(clearedKey, out var exCleared))
-                                nextLayer[clearedKey] = (exCleared.Prob + pCleared, BoardGraph.LogAddExp(exCleared.LogProb, logPCleared));
+                            if (sb == 0)
+                            {
+                                subProb = arrivalProb * markedCombatShare;
+                                subLogProb = arrivalLogProb + Math.Log(markedCombatShare);
+                                subClearedMarkLandId = clearedMarkLandIfMarked;
+                                subBossTargetCleared = true;
+                            }
                             else
-                                nextLayer[clearedKey] = (pCleared, logPCleared);
-
-                            double unmarkedShare = 1.0 - markedCombatShare;
-                            double pKept = branchProb * unmarkedShare;
-                            double logPKept = branchLogProb + Math.Log(unmarkedShare);
-                            var keptKey = new WalkStateKey(nextId, state.LandId, postCombatNow, clearedMarkLandId, bossTargetClearedNow);
-                            if (nextLayer.TryGetValue(keptKey, out var exKept))
-                                nextLayer[keptKey] = (exKept.Prob + pKept, BoardGraph.LogAddExp(exKept.LogProb, logPKept));
-                            else
-                                nextLayer[keptKey] = (pKept, logPKept);
+                            {
+                                double unmarkedShare = 1.0 - markedCombatShare;
+                                subProb = arrivalProb * unmarkedShare;
+                                subLogProb = arrivalLogProb + Math.Log(unmarkedShare);
+                                subClearedMarkLandId = clearedMarkLandId;
+                                subBossTargetCleared = bossTargetClearedNow;
+                            }
                         }
                         else
                         {
-                            var nextKey = new WalkStateKey(nextId, state.LandId, postCombatNow, clearedMarkLandId, bossTargetClearedNow);
+                            subProb = arrivalProb;
+                            subLogProb = arrivalLogProb;
+                            subClearedMarkLandId = clearedMarkLandId;
+                            subBossTargetCleared = bossTargetClearedNow;
+                        }
+                        if (double.IsNegativeInfinity(subLogProb)) continue;
+                        if (sb > 0) stepActiveStateCount++;
+
+                        StepOutcome outcome = step == 0
+                            ? DecideFirstStep(board, monster, players, trackablePlayers, activePlayers, turnBossTargetId, freshMarkedAtTurnStart, subBossTargetCleared, shortestPathCache, options.PostCombatMode)
+                            : DecideMidWalkStep(
+                                board,
+                                monster,
+                                state.LandId,
+                                state.FromLandId,
+                                players,
+                                trackablePlayers,
+                                activePlayers,
+                                encounteredOnThisTile,
+                                postCombatNow,
+                                subClearedMarkLandId,
+                                turnBossTargetId,
+                                subBossTargetCleared,
+                                shortestPathCache,
+                                options);
+
+                        if (outcome.Transitions == null || outcome.Transitions.Count == 0)
+                        {
+                            hasEarlyTerminationOrPruning = true;
+                            AccumulateEndpoint(endpointMap, state.LandId, step, true, false, postCombatNow, subProb);
+                            continue;
+                        }
+
+                        if (outcome.IsForkDecision)
+                        {
+                            int forkIncomingLandId = (step == 0 &&
+                                                      monster.SkillMoveKind == SkillMoveKind.LinglingPush &&
+                                                      monster.SkillMovePushFromLandId >= 0)
+                                ? monster.SkillMovePushFromLandId
+                                : state.FromLandId;
+                            var recordedFork = RecordFork(board, forkMap, state.LandId, forkIncomingLandId, step, subProb, subLogProb, postCombatNow, subClearedMarkLandId, subBossTargetCleared, outcome);
+                            stepForkHitCount++;
+                            if (soleStepFork == null) soleStepFork = recordedFork;
+                            else if (!ReferenceEquals(soleStepFork, recordedFork)) multipleStepForks = true;
+                            if (step == 0 && string.IsNullOrEmpty(plan.HeadlineNote))
+                            {
+                                plan.HeadlineNote = outcome.SummaryLabel;
+                            }
+                        }
+                        else if (step == 0 && string.IsNullOrEmpty(plan.HeadlineNote) && !string.IsNullOrEmpty(outcome.SummaryLabel))
+                        {
+                            plan.HeadlineNote = outcome.SummaryLabel;
+                        }
+
+                        for (int i = 0; i < outcome.Transitions.Count; i++)
+                        {
+                            var tr = outcome.Transitions[i];
+                            int nextId = tr.NextLandId;
+                            double branchLogProb = subLogProb + tr.LogProb;
+                            if (double.IsNegativeInfinity(branchLogProb)) continue;
+                            double branchProb = subProb * tr.Prob;
+
+                            var ek = new EdgeKey(state.LandId, nextId);
+                            if (!edgeMap.TryGetValue(ek, out var pe))
+                            {
+                                pe = new PredictedEdge
+                                {
+                                    FromLandId = state.LandId,
+                                    ToLandId = nextId,
+                                    Probability = 0.0,
+                                    EarliestStep = step,
+                                    IsAfterCombat = postCombatNow
+                                };
+                                edgeMap[ek] = pe;
+                            }
+                            if (!postCombatNow)
+                            {
+                                edgeHasPreCombat.Add(ek);
+                                pe.IsAfterCombat = false;
+                            }
+                            else if (!edgeHasPreCombat.Contains(ek))
+                            {
+                                pe.IsAfterCombat = true;
+                            }
+
+                            pe.StepProbabilities.TryGetValue(step, out double prevEdgeStepProb);
+                            double nextEdgeStepProb = Math.Min(1.0, prevEdgeStepProb + branchProb);
+                            pe.StepProbabilities[step] = nextEdgeStepProb;
+                            if (nextEdgeStepProb > pe.Probability) pe.Probability = nextEdgeStepProb;
+                            if (step < pe.EarliestStep) pe.EarliestStep = step;
+
+                            stepPositiveEdges.Add(ek);
+                            stepPositiveTiles.Add(nextId);
+                            RecordTileStep(tileStepMap, tileStepHasPreCombat, nextId, step + 1, branchProb, postCombatNow);
+
+                            var nextKey = new WalkStateKey(nextId, state.LandId, postCombatNow, subClearedMarkLandId, subBossTargetCleared);
                             if (nextLayer.TryGetValue(nextKey, out var existing))
                                 nextLayer[nextKey] = (existing.Prob + branchProb, BoardGraph.LogAddExp(existing.LogProb, branchLogProb));
                             else

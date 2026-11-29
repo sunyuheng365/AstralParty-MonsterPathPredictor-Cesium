@@ -579,6 +579,31 @@ namespace MonsterPathPredictor.Core
             bool allowPartialVisualGuard,
             bool hasPendingExpectedBack)
         {
+            return ResolveLiveFrontNodeIds(
+                board,
+                currentLandId,
+                hasLiveCharacter,
+                liveFromLandId,
+                visualArrowFrontIds,
+                explicitFrontNodeIds,
+                arrivedByNormalWalk,
+                allowPartialVisualGuard,
+                hasPendingExpectedBack,
+                allowTopologicalFallback: true);
+        }
+
+        public static int[] ResolveLiveFrontNodeIds(
+            BoardGraph board,
+            int currentLandId,
+            bool hasLiveCharacter,
+            int liveFromLandId,
+            int[] visualArrowFrontIds,
+            int[] explicitFrontNodeIds,
+            bool arrivedByNormalWalk,
+            bool allowPartialVisualGuard,
+            bool hasPendingExpectedBack,
+            bool allowTopologicalFallback)
+        {
             if (board == null || !board.Contains(currentLandId)) return Array.Empty<int>();
 
             List<int> vis = (visualArrowFrontIds != null && visualArrowFrontIds.Length > 0)
@@ -656,7 +681,7 @@ namespace MonsterPathPredictor.Core
                 return exp.ToArray();
             }
 
-            if (expectedTopological != null && expectedTopological.Count > 0)
+            if (allowTopologicalFallback && expectedTopological != null && expectedTopological.Count > 0)
             {
                 return expectedTopological.ToArray();
             }
@@ -1006,7 +1031,9 @@ namespace MonsterPathPredictor.Core
 
             if (expectedSet == null || expectedSet.Length == 0)
             {
-                RequestCompleted = true;
+                // Unknown expected set: allow provisional visual display without certifying RequestCompleted,
+                // so a partial first arrow of a 2-arrow load cannot certify the zero-sentinel check!
+                RequestCompleted = false;
                 return false;
             }
 

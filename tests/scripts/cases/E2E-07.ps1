@@ -27,7 +27,7 @@ function Get-ZipContentFingerprint {
 
 $tmp = New-E2ETempDir -Prefix 'e2e07'
 $distDir = Join-Path $Ctx.RepoRoot 'dist'
-$distZip = Join-Path $distDir 'MonsterPathPredictor-1.0.0.zip'
+$distZip = Join-Path $distDir $Ctx.DistZipName
 $zipBackup = Join-Path $tmp 'backup-dist.zip'
 $hadDistZip = Test-Path -LiteralPath $distZip -PathType Leaf
 if ($hadDistZip) { Copy-Item -LiteralPath $distZip -Destination $zipBackup -Force }

@@ -916,7 +916,7 @@ namespace MonsterPathPredictor.Runtime
                         int prog = b.Progress;
                         int srcSkill = b.Source != null ? b.Source.Id : 0;
                         long uid = b.UniqueId != 0 ? b.UniqueId : kv.Key;
-                        dest.Add(new LiveBuffEntry(uid, bid, prog, srcSkill));
+                        dest.Add(new LiveBuffEntry(uid, bid, prog, srcSkill, hasExplicitKey: true));
                     }
                     return true;
                 }
@@ -928,8 +928,9 @@ namespace MonsterPathPredictor.Runtime
                     if (bid <= 0) continue;
                     int prog = b.Progress;
                     int srcSkill = b.Source != null ? b.Source.Id : 0;
+                    bool hasKey = b.UniqueId != 0 || de.Key is long;
                     long uid = b.UniqueId != 0 ? b.UniqueId : (de.Key is long lk ? lk : 0L);
-                    dest.Add(new LiveBuffEntry(uid, bid, prog, srcSkill));
+                    dest.Add(new LiveBuffEntry(uid, bid, prog, srcSkill, hasExplicitKey: hasKey));
                 }
                 return true;
             }

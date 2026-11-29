@@ -5,7 +5,7 @@
     <Nullable>disable</Nullable>
     <AssemblyName>MonsterPathPredictor</AssemblyName>
     <RootNamespace>MonsterPathPredictor</RootNamespace>
-    <Version>1.0.5</Version>
+    <Version>1.0.6</Version>
     <RefsDir Condition="'$(RefsDir)' == ''">$(MSBuildThisFileDirectory)..\..\refs\</RefsDir>
   </PropertyGroup>
 

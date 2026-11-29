@@ -184,7 +184,7 @@ namespace MonsterPathPredictor.Runtime
                                     var b = kv.Value;
                                     if (b == null || b.BuffId <= 0) continue;
                                     long uid = b.UniqueId != 0 ? b.UniqueId : kv.Key;
-                                    snapEntries.Add(new LiveBuffEntry(uid, b.BuffId, b.Progress, b.Source != null ? b.Source.Id : 0));
+                                    snapEntries.Add(new LiveBuffEntry(uid, b.BuffId, b.Progress, b.Source != null ? b.Source.Id : 0, hasExplicitKey: true));
                                 }
                                 if (seedLedger == null)
                                 {
@@ -632,7 +632,7 @@ namespace MonsterPathPredictor.Runtime
                             var b = kv.Value;
                             if (b == null || b.BuffId <= 0) continue;
                             long uid = b.UniqueId != 0 ? b.UniqueId : kv.Key;
-                            snapEntries.Add(new LiveBuffEntry(uid, b.BuffId, b.Progress, b.Source != null ? b.Source.Id : 0));
+                            snapEntries.Add(new LiveBuffEntry(uid, b.BuffId, b.Progress, b.Source != null ? b.Source.Id : 0, hasExplicitKey: true));
                         }
                         if (ledger == null)
                         {

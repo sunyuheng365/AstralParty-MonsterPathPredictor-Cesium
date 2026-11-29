@@ -96,7 +96,7 @@ namespace MonsterPathPredictor.Runtime
             if (IsCachedHotkeyDown(settings.ClearHotkey, ref _cachedClearHotkeyStr, ref _cachedClearKeyValid, ref _cachedClearKey))
             {
                 CancelPendingPointer();
-                if (popup != null && popup.IsOpen)
+                if (popup != null && popup.IsEffectivelyVisible)
                 {
                     popup.Hide();
                     return false;
@@ -679,7 +679,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 MonsterId = monsterId,
                 Rect = new HitRect2D(minX, minY, maxX, maxY),
-                Polygon = poly2D.Count >= 3 ? poly2D.ToArray() : null,
+                Polygon = poly2D.ToArray(),
                 CameraDepth = effectiveDepth
             };
             return true;

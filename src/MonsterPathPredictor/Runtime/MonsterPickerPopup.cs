@@ -84,7 +84,22 @@ namespace MonsterPathPredictor.Runtime
             public int LayoutGen;
         }
 
+        private struct PagerPressCapture
+        {
+            public PickerPopupTab Tab;
+            public int Delta;
+        }
+
+        private sealed class CachedMonsterRow
+        {
+            public long MonsterId;
+            public int SpawnSequence;
+            public string RowSignature;
+            public GComponent Container;
+        }
+
         private readonly Dictionary<int, ClearPressCapture> _clearPressCapturesByTouchId = new Dictionary<int, ClearPressCapture>(4);
+        private readonly Dictionary<int, PagerPressCapture> _pagerPressCapturesByTouchId = new Dictionary<int, PagerPressCapture>(4);
         private readonly HashSet<int> _minusPressTouchIds = new HashSet<int>();
         private readonly HashSet<int> _plusPressTouchIds = new HashSet<int>();
         private int _popupLocalRevision;
@@ -94,6 +109,7 @@ namespace MonsterPathPredictor.Runtime
         private int _lastRefreshStageH = -1;
         private int _lastRefreshMatchGen = -1;
         private long _lastRefreshSelectedId = long.MinValue;
+        private int _lastRefreshSelectedSpawnSeq = -1;
         private PickerPopupTab _activeTab = PickerPopupTab.Monsters;
         private RouteColorRole _selectedColorRole = RouteColorRole.Deterministic;
         private int _monsterPageIndex;
@@ -102,8 +118,52 @@ namespace MonsterPathPredictor.Runtime
         private string _lastSignature = string.Empty;
         private readonly List<LiveMonsterInfo> _visibleMonstersBuf = new List<LiveMonsterInfo>(16);
         private readonly StringBuilder _sigBuilder = new StringBuilder(320);
+        private readonly StringBuilder _rowSigBuilder = new StringBuilder(128);
+
+        // Cached tab layouts (Perf #1: avoid recomputing Style/Virtual pagination on periodic 120ms unit syncs).
+        private bool _cachedStyleLayoutValid;
+        private float _cachedStyleStageH;
+        private float _cachedStyleContentW;
+        private bool _cachedStyleSaveWarn;
+        private CompactLayout _cachedStyleLayout;
+        private List<PopupPagination.StyleRowItem> _cachedStyleRows;
+        private List<PageSlice> _cachedStylePages;
+        private float _cachedStyleRowGap;
+
+        private bool _cachedVirtualLayoutValid;
+        private float _cachedVirtualStageH;
+        private float _cachedVirtualContentW;
+        private int _cachedVirtualPlayerCount;
+        private bool _cachedVirtualHasLivingSelected;
+        private int _cachedVirtualNeighborCount;
+        private CompactLayout _cachedVirtualLayout;
+        private List<PopupPagination.VirtualRowItem> _cachedVirtualRows;
+        private List<PageSlice> _cachedVirtualPages;
+        private float _cachedVirtualRowGap;
+        private int _cachedVirtualNeighborCols;
+
+        // Incremental Monsters tab cache (Perf #2: reuse unchanged visible rows by (MonsterId, SpawnSequence)).
+        private int _contentHostTab = -1;
+        private GComponent _cachedVirtualBanner;
+        private string _cachedVirtualBannerSig = string.Empty;
+        private readonly List<CachedMonsterRow> _cachedMonsterRows = new List<CachedMonsterRow>(16);
+        private readonly List<CachedMonsterRow> _nextMonsterRowsBuf = new List<CachedMonsterRow>(16);
 
         public bool IsOpen => _isOpen && !_temporarilyHidden;
+
+        /// <summary>
+        /// True only when the popup is logically open AND currently visible on screen (not hidden
+        /// by temporary battle overlays or minimum-viewport suppression).
+        /// </summary>
+        public bool IsEffectivelyVisible
+        {
+            get
+            {
+                if (!IsOpen || _suppressedByViewport) return false;
+                if (GRoot.inst != null && (GRoot.inst.width < 60f || GRoot.inst.height < 80f)) return false;
+                return _root == null || (!_root.isDisposed && _root.visible);
+            }
+        }
 
         public void SetStyleSaveFailed(bool failed)
         {
@@ -119,6 +179,7 @@ namespace MonsterPathPredictor.Runtime
             _activePopupTouchIds.Clear();
             _mouseOriginatedTouchIds.Clear();
             _clearPressCapturesByTouchId.Clear();
+            _pagerPressCapturesByTouchId.Clear();
             _minusPressTouchIds.Clear();
             _plusPressTouchIds.Clear();
             _popupLocalRevision++;
@@ -159,11 +220,27 @@ namespace MonsterPathPredictor.Runtime
                     for (int i = 0; i < stale.Count; i++) _clearPressCapturesByTouchId.Remove(stale[i]);
                 }
             }
+            if (_pagerPressCapturesByTouchId.Count > 0)
+            {
+                List<int> stalePager = null;
+                foreach (int tid in _pagerPressCapturesByTouchId.Keys)
+                {
+                    if (!_activePopupTouchIds.Contains(tid))
+                    {
+                        if (stalePager == null) stalePager = new List<int>(2);
+                        stalePager.Add(tid);
+                    }
+                }
+                if (stalePager != null)
+                {
+                    for (int i = 0; i < stalePager.Count; i++) _pagerPressCapturesByTouchId.Remove(stalePager[i]);
+                }
+            }
             if (_minusPressTouchIds.Count > 0) _minusPressTouchIds.IntersectWith(_activePopupTouchIds);
             if (_plusPressTouchIds.Count > 0) _plusPressTouchIds.IntersectWith(_activePopupTouchIds);
         }
 
-        public event Action<long, int, int, int> MonsterSelected;
+        public event Action<long, int, int, int, bool> MonsterSelected;
         public event Action<long, int, bool, int, int> ClearRequested;
         public event Action<int> StepsDeltaRequested;
 
@@ -214,6 +291,7 @@ namespace MonsterPathPredictor.Runtime
             _activePopupTouchIds.Clear();
             _mouseOriginatedTouchIds.Clear();
             _clearPressCapturesByTouchId.Clear();
+            _pagerPressCapturesByTouchId.Clear();
             _minusPressTouchIds.Clear();
             _plusPressTouchIds.Clear();
             if (_root != null && !_root.isDisposed)
@@ -238,6 +316,7 @@ namespace MonsterPathPredictor.Runtime
                 _activePopupTouchIds.Clear();
                 _mouseOriginatedTouchIds.Clear();
                 _clearPressCapturesByTouchId.Clear();
+                _pagerPressCapturesByTouchId.Clear();
                 _minusPressTouchIds.Clear();
                 _plusPressTouchIds.Clear();
             }
@@ -321,14 +400,19 @@ namespace MonsterPathPredictor.Runtime
             }
 
             // Defer destructive content rebuild while any pointer/touch press that began inside our popup
-            // is still active — independent of _lastSignature so Invalidate() or briefly dragging
-            // outside the popup never disposes a pressed row/button before MouseUp fires onClick.
+            // is still active — EXCEPT when the stage shrank smaller than the currently rendered panel,
+            // in which case we cancel held presses and reflow immediately so controls never overflow off-stage!
             if (_hasRenderedContent && IsPopupPressActive())
             {
-                if (_positioned) ClampToStage();
-                return;
+                bool overflowsResizedStage = _root.width > stageWidth + 0.5f || _root.height > stageHeight + 0.5f;
+                if (!overflowsResizedStage)
+                {
+                    if (_positioned) ClampToStage();
+                    return;
+                }
+                CancelPendingPress();
             }
-            // In LateUpdate (strictly after FairyGUI click dispatch), expire any footer button capture
+            // In LateUpdate (strictly after FairyGUI click dispatch), expire any footer/pager button capture
             // whose press already ended outside the button so later touch-ID reuse never lingers!
             PruneInactiveFooterCaptures();
 
@@ -342,22 +426,11 @@ namespace MonsterPathPredictor.Runtime
                 _lastRefreshStageW == stageWInt &&
                 _lastRefreshStageH == stageHInt &&
                 _lastRefreshMatchGen == matchGeneration &&
-                _lastRefreshSelectedId == selectedMonsterId)
+                _lastRefreshSelectedId == selectedMonsterId &&
+                _lastRefreshSelectedSpawnSeq == selectedMonsterSpawnSeq)
             {
                 if (_positioned) ClampToStage();
                 return;
-            }
-
-            _visibleMonstersBuf.Clear();
-            if (monsters != null)
-            {
-                for (int i = 0; i < monsters.Count; i++)
-                {
-                    var m = monsters[i];
-                    if (m == null || m.State == null) continue;
-                    if (!settings.AllowNonAggressiveMonsters && !m.State.IsNormalAggressive) continue;
-                    _visibleMonstersBuf.Add(m);
-                }
             }
 
             float panelW = Math.Min(PanelWidth, stageWidth);
@@ -366,7 +439,7 @@ namespace MonsterPathPredictor.Runtime
 
             int activeVirtualOverrides = sandbox != null ? sandbox.CountActiveOverrides(players) : 0;
             bool hasVirtualOverrides = activeVirtualOverrides > 0;
-            int rowsPerPage = ComputeRowsPerPage(stageHeight, hasVirtualOverrides);
+            int rowsPerPage = 1;
             int totalPages;
             int activePageIndex;
             CompactLayout layout;
@@ -381,6 +454,18 @@ namespace MonsterPathPredictor.Runtime
 
             if (_activeTab == PickerPopupTab.Monsters)
             {
+                _visibleMonstersBuf.Clear();
+                if (monsters != null)
+                {
+                    for (int i = 0; i < monsters.Count; i++)
+                    {
+                        var m = monsters[i];
+                        if (m == null || m.State == null) continue;
+                        if (!settings.AllowNonAggressiveMonsters && !m.State.IsNormalAggressive) continue;
+                        _visibleMonstersBuf.Add(m);
+                    }
+                }
+                rowsPerPage = ComputeRowsPerPage(stageHeight, hasVirtualOverrides);
                 totalPages = Math.Max(1, (_visibleMonstersBuf.Count + rowsPerPage - 1) / rowsPerPage);
                 _monsterPageIndex = ClampPage(_monsterPageIndex, totalPages);
                 activePageIndex = _monsterPageIndex;
@@ -388,7 +473,7 @@ namespace MonsterPathPredictor.Runtime
             }
             else if (_activeTab == PickerPopupTab.VirtualMove)
             {
-                ComputeVirtualTabLayout(
+                GetOrComputeVirtualTabLayout(
                     players, board, sandbox, stageHeight, contentW,
                     out layout, out virtualRows, out virtualPages, out virtualRowGap, out virtualNeighborCols, out virtualNeighbors);
                 totalPages = Math.Max(1, virtualPages.Count);
@@ -397,7 +482,7 @@ namespace MonsterPathPredictor.Runtime
             }
             else
             {
-                ComputeStyleTabLayout(
+                GetOrComputeStyleTabLayout(
                     stageHeight, contentW, _styleSaveFailed,
                     out layout, out styleRows, out stylePages, out styleRowGap);
                 totalPages = Math.Max(1, stylePages.Count);
@@ -407,7 +492,9 @@ namespace MonsterPathPredictor.Runtime
 
             if (_positioned) ClampToStage();
 
-            string sig = BuildSignature(_visibleMonstersBuf, players, virtualNeighbors, sandbox, localPlayerId, selectedMonsterId, settings, activePageIndex, totalPages, rowsPerPage, stageWidth, stageHeight);
+            string sig = BuildSignature(
+                _visibleMonstersBuf, players, virtualNeighbors, sandbox, activeVirtualOverrides,
+                localPlayerId, selectedMonsterId, settings, activePageIndex, totalPages, rowsPerPage, stageWidth, stageHeight);
             if (sig == _lastSignature)
             {
                 _lastRefreshDataRev = dataRevision;
@@ -416,6 +503,7 @@ namespace MonsterPathPredictor.Runtime
                 _lastRefreshStageH = stageHInt;
                 _lastRefreshMatchGen = matchGeneration;
                 _lastRefreshSelectedId = selectedMonsterId;
+                _lastRefreshSelectedSpawnSeq = selectedMonsterSpawnSeq;
                 return;
             }
 
@@ -424,7 +512,6 @@ namespace MonsterPathPredictor.Runtime
 
             ApplyChromeLayout(layout, panelW, padX, activeVirtualOverrides, settings.PickerHotkey, settings.PreviewSteps);
 
-            _contentHost.RemoveChildren(0, -1, true);
             _contentHost.visible = true;
             _emptyText.visible = false;
 
@@ -433,16 +520,26 @@ namespace MonsterPathPredictor.Runtime
 
             if (_activeTab == PickerPopupTab.Monsters)
             {
-                contentHeight = BuildMonstersTab(_visibleMonstersBuf, players, sandbox, selectedMonsterId, layout, contentW, padX, contentY, rowsPerPage);
+                if (_contentHostTab != (int)PickerPopupTab.Monsters)
+                {
+                    ResetMonstersTabCacheAndClearContent();
+                    _contentHostTab = (int)PickerPopupTab.Monsters;
+                }
+                contentHeight = BuildOrUpdateMonstersTab(
+                    _visibleMonstersBuf, activeVirtualOverrides, sandbox, selectedMonsterId, layout, contentW, padX, contentY, rowsPerPage);
             }
             else if (_activeTab == PickerPopupTab.VirtualMove)
             {
+                ResetMonstersTabCacheAndClearContent();
+                _contentHostTab = (int)PickerPopupTab.VirtualMove;
                 contentHeight = BuildVirtualTab(
                     players, virtualNeighbors, sandbox, localPlayerId, layout, contentW,
                     virtualRows, virtualPages[activePageIndex], virtualRowGap, virtualNeighborCols);
             }
             else
             {
+                ResetMonstersTabCacheAndClearContent();
+                _contentHostTab = (int)PickerPopupTab.RouteStyle;
                 contentHeight = BuildStyleTab(
                     settings, layout, contentW,
                     styleRows, stylePages[activePageIndex], styleRowGap);
@@ -515,10 +612,16 @@ namespace MonsterPathPredictor.Runtime
                 _lastRefreshStageH = stageHInt;
                 _lastRefreshMatchGen = matchGeneration;
                 _lastRefreshSelectedId = selectedMonsterId;
+                _lastRefreshSelectedSpawnSeq = selectedMonsterSpawnSeq;
             }
             else
             {
                 _lastSignature = string.Empty;
+                _cachedVirtualBannerSig = string.Empty;
+                for (int i = 0; i < _cachedMonsterRows.Count; i++)
+                {
+                    _cachedMonsterRows[i].RowSignature = string.Empty;
+                }
             }
         }
 
@@ -545,10 +648,11 @@ namespace MonsterPathPredictor.Runtime
         private void OnPopupTouchBegin(EventContext ctx)
         {
             int touchId = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
-            // Clear any expired footer capture from a prior released press before starting a new press on touchId!
+            // Clear any expired footer/pager capture from a prior released press before starting a new press on touchId!
             if (!_activePopupTouchIds.Contains(touchId))
             {
                 _clearPressCapturesByTouchId.Remove(touchId);
+                _pagerPressCapturesByTouchId.Remove(touchId);
                 _minusPressTouchIds.Remove(touchId);
                 _plusPressTouchIds.Remove(touchId);
             }
@@ -650,9 +754,22 @@ namespace MonsterPathPredictor.Runtime
             return false;
         }
 
+        private void ResetMonstersTabCacheAndClearContent()
+        {
+            _cachedMonsterRows.Clear();
+            _cachedVirtualBanner = null;
+            _cachedVirtualBannerSig = string.Empty;
+            if (_contentHost != null && !_contentHost.isDisposed)
+            {
+                _contentHost.RemoveChildren(0, -1, true);
+            }
+        }
+
         private void SwitchTab(PickerPopupTab tab)
         {
             if (_activeTab == tab) return;
+            // Cancel any held pager button from the outgoing tab so releasing it cannot advance the newly active tab!
+            _pagerPressCapturesByTouchId.Clear();
             _activeTab = tab;
             _popupLocalRevision++;
             _lastSignature = string.Empty;

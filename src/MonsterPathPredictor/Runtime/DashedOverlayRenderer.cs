@@ -543,16 +543,21 @@ namespace MonsterPathPredictor.Runtime
                 var fork = plan.Forks[i];
                 int forkExitStartIdx = flatExitIdx;
                 flatExitIdx += fork.Exits.Count;
-                if (!TryProjectTile(fork.ForkLandId, out var forkPt)) continue;
+                // Use raw projection for BOTH fork origin and exit (R6-L5) so an offscreen fork whose exit
+                // is onscreen still renders its visible 56% directional arrow and percentage badge!
+                if (!TryProjectTileRaw(fork.ForkLandId, out var forkPt)) continue;
 
+                bool forkOriginInMargin = forkPt.X >= -300f && forkPt.X <= layer.width + 300f &&
+                                          forkPt.Y >= -300f && forkPt.Y <= layer.height + 300f;
                 Color forkAccent = PickForkAccentColor(palette, fork);
-                DrawDot(forkPt, 5.5f, forkAccent);
+                if (forkOriginInMargin)
+                {
+                    DrawDot(forkPt, 5.5f, forkAccent);
+                }
 
                 for (int e = 0; e < fork.Exits.Count; e++)
                 {
                     var exit = fork.Exits[e];
-                    // Project exit WITHOUT viewport margin clamping (R5-M6) so an exit offscreen still
-                    // draws its 56% directional arrow and percentage badge whenever those lie onscreen!
                     if (!TryProjectTileRaw(exit.NextLandId, out var exitPt)) continue;
 
                     Color exitColor = PickForkExitColor(palette, fork, exit);
@@ -585,7 +590,7 @@ namespace MonsterPathPredictor.Runtime
                 }
 
                 string reasonText = _cachedForkReasonLabels[i];
-                if (reasonText != null)
+                if (forkOriginInMargin && reasonText != null)
                 {
                     var baseTagPos = new Point2(forkPt.X, forkPt.Y - settings.FontSize - 14f);
                     bool hasPriorTagTop = _forkTagNextTopY.TryGetValue(fork.ForkLandId, out float prevTagTopY);

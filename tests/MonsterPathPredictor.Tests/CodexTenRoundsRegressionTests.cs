@@ -304,6 +304,85 @@ namespace MonsterPathPredictor.Tests
             Assert.False(DashGeometry.TryBuildArrowHead(new Point2(0f, 0f), new Point2(50f, 0f), 14f, 7f, out _, float.NaN));
         }
 
+        [Fact]
+        public void R6_CoreFixes_ReconnectPartialSuspension_BuffAuthorityUidZero_ClippedHit_DepthAgreement_And_DirectPagination()
+        {
+            // R6-H3: Partial-frame-only hero P4 enters reconnect baseline -> 1003 FullSnapshot -> missing on partial frame
+            // MUST be published by CopyAwaitingReplacementIdsInto even without being in _knownPlayerIds!
+            var rec = new RosterReconnectReconciler();
+            rec.Reconcile(new[] { (404L, new object()) }, out _, out _);
+            rec.OnFullSnapshotRpcApplied();
+            Assert.True(rec.HasAnyAwaitingReplacement);
+            var suspended = new List<long>();
+            rec.CopyAwaitingReplacementIdsInto(suspended);
+            Assert.Single(suspended);
+            Assert.Equal(404L, suspended[0]);
+
+            // R6-M6: Empty presentation-only baseline (zero protocol ops) MUST still accept callback-time boss mark!
+            var ledger = new LiveBuffMap();
+            ledger.ReconcileLiveSnapshot(Array.Empty<LiveBuffEntry>());
+            ledger.ResolveBossMarksWithLiveFallback(
+                new[] { new LiveBuffEntry(17L, 2101001, 1, 0, hasExplicitKey: true) },
+                out bool? isProblemStudent,
+                out bool? isMandarinDuck);
+            Assert.Equal((bool?)true, isProblemStudent);
+            Assert.Equal((bool?)false, isMandarinDuck);
+
+            // Once protocol ops have been observed, R5-M3 authority still protects against lagging presentation marks!
+            ledger.ApplyOperation(2, new[] { new LiveBuffEntry(17L, 2101001, 1, 0, hasExplicitKey: true) });
+            ledger.ResolveBossMarksWithLiveFallback(
+                new[] { new LiveBuffEntry(17L, 2101001, 1, 0, hasExplicitKey: true) },
+                out bool? psAfterProto,
+                out _);
+            Assert.Equal((bool?)false, psAfterProto);
+
+            // R6-M7: Explicitly present UniqueId == 0 stores under key 0L so op 3 updates progress 0 -> 1 cleanly!
+            var uidZeroLedger = new LiveBuffMap();
+            uidZeroLedger.ApplyFullReplace(new[] { new LiveBuffEntry(0L, 10671301, 0, 0, hasExplicitKey: true) });
+            Assert.False(uidZeroLedger.BuildSummary().HasWardenReveal);
+            uidZeroLedger.ApplyOperation(3, new[] { new LiveBuffEntry(0L, 10671301, 1, 0, hasExplicitKey: true) });
+            Assert.True(uidZeroLedger.BuildSummary().HasWardenReveal);
+
+            // R6-L3: 2-vertex clipped diagonal edge (0,0)-(100,100) uses exact segment distance, NOT rectangular AABB!
+            var diagBox = new MonsterHitBox
+            {
+                MonsterId = 77L,
+                Rect = new HitRect2D(0f, 0f, 100f, 100f),
+                Polygon = new[] { new Point2(0f, 0f), new Point2(100f, 100f) },
+                CameraDepth = 5f
+            };
+            // (90, 10) is ~56.6px away from diagonal (0,0)-(100,100), beyond 28px clickRadius -> MUST MISS!
+            Assert.Equal(0L, MonsterHitTester.PickMonster(new Point2(90f, 10f), new[] { diagBox }, 28f));
+            // (55, 45) is ~7.07px away -> MUST HIT!
+            Assert.Equal(77L, MonsterHitTester.PickMonster(new Point2(55f, 45f), new[] { diagBox }, 28f));
+
+            // R6-L4: Point depth check and segment depth clip agree bit-for-bit at exact near plane (camZ = 2^-55).
+            float camZ = (float)Math.Pow(2.0, -55);
+            bool ptIn = DashGeometry.IsPointInCameraDepthRange(
+                0f, 0f, 1f,
+                0f, 0f, camZ,
+                0f, 0f, 1f,
+                1f, 1000f,
+                out _);
+            bool segIn = DashGeometry.TryClipSegmentToDepthRange(
+                0f, 0f, 1f,
+                1f, 0f, 1f,
+                0f, 0f, camZ,
+                0f, 0f, 1f,
+                1f, 1000f,
+                out _, out _, out _, out _, out _, out _, out _, out _);
+            Assert.Equal(segIn, ptIn);
+
+            // R6 Perf #1: Direct-height pagination matches float[] Paginate across Style and Virtual rows.
+            var styleRows = PopupPagination.BuildStyleRows(180f, 260f, hasSaveWarn: true, out float sGap);
+            var sHeights = styleRows.Select(r => r.Height).ToArray();
+            Assert.Equal(PopupPagination.Paginate(sHeights, sGap, 180f), PopupPagination.PaginateStyleRows(styleRows, sGap, 180f));
+
+            var virtRows = PopupPagination.BuildVirtualRows(4, hasLivingSelected: true, neighborCount: 6, 180f, 260f, out float vGap, out _);
+            var vHeights = virtRows.Select(r => r.Height).ToArray();
+            Assert.Equal(PopupPagination.Paginate(vHeights, vGap, 180f), PopupPagination.PaginateVirtualRows(virtRows, vGap, 180f));
+        }
+
 #if HAS_GAME_REFS
         [Fact]
         public void R1_TrackerFixes_Canceled1086_Repeated1086_And_RetiredDuplicateSpawn()
@@ -1226,7 +1305,50 @@ namespace MonsterPathPredictor.Tests
 
             // R5-L3: MonsterPathController.Version matches release assembly version (not hardcoded 1.0.0)!
             var ctrl = new MonsterPathController();
-            Assert.Equal("1.0.5", ctrl.Version);
+            var asmVer = typeof(MonsterPathController).Assembly.GetName().Version;
+            Assert.NotEqual("1.0.0", ctrl.Version);
+            Assert.Equal(asmVer.Major + "." + asmVer.Minor + "." + asmVer.Build, ctrl.Version);
+        }
+
+        [Fact]
+        public void R6_RuntimeFixes_RepeatedTileWalk_And_RpcNullOwnerHandoff()
+        {
+            var t = typeof(MonsterStateTracker);
+            var mBuildOrder = t.GetMethod("BuildEffectiveTileOrder", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.NotNull(mBuildOrder);
+
+            // R6-M5: Repeated-tile planned walk [6, 5, 6] with observed [6] MUST resolve to [6, 5] (not [5, 6])!
+            var effOrder = (List<int>)mBuildOrder.Invoke(null, new object[]
+            {
+                new List<int> { 6 },
+                new List<int> { 6, 5, 6 }
+            });
+            Assert.Equal(new[] { 6, 5 }, effOrder);
+
+            // R6-M8: Switching managed RPC slot from owner A to owner B while B's callback is null
+            // MUST immediately detach owner A so invoking A's callback publishes zero bridge events!
+            var slotType = typeof(RpcProtocolHookBridge).GetNestedType("Slot`1", BindingFlags.NonPublic).MakeGenericType(typeof(Action));
+            object slot = Activator.CreateInstance(slotType);
+            var mEnsureManaged = slotType.GetMethod("EnsureManaged");
+            var mIsAlready = slotType.GetMethod("IsAlreadyInstalled");
+            object ownerA = new object(), ownerB = new object();
+            int bridgeCalls = 0, callsA = 0;
+            Action fieldA = () => callsA++;
+            Action fieldB = null;
+            Func<Action, Action> wrap = orig => () => { bridgeCalls++; orig(); };
+            Func<Action> readA = () => fieldA;
+            Action<Action> writeA = d => fieldA = d;
+            Func<Action> readB = () => fieldB;
+            Action<Action> writeB = d => fieldB = d;
+
+            mEnsureManaged.Invoke(slot, new object[] { ownerA, readA, writeA, wrap });
+            Assert.True((bool)mIsAlready.Invoke(slot, new object[] { ownerA, fieldA }));
+            // Switching to B while fieldB == null MUST report NOT already installed and detach A!
+            Assert.False((bool)mIsAlready.Invoke(slot, new object[] { ownerB, fieldB }));
+            mEnsureManaged.Invoke(slot, new object[] { ownerB, readB, writeB, wrap });
+            fieldA();
+            Assert.Equal(0, bridgeCalls);
+            Assert.Equal(1, callsA);
         }
 #endif
     }

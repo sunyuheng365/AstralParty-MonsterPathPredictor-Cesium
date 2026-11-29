@@ -340,13 +340,10 @@ namespace MonsterPathPredictor.Runtime
                 if (confirmedAbsentHeroIds == null) confirmedAbsentHeroIds = new List<long>(_presenceLedger.DisappearedCount);
                 _presenceLedger.CopyDisappearedUnitIdsInto(confirmedAbsentHeroIds);
             }
-            foreach (long knownPid in _knownPlayerIds)
+            if (_reconnectReconciler.HasAnyAwaitingReplacement)
             {
-                if (_reconnectReconciler.IsAwaitingReplacement(knownPid))
-                {
-                    if (suspendedReplacementHeroIds == null) suspendedReplacementHeroIds = new List<long>(4);
-                    if (!suspendedReplacementHeroIds.Contains(knownPid)) suspendedReplacementHeroIds.Add(knownPid);
-                }
+                if (suspendedReplacementHeroIds == null) suspendedReplacementHeroIds = new List<long>(4);
+                _reconnectReconciler.CopyAwaitingReplacementIdsInto(suspendedReplacementHeroIds);
             }
             for (int i = 0; i < players.Count; i++)
             {

@@ -8,9 +8,9 @@ namespace MonsterPathPredictor.Runtime
 {
     internal sealed partial class MonsterPickerPopup
     {
-        private float BuildMonstersTab(
+        private float BuildOrUpdateMonstersTab(
             IReadOnlyList<LiveMonsterInfo> visible,
-            IReadOnlyList<TrackedPlayer> players,
+            int activeVirtualCount,
             VirtualPlayerSandbox sandbox,
             long selectedMonsterId,
             CompactLayout layout,
@@ -20,22 +20,45 @@ namespace MonsterPathPredictor.Runtime
             int rowsPerPage)
         {
             float y = 0f;
-            int activeVirtualCount = sandbox != null ? sandbox.CountActiveOverrides(players) : 0;
-            bool hasVirtual = activeVirtualCount > 0;
+            bool hasVirtual = activeVirtualCount > 0 && sandbox != null;
             float bannerH = rowW < 120f ? Math.Min(layout.MaxContentHeight, 28f) : (layout.RowH < 28f ? 22f : 26f);
             // Always reserve space for at least one selectable monster row FIRST before showing the virtual banner.
             float minForBannerAndOneRow = bannerH + layout.RowGap + (visible.Count > 0 ? layout.RowH : 22f);
-            if (hasVirtual && layout.MaxContentHeight >= minForBannerAndOneRow)
+            bool showBanner = hasVirtual && layout.MaxContentHeight >= minForBannerAndOneRow;
+            if (showBanner)
             {
-                var banner = BuildVirtualActiveBanner(activeVirtualCount, rowW, bannerH, sandbox.LayoutGeneration);
-                banner.SetXY(0f, y);
-                _contentHost.AddChild(banner);
+                int layoutGen = sandbox.LayoutGeneration;
+                string bannerSig = activeVirtualCount + "|" + (int)Math.Round(rowW * 10f) + "|" + (int)Math.Round(bannerH * 10f) + "|" + _currentMatchGen + "|" + layoutGen;
+                if (_cachedVirtualBanner == null || _cachedVirtualBanner.isDisposed || _cachedVirtualBannerSig != bannerSig)
+                {
+                    if (_cachedVirtualBanner != null)
+                    {
+                        if (!_cachedVirtualBanner.isDisposed && _cachedVirtualBanner.parent == _contentHost)
+                            _contentHost.RemoveChild(_cachedVirtualBanner, true);
+                        else if (!_cachedVirtualBanner.isDisposed)
+                            _cachedVirtualBanner.Dispose();
+                    }
+                    _cachedVirtualBanner = BuildVirtualActiveBanner(activeVirtualCount, rowW, bannerH, layoutGen);
+                    _cachedVirtualBannerSig = bannerSig;
+                    _contentHost.AddChild(_cachedVirtualBanner);
+                }
+                _cachedVirtualBanner.SetXY(0f, y);
                 y += bannerH + layout.RowGap;
+            }
+            else if (_cachedVirtualBanner != null)
+            {
+                if (!_cachedVirtualBanner.isDisposed && _cachedVirtualBanner.parent == _contentHost)
+                    _contentHost.RemoveChild(_cachedVirtualBanner, true);
+                else if (!_cachedVirtualBanner.isDisposed)
+                    _cachedVirtualBanner.Dispose();
+                _cachedVirtualBanner = null;
+                _cachedVirtualBannerSig = string.Empty;
             }
 
             float availListH = Math.Max(0f, layout.MaxContentHeight - y);
             if (visible.Count == 0)
             {
+                DisposeAllCachedMonsterRows();
                 float emptyH = Math.Min(42f, availListH);
                 PopupPagination.ClampChildVertical(Math.Max(1f, emptyH), (emptyH - 18f) * 0.5f, 20f, out float relY, out float lblH);
                 _emptyText.visible = emptyH >= 8f;
@@ -49,16 +72,106 @@ namespace MonsterPathPredictor.Runtime
             int count = Math.Min(rowsPerPage, visible.Count - start);
             float rowStep = layout.RowH + layout.RowGap;
             bool showRows = layout.RowH >= 10f && availListH >= layout.RowH;
-            if (!showRows) return y;
+            if (!showRows)
+            {
+                DisposeAllCachedMonsterRows();
+                return y;
+            }
 
             int fitRows = Math.Max(1, Math.Min(count, (int)((availListH + layout.RowGap) / rowStep)));
+            _nextMonsterRowsBuf.Clear();
             for (int i = 0; i < fitRows; i++)
             {
-                var row = BuildMonsterRow(visible[start + i], selectedMonsterId, layout.RowH, rowW);
-                row.SetXY(0f, y + i * rowStep);
-                _contentHost.AddChild(row);
+                var info = visible[start + i];
+                var st = info.State;
+                string rowSig = BuildMonsterRowSignature(st, selectedMonsterId, layout.RowH, rowW);
+                int matchIdx = FindCachedMonsterRow(st.MonsterId, st.SpawnSequence);
+                CachedMonsterRow entry;
+                if (matchIdx >= 0)
+                {
+                    entry = _cachedMonsterRows[matchIdx];
+                    _cachedMonsterRows.RemoveAt(matchIdx);
+                    if (entry.Container == null || entry.Container.isDisposed || entry.RowSignature != rowSig)
+                    {
+                        if (entry.Container != null && !entry.Container.isDisposed)
+                        {
+                            if (entry.Container.parent == _contentHost) _contentHost.RemoveChild(entry.Container, true);
+                            else entry.Container.Dispose();
+                        }
+                        entry.Container = BuildMonsterRow(info, selectedMonsterId, layout.RowH, rowW);
+                        entry.RowSignature = rowSig;
+                        _contentHost.AddChild(entry.Container);
+                    }
+                }
+                else
+                {
+                    entry = new CachedMonsterRow
+                    {
+                        MonsterId = st.MonsterId,
+                        SpawnSequence = st.SpawnSequence,
+                        RowSignature = rowSig,
+                        Container = BuildMonsterRow(info, selectedMonsterId, layout.RowH, rowW)
+                    };
+                    _contentHost.AddChild(entry.Container);
+                }
+
+                entry.Container.SetXY(0f, y + i * rowStep);
+                _nextMonsterRowsBuf.Add(entry);
             }
+
+            // Dispose only rows that left the visible slice.
+            DisposeAllCachedMonsterRows();
+            for (int i = 0; i < _nextMonsterRowsBuf.Count; i++)
+            {
+                _cachedMonsterRows.Add(_nextMonsterRowsBuf[i]);
+            }
+            _nextMonsterRowsBuf.Clear();
+
             return Math.Min(layout.MaxContentHeight, y + fitRows * rowStep + layout.RowGap);
+        }
+
+        private int FindCachedMonsterRow(long monsterId, int spawnSeq)
+        {
+            for (int i = 0; i < _cachedMonsterRows.Count; i++)
+            {
+                var r = _cachedMonsterRows[i];
+                if (r.MonsterId == monsterId && r.SpawnSequence == spawnSeq) return i;
+            }
+            return -1;
+        }
+
+        private void DisposeAllCachedMonsterRows()
+        {
+            for (int i = 0; i < _cachedMonsterRows.Count; i++)
+            {
+                var c = _cachedMonsterRows[i].Container;
+                if (c != null && !c.isDisposed)
+                {
+                    if (_contentHost != null && !_contentHost.isDisposed && c.parent == _contentHost)
+                        _contentHost.RemoveChild(c, true);
+                    else
+                        c.Dispose();
+                }
+            }
+            _cachedMonsterRows.Clear();
+        }
+
+        private string BuildMonsterRowSignature(MonsterState st, long selectedMonsterId, float rowH, float rowW)
+        {
+            var sb = _rowSigBuilder;
+            sb.Clear();
+            sb.Append(st.MonsterId).Append('#')
+              .Append(st.SpawnSequence).Append('|')
+              .Append(st.MonsterId == selectedMonsterId ? 'S' : 'U').Append('|')
+              .Append(st.ActionOrderRank).Append('|')
+              .Append(st.IsCurrentlyActing ? 'C' : (st.HasActedThisRound ? 'D' : 'W')).Append('|')
+              .Append(st.DisplayName ?? st.Name).Append('|')
+              .Append(st.CurrentLandId).Append('|')
+              .Append(st.HasHp ? st.Hp.ToString() : "?").Append('/').Append(st.MaxHp).Append('|')
+              .Append(st.IsNormalAggressive ? 'A' : 'N').Append('|')
+              .Append((int)Math.Round(rowW * 10f)).Append('x').Append((int)Math.Round(rowH * 10f)).Append('|')
+              .Append(_currentMatchGen).Append(':').Append(_currentLayoutGen);
+            return sb.ToString();
         }
 
         private GComponent BuildVirtualActiveBanner(int overrideCount, float w, float h, int layoutGen)
@@ -363,12 +476,13 @@ namespace MonsterPathPredictor.Runtime
             int capturedMatchGen = _currentMatchGen;
             int capturedLayoutGen = _currentLayoutGen;
             int capturedSpawnSeq = st.SpawnSequence;
+            bool capturedExpectedDeselect = isSelected;
             row.onRollOver.Add(() => DrawRowBg(bg, rowW, rowHeight, isSelected, hasActed, isActing, hovered: true));
             row.onRollOut.Add(() => DrawRowBg(bg, rowW, rowHeight, isSelected, hasActed, isActing, hovered: false));
             row.onClick.Add(() =>
             {
-                // Auto-close is owned by the controller after validating match, layout, incarnation, and renderability.
-                MonsterSelected?.Invoke(capturedId, capturedMatchGen, capturedLayoutGen, capturedSpawnSeq);
+                // Auto-close is owned by the controller after validating match, layout, incarnation, select/deselect intent, and renderability.
+                MonsterSelected?.Invoke(capturedId, capturedMatchGen, capturedLayoutGen, capturedSpawnSeq, capturedExpectedDeselect);
             });
             return row;
         }

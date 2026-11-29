@@ -54,6 +54,34 @@ namespace MonsterPathPredictor.Core
         }
 
         /// <summary>
+        /// Overload that distinguishes an absent legacy <c>configVersion</c> from a present,
+        /// malformed/unreadable value (e.g. <c>"oops"</c>). Present but unreadable versions
+        /// never trigger destructive legacy default rewrites.
+        /// </summary>
+        public static MigrationPlan PlanMigration(
+            bool hasAnyKnownKey,
+            bool hasVersionKey,
+            bool hasValidVersion,
+            int existingVersion,
+            bool hasPickerKey,
+            string rawPickerKey,
+            string normalizedClearKey,
+            Func<string, string> normalizeHotkeyOrNull)
+        {
+            if (hasVersionKey && !hasValidVersion)
+            {
+                return new MigrationPlan(false, false, null, existingVersion);
+            }
+            return PlanMigration(
+                hasAnyKnownKey,
+                hasVersionKey ? existingVersion : 1,
+                hasPickerKey,
+                rawPickerKey,
+                normalizedClearKey,
+                normalizeHotkeyOrNull);
+        }
+
+        /// <summary>
         /// Computes an idempotent migration plan for an existing config file.
         /// Prevents colliding PickerHotkey with ClearHotkey when a legacy user bound ClearHotkey=F10
         /// (explicitly pinning PickerHotkey="F8" so default registration cannot overwrite it to F10!).
@@ -223,6 +251,18 @@ namespace MonsterPathPredictor.Core
     }
 
     /// <summary>
+    /// Explicit outcome of checking the backing config file on disk.
+    /// Distinguishes an unchanged valid file from an unreadable/corrupt file so a failed
+    /// parse can never be mistaken for "unchanged" and overwritten.
+    /// </summary>
+    public enum ConfigReloadStatus
+    {
+        Unchanged = 0,
+        Reloaded = 1,
+        Failed = 2
+    }
+
+    /// <summary>
     /// Minimal storage abstraction wrapping CesiumLoader's ModConfig so the full load / migrate /
     /// reload-if-changed / merge / save / retry persistence boundary is directly unit-testable.
     /// </summary>
@@ -230,6 +270,7 @@ namespace MonsterPathPredictor.Core
     {
         long StoreRevision { get; }
         bool Has(string key);
+        bool TryGetInt(string key, out int value);
         bool GetBool(string key, bool defaultValue);
         int GetInt(string key, int defaultValue);
         float GetFloat(string key, float defaultValue);
@@ -238,10 +279,8 @@ namespace MonsterPathPredictor.Core
         void Set(string key, int value);
         void Set(string key, float value);
         void Set(string key, string value);
-        bool ReloadIfChanged();
-        bool Save();
-        bool SaveIfDirty();
-        bool TrySaveIfRevisionMatches(long expectedRevision, out bool revisionConflict);
+        ConfigReloadStatus ReloadIfChanged();
+        bool TrySaveIfRevisionMatches(long expectedRevision, bool onlyIfDirty, out bool revisionConflict, out bool reloadFailed);
     }
 
     /// <summary>
@@ -272,13 +311,23 @@ namespace MonsterPathPredictor.Core
         {
             if (store == null) return false;
             bool hasAny = HasAnyExistingKey(store);
-            int existingVer = store.GetInt("configVersion", 1);
+            bool hasVersionKey = store.Has("configVersion");
+            int existingVer = 1;
+            bool hasValidVersion = !hasVersionKey || store.TryGetInt("configVersion", out existingVer);
             bool hasPicker = store.Has("pickerHotkey");
             string rawPicker = hasPicker ? store.GetString("pickerHotkey", "") : null;
             string rawClear = store.GetString("clearHotkey", "Escape");
             string normClear = (normalizeHotkeyOrNull != null ? normalizeHotkeyOrNull(rawClear) : null) ?? "Escape";
 
-            var plan = ConfigMigrationLogic.PlanMigration(hasAny, existingVer, hasPicker, rawPicker, normClear, normalizeHotkeyOrNull);
+            var plan = ConfigMigrationLogic.PlanMigration(
+                hasAny,
+                hasVersionKey,
+                hasValidVersion,
+                existingVer,
+                hasPicker,
+                rawPicker,
+                normClear,
+                normalizeHotkeyOrNull);
             if (!plan.NeedsMigration) return false;
 
             if (plan.SetClearOnEmptyClickFalse)
@@ -309,35 +358,72 @@ namespace MonsterPathPredictor.Core
                 return settings;
             }
 
+            const int MaxCommitAttempts = 3;
             try
             {
                 saveOk = true;
-                bool migrated = ApplyMigrationsIfNeeded(store, normalizeHotkeyOrNull);
-                if (migrated) _pendingMigrationSave = true;
-
-                string rawClearBefore = store.GetString("clearHotkey", "Escape");
-                string rawPickerBefore = store.Has("pickerHotkey") ? store.GetString("pickerHotkey", "") : null;
-                ConfigMigrationLogic.ResolveEffectiveHotkeys(
-                    rawClearBefore,
-                    rawPickerBefore,
-                    normalizeHotkeyOrNull,
-                    out _,
-                    out _,
-                    out string pickerDefault);
-
-                if (isInitial)
+                for (int attempt = 0; attempt < MaxCommitAttempts; attempt++)
                 {
-                    applyDefaultsAndDocs?.Invoke(store, pickerDefault);
+                    var reloadStatus = store.ReloadIfChanged();
+                    if (reloadStatus == ConfigReloadStatus.Failed)
+                    {
+                        saveOk = false;
+                        if (isInitial) _pendingMigrationSave = true;
+                        var safe = fallbackOnError != null ? fallbackOnError.Clone() : ReadSettingsOnly(store, normalizeHotkeyOrNull);
+                        safe.ClampInPlace();
+                        return safe;
+                    }
+
+                    long expectedRev = store.StoreRevision;
+                    bool migrated = ApplyMigrationsIfNeeded(store, normalizeHotkeyOrNull);
+                    if (migrated) _pendingMigrationSave = true;
+
+                    string rawClearBefore = store.GetString("clearHotkey", "Escape");
+                    string rawPickerBefore = store.Has("pickerHotkey") ? store.GetString("pickerHotkey", "") : null;
+                    ConfigMigrationLogic.ResolveEffectiveHotkeys(
+                        rawClearBefore,
+                        rawPickerBefore,
+                        normalizeHotkeyOrNull,
+                        out _,
+                        out _,
+                        out string pickerDefault);
+
+                    if (isInitial)
+                    {
+                        applyDefaultsAndDocs?.Invoke(store, pickerDefault);
+                    }
+
+                    settings = ReadSettingsOnly(store, normalizeHotkeyOrNull);
+
+                    if (!(isInitial || migrated || _pendingMigrationSave))
+                    {
+                        saveOk = true;
+                        return settings;
+                    }
+
+                    bool ok = store.TrySaveIfRevisionMatches(
+                        expectedRev,
+                        onlyIfDirty: !_pendingMigrationSave,
+                        out bool conflict,
+                        out bool commitReloadFailed);
+                    if (ok)
+                    {
+                        _pendingMigrationSave = false;
+                        saveOk = true;
+                        return settings;
+                    }
+
+                    if (commitReloadFailed || !conflict)
+                    {
+                        _pendingMigrationSave = true;
+                        saveOk = false;
+                        return settings;
+                    }
+                    // Concurrent external edit landed before commit: reload and retry cleanly.
                 }
 
-                settings = ReadSettingsOnly(store, normalizeHotkeyOrNull);
-
-                if (isInitial || migrated || _pendingMigrationSave)
-                {
-                    saveOk = _pendingMigrationSave ? store.Save() : store.SaveIfDirty();
-                    _pendingMigrationSave = !saveOk;
-                }
-
+                _pendingMigrationSave = true;
+                saveOk = false;
                 return settings;
             }
             catch
@@ -356,7 +442,19 @@ namespace MonsterPathPredictor.Core
             Func<string, string> normalizeHotkeyOrNull,
             out PredictorSettings mergedFromDisk)
         {
+            return SaveStylePatchInternal(store, patch, normalizeHotkeyOrNull, skipInitialReload: false, out mergedFromDisk, out _);
+        }
+
+        private bool SaveStylePatchInternal(
+            IConfigStore store,
+            StylePendingPatch patch,
+            Func<string, string> normalizeHotkeyOrNull,
+            bool skipInitialReload,
+            out PredictorSettings mergedFromDisk,
+            out bool reloadFailed)
+        {
             mergedFromDisk = null;
+            reloadFailed = false;
             if (store == null) return false;
 
             const int MaxCommitAttempts = 3;
@@ -364,12 +462,21 @@ namespace MonsterPathPredictor.Core
             {
                 for (int attempt = 0; attempt < MaxCommitAttempts; attempt++)
                 {
-                    if (store.ReloadIfChanged() || attempt > 0)
+                    if (!skipInitialReload || attempt > 0)
                     {
-                        bool migrated = ApplyMigrationsIfNeeded(store, normalizeHotkeyOrNull);
-                        if (migrated) _pendingMigrationSave = true;
-                        mergedFromDisk = ReadSettingsOnly(store, normalizeHotkeyOrNull);
-                        patch?.ApplyTo(mergedFromDisk);
+                        var status = store.ReloadIfChanged();
+                        if (status == ConfigReloadStatus.Failed)
+                        {
+                            reloadFailed = true;
+                            return false;
+                        }
+                        if (status == ConfigReloadStatus.Reloaded || attempt > 0)
+                        {
+                            bool migrated = ApplyMigrationsIfNeeded(store, normalizeHotkeyOrNull);
+                            if (migrated) _pendingMigrationSave = true;
+                            mergedFromDisk = ReadSettingsOnly(store, normalizeHotkeyOrNull);
+                            patch?.ApplyTo(mergedFromDisk);
+                        }
                     }
 
                     long expectedRev = store.StoreRevision;
@@ -387,12 +494,17 @@ namespace MonsterPathPredictor.Core
 
                     if (!dirty && !_pendingMigrationSave) return true;
 
-                    bool ok = store.TrySaveIfRevisionMatches(expectedRev, out bool conflict);
+                    bool ok = store.TrySaveIfRevisionMatches(expectedRev, onlyIfDirty: false, out bool conflict, out bool commitReloadFailed);
                     if (ok)
                     {
                         _pendingMigrationSave = false;
                         patch?.Clear();
                         return true;
+                    }
+                    if (commitReloadFailed)
+                    {
+                        reloadFailed = true;
+                        return false;
                     }
                     if (!conflict)
                     {
@@ -458,7 +570,12 @@ namespace MonsterPathPredictor.Core
             {
                 try
                 {
-                    if (store.ReloadIfChanged())
+                    var status = store.ReloadIfChanged();
+                    if (status == ConfigReloadStatus.Failed)
+                    {
+                        reloadFailed = true;
+                    }
+                    else if (status == ConfigReloadStatus.Reloaded)
                     {
                         bool migrated = ApplyMigrationsIfNeeded(store, normalizeHotkeyOrNull);
                         if (migrated) _pendingMigrationSave = true;
@@ -500,7 +617,7 @@ namespace MonsterPathPredictor.Core
                 return new StylePersistOutcome(working, styleChanged, planInputsChanged, externalChanged, reloadFailed, saveAttempted: true, saveOk: false);
             }
 
-            bool saved = SaveStylePatch(store, effectivePatch, normalizeHotkeyOrNull, out var mergedDisk);
+            bool saved = SaveStylePatchInternal(store, effectivePatch, normalizeHotkeyOrNull, skipInitialReload: true, out var mergedDisk, out bool saveReloadFailed);
             if (mergedDisk != null)
             {
                 if (!mergedDisk.PlanInputsEqual(working)) planInputsChanged = true;
@@ -508,7 +625,7 @@ namespace MonsterPathPredictor.Core
                 working = mergedDisk;
             }
 
-            return new StylePersistOutcome(working, styleChanged, planInputsChanged, externalChanged, reloadFailed: false, saveAttempted: true, saveOk: saved);
+            return new StylePersistOutcome(working, styleChanged, planInputsChanged, externalChanged, reloadFailed: saveReloadFailed, saveAttempted: true, saveOk: saved);
         }
 
         private static PredictorSettings ReadSettingsOnly(IConfigStore store, Func<string, string> normalizeHotkeyOrNull)

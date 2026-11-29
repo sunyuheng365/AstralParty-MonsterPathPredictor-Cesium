@@ -8,7 +8,7 @@ namespace MonsterPathPredictor.Runtime
 {
     internal sealed partial class MonsterPickerPopup
     {
-        private static void ComputeVirtualTabLayout(
+        private void GetOrComputeVirtualTabLayout(
             IReadOnlyList<TrackedPlayer> players,
             BoardGraph board,
             VirtualPlayerSandbox sandbox,
@@ -42,8 +42,54 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
             int neighborCount = neighbors.Count;
+            int effectivePlayerCount = sandbox != null ? playerCount : 0;
 
-            if (playerCount == 0 || sandbox == null)
+            if (_cachedVirtualLayoutValid &&
+                Math.Abs(_cachedVirtualStageH - stageHeight) < 0.01f &&
+                Math.Abs(_cachedVirtualContentW - contentW) < 0.01f &&
+                _cachedVirtualPlayerCount == effectivePlayerCount &&
+                _cachedVirtualHasLivingSelected == hasLivingSelected &&
+                _cachedVirtualNeighborCount == neighborCount &&
+                _cachedVirtualRows != null &&
+                _cachedVirtualPages != null)
+            {
+                layout = _cachedVirtualLayout;
+                rows = _cachedVirtualRows;
+                pages = _cachedVirtualPages;
+                rowGap = _cachedVirtualRowGap;
+                neighborCols = _cachedVirtualNeighborCols;
+                return;
+            }
+
+            ComputeVirtualTabLayoutFromCounts(
+                effectivePlayerCount, hasLivingSelected, neighborCount, stageHeight, contentW,
+                out layout, out rows, out pages, out rowGap, out neighborCols);
+            _cachedVirtualLayoutValid = true;
+            _cachedVirtualStageH = stageHeight;
+            _cachedVirtualContentW = contentW;
+            _cachedVirtualPlayerCount = effectivePlayerCount;
+            _cachedVirtualHasLivingSelected = hasLivingSelected;
+            _cachedVirtualNeighborCount = neighborCount;
+            _cachedVirtualLayout = layout;
+            _cachedVirtualRows = rows;
+            _cachedVirtualPages = pages;
+            _cachedVirtualRowGap = rowGap;
+            _cachedVirtualNeighborCols = neighborCols;
+        }
+
+        private static void ComputeVirtualTabLayoutFromCounts(
+            int playerCount,
+            bool hasLivingSelected,
+            int neighborCount,
+            float stageHeight,
+            float contentW,
+            out CompactLayout layout,
+            out List<PopupPagination.VirtualRowItem> rows,
+            out List<PageSlice> pages,
+            out float rowGap,
+            out int neighborCols)
+        {
+            if (playerCount == 0)
             {
                 layout = ComputeCompactLayout(stageHeight, showPager: false);
                 rows = new List<PopupPagination.VirtualRowItem>();

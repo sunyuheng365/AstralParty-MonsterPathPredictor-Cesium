@@ -637,16 +637,24 @@ namespace MonsterPathPredictor.Runtime
             }
             if (planCount > 0)
             {
-                // Place every unobserved planned tile immediately before the earliest later planned tile
-                // that already appears in order (preserving planned order across partial arrival observations!).
+                // One-shot 1096 tile effects trigger on the FIRST arrival at each tile, so deduplicate
+                // plannedMoveNodeOrder to first occurrences before anchoring unobserved tiles (prevents
+                // a later revisit like [6, 5, 6] from pulling tile 5 ahead of the first visit to 6!).
+                var uniquePlan = new List<int>(planCount);
                 for (int i = 0; i < planCount; i++)
                 {
                     int landId = plannedMoveNodeOrder[i];
+                    if (FindFirstLandIndex(uniquePlan, landId) == int.MaxValue)
+                        uniquePlan.Add(landId);
+                }
+                for (int i = 0; i < uniquePlan.Count; i++)
+                {
+                    int landId = uniquePlan[i];
                     if (FindFirstLandIndex(order, landId) != int.MaxValue) continue;
                     int insertIdx = order.Count;
-                    for (int j = i + 1; j < planCount; j++)
+                    for (int j = i + 1; j < uniquePlan.Count; j++)
                     {
-                        int laterIdx = FindFirstLandIndex(order, plannedMoveNodeOrder[j]);
+                        int laterIdx = FindFirstLandIndex(order, uniquePlan[j]);
                         if (laterIdx != int.MaxValue)
                         {
                             insertIdx = laterIdx;
@@ -1299,7 +1307,7 @@ namespace MonsterPathPredictor.Runtime
                 if (eff.Buff.Buff != null)
                 {
                     var b = eff.Buff.Buff;
-                    entries.Add(new LiveBuffEntry(b.UniqueId, b.BuffId, b.Progress, b.Source != null ? b.Source.Id : 0));
+                    entries.Add(new LiveBuffEntry(b.UniqueId, b.BuffId, b.Progress, b.Source != null ? b.Source.Id : 0, hasExplicitKey: true));
                 }
                 else if (eff.Buff.Buffs != null)
                 {
@@ -1308,7 +1316,7 @@ namespace MonsterPathPredictor.Runtime
                         var b = kv.Value;
                         if (b == null) continue;
                         long uid = b.UniqueId != 0 ? b.UniqueId : kv.Key;
-                        entries.Add(new LiveBuffEntry(uid, b.BuffId, b.Progress, b.Source != null ? b.Source.Id : 0));
+                        entries.Add(new LiveBuffEntry(uid, b.BuffId, b.Progress, b.Source != null ? b.Source.Id : 0, hasExplicitKey: true));
                     }
                 }
                 rec.BuffEntries = entries;

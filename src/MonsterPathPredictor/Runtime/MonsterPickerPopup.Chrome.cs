@@ -35,7 +35,7 @@ namespace MonsterPathPredictor.Runtime
                 opaque = true,
                 draggable = true,
                 sortingOrder = 2200,
-                visible = IsOpen
+                visible = IsOpen && !_suppressedByViewport
             };
             // Register in FairyGUI's capture phase so OnPopupTouchBegin cleans stale captures and
             // marks touchId active BEFORE child footer buttons (_minusBtn/_plusBtn/_clearBtn) run onTouchBegin!
@@ -114,7 +114,21 @@ namespace MonsterPathPredictor.Runtime
 
             _pagerHost = new GComponent { touchable = true, visible = false };
             _pagerHost.SetSize(PanelWidth, 28f);
-            _prevBtn = CreateGhostButton("◀", 28f, 22f, () => StepActivePage(-1), fontSize: 11);
+            _prevBtn = CreateGhostButton("◀", 28f, 22f, null, fontSize: 11);
+            _prevBtn.onTouchBegin.Add(ctx =>
+            {
+                int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
+                if (_pagerPressCapturesByTouchId.Count >= 8) _pagerPressCapturesByTouchId.Clear();
+                _pagerPressCapturesByTouchId[tid] = new PagerPressCapture { Tab = _activeTab, Delta = -1 };
+            });
+            _prevBtn.onClick.Add(ctx =>
+            {
+                int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
+                if (!_pagerPressCapturesByTouchId.TryGetValue(tid, out var cap)) return;
+                _pagerPressCapturesByTouchId.Remove(tid);
+                if (cap.Tab != _activeTab || cap.Delta != -1) return;
+                StepActivePage(-1);
+            });
             _prevBtn.SetXY(Padding, 3f);
             _pagerHost.AddChild(_prevBtn);
             _pageLabel = new GTextField
@@ -128,7 +142,21 @@ namespace MonsterPathPredictor.Runtime
             _pageLabel.SetXY(44f, 4f);
             _pageLabel.SetSize(PanelWidth - 88f, 20f);
             _pagerHost.AddChild(_pageLabel);
-            _nextBtn = CreateGhostButton("▶", 28f, 22f, () => StepActivePage(1), fontSize: 11);
+            _nextBtn = CreateGhostButton("▶", 28f, 22f, null, fontSize: 11);
+            _nextBtn.onTouchBegin.Add(ctx =>
+            {
+                int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
+                if (_pagerPressCapturesByTouchId.Count >= 8) _pagerPressCapturesByTouchId.Clear();
+                _pagerPressCapturesByTouchId[tid] = new PagerPressCapture { Tab = _activeTab, Delta = 1 };
+            });
+            _nextBtn.onClick.Add(ctx =>
+            {
+                int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
+                if (!_pagerPressCapturesByTouchId.TryGetValue(tid, out var cap)) return;
+                _pagerPressCapturesByTouchId.Remove(tid);
+                if (cap.Tab != _activeTab || cap.Delta != 1) return;
+                StepActivePage(1);
+            });
             _nextBtn.SetXY(PanelWidth - Padding - 28f, 3f);
             _pagerHost.AddChild(_nextBtn);
             _root.AddChild(_pagerHost);
@@ -554,6 +582,7 @@ namespace MonsterPathPredictor.Runtime
             IReadOnlyList<TrackedPlayer> players,
             IReadOnlyList<int> virtualNeighbors,
             VirtualPlayerSandbox sandbox,
+            int activeVirtualOverrides,
             long localPlayerId,
             long selectedId,
             PredictorSettings settings,
@@ -570,7 +599,7 @@ namespace MonsterPathPredictor.Runtime
               .Append(_currentLayoutGen).Append('|')
               .Append((int)_selectedColorRole).Append('|')
               .Append(_styleSaveFailed ? 'E' : 'O').Append('|')
-              .Append(selectedId).Append('|')
+              .Append(_activeTab == PickerPopupTab.Monsters ? selectedId : 0L).Append('|')
               .Append(settings.PreviewSteps).Append('|')
               .Append(settings.PickerHotkey).Append('|')
               .Append(settings.AllowNonAggressiveMonsters ? '1' : '0')
@@ -583,14 +612,18 @@ namespace MonsterPathPredictor.Runtime
                 sb.Append("VS:").Append(sandbox.SelectedPlayerId).Append(':')
                   .Append(sandbox.BoardPickArmed ? '1' : '0').Append(':')
                   .Append(sandbox.OverrideCount).Append('/')
-                  .Append(sandbox.CountActiveOverrides(players)).Append(':')
+                  .Append(activeVirtualOverrides).Append(':')
                   .Append(sandbox.HasAnyState ? '1' : '0').Append(':')
                   .Append(sandbox.CanUndo(sandbox.SelectedPlayerId) ? '1' : '0').Append('|');
             }
 
             if (_activeTab == PickerPopupTab.Monsters && visibleMonsters != null)
             {
-                for (int i = 0; i < visibleMonsters.Count; i++)
+                int totalCount = visibleMonsters.Count;
+                sb.Append("MC:").Append(totalCount).Append('|');
+                int sliceStart = Math.Max(0, pageIndex * rowsPerPage);
+                int sliceEnd = Math.Min(totalCount, sliceStart + rowsPerPage);
+                for (int i = sliceStart; i < sliceEnd; i++)
                 {
                     var st = visibleMonsters[i].State;
                     sb.Append(st.MonsterId).Append('#')
@@ -658,11 +691,20 @@ namespace MonsterPathPredictor.Runtime
             _activePopupTouchIds.Clear();
             _mouseOriginatedTouchIds.Clear();
             _clearPressCapturesByTouchId.Clear();
+            _pagerPressCapturesByTouchId.Clear();
             _minusPressTouchIds.Clear();
             _plusPressTouchIds.Clear();
             _hasRenderedContent = false;
             _lastRefreshDataRev = -1;
             _lastRefreshLocalRev = -1;
+            _lastRefreshSelectedSpawnSeq = -1;
+            _cachedStyleLayoutValid = false;
+            _cachedVirtualLayoutValid = false;
+            _contentHostTab = -1;
+            _cachedMonsterRows.Clear();
+            _nextMonsterRowsBuf.Clear();
+            _cachedVirtualBanner = null;
+            _cachedVirtualBannerSig = string.Empty;
             _monsterPageIndex = 0;
             _virtualPageIndex = 0;
             _stylePageIndex = 0;

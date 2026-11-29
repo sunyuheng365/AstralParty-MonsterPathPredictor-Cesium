@@ -76,7 +76,16 @@ namespace MonsterPathPredictor.Runtime
 
         public override void OnInitialize()
         {
-            _settings = PredictorConfig.Load(Config, isInitial: true, out bool saveOk);
+            bool saveOk;
+            try
+            {
+                _savingSelfConfig = true;
+                _settings = PredictorConfig.Load(Config, isInitial: true, out saveOk);
+            }
+            finally
+            {
+                _savingSelfConfig = false;
+            }
             _popup.SetStyleSaveFailed(!saveOk);
             _tracker.Start();
 
@@ -102,7 +111,17 @@ namespace MonsterPathPredictor.Runtime
         {
             if (_savingSelfConfig) return;
             var prev = _settings;
-            var reloaded = PredictorConfig.Load(Config, isInitial: false, out bool saveOk, fallbackOnError: prev);
+            PredictorSettings reloaded;
+            bool saveOk;
+            try
+            {
+                _savingSelfConfig = true;
+                reloaded = PredictorConfig.Load(Config, isInitial: false, out saveOk, fallbackOnError: prev);
+            }
+            finally
+            {
+                _savingSelfConfig = false;
+            }
             // Replay any unsaved local style edits on top of the freshly reloaded external config
             // so pending edits are never lost and the save-failure warning remains accurate.
             _pendingStylePatch.ApplyTo(reloaded);
@@ -280,7 +299,7 @@ namespace MonsterPathPredictor.Runtime
             return true;
         }
 
-        private void OnPopupMonsterSelected(long monsterId, int expectedMatchGen, int expectedLayoutGen, int expectedSpawnSeq)
+        private void OnPopupMonsterSelected(long monsterId, int expectedMatchGen, int expectedLayoutGen, int expectedSpawnSeq, bool expectedDeselect)
         {
             if (_awaitingPostLayoutUnitSync || _lastSnapshotInvalid || _boardScanIncomplete) return;
             if (!RefreshMatchAndVerifyGeneration(expectedMatchGen)) return;
@@ -302,16 +321,26 @@ namespace MonsterPathPredictor.Runtime
                 return;
             }
 
-            bool isDeselectSameIncarnation = _selectedMonsterId == monsterId &&
+            bool isCurrentlySelectedSameIncarnation = _selectedMonsterId == monsterId &&
                 (_selectedMonsterSpawnSeq <= 0 || expectedSpawnSeq <= 0 || _selectedMonsterSpawnSeq == expectedSpawnSeq);
+
+            // R6-M2: Enforce the exact select/deselect intent displayed when the row was pressed!
+            // If the user held a selected row intending to deselect it, and Clear removed the selection mid-hold,
+            // releasing the row MUST NOT reselect the monster; likewise a stale select press MUST NOT toggle off!
+            if (expectedDeselect != isCurrentlySelectedSameIncarnation)
+            {
+                _popupDataRevision++;
+                _popup.Invalidate();
+                return;
+            }
 
             // Stage locally, run fresh unit sync, verify incarnation + render gate, and ONLY THEN commit
             // selection/deselection, log, and auto-close popup!
             if (!TryCommitImmediateSelectionRender(
                 forceSync: true,
-                candidateMonsterId: isDeselectSameIncarnation ? 0L : monsterId,
+                candidateMonsterId: expectedDeselect ? 0L : monsterId,
                 candidateSpawnSeq: expectedSpawnSeq,
-                expectedDeselectMonsterId: isDeselectSameIncarnation ? monsterId : 0L,
+                expectedDeselectMonsterId: expectedDeselect ? monsterId : 0L,
                 closePopupOnSuccess: true,
                 logPrefix: "弹窗已锁定怪物：",
                 hideOnGateClosed: false,

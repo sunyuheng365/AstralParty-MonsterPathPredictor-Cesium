@@ -1158,6 +1158,21 @@ namespace MonsterPathPredictor.Core
                     _pendingSpawnOldRef.ContainsKey(unitId));
         }
 
+        public bool HasAnyAwaitingReplacement =>
+            _pendingRpcUnitIds.Count > 0 ||
+            _pendingInferredReconnectIds.Count > 0 ||
+            _pendingRpcOldRef.Count > 0 ||
+            _pendingSpawnOldRef.Count > 0;
+
+        public void CopyAwaitingReplacementIdsInto(List<long> target)
+        {
+            if (target == null) return;
+            foreach (long id in _pendingRpcUnitIds) if (id > 0 && !target.Contains(id)) target.Add(id);
+            foreach (long id in _pendingInferredReconnectIds) if (id > 0 && !target.Contains(id)) target.Add(id);
+            foreach (long id in _pendingRpcOldRef.Keys) if (id > 0 && !target.Contains(id)) target.Add(id);
+            foreach (long id in _pendingSpawnOldRef.Keys) if (id > 0 && !target.Contains(id)) target.Add(id);
+        }
+
         public bool IsAwaitingPendingSpawnReplacement(long unitId)
         {
             return unitId > 0 && _pendingSpawnOldRef.ContainsKey(unitId);

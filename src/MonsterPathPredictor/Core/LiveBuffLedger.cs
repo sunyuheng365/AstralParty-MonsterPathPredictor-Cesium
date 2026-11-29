@@ -9,13 +9,24 @@ namespace MonsterPathPredictor.Core
         public int BuffId { get; }
         public int Progress { get; }
         public int SourceSkillId { get; }
+        /// <summary>
+        /// True when <see cref="UniqueId"/> came from an explicit key (including an explicit map/field key of 0),
+        /// false for anonymous keyless entries that require synthetic distinct keys.
+        /// </summary>
+        public bool HasExplicitKey { get; }
 
         public LiveBuffEntry(long uniqueId, int buffId, int progress, int sourceSkillId)
+            : this(uniqueId, buffId, progress, sourceSkillId, hasExplicitKey: uniqueId != 0)
+        {
+        }
+
+        public LiveBuffEntry(long uniqueId, int buffId, int progress, int sourceSkillId, bool hasExplicitKey)
         {
             UniqueId = uniqueId;
             BuffId = buffId;
             Progress = progress;
             SourceSkillId = sourceSkillId;
+            HasExplicitKey = hasExplicitKey || uniqueId != 0;
         }
     }
 
@@ -179,7 +190,10 @@ namespace MonsterPathPredictor.Core
         {
             hasProblemStudent = null;
             hasMandarinDuck = null;
-            if (_hasConfirmedState && _hasCompleteInventory)
+            // Only let a complete ledger preempt a newer callback-time live sample when the ledger
+            // actually has protocol authority (so a stale presentation-only baseline never hides a
+            // newly arrived callback-time mark, while R5-M3 protocol authority stays protected!).
+            if (_hasConfirmedState && _hasCompleteInventory && _hasObservedProtocolOps)
             {
                 var summary = BuildSummary();
                 hasProblemStudent = summary.HasProblemStudent;
@@ -188,6 +202,20 @@ namespace MonsterPathPredictor.Core
             }
             if (liveEntriesAtCallback != null)
             {
+                if (!_hasObservedProtocolOps)
+                {
+                    bool foundPs = false;
+                    bool foundMd = false;
+                    for (int i = 0; i < liveEntriesAtCallback.Count; i++)
+                    {
+                        int bid = liveEntriesAtCallback[i].BuffId;
+                        if (bid == 2101001) foundPs = true;
+                        else if (bid == 10470101) foundMd = true;
+                    }
+                    hasProblemStudent = foundPs;
+                    hasMandarinDuck = foundMd;
+                    return;
+                }
                 var temp = new LiveBuffMap();
                 for (int i = 0; i < _pendingIncrementalOps.Count; i++)
                 {
@@ -203,8 +231,16 @@ namespace MonsterPathPredictor.Core
             if (_hasConfirmedState)
             {
                 var summary = BuildSummary();
-                if (summary.HasProblemStudent) hasProblemStudent = true;
-                if (summary.HasMandarinDuck) hasMandarinDuck = true;
+                if (_hasCompleteInventory)
+                {
+                    hasProblemStudent = summary.HasProblemStudent;
+                    hasMandarinDuck = summary.HasMandarinDuck;
+                }
+                else
+                {
+                    if (summary.HasProblemStudent) hasProblemStudent = true;
+                    if (summary.HasMandarinDuck) hasMandarinDuck = true;
+                }
             }
         }
 
@@ -232,17 +268,10 @@ namespace MonsterPathPredictor.Core
                 else if (op == 3)
                 {
                     // Shipped BuffContainer.ChangeBuff requires _buffDict.ContainsKey(Buff.UniqueId) before assignment.
-                    // Never invent an entry or latch reveal for an unconfirmed key (including UID 0 or before baseline!).
-                    if (_hasCompleteInventory)
-                    {
-                        if (!_byUniqueId.ContainsKey(e.UniqueId)) continue;
-                    }
-                    else
-                    {
-                        // On an incomplete ledger, only update keys already proven present by an earlier insert;
-                        // unresolved updates stay buffered in _pendingIncrementalOps until baseline seeding.
-                        if (e.UniqueId == 0 || !_byUniqueId.ContainsKey(e.UniqueId)) continue;
-                    }
+                    // Never invent an entry or latch reveal for an unconfirmed key; honor explicit key 0 ONLY when
+                    // key 0 is genuinely present in _byUniqueId!
+                    bool hasKey = e.HasExplicitKey || e.UniqueId != 0;
+                    if (!hasKey || !_byUniqueId.ContainsKey(e.UniqueId)) continue;
                     if (e.BuffId > 0) _explicitlyRemovedBuffIds.Remove(e.BuffId);
                     PutEntry(e);
                 }
@@ -252,8 +281,9 @@ namespace MonsterPathPredictor.Core
         private void PutEntry(LiveBuffEntry e)
         {
             if (e.BuffId <= 0) return;
-            long key = e.UniqueId != 0 ? e.UniqueId : (_syntheticKeyCounter--);
-            _byUniqueId[key] = new LiveBuffEntry(key, e.BuffId, e.Progress, e.SourceSkillId);
+            bool explicitKey = e.HasExplicitKey || e.UniqueId != 0;
+            long key = explicitKey ? e.UniqueId : (_syntheticKeyCounter--);
+            _byUniqueId[key] = new LiveBuffEntry(key, e.BuffId, e.Progress, e.SourceSkillId, hasExplicitKey: explicitKey);
             if (e.BuffId == 10671303 || (e.BuffId == 10671301 && e.Progress > 0))
             {
                 _wardenRevealedLatched = true;
@@ -262,7 +292,7 @@ namespace MonsterPathPredictor.Core
 
         private void RemoveEntry(LiveBuffEntry e)
         {
-            if (e.UniqueId != 0)
+            if (e.HasExplicitKey || e.UniqueId != 0)
             {
                 _byUniqueId.Remove(e.UniqueId);
                 return;

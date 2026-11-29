@@ -65,7 +65,19 @@ namespace MonsterPathPredictor.Runtime
 
             public bool IsAlreadyInstalled(object owner, TDelegate current)
             {
-                if (owner == null || current == null) return true;
+                if (owner == null) return _bindings.Count == 0;
+                if (current == null)
+                {
+                    // If an outgoing managed owner is still hooked while the incoming owner's callback
+                    // is null, return false so EnsureManaged runs and detaches the outgoing owner!
+                    for (int i = 0; i < _bindings.Count; i++)
+                    {
+                        var b = _bindings[i];
+                        if (!ReferenceEquals(b.Owner, owner) && b.Getter != null && b.Setter != null)
+                            return false;
+                    }
+                    return true;
+                }
                 var active = _active;
                 if (active != null && ReferenceEquals(active.Owner, owner) && active.Wrapped != null)
                 {
@@ -102,9 +114,31 @@ namespace MonsterPathPredictor.Runtime
             public void EnsureManaged(object owner, Func<TDelegate> getter, Action<TDelegate> setter, Func<TDelegate, TDelegate> wrap)
             {
                 if (owner == null || getter == null || setter == null) return;
+                // Always detach outgoing managed owners on ownership handoff, even when the incoming
+                // owner's callback is currently null!
+                DetachOutgoingManagedOwners(owner);
                 var current = getter();
                 if (current == null) return;
                 EnsureCore(owner, current, wrap, setter, getter);
+            }
+
+            private void DetachOutgoingManagedOwners(object incomingOwner)
+            {
+                for (int i = _bindings.Count - 1; i >= 0; i--)
+                {
+                    var existing = _bindings[i];
+                    if (ReferenceEquals(existing.Owner, incomingOwner)) continue;
+                    if (existing.Getter != null && existing.Setter != null)
+                    {
+                        try
+                        {
+                            RestoreBinding(existing, existing.Getter(), existing.Setter);
+                        }
+                        catch { }
+                        _bindings.RemoveAt(i);
+                        if (ReferenceEquals(_active, existing)) _active = _bindings.Count > 0 ? _bindings[_bindings.Count - 1] : null;
+                    }
+                }
             }
 
             private void EnsureCore(object owner, TDelegate current, Func<TDelegate, TDelegate> wrap, Action<TDelegate> assign, Func<TDelegate> getter)

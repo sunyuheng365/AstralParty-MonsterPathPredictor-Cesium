@@ -95,14 +95,16 @@ namespace MonsterPathPredictor.Core
         {
             if (!Rect.Contains(p, margin: 0f)) return false;
             var poly = Polygon;
-            if (poly == null || poly.Length < 3) return true;
+            if (poly == null || poly.Length < 2) return true;
+            if (poly.Length == 2) return DistanceToSegmentSq(p, poly[0], poly[1]) <= 1e-6f;
             return IsPointInPolygon(p, poly);
         }
 
         public float DistanceToPoint(Point2 p)
         {
             var poly = Polygon;
-            if (poly == null || poly.Length < 3) return Rect.DistanceToPoint(p);
+            if (poly == null || poly.Length < 2) return Rect.DistanceToPoint(p);
+            if (poly.Length == 2) return (float)Math.Sqrt(DistanceToSegmentSq(p, poly[0], poly[1]));
             if (Rect.Contains(p, margin: 0f) && IsPointInPolygon(p, poly)) return 0f;
             float minDistSq = float.MaxValue;
             int n = poly.Length;
@@ -806,11 +808,17 @@ namespace MonsterPathPredictor.Core
                     return true;
                 }
             }
+            // Exact signed-distance fallback matching TryClipSegmentToNearPlane / TryClipSegmentToDepthRange
+            // (never letting IEEE-754 double rounding disagree with the segment clipper at the exact plane!).
+            ExactSignedDepth(x, y, z, camX, camY, camZ, fwdX, fwdY, fwdZ, nearDist, out ExactInt nearNum, out _);
+            if (nearNum.IsNegative) return false;
+            if (checkFar)
+            {
+                ExactSignedDepth(x, y, z, camX, camY, camZ, -fwdX, -fwdY, -fwdZ, -farDist, out ExactInt farNum, out _);
+                if (farNum.IsNegative) return false;
+            }
             depth = ComputeCameraDepth(x, y, z, camX, camY, camZ, fwdX, fwdY, fwdZ);
-            if (double.IsNaN(depth) || double.IsInfinity(depth)) return false;
-            if (depth < nearDist) return false;
-            if (checkFar && depth > farDist) return false;
-            return true;
+            return !double.IsNaN(depth) && !double.IsInfinity(depth);
         }
 
         /// <summary>

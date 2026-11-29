@@ -1180,16 +1180,80 @@ namespace MonsterPathPredictor.Core
 
         public static List<PageSlice> PaginateStyleRows(IReadOnlyList<StyleRowItem> items, float gap, float maxPageHeight)
         {
-            var heights = new float[items.Count];
-            for (int i = 0; i < items.Count; i++) heights[i] = items[i].Height;
-            return Paginate(heights, gap, maxPageHeight);
+            var pages = new List<PageSlice>();
+            if (items == null || items.Count == 0)
+            {
+                pages.Add(new PageSlice(0, 0));
+                return pages;
+            }
+
+            float budget = Math.Max(1f, maxPageHeight);
+            int pageStart = 0;
+            float used = 0f;
+            int count = 0;
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                float h = Math.Max(1f, items[i].Height);
+                float needed = count == 0 ? h : (used + gap + h);
+                if (count > 0 && needed > budget)
+                {
+                    pages.Add(new PageSlice(pageStart, count));
+                    pageStart = i;
+                    used = h;
+                    count = 1;
+                }
+                else
+                {
+                    used = needed;
+                    count++;
+                }
+            }
+
+            if (count > 0)
+            {
+                pages.Add(new PageSlice(pageStart, count));
+            }
+            return pages;
         }
 
         public static List<PageSlice> PaginateVirtualRows(IReadOnlyList<VirtualRowItem> items, float gap, float maxPageHeight)
         {
-            var heights = new float[items.Count];
-            for (int i = 0; i < items.Count; i++) heights[i] = items[i].Height;
-            return Paginate(heights, gap, maxPageHeight);
+            var pages = new List<PageSlice>();
+            if (items == null || items.Count == 0)
+            {
+                pages.Add(new PageSlice(0, 0));
+                return pages;
+            }
+
+            float budget = Math.Max(1f, maxPageHeight);
+            int pageStart = 0;
+            float used = 0f;
+            int count = 0;
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                float h = Math.Max(1f, items[i].Height);
+                float needed = count == 0 ? h : (used + gap + h);
+                if (count > 0 && needed > budget)
+                {
+                    pages.Add(new PageSlice(pageStart, count));
+                    pageStart = i;
+                    used = h;
+                    count = 1;
+                }
+                else
+                {
+                    used = needed;
+                    count++;
+                }
+            }
+
+            if (count > 0)
+            {
+                pages.Add(new PageSlice(pageStart, count));
+            }
+            return pages;
         }
     }
 }

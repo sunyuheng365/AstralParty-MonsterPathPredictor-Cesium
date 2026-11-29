@@ -9,6 +9,40 @@ namespace MonsterPathPredictor.Runtime
 {
     internal sealed partial class MonsterPickerPopup
     {
+        private void GetOrComputeStyleTabLayout(
+            float stageHeight,
+            float contentW,
+            bool hasSaveWarn,
+            out CompactLayout layout,
+            out List<PopupPagination.StyleRowItem> rows,
+            out List<PageSlice> pages,
+            out float rowGap)
+        {
+            if (_cachedStyleLayoutValid &&
+                Math.Abs(_cachedStyleStageH - stageHeight) < 0.01f &&
+                Math.Abs(_cachedStyleContentW - contentW) < 0.01f &&
+                _cachedStyleSaveWarn == hasSaveWarn &&
+                _cachedStyleRows != null &&
+                _cachedStylePages != null)
+            {
+                layout = _cachedStyleLayout;
+                rows = _cachedStyleRows;
+                pages = _cachedStylePages;
+                rowGap = _cachedStyleRowGap;
+                return;
+            }
+
+            ComputeStyleTabLayout(stageHeight, contentW, hasSaveWarn, out layout, out rows, out pages, out rowGap);
+            _cachedStyleLayoutValid = true;
+            _cachedStyleStageH = stageHeight;
+            _cachedStyleContentW = contentW;
+            _cachedStyleSaveWarn = hasSaveWarn;
+            _cachedStyleLayout = layout;
+            _cachedStyleRows = rows;
+            _cachedStylePages = pages;
+            _cachedStyleRowGap = rowGap;
+        }
+
         private static void ComputeStyleTabLayout(
             float stageHeight,
             float contentW,
@@ -269,6 +303,7 @@ namespace MonsterPathPredictor.Runtime
                             float tx = c * (tW + tGap);
                             if (tIdx == 0)
                             {
+                                PostCombatMode targetMode = (PostCombatMode)(((int)settings.PostCombatMode + 1) % 3);
                                 string pcLabel = tW < 52f
                                     ? (settings.PostCombatMode == PostCombatMode.StopAtFirstCombat ? "截断" : (settings.PostCombatMode == PostCombatMode.RedBlueAfterCombat ? "红蓝" : "续行"))
                                     : (settings.PostCombatMode == PostCombatMode.StopAtFirstCombat ? "战后 · 截断" : (settings.PostCombatMode == PostCombatMode.RedBlueAfterCombat ? "战后 · 红蓝" : "战后 · 续行"));
@@ -279,13 +314,7 @@ namespace MonsterPathPredictor.Runtime
                                     new Color(1f, 1f, 1f, 0.04f),
                                     WithAlpha(Accent, 0.40f),
                                     Accent,
-                                    () =>
-                                    {
-                                        StyleMutationRequested?.Invoke(s =>
-                                        {
-                                            s.PostCombatMode = (PostCombatMode)(((int)s.PostCombatMode + 1) % 3);
-                                        });
-                                    },
+                                    () => StyleMutationRequested?.Invoke(s => s.PostCombatMode = targetMode),
                                     fontSize: tFont,
                                     radius: RadiusButton,
                                     hoverFill: AccentSoft,
@@ -295,11 +324,20 @@ namespace MonsterPathPredictor.Runtime
                                 _contentHost.AddChild(pcBtn);
                             }
                             else if (tIdx == 1)
-                                AddToggleChip("步数", settings.ShowStepNumbers, tx, y, tW, item.Height, tFont, () => StyleMutationRequested?.Invoke(s => s.ShowStepNumbers = !s.ShowStepNumbers));
+                            {
+                                bool desired = !settings.ShowStepNumbers;
+                                AddToggleChip("步数", settings.ShowStepNumbers, tx, y, tW, item.Height, tFont, () => StyleMutationRequested?.Invoke(s => s.ShowStepNumbers = desired));
+                            }
                             else if (tIdx == 2)
-                                AddToggleChip("依据", settings.ShowReasonTag, tx, y, tW, item.Height, tFont, () => StyleMutationRequested?.Invoke(s => s.ShowReasonTag = !s.ShowReasonTag));
+                            {
+                                bool desired = !settings.ShowReasonTag;
+                                AddToggleChip("依据", settings.ShowReasonTag, tx, y, tW, item.Height, tFont, () => StyleMutationRequested?.Invoke(s => s.ShowReasonTag = desired));
+                            }
                             else if (tIdx == 3)
-                                AddToggleChip(tW < 46f ? "满%" : "100%", settings.ShowDeterministicPercent, tx, y, tW, item.Height, tFont, () => StyleMutationRequested?.Invoke(s => s.ShowDeterministicPercent = !s.ShowDeterministicPercent));
+                            {
+                                bool desired = !settings.ShowDeterministicPercent;
+                                AddToggleChip(tW < 46f ? "满%" : "100%", settings.ShowDeterministicPercent, tx, y, tW, item.Height, tFont, () => StyleMutationRequested?.Invoke(s => s.ShowDeterministicPercent = desired));
+                            }
                         }
                         break;
                     }

@@ -161,11 +161,12 @@ namespace MonsterPathPredictor.Tests
             private bool _memDirty;
             public bool FailSave;
             public bool ThrowOnReload;
+            public bool FailReloadParse;
+            public bool FailCommitParse;
             public bool ThrowOnHas;
             public bool ThrowOnSet;
             public int ReloadCallCount;
             public int CommitAttemptCount;
-            public System.Action<FakeConfigStore> OnReloadBeforeCheck;
             public System.Action<FakeConfigStore> OnBeforeCommit;
 
             public long StoreRevision => _memRevision;
@@ -190,8 +191,17 @@ namespace MonsterPathPredictor.Tests
                 if (ThrowOnHas) throw new System.InvalidOperationException("simulated Has failure");
                 return _mem.ContainsKey(key);
             }
+            public bool TryGetInt(string key, out int value)
+            {
+                value = 0;
+                if (!_mem.TryGetValue(key, out var v) || v == null) return false;
+                if (v is int i) { value = i; return true; }
+                if (v is long l && l >= int.MinValue && l <= int.MaxValue) { value = (int)l; return true; }
+                if (v is string s) return int.TryParse(s, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out value);
+                return false;
+            }
             public bool GetBool(string key, bool defaultValue) => _mem.TryGetValue(key, out var v) && v is bool b ? b : defaultValue;
-            public int GetInt(string key, int defaultValue) => _mem.TryGetValue(key, out var v) && v is int i ? i : defaultValue;
+            public int GetInt(string key, int defaultValue) => TryGetInt(key, out int i) ? i : defaultValue;
             public float GetFloat(string key, float defaultValue) => _mem.TryGetValue(key, out var v) && v is float f ? f : defaultValue;
             public string GetString(string key, string defaultValue) => _mem.TryGetValue(key, out var v) && v is string s ? s : defaultValue;
             public void Set(string key, bool value) { if (ThrowOnSet) throw new System.InvalidOperationException("simulated Set failure"); _mem[key] = value; _memDirty = true; }
@@ -199,20 +209,20 @@ namespace MonsterPathPredictor.Tests
             public void Set(string key, float value) { if (ThrowOnSet) throw new System.InvalidOperationException("simulated Set failure"); _mem[key] = value; _memDirty = true; }
             public void Set(string key, string value) { if (ThrowOnSet) throw new System.InvalidOperationException("simulated Set failure"); _mem[key] = value; _memDirty = true; }
 
-            public bool ReloadIfChanged()
+            public ConfigReloadStatus ReloadIfChanged()
             {
                 ReloadCallCount++;
-                OnReloadBeforeCheck?.Invoke(this);
                 if (ThrowOnReload) throw new System.IO.IOException("simulated disk read error");
-                if (!_diskChangedExternally) return false;
+                if (FailReloadParse) return ConfigReloadStatus.Failed;
+                if (!_diskChangedExternally) return ConfigReloadStatus.Unchanged;
                 _mem = new System.Collections.Generic.Dictionary<string, object>(Disk, System.StringComparer.Ordinal);
                 _memRevision = _diskRevision;
                 _diskChangedExternally = false;
                 _memDirty = false;
-                return true;
+                return ConfigReloadStatus.Reloaded;
             }
 
-            public bool Save()
+            private bool WriteDisk()
             {
                 if (FailSave) return false;
                 Disk.Clear();
@@ -223,19 +233,27 @@ namespace MonsterPathPredictor.Tests
                 return true;
             }
 
-            public bool SaveIfDirty() => _memDirty ? Save() : true;
-
-            public bool TrySaveIfRevisionMatches(long expectedRevision, out bool revisionConflict)
+            public bool TrySaveIfRevisionMatches(long expectedRevision, bool onlyIfDirty, out bool revisionConflict, out bool reloadFailed)
             {
                 CommitAttemptCount++;
+                revisionConflict = false;
+                reloadFailed = false;
                 OnBeforeCommit?.Invoke(this);
+                if (FailCommitParse || FailReloadParse)
+                {
+                    reloadFailed = true;
+                    return false;
+                }
                 if (_diskRevision != expectedRevision)
                 {
                     revisionConflict = true;
                     return false;
                 }
-                revisionConflict = false;
-                return Save();
+                if (onlyIfDirty && !_memDirty)
+                {
+                    return true;
+                }
+                return WriteDisk();
             }
         }
 
@@ -280,12 +298,13 @@ namespace MonsterPathPredictor.Tests
             store.ExternalEditDisk("fontSize", 24);
             store.ExternalEditDisk("previewSteps", 16);
 
-            // 5. Simulate an additional external edit arriving BETWEEN the pre-mutate reload and the pre-save reload!
-            int reloadCountBeforeEdit = store.ReloadCallCount;
-            store.OnReloadBeforeCheck = st =>
+            // 5. Simulate an additional external edit arriving BETWEEN the pre-mutate reload and commit!
+            bool injectedGap = false;
+            store.OnBeforeCommit = st =>
             {
-                if (st.ReloadCallCount == reloadCountBeforeEdit + 2)
+                if (!injectedGap)
                 {
+                    injectedGap = true;
                     st.ExternalEditDisk("gapLength", 14.0f);
                 }
             };
@@ -311,7 +330,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(16, r2.Settings.PreviewSteps);
 
             // 6. Reload failure aborts save cleanly without clobbering disk and retains pending edit for later retry.
-            store.OnReloadBeforeCheck = null;
+            store.OnBeforeCommit = null;
             store.ThrowOnReload = true;
             var r3 = coord.ApplyStyleMutationAndPersist(store, r2.Settings, patch, s => s.DashLength = 20.0f, isFullReset: false, FakeNormalizeKey);
             Assert.True(r3.ReloadFailed);
@@ -319,10 +338,13 @@ namespace MonsterPathPredictor.Tests
             Assert.True(patch.HasPending);
             Assert.False(store.Disk.ContainsKey("dashLength"));
             store.ThrowOnReload = false;
+            int reloadsBeforeOrdinary = store.ReloadCallCount;
             var r4 = coord.ApplyStyleMutationAndPersist(store, r3.Settings, patch, _ => { }, isFullReset: false, FakeNormalizeKey);
             Assert.True(r4.SaveOk);
             Assert.False(patch.HasPending);
             Assert.Equal(20.0f, (float)store.Disk["dashLength"]);
+            // R6 Perf #3: unconflicted style click performs exactly ONE ReloadIfChanged() read!
+            Assert.Equal(1, store.ReloadCallCount - reloadsBeforeOrdinary);
         }
 
         [Fact]
@@ -385,5 +407,181 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(18, reloadFallback.PreviewSteps);
             Assert.True(coord.HasPendingMigrationSave);
         }
+
+        [Fact]
+        public void NonThrowingParseFailureMalformedSchemaVersionAndMigrationCommitConflictAreHandledSafely()
+        {
+            var coord = new ConfigPersistenceCoordinator();
+            var patch = new StylePendingPatch();
+            var store = new FakeConfigStore();
+            store.SeedDisk("configVersion", 3);
+            store.SeedDisk("pickerHotkey", "F8");
+            store.SeedDisk("clearHotkey", "Escape");
+            store.SeedDisk("clearOnEmptyClick", true);
+            store.SeedDisk("lineWidth", 4.5f);
+            store.SeedDisk("fontSize", 18);
+
+            var current = coord.Load(store, isInitial: false, FakeNormalizeKey, null, out bool loadOk);
+            Assert.True(loadOk);
+
+            // R6-H1: Non-throwing reload parse failure (like truncated config.json) MUST refuse to overwrite disk!
+            store.FailReloadParse = true;
+            var rFail1 = coord.ApplyStyleMutationAndPersist(store, current, patch, s => s.LineWidth = 6.0f, isFullReset: false, FakeNormalizeKey);
+            Assert.True(rFail1.ReloadFailed);
+            Assert.False(rFail1.SaveOk);
+            Assert.True(patch.HasPending);
+            Assert.Equal(4.5f, (float)store.Disk["lineWidth"]);
+
+            // R6-H1: Commit-time truncation (valid during initial read, truncated before commit) also refuses to overwrite!
+            store.FailReloadParse = false;
+            store.FailCommitParse = true;
+            var rFail2 = coord.ApplyStyleMutationAndPersist(store, rFail1.Settings, patch, _ => { }, isFullReset: false, FakeNormalizeKey);
+            Assert.True(rFail2.ReloadFailed);
+            Assert.False(rFail2.SaveOk);
+            Assert.True(patch.HasPending);
+            Assert.Equal(4.5f, (float)store.Disk["lineWidth"]);
+
+            // Recovery once file becomes valid again commits pending edit with 1 ReloadIfChanged read (Perf #3).
+            store.FailCommitParse = false;
+            int reloadsBefore = store.ReloadCallCount;
+            var rOk = coord.ApplyStyleMutationAndPersist(store, rFail2.Settings, patch, _ => { }, isFullReset: false, FakeNormalizeKey);
+            Assert.False(rOk.ReloadFailed);
+            Assert.True(rOk.SaveOk);
+            Assert.False(patch.HasPending);
+            Assert.Equal(6.0f, (float)store.Disk["lineWidth"]);
+            Assert.Equal(1, store.ReloadCallCount - reloadsBefore);
+
+            // R6-M4: Present but malformed configVersion ("oops") MUST NOT trigger destructive v1->v3 migration!
+            var malformedStore = new FakeConfigStore();
+            malformedStore.SeedDisk("configVersion", "oops");
+            malformedStore.SeedDisk("clearOnEmptyClick", true);
+            malformedStore.SeedDisk("pickerHotkey", "F8");
+            malformedStore.SeedDisk("clearHotkey", "Escape");
+            var malformedCoord = new ConfigPersistenceCoordinator();
+            var malformedLoaded = malformedCoord.Load(malformedStore, isInitial: false, FakeNormalizeKey, null, out bool malformedOk);
+            Assert.True(malformedOk);
+            Assert.True(malformedLoaded.ClearOnEmptyClick);
+            Assert.Equal("F8", malformedLoaded.PickerHotkey);
+            Assert.Equal("oops", malformedStore.Disk["configVersion"]);
+            Assert.Equal(0, malformedStore.CommitAttemptCount);
+
+            // Direct PlanMigration overload check for present-but-unreadable version.
+            var malformedPlan = ConfigMigrationLogic.PlanMigration(
+                hasAnyKnownKey: true,
+                hasVersionKey: true,
+                hasValidVersion: false,
+                existingVersion: 1,
+                hasPickerKey: true,
+                rawPickerKey: "F8",
+                normalizedClearKey: "Escape",
+                normalizeHotkeyOrNull: FakeNormalizeKey);
+            Assert.False(malformedPlan.NeedsMigration);
+
+            // R6-H2: Migration save inside Load() detects concurrent external edit at commit and preserves it!
+            var migConflictStore = new FakeConfigStore();
+            migConflictStore.SeedDisk("configVersion", 1);
+            migConflictStore.SeedDisk("pickerHotkey", "F8");
+            migConflictStore.SeedDisk("clearHotkey", "Escape");
+            migConflictStore.SeedDisk("fontSize", 18);
+            bool injectedFont = false;
+            migConflictStore.OnBeforeCommit = st =>
+            {
+                if (!injectedFont)
+                {
+                    injectedFont = true;
+                    st.ExternalEditDisk("fontSize", 30);
+                }
+            };
+            var migConflictCoord = new ConfigPersistenceCoordinator();
+            var migLoaded = migConflictCoord.Load(migConflictStore, isInitial: true, FakeNormalizeKey, null, out bool migSaveOk);
+            Assert.True(injectedFont);
+            Assert.True(migSaveOk);
+            Assert.True(migConflictStore.CommitAttemptCount >= 2);
+            Assert.Equal(3, (int)migConflictStore.Disk["configVersion"]);
+            Assert.Equal("F10", (string)migConflictStore.Disk["pickerHotkey"]);
+            Assert.Equal(30, (int)migConflictStore.Disk["fontSize"]);
+            Assert.Equal(30, migLoaded.FontSize);
+        }
+
+#if HAS_GAME_REFS
+        [Fact]
+        public void RealModConfigAdapterProtectsTruncatedDiskFilePreservesExternalEditsAndSkipsMalformedVersion()
+        {
+            string tempDir = System.IO.Path.Combine(
+                System.IO.Path.GetTempPath(),
+                "mpp_r6_cfg_" + System.Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(tempDir);
+            try
+            {
+                string cfgPath = System.IO.Path.Combine(tempDir, "config.json");
+                string modId = "TestMpp_" + System.Guid.NewGuid().ToString("N");
+                MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
+
+                // 1. Fresh install creates config.json with _comments and defaults cleanly.
+                var cfg = CesiumLoader.SDK.Configuration.ModConfig.ForModId(modId, tempDir);
+                var initSettings = MonsterPathPredictor.Config.PredictorConfig.Load(cfg, isInitial: true, out bool initOk);
+                Assert.True(initOk);
+                Assert.True(System.IO.File.Exists(cfgPath));
+                string initialJson = System.IO.File.ReadAllText(cfgPath);
+                Assert.Contains("\"_comments\"", initialJson);
+
+                // 2. R6-H1: Leave config.json truncated to invalid JSON, then attempt a lineWidth edit!
+                string truncated = "{\"pickerHotkey\":";
+                System.IO.File.WriteAllText(cfgPath, truncated);
+                var patch = new StylePendingPatch();
+                var truncOutcome = MonsterPathPredictor.Config.PredictorConfig.ApplyStyleMutationAndPersist(
+                    cfg,
+                    initSettings,
+                    patch,
+                    s => s.LineWidth = 7.5f,
+                    isFullReset: false);
+                Assert.True(truncOutcome.ReloadFailed);
+                Assert.False(truncOutcome.SaveOk);
+                Assert.True(patch.HasPending);
+                // Disk MUST STILL contain the exact truncated text untouched!
+                Assert.Equal(truncated, System.IO.File.ReadAllText(cfgPath));
+
+                // 3. Editor finishes writing valid JSON with fontSize=30 and custom key; retry commits BOTH!
+                string externalValid = "{\"configVersion\":3,\"pickerHotkey\":\"F10\",\"clearHotkey\":\"Escape\",\"fontSize\":30,\"lineWidth\":4.5,\"customUserNote\":\"keep-me\"}";
+                System.IO.File.WriteAllText(cfgPath, externalValid);
+                var recoveredOutcome = MonsterPathPredictor.Config.PredictorConfig.ApplyStyleMutationAndPersist(
+                    cfg,
+                    truncOutcome.Settings,
+                    patch,
+                    _ => { },
+                    isFullReset: false);
+                Assert.False(recoveredOutcome.ReloadFailed);
+                Assert.True(recoveredOutcome.SaveOk);
+                Assert.False(patch.HasPending);
+                Assert.Equal(30, recoveredOutcome.Settings.FontSize);
+                Assert.Equal(7.5f, recoveredOutcome.Settings.LineWidth);
+                string finalJson = System.IO.File.ReadAllText(cfgPath);
+                Assert.Contains("\"fontSize\": 30", finalJson);
+                Assert.Contains("\"lineWidth\": 7.5", finalJson);
+                Assert.Contains("\"customUserNote\": \"keep-me\"", finalJson);
+
+                // 4. R6-M4: Malformed configVersion="oops" on a v3 file MUST NOT run destructive v1->v3 migration!
+                string modId2 = "TestMppMalformed_" + System.Guid.NewGuid().ToString("N");
+                string tempDir2 = System.IO.Path.Combine(tempDir, "malformed");
+                System.IO.Directory.CreateDirectory(tempDir2);
+                string cfgPath2 = System.IO.Path.Combine(tempDir2, "config.json");
+                string malformedJson = "{\"configVersion\":\"oops\",\"clearOnEmptyClick\":true,\"pickerHotkey\":\"F8\",\"clearHotkey\":\"Escape\"}";
+                System.IO.File.WriteAllText(cfgPath2, malformedJson);
+                MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
+                var cfg2 = CesiumLoader.SDK.Configuration.ModConfig.ForModId(modId2, tempDir2);
+                var malformedSettings = MonsterPathPredictor.Config.PredictorConfig.Load(cfg2, isInitial: false, out bool malformedOk);
+                Assert.True(malformedOk);
+                Assert.True(malformedSettings.ClearOnEmptyClick);
+                Assert.Equal("F8", malformedSettings.PickerHotkey);
+                Assert.Equal(malformedJson, System.IO.File.ReadAllText(cfgPath2));
+            }
+            finally
+            {
+                CesiumLoader.SDK.Configuration.ModConfig.ClearCache();
+                MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
+                try { System.IO.Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+#endif
     }
 }

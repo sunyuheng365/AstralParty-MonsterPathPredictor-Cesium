@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 
 namespace MonsterPathPredictor.Core
@@ -108,11 +109,23 @@ namespace MonsterPathPredictor.Core
     {
         private static readonly IReadOnlyList<int> EmptyIds = Array.Empty<int>();
 
+        private const int MaxCachedShortestPathTargets = 256;
+
         private readonly Dictionary<int, LandNodeSnapshot> _nodes = new Dictionary<int, LandNodeSnapshot>();
         private readonly Dictionary<int, int[]> _validNeighbors = new Dictionary<int, int[]>();
         private readonly Dictionary<int, List<int>> _reverseAdjacency = new Dictionary<int, List<int>>();
+        private readonly ConcurrentDictionary<int, ShortestPathField> _shortestPathCache = new ConcurrentDictionary<int, ShortestPathField>();
+        private readonly int _activeNodeCount;
+        private readonly int _activeDirectedEdgeCount;
 
         public int Count => _nodes.Count;
+        public int ActiveNodeCount => _activeNodeCount;
+        public int ActiveDirectedEdgeCount => _activeDirectedEdgeCount;
+
+        /// <summary>
+        /// Shared board admission check: requires at least 2 active non-negative nodes and at least 1 active edge.
+        /// </summary>
+        public bool IsCompletePlayableBoard() => _activeNodeCount >= 2 && _activeDirectedEdgeCount >= 1;
 
         public BoardGraph(IEnumerable<LandNodeSnapshot> nodes)
         {
@@ -120,10 +133,13 @@ namespace MonsterPathPredictor.Core
 
             foreach (var node in nodes)
             {
-                if (node == null) continue;
+                // Reject negative node IDs (such as unknown-tile sentinel -1) so Contains(-1) is always false.
+                if (node == null || node.Id < 0) continue;
                 _nodes[node.Id] = node;
             }
 
+            int activeNodes = 0;
+            int activeEdges = 0;
             foreach (var pair in _nodes)
             {
                 var node = pair.Value;
@@ -132,13 +148,14 @@ namespace MonsterPathPredictor.Core
                     _validNeighbors[node.Id] = Array.Empty<int>();
                     continue;
                 }
+                activeNodes++;
 
                 var list = new List<int>(node.NeighborIds.Length);
                 var seen = new HashSet<int>();
                 for (int i = 0; i < node.NeighborIds.Length; i++)
                 {
                     int nextId = node.NeighborIds[i];
-                    if (nextId == node.Id) continue;
+                    if (nextId < 0 || nextId == node.Id) continue;
                     if (!seen.Add(nextId)) continue;
                     if (!_nodes.TryGetValue(nextId, out var nextNode) || nextNode.Disabled) continue;
                     list.Add(nextId);
@@ -152,7 +169,10 @@ namespace MonsterPathPredictor.Core
                 }
 
                 _validNeighbors[node.Id] = list.ToArray();
+                activeEdges += list.Count;
             }
+            _activeNodeCount = activeNodes;
+            _activeDirectedEdgeCount = activeEdges;
         }
 
         public bool Contains(int landId) => _nodes.TryGetValue(landId, out var node) && !node.Disabled;
@@ -205,13 +225,27 @@ namespace MonsterPathPredictor.Core
         {
             if (IsFork(landId)) return true;
             if (!arrivedFromIncomingEdge || fromLandId < 0) return false;
-            return IsValidNeighbor(fromLandId, landId) && GetForwardNeighbors(landId, fromLandId).Count >= 2;
+            return IsValidNeighbor(fromLandId, landId) && CountForwardNeighbors(landId, fromLandId) >= 2;
         }
 
         /// <summary>
-        /// Infers the actual last predecessor along a forward push/displacement trajectory from
-        /// <paramref name="originLandId"/> to <paramref name="destLandId"/> (exact 1-hop predecessor on
-        /// direct edges, or forward BFS predecessor on multi-hop pushes — handles directed graphs accurately).
+        /// Zero-allocation count of forward neighbors from <paramref name="landId"/> excluding <paramref name="fromLandId"/>.
+        /// </summary>
+        public int CountForwardNeighbors(int landId, int fromLandId)
+        {
+            var all = GetValidNeighbors(landId);
+            int count = 0;
+            for (int i = 0; i < all.Count; i++)
+            {
+                if (all[i] != fromLandId) count++;
+            }
+            return count;
+        }
+
+        /// <summary>
+        /// Infers the unique last predecessor along shortest forward push/displacement trajectories from
+        /// <paramref name="originLandId"/> to <paramref name="destLandId"/>. Returns false when multiple
+        /// equally short forward paths arrive via distinct predecessors (ambiguous diamond).
         /// </summary>
         public bool TryInferForwardArrivalPredecessor(int originLandId, int destLandId, out int lastPredecessor)
         {
@@ -229,6 +263,7 @@ namespace MonsterPathPredictor.Core
             var queue = new Queue<int>();
             queue.Enqueue(originLandId);
             int destDist = int.MaxValue;
+            bool ambiguous = false;
 
             while (queue.Count > 0)
             {
@@ -246,6 +281,11 @@ namespace MonsterPathPredictor.Core
                         {
                             destDist = d + 1;
                             lastPredecessor = cur;
+                            ambiguous = false;
+                        }
+                        else if (d + 1 == destDist && cur != lastPredecessor)
+                        {
+                            ambiguous = true;
                         }
                         continue;
                     }
@@ -257,6 +297,11 @@ namespace MonsterPathPredictor.Core
                 }
             }
 
+            if (ambiguous)
+            {
+                lastPredecessor = -1;
+                return false;
+            }
             return lastPredecessor >= 0;
         }
 
@@ -350,15 +395,25 @@ namespace MonsterPathPredictor.Core
         /// </summary>
         public ShortestPathField ComputeShortestPathsTo(int targetLandId)
         {
+            if (!Contains(targetLandId))
+            {
+                return new ShortestPathField(
+                    targetLandId,
+                    new Dictionary<int, int>(),
+                    new Dictionary<int, double>(),
+                    new Dictionary<int, long>(),
+                    new Dictionary<int, double>());
+            }
+
+            if (_shortestPathCache.TryGetValue(targetLandId, out var cached))
+            {
+                return cached;
+            }
+
             var distances = new Dictionary<int, int>();
             var exactCounts = new Dictionary<int, double>();
             var exactIntCounts = new Dictionary<int, long>();
             var logCounts = new Dictionary<int, double>();
-
-            if (!Contains(targetLandId))
-            {
-                return new ShortestPathField(targetLandId, distances, exactCounts, exactIntCounts, logCounts);
-            }
 
             var queue = new Queue<int>();
             distances[targetLandId] = 0;
@@ -404,7 +459,12 @@ namespace MonsterPathPredictor.Core
                 }
             }
 
-            return new ShortestPathField(targetLandId, distances, exactCounts, exactIntCounts, logCounts);
+            var built = new ShortestPathField(targetLandId, distances, exactCounts, exactIntCounts, logCounts);
+            if (_shortestPathCache.Count < MaxCachedShortestPathTargets)
+            {
+                _shortestPathCache.TryAdd(targetLandId, built);
+            }
+            return built;
         }
 
         public bool SameTopology(BoardGraph other)

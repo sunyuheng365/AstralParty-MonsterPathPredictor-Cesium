@@ -22,23 +22,71 @@ namespace MonsterPathPredictor.ReplayCertifier
     internal static class SafeCacheWriter
     {
         private const string LockFileName = ".certifier-publish.lock";
+        private static readonly byte[] LockMagic = System.Text.Encoding.ASCII.GetBytes("MPPLOCK1");
+
+        /// <summary>
+        /// R8-H8: Holds BOTH the kernel-pinned cache root directory handle (preventing root rename/relink
+        /// on Windows throughout publication) AND the validated non-reparse lock file stream!
+        /// </summary>
+        internal sealed class CacheRootLockHandle : IDisposable
+        {
+            public FileStream LockStream { get; }
+            private SafeFileHandle _pinnedRootHandle;
+            private int _unixRootFd;
+
+            public CacheRootLockHandle(FileStream lockStream, SafeFileHandle pinnedRootHandle = null, int unixRootFd = -1)
+            {
+                LockStream = lockStream;
+                _pinnedRootHandle = pinnedRootHandle;
+                _unixRootFd = unixRootFd;
+            }
+
+            public void Dispose()
+            {
+                try { LockStream?.Dispose(); } catch { }
+                var rh = Interlocked.Exchange(ref _pinnedRootHandle, null);
+                try { rh?.Dispose(); } catch { }
+                int ufd = Interlocked.Exchange(ref _unixRootFd, -1);
+                if (ufd >= 0) { try { UnixClose(ufd); } catch { } }
+            }
+        }
 
         public static long ReadLockGeneration(FileStream lockStream)
         {
             if (lockStream == null) return -1;
             try
             {
-                if (lockStream.Length < 8) return 0;
-                lockStream.Position = 0;
-                Span<byte> buf = stackalloc byte[8];
-                int read = 0;
-                while (read < 8)
+                long len = lockStream.Length;
+                if (len == 0) return 0;
+                if (len == 16)
                 {
-                    int n = lockStream.Read(buf.Slice(read));
-                    if (n <= 0) return 0;
-                    read += n;
+                    lockStream.Position = 0;
+                    Span<byte> buf = stackalloc byte[16];
+                    int read = 0;
+                    while (read < 16)
+                    {
+                        int n = lockStream.Read(buf.Slice(read));
+                        if (n <= 0) return -1;
+                        read += n;
+                    }
+                    if (!buf.Slice(0, 8).SequenceEqual(LockMagic)) return -1;
+                    return System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(buf.Slice(8, 8));
                 }
-                return System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(buf);
+                if (len == 8)
+                {
+                    // Legacy pre-R8 8-byte generation file compatibility
+                    lockStream.Position = 0;
+                    Span<byte> buf = stackalloc byte[8];
+                    int read = 0;
+                    while (read < 8)
+                    {
+                        int n = lockStream.Read(buf.Slice(read));
+                        if (n <= 0) return -1;
+                        read += n;
+                    }
+                    return System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(buf);
+                }
+                return -1;
             }
             catch
             {
@@ -52,12 +100,14 @@ namespace MonsterPathPredictor.ReplayCertifier
             try
             {
                 long cur = ReadLockGeneration(lockStream);
-                long next = (cur < 0 ? 0 : cur) + 1;
-                Span<byte> buf = stackalloc byte[8];
-                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(buf, next);
+                if (cur < 0) return -1;
+                long next = cur + 1;
+                Span<byte> buf = stackalloc byte[16];
+                LockMagic.CopyTo(buf.Slice(0, 8));
+                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(buf.Slice(8, 8), next);
                 lockStream.Position = 0;
                 lockStream.Write(buf);
-                if (lockStream.Length != 8) lockStream.SetLength(8);
+                if (lockStream.Length != 16) lockStream.SetLength(16);
                 lockStream.Flush();
                 return next;
             }
@@ -67,49 +117,221 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
         }
 
-        public static FileStream AcquireCacheRootLock(string cacheRootDir, int timeoutMs = 15000)
+        public static CacheRootLockHandle AcquireCacheRootLock(string cacheRootDir, int timeoutMs = 15000)
         {
             if (string.IsNullOrWhiteSpace(cacheRootDir)) return null;
             string canonRoot = ReportWriter.ResolveCanonicalPath(cacheRootDir);
             if (string.IsNullOrEmpty(canonRoot)) return null;
             if (File.Exists(canonRoot)) return null;
             Directory.CreateDirectory(canonRoot);
+
             if (OperatingSystem.IsWindows())
             {
-                // R7-M10: Verify root directory identity (non-reparse and exact canonical final path) before locking.
-                using var rootHandle = CreateFileW(
-                    canonRoot,
-                    FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    IntPtr.Zero,
-                    OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-                    IntPtr.Zero);
-                if (rootHandle.IsInvalid) return null;
-                if (!GetFileInformationByHandle(rootHandle, out var info) ||
-                    (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
-                    (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
-                {
-                    return null;
-                }
-                string finalRoot = GetFinalWinPath(rootHandle);
-                if (string.IsNullOrEmpty(finalRoot) || !string.Equals(finalRoot, canonRoot, StringComparison.OrdinalIgnoreCase))
-                {
-                    return null;
-                }
+                return AcquireWindowsPinnedRootLock(canonRoot, timeoutMs);
             }
+            if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+            {
+                return AcquireUnixPinnedRootLock(canonRoot, timeoutMs);
+            }
+
             string lockPath = Path.Combine(canonRoot, LockFileName);
             var sw = Stopwatch.StartNew();
             while (true)
             {
                 try
                 {
-                    return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                    var fs = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                    if (!ValidateLockFileShape(fs))
+                    {
+                        fs.Dispose();
+                        return null;
+                    }
+                    return new CacheRootLockHandle(fs);
                 }
                 catch (IOException) when (sw.ElapsedMilliseconds < timeoutMs)
                 {
                     Thread.Sleep(15);
                 }
+            }
+        }
+
+        private static bool ValidateLockFileShape(FileStream fs)
+        {
+            try
+            {
+                long len = fs.Length;
+                if (len == 0 || len == 8) return true;
+                if (len == 16)
+                {
+                    return ReadLockGeneration(fs) >= 0;
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static CacheRootLockHandle AcquireWindowsPinnedRootLock(string canonRoot, int timeoutMs)
+        {
+            // R8-H8: Keep the verified non-reparse root directory handle pinned (no FILE_SHARE_DELETE)
+            // for the entire lock acquisition and publication lifetime, and open/validate the lock leaf
+            // with FILE_FLAG_OPEN_REPARSE_POINT + exact GetFinalWinPath containment + link/shape checks!
+            var rootHandle = CreateFileW(
+                canonRoot,
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                IntPtr.Zero,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                IntPtr.Zero);
+            if (rootHandle.IsInvalid)
+            {
+                rootHandle.Dispose();
+                return null;
+            }
+
+            try
+            {
+                if (!GetFileInformationByHandle(rootHandle, out var rootInfo) ||
+                    (rootInfo.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+                    (rootInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                {
+                    rootHandle.Dispose();
+                    return null;
+                }
+                string finalRoot = GetFinalWinPath(rootHandle);
+                if (string.IsNullOrEmpty(finalRoot) || !string.Equals(finalRoot, canonRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    rootHandle.Dispose();
+                    return null;
+                }
+
+                string expectedLockFinalPath = Path.Combine(finalRoot, LockFileName);
+                var sw = Stopwatch.StartNew();
+                while (true)
+                {
+                    var lockHandle = CreateFileW(
+                        expectedLockFinalPath,
+                        GENERIC_READ | GENERIC_WRITE,
+                        0, // Exclusive lock
+                        IntPtr.Zero,
+                        OPEN_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                        IntPtr.Zero);
+                    if (lockHandle.IsInvalid)
+                    {
+                        int err = Marshal.GetLastWin32Error();
+                        lockHandle.Dispose();
+                        if ((err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) && sw.ElapsedMilliseconds < timeoutMs)
+                        {
+                            Thread.Sleep(15);
+                            continue;
+                        }
+                        rootHandle.Dispose();
+                        return null;
+                    }
+
+                    if (!GetFileInformationByHandle(lockHandle, out var lockInfo) ||
+                        (lockInfo.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+                        lockInfo.NumberOfLinks > 1)
+                    {
+                        lockHandle.Dispose();
+                        rootHandle.Dispose();
+                        return null;
+                    }
+                    string finalLock = GetFinalWinPath(lockHandle);
+                    if (string.IsNullOrEmpty(finalLock) ||
+                        !string.Equals(finalLock, expectedLockFinalPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        lockHandle.Dispose();
+                        rootHandle.Dispose();
+                        return null;
+                    }
+
+                    FileStream fs = null;
+                    try
+                    {
+                        fs = new FileStream(lockHandle, FileAccess.ReadWrite);
+                        if (!ValidateLockFileShape(fs))
+                        {
+                            fs.Dispose();
+                            rootHandle.Dispose();
+                            return null;
+                        }
+                        var result = new CacheRootLockHandle(fs, rootHandle);
+                        rootHandle = null; // Ownership transferred to CacheRootLockHandle
+                        return result;
+                    }
+                    catch
+                    {
+                        try { fs?.Dispose(); } catch { }
+                        try { if (fs == null) lockHandle.Dispose(); } catch { }
+                        rootHandle?.Dispose();
+                        return null;
+                    }
+                }
+            }
+            catch
+            {
+                rootHandle?.Dispose();
+                return null;
+            }
+        }
+
+        private static CacheRootLockHandle AcquireUnixPinnedRootLock(string canonRoot, int timeoutMs)
+        {
+            GetUnixOpenFlags(out int oRdOnly, out int oWrOnly, out int oCreat, out int _, out int oNoFollow, out int oDirectory, out int oCloExec);
+            const int oRdWr = 0x0002;
+            int rootFd = UnixOpen(canonRoot, oRdOnly | oDirectory | oNoFollow | oCloExec);
+            if (rootFd < 0) return null;
+
+            int lockFd = -1;
+            try
+            {
+                int openFlags = oRdWr | oCreat | oNoFollow | oCloExec;
+                lockFd = (OperatingSystem.IsMacOS() && RuntimeInformation.OSArchitecture == Architecture.Arm64)
+                    ? UnixOpenAtCreateMacArm64(rootFd, LockFileName, openFlags, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0x180u)
+                    : UnixOpenAtCreate(rootFd, LockFileName, openFlags, 0x180u /* 0600 */);
+                if (lockFd < 0)
+                {
+                    UnixClose(rootFd);
+                    return null;
+                }
+
+                const int LOCK_EX = 2;
+                const int LOCK_NB = 4;
+                var sw = Stopwatch.StartNew();
+                while (UnixFlock(lockFd, LOCK_EX | LOCK_NB) != 0)
+                {
+                    if (sw.ElapsedMilliseconds >= timeoutMs)
+                    {
+                        UnixClose(lockFd);
+                        UnixClose(rootFd);
+                        return null;
+                    }
+                    Thread.Sleep(15);
+                }
+
+                var sfh = new SafeFileHandle((IntPtr)lockFd, ownsHandle: true);
+                lockFd = -1; // Owned by SafeFileHandle / FileStream
+                var fs = new FileStream(sfh, FileAccess.ReadWrite);
+                if (!ValidateLockFileShape(fs))
+                {
+                    fs.Dispose();
+                    UnixClose(rootFd);
+                    return null;
+                }
+                int ownedRootFd = rootFd;
+                rootFd = -1;
+                return new CacheRootLockHandle(fs, null, ownedRootFd);
+            }
+            catch
+            {
+                if (lockFd >= 0) { try { UnixClose(lockFd); } catch { } }
+                if (rootFd >= 0) { try { UnixClose(rootFd); } catch { } }
+                return null;
             }
         }
 
@@ -210,15 +432,21 @@ namespace MonsterPathPredictor.ReplayCertifier
         // ---------------------------------------------------------------------
         // Windows implementation: kernel-pinned directory handles (no FILE_SHARE_DELETE)
         // ---------------------------------------------------------------------
+        private const uint GENERIC_READ = 0x80000000;
+        private const uint GENERIC_WRITE = 0x40000000;
         private const uint FILE_READ_ATTRIBUTES = 0x0080;
         private const uint SYNCHRONIZE = 0x00100000;
         private const uint FILE_SHARE_READ = 0x00000001;
         private const uint FILE_SHARE_WRITE = 0x00000002;
         private const uint OPEN_EXISTING = 3;
+        private const uint OPEN_ALWAYS = 4;
+        private const uint FILE_ATTRIBUTE_NORMAL = 0x00000080;
         private const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
         private const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
         private const uint FILE_ATTRIBUTE_DIRECTORY = 0x00000010;
         private const uint FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400;
+        private const int ERROR_SHARING_VIOLATION = 32;
+        private const int ERROR_LOCK_VIOLATION = 33;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct BY_HANDLE_FILE_INFORMATION
@@ -411,6 +639,9 @@ namespace MonsterPathPredictor.ReplayCertifier
 
         [DllImport("libc", EntryPoint = "fchmod", SetLastError = true)]
         private static extern int UnixFchmod(int fd, uint mode);
+
+        [DllImport("libc", EntryPoint = "flock", SetLastError = true)]
+        private static extern int UnixFlock(int fd, int operation);
 
         [DllImport("libc", EntryPoint = "close", SetLastError = true)]
         private static extern int UnixClose(int fd);

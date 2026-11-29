@@ -245,12 +245,22 @@ namespace MonsterPathPredictor.Core
             var trackablePlayers = FilterTrackablePlayers(board, players);
             var activePlayers = FilterEffectivePlayers(monster, trackablePlayers);
             var shortestPathCache = new Dictionary<int, ShortestPathField>();
-            var combatPlayersByLand = BuildPlayersByLand(activePlayers, combatEligibleOnly: true);
-            if (monster.IsNormalAggressive && !monster.IsThief && monster.IsTaunted && monster.TauntTargetPlayerId != 0 && monster.RequiresCrimeTarget)
+            Dictionary<int, List<TrackedPlayer>> combatPlayersByLand;
+            Dictionary<int, List<TrackedPlayer>> stealPlayersByLand;
+            if (monster.IsThief)
             {
-                AddTauntTargetToCombatMapIfEligible(combatPlayersByLand, trackablePlayers, monster.TauntTargetPlayerId);
+                combatPlayersByLand = EmptyPlayersByLand;
+                stealPlayersByLand = BuildPlayersByLand(activePlayers, combatEligibleOnly: false);
             }
-            var stealPlayersByLand = BuildPlayersByLand(activePlayers, combatEligibleOnly: false);
+            else
+            {
+                combatPlayersByLand = BuildPlayersByLand(activePlayers, combatEligibleOnly: true);
+                if (monster.IsNormalAggressive && monster.IsTaunted && monster.TauntTargetPlayerId != 0 && monster.RequiresCrimeTarget)
+                {
+                    AddTauntTargetToCombatMapIfEligible(combatPlayersByLand, trackablePlayers, monster.TauntTargetPlayerId);
+                }
+                stealPlayersByLand = EmptyPlayersByLand;
+            }
 
             var edgeMap = new Dictionary<EdgeKey, PredictedEdge>();
             var edgeHasPreCombat = new HashSet<EdgeKey>();
@@ -1799,27 +1809,29 @@ namespace MonsterPathPredictor.Core
             }
 
             // Turn start (or mid-turn without an explicit server BossTargetId): pick nearest living marked player
-            // outside the monster's turn-start tile; if none exists, retain any previously locked BossTargetPlayerId
-            // (which persists across turns for mid-walk forks even after mark expiration or target death,
-            // while NOT overriding turn-start Front/ForkStart Red>Blue).
+            // outside the monster's turn-start tile, always ranked by distance from the confirmed turn-start anchor
+            // (so Core, Live, and Replay never disagree if the monster walked closer to a different marked player);
+            // if none exists, retain any previously locked BossTargetPlayerId.
             int excludedTurnStartLand = ResolveExcludedTurnStartLandId(monster, isMidTurn: isMidTurnContext);
+            int anchorLand = (excludedTurnStartLand >= 0 && board.Contains(excludedTurnStartLand))
+                ? excludedTurnStartLand
+                : monster.CurrentLandId;
             var marked = GetPriorityMarkedPlayers(monster, activePlayers, clearedMarkLandId: -1, excludedTurnStartLandId: excludedTurnStartLand);
             if (marked.Count > 0)
             {
                 TrackedPlayer bestTarget = null;
                 int bestDist = int.MaxValue;
-                int cur = monster.CurrentLandId;
                 for (int i = 0; i < marked.Count; i++)
                 {
                     var p = marked[i];
-                    if (p.LandId == cur) continue;
+                    if (p.LandId == anchorLand) continue;
                     if (excludedTurnStartLand >= 0 && p.LandId == excludedTurnStartLand) continue;
                     if (!cache.TryGetValue(p.LandId, out var field))
                     {
                         field = board.ComputeShortestPathsTo(p.LandId);
                         cache[p.LandId] = field;
                     }
-                    int d = field.GetDistance(cur);
+                    int d = field.GetDistance(anchorLand);
                     if (d == int.MaxValue || d <= 0) continue;
                     if (d < bestDist ||
                         (d == bestDist && bestTarget != null &&
@@ -1934,6 +1946,9 @@ namespace MonsterPathPredictor.Core
             return count;
         }
 
+        private static readonly Dictionary<int, List<TrackedPlayer>> EmptyPlayersByLand =
+            new Dictionary<int, List<TrackedPlayer>>();
+
         private static List<TrackedPlayer> FilterTrackablePlayers(BoardGraph board, IReadOnlyList<TrackedPlayer> players)
         {
             var result = new List<TrackedPlayer>();
@@ -1941,7 +1956,7 @@ namespace MonsterPathPredictor.Core
             for (int i = 0; i < players.Count; i++)
             {
                 var p = players[i];
-                if (p == null || !p.IsAlive || !p.IsTargetable) continue;
+                if (p == null || !p.IsAlive || !p.IsTargetable || p.IsConfirmedAbsent || p.IsPresenceQuarantined) continue;
                 if (!board.Contains(p.LandId)) continue;
                 result.Add(p);
             }

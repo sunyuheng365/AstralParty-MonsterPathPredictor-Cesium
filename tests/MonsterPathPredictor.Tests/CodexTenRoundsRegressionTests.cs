@@ -383,6 +383,83 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(PopupPagination.Paginate(vHeights, vGap, 180f), PopupPagination.PaginateVirtualRows(virtRows, vGap, 180f));
         }
 
+        [Fact]
+        public void R8_CoreFixes_NegativeNodeRejection_AmbiguousDiamondPush_AbsentEligibility_BossAnchor_And_ExclusionDiff()
+        {
+            // R8-M6: BoardGraph rejects negative node IDs (-1 sentinel) and enforces playable admission (>=2 active nodes, >=1 edge).
+            var negBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(-1, new[] { 2 }),
+                new LandNodeSnapshot(2, new[] { -1, 3 }),
+                new LandNodeSnapshot(3, new[] { 2 })
+            });
+            Assert.False(negBoard.Contains(-1));
+            Assert.True(negBoard.IsCompletePlayableBoard());
+            Assert.False(new BoardGraph(new[] { new LandNodeSnapshot(1, Array.Empty<int>()) }).IsCompletePlayableBoard());
+            Assert.Equal(1, negBoard.CountForwardNeighbors(2, -1));
+            Assert.Equal(0, negBoard.CountForwardNeighbors(2, 3));
+
+            // R8-M7: Ambiguous diamond 0 -> {1,2} -> 3 MUST return false regardless of neighbor ordering!
+            foreach (var firstNbs in new[] { new[] { 1, 2 }, new[] { 2, 1 } })
+            {
+                var diamond = new BoardGraph(new[]
+                {
+                    new LandNodeSnapshot(0, firstNbs),
+                    new LandNodeSnapshot(1, new[] { 3 }),
+                    new LandNodeSnapshot(2, new[] { 3 }),
+                    new LandNodeSnapshot(3, new[] { 4, 5 }),
+                    new LandNodeSnapshot(4, Array.Empty<int>()),
+                    new LandNodeSnapshot(5, Array.Empty<int>())
+                });
+                Assert.False(diamond.TryInferForwardArrivalPredecessor(0, 3, out int pred));
+                Assert.Equal(-1, pred);
+                SkillMoveClassifier.InferLinglingPushDirection(diamond, 0, 3, -1, out int pDir, out int pFrom);
+                Assert.Equal(-1, pDir);
+                Assert.Equal(-1, pFrom);
+            }
+
+            // R8-H5: Absent or quarantined player with IsAlive=true, IsTargetable=true MUST NOT attract routes or emit combat!
+            var branch = BuildBranchBoard();
+            var absentPlayers = new List<TrackedPlayer>
+            {
+                new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 4, IsAlive = true, IsTargetable = true, CanBeAttacked = true, IsConfirmedAbsent = true },
+                new TrackedPlayer { PlayerId = 2, Slot = 1, LandId = 6, IsAlive = true, IsTargetable = true, CanBeAttacked = true, IsPresenceQuarantined = true }
+            };
+            var mAbs = new MonsterState { MonsterId = 801, CurrentLandId = 1, FromLandId = 0, FrontNodeIds = new[] { 2 }, IsNormalAggressive = true };
+            var absPlan = MonsterPathEngine.Plan(branch, mAbs, absentPlayers, new PlanOptions { MaxSteps = 3 });
+            Assert.Empty(absPlan.Combats);
+            var absFork = Assert.Single(absPlan.Forks, f => f.ForkLandId == 2);
+            Assert.Equal(2, absFork.Exits.Count); // 50/50 random, NOT lured to absent P1@4!
+
+            // R8-H2: Mid-turn no-lock boss fallback ranks marked players by TurnStartLandId (matching MonsterProjectionRules)!
+            // Linear 0 - 1 - 2(fork: 3, 4) - 3 - 5, 2 - 4 - 6; turnStart=0, cur=2.
+            // Wait: put P1@1 (dist 1 from turnStart=0, dist 1 from cur=2) vs P2@3 (dist 3 from turnStart=0, dist 1 from cur=2):
+            // From turnStart=0: P1@1 is dist 1, P2@3 is dist 3 -> MUST lock P1@1 (U-turn via 1), NOT tie-break at cur=2!
+            var anchorPlayers = new List<TrackedPlayer>
+            {
+                new TrackedPlayer { PlayerId = 2, Slot = 0, LandId = 3, IsAlive = true, IsTargetable = true, CanBeAttacked = true, HasProblemStudentMark = true },
+                new TrackedPlayer { PlayerId = 1, Slot = 1, LandId = 1, IsAlive = true, IsTargetable = true, CanBeAttacked = true, HasProblemStudentMark = true }
+            };
+            Assert.Equal(1L, MonsterProjectionRules.TrySelectTurnStartBossTarget(branch, 1018, turnStartLandId: 0, anchorPlayers));
+            var anchorBoss = new MonsterState
+            {
+                MonsterId = 802, HeroId = 1018, IsNormalAggressive = true, ChasesProblemStudent = true,
+                CurrentLandId = 2, FromLandId = 1, FrontNodeIds = new[] { 3, 4 },
+                TurnStartLandId = 0, IsCurrentlyMovingMidTurn = true, HasStartedMovingThisTurn = true,
+                BossTargetPlayerId = 0, BossLockInferenceReady = true
+            };
+            var anchorPlan = MonsterPathEngine.Plan(branch, anchorBoss, anchorPlayers, new PlanOptions { MaxSteps = 1 });
+            var anchorFork = Assert.Single(anchorPlan.Forks, f => f.ForkLandId == 2);
+            Assert.Equal(1, Assert.Single(anchorFork.Exits).NextLandId); // Chases P1@1 (closer to TurnStartLandId=0)!
+
+            // R8-M8: PredictorSettings.PlanInputsEqual compares ExcludedPlayerBuffIds by value!
+            var s1 = new PredictorSettings { ExcludedPlayerBuffIds = new HashSet<int> { 101, 202 } };
+            var s2 = new PredictorSettings { ExcludedPlayerBuffIds = new HashSet<int> { 202, 101 } };
+            var s3 = new PredictorSettings { ExcludedPlayerBuffIds = new HashSet<int> { 101, 303 } };
+            Assert.True(s1.PlanInputsEqual(s2));
+            Assert.False(s1.PlanInputsEqual(s3));
+        }
+
 #if HAS_GAME_REFS
         [Fact]
         public void R1_TrackerFixes_Canceled1086_Repeated1086_And_RetiredDuplicateSpawn()
@@ -1379,6 +1456,74 @@ namespace MonsterPathPredictor.Tests
             typeof(MonsterPickerPopup).GetField("_isOpen", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(popup, true);
             Assert.True(popup.IsOpen);
             Assert.False(popup.IsEffectivelyVisible);
+
+            // R8-H5 live side: ApplySuspendedReplacementHeroes MUST quarantine a DEAD cached hero too!
+            var ctrl = new MonsterPathController();
+            var deadHero = new TrackedPlayer { PlayerId = 777, Slot = 0, LandId = 2, IsAlive = false, IsConfirmedAbsent = false, IsPresenceQuarantined = false };
+            ((List<TrackedPlayer>)typeof(MonsterPathController).GetField("_players", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(ctrl)).Add(deadHero);
+            typeof(MonsterPathController).GetMethod("ApplySuspendedReplacementHeroes", BindingFlags.Instance | BindingFlags.NonPublic)
+                .Invoke(ctrl, new object[] { (IReadOnlyList<long>)new[] { 777L } });
+            Assert.True(deadHero.IsPresenceQuarantined);
+            Assert.False(deadHero.IsTargetable);
+            Assert.False(deadHero.CanBeAttacked);
+        }
+
+        [Fact]
+        public void R8_ConfigRollbackPreservesSecondConcurrentExternalEditAndComments()
+        {
+            // R8-H7: External edit E1 arrives before primary File.Replace, AND external edit E2 (with custom _comments!)
+            // arrives BETWEEN primary File.Replace and rollback -> rollback MUST NOT overwrite E2!
+            string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "mpp_r8_rb_" + System.Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(tempDir);
+            try
+            {
+                string cfgPath = System.IO.Path.Combine(tempDir, "config.json");
+                string modId = "TestMppR8_" + System.Guid.NewGuid().ToString("N");
+                MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
+
+                var cfg = CesiumLoader.SDK.Configuration.ModConfig.ForModId(modId, tempDir);
+                var init = MonsterPathPredictor.Config.PredictorConfig.Load(cfg, isInitial: true, out bool initOk);
+                Assert.True(initOk);
+
+                string e1Json = "{\"_comments\":{\"enabled\":{\"zh\":\"E1开关\"}},\"configVersion\":3,\"pickerHotkey\":\"F10\",\"clearHotkey\":\"Escape\",\"fontSize\":22,\"lineWidth\":4.5}";
+                string e2Json = "{\"_comments\":{\"enabled\":{\"zh\":\"E2最新注释\",\"en\":\"E2 latest comment\"}},\"configVersion\":3,\"pickerHotkey\":\"F10\",\"clearHotkey\":\"Escape\",\"fontSize\":28,\"lineWidth\":4.5,\"customE2\":\"must-survive\"}";
+
+                // Inject E1 directly into disk AFTER initial load (so adapter's _lastValidatedText is stale!),
+                // and hook between primary File.Replace and rollback to simulate E2 arriving mid-conflict!
+                bool injectedE2 = false;
+                MonsterPathPredictor.Config.PredictorConfig.TestHookAfterPrimaryReplaceBeforeRollback = p =>
+                {
+                    if (!injectedE2)
+                    {
+                        injectedE2 = true;
+                        System.IO.File.WriteAllText(p, e2Json);
+                    }
+                };
+
+                var getAdapter = typeof(MonsterPathPredictor.Config.PredictorConfig).GetMethod("GetAdapter", BindingFlags.Static | BindingFlags.NonPublic);
+                var adapter = (IConfigStore)getAdapter.Invoke(null, new object[] { cfg });
+                long revBeforeE1 = adapter.StoreRevision;
+                adapter.Set("lineWidth", 6.5f);
+                // Now write E1 on disk (between preflight read and File.Replace!)
+                System.IO.File.WriteAllText(cfgPath, e1Json);
+                bool saved = adapter.TrySaveIfRevisionMatches(revBeforeE1, onlyIfDirty: false, out bool conflict, out bool reloadFailed, out _);
+                Assert.True(injectedE2);
+                Assert.False(saved);
+                Assert.True(conflict);
+                Assert.False(reloadFailed);
+
+                string diskAfterRollback = System.IO.File.ReadAllText(cfgPath);
+                Assert.Equal(e2Json, diskAfterRollback);
+                Assert.Contains("E2 latest comment", diskAfterRollback);
+                Assert.Contains("must-survive", diskAfterRollback);
+            }
+            finally
+            {
+                MonsterPathPredictor.Config.PredictorConfig.TestHookAfterPrimaryReplaceBeforeRollback = null;
+                CesiumLoader.SDK.Configuration.ModConfig.ClearCache();
+                MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
+                try { System.IO.Directory.Delete(tempDir, recursive: true); } catch { }
+            }
         }
 #endif
     }

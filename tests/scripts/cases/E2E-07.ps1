@@ -71,23 +71,42 @@ try {
     Assert-NoMatchingFiles -Directory $outDir -Patterns @('*.tmp.*', '*.bak.*') -Message "7A no leftover temp/bak files in report dir"
 
     # 7B: Repeated package.ps1 runs targeting isolated dist ZIP (never touching repo dist/)
+    # R8-L4: Vary source artifact timestamps between runs and verify identical outer ZIP SHA-256 digest!
     $p1 = Invoke-PsScriptFile -ScriptPath $Ctx.PackageScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @('-Configuration', 'Release', '-OutputDir', $distDir)
     Assert-Equal 0 $p1.ExitCode "7B package run 1 should exit 0. Output:`n$($p1.Combined)"
     $fp1 = Get-ZipContentFingerprint -ZipPath $distZip
+    $zipSha1 = (Get-FileHash -LiteralPath $distZip -Algorithm SHA256).Hash
     Assert-NoMatchingFiles -Directory $distDir -Patterns @('stage-*', '*.tmp', '*.bak') -Message "7B run 1 dist cleanup"
+
+    # Perturb Release bin output timestamps to ensure archive hash does NOT depend on file mtimes
+    $relBinDir = Join-Path $Ctx.RepoRoot 'src\MonsterPathPredictor\bin\Release\netstandard2.0'
+    foreach ($rf in @("$($Ctx.ModId).json", 'config.json')) {
+        $rfPath = Join-Path $relBinDir $rf
+        if (Test-Path -LiteralPath $rfPath -PathType Leaf) {
+            [System.IO.File]::SetLastWriteTimeUtc($rfPath, [DateTime]::UtcNow.AddMinutes(-17))
+        }
+    }
 
     $p2 = Invoke-PsScriptFile -ScriptPath $Ctx.PackageScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @('-Configuration', 'Release', '-OutputDir', $distDir)
     Assert-Equal 0 $p2.ExitCode "7B package run 2 should exit 0. Output:`n$($p2.Combined)"
     $fp2 = Get-ZipContentFingerprint -ZipPath $distZip
+    $zipSha2 = (Get-FileHash -LiteralPath $distZip -Algorithm SHA256).Hash
     Assert-NoMatchingFiles -Directory $distDir -Patterns @('stage-*', '*.tmp', '*.bak') -Message "7B run 2 dist cleanup"
 
+    Assert-Equal $zipSha1 $zipSha2 "7B outer ZIP archive SHA-256 must be byte-for-byte deterministic across source timestamp changes"
     Assert-Equal $fp1.Count $fp2.Count "7B ZIP entry count identical across repeat runs"
     foreach ($k in $fp1.Keys) {
         Assert-True ($fp2.ContainsKey($k)) "7B run 2 missing ZIP entry: $k"
         Assert-Equal $fp1[$k] $fp2[$k] "7B entry content/hash identical for $k"
     }
 
-    return "certify-replays (2x same output path) + package.ps1 (2x overwrite) deterministic with zero leftover temp files"
+    # R8-L3: Verify E2E replay discovery ignores .certifier-publish.lock and unrelated text files
+    [System.IO.File]::WriteAllText((Join-Path $cache '.certifier-publish.lock'), '12345678', [System.Text.Encoding]::ASCII)
+    [System.IO.File]::WriteAllText((Join-Path $cache 'README.txt'), 'not a replay', [System.Text.Encoding]::UTF8)
+    $discovered = @(Get-OfflineCachedReplayIds -CacheDir $cache)
+    Assert-Equal 25 $discovered.Count "7C E2E replay discovery must ignore lock and non-numeric files"
+
+    return "certify-replays (2x same output path) + package.ps1 (2x byte-identical ZIP SHA-256) + lock-file discovery filter verified"
 } finally {
     Remove-E2ETempDir -Path $tmp
 }

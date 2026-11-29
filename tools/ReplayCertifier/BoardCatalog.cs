@@ -51,8 +51,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                     {
                         if (!int.TryParse(prop.Name, out int sceneId)) continue;
                         var graph = ParseNodes(prop.Value.GetProperty("nodes"), mapId, sceneId, jsonPath);
-                        if (!graph.ActiveNodes().Any())
-                            throw new InvalidDataException($"Map {mapId} layout {sceneId} in \"{jsonPath}\" contains zero active nodes.");
+                        if (!graph.IsCompletePlayableBoard())
+                            throw new InvalidDataException($"Map {mapId} layout {sceneId} in \"{jsonPath}\" must contain at least 2 active nodes and 1 active edge.");
                         scenes.Add((sceneId, graph));
                     }
                     scenes.Sort((a, b) => a.SceneId.CompareTo(b.SceneId));
@@ -71,8 +71,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 string name = root.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? mapId.ToString()) : mapId.ToString();
                 int sceneId = root.TryGetProperty("scene", out var sEl) ? sEl.GetInt32() : 0;
                 var graph = ParseNodes(nodesEl, mapId, sceneId, jsonPath);
-                if (!graph.ActiveNodes().Any())
-                    throw new InvalidDataException($"Map {mapId} layout {sceneId} in \"{jsonPath}\" contains zero active nodes.");
+                if (!graph.IsCompletePlayableBoard())
+                    throw new InvalidDataException($"Map {mapId} layout {sceneId} in \"{jsonPath}\" must contain at least 2 active nodes and 1 active edge.");
                 _names[mapId] = name;
                 _byMap[mapId] = new List<(int, BoardGraph)> { (sceneId, graph) };
                 return 1;
@@ -88,6 +88,11 @@ namespace MonsterPathPredictor.ReplayCertifier
             foreach (var nEl in nodesEl.EnumerateArray())
             {
                 int id = nEl.GetProperty("id").GetInt32();
+                if (id < 0)
+                {
+                    throw new InvalidDataException(
+                        $"Map {mapId} layout {sceneId} in \"{jsonPath}\" contains negative node id {id}.");
+                }
                 if (!seenIds.Add(id))
                 {
                     throw new InvalidDataException(
@@ -105,10 +110,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                 for (int j = 0; j < nbs.Length; j++)
                 {
                     int targetId = nbs[j];
-                    if (!seenIds.Contains(targetId))
+                    if (targetId < 0 || !seenIds.Contains(targetId))
                     {
                         throw new InvalidDataException(
-                            $"Map {mapId} layout {sceneId} in \"{jsonPath}\" tile {node.Id} references missing neighbor {targetId}.");
+                            $"Map {mapId} layout {sceneId} in \"{jsonPath}\" tile {node.Id} references invalid/missing neighbor {targetId}.");
                     }
                 }
             }

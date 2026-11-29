@@ -23,11 +23,34 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
         }
 
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, bool> RealHpSchemaCache = new();
+
+        private static bool HasRealHpSchema(object hpObj)
+        {
+            if (hpObj == null) return false;
+            return RealHpSchemaCache.GetOrAdd(hpObj.GetType(), t =>
+                t.GetProperty("RealHp") != null && t.GetProperty("RealChangeHp") != null);
+        }
+
         private static bool IsStateFrame(int cmd)
         {
-            return cmd == 1003 || cmd == 1016 || cmd == 1026 || cmd == 1113 || cmd == 1018 || cmd == 1042 ||
-                   cmd == 5022 || cmd == 1040 || cmd == 1086 || cmd == 1096 || cmd == 5214 || cmd == 1007 ||
-                   cmd == 1115 || cmd == 5028;
+            return cmd == 1003 || cmd == 1015 || cmd == 1016 || cmd == 1026 || cmd == 1113 || cmd == 1117 ||
+                   cmd == 1018 || cmd == 1042 || cmd == 5022 || cmd == 1040 || cmd == 1086 || cmd == 1096 ||
+                   cmd == 5214 || cmd == 1007 || cmd == 1115 || cmd == 5028;
+        }
+
+        /// <summary>
+        /// R8-M4: Shared legacy match identity policy requiring sufficiently identifying metadata
+        /// (roomId paired with at least one timestamp, OR both startTime and finishTime) so two distinct
+        /// matches on the same map that only reuse a roomId never falsely collide.
+        /// </summary>
+        internal static string TryBuildLegacyMatchIdentity(int mapId, long roomId, long startTime, long finishTime)
+        {
+            if (mapId <= 0) return null;
+            bool sufficient = (roomId > 0 && (startTime > 0 || finishTime > 0)) ||
+                              (startTime > 0 && finishTime > 0);
+            if (!sufficient) return null;
+            return $"legacy:m{mapId}:r{roomId}:st{startTime}:ft{finishTime}";
         }
 
         private static (List<FrameSlice> Frames, bool IsTruncated) ReadFrameSlices(byte[] bytes)
@@ -108,8 +131,21 @@ namespace MonsterPathPredictor.ReplayCertifier
             string expectedReplayId,
             out string verifiedReplayId)
         {
+            return HasValidFrameStream(bytes, decoder, expectedReplayId, out verifiedReplayId, out _, out _);
+        }
+
+        public static bool HasValidFrameStream(
+            byte[] bytes,
+            IProtocolDecoder decoder,
+            string expectedReplayId,
+            out string verifiedReplayId,
+            out string legacyMatchIdentity,
+            out string canonicalStreamSha256)
+        {
             var (frames, isTruncated) = ReadFrameSlices(bytes);
-            return HasValidFrameStream(bytes, frames, isTruncated, decoder, expectedReplayId, out verifiedReplayId, out _);
+            bool ok = HasValidFrameStream(bytes, frames, isTruncated, decoder, expectedReplayId, out verifiedReplayId, out legacyMatchIdentity);
+            canonicalStreamSha256 = ok ? ComputeCanonicalStateStreamSha256(bytes, frames) : null;
+            return ok;
         }
 
         private static bool HasValidFrameStream(
@@ -191,10 +227,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             long finTime = 0;
                             try { long fr = (long)fin.RoomId; if (fr != 0) finRoomId = fr; } catch { }
                             try { finTime = (long)fin.FinishTime; } catch { }
-                            if (finRoomId != 0 || startTime != 0 || finTime != 0)
-                            {
-                                legacyMatchIdentity = $"legacy:m{expectedMapId}:r{finRoomId}:st{startTime}:ft{finTime}";
-                            }
+                            legacyMatchIdentity = TryBuildLegacyMatchIdentity(expectedMapId, finRoomId, startTime, finTime);
                         }
                     }
                     state = StreamLifecycleState.Finished;
@@ -215,7 +248,9 @@ namespace MonsterPathPredictor.ReplayCertifier
         {
             switch (cmd)
             {
+                case 1015: return decoder.TryDecode("party.protocol.RoundStartS2C", bytes, offset, length) != null;
                 case 1026: return decoder.TryDecode("party.protocol.ActionStartNotifyS2C", bytes, offset, length) != null;
+                case 1117: return decoder.TryDecode("party.protocol.GameRoundChangeS2C", bytes, offset, length) != null;
                 case 1113:
                 {
                     dynamic snap = decoder.TryDecode("party.protocol.ReplaySnapshotS2C", bytes, offset, length);
@@ -246,7 +281,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             return list.ToArray();
         }
 
-        private static UnitSim BuildUnit(dynamic unitObj, bool isMonster)
+        private static UnitSim BuildUnit(dynamic unitObj, bool isMonster, int layoutGeneration, int incarnation)
         {
             dynamic h = unitObj.Hero;
             int slot = (int)unitObj.Slot;
@@ -271,7 +306,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                 Gold = (int)h.Gold,
                 CrimeNum = (int)h.CrimeNum,
                 NotSelect = (bool)h.NotSelect,
-                IsConfirmedAbsent = false
+                IsConfirmedAbsent = false,
+                LayoutGeneration = layoutGeneration,
+                Incarnation = incarnation,
+                BossLock = new BossTargetLockState { LastEvaluatedTurnSequence = -1, ClearedTurnSequence = -1 }
             };
             if (isMonster)
             {
@@ -314,85 +352,54 @@ namespace MonsterPathPredictor.ReplayCertifier
             return false;
         }
 
-        private static void TryLockTurnStartBossTarget(UnitSim m, BoardGraph board, Dictionary<long, UnitSim> players, int turnStartLandId)
+        private static List<TrackedPlayer> BuildTrackedPlayers(Dictionary<long, UnitSim> players, int curLayoutGen)
+        {
+            var list = new List<TrackedPlayer>(players.Count);
+            foreach (var p in players.Values)
+            {
+                if (p == null) continue;
+                bool staleLayout = p.LayoutGeneration != curLayoutGen;
+                list.Add(new TrackedPlayer
+                {
+                    PlayerId = p.Id,
+                    Slot = p.Slot,
+                    LandId = p.NodeId,
+                    IsAlive = p.Hp > 0,
+                    IsConfirmedAbsent = p.IsConfirmedAbsent,
+                    IsPresenceQuarantined = staleLayout,
+                    IsTargetable = !p.NotSelect && !p.IsConfirmedAbsent && !staleLayout,
+                    CanBeAttacked = !p.BuffIds.Contains(1270202) && !p.IsConfirmedAbsent && !staleLayout,
+                    Gold = p.Gold,
+                    CrimeNum = MonsterProjectionRules.ResolveEffectiveCrimeNum(p.CrimeNum, p.CrimeBuffProgress),
+                    HasProblemStudentMark = p.BuffIds.Contains(2101001),
+                    HasMandarinDuckMark = p.BuffIds.Contains(10470101)
+                });
+            }
+            return list;
+        }
+
+        private static void EvaluateTurnStartBossLock(
+            UnitSim m,
+            BoardGraph board,
+            Dictionary<long, UnitSim> players,
+            int turnStartLandId,
+            int curLayoutGen,
+            int turnSeq,
+            ref long eventOrderSeq)
         {
             if (m == null || board == null || players == null) return;
             if (m.HeroId != 1018 && m.HeroId != 1047) return;
+            if (m.LayoutGeneration != curLayoutGen) return;
             int startLand = turnStartLandId >= 0 ? turnStartLandId : m.NodeId;
             if (!board.Contains(startLand)) return;
 
-            int requiredBuff = m.HeroId == 1018 ? 2101001 : 10470101;
-            long bestId = 0;
-            int bestDist = int.MaxValue;
-            int bestSlot = int.MaxValue;
-            foreach (var p in players.Values)
-            {
-                if (p == null || p.Hp <= 0 || p.NotSelect) continue;
-                if (!board.Contains(p.NodeId) || p.NodeId == startLand) continue;
-                if (!p.BuffIds.Contains(requiredBuff)) continue;
-                int dist = board.ComputeShortestPathsTo(p.NodeId).GetDistance(startLand);
-                if (dist == int.MaxValue || dist <= 0) continue;
-                if (dist < bestDist ||
-                    (dist == bestDist && (p.Slot < bestSlot || (p.Slot == bestSlot && p.Id < bestId))))
-                {
-                    bestDist = dist;
-                    bestSlot = p.Slot;
-                    bestId = p.Id;
-                }
-            }
-            if (bestId != 0)
-            {
-                m.BossTargetId = bestId;
-            }
+            var trackedPlayers = BuildTrackedPlayers(players, curLayoutGen);
+            long nearestMarked = MonsterProjectionRules.TrySelectTurnStartBossTarget(board, m.HeroId, startLand, trackedPlayers);
+            m.BossLock.EvaluateTurnStart(nearestMarked, turnSeq, ++eventOrderSeq);
+            m.BossTargetId = m.BossLock.ActiveBossTargetId;
         }
 
-        private static SkillMoveKind IdentifyActiveDisplacementSkill(int skillId)
-        {
-            if (skillId >= 10000)
-            {
-                int heroPrefix = skillId / 100;
-                int sub = skillId % 100;
-                if (sub >= 1 && sub <= 9)
-                {
-                    if (heroPrefix == 109) return SkillMoveKind.TrashcanPull;
-                    if (heroPrefix == 128) return SkillMoveKind.LinglingPush;
-                    if (heroPrefix == 306) return SkillMoveKind.ShirleyThrow;
-                }
-            }
-            return SkillMoveKind.None;
-        }
-
-        private static void InferLinglingPushDirection(
-            BoardGraph board,
-            int oldLandId,
-            int newLandId,
-            int casterLandId,
-            out int pushNextId,
-            out int pushFromId)
-        {
-            pushNextId = -1;
-            pushFromId = -1;
-            if (board == null) return;
-            int origin = board.Contains(oldLandId) ? oldLandId : casterLandId;
-            if (!board.Contains(origin) || !board.Contains(newLandId)) return;
-
-            if (board.TryInferForwardArrivalPredecessor(origin, newLandId, out int pred))
-            {
-                pushFromId = pred;
-            }
-            if (pushFromId >= 0)
-            {
-                var fwd = board.GetForwardNeighbors(newLandId, pushFromId);
-                if (fwd.Count == 1) pushNextId = fwd[0];
-            }
-        }
-
-        private static bool ApplyAttr(dynamic attr, BoardGraph board, Dictionary<long, UnitSim> players, Dictionary<long, UnitSim> monsters, bool fromSkillMove, long curTurnActor, CertificationSummary summary = null)
-        {
-            return ApplyAttr(attr, board, players, monsters, fromSkillMove, curTurnActor, summary, out bool _);
-        }
-
-        private static bool ApplyAttr(dynamic attr, BoardGraph board, Dictionary<long, UnitSim> players, Dictionary<long, UnitSim> monsters, bool fromSkillMove, long curTurnActor, CertificationSummary summary, out bool curActorLeftTile)
+        private static bool ApplyAttr(dynamic attr, BoardGraph board, Dictionary<long, UnitSim> players, Dictionary<long, UnitSim> monsters, bool fromSkillMove, long curTurnActor, int curLayoutGen, CertificationSummary summary, out bool curActorLeftTile)
         {
             bool thiefStole = false;
             curActorLeftTile = false;
@@ -400,10 +407,10 @@ namespace MonsterPathPredictor.ReplayCertifier
             long attrOwner = (long)attr.PlayerId;
             int causeSkillId = 0;
             try { if (attr.Cause != null) causeSkillId = (int)attr.Cause.Id; } catch { }
-            SkillMoveKind displacementKind = IdentifyActiveDisplacementSkill(causeSkillId);
+            SkillMoveKind displacementKind = SkillMoveClassifier.IdentifyActiveDisplacementSkill(causeSkillId);
 
             bool actorIsThief = curTurnActor != 0 && attrOwner == curTurnActor &&
-                monsters.TryGetValue(curTurnActor, out var curM) && curM.MonsterType == 1;
+                monsters.TryGetValue(curTurnActor, out var curM) && MonsterClassifier.TryClassifyThief(curM.MonsterType) == true;
 
             foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
             {
@@ -414,8 +421,9 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                 if (eff.Hp != null)
                 {
-                    // R7-H1: Honor positive nested Hp.PlayerId and apply the exact live HP reducer (LiveHpFormula.Apply)
-                    // so RealHp=0 + RealChangeHp=-2 matches live MonsterStateTracker & BattleProperty.OnLifeChanged IL!
+                    // R7-H1 + R8-H6: Honor positive nested Hp.PlayerId and select LiveHpFormula by schema
+                    // availability (RealHp/RealChangeHp properties exist) so max-HP-only updates (RealHp=0,
+                    // RealChangeHp=0, MaxHp=8, CurrHp=0) never fall through to legacy CurrHp=0 and kill living units!
                     long hpPid = pid;
                     try { long nested = (long)eff.Hp.PlayerId; if (nested > 0) hpPid = nested; } catch { }
                     UnitSim hpTarget = target;
@@ -425,15 +433,17 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     if (hpTarget != null)
                     {
-                        bool hasRealFields = false;
+                        bool hasRealFields = HasRealHpSchema((object)eff.Hp);
                         int realHp = 0, realChangeHp = 0;
-                        try
+                        if (hasRealFields)
                         {
-                            realHp = (int)eff.Hp.RealHp;
-                            realChangeHp = (int)eff.Hp.RealChangeHp;
-                            hasRealFields = true;
+                            try
+                            {
+                                realHp = (int)eff.Hp.RealHp;
+                                realChangeHp = (int)eff.Hp.RealChangeHp;
+                            }
+                            catch { hasRealFields = false; }
                         }
-                        catch { }
                         int maxHp = 0, currHp = 0, oriHp = 0, changeHp = 0;
                         try { maxHp = (int)eff.Hp.MaxHp; } catch { }
                         try { currHp = (int)eff.Hp.CurrHp; } catch { }
@@ -441,7 +451,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         try { changeHp = (int)eff.Hp.ChangeHp; } catch { }
 
                         if (maxHp > 0) hpTarget.MaxHp = maxHp;
-                        if (hasRealFields && (realHp != 0 || realChangeHp != 0))
+                        if (hasRealFields)
                         {
                             hpTarget.Hp = LiveHpFormula.Apply(hpTarget.Hp, hpTarget.MaxHp, realHp, realChangeHp, maxHp);
                         }
@@ -532,13 +542,18 @@ namespace MonsterPathPredictor.ReplayCertifier
                         continue;
                     }
 
-                    bool tileChanged = newNode >= 0 && newNode != oldNode;
+                    bool layoutChangedForTarget = newNode >= 0 && target.LayoutGeneration != curLayoutGen;
+                    bool tileChanged = newNode >= 0 && (newNode != oldNode || layoutChangedForTarget);
                     int oldBack = target.BackNodeId;
-                    if (newNode >= 0) target.NodeId = newNode;
+                    if (newNode >= 0)
+                    {
+                        target.NodeId = newNode;
+                        target.LayoutGeneration = curLayoutGen;
+                    }
                     target.BackNodeId = newBack;
                     if (!target.IsMonster)
                     {
-                        if (tileChanged && newBack < 0 && oldBack >= 0 && board != null && board.Contains(oldBack))
+                        if (tileChanged && !layoutChangedForTarget && newBack < 0 && oldBack >= 0 && board != null && board.Contains(oldBack))
                         {
                             target.PreTeleportBackNodeId = oldBack;
                             target.PreTeleportLandingNodeId = newNode;
@@ -566,7 +581,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                     // tile via an ordinary Place can NEVER reactivate an expired skill tag.
                     if (tileChanged)
                     {
-                        target.PendingDisplacementHops.Add((oldNode, newNode));
+                        if (!layoutChangedForTarget)
+                        {
+                            target.PendingDisplacementHops.Add((oldNode, newNode));
+                        }
                         target.PendingSkillMoveKind = SkillMoveKind.None;
                         target.PendingSkillMoveLandId = -1;
                         target.PendingSkillMovePushDirId = -1;
@@ -599,14 +617,16 @@ namespace MonsterPathPredictor.ReplayCertifier
                             {
                                 // Unified predecessor priority matching Runtime MonsterStateTracker:
                                 // (1) existing confirmed Lingling direction on duplicate same-tile Place,
-                                // (2) previous tile when tileChanged,
+                                // (2) previous tile when tileChanged on same layout,
                                 // (3) valid in-board protocol BackNodeId != newNode,
                                 // (4) fallback to caster position.
-                                int pushOrigin = tileChanged
+                                int pushOrigin = (tileChanged && !layoutChangedForTarget)
                                     ? oldNode
                                     : (newBack >= 0 && newBack != newNode && board != null && board.Contains(newBack) ? newBack : -1);
-                                int casterLand = players.TryGetValue(attrOwner, out var casterUnit) ? casterUnit.NodeId : -1;
-                                InferLinglingPushDirection(board, pushOrigin, newNode, casterLand, out int pushDir, out int pushFrom);
+                                int casterLand = players.TryGetValue(attrOwner, out var casterUnit) && casterUnit.LayoutGeneration == curLayoutGen
+                                    ? casterUnit.NodeId
+                                    : -1;
+                                SkillMoveClassifier.InferLinglingPushDirection(board, pushOrigin, newNode, casterLand, out int pushDir, out int pushFrom);
                                 target.PendingSkillMovePushDirId = pushDir;
                                 target.PendingSkillMovePushFromId = pushFrom;
                             }

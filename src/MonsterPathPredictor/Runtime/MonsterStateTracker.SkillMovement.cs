@@ -1415,30 +1415,15 @@ namespace MonsterPathPredictor.Runtime
             IReadOnlyList<BattlePlayerData> allUnits,
             bool allowCasterHeroFallback)
         {
-            // Match exact active displacement SkillIds first (language-independent, excludes passives >= xx10):
-            //   - 10901..10909: Z3000 (垃圾箱, HeroId 109) active pull
-            //   - 12801..12809: Lingling (玲玲, HeroId 128) active push
-            //   - 30601..30609: Sherry (橘雪莉, HeroId 306) active throw
             if (skillId > 0)
             {
-                if (skillId >= 10000)
-                {
-                    int heroPrefix = skillId / 100;
-                    int sub = skillId % 100;
-                    if (sub >= 1 && sub <= 9)
-                    {
-                        if (heroPrefix == 109) return SkillMoveKind.TrashcanPull;
-                        if (heroPrefix == 128) return SkillMoveKind.LinglingPush;
-                        if (heroPrefix == 306) return SkillMoveKind.ShirleyThrow;
-                    }
-                }
-                return SkillMoveKind.None;
+                return SkillMoveClassifier.IdentifyActiveDisplacementSkill(skillId);
             }
 
             if (!allowCasterHeroFallback || casterPlayerId == 0) return SkillMoveKind.None;
 
             // Fallback ONLY on confirmed SkillUsed events where SDK SkillId is unavailable (0):
-            // match caster HeroId directly.
+            // match caster HeroId directly via the shared Core classifier.
             for (int i = 0; i < allUnits.Count; i++)
             {
                 var pd = allUnits[i];
@@ -1446,10 +1431,7 @@ namespace MonsterPathPredictor.Runtime
                 long uid;
                 try { uid = pd.player.Id; } catch { continue; }
                 if (uid != casterPlayerId) continue;
-                int heroId = SafeHeroId(pd);
-                if (heroId == 109) return SkillMoveKind.TrashcanPull;
-                if (heroId == 128) return SkillMoveKind.LinglingPush;
-                if (heroId == 306) return SkillMoveKind.ShirleyThrow;
+                return SkillMoveClassifier.IdentifyDisplacementByHeroId(SafeHeroId(pd));
             }
             return SkillMoveKind.None;
         }
@@ -1463,26 +1445,8 @@ namespace MonsterPathPredictor.Runtime
             out int pushNextId,
             out int pushFromId)
         {
-            pushNextId = -1;
-            pushFromId = -1;
-
-            int origin = oldLandId;
-            if (!board.Contains(origin) && playerPositions.TryGetValue(casterPlayerId, out int casterLand))
-            {
-                origin = casterLand;
-            }
-            if (!board.Contains(origin) || !board.Contains(newLandId)) return;
-
-            if (board.TryInferForwardArrivalPredecessor(origin, newLandId, out int pred))
-            {
-                pushFromId = pred;
-            }
-
-            if (pushFromId >= 0)
-            {
-                var fwd = board.GetForwardNeighbors(newLandId, pushFromId);
-                if (fwd.Count == 1) pushNextId = fwd[0];
-            }
+            int casterLand = playerPositions != null && playerPositions.TryGetValue(casterPlayerId, out int cl) ? cl : -1;
+            SkillMoveClassifier.InferLinglingPushDirection(board, oldLandId, newLandId, casterLand, out pushNextId, out pushFromId);
         }
 
     }

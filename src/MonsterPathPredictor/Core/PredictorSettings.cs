@@ -106,7 +106,17 @@ namespace MonsterPathPredictor.Core
             if (other == null) return false;
             return PreviewSteps == other.PreviewSteps &&
                    SimulateCombatOnFork == other.SimulateCombatOnFork &&
-                   PostCombatMode == other.PostCombatMode;
+                   PostCombatMode == other.PostCombatMode &&
+                   ExcludedBuffSetsEqual(ExcludedPlayerBuffIds, other.ExcludedPlayerBuffIds);
+        }
+
+        public static bool ExcludedBuffSetsEqual(HashSet<int> a, HashSet<int> b)
+        {
+            int countA = a != null ? a.Count : 0;
+            int countB = b != null ? b.Count : 0;
+            if (countA != countB) return false;
+            if (countA == 0) return true;
+            return a.SetEquals(b);
         }
 
         public PredictorSettings Clone()

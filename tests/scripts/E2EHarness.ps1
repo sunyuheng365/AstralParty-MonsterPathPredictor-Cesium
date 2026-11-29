@@ -33,9 +33,10 @@ function Format-PsSingleQuoted {
 
 function Test-ValidReplayId {
     param([string]$Id)
+    # R8-L3: Align strictly with production ReplayCertifier Program.IsValidReplayId (>=10 decimal digits)
+    # so cache lock files (.certifier-publish.lock) or stray files (README.txt) never enter sampled corpora.
     if ([string]::IsNullOrWhiteSpace($Id)) { return $false }
-    if ($Id.Length -gt 128 -or $Id -eq '.' -or $Id -eq '..') { return $false }
-    return $Id -match '^[A-Za-z0-9._-]+$'
+    return $Id -match '^\d{10,}$'
 }
 
 function Resolve-OfflineCachedReplayPath {

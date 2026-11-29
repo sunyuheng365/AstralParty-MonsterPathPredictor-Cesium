@@ -51,11 +51,23 @@ try {
         Copy-Item -LiteralPath $src -Destination (Join-Path $stageModDir $rf) -Force
     }
 
+    # R8-L4: Deterministic ZIP packaging: sort entries ordinally and assign a fixed UTC timestamp
+    # so identical payloads produce identical archive SHA-256 digests across checkouts and timestamps.
+    $fixedZipTime = [DateTimeOffset]::new(2026, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
     $archive = [System.IO.Compression.ZipFile]::Open($tmpZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
-        foreach ($file in Get-ChildItem -LiteralPath $stageModDir -File) {
+        $orderedFiles = @(Get-ChildItem -LiteralPath $stageModDir -File | Sort-Object { $_.Name })
+        foreach ($file in $orderedFiles) {
             $entryName = "$modId/$($file.Name)"
-            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $entryName, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+            $entry = $archive.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::Optimal)
+            $entry.LastWriteTime = $fixedZipTime
+            $srcStream = [System.IO.File]::OpenRead($file.FullName)
+            try {
+                $dstStream = $entry.Open()
+                try { $srcStream.CopyTo($dstStream) } finally { $dstStream.Dispose() }
+            } finally {
+                $srcStream.Dispose()
+            }
         }
     } finally {
         $archive.Dispose()

@@ -42,6 +42,11 @@ namespace MonsterPathPredictor.Runtime
         private int _selectedMonsterSpawnSeq;
 
         private double _nextBoardScanSec;
+        private double _nextPendingBoardRetrySec;
+        private int _lastPendingBoardTransVer = -1;
+        private long _lastPendingBoardPlaceSeq = -1;
+        private int _lastPendingBoardNodeCount = -1;
+        private object _lastPendingBoardManagerRef;
         private double _nextUnitSyncSec;
         private double _nextWarnSec;
         private bool _sessionStarted;
@@ -577,8 +582,11 @@ namespace MonsterPathPredictor.Runtime
             }
 
             _settings = outcome.Settings;
-            if (outcome.PlanInputsChanged)
+            if (outcome.PlanInputsChanged || outcome.ExternalChanged)
             {
+                // R8-M8: External reload (e.g. excludedPlayerBuffIds) affects live TrackedPlayer projection;
+                // force an immediate unit sync alongside cache invalidation.
+                _needsUnitSync = true;
                 MarkPlanInputsChanged();
             }
             if (outcome.StyleChanged || outcome.ExternalChanged || isFullReset)
@@ -661,7 +669,9 @@ namespace MonsterPathPredictor.Runtime
                     var existing = _players[j];
                     if (existing != null && existing.PlayerId == suspPid)
                     {
-                        if (existing.IsAlive && !existing.IsConfirmedAbsent &&
+                        // R8-H5: Quarantine independently of HP so even a cached dead outgoing hero
+                        // cannot attract a locked boss onto its stale tile while awaiting reconnect replacement.
+                        if (!existing.IsConfirmedAbsent &&
                             (!existing.IsPresenceQuarantined || existing.IsTargetable || existing.CanBeAttacked))
                         {
                             // Suspend targeting, ghost rendering, and sandbox editing while awaiting 1003 replacement,
@@ -972,10 +982,26 @@ namespace MonsterPathPredictor.Runtime
                 int scanTransVer = _tracker.CurrentMapTransitionVersion;
                 bool pendingTransition = _tracker.HasPendingMapLayoutTransition;
                 bool managerForceReplace = _tracker.ShouldForceTopologyReplaced(landManager, scanTransVer);
-                bool forceBoardScan = _board == null || _boardScanIncomplete || pendingTransition || managerForceReplace || nowSec >= _nextBoardScanSec || _tracker.HasUnvalidatedPlace;
+                int liveNodeCount = -1;
+                try { if (landManager != null && landManager.NodeDict != null) liveNodeCount = landManager.NodeDict.Count; } catch { }
+                bool newLayoutEvidence = managerForceReplace ||
+                                         !ReferenceEquals(_lastPendingBoardManagerRef, landManager) ||
+                                         liveNodeCount != _lastPendingBoardNodeCount ||
+                                         scanTransVer != _lastPendingBoardTransVer ||
+                                         placeSeqSnapshot != _lastPendingBoardPlaceSeq;
+                bool waitingIncompleteOrTransition = _board == null || _boardScanIncomplete || pendingTransition;
+                bool forceBoardScan = waitingIncompleteOrTransition
+                    ? (newLayoutEvidence || nowSec >= _nextPendingBoardRetrySec)
+                    : (managerForceReplace || nowSec >= _nextBoardScanSec || _tracker.HasUnvalidatedPlace);
 
                 if (forceBoardScan)
                 {
+                    _lastPendingBoardManagerRef = landManager;
+                    _lastPendingBoardNodeCount = liveNodeCount;
+                    _lastPendingBoardTransVer = scanTransVer;
+                    _lastPendingBoardPlaceSeq = placeSeqSnapshot;
+                    _nextPendingBoardRetrySec = nowSec + 0.08;
+
                     var nextBoard = _tracker.CaptureBoard(landManager, out bool boardComplete);
                     if (boardComplete)
                     {
@@ -990,23 +1016,28 @@ namespace MonsterPathPredictor.Runtime
                             MarkPlanInputsChanged(forceReplan: true);
                             _tracker.AcknowledgeBoardValidatedUpTo(_board, placeSeqSnapshot, scanTransVer);
                         }
-                        else if (!_board.SameTopology(nextBoard) || _tracker.IsLandManagerInstanceReplaced(landManager) || managerForceReplace)
-                        {
-                            bool actualBoardReplaced = !_board.SameTopology(nextBoard) || _tracker.IsLandManagerInstanceReplaced(landManager);
-                            _tracker.MarkMapLayoutCaptured(landManager, scanTransVer, boardReplaced: actualBoardReplaced);
-                            HandleBoardTopologyReplaced(nextBoard, placeSeqSnapshot, scanTransVer);
-                        }
-                        else if (_tracker.HasPendingMapLayoutTransition)
-                        {
-                            // 1086 MapIndexChangeS2C is still awaiting actual map replacement (no LandManager/NodeDict
-                            // or topology change observed yet): suspend planning & input on the outgoing board!
-                            SuspendForIncompleteBoard();
-                            return;
-                        }
                         else
                         {
-                            _tracker.MarkMapLayoutCaptured(landManager, scanTransVer, boardReplaced: false);
-                            _tracker.AcknowledgeBoardValidatedUpTo(_board, placeSeqSnapshot, scanTransVer);
+                            bool topologyChanged = !_board.SameTopology(nextBoard);
+                            bool managerReplaced = _tracker.IsLandManagerInstanceReplaced(landManager);
+                            if (topologyChanged || managerReplaced || managerForceReplace)
+                            {
+                                bool actualBoardReplaced = topologyChanged || managerReplaced;
+                                _tracker.MarkMapLayoutCaptured(landManager, scanTransVer, boardReplaced: actualBoardReplaced);
+                                HandleBoardTopologyReplaced(nextBoard, placeSeqSnapshot, scanTransVer);
+                            }
+                            else if (_tracker.HasPendingMapLayoutTransition)
+                            {
+                                // 1086 MapIndexChangeS2C is still awaiting actual map replacement (no LandManager/NodeDict
+                                // or topology change observed yet): suspend planning & input on the outgoing board!
+                                SuspendForIncompleteBoard();
+                                return;
+                            }
+                            else
+                            {
+                                _tracker.MarkMapLayoutCaptured(landManager, scanTransVer, boardReplaced: false);
+                                _tracker.AcknowledgeBoardValidatedUpTo(_board, placeSeqSnapshot, scanTransVer);
+                            }
                         }
                     }
                     else
@@ -1501,6 +1532,11 @@ namespace MonsterPathPredictor.Runtime
             _cachedEffectivePlayers = null;
             _lastSnapshotInvalid = false;
             _nextBoardScanSec = 0.0;
+            _nextPendingBoardRetrySec = 0.0;
+            _lastPendingBoardTransVer = -1;
+            _lastPendingBoardPlaceSeq = -1;
+            _lastPendingBoardNodeCount = -1;
+            _lastPendingBoardManagerRef = null;
             _nextUnitSyncSec = 0.0;
             _needsUnitSync = true;
             _awaitingPostLayoutUnitSync = true;
@@ -1524,6 +1560,11 @@ namespace MonsterPathPredictor.Runtime
             _cachedEffectivePlayers = null;
             _lastSnapshotInvalid = false;
             _nextBoardScanSec = 0.0;
+            _nextPendingBoardRetrySec = 0.0;
+            _lastPendingBoardTransVer = -1;
+            _lastPendingBoardPlaceSeq = -1;
+            _lastPendingBoardNodeCount = -1;
+            _lastPendingBoardManagerRef = null;
             _nextUnitSyncSec = 0.0;
             _needsUnitSync = false;
             _awaitingPostLayoutUnitSync = false;

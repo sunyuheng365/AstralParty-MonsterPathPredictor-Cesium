@@ -422,16 +422,70 @@ namespace MonsterPathPredictor.ReplayCertifier
             fs.Flush(true);
         }
 
+        private sealed class ReportPublishTarget
+        {
+            public string FinalPath;
+            public string Content;
+            public string TmpPath;
+            public string BakPath;
+            public bool ReplacedExisting;
+        }
+
+        private static List<System.Threading.Mutex> AcquireSortedReportMutexes(List<ReportPublishTarget> targets)
+        {
+            var keys = targets
+                .Select(t => ResolveCanonicalPath(t.FinalPath) ?? Path.GetFullPath(t.FinalPath))
+                .Select(p => (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS()) ? p.ToLowerInvariant() : p)
+                .Distinct(StringComparer.Ordinal)
+                .OrderBy(p => p, StringComparer.Ordinal)
+                .ToList();
+            var acquired = new List<System.Threading.Mutex>(keys.Count);
+            try
+            {
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    byte[] hash = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(keys[i]));
+                    string name = "Local\\MPP_Report_" + Convert.ToHexString(hash, 0, 16);
+                    var m = new System.Threading.Mutex(false, name);
+                    bool ok;
+                    try { ok = m.WaitOne(15000); }
+                    catch (System.Threading.AbandonedMutexException) { ok = true; }
+                    if (!ok)
+                    {
+                        m.Dispose();
+                        throw new IOException($"Timed out acquiring report publish lock for \"{keys[i]}\".");
+                    }
+                    acquired.Add(m);
+                }
+                return acquired;
+            }
+            catch
+            {
+                ReleaseReportMutexes(acquired);
+                throw;
+            }
+        }
+
+        private static void ReleaseReportMutexes(List<System.Threading.Mutex> mutexes)
+        {
+            if (mutexes == null) return;
+            for (int i = mutexes.Count - 1; i >= 0; i--)
+            {
+                try { mutexes[i].ReleaseMutex(); } catch { }
+                try { mutexes[i].Dispose(); } catch { }
+            }
+        }
+
         private static void CommitReportsTransactionally(string jsonOut, string jsonContent, string mdOut, string mdContent)
         {
-            var targets = new List<(string FinalPath, string Content, string TmpPath, string BakPath, bool ExistedBefore)>(2);
+            var targets = new List<ReportPublishTarget>(2);
             if (!string.IsNullOrWhiteSpace(jsonOut))
             {
                 string full = Path.GetFullPath(jsonOut);
                 string dir = Path.GetDirectoryName(full);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 string token = Guid.NewGuid().ToString("N");
-                targets.Add((full, jsonContent, full + ".tmp." + token, full + ".bak." + token, File.Exists(full)));
+                targets.Add(new ReportPublishTarget { FinalPath = full, Content = jsonContent, TmpPath = full + ".tmp." + token, BakPath = full + ".bak." + token });
             }
             if (!string.IsNullOrWhiteSpace(mdOut))
             {
@@ -439,35 +493,45 @@ namespace MonsterPathPredictor.ReplayCertifier
                 string dir = Path.GetDirectoryName(full);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 string token = Guid.NewGuid().ToString("N");
-                targets.Add((full, mdContent, full + ".tmp." + token, full + ".bak." + token, File.Exists(full)));
+                targets.Add(new ReportPublishTarget { FinalPath = full, Content = mdContent, TmpPath = full + ".tmp." + token, BakPath = full + ".bak." + token });
             }
             if (targets.Count == 0) return;
 
+            // R8-M3: Serialize concurrent report writers in canonical path order (no stray lock files in output dir)
+            // and record ReplacedExisting from the ACTUAL publish operation so rollback never deletes a newly appeared report!
+            var mutexes = AcquireSortedReportMutexes(targets);
             int committedCount = 0;
             try
             {
-                // Phase 1: Stage and flush all temporary files before replacing any destination.
                 for (int i = 0; i < targets.Count; i++)
                 {
                     WriteTextFlushed(targets[i].TmpPath, targets[i].Content);
                 }
 
-                // Phase 2: Publish each destination, retaining an atomic backup of any prior file for rollback.
                 for (int i = 0; i < targets.Count; i++)
                 {
                     var item = targets[i];
                     if (File.Exists(item.FinalPath))
                     {
                         File.Replace(item.TmpPath, item.FinalPath, item.BakPath, ignoreMetadataErrors: true);
+                        item.ReplacedExisting = true;
                     }
                     else
                     {
-                        File.Move(item.TmpPath, item.FinalPath, overwrite: false);
+                        try
+                        {
+                            File.Move(item.TmpPath, item.FinalPath, overwrite: false);
+                            item.ReplacedExisting = false;
+                        }
+                        catch (IOException) when (File.Exists(item.FinalPath))
+                        {
+                            File.Replace(item.TmpPath, item.FinalPath, item.BakPath, ignoreMetadataErrors: true);
+                            item.ReplacedExisting = true;
+                        }
                     }
                     committedCount = i + 1;
                 }
 
-                // Phase 3: Both destinations committed cleanly -> delete rollback backups.
                 for (int i = 0; i < targets.Count; i++)
                 {
                     try { if (File.Exists(targets[i].BakPath)) File.Delete(targets[i].BakPath); } catch { }
@@ -475,28 +539,25 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
             catch
             {
-                // Roll back any earlier report that was replaced before the later report failed
-                // (prevents contradictory new-JSON + old-Markdown pairs on disk!).
                 for (int i = committedCount - 1; i >= 0; i--)
                 {
                     var item = targets[i];
                     try
                     {
-                        if (item.ExistedBefore && File.Exists(item.BakPath))
+                        if (item.ReplacedExisting && File.Exists(item.BakPath))
                         {
                             if (File.Exists(item.FinalPath))
                                 File.Replace(item.BakPath, item.FinalPath, null, ignoreMetadataErrors: true);
                             else
                                 File.Move(item.BakPath, item.FinalPath);
                         }
-                        else if (!item.ExistedBefore && File.Exists(item.FinalPath))
+                        else if (!item.ReplacedExisting && File.Exists(item.FinalPath))
                         {
                             File.Delete(item.FinalPath);
                         }
                     }
                     catch { }
                 }
-                // Handle Windows error 1177 on the failing target itself (restore its backup if destination vanished).
                 if (committedCount < targets.Count)
                 {
                     var failed = targets[committedCount];
@@ -515,6 +576,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     try { if (File.Exists(targets[i].TmpPath)) File.Delete(targets[i].TmpPath); } catch { }
                 }
+                ReleaseReportMutexes(mutexes);
             }
         }
 

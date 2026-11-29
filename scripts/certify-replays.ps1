@@ -22,10 +22,19 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $Proj = Join-Path $RepoRoot "tools\ReplayCertifier\ReplayCertifier.csproj"
 
 if ([string]::IsNullOrWhiteSpace($CertifierExe)) {
-    Write-Host "=== Building ReplayCertifier (Release) ===" -ForegroundColor Cyan
-    dotnet build $Proj -c Release --nologo -v minimal
-    if ($LASTEXITCODE -ne 0) { throw "ReplayCertifier build failed." }
     $Exe = Join-Path $RepoRoot "tools\ReplayCertifier\bin\Release\net8.0\ReplayCertifier.exe"
+    if ($Offline) {
+        # R8-L2: Offline mode must never trigger network NuGet restore; build with --no-restore!
+        Write-Host "=== Building ReplayCertifier (Release, --no-restore offline) ===" -ForegroundColor Cyan
+        dotnet build $Proj -c Release --no-restore --nologo -v minimal
+        if ($LASTEXITCODE -ne 0) {
+            throw "Offline ReplayCertifier build (--no-restore) failed. Restore dependencies first or pass -CertifierExe."
+        }
+    } else {
+        Write-Host "=== Building ReplayCertifier (Release) ===" -ForegroundColor Cyan
+        dotnet build $Proj -c Release --nologo -v minimal
+        if ($LASTEXITCODE -ne 0) { throw "ReplayCertifier build failed." }
+    }
 } else {
     $Exe = [System.IO.Path]::GetFullPath($CertifierExe)
     if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {

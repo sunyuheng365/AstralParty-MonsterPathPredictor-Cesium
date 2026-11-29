@@ -327,7 +327,7 @@ namespace MonsterPathPredictor.Runtime
                     cache.CrimeNum = crimeOpt.Value;
                 }
                 int rawCrimeBaseline = crimeOpt ?? (cache.HasCrimeNum ? cache.CrimeNum : 0);
-                int crimeNum = Math.Max(rawCrimeBaseline, crimeFromBuff);
+                int crimeNum = MonsterProjectionRules.ResolveEffectiveCrimeNum(rawCrimeBaseline, crimeFromBuff);
 
                 return new TrackedPlayer
                 {

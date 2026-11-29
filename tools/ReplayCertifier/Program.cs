@@ -516,8 +516,7 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                 if (IsCacheableAndClean(local))
                 {
-                    if (!string.IsNullOrEmpty(local.ContentSha256)) cacheSeenSha.TryAdd(local.ContentSha256, 0);
-                    if (!string.IsNullOrEmpty(local.VerifiedReplayId)) cacheSeenVerifiedId.TryAdd(local.VerifiedReplayId, 0);
+                    RegisterCacheIdentityKeys(local.ContentSha256, local.CanonicalStreamSha256, local.VerifiedReplayId, local.LegacyMatchIdentity, cacheSeenSha, cacheSeenVerifiedId);
                 }
 
                 perReplay.Add(local);
@@ -679,6 +678,34 @@ namespace MonsterPathPredictor.ReplayCertifier
             return false;
         }
 
+        private static void RegisterCacheIdentityKeys(
+            string contentSha,
+            string canonicalStreamSha,
+            string verifiedReplayId,
+            string legacyMatchIdentity,
+            ConcurrentDictionary<string, byte> cacheSeenSha,
+            ConcurrentDictionary<string, byte> cacheSeenVerifiedId)
+        {
+            if (!string.IsNullOrEmpty(contentSha)) cacheSeenSha.TryAdd(contentSha, 0);
+            if (!string.IsNullOrEmpty(canonicalStreamSha)) cacheSeenSha.TryAdd("canon:" + canonicalStreamSha, 0);
+            if (!string.IsNullOrEmpty(verifiedReplayId)) cacheSeenVerifiedId.TryAdd(verifiedReplayId, 0);
+            if (!string.IsNullOrEmpty(legacyMatchIdentity)) cacheSeenVerifiedId.TryAdd(legacyMatchIdentity, 0);
+        }
+
+        private static bool HasAnySeenCacheIdentity(
+            string contentSha,
+            string canonicalStreamSha,
+            string verifiedReplayId,
+            string legacyMatchIdentity,
+            ConcurrentDictionary<string, byte> cacheSeenSha,
+            ConcurrentDictionary<string, byte> cacheSeenVerifiedId)
+        {
+            return (!string.IsNullOrEmpty(contentSha) && cacheSeenSha.ContainsKey(contentSha)) ||
+                   (!string.IsNullOrEmpty(canonicalStreamSha) && cacheSeenSha.ContainsKey("canon:" + canonicalStreamSha)) ||
+                   (!string.IsNullOrEmpty(verifiedReplayId) && cacheSeenVerifiedId.ContainsKey(verifiedReplayId)) ||
+                   (!string.IsNullOrEmpty(legacyMatchIdentity) && cacheSeenVerifiedId.ContainsKey(legacyMatchIdentity));
+        }
+
         public static void PreregisterExternalCacheIdentity(
             string cacheDir,
             IEnumerable<string> activeReplayIds,
@@ -702,14 +729,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     byte[] bytes = File.ReadAllBytes(extPath);
                     if (bytes == null || bytes.Length == 0) continue;
-                    if (!ReplayEvaluator.HasValidFrameStream(bytes, decoder, extId, out string extVerifiedId))
+                    if (!ReplayEvaluator.HasValidFrameStream(bytes, decoder, extId, out string extVerifiedId, out string extLegacyId, out string extCanonSha))
                         continue;
                     string sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
-                    cacheSeenSha.TryAdd(sha, 0);
-                    if (!string.IsNullOrEmpty(extVerifiedId))
-                    {
-                        cacheSeenVerifiedId.TryAdd(extVerifiedId, 0);
-                    }
+                    RegisterCacheIdentityKeys(sha, extCanonSha, extVerifiedId, extLegacyId, cacheSeenSha, cacheSeenVerifiedId);
                 }
                 catch { }
             }
@@ -1016,6 +1039,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             public bool HasScanned;
             public long LastLockGen = -1;
             public long LastRootWriteTicks = -1;
+            public bool HasNestedSubdirs;
             public readonly Dictionary<string, (long Length, long LastWriteTicks)> FileSigs = new(StringComparer.Ordinal);
         }
 
@@ -1057,7 +1081,7 @@ namespace MonsterPathPredictor.ReplayCertifier
 
             lock (publishLock)
             {
-                FileStream crossProcLock = null;
+                SafeCacheWriter.CacheRootLockHandle crossProcLock = null;
                 try
                 {
                     PublishDiskInventoryState invState = null;
@@ -1078,14 +1102,17 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                         invState = _publishDiskScanCache.GetOrCreateValue(publishLock);
                         canonRoot = ReportWriter.ResolveCanonicalPath(cacheRootDir);
-                        long diskGen = SafeCacheWriter.ReadLockGeneration(crossProcLock);
+                        long diskGen = SafeCacheWriter.ReadLockGeneration(crossProcLock.LockStream);
                         long curRootTicks = (!string.IsNullOrEmpty(canonRoot) && Directory.Exists(canonRoot))
                             ? Directory.GetLastWriteTimeUtc(canonRoot).Ticks
                             : -1;
 
-                        // Opt #3: Skip O(n) full-directory scan when our generation counter inside the
-                        // cross-process lock AND root directory timestamp confirm zero external writers!
+                        // R8-M5: Skip full flat scan only when lock generation & root mtime match AND there are
+                        // no nested <root>/<id>/<id> subdirs whose contents could change without bumping root mtime!
+                        // When nested subdirs exist, RefreshDiskCacheIdentityLocked still short-circuits unchanged files
+                        // via cached (Length, LastWriteTicks) stat signatures (zero file reads for unchanged entries).
                         bool needsScan = !invState.HasScanned ||
+                                         invState.HasNestedSubdirs ||
                                          diskGen < 0 ||
                                          diskGen != invState.LastLockGen ||
                                          curRootTicks != invState.LastRootWriteTicks;
@@ -1098,15 +1125,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                         }
                     }
 
-                    bool alreadySeen =
-                        (!string.IsNullOrEmpty(local.ContentSha256) && cacheSeenSha.ContainsKey(local.ContentSha256)) ||
-                        (!string.IsNullOrEmpty(local.VerifiedReplayId) && cacheSeenVerifiedId.ContainsKey(local.VerifiedReplayId));
-                    if (alreadySeen) return false;
+                    // R8-M4: Enforce the exact same 4-key identity policy (raw SHA, canonical state SHA,
+                    // verified ReplayId, and sufficient LegacyMatchIdentity) at publish as at merge!
+                    if (HasAnySeenCacheIdentity(local.ContentSha256, local.CanonicalStreamSha256, local.VerifiedReplayId, local.LegacyMatchIdentity, cacheSeenSha, cacheSeenVerifiedId))
+                    {
+                        return false;
+                    }
 
                     if (saveCache)
                     {
-                        // Commit dedup identity ONLY after pinned-directory atomic write succeeds inside cacheRootDir;
-                        // if publishing fails, release identity so another valid target with the same replay can publish.
                         if (!TryWriteCacheAtomic(savePath, bytes, cacheRootDir))
                         {
                             writeFailed = true;
@@ -1115,8 +1142,8 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                         if (invState != null)
                         {
-                            RecordPublishedFileScanStateLocked(invState, savePath);
-                            long nextGen = SafeCacheWriter.IncrementLockGeneration(crossProcLock);
+                            RecordPublishedFileScanStateLocked(invState, savePath, canonRoot);
+                            long nextGen = SafeCacheWriter.IncrementLockGeneration(crossProcLock.LockStream);
                             invState.LastLockGen = nextGen;
                             invState.LastRootWriteTicks = (!string.IsNullOrEmpty(canonRoot) && Directory.Exists(canonRoot))
                                 ? Directory.GetLastWriteTimeUtc(canonRoot).Ticks
@@ -1124,8 +1151,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         }
                     }
 
-                    if (!string.IsNullOrEmpty(local.ContentSha256)) cacheSeenSha.TryAdd(local.ContentSha256, 0);
-                    if (!string.IsNullOrEmpty(local.VerifiedReplayId)) cacheSeenVerifiedId.TryAdd(local.VerifiedReplayId, 0);
+                    RegisterCacheIdentityKeys(local.ContentSha256, local.CanonicalStreamSha256, local.VerifiedReplayId, local.LegacyMatchIdentity, cacheSeenSha, cacheSeenVerifiedId);
                     return true;
                 }
                 catch (Exception ex)
@@ -1141,7 +1167,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
         }
 
-        private static void RecordPublishedFileScanStateLocked(PublishDiskInventoryState invState, string savePath)
+        private static void RecordPublishedFileScanStateLocked(PublishDiskInventoryState invState, string savePath, string canonRoot)
         {
             try
             {
@@ -1150,6 +1176,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                 var fi = new FileInfo(canon);
                 if (!fi.Exists) return;
                 invState.FileSigs[canon] = (fi.Length, fi.LastWriteTimeUtc.Ticks);
+                if (!string.IsNullOrEmpty(canonRoot))
+                {
+                    string parent = Path.GetDirectoryName(canon);
+                    if (!string.IsNullOrEmpty(parent) && !string.Equals(parent, canonRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        invState.HasNestedSubdirs = true;
+                    }
+                }
             }
             catch { }
         }
@@ -1165,6 +1199,17 @@ namespace MonsterPathPredictor.ReplayCertifier
             if (string.IsNullOrWhiteSpace(cacheRootDir) || !Directory.Exists(cacheRootDir)) return;
             var scanState = invState.FileSigs;
             string canonCurrent = !string.IsNullOrWhiteSpace(currentSavePath) ? ReportWriter.ResolveCanonicalPath(currentSavePath) : null;
+            string canonRoot = ReportWriter.ResolveCanonicalPath(cacheRootDir);
+            bool foundNested = false;
+            try
+            {
+                foreach (string subDir in Directory.GetDirectories(cacheRootDir))
+                {
+                    if (IsValidReplayId(Path.GetFileName(subDir))) { foundNested = true; break; }
+                }
+            }
+            catch { }
+            invState.HasNestedSubdirs = foundNested;
 
             var diskIds = DiscoverCachedReplayIds(cacheRootDir);
             for (int i = 0; i < diskIds.Count; i++)
@@ -1176,6 +1221,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (string.IsNullOrEmpty(canonExt)) continue;
                 if (canonCurrent != null && string.Equals(canonExt, canonCurrent, StringComparison.Ordinal))
                     continue;
+                if (!string.IsNullOrEmpty(canonRoot))
+                {
+                    string parent = Path.GetDirectoryName(canonExt);
+                    if (!string.IsNullOrEmpty(parent) && !string.Equals(parent, canonRoot, StringComparison.OrdinalIgnoreCase))
+                        invState.HasNestedSubdirs = true;
+                }
 
                 try
                 {
@@ -1187,16 +1238,14 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                     byte[] extBytes = File.ReadAllBytes(canonExt);
                     if (extBytes == null || extBytes.Length == 0) continue;
-                    string extVerifiedId = null;
-                    if (decoder != null && !ReplayEvaluator.HasValidFrameStream(extBytes, decoder, extId, out extVerifiedId))
+                    string extVerifiedId = null, extLegacyId = null, extCanonSha = null;
+                    if (decoder != null && !ReplayEvaluator.HasValidFrameStream(extBytes, decoder, extId, out extVerifiedId, out extLegacyId, out extCanonSha))
                     {
                         scanState[canonExt] = sig;
                         continue;
                     }
                     string sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(extBytes));
-                    cacheSeenSha.TryAdd(sha, 0);
-                    if (!string.IsNullOrEmpty(extVerifiedId))
-                        cacheSeenVerifiedId.TryAdd(extVerifiedId, 0);
+                    RegisterCacheIdentityKeys(sha, extCanonSha, extVerifiedId, extLegacyId, cacheSeenSha, cacheSeenVerifiedId);
                     scanState[canonExt] = sig;
                 }
                 catch { }

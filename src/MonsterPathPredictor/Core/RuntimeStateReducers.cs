@@ -1524,4 +1524,124 @@ namespace MonsterPathPredictor.Core
             return false;
         }
     }
+
+    /// <summary>
+    /// Shared active skill displacement classifier and Lingling push arrival helper used by BOTH
+    /// live runtime (<c>MonsterStateTracker.SkillMovement</c>) and offline certifier (<c>ReplayEvaluator</c>).
+    /// </summary>
+    public static class SkillMoveClassifier
+    {
+        public static SkillMoveKind IdentifyActiveDisplacementSkill(int skillId)
+        {
+            if (skillId >= 10000)
+            {
+                int heroPrefix = skillId / 100;
+                int sub = skillId % 100;
+                if (sub >= 1 && sub <= 9)
+                {
+                    return IdentifyDisplacementByHeroId(heroPrefix);
+                }
+            }
+            return SkillMoveKind.None;
+        }
+
+        public static SkillMoveKind IdentifyDisplacementByHeroId(int heroId)
+        {
+            if (heroId == 109) return SkillMoveKind.TrashcanPull;
+            if (heroId == 128) return SkillMoveKind.LinglingPush;
+            if (heroId == 306) return SkillMoveKind.ShirleyThrow;
+            return SkillMoveKind.None;
+        }
+
+        /// <summary>
+        /// Infers Lingling's unique forward push arrival predecessor and single-exit direction.
+        /// Leaves both outputs as -1 when multiple shortest paths disagree (ambiguous diamond).
+        /// </summary>
+        public static void InferLinglingPushDirection(
+            BoardGraph board,
+            int oldLandId,
+            int newLandId,
+            int casterLandId,
+            out int pushNextId,
+            out int pushFromId)
+        {
+            pushNextId = -1;
+            pushFromId = -1;
+            if (board == null) return;
+            int origin = board.Contains(oldLandId) ? oldLandId : casterLandId;
+            if (!board.Contains(origin) || !board.Contains(newLandId)) return;
+
+            if (board.TryInferForwardArrivalPredecessor(origin, newLandId, out int pred))
+            {
+                pushFromId = pred;
+            }
+            if (pushFromId >= 0)
+            {
+                var fwd = board.GetForwardNeighbors(newLandId, pushFromId);
+                if (fwd.Count == 1) pushNextId = fwd[0];
+            }
+        }
+    }
+
+    /// <summary>
+    /// Shared domain projection rules used by BOTH live runtime and offline ReplayCertifier
+    /// so target eligibility, crime/warden/detective restrictions, and turn-start boss lock
+    /// selection never drift apart.
+    /// </summary>
+    public static class MonsterProjectionRules
+    {
+        public static bool RequiresCrimeTarget(
+            int monsterHeroId,
+            bool wardenRevealed,
+            bool anyPlayerHasTrueCulprit,
+            bool detectiveHasRevealedBuff)
+        {
+            return (monsterHeroId == 1067 && !wardenRevealed && !anyPlayerHasTrueCulprit) ||
+                   (monsterHeroId == 1068 && !detectiveHasRevealedBuff);
+        }
+
+        public static int ResolveEffectiveCrimeNum(int rawCrimeNum, int crimeBuffProgress)
+        {
+            return Math.Max(rawCrimeNum, crimeBuffProgress);
+        }
+
+        /// <summary>
+        /// Shared turn-start boss target selector for Problem Student (1018) and Mandarin Duck (1047).
+        /// Evaluates from the confirmed turn-start tile using the exact same eligibility and tie-breaking
+        /// (<c>distance</c>, then <c>Slot</c>, then <c>PlayerId</c>) across Core, Live, and Replay.
+        /// </summary>
+        public static long TrySelectTurnStartBossTarget(
+            BoardGraph board,
+            int monsterHeroId,
+            int turnStartLandId,
+            IReadOnlyList<TrackedPlayer> players)
+        {
+            if (board == null || players == null) return 0L;
+            if (monsterHeroId != 1018 && monsterHeroId != 1047) return 0L;
+            if (!board.Contains(turnStartLandId)) return 0L;
+
+            long bestId = 0L;
+            int bestDist = int.MaxValue;
+            int bestSlot = int.MaxValue;
+            for (int i = 0; i < players.Count; i++)
+            {
+                var p = players[i];
+                if (p == null || !p.IsAlive || !p.IsTargetable || p.IsConfirmedAbsent || p.IsPresenceQuarantined) continue;
+                if (!board.Contains(p.LandId) || p.LandId == turnStartLandId) continue;
+                bool hasMark = monsterHeroId == 1018 ? p.HasProblemStudentMark : p.HasMandarinDuckMark;
+                if (!hasMark) continue;
+
+                int dist = board.ComputeShortestPathsTo(p.LandId).GetDistance(turnStartLandId);
+                if (dist == int.MaxValue || dist <= 0) continue;
+                if (dist < bestDist ||
+                    (dist == bestDist && (p.Slot < bestSlot || (p.Slot == bestSlot && p.PlayerId < bestId))))
+                {
+                    bestDist = dist;
+                    bestSlot = p.Slot;
+                    bestId = p.PlayerId;
+                }
+            }
+            return bestId;
+        }
+    }
 }

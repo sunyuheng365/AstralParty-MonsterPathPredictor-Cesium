@@ -9,15 +9,30 @@ namespace MonsterPathPredictor.ReplayCertifier
 {
     internal static partial class ReplayEvaluator
     {
-        private static bool IsStateFrame(int cmd)
+        private readonly struct FrameSlice
         {
-            return cmd == 1003 || cmd == 1016 || cmd == 1113 || cmd == 1018 || cmd == 1042 || cmd == 5022 ||
-                   cmd == 1040 || cmd == 1086 || cmd == 1096 || cmd == 5214 || cmd == 1007 || cmd == 1115 || cmd == 5028;
+            public readonly int CmdId;
+            public readonly int Offset;
+            public readonly int Length;
+
+            public FrameSlice(int cmdId, int offset, int length)
+            {
+                CmdId = cmdId;
+                Offset = offset;
+                Length = length;
+            }
         }
 
-        private static (List<(int CmdId, byte[] Payload)> Frames, bool IsTruncated) ReadFrames(byte[] bytes)
+        private static bool IsStateFrame(int cmd)
         {
-            var list = new List<(int, byte[])>();
+            return cmd == 1003 || cmd == 1016 || cmd == 1026 || cmd == 1113 || cmd == 1018 || cmd == 1042 ||
+                   cmd == 5022 || cmd == 1040 || cmd == 1086 || cmd == 1096 || cmd == 5214 || cmd == 1007 ||
+                   cmd == 1115 || cmd == 5028;
+        }
+
+        private static (List<FrameSlice> Frames, bool IsTruncated) ReadFrameSlices(byte[] bytes)
+        {
+            var list = new List<FrameSlice>();
             if (bytes == null || bytes.Length < 6) return (list, true);
 
             int i = 0;
@@ -31,17 +46,56 @@ namespace MonsterPathPredictor.ReplayCertifier
                     truncated = true;
                     break;
                 }
-                list.Add((cmd, len > 0 ? bytes.AsSpan(i + 6, len).ToArray() : Array.Empty<byte>()));
+                list.Add(new FrameSlice(cmd, i + 6, len));
                 i += 6 + len;
             }
             if (i != bytes.Length) truncated = true;
             return (list, truncated);
         }
 
+        private static string ComputeCanonicalStateStreamSha256(byte[] bytes, List<FrameSlice> frames)
+        {
+            if (bytes == null || frames == null || frames.Count == 0) return null;
+            using var hasher = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+            Span<byte> header = stackalloc byte[6];
+            var state = StreamLifecycleState.Unstarted;
+            for (int i = 0; i < frames.Count; i++)
+            {
+                var f = frames[i];
+                if (f.Length <= 0 || !IsStateFrame(f.CmdId)) continue;
+                if (f.CmdId == 1003)
+                {
+                    state = StreamLifecycleState.Running;
+                }
+                else if (state == StreamLifecycleState.Unstarted)
+                {
+                    // Skip pre-match non-lifecycle frames (e.g. setup 1040) from canonical match core hash.
+                    continue;
+                }
+                else if (state == StreamLifecycleState.Finished)
+                {
+                    // Exclude post-finish trailers from canonical match identity hash!
+                    break;
+                }
+
+                BinaryPrimitives.WriteInt16BigEndian(header.Slice(0, 2), (short)f.CmdId);
+                BinaryPrimitives.WriteInt32BigEndian(header.Slice(2, 4), f.Length);
+                hasher.AppendData(header);
+                hasher.AppendData(bytes.AsSpan(f.Offset, f.Length));
+
+                if (f.CmdId == 1016)
+                {
+                    state = StreamLifecycleState.Finished;
+                    break;
+                }
+            }
+            return state == StreamLifecycleState.Finished ? Convert.ToHexString(hasher.GetHashAndReset()) : null;
+        }
+
         /// <summary>
         /// Full structural, lifecycle, and state-frame decode integrity check (no arbitrary byte-size cutoff).
-        /// Verifies non-truncated framing, valid 1003 -> 1016 lifecycle, non-empty state payloads, decodability of
-        /// EVERY intermediate state frame (not just 1003/1016), and matching non-empty 1016.ReplayId.
+        /// Verifies non-truncated framing, valid 1003 -> 1016 lifecycle, non-zero MapId, non-empty state payloads,
+        /// decodability of EVERY intermediate state frame (not just 1003/1016), and matching non-empty 1016.ReplayId.
         /// </summary>
         public static bool HasValidFrameStream(byte[] bytes, IProtocolDecoder decoder = null, string expectedReplayId = null)
         {
@@ -54,17 +108,33 @@ namespace MonsterPathPredictor.ReplayCertifier
             string expectedReplayId,
             out string verifiedReplayId)
         {
+            var (frames, isTruncated) = ReadFrameSlices(bytes);
+            return HasValidFrameStream(bytes, frames, isTruncated, decoder, expectedReplayId, out verifiedReplayId, out _);
+        }
+
+        private static bool HasValidFrameStream(
+            byte[] bytes,
+            List<FrameSlice> frames,
+            bool isTruncated,
+            IProtocolDecoder decoder,
+            string expectedReplayId,
+            out string verifiedReplayId,
+            out string legacyMatchIdentity)
+        {
             verifiedReplayId = null;
-            var (frames, isTruncated) = ReadFrames(bytes);
-            if (isTruncated || frames.Count == 0) return false;
+            legacyMatchIdentity = null;
+            if (isTruncated || frames == null || frames.Count == 0) return false;
 
             var state = StreamLifecycleState.Unstarted;
             int expectedMapId = 0;
+            long roomId = 0;
+            long startTime = 0;
             for (int i = 0; i < frames.Count; i++)
             {
-                var (cmd, payload) = frames[i];
+                var f = frames[i];
+                int cmd = f.CmdId;
                 bool isState = IsStateFrame(cmd);
-                if (payload.Length == 0)
+                if (f.Length == 0)
                 {
                     if (isState) return false;
                     continue;
@@ -75,9 +145,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (state != StreamLifecycleState.Unstarted) return false;
                     if (decoder != null)
                     {
-                        dynamic running = decoder.TryDecode("party.protocol.RunningGameS2C", payload);
+                        dynamic running = decoder.TryDecode("party.protocol.RunningGameS2C", bytes, f.Offset, f.Length);
                         if (running?.Room == null) return false;
                         expectedMapId = (int)running.Room.MapId;
+                        // R7-H8: Missing/zero MapId is a malformed/corrupt stream, never a valid non-PVE skip!
+                        if (expectedMapId <= 0) return false;
+                        try { roomId = (long)running.Room.Id; } catch { }
+                        try { startTime = (long)running.Room.StartTime; } catch { }
                     }
                     state = StreamLifecycleState.Running;
                     continue;
@@ -87,7 +161,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     if (cmd == 1040)
                     {
-                        if (decoder != null && decoder.TryDecode("party.protocol.UpdateHeroAttrS2C", payload) == null)
+                        if (decoder != null && decoder.TryDecode("party.protocol.UpdateHeroAttrS2C", bytes, f.Offset, f.Length) == null)
                             return false;
                         continue;
                     }
@@ -99,7 +173,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     if (decoder != null)
                     {
-                        dynamic fin = decoder.TryDecode("party.protocol.GameFinishS2C", payload);
+                        dynamic fin = decoder.TryDecode("party.protocol.GameFinishS2C", bytes, f.Offset, f.Length);
                         if (fin == null) return false;
                         string finReplayId = null;
                         try { finReplayId = (string)fin.ReplayId; } catch { }
@@ -111,6 +185,17 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 !string.Equals(finReplayId, expectedReplayId, StringComparison.Ordinal))
                                 return false;
                         }
+                        else
+                        {
+                            long finRoomId = roomId;
+                            long finTime = 0;
+                            try { long fr = (long)fin.RoomId; if (fr != 0) finRoomId = fr; } catch { }
+                            try { finTime = (long)fin.FinishTime; } catch { }
+                            if (finRoomId != 0 || startTime != 0 || finTime != 0)
+                            {
+                                legacyMatchIdentity = $"legacy:m{expectedMapId}:r{finRoomId}:st{startTime}:ft{finTime}";
+                            }
+                        }
                     }
                     state = StreamLifecycleState.Finished;
                     continue;
@@ -120,34 +205,35 @@ namespace MonsterPathPredictor.ReplayCertifier
                 // can never pass CDN preflight, block healthy backup CDNs, or hide under SkippedNonPve/MissingMap.
                 if (decoder != null && isState)
                 {
-                    if (!CanDecodeRunningStateFrame(cmd, payload, decoder, expectedMapId)) return false;
+                    if (!CanDecodeRunningStateFrame(cmd, bytes, f.Offset, f.Length, decoder, expectedMapId)) return false;
                 }
             }
             return state == StreamLifecycleState.Finished;
         }
 
-        private static bool CanDecodeRunningStateFrame(int cmd, byte[] payload, IProtocolDecoder decoder, int expectedMapId)
+        private static bool CanDecodeRunningStateFrame(int cmd, byte[] bytes, int offset, int length, IProtocolDecoder decoder, int expectedMapId)
         {
             switch (cmd)
             {
+                case 1026: return decoder.TryDecode("party.protocol.ActionStartNotifyS2C", bytes, offset, length) != null;
                 case 1113:
                 {
-                    dynamic snap = decoder.TryDecode("party.protocol.ReplaySnapshotS2C", payload);
+                    dynamic snap = decoder.TryDecode("party.protocol.ReplaySnapshotS2C", bytes, offset, length);
                     if (snap?.Room == null) return false;
                     int snapMapId = (int)snap.Room.MapId;
                     if (expectedMapId != 0 && snapMapId != 0 && snapMapId != expectedMapId) return false;
                     return true;
                 }
-                case 1018: return decoder.TryDecode("party.protocol.MonsterRefreshS2C", payload) != null;
-                case 1042: return decoder.TryDecode("party.protocol.ChangePlayerSlotS2C", payload) != null;
-                case 5022: return decoder.TryDecode("party.protocol.ThrowDiceS2C", payload) != null;
-                case 1040: return decoder.TryDecode("party.protocol.UpdateHeroAttrS2C", payload) != null;
-                case 1086: return decoder.TryDecode("party.protocol.MapIndexChangeS2C", payload) != null;
-                case 1096: return decoder.TryDecode("party.protocol.HeroSkillMoveEffectS2C", payload) != null;
-                case 5214: return decoder.TryDecode("party.protocol.MonsterPursuitS2C", payload) != null;
-                case 1007: return decoder.TryDecode("party.protocol.BattleS2C", payload) != null;
-                case 1115: return decoder.TryDecode("party.protocol.ReplayDieS2C", payload) != null;
-                case 5028: return decoder.TryDecode("party.protocol.MoveS2C", payload) != null;
+                case 1018: return decoder.TryDecode("party.protocol.MonsterRefreshS2C", bytes, offset, length) != null;
+                case 1042: return decoder.TryDecode("party.protocol.ChangePlayerSlotS2C", bytes, offset, length) != null;
+                case 5022: return decoder.TryDecode("party.protocol.ThrowDiceS2C", bytes, offset, length) != null;
+                case 1040: return decoder.TryDecode("party.protocol.UpdateHeroAttrS2C", bytes, offset, length) != null;
+                case 1086: return decoder.TryDecode("party.protocol.MapIndexChangeS2C", bytes, offset, length) != null;
+                case 1096: return decoder.TryDecode("party.protocol.HeroSkillMoveEffectS2C", bytes, offset, length) != null;
+                case 5214: return decoder.TryDecode("party.protocol.MonsterPursuitS2C", bytes, offset, length) != null;
+                case 1007: return decoder.TryDecode("party.protocol.BattleS2C", bytes, offset, length) != null;
+                case 1115: return decoder.TryDecode("party.protocol.ReplayDieS2C", bytes, offset, length) != null;
+                case 5028: return decoder.TryDecode("party.protocol.MoveS2C", bytes, offset, length) != null;
                 default: return true;
             }
         }
@@ -168,6 +254,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             {
                 try { int cs = (int)unitObj.ChangeSlot; if (cs >= 0 && cs < 4) slot = cs; } catch { }
             }
+            int initMaxHp = 0;
+            try { initMaxHp = (int)h.MaxHp; } catch { }
             var u = new UnitSim
             {
                 Id = (long)unitObj.Id,
@@ -179,9 +267,11 @@ namespace MonsterPathPredictor.ReplayCertifier
                 BackNodeId = (int)h.BackNodeId,
                 FrontNodeIds = ToIntArray((IEnumerable)h.FrontNodeIds),
                 Hp = (int)h.Hp,
+                MaxHp = initMaxHp,
                 Gold = (int)h.Gold,
                 CrimeNum = (int)h.CrimeNum,
-                NotSelect = (bool)h.NotSelect
+                NotSelect = (bool)h.NotSelect,
+                IsConfirmedAbsent = false
             };
             if (isMonster)
             {
@@ -203,7 +293,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     try { prog = (int)bv.Progress; } catch { }
                     int srcSkill = 0;
                     try { if (bv.Source != null) srcSkill = (int)bv.Source.Id; } catch { }
-                    initBuffs.Add(new LiveBuffEntry(uid, bid, prog, srcSkill));
+                    initBuffs.Add(new LiveBuffEntry(uid, bid, prog, srcSkill, hasExplicitKey: true));
                 }
                 u.BuffMap.ApplyFullReplace(initBuffs);
                 u.SyncBuffSummary();
@@ -322,14 +412,44 @@ namespace MonsterPathPredictor.ReplayCertifier
                 UnitSim target = null;
                 if (!players.TryGetValue(pid, out target)) monsters.TryGetValue(pid, out target);
 
-                if (target != null && eff.Hp != null)
+                if (eff.Hp != null)
                 {
-                    int currHp = (int)eff.Hp.CurrHp;
-                    int maxHp = (int)eff.Hp.MaxHp;
-                    int oriHp = (int)eff.Hp.OriHp;
-                    int changeHp = (int)eff.Hp.ChangeHp;
-                    if (maxHp > 0 || oriHp > 0 || changeHp != 0 || currHp > 0)
-                        target.Hp = Math.Max(0, currHp);
+                    // R7-H1: Honor positive nested Hp.PlayerId and apply the exact live HP reducer (LiveHpFormula.Apply)
+                    // so RealHp=0 + RealChangeHp=-2 matches live MonsterStateTracker & BattleProperty.OnLifeChanged IL!
+                    long hpPid = pid;
+                    try { long nested = (long)eff.Hp.PlayerId; if (nested > 0) hpPid = nested; } catch { }
+                    UnitSim hpTarget = target;
+                    if (hpPid != pid)
+                    {
+                        if (!players.TryGetValue(hpPid, out hpTarget)) monsters.TryGetValue(hpPid, out hpTarget);
+                    }
+                    if (hpTarget != null)
+                    {
+                        bool hasRealFields = false;
+                        int realHp = 0, realChangeHp = 0;
+                        try
+                        {
+                            realHp = (int)eff.Hp.RealHp;
+                            realChangeHp = (int)eff.Hp.RealChangeHp;
+                            hasRealFields = true;
+                        }
+                        catch { }
+                        int maxHp = 0, currHp = 0, oriHp = 0, changeHp = 0;
+                        try { maxHp = (int)eff.Hp.MaxHp; } catch { }
+                        try { currHp = (int)eff.Hp.CurrHp; } catch { }
+                        try { oriHp = (int)eff.Hp.OriHp; } catch { }
+                        try { changeHp = (int)eff.Hp.ChangeHp; } catch { }
+
+                        if (maxHp > 0) hpTarget.MaxHp = maxHp;
+                        if (hasRealFields && (realHp != 0 || realChangeHp != 0))
+                        {
+                            hpTarget.Hp = LiveHpFormula.Apply(hpTarget.Hp, hpTarget.MaxHp, realHp, realChangeHp, maxHp);
+                        }
+                        else if (maxHp > 0 || oriHp > 0 || changeHp != 0 || currHp > 0)
+                        {
+                            hpTarget.Hp = Math.Max(0, currHp);
+                        }
+                    }
                 }
                 if (target != null && eff.Gold != null)
                 {
@@ -343,8 +463,16 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     long disPid = pid;
                     try { long nested = (long)eff.Disappear.PlayerId; if (nested > 0) disPid = nested; } catch { }
-                    if (monsters.TryGetValue(disPid, out var disMonster)) disMonster.Hp = 0;
-                    else if (players.TryGetValue(disPid, out var disPlayer)) disPlayer.Hp = 0;
+                    if (monsters.TryGetValue(disPid, out var disMonster))
+                    {
+                        disMonster.Hp = 0;
+                        disMonster.IsConfirmedAbsent = true;
+                    }
+                    else if (players.TryGetValue(disPid, out var disPlayer))
+                    {
+                        disPlayer.Hp = 0;
+                        disPlayer.IsConfirmedAbsent = true;
+                    }
                 }
 
                 if (eff.Buff != null)
@@ -364,7 +492,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             try { prog = (int)bv.Progress; } catch { }
                             int srcSkill = 0;
                             try { if (bv.Source != null) srcSkill = (int)bv.Source.Id; } catch { }
-                            entries.Add(new LiveBuffEntry(uid, (int)bv.BuffId, prog, srcSkill));
+                            entries.Add(new LiveBuffEntry(uid, (int)bv.BuffId, prog, srcSkill, hasExplicitKey: true));
                         }
                         else if (eff.Buff.Buffs != null)
                         {
@@ -379,7 +507,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 try { prog = (int)bv.Progress; } catch { }
                                 int srcSkill = 0;
                                 try { if (bv.Source != null) srcSkill = (int)bv.Source.Id; } catch { }
-                                entries.Add(new LiveBuffEntry(uid, (int)bv.BuffId, prog, srcSkill));
+                                entries.Add(new LiveBuffEntry(uid, (int)bv.BuffId, prog, srcSkill, hasExplicitKey: true));
                             }
                         }
                         // Handles op 0 (full replace), op 1 (insert), op 2 (delete by UniqueId), op 3 (change).

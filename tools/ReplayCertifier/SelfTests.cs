@@ -33,6 +33,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             public int BackNodeId { get; set; } = -1;
             public int[] FrontNodeIds { get; set; } = Array.Empty<int>();
             public int Hp { get; set; } = 10;
+            public int MaxHp { get; set; } = 10;
             public int Gold { get; set; } = 10;
             public int CrimeNum { get; set; }
             public bool NotSelect { get; set; }
@@ -41,9 +42,11 @@ namespace MonsterPathPredictor.ReplayCertifier
         }
 
         public sealed class StubUnit { public long Id { get; set; } public int Slot { get; set; } public int ChangeSlot { get; set; } = -1; public StubHero Hero { get; set; } }
-        public sealed class StubRoom { public int MapId { get; set; } = 82016; public int MapIndex { get; set; } public int Round { get; set; } = 1; public List<StubUnit> Players { get; set; } = new(); public List<StubUnit> Monsters { get; set; } = new(); }
+        public sealed class StubRoom { public long Id { get; set; } public long StartTime { get; set; } public int MapId { get; set; } = 82016; public int MapIndex { get; set; } public int Round { get; set; } = 1; public List<StubUnit> Players { get; set; } = new(); public List<StubUnit> Monsters { get; set; } = new(); }
         public sealed class StubRunning { public StubRoom Room { get; set; } }
-        public sealed class StubFinish { public int Winner { get; set; } public string ReplayId { get; set; } }
+        public sealed class StubFinish { public int Winner { get; set; } public string ReplayId { get; set; } public long RoomId { get; set; } public long FinishTime { get; set; } }
+        public sealed class StubActionStart { public long PlayerId { get; set; } }
+        public sealed class StubHp { public long PlayerId { get; set; } public int CurrHp { get; set; } public int ChangeHp { get; set; } public int RealHp { get; set; } public int RealChangeHp { get; set; } public int MaxHp { get; set; } }
 
         private sealed class StubHttpHandler : HttpMessageHandler
         {
@@ -53,7 +56,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 => Task.FromResult(_responder(request.RequestUri!.ToString()));
         }
         public sealed class StubThrowDice { public long PlayerId { get; set; } public bool ForceDir { get; set; } }
-        public sealed class StubMove { public long PlayerId { get; set; } public int[] NodeIds { get; set; } }
+        public sealed class StubMove { public long PlayerId { get; set; } public int[] NodeIds { get; set; } public bool End { get; set; } }
         public sealed class StubGold { public int ChangeGold { get; set; } public int CurrGold { get; set; } }
         public sealed class StubPlaceInner { public int NodeId { get; set; } public int BackNodeId { get; set; } = -1; public int[] FrontNodeIds { get; set; } = Array.Empty<int>(); }
         public sealed class StubPlace { public StubPlaceInner Place { get; set; } }
@@ -61,7 +64,8 @@ namespace MonsterPathPredictor.ReplayCertifier
         public sealed class StubEffect { public long PlayerId { get; set; } public object Hp { get; set; } public StubGold Gold { get; set; } public object CrimeNum { get; set; } public StubNotSelect NotSelect { get; set; } public object Disappear { get; set; } public object Buff { get; set; } public StubPlace Place { get; set; } }
         public sealed class StubCause { public long Id { get; set; } }
         public sealed class StubBuffSource { public int Id { get; set; } }
-        public sealed class StubBuffInfo { public int BuffId { get; set; } public int Progress { get; set; } public StubBuffSource Source { get; set; } }
+        public sealed class StubBuffInfo { public long UniqueId { get; set; } public int BuffId { get; set; } public int Progress { get; set; } public StubBuffSource Source { get; set; } }
+        public sealed class StubBuffOp { public int Op { get; set; } public StubBuffInfo Buff { get; set; } public Dictionary<long, object> Buffs { get; set; } }
         public sealed class StubSnap { public long PlayerId { get; set; } public StubRoom Room { get; set; } }
         public sealed class StubMonsterRefresh { public StubUnit Monster { get; set; } }
         public sealed class StubBattleUnit { public long PlayerId { get; set; } }
@@ -2250,7 +2254,190 @@ namespace MonsterPathPredictor.ReplayCertifier
                 return 1;
             }
 
-            Console.WriteLine("ReplayCertifier self-tests PASSED (63/63).");
+            // Test 64 (R7-C1): Legacy empty-ReplayId replays varying only in ignored frames or post-finish trailer
+            // MUST collapse via CanonicalStreamSha256 + LegacyMatchIdentity (99 duplicates, 1 unique!).
+            var dec64 = new StubDecoder();
+            int run64 = dec64.Register(new StubRunning { Room = new StubRoom { Id = 9001, StartTime = 1700000100, MapId = 82016, MapIndex = 0, Round = 1 } });
+            int fin64 = dec64.Register(new StubFinish { RoomId = 9001, FinishTime = 1700000500, ReplayId = "" });
+            var summaries64 = new List<CertificationSummary>();
+            for (int i = 0; i < 100; i++)
+            {
+                int trailer = dec64.Register(new StubAttr { PlayerId = i + 1 });
+                byte[] bytes64 = i == 0
+                    ? ConcatFrames(MakeFrame(1003, run64), MakeFrame(1016, fin64))
+                    : ConcatFrames(MakeFrame(1003, run64), MakeFrame(1013, trailer), MakeFrame(1016, fin64), MakeFrame(1040, trailer));
+                summaries64.Add(ReplayEvaluator.EvaluateBytes((1000010000 + i).ToString(), bytes64, dec64, cat48b));
+            }
+            var merged64 = Program.DeduplicateAndMerge(summaries64);
+            if (merged64.DuplicateReplays != 99 || merged64.ReplaysVerified != 1 ||
+                string.IsNullOrEmpty(summaries64[0].CanonicalStreamSha256) ||
+                summaries64[0].CanonicalStreamSha256 != summaries64[1].CanonicalStreamSha256 ||
+                summaries64[0].LegacyMatchIdentity != "legacy:m82016:r9001:st1700000100:ft1700000500")
+            {
+                Console.Error.WriteLine($"SELF-TEST FAILED (Test 64): R7-C1 legacy/trailer dedup failed (dup={merged64.DuplicateReplays}, ver={merged64.ReplaysVerified}, id={summaries64[0].LegacyMatchIdentity}).");
+                return 1;
+            }
+
+            // Test 65 (R7-C2): 1026 ActionStart sets curTurnActor + same-round 1113(PlayerId=0) preserves active actor;
+            // unresolved actor on eligible monster fork MUST increment UnresolvedActorForks and fail GATE 0!
+            var dec65 = new StubDecoder();
+            var m65 = new StubUnit { Id = 850, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 } } };
+            var p65 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 3, Hp = 10 } };
+            int run65 = dec65.Register(new StubRunning { Room = new StubRoom { MapId = 82016, Round = 1, Players = new List<StubUnit> { p65 }, Monsters = new List<StubUnit> { m65 } } });
+            int act65 = dec65.Register(new StubActionStart { PlayerId = 850 });
+            int snap65Zero = dec65.Register(new StubSnap { PlayerId = 0, Room = new StubRoom { MapId = 82016, Round = 1, Players = new List<StubUnit> { p65 }, Monsters = new List<StubUnit> { m65 } } });
+            int mv65 = dec65.Register(new StubMove { PlayerId = 850, NodeIds = new[] { 0, 1, 3 } });
+            int fin65 = dec65.Register(new StubFinish());
+            var r65Ok = ReplayEvaluator.EvaluateBytes("act1026-ok",
+                ConcatFrames(MakeFrame(1003, run65), MakeFrame(1026, act65), MakeFrame(1113, snap65Zero), MakeFrame(5028, mv65), MakeFrame(1016, fin65)),
+                dec65, cat49a);
+            var r65Unresolved = ReplayEvaluator.EvaluateBytes("act1026-missing",
+                ConcatFrames(MakeFrame(1003, run65), MakeFrame(5028, mv65), MakeFrame(1016, fin65)),
+                dec65, cat49a);
+            var gate65Unresolved = ReportWriter.EvaluateGates(r65Unresolved, t);
+            if (r65Ok.UnresolvedActorForks != 0 || r65Ok.Buckets["MidWalkFork"].DetHits != 1 ||
+                r65Unresolved.UnresolvedActorForks != 1 || gate65Unresolved.CoverageGate != GateStatus.Fail)
+            {
+                Console.Error.WriteLine($"SELF-TEST FAILED (Test 65): R7-C2 1026/unresolved actor fork failed (okUnres={r65Ok.UnresolvedActorForks}, okHits={r65Ok.Buckets["MidWalkFork"].DetHits}, badUnres={r65Unresolved.UnresolvedActorForks}, gate={gate65Unresolved.CoverageGate}).");
+                return 1;
+            }
+
+            // Test 66 (R7-C3): BoardCatalog MUST reject duplicate node IDs and dangling neighbor references!
+            bool dupRejected66 = false, dangleRejected66 = false;
+            try { BuildTestCatalog(82016, "{\"id\":1,\"neighbors\":[2]},{\"id\":1,\"neighbors\":[2]},{\"id\":2,\"neighbors\":[1]}"); }
+            catch (InvalidDataException) { dupRejected66 = true; }
+            try { BuildTestCatalog(82016, "{\"id\":1,\"neighbors\":[2,999]},{\"id\":2,\"neighbors\":[1]}"); }
+            catch (InvalidDataException) { dangleRejected66 = true; }
+            if (!dupRejected66 || !dangleRejected66)
+            {
+                Console.Error.WriteLine($"SELF-TEST FAILED (Test 66): R7-C3 BoardCatalog validation missed dup={dupRejected66}, dangle={dangleRejected66}.");
+                return 1;
+            }
+
+            // Test 67 (R7-H1 + R7-H3 + R7-H4 + R7-H8):
+            //   67a (R7-H1): RealHp=0, RealChangeHp=-2 on HP 3 -> HP 1 (alive via LiveHpFormula), nested Hp.PlayerId=2 kills P2, Disappear marks P2 absent!
+            //   67b (R7-H3 + R7-H4): Explicit key 0 buff op=3 latches WardenRevealed and survives same-incarnation 1113!
+            //   67c (R7-H8): MapId=0 at cmd=1003 -> TruncatedOrCorrupt (NOT SkippedNonPve)!
+            var dec67 = new StubDecoder();
+            var p1_67 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 2, Hp = 3, MaxHp = 10 } };
+            var p2_67 = new StubUnit { Id = 2, Slot = 1, Hero = new StubHero { HeroId = 102, NodeId = 3, Hp = 10, MaxHp = 10 } };
+            var m67 = new StubUnit { Id = 860, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 } } };
+            int run67 = dec67.Register(new StubRunning { Room = new StubRoom { MapId = 82016, Round = 1, Players = new List<StubUnit> { p1_67, p2_67 }, Monsters = new List<StubUnit> { m67 } } });
+            int hpDelta67 = dec67.Register(new StubAttr
+            {
+                PlayerId = 1,
+                EffectDatas = new List<StubEffect>
+                {
+                    // P1 takes -2 with RealHp=0 -> LiveHpFormula clamps to 1 (still alive at tile 2!)
+                    new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, RealHp = 0, RealChangeHp = -2, MaxHp = 10 } },
+                    // Nested Hp.PlayerId=2 kills P2 even though outer PlayerId=1!
+                    new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 2, RealHp = 0, RealChangeHp = -10, MaxHp = 10 } },
+                    // Disappear marks P2 confirmed absent
+                    new StubEffect { PlayerId = 2, Disappear = new object() }
+                }
+            });
+            int roll67 = dec67.Register(new StubThrowDice { PlayerId = 860 });
+            // Since P1 is alive at 2 (HP=1) and P2 is dead/absent at 3, monster walks 0->1->2 (deterministic hit!)
+            int mv67 = dec67.Register(new StubMove { PlayerId = 860, NodeIds = new[] { 0, 1, 2 } });
+            int fin67 = dec67.Register(new StubFinish());
+            var r67a = ReplayEvaluator.EvaluateBytes("r7-h1-hp",
+                ConcatFrames(MakeFrame(1003, run67), MakeFrame(1040, hpDelta67), MakeFrame(5022, roll67), MakeFrame(5028, mv67), MakeFrame(1016, fin67)),
+                dec67, cat49a);
+            if (r67a.ReplaysVerified != 1 || r67a.Buckets["MidWalkFork"].DetHits != 1 || r67a.Buckets["MidWalkFork"].DetTotal != 1)
+            {
+                Console.Error.WriteLine($"SELF-TEST FAILED (Test 67a): R7-H1 LiveHpFormula / nested Hp.PlayerId failed (hits={r67a.Buckets["MidWalkFork"].DetHits}/{r67a.Buckets["MidWalkFork"].DetTotal}).");
+                return 1;
+            }
+            // 67b: R7-H3 + R7-H4 — Warden 1067 starts with key=0 buff 10671301 progress=0 (requiresCrimeTarget=true);
+            //   op=3 progress=1 on key=0 reveals Warden (R7-H3) -> same-incarnation 1113 omitting 10671301 preserves WardenRevealed (R7-H4)
+            //   -> Warden chases crime-0 P1@3 deterministically! Without op=3, Warden stays in crime-only mode (ProbTotal=1, DetTotal=0)!
+            var p1_67b = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 3, Hp = 10, CrimeNum = 0 } };
+            var w67bInit = new StubUnit { Id = 861, Hero = new StubHero { HeroId = 1067, MonsterType = 12, NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 }, Buffs = new Dictionary<int, object> { [0] = new StubBuffInfo { UniqueId = 0, BuffId = 10671301, Progress = 0 } } } };
+            var w67bSnap = new StubUnit { Id = 861, Hero = new StubHero { HeroId = 1067, MonsterType = 12, NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 } } };
+            int run67b = dec67.Register(new StubRunning { Room = new StubRoom { MapId = 82016, Round = 1, Players = new List<StubUnit> { p1_67b }, Monsters = new List<StubUnit> { w67bInit } } });
+            int op3_67b = dec67.Register(new StubAttr
+            {
+                PlayerId = 861,
+                EffectDatas = new List<StubEffect>
+                {
+                    new StubEffect { PlayerId = 861, Buff = new StubBuffOp { Op = 3, Buffs = new Dictionary<long, object> { [0L] = new StubBuffInfo { UniqueId = 0, BuffId = 10671301, Progress = 1 } } } }
+                }
+            });
+            int snap67b = dec67.Register(new StubSnap { PlayerId = 861, Room = new StubRoom { MapId = 82016, Round = 1, Players = new List<StubUnit> { p1_67b }, Monsters = new List<StubUnit> { w67bSnap } } });
+            int roll67b = dec67.Register(new StubThrowDice { PlayerId = 861 });
+            int mv67b = dec67.Register(new StubMove { PlayerId = 861, NodeIds = new[] { 0, 1, 3 } });
+            var r67b = ReplayEvaluator.EvaluateBytes("r7-h3-h4-warden",
+                ConcatFrames(MakeFrame(1003, run67b), MakeFrame(1040, op3_67b), MakeFrame(1113, snap67b), MakeFrame(5022, roll67b), MakeFrame(5028, mv67b), MakeFrame(1016, fin67)),
+                dec67, cat49a);
+            var r67bUnrevealed = ReplayEvaluator.EvaluateBytes("r7-h3-h4-warden-unrev",
+                ConcatFrames(MakeFrame(1003, run67b), MakeFrame(1113, snap67b), MakeFrame(5022, roll67b), MakeFrame(5028, mv67b), MakeFrame(1016, fin67)),
+                dec67, cat49a);
+            if (r67b.ReplaysVerified != 1 || r67b.Buckets["MidWalkFork"].DetHits != 1 || r67b.Buckets["MidWalkFork"].DetTotal != 1 ||
+                r67bUnrevealed.Buckets["MidWalkFork"].DetTotal != 0 || r67bUnrevealed.Buckets["MidWalkFork"].ProbTotal != 1)
+            {
+                Console.Error.WriteLine($"SELF-TEST FAILED (Test 67b): R7-H3/H4 key=0 op=3 or WardenRevealed across 1113 failed (rev={r67b.Buckets["MidWalkFork"].DetHits}/{r67b.Buckets["MidWalkFork"].DetTotal}, unrevDet={r67bUnrevealed.Buckets["MidWalkFork"].DetTotal}, unrevProb={r67bUnrevealed.Buckets["MidWalkFork"].ProbTotal}).");
+                return 1;
+            }
+            // 67c: R7-H8 — MapId=0 -> TruncatedOrCorrupt == 1, SkippedNonPve == 0!
+            int run67c = dec67.Register(new StubRunning { Room = new StubRoom { MapId = 0 } });
+            var r67c = ReplayEvaluator.EvaluateBytes("r7-h8-map0", ConcatFrames(MakeFrame(1003, run67c), MakeFrame(1016, fin67)), dec67, cat49a);
+            if (r67c.TruncatedOrCorrupt != 1 || r67c.SkippedNonPve != 0)
+            {
+                Console.Error.WriteLine($"SELF-TEST FAILED (Test 67c): R7-H8 MapId=0 misclassified (corrupt={r67c.TruncatedOrCorrupt}, nonPve={r67c.SkippedNonPve}).");
+                return 1;
+            }
+
+            // Test 68 (R7-H2 + R7-L1 + R7-M9):
+            //   68a (R7-H2): Mover A installs 1096 killing P2@3 on tile 99; Mover B installs nonempty 1096 -> flushes A globally;
+            //                also Mover C finishes Move(End=true) -> flushes C's remaining 1096 entries!
+            //   68b (R7-L1): Calibration |z| > MaxAbsZ with EvaluatedBins < MinCalibratedBins MUST report Fail (NOT InsufficientSample)!
+            //   68c (R7-M9): CacheWriteFailedReplays > 0 MUST fail CoverageGate!
+            var dec68 = new StubDecoder();
+            var p1_68 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 2, Hp = 10 } };
+            var p2_68 = new StubUnit { Id = 2, Slot = 1, Hero = new StubHero { HeroId = 102, NodeId = 3, Hp = 10 } };
+            var m68 = new StubUnit { Id = 870, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 } } };
+            int run68 = dec68.Register(new StubRunning { Room = new StubRoom { MapId = 82016, Round = 1, Players = new List<StubUnit> { p1_68, p2_68 }, Monsters = new List<StubUnit> { m68 } } });
+            int sm68a = dec68.Register(new StubSkillMoveEffect
+            {
+                PlayerId = 1,
+                EffectData = new Dictionary<int, StubMoveEffectBucket>
+                {
+                    [99] = new StubMoveEffectBucket { Effects = new List<StubAttr> { new StubAttr { PlayerId = 2, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 2, Hp = new StubHp { PlayerId = 2, RealHp = 0, RealChangeHp = -10, MaxHp = 10 } } } } } }
+                }
+            });
+            int sm68b = dec68.Register(new StubSkillMoveEffect { PlayerId = 2, EffectData = new Dictionary<int, StubMoveEffectBucket> { [88] = new StubMoveEffectBucket() } });
+            int roll68 = dec68.Register(new StubThrowDice { PlayerId = 870 });
+            int mv68 = dec68.Register(new StubMove { PlayerId = 870, NodeIds = new[] { 0, 1, 2 }, End = true });
+            int fin68 = dec68.Register(new StubFinish());
+            var r68a = ReplayEvaluator.EvaluateBytes("r7-h2-flush",
+                ConcatFrames(MakeFrame(1003, run68), MakeFrame(1096, sm68a), MakeFrame(1096, sm68b), MakeFrame(5022, roll68), MakeFrame(5028, mv68), MakeFrame(1016, fin68)),
+                dec68, cat49a);
+            if (r68a.ReplaysVerified != 1 || r68a.Buckets["MidWalkFork"].DetHits != 1)
+            {
+                Console.Error.WriteLine($"SELF-TEST FAILED (Test 68a): R7-H2 global 1096 flush did not flush P2 death before monster fork (hits={r68a.Buckets["MidWalkFork"].DetHits}).");
+                return 1;
+            }
+            var sum68b = new CertificationSummary { ReplaysAttempted = 10, ReplaysVerified = 10 };
+            PopulatePassingBaseline(sum68b);
+            sum68b.ProbBins["50%"] = new ProbBin { Opp = 30, SumPred = 15.0, Chosen = 30 }; // 1 bin, |z| >> 3
+            var t68b = new GateThresholds { MinCalibratedBins = 2 };
+            var eval68b = ReportWriter.EvaluateGates(sum68b, t68b);
+            if (eval68b.CalibrationGate != GateStatus.Fail)
+            {
+                Console.Error.WriteLine($"SELF-TEST FAILED (Test 68b): R7-L1 |z|>3 masked by MinCalibratedBins={t68b.MinCalibratedBins} (got {eval68b.CalibrationGate}).");
+                return 1;
+            }
+            var sum68c = new CertificationSummary { ReplaysAttempted = 10, ReplaysVerified = 10, CacheWriteFailedReplays = 1 };
+            PopulatePassingBaseline(sum68c);
+            sum68c.ProbBins["50%"] = new ProbBin { Opp = 40, SumPred = 20.0, Chosen = 20 };
+            var eval68c = ReportWriter.EvaluateGates(sum68c, t);
+            if (eval68c.CoverageGate != GateStatus.Fail || eval68c.Passed)
+            {
+                Console.Error.WriteLine($"SELF-TEST FAILED (Test 68c): R7-M9 CacheWriteFailedReplays did not fail CoverageGate ({eval68c.CoverageGate}).");
+                return 1;
+            }
+
+            Console.WriteLine("ReplayCertifier self-tests PASSED (68/68).");
             return 0;
         }
     }

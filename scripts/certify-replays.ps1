@@ -12,16 +12,26 @@ param(
     [int]$Concurrency = 24,
     [ValidateRange(0, [int]::MaxValue)]
     [int]$Limit = 0,
-    [switch]$SaveCache
+    [switch]$SaveCache,
+    [switch]$Offline,
+    [string]$CertifierExe
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $Proj = Join-Path $RepoRoot "tools\ReplayCertifier\ReplayCertifier.csproj"
 
-Write-Host "=== Building ReplayCertifier (Release) ===" -ForegroundColor Cyan
-dotnet build $Proj -c Release --nologo -v minimal
-if ($LASTEXITCODE -ne 0) { throw "ReplayCertifier build failed." }
+if ([string]::IsNullOrWhiteSpace($CertifierExe)) {
+    Write-Host "=== Building ReplayCertifier (Release) ===" -ForegroundColor Cyan
+    dotnet build $Proj -c Release --nologo -v minimal
+    if ($LASTEXITCODE -ne 0) { throw "ReplayCertifier build failed." }
+    $Exe = Join-Path $RepoRoot "tools\ReplayCertifier\bin\Release\net8.0\ReplayCertifier.exe"
+} else {
+    $Exe = [System.IO.Path]::GetFullPath($CertifierExe)
+    if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
+        throw "Specified -CertifierExe not found: $Exe"
+    }
+}
 
 function Normalize-NativePathArg {
     param([string]$Value)
@@ -32,7 +42,6 @@ function Normalize-NativePathArg {
     return $trimmed.TrimEnd('\', '/')
 }
 
-$Exe = Join-Path $RepoRoot "tools\ReplayCertifier\bin\Release\net8.0\ReplayCertifier.exe"
 $cliArgs = @("--protocol-dir", (Normalize-NativePathArg $ProtocolDir), "--concurrency", $Concurrency.ToString())
 if (-not [string]::IsNullOrWhiteSpace($JsonOut)) { $cliArgs += @("--json-out", (Normalize-NativePathArg $JsonOut)) }
 if (-not [string]::IsNullOrWhiteSpace($MdOut)) { $cliArgs += @("--md-out", (Normalize-NativePathArg $MdOut)) }
@@ -52,6 +61,7 @@ if (-not [string]::IsNullOrWhiteSpace($CorpusFile)) { $cliArgs += @("--corpus", 
 if (-not [string]::IsNullOrWhiteSpace($CacheDir)) { $cliArgs += @("--cache-dir", (Normalize-NativePathArg $CacheDir)) }
 if ($PSBoundParameters.ContainsKey('Limit') -or $Limit -gt 0) { $cliArgs += @("--limit", $Limit.ToString()) }
 if ($SaveCache) { $cliArgs += "--save-cache" }
+if ($Offline) { $cliArgs += "--offline" }
 
 Write-Host "=== Running Automated Replay Certification ===" -ForegroundColor Cyan
 & $Exe @cliArgs

@@ -233,11 +233,17 @@ namespace MonsterPathPredictor.Tests
                 return true;
             }
 
-            public bool TrySaveIfRevisionMatches(long expectedRevision, bool onlyIfDirty, out bool revisionConflict, out bool reloadFailed)
+            public bool TrySaveIfRevisionMatches(
+                long expectedRevision,
+                bool onlyIfDirty,
+                out bool revisionConflict,
+                out bool reloadFailed,
+                out bool externalReloadedAfterSave)
             {
                 CommitAttemptCount++;
                 revisionConflict = false;
                 reloadFailed = false;
+                externalReloadedAfterSave = false;
                 OnBeforeCommit?.Invoke(this);
                 if (FailCommitParse || FailReloadParse)
                 {
@@ -503,6 +509,36 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(30, migLoaded.FontSize);
         }
 
+        [Fact]
+        public void R7_StrictJsonValidator_RejectsTrailingGarbage_And_FractionalOrNonPositiveConfigVersion()
+        {
+            // R7-C4: Trailing garbage after valid first JSON object MUST be rejected!
+            Assert.False(ConfigMigrationLogic.ValidateStrictJsonObject("{\"a\":1} {\"fontSize\":30", out _, out _, out _));
+            Assert.False(ConfigMigrationLogic.ValidateStrictJsonObject("{\"a\":1} trailing", out _, out _, out _));
+            Assert.False(ConfigMigrationLogic.ValidateStrictJsonObject("[1,2,3]", out _, out _, out _));
+            Assert.False(ConfigMigrationLogic.ValidateStrictJsonObject("{\"a\":01}", out _, out _, out _));
+            Assert.True(ConfigMigrationLogic.ValidateStrictJsonObject("\uFEFF{\"configVersion\":3,\"nested\":{\"arr\":[1,-2.5e+2,true,false,null,\"\\u0041\\\"\"]}} ", out bool hasVer, out bool validVer, out int ver));
+            Assert.True(hasVer);
+            Assert.True(validVer);
+            Assert.Equal(3, ver);
+
+            // R7-M2: Fractional configVersion=1.00000000000000001 MUST NOT round to int 1; 0 and -1 MUST NOT migrate!
+            Assert.True(ConfigMigrationLogic.ValidateStrictJsonObject("{\"configVersion\":1.00000000000000001}", out bool hasFrac, out bool validFrac, out _));
+            Assert.True(hasFrac);
+            Assert.False(validFrac);
+            Assert.True(ConfigMigrationLogic.ValidateStrictJsonObject("{\"configVersion\":0}", out bool hasZero, out bool validZero, out int zeroVal));
+            Assert.True(hasZero);
+            Assert.True(validZero);
+            Assert.Equal(0, zeroVal);
+
+            var zeroPlan = ConfigMigrationLogic.PlanMigration(true, true, true, 0, true, "F8", "Escape", FakeNormalizeKey);
+            Assert.False(zeroPlan.NeedsMigration);
+            var negPlan = ConfigMigrationLogic.PlanMigration(true, true, true, -1, true, "F8", "Escape", FakeNormalizeKey);
+            Assert.False(negPlan.NeedsMigration);
+            var fracPlan = ConfigMigrationLogic.PlanMigration(true, true, false, 1, true, "F8", "Escape", FakeNormalizeKey);
+            Assert.False(fracPlan.NeedsMigration);
+        }
+
 #if HAS_GAME_REFS
         [Fact]
         public void RealModConfigAdapterProtectsTruncatedDiskFilePreservesExternalEditsAndSkipsMalformedVersion()
@@ -541,12 +577,26 @@ namespace MonsterPathPredictor.Tests
                 // Disk MUST STILL contain the exact truncated text untouched!
                 Assert.Equal(truncated, System.IO.File.ReadAllText(cfgPath));
 
-                // 3. Editor finishes writing valid JSON with fontSize=30 and custom key; retry commits BOTH!
-                string externalValid = "{\"configVersion\":3,\"pickerHotkey\":\"F10\",\"clearHotkey\":\"Escape\",\"fontSize\":30,\"lineWidth\":4.5,\"customUserNote\":\"keep-me\"}";
+                // 2b. R7-C4: Trailing garbage after valid JSON object MUST also refuse overwrite!
+                string trailingGarbage = "{\"configVersion\":3,\"fontSize\":20} {\"fontSize\":30";
+                System.IO.File.WriteAllText(cfgPath, trailingGarbage);
+                var trailingOutcome = MonsterPathPredictor.Config.PredictorConfig.ApplyStyleMutationAndPersist(
+                    cfg,
+                    truncOutcome.Settings,
+                    patch,
+                    _ => { },
+                    isFullReset: false);
+                Assert.True(trailingOutcome.ReloadFailed);
+                Assert.False(trailingOutcome.SaveOk);
+                Assert.True(patch.HasPending);
+                Assert.Equal(trailingGarbage, System.IO.File.ReadAllText(cfgPath));
+
+                // 3. Editor finishes writing valid JSON with fontSize=30, custom key, AND custom _comments translation; retry commits & preserves ALL!
+                string externalValid = "{\"_comments\":{\"enabled\":{\"zh\":\"自定义开关\",\"en\":\"Custom toggle\"}},\"configVersion\":3,\"pickerHotkey\":\"F10\",\"clearHotkey\":\"Escape\",\"fontSize\":30,\"lineWidth\":4.5,\"customUserNote\":\"keep-me\"}";
                 System.IO.File.WriteAllText(cfgPath, externalValid);
                 var recoveredOutcome = MonsterPathPredictor.Config.PredictorConfig.ApplyStyleMutationAndPersist(
                     cfg,
-                    truncOutcome.Settings,
+                    trailingOutcome.Settings,
                     patch,
                     _ => { },
                     isFullReset: false);
@@ -559,21 +609,28 @@ namespace MonsterPathPredictor.Tests
                 Assert.Contains("\"fontSize\": 30", finalJson);
                 Assert.Contains("\"lineWidth\": 7.5", finalJson);
                 Assert.Contains("\"customUserNote\": \"keep-me\"", finalJson);
+                // R7-M3: Existing non-empty user _comments translation MUST be preserved!
+                Assert.Contains("Custom toggle", finalJson);
+                Assert.Contains("自定义开关", finalJson);
 
-                // 4. R6-M4: Malformed configVersion="oops" on a v3 file MUST NOT run destructive v1->v3 migration!
-                string modId2 = "TestMppMalformed_" + System.Guid.NewGuid().ToString("N");
-                string tempDir2 = System.IO.Path.Combine(tempDir, "malformed");
-                System.IO.Directory.CreateDirectory(tempDir2);
-                string cfgPath2 = System.IO.Path.Combine(tempDir2, "config.json");
-                string malformedJson = "{\"configVersion\":\"oops\",\"clearOnEmptyClick\":true,\"pickerHotkey\":\"F8\",\"clearHotkey\":\"Escape\"}";
-                System.IO.File.WriteAllText(cfgPath2, malformedJson);
-                MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
-                var cfg2 = CesiumLoader.SDK.Configuration.ModConfig.ForModId(modId2, tempDir2);
-                var malformedSettings = MonsterPathPredictor.Config.PredictorConfig.Load(cfg2, isInitial: false, out bool malformedOk);
-                Assert.True(malformedOk);
-                Assert.True(malformedSettings.ClearOnEmptyClick);
-                Assert.Equal("F8", malformedSettings.PickerHotkey);
-                Assert.Equal(malformedJson, System.IO.File.ReadAllText(cfgPath2));
+                // 4. R6-M4 + R7-M2: Malformed ("oops"), fractional (1.00000000000000001), and zero (0) configVersion MUST NOT run destructive v1->v3 migration!
+                string[] badVersions = { "\"oops\"", "1.00000000000000001", "0", "-1" };
+                for (int i = 0; i < badVersions.Length; i++)
+                {
+                    string modIdBad = "TestMppMalformed_" + i + "_" + System.Guid.NewGuid().ToString("N");
+                    string tempDirBad = System.IO.Path.Combine(tempDir, "malformed_" + i);
+                    System.IO.Directory.CreateDirectory(tempDirBad);
+                    string cfgPathBad = System.IO.Path.Combine(tempDirBad, "config.json");
+                    string badJson = "{\"configVersion\":" + badVersions[i] + ",\"clearOnEmptyClick\":true,\"pickerHotkey\":\"F8\",\"clearHotkey\":\"Escape\"}";
+                    System.IO.File.WriteAllText(cfgPathBad, badJson);
+                    MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
+                    var cfgBad = CesiumLoader.SDK.Configuration.ModConfig.ForModId(modIdBad, tempDirBad);
+                    var badSettings = MonsterPathPredictor.Config.PredictorConfig.Load(cfgBad, isInitial: false, out bool badOk);
+                    Assert.True(badOk);
+                    Assert.True(badSettings.ClearOnEmptyClick);
+                    Assert.Equal("F8", badSettings.PickerHotkey);
+                    Assert.Equal(badJson, System.IO.File.ReadAllText(cfgPathBad));
+                }
             }
             finally
             {

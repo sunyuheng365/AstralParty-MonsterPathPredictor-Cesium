@@ -16,6 +16,46 @@ $RepoRoot = Split-Path -Parent (Split-Path -Parent $ScriptDir)
 
 Assert-True (-not [string]::IsNullOrWhiteSpace($CacheSourceDir)) "Specify -CacheSourceDir (or set MPP_CACHE_DIR) pointing to an offline replay cache directory"
 Assert-True (-not [string]::IsNullOrWhiteSpace($MapsSourceDir)) "Specify -MapsSourceDir (or set MPP_MAPS_DIR) pointing to the map JSON directory"
+if (-not [string]::IsNullOrWhiteSpace($GrayCorpusFile)) {
+    Assert-True (Test-Path -LiteralPath $GrayCorpusFile -PathType Leaf) "Explicit -GrayCorpusFile not found: $GrayCorpusFile"
+}
+
+$casesDir = Join-Path $ScriptDir 'cases'
+$allCaseFiles = @(Get-ChildItem -LiteralPath $casesDir -Filter 'E2E-*.ps1' -File | Sort-Object Name)
+$caseById = @{}
+foreach ($f in $allCaseFiles) {
+    $caseById[[System.IO.Path]::GetFileNameWithoutExtension($f.Name).ToUpperInvariant()] = $f
+}
+$selectedFiles = @()
+if ($Rounds.Count -eq 1 -and $Rounds[0] -eq 'All') {
+    $selectedFiles = $allCaseFiles
+} else {
+    $wanted = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $unknown = New-Object System.Collections.Generic.List[string]
+    foreach ($r in $Rounds) {
+        foreach ($tok in ($r -split ',')) {
+            $t = $tok.Trim().ToUpperInvariant()
+            if (-not $t) { continue }
+            if (-not $caseById.ContainsKey($t)) {
+                [void]$unknown.Add($t)
+            } elseif ($wanted.Add($t)) {
+                $selectedFiles += $caseById[$t]
+            }
+        }
+    }
+    Assert-True ($unknown.Count -eq 0) "Unknown E2E round(s) requested: $($unknown -join ', ') (available: $(($caseById.Keys | Sort-Object) -join ', '))"
+}
+
+Assert-True ($selectedFiles.Count -gt 0) "No E2E round scripts matched: $($Rounds -join ', ')"
+
+# Build ReplayCertifier ONCE from current source so every E2E round (including 10A self-test & 10B gray corpus)
+# runs against the exact up-to-date binary without repeated per-case MSBuild overhead.
+$certProj = Join-Path $RepoRoot 'tools\ReplayCertifier\ReplayCertifier.csproj'
+Write-Host "=== Building ReplayCertifier once for E2E run ===" -ForegroundColor Cyan
+$buildRes = Invoke-ExternalProcess -FileName 'dotnet' -Arguments @('build', $certProj, '-c', 'Release', '--nologo', '-v', 'minimal') -WorkingDirectory $RepoRoot
+Assert-Equal 0 $buildRes.ExitCode "ReplayCertifier build failed. Output:`n$($buildRes.Combined)"
+$certExe = Join-Path $RepoRoot 'tools\ReplayCertifier\bin\Release\net8.0\ReplayCertifier.exe'
+Assert-True (Test-Path -LiteralPath $certExe -PathType Leaf) "Built ReplayCertifier.exe missing at $certExe"
 
 $manifest = Get-Content -LiteralPath (Join-Path $RepoRoot 'src\MonsterPathPredictor\MonsterPathPredictor.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $Context = [pscustomobject]@{
@@ -25,6 +65,7 @@ $Context = [pscustomobject]@{
     DistZipName    = "$($manifest.id)-$($manifest.version).zip"
     CertifyScript  = Join-Path $RepoRoot 'scripts\certify-replays.ps1'
     PackageScript  = Join-Path $RepoRoot 'scripts\package.ps1'
+    CertifierExe   = $certExe
     ProtocolDir    = Join-Path $RepoRoot 'refs'
     MapMain        = Join-Path $MapsSourceDir 'maps-3301.json'
     Map82016       = Join-Path $MapsSourceDir 'map_82016.json'
@@ -40,27 +81,6 @@ Assert-True (Test-Path -LiteralPath $Context.ProtocolDir -PathType Container) "M
 Assert-True (Test-Path -LiteralPath $Context.MapMain -PathType Leaf) "Missing maps-3301.json"
 Assert-True (Test-Path -LiteralPath $Context.Map82016 -PathType Leaf) "Missing map_82016.json"
 Assert-True (Test-Path -LiteralPath $Context.CacheSourceDir -PathType Container) "Missing offline replay cache dir"
-
-$casesDir = Join-Path $ScriptDir 'cases'
-$allCaseFiles = @(Get-ChildItem -LiteralPath $casesDir -Filter 'E2E-*.ps1' -File | Sort-Object Name)
-$selectedFiles = @()
-if ($Rounds.Count -eq 1 -and $Rounds[0] -eq 'All') {
-    $selectedFiles = $allCaseFiles
-} else {
-    $wanted = @{}
-    foreach ($r in $Rounds) {
-        foreach ($tok in ($r -split ',')) {
-            $t = $tok.Trim().ToUpperInvariant()
-            if ($t) { $wanted[$t] = $true }
-        }
-    }
-    foreach ($f in $allCaseFiles) {
-        $id = [System.IO.Path]::GetFileNameWithoutExtension($f.Name).ToUpperInvariant()
-        if ($wanted.ContainsKey($id)) { $selectedFiles += $f }
-    }
-}
-
-Assert-True ($selectedFiles.Count -gt 0) "No E2E round scripts matched: $($Rounds -join ', ')"
 
 $passed = 0
 $failed = 0

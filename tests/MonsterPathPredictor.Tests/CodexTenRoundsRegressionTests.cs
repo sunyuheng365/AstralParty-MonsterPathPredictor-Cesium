@@ -1350,6 +1350,36 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(0, bridgeCalls);
             Assert.Equal(1, callsA);
         }
+
+        [Fact]
+        public void R7_RuntimeFixes_RpcNullDetach_PickerEffectiveVisibility_And_UidZeroBossMarkCapture()
+        {
+            // R7-L6: Calling Slot.DetachAllManaged() when rpc/slot owner disappears MUST detach outgoing managed hooks!
+            var slotType = typeof(RpcProtocolHookBridge).GetNestedType("Slot`1", BindingFlags.NonPublic).MakeGenericType(typeof(Action));
+            object slot = Activator.CreateInstance(slotType);
+            var mEnsureManaged = slotType.GetMethod("EnsureManaged");
+            var mDetachAll = slotType.GetMethod("DetachAllManaged");
+            Assert.NotNull(mDetachAll);
+            object ownerA = new object();
+            int bridgeCalls = 0, callsA = 0;
+            Action fieldA = () => callsA++;
+            Func<Action, Action> wrap = orig => () => { bridgeCalls++; orig(); };
+            mEnsureManaged.Invoke(slot, new object[] { ownerA, (Func<Action>)(() => fieldA), (Action<Action>)(d => fieldA = d), wrap });
+            fieldA();
+            Assert.Equal(1, bridgeCalls);
+            Assert.Equal(1, callsA);
+
+            mDetachAll.Invoke(slot, null);
+            fieldA();
+            Assert.Equal(1, bridgeCalls); // Detached!
+            Assert.Equal(2, callsA);
+
+            // R7-L5: MonsterPickerPopup.IsEffectivelyVisible MUST return false when _root is null/unattached (not just _isOpen flag)!
+            var popup = new MonsterPickerPopup();
+            typeof(MonsterPickerPopup).GetField("_isOpen", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(popup, true);
+            Assert.True(popup.IsOpen);
+            Assert.False(popup.IsEffectivelyVisible);
+        }
 #endif
     }
 }

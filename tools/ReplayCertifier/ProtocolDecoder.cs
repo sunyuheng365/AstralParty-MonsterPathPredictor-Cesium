@@ -9,6 +9,14 @@ namespace MonsterPathPredictor.ReplayCertifier
     internal interface IProtocolDecoder
     {
         dynamic TryDecode(string typeName, byte[] payload);
+        dynamic TryDecode(string typeName, byte[] buffer, int offset, int length)
+        {
+            if (buffer == null || length <= 0 || offset < 0 || offset + length > buffer.Length) return null;
+            if (offset == 0 && length == buffer.Length) return TryDecode(typeName, buffer);
+            var slice = new byte[length];
+            Buffer.BlockCopy(buffer, offset, slice, 0, length);
+            return TryDecode(typeName, slice);
+        }
     }
 
     /// <summary>
@@ -18,7 +26,7 @@ namespace MonsterPathPredictor.ReplayCertifier
     internal sealed class ProtocolDecoder : IProtocolDecoder
     {
         private readonly Assembly _gameAsm;
-        private readonly ConcurrentDictionary<string, (object Parser, MethodInfo ParseFrom)> _cache = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, (object Parser, MethodInfo ParseFromBytes, MethodInfo ParseFromSlice)> _cache = new(StringComparer.Ordinal);
 
         public ProtocolDecoder(string protocolDir)
         {
@@ -45,19 +53,50 @@ namespace MonsterPathPredictor.ReplayCertifier
             _gameAsm = AssemblyLoadContext.Default.LoadFromAssemblyPath(runtimeDll);
         }
 
+        private (object Parser, MethodInfo ParseFromBytes, MethodInfo ParseFromSlice) GetParserEntry(string typeName)
+        {
+            return _cache.GetOrAdd(typeName, tn =>
+            {
+                var t = _gameAsm.GetType(tn, throwOnError: true);
+                var parser = t.GetProperty("Parser", BindingFlags.Public | BindingFlags.Static).GetValue(null);
+                var pt = parser.GetType();
+                var parseFromBytes = pt.GetMethod("ParseFrom", new[] { typeof(byte[]) });
+                var parseFromSlice = pt.GetMethod("ParseFrom", new[] { typeof(byte[]), typeof(int), typeof(int) });
+                return (parser, parseFromBytes, parseFromSlice);
+            });
+        }
+
         public dynamic TryDecode(string typeName, byte[] payload)
         {
             if (payload == null || payload.Length == 0) return null;
             try
             {
-                var entry = _cache.GetOrAdd(typeName, tn =>
+                var entry = GetParserEntry(typeName);
+                return entry.ParseFromBytes.Invoke(entry.Parser, new object[] { payload });
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public dynamic TryDecode(string typeName, byte[] buffer, int offset, int length)
+        {
+            if (buffer == null || length <= 0 || offset < 0 || offset + length > buffer.Length) return null;
+            try
+            {
+                var entry = GetParserEntry(typeName);
+                if (entry.ParseFromSlice != null)
                 {
-                    var t = _gameAsm.GetType(tn, throwOnError: true);
-                    var parser = t.GetProperty("Parser", BindingFlags.Public | BindingFlags.Static).GetValue(null);
-                    var parseFrom = parser.GetType().GetMethod("ParseFrom", new[] { typeof(byte[]) });
-                    return (parser, parseFrom);
-                });
-                return entry.ParseFrom.Invoke(entry.Parser, new object[] { payload });
+                    return entry.ParseFromSlice.Invoke(entry.Parser, new object[] { buffer, offset, length });
+                }
+                if (offset == 0 && length == buffer.Length)
+                {
+                    return entry.ParseFromBytes.Invoke(entry.Parser, new object[] { buffer });
+                }
+                var copy = new byte[length];
+                Buffer.BlockCopy(buffer, offset, copy, 0, length);
+                return entry.ParseFromBytes.Invoke(entry.Parser, new object[] { copy });
             }
             catch
             {

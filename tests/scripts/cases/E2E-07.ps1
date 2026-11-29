@@ -26,11 +26,8 @@ function Get-ZipContentFingerprint {
 }
 
 $tmp = New-E2ETempDir -Prefix 'e2e07'
-$distDir = Join-Path $Ctx.RepoRoot 'dist'
+$distDir = Join-Path $tmp 'dist-7b'
 $distZip = Join-Path $distDir $Ctx.DistZipName
-$zipBackup = Join-Path $tmp 'backup-dist.zip'
-$hadDistZip = Test-Path -LiteralPath $distZip -PathType Leaf
-if ($hadDistZip) { Copy-Item -LiteralPath $distZip -Destination $zipBackup -Force }
 
 try {
     # 7A: Repeated certify-replays.ps1 runs targeting identical output paths
@@ -48,7 +45,9 @@ try {
         '-CacheDir', $cache,
         '-JsonOut', $jOut,
         '-MdOut', $mOut,
-        '-Concurrency', '8'
+        '-Concurrency', '8',
+        '-Offline',
+        '-CertifierExe', $Ctx.CertifierExe
     )
 
     $r1 = Invoke-PsScriptFile -ScriptPath $Ctx.CertifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs $args7
@@ -62,21 +61,22 @@ try {
     $j2 = Get-Content -LiteralPath $jOut -Raw -Encoding UTF8 | ConvertFrom-Json
     $md2 = (Get-Content -LiteralPath $mOut -Encoding UTF8) | Where-Object { $_ -notmatch 'Verified PVE Replays' }
 
-    Assert-True ([DateTimeOffset]::Parse($j2.generatedAtUtc) -ge [DateTimeOffset]::Parse($j1.generatedAtUtc)) "7A run 2 timestamp must advance"
+    # R7-L2: Strictly greater timestamp proves run 2 genuinely overwrote the report (not left stale!).
+    Assert-True ([DateTimeOffset]::Parse($j2.generatedAtUtc) -gt [DateTimeOffset]::Parse($j1.generatedAtUtc)) "7A run 2 timestamp must strictly advance"
     Assert-Equal ($j1.replays | ConvertTo-Json -Compress -Depth 6) ($j2.replays | ConvertTo-Json -Compress -Depth 6) "7A replays metrics deterministic across repeats"
     Assert-Equal ($j1.buckets | ConvertTo-Json -Compress -Depth 6) ($j2.buckets | ConvertTo-Json -Compress -Depth 6) "7A buckets deterministic across repeats"
     Assert-Equal ($j1.byMap | ConvertTo-Json -Compress -Depth 6) ($j2.byMap | ConvertTo-Json -Compress -Depth 6) "7A byMap deterministic across repeats"
     Assert-Equal ($j1.frontAudit | ConvertTo-Json -Compress -Depth 6) ($j2.frontAudit | ConvertTo-Json -Compress -Depth 6) "7A frontAudit deterministic across repeats"
     Assert-Equal ($md1 -join "`n") ($md2 -join "`n") "7A Markdown tables deterministic across repeats"
-    Assert-NoMatchingFiles -Directory $outDir -Patterns @('*.tmp.*') -Message "7A no leftover .tmp files in report dir"
+    Assert-NoMatchingFiles -Directory $outDir -Patterns @('*.tmp.*', '*.bak.*') -Message "7A no leftover temp/bak files in report dir"
 
-    # 7B: Repeated package.ps1 runs targeting dist ZIP
-    $p1 = Invoke-PsScriptFile -ScriptPath $Ctx.PackageScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @('-Configuration', 'Release')
+    # 7B: Repeated package.ps1 runs targeting isolated dist ZIP (never touching repo dist/)
+    $p1 = Invoke-PsScriptFile -ScriptPath $Ctx.PackageScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @('-Configuration', 'Release', '-OutputDir', $distDir)
     Assert-Equal 0 $p1.ExitCode "7B package run 1 should exit 0. Output:`n$($p1.Combined)"
     $fp1 = Get-ZipContentFingerprint -ZipPath $distZip
     Assert-NoMatchingFiles -Directory $distDir -Patterns @('stage-*', '*.tmp', '*.bak') -Message "7B run 1 dist cleanup"
 
-    $p2 = Invoke-PsScriptFile -ScriptPath $Ctx.PackageScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @('-Configuration', 'Release')
+    $p2 = Invoke-PsScriptFile -ScriptPath $Ctx.PackageScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @('-Configuration', 'Release', '-OutputDir', $distDir)
     Assert-Equal 0 $p2.ExitCode "7B package run 2 should exit 0. Output:`n$($p2.Combined)"
     $fp2 = Get-ZipContentFingerprint -ZipPath $distZip
     Assert-NoMatchingFiles -Directory $distDir -Patterns @('stage-*', '*.tmp', '*.bak') -Message "7B run 2 dist cleanup"
@@ -89,10 +89,5 @@ try {
 
     return "certify-replays (2x same output path) + package.ps1 (2x overwrite) deterministic with zero leftover temp files"
 } finally {
-    if ($hadDistZip -and (Test-Path -LiteralPath $zipBackup -PathType Leaf)) {
-        Copy-Item -LiteralPath $zipBackup -Destination $distZip -Force
-    } elseif (-not $hadDistZip -and (Test-Path -LiteralPath $distZip)) {
-        Remove-Item -LiteralPath $distZip -Force -ErrorAction SilentlyContinue
-    }
     Remove-E2ETempDir -Path $tmp
 }

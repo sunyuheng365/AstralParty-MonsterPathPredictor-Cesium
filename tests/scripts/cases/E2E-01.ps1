@@ -19,10 +19,12 @@ try {
         '-CacheDir', $cacheSmall,
         '-JsonOut', $jsonSmall,
         '-MdOut', $mdSmall,
-        '-Concurrency', '4'
+        '-Concurrency', '4',
+        '-Offline'
     )
     Assert-Equal 2 $rSmall.ExitCode "Small 5-replay subset should exit 2 (InsufficientSample). Output:`n$($rSmall.Combined)"
     Assert-Contains $rSmall.StdOut 'streamed=0' "Small subset must run 100% offline (streamed=0)"
+    Assert-Contains $rSmall.StdOut 'networkAttempts=0' "Small subset with -Offline must make zero network attempts"
     Assert-True (Test-Path -LiteralPath $jsonSmall -PathType Leaf) "Small subset JSON report missing"
     Assert-True (Test-Path -LiteralPath $mdSmall -PathType Leaf) "Small subset Markdown report missing"
 
@@ -48,7 +50,9 @@ try {
         '-CacheDir', $cachePass,
         '-JsonOut', $jsonPass,
         '-MdOut', $mdPass,
-        '-Concurrency', '8'
+        '-Concurrency', '8',
+        '-Offline',
+        '-CertifierExe', $Ctx.CertifierExe
     )
     Assert-Equal 0 $rPass.ExitCode "120-replay offline subset should pass all 4 gates (exit 0). Output:`n$($rPass.Combined)"
     Assert-Contains $rPass.StdOut 'REPLAY CERTIFICATION PASSED' "Passing subset stdout must report PASSED"

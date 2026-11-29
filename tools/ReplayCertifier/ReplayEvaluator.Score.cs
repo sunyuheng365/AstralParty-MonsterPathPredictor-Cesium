@@ -8,6 +8,53 @@ namespace MonsterPathPredictor.ReplayCertifier
 {
     internal static partial class ReplayEvaluator
     {
+        private static void FlushPendingMoveEffectsForMover(
+            long moverId,
+            Dictionary<long, Dictionary<int, List<dynamic>>> pendingMoveEffects,
+            BoardGraph board,
+            Dictionary<long, UnitSim> players,
+            Dictionary<long, UnitSim> monsters,
+            long curTurnActor,
+            CertificationSummary summary,
+            out bool curActorLeftTile)
+        {
+            curActorLeftTile = false;
+            if (pendingMoveEffects == null || !pendingMoveEffects.TryGetValue(moverId, out var byTile)) return;
+            pendingMoveEffects.Remove(moverId);
+            if (byTile.Count == 0) return;
+            var sortedTiles = byTile.Keys.ToList();
+            sortedTiles.Sort();
+            for (int i = 0; i < sortedTiles.Count; i++)
+            {
+                var attrs = byTile[sortedTiles[i]];
+                for (int j = 0; j < attrs.Count; j++)
+                {
+                    ApplyAttr(attrs[j], board, players, monsters, true, curTurnActor, summary, out bool left);
+                    if (left) curActorLeftTile = true;
+                }
+            }
+        }
+
+        private static void FlushAllPendingMoveEffects(
+            Dictionary<long, Dictionary<int, List<dynamic>>> pendingMoveEffects,
+            BoardGraph board,
+            Dictionary<long, UnitSim> players,
+            Dictionary<long, UnitSim> monsters,
+            long curTurnActor,
+            CertificationSummary summary,
+            out bool curActorLeftTile)
+        {
+            curActorLeftTile = false;
+            if (pendingMoveEffects == null || pendingMoveEffects.Count == 0) return;
+            var moverIds = pendingMoveEffects.Keys.ToList();
+            moverIds.Sort();
+            for (int i = 0; i < moverIds.Count; i++)
+            {
+                FlushPendingMoveEffectsForMover(moverIds[i], pendingMoveEffects, board, players, monsters, curTurnActor, summary, out bool left);
+                if (left) curActorLeftTile = true;
+            }
+        }
+
         private static bool ConsumePendingMoveEffects(
             long moverId,
             int tileId,
@@ -145,7 +192,18 @@ namespace MonsterPathPredictor.ReplayCertifier
                 return false;
             }
 
-            if (nodeIds.Length == 0) return true;
+            bool moveEnd = false;
+            try { moveEnd = (bool)mv.End; } catch { }
+
+            if (nodeIds.Length == 0)
+            {
+                if (moveEnd)
+                {
+                    FlushPendingMoveEffectsForMover(moverId, pendingMoveEffects, board, players, monsters, curTurnActor, summary, out bool endLeft);
+                    if (endLeft) { foughtOnTile = false; thiefStoleOnTile = false; }
+                }
+                return true;
+            }
 
             UnitSim mover = isKnownPlayer ? mp : m;
             bool isNormalAggro = isKnownMonster && (m.MonsterType == 2 || m.MonsterType == 10 || m.MonsterType == 11 || m.MonsterType == 12);
@@ -161,6 +219,11 @@ namespace MonsterPathPredictor.ReplayCertifier
             if (idx >= nodeIds.Length)
             {
                 ConsumeAndSkipInlineDisplacements(mover, moverId, nodeIds, ref idx, board, pendingMoveEffects, players, monsters, curTurnActor, ref foughtOnTile, ref thiefStoleOnTile, summary);
+                if (moveEnd)
+                {
+                    FlushPendingMoveEffectsForMover(moverId, pendingMoveEffects, board, players, monsters, curTurnActor, summary, out bool endLeft);
+                    if (endLeft) { foughtOnTile = false; thiefStoleOnTile = false; }
+                }
                 return true;
             }
 
@@ -226,6 +289,19 @@ namespace MonsterPathPredictor.ReplayCertifier
                             bossTargetClearedTurn, mapStat, summary);
                     }
                 }
+                else if (isKnownMonster && (isNormalAggro || isThief) && !isActiveTurnMonster && curTurnActor == 0)
+                {
+                    // R7-C2: Eligible monster walked a valid edge from a fork while turn ownership was lost!
+                    // Account explicitly so lost turn ownership can NEVER silently convert a failing fork into 0 decisions + PASS.
+                    bool hasLinglingPushFrom = m.PendingSkillMoveLandId == curTile &&
+                                               m.PendingSkillMoveKind == SkillMoveKind.LinglingPush &&
+                                               m.PendingSkillMovePushFromId >= 0;
+                    int forkContextFrom = hasLinglingPushFrom ? m.PendingSkillMovePushFromId : fromTile;
+                    if (board.IsForkForContext(curTile, forkContextFrom, true) || board.IsFork(curTile))
+                    {
+                        summary.RecordUnresolvedActorFork($"{replayId} map={mapId} R{curRound} F{fi} m={m.Id}(h={m.HeroId},mt={m.MonsterType}) {curTile}->{nextTile} curTurnActor=0");
+                    }
+                }
 
                 mover.BackNodeId = curTile;
                 mover.NodeId = nextTile;
@@ -256,6 +332,18 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                 idx++;
                 ConsumeAndSkipInlineDisplacements(mover, moverId, nodeIds, ref idx, board, pendingMoveEffects, players, monsters, curTurnActor, ref foughtOnTile, ref thiefStoleOnTile, summary);
+            }
+
+            // R7-H2: On MoveS2C.End == true, flush remaining unvisited 1096 entries for this mover
+            // (matching shipped Character.StopMove -> ActionLogic.HandleOtherMoveSkillAttr).
+            if (moveEnd)
+            {
+                FlushPendingMoveEffectsForMover(moverId, pendingMoveEffects, board, players, monsters, curTurnActor, summary, out bool endLeft);
+                if (endLeft)
+                {
+                    foughtOnTile = false;
+                    thiefStoleOnTile = false;
+                }
             }
 
             return true;
@@ -437,6 +525,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 Slot = p.Slot,
                 LandId = p.NodeId,
                 IsAlive = p.Hp > 0,
+                IsConfirmedAbsent = p.IsConfirmedAbsent,
                 IsTargetable = !p.NotSelect,
                 CanBeAttacked = !p.BuffIds.Contains(1270202),
                 Gold = p.Gold,

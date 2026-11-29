@@ -113,13 +113,23 @@ namespace MonsterPathPredictor.Runtime
 
             public void EnsureManaged(object owner, Func<TDelegate> getter, Action<TDelegate> setter, Func<TDelegate, TDelegate> wrap)
             {
-                if (owner == null || getter == null || setter == null) return;
+                if (owner == null || getter == null || setter == null)
+                {
+                    DetachAllManaged();
+                    return;
+                }
                 // Always detach outgoing managed owners on ownership handoff, even when the incoming
                 // owner's callback is currently null!
                 DetachOutgoingManagedOwners(owner);
                 var current = getter();
                 if (current == null) return;
                 EnsureCore(owner, current, wrap, setter, getter);
+            }
+
+            public void DetachAllManaged()
+            {
+                if (_bindings.Count == 0) return;
+                DetachOutgoingManagedOwners(null);
             }
 
             private void DetachOutgoingManagedOwners(object incomingOwner)
@@ -288,42 +298,54 @@ namespace MonsterPathPredictor.Runtime
         public void EnsureHooked()
         {
             var rpc = TryGetRpc();
-            if (rpc == null) return;
+            if (rpc == null)
+            {
+                DetachAllSlots();
+                return;
+            }
 
             try
             {
                 // Steady-state fast path: zero lambdas/closures in this method so installed slots do only
                 // reference comparisons without allocating <>c__DisplayClass or delegates!
                 var actionStartOwner = rpc.ActionStartNotifyS2C;
-                if (actionStartOwner != null && !_actionStart.IsAlreadyInstalled(actionStartOwner, actionStartOwner.OnActionStartNotifyS2CServerCallBackAsync))
+                if (actionStartOwner == null) _actionStart.DetachAllManaged();
+                else if (!_actionStart.IsAlreadyInstalled(actionStartOwner, actionStartOwner.OnActionStartNotifyS2CServerCallBackAsync))
                     InstallActionStart(actionStartOwner);
 
                 var roundStartOwner = rpc.RoundStartS2C;
-                if (roundStartOwner != null && !_roundStart.IsAlreadyInstalled(roundStartOwner, roundStartOwner.OnRoundStartS2CServerCallBackAsync))
+                if (roundStartOwner == null) _roundStart.DetachAllManaged();
+                else if (!_roundStart.IsAlreadyInstalled(roundStartOwner, roundStartOwner.OnRoundStartS2CServerCallBackAsync))
                     InstallRoundStart(roundStartOwner);
 
                 var gameRoundOwner = rpc.GameRoundChangeS2C;
-                if (gameRoundOwner != null && !_gameRoundChange.IsAlreadyInstalled(gameRoundOwner, gameRoundOwner.OnGameRoundChangeS2CServerCallBackAsync))
+                if (gameRoundOwner == null) _gameRoundChange.DetachAllManaged();
+                else if (!_gameRoundChange.IsAlreadyInstalled(gameRoundOwner, gameRoundOwner.OnGameRoundChangeS2CServerCallBackAsync))
                     InstallGameRoundChange(gameRoundOwner);
 
                 var throwDiceOwner = rpc.ThrowDiceS2C;
-                if (throwDiceOwner != null && !_throwDice.IsAlreadyInstalled(throwDiceOwner, throwDiceOwner.OnThrowDiceS2CServerCallBackAsync))
+                if (throwDiceOwner == null) _throwDice.DetachAllManaged();
+                else if (!_throwDice.IsAlreadyInstalled(throwDiceOwner, throwDiceOwner.OnThrowDiceS2CServerCallBackAsync))
                     InstallThrowDice(throwDiceOwner);
 
                 var pursuitOwner = rpc.MonsterPursuitS2C;
-                if (pursuitOwner != null && !_monsterPursuit.IsAlreadyInstalled(pursuitOwner, pursuitOwner.OnMonsterPursuitS2CServerCallBackAsync))
+                if (pursuitOwner == null) _monsterPursuit.DetachAllManaged();
+                else if (!_monsterPursuit.IsAlreadyInstalled(pursuitOwner, pursuitOwner.OnMonsterPursuitS2CServerCallBackAsync))
                     InstallMonsterPursuit(pursuitOwner);
 
                 var mapIdxOwner = rpc.MapIndexChangeS2C;
-                if (mapIdxOwner != null && !_mapIndexChange.IsAlreadyInstalled(mapIdxOwner, mapIdxOwner.OnMapIndexChangeS2CServerCallBackAsync))
+                if (mapIdxOwner == null) _mapIndexChange.DetachAllManaged();
+                else if (!_mapIndexChange.IsAlreadyInstalled(mapIdxOwner, mapIdxOwner.OnMapIndexChangeS2CServerCallBackAsync))
                     InstallMapIndexChange(mapIdxOwner);
 
                 var refreshOwner = rpc.MonsterRefreshS2C;
-                if (refreshOwner != null && !_monsterRefresh.IsAlreadyInstalled(refreshOwner, refreshOwner.OnMonsterRefreshS2CServerCallBackAsync))
+                if (refreshOwner == null) _monsterRefresh.DetachAllManaged();
+                else if (!_monsterRefresh.IsAlreadyInstalled(refreshOwner, refreshOwner.OnMonsterRefreshS2CServerCallBackAsync))
                     InstallMonsterRefresh(refreshOwner);
 
                 var skillMoveOwner = rpc.HeroSkillMoveEffectS2C;
-                if (skillMoveOwner != null && !_skillMoveEffect.IsAlreadyInstalled(skillMoveOwner, skillMoveOwner.OnHeroSkillMoveEffectS2CServerCallBackAsync))
+                if (skillMoveOwner == null) _skillMoveEffect.DetachAllManaged();
+                else if (!_skillMoveEffect.IsAlreadyInstalled(skillMoveOwner, skillMoveOwner.OnHeroSkillMoveEffectS2CServerCallBackAsync))
                     InstallSkillMoveEffect(skillMoveOwner);
 
                 // Hook ONLY roster-bearing full room snapshot callbacks (RunningGameS2C=1003, SyncRoomS2C,
@@ -331,18 +353,36 @@ namespace MonsterPathPredictor.Runtime
                 // RoomLogic.OnRunningGameS2CServerCallBack / OnSyncRoomS2CServerCallBack IL where Ready1/Wait/Finish
                 // do NOT start/sync a battle roster!). Never hook RefreshRoomStateS2C (non-roster metadata ack).
                 var runningGameOwner = rpc.RunningGameS2C;
-                if (runningGameOwner != null && !_runningGame.IsAlreadyInstalled(runningGameOwner, runningGameOwner.OnRunningGameS2CServerCallBackAsync))
+                if (runningGameOwner == null) _runningGame.DetachAllManaged();
+                else if (!_runningGame.IsAlreadyInstalled(runningGameOwner, runningGameOwner.OnRunningGameS2CServerCallBackAsync))
                     InstallRunningGame(runningGameOwner);
 
                 var syncRoomOwner = rpc.SyncRoomS2C;
-                if (syncRoomOwner != null && !_syncRoom.IsAlreadyInstalled(syncRoomOwner, syncRoomOwner.OnSyncRoomS2CServerCallBackAsync))
+                if (syncRoomOwner == null) _syncRoom.DetachAllManaged();
+                else if (!_syncRoom.IsAlreadyInstalled(syncRoomOwner, syncRoomOwner.OnSyncRoomS2CServerCallBackAsync))
                     InstallSyncRoom(syncRoomOwner);
 
                 var watchRoomOwner = rpc.WatchRefreshRoomStateS2C;
-                if (watchRoomOwner != null && !_watchRefreshRoom.IsAlreadyInstalled(watchRoomOwner, watchRoomOwner.OnWatchRefreshRoomStateS2CServerCallBackAsync))
+                if (watchRoomOwner == null) _watchRefreshRoom.DetachAllManaged();
+                else if (!_watchRefreshRoom.IsAlreadyInstalled(watchRoomOwner, watchRoomOwner.OnWatchRefreshRoomStateS2CServerCallBackAsync))
                     InstallWatchRefreshRoom(watchRoomOwner);
             }
             catch { }
+        }
+
+        private void DetachAllSlots()
+        {
+            _actionStart.DetachAllManaged();
+            _roundStart.DetachAllManaged();
+            _gameRoundChange.DetachAllManaged();
+            _throwDice.DetachAllManaged();
+            _monsterPursuit.DetachAllManaged();
+            _mapIndexChange.DetachAllManaged();
+            _monsterRefresh.DetachAllManaged();
+            _skillMoveEffect.DetachAllManaged();
+            _runningGame.DetachAllManaged();
+            _syncRoom.DetachAllManaged();
+            _watchRefreshRoom.DetachAllManaged();
         }
 
         private void InstallActionStart(ActionStartNotifyS2CRPC owner) =>

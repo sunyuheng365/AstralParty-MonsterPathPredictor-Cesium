@@ -28,10 +28,12 @@ namespace MonsterPathPredictor.ReplayCertifier
             public int BackNodeId;
             public int[] FrontNodeIds = Array.Empty<int>();
             public int Hp;
+            public int MaxHp;
             public int Gold;
             public int CrimeNum;
             public int CrimeBuffProgress;
             public bool NotSelect;
+            public bool IsConfirmedAbsent;
             public List<(int From, int To)> PendingDisplacementHops = new();
             public SkillMoveKind PendingSkillMoveKind = SkillMoveKind.None;
             public int PendingSkillMoveLandId = -1;
@@ -71,17 +73,32 @@ namespace MonsterPathPredictor.ReplayCertifier
                 RequestedReplayId = replayId,
                 ContentSha256 = (bytes != null && bytes.Length > 0) ? Convert.ToHexString(SHA256.HashData(bytes)) : null
             };
-            var (frames, isTruncated) = ReadFrames(bytes);
+            var (frames, isTruncated) = ReadFrameSlices(bytes);
             if (frames.Count == 0 || isTruncated)
             {
                 summary.TruncatedOrCorrupt = 1;
                 return summary;
             }
+            summary.CanonicalStreamSha256 = ComputeCanonicalStateStreamSha256(bytes, frames);
+
+            // Opt #2: Precompute next non-1040 state frame index in one O(N) reverse pass so consecutive
+            // relocation 1040 frames before a 1086 layout change look ahead in O(1) instead of O(k^2).
+            var nextNon1040StateFrame = new int[frames.Count];
+            int nextNon1040Idx = -1;
+            for (int i = frames.Count - 1; i >= 0; i--)
+            {
+                nextNon1040StateFrame[i] = nextNon1040Idx;
+                int c = frames[i].CmdId;
+                if (c != 1040 && IsStateFrame(c)) nextNon1040Idx = i;
+            }
+            int lastLookahead1086Frame = -1;
 
             BoardGraph board = null;
             MapStats mapStat = null;
             int mapId = 0;
             int mapIndex = 0;
+            long roomId = 0;
+            long roomStartTime = 0;
             int curRound = 0;
             int turnStartLandId = -1;
             bool startedOnFork = false, stepped = false, foughtOnTile = false, foughtTurn = false, thiefStoleOnTile = false;
@@ -210,6 +227,11 @@ namespace MonsterPathPredictor.ReplayCertifier
                 var prevPlayerDisp = new Dictionary<long, List<(int From, int To)>>();
                 var prevPlayerPreTeleport = new Dictionary<long, (int Back, int Landing)>();
                 var prevMonsterState = new Dictionary<long, (List<(int From, int To)> Hops, SkillMoveKind Kind, int Land, int PushDir, int PushFrom)>();
+                var prevWardenRevealed = new Dictionary<long, int>();
+                foreach (var kv in monsters)
+                {
+                    if (kv.Value.WardenRevealed) prevWardenRevealed[kv.Key] = kv.Value.HeroId;
+                }
                 if (!layoutChanged)
                 {
                     // PendingDisplacementHops is turn-scoped (discarded on turn/round switches or layout switches),
@@ -267,6 +289,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                         {
                             UnitSim u = BuildUnit(m, true);
                             ValidateUnitPlacement(u, "SyncRoom.Monster");
+                            // R7-H4: Preserve Warden revealed phase across same-incarnation 1113 snapshots
+                            // (matching live monster memory; cleared only on actual 1018 replacement or HeroId change).
+                            if (prevWardenRevealed.TryGetValue(u.Id, out int prevHeroId) && prevHeroId == u.HeroId)
+                            {
+                                u.WardenRevealed = true;
+                            }
                             if (prevMonsterState.TryGetValue(u.Id, out var ms))
                             {
                                 if (ms.Hops.Count > 0 && u.NodeId == ms.Hops[^1].To)
@@ -290,9 +318,12 @@ namespace MonsterPathPredictor.ReplayCertifier
             for (int fi = 0; fi < frames.Count && !unknownLayout && !decodeFailed && !parseError; fi++)
             {
                 currentFrameIndex = fi;
-                var (cmd, payload) = frames[fi];
+                var frame = frames[fi];
+                int cmd = frame.CmdId;
+                int fOff = frame.Offset;
+                int fLen = frame.Length;
                 bool isStateFrame = IsStateFrame(cmd);
-                if (payload.Length == 0)
+                if (fLen == 0)
                 {
                     // State-carrying protocol frames must never have empty payload
                     if (isStateFrame) decodeFailed = true;
@@ -303,22 +334,32 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (cmd == 1003)
                 {
                     if (lifecycle != StreamLifecycleState.Unstarted) { decodeFailed = true; break; }
-                    dynamic running = decoder.TryDecode("party.protocol.RunningGameS2C", payload);
+                    dynamic running = decoder.TryDecode("party.protocol.RunningGameS2C", bytes, fOff, fLen);
                     if (running?.Room == null) { parseError = true; break; }
 
                     mapId = (int)running.Room.MapId;
                     mapIndex = (int)running.Room.MapIndex;
+                    try { roomId = (long)running.Room.Id; } catch { }
+                    try { roomStartTime = (long)running.Room.StartTime; } catch { }
+                    // R7-H8: Missing/zero MapId is a malformed/corrupt stream, never a valid non-PVE skip!
+                    if (mapId <= 0)
+                    {
+                        decodeFailed = true;
+                        break;
+                    }
                     if (mapId < 82000 || mapId >= 84000)
                     {
-                        if (!HasValidFrameStream(bytes, decoder, replayId, out string nonPveReplayId))
+                        if (!HasValidFrameStream(bytes, frames, isTruncated, decoder, replayId, out string nonPveReplayId, out string nonPveLegacyId))
                         {
                             // Preserve parsed canonical 1016.ReplayId even on ID mismatch so Pass 2
                             // deduplication can exclude duplicate requests from DownloadFailRatio denominator.
                             summary.VerifiedReplayId = nonPveReplayId;
+                            summary.LegacyMatchIdentity = nonPveLegacyId;
                             decodeFailed = true;
                             break;
                         }
                         summary.VerifiedReplayId = nonPveReplayId;
+                        summary.LegacyMatchIdentity = nonPveLegacyId;
                         summary.SkippedNonPve = 1;
                         return summary;
                     }
@@ -338,7 +379,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (cmd == 1040)
                     {
                         // Real replays may prepend pre-match setup 1040 attr frames before 1003; verify decodable only.
-                        if (decoder.TryDecode("party.protocol.UpdateHeroAttrS2C", payload) == null)
+                        if (decoder.TryDecode("party.protocol.UpdateHeroAttrS2C", bytes, fOff, fLen) == null)
                         {
                             decodeFailed = true;
                             break;
@@ -354,7 +395,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (cmd == 1040)
                     {
                         // Real replays may append post-finish settlement 1040 attr frames; verify decodable only.
-                        if (decoder.TryDecode("party.protocol.UpdateHeroAttrS2C", payload) == null)
+                        if (decoder.TryDecode("party.protocol.UpdateHeroAttrS2C", bytes, fOff, fLen) == null)
                         {
                             decodeFailed = true;
                             break;
@@ -367,7 +408,7 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                 if (cmd == 1016)
                 {
-                    dynamic fin = decoder.TryDecode("party.protocol.GameFinishS2C", payload);
+                    dynamic fin = decoder.TryDecode("party.protocol.GameFinishS2C", bytes, fOff, fLen);
                     if (fin == null) { decodeFailed = true; break; }
                     string finReplayId = null;
                     try { finReplayId = (string)fin.ReplayId; } catch { }
@@ -381,19 +422,64 @@ namespace MonsterPathPredictor.ReplayCertifier
                             break;
                         }
                     }
+                    else
+                    {
+                        long finRoomId = roomId;
+                        long finTime = 0;
+                        try { long fr = (long)fin.RoomId; if (fr != 0) finRoomId = fr; } catch { }
+                        try { finTime = (long)fin.FinishTime; } catch { }
+                        if (finRoomId != 0 || roomStartTime != 0 || finTime != 0)
+                        {
+                            summary.LegacyMatchIdentity = $"legacy:m{mapId}:r{finRoomId}:st{roomStartTime}:ft{finTime}";
+                        }
+                    }
                     lifecycle = StreamLifecycleState.Finished;
+                }
+                else if (cmd == 1026)
+                {
+                    // R7-C2: Consume ActionStartNotifyS2C (parity with live MonsterStateTracker.Protocol.cs)
+                    // so monster turns started without 5022 dice frames still track curTurnActor cleanly!
+                    dynamic act = decoder.TryDecode("party.protocol.ActionStartNotifyS2C", bytes, fOff, fLen);
+                    if (act == null) { decodeFailed = true; break; }
+                    long actActor = (long)act.PlayerId;
+                    if (actActor != 0 && !registeredRoomIds.Contains(actActor))
+                    {
+                        decodeFailed = true;
+                        break;
+                    }
+                    if (actActor != 0)
+                    {
+                        curTurnActor = actActor;
+                        stepped = foughtTurn = playerSteppedThisTurn = false;
+                        curTurnForceDir = false;
+                        bossTargetLockedTurn = bossTargetClearedTurn = false;
+                        ClearTileScopedTurnFlags();
+                        if (monsters.TryGetValue(actActor, out var ma))
+                        {
+                            turnStartLandId = ma.NodeId;
+                            startedOnFork = board.IsFork(ma.NodeId);
+                            if (ma.IsLaunchFight) foughtTurn = true;
+                        }
+                        else
+                        {
+                            turnStartLandId = -1;
+                            startedOnFork = false;
+                        }
+                    }
                 }
                 else if (cmd == 1113)
                 {
-                    dynamic snap = decoder.TryDecode("party.protocol.ReplaySnapshotS2C", payload);
+                    dynamic snap = decoder.TryDecode("party.protocol.ReplaySnapshotS2C", bytes, fOff, fLen);
                     if (snap?.Room == null) { decodeFailed = true; break; }
                     int snapRound = (int)snap.Room.Round;
                     long snapActor = (long)snap.PlayerId;
-                    bool sameOngoingTurn = (curTurnActor != 0 && snapActor == curTurnActor && snapRound == curRound);
+                    // R7-C2: A same-round 1113 with PlayerId=0 must NOT erase an already active curTurnActor!
+                    long effectiveSnapActor = (snapActor == 0 && snapRound == curRound && curTurnActor != 0) ? curTurnActor : snapActor;
+                    bool sameOngoingTurn = (curTurnActor != 0 && effectiveSnapActor == curTurnActor && snapRound == curRound);
                     // Preserve displacement hops only if we have NOT switched to a different turn/round
                     // (allows an initial 1113 snapshot in the same round when curTurnActor was still unset after 1003,
                     // while clearing stale prior-turn hops whenever actor or round advances).
-                    bool isTurnSwitch = (curTurnActor != 0 && snapActor != curTurnActor) || (snapRound != curRound);
+                    bool isTurnSwitch = (curTurnActor != 0 && effectiveSnapActor != curTurnActor) || (snapRound != curRound);
                     int prevActorTile = sameOngoingTurn ? GetActorTile(curTurnActor) : -1;
                     int prevMapIndex = mapIndex;
                     SyncRoom(snap.Room, preservePendingEffects: sameOngoingTurn, preserveDisplacementHops: !isTurnSwitch);
@@ -408,7 +494,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         break;
                     }
                     curRound = snapRound;
-                    curTurnActor = snapActor;
+                    curTurnActor = effectiveSnapActor;
                     if (!sameOngoingTurn)
                     {
                         stepped = foughtOnTile = foughtTurn = thiefStoleOnTile = false;
@@ -467,7 +553,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 else if (cmd == 1042)
                 {
-                    dynamic cps = decoder.TryDecode("party.protocol.ChangePlayerSlotS2C", payload);
+                    dynamic cps = decoder.TryDecode("party.protocol.ChangePlayerSlotS2C", bytes, fOff, fLen);
                     if (cps == null) { decodeFailed = true; break; }
                     if (cps.PlayerSlot != null)
                     {
@@ -484,7 +570,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 else if (cmd == 1018)
                 {
-                    dynamic mr = decoder.TryDecode("party.protocol.MonsterRefreshS2C", payload);
+                    dynamic mr = decoder.TryDecode("party.protocol.MonsterRefreshS2C", bytes, fOff, fLen);
                     if (mr == null) { decodeFailed = true; break; }
                     if (mr.Monster?.Hero != null)
                     {
@@ -503,7 +589,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 else if (cmd == 5022)
                 {
-                    dynamic td = decoder.TryDecode("party.protocol.ThrowDiceS2C", payload);
+                    dynamic td = decoder.TryDecode("party.protocol.ThrowDiceS2C", bytes, fOff, fLen);
                     if (td == null) { decodeFailed = true; break; }
                     long actorId = (long)td.PlayerId;
                     // Reject unregistered dice rollers so a bogus 5022 cannot hijack curTurnActor
@@ -539,17 +625,17 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 else if (cmd == 1040)
                 {
-                    dynamic attr = decoder.TryDecode("party.protocol.UpdateHeroAttrS2C", payload);
+                    dynamic attr = decoder.TryDecode("party.protocol.UpdateHeroAttrS2C", bytes, fOff, fLen);
                     if (attr == null) { decodeFailed = true; break; }
                     // On dynamic-layout maps (e.g. 82012 魔法学院), the server emits relocation 1040.Place frames
                     // immediately before cmd=1086 MapIndexChangeS2C; switch layout ahead so new-layout tiles validate cleanly.
                     if (HasEmptyCausePlaceEffect(attr))
                     {
-                        int look = fi + 1;
-                        while (look < frames.Count && (frames[look].CmdId == 1040 || !IsStateFrame(frames[look].CmdId))) look++;
-                        if (look < frames.Count && frames[look].CmdId == 1086 && frames[look].Payload.Length > 0)
+                        int look = nextNon1040StateFrame[fi];
+                        if (look >= 0 && look != lastLookahead1086Frame && frames[look].CmdId == 1086 && frames[look].Length > 0)
                         {
-                            dynamic mic = decoder.TryDecode("party.protocol.MapIndexChangeS2C", frames[look].Payload);
+                            lastLookahead1086Frame = look;
+                            dynamic mic = decoder.TryDecode("party.protocol.MapIndexChangeS2C", bytes, frames[look].Offset, frames[look].Length);
                             if (mic != null && !TrySwitchMapLayout((int)mic.MapId, (int)mic.NewIndex)) break;
                         }
                     }
@@ -565,13 +651,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 else if (cmd == 1086)
                 {
-                    dynamic mic = decoder.TryDecode("party.protocol.MapIndexChangeS2C", payload);
+                    dynamic mic = decoder.TryDecode("party.protocol.MapIndexChangeS2C", bytes, fOff, fLen);
                     if (mic == null) { decodeFailed = true; break; }
                     if (!TrySwitchMapLayout((int)mic.MapId, (int)mic.NewIndex)) break;
                 }
                 else if (cmd == 1096)
                 {
-                    dynamic sm = decoder.TryDecode("party.protocol.HeroSkillMoveEffectS2C", payload);
+                    dynamic sm = decoder.TryDecode("party.protocol.HeroSkillMoveEffectS2C", bytes, fOff, fLen);
                     if (sm == null) { decodeFailed = true; break; }
                     long moverId = (long)sm.PlayerId;
                     UnitSim moverUnit = null;
@@ -580,30 +666,51 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                     if (sm.EffectData != null)
                     {
-                        // Register ALL tile-keyed effects first so execution is 100% independent of
-                        // protobuf map key enumeration order, then consume chained landing-tile triggers
-                        // from moverUnit.NodeId using the exact same trigger logic as walking arrivals.
+                        // Collect entries first to know if this 1096 bundle is nonempty.
                         var immediateAttrs = new List<dynamic>();
+                        var newTileEntries = new List<(int TileId, List<dynamic> Attrs)>();
+                        bool hasAnyEntries = false;
                         foreach (dynamic kv in (IEnumerable)sm.EffectData)
                         {
                             if (kv?.Value?.Effects == null) continue;
                             int triggerTile = Convert.ToInt32(kv.Key);
                             bool isUnkeyed = moverUnit == null || triggerTile < 0;
+                            List<dynamic> tileList = null;
                             foreach (dynamic attr in (IEnumerable)kv.Value.Effects)
                             {
+                                hasAnyEntries = true;
                                 if (isUnkeyed)
                                 {
                                     immediateAttrs.Add(attr);
                                 }
                                 else
                                 {
-                                    if (!pendingMoveEffects.TryGetValue(moverId, out var byTile))
-                                        pendingMoveEffects[moverId] = byTile = new Dictionary<int, List<dynamic>>();
-                                    if (!byTile.TryGetValue(triggerTile, out var list))
-                                        byTile[triggerTile] = list = new List<dynamic>();
-                                    list.Add(attr);
+                                    if (tileList == null) tileList = new List<dynamic>();
+                                    tileList.Add(attr);
                                 }
                             }
+                            if (tileList != null && tileList.Count > 0)
+                            {
+                                newTileEntries.Add((triggerTile, tileList));
+                            }
+                        }
+
+                        // R7-H2: Exact parity with live MonsterStateTracker.EventDrain.cs + SkillMoveBundleLedger.InstallBundleGlobal:
+                        // any nonempty 1096 flushes all previously queued unvisited 1096 bundles globally before installing the new one!
+                        if (hasAnyEntries && pendingMoveEffects.Count > 0)
+                        {
+                            FlushAllPendingMoveEffects(pendingMoveEffects, board, players, monsters, curTurnActor, summary, out bool flushLeft);
+                            if (flushLeft) ClearTileScopedTurnFlags();
+                        }
+
+                        for (int i = 0; i < newTileEntries.Count; i++)
+                        {
+                            var (triggerTile, tileList) = newTileEntries[i];
+                            if (!pendingMoveEffects.TryGetValue(moverId, out var byTile))
+                                pendingMoveEffects[moverId] = byTile = new Dictionary<int, List<dynamic>>();
+                            if (!byTile.TryGetValue(triggerTile, out var list))
+                                byTile[triggerTile] = list = new List<dynamic>();
+                            list.AddRange(tileList);
                         }
 
                         for (int i = 0; i < immediateAttrs.Count; i++)
@@ -627,7 +734,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 else if (cmd == 5214)
                 {
-                    dynamic mp = decoder.TryDecode("party.protocol.MonsterPursuitS2C", payload);
+                    dynamic mp = decoder.TryDecode("party.protocol.MonsterPursuitS2C", bytes, fOff, fLen);
                     if (mp == null) { decodeFailed = true; continue; }
                     if ((bool)mp.Exit) continue;
 
@@ -662,7 +769,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 else if (cmd == 1007)
                 {
-                    dynamic b = decoder.TryDecode("party.protocol.BattleS2C", payload);
+                    dynamic b = decoder.TryDecode("party.protocol.BattleS2C", bytes, fOff, fLen);
                     if (b == null) { decodeFailed = true; continue; }
                     if (b.Battle != null)
                     {
@@ -695,7 +802,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 else if (cmd == 1115)
                 {
-                    dynamic die = decoder.TryDecode("party.protocol.ReplayDieS2C", payload);
+                    dynamic die = decoder.TryDecode("party.protocol.ReplayDieS2C", bytes, fOff, fLen);
                     if (die == null) { decodeFailed = true; continue; }
                     long pid = (long)die.PlayerId;
                     if (players.TryGetValue(pid, out var dp)) dp.Hp = 0;
@@ -703,7 +810,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 else if (cmd == 5028)
                 {
-                    dynamic mv = decoder.TryDecode("party.protocol.MoveS2C", payload);
+                    dynamic mv = decoder.TryDecode("party.protocol.MoveS2C", bytes, fOff, fLen);
                     if (mv == null) { decodeFailed = true; continue; }
                     if (!HandleMove(mv, replayId, mapId, curRound, fi, board, players, monsters, spawnedAtTile, pendingMoveEffects,
                             curTurnActor, curTurnForceDir, ref playerSteppedThisTurn, startedOnFork, turnStartLandId, ref stepped, ref foughtOnTile, foughtTurn, ref thiefStoleOnTile,
@@ -722,18 +829,21 @@ namespace MonsterPathPredictor.ReplayCertifier
             // so truncated or corrupt replays can NEVER pollute verified corpus accuracy or calibration bins.
             if (unknownLayout)
             {
-                if (!HasValidFrameStream(bytes, decoder, replayId, out string unknownLayoutReplayId))
+                if (!HasValidFrameStream(bytes, frames, isTruncated, decoder, replayId, out string unknownLayoutReplayId, out string unknownLayoutLegacyId))
                 {
                     return new CertificationSummary
                     {
                         ReplaysAttempted = 1,
                         RequestedReplayId = replayId,
                         VerifiedReplayId = unknownLayoutReplayId,
+                        LegacyMatchIdentity = unknownLayoutLegacyId,
                         ContentSha256 = summary.ContentSha256,
+                        CanonicalStreamSha256 = summary.CanonicalStreamSha256,
                         TruncatedOrCorrupt = 1,
                         MissingPredictions = summary.MissingPredictions,
                         OutOfSupportPredictions = summary.OutOfSupportPredictions,
-                        IllegalMoveEdges = summary.IllegalMoveEdges
+                        IllegalMoveEdges = summary.IllegalMoveEdges,
+                        UnresolvedActorForks = summary.UnresolvedActorForks
                     };
                 }
                 return new CertificationSummary
@@ -741,11 +851,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                     ReplaysAttempted = 1,
                     RequestedReplayId = replayId,
                     VerifiedReplayId = unknownLayoutReplayId,
+                    LegacyMatchIdentity = unknownLayoutLegacyId,
                     ContentSha256 = summary.ContentSha256,
+                    CanonicalStreamSha256 = summary.CanonicalStreamSha256,
                     MissingMap = 1,
                     MissingPredictions = summary.MissingPredictions,
                     OutOfSupportPredictions = summary.OutOfSupportPredictions,
-                    IllegalMoveEdges = summary.IllegalMoveEdges
+                    IllegalMoveEdges = summary.IllegalMoveEdges,
+                    UnresolvedActorForks = summary.UnresolvedActorForks
                 };
             }
             if (parseError)
@@ -755,6 +868,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     ReplaysAttempted = 1,
                     RequestedReplayId = replayId,
                     ContentSha256 = summary.ContentSha256,
+                    CanonicalStreamSha256 = summary.CanonicalStreamSha256,
                     ParseErrors = 1
                 };
             }
@@ -765,11 +879,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                     ReplaysAttempted = 1,
                     RequestedReplayId = replayId,
                     VerifiedReplayId = summary.VerifiedReplayId,
+                    LegacyMatchIdentity = summary.LegacyMatchIdentity,
                     ContentSha256 = summary.ContentSha256,
+                    CanonicalStreamSha256 = summary.CanonicalStreamSha256,
                     TruncatedOrCorrupt = 1,
                     MissingPredictions = summary.MissingPredictions,
                     OutOfSupportPredictions = summary.OutOfSupportPredictions,
-                    IllegalMoveEdges = summary.IllegalMoveEdges
+                    IllegalMoveEdges = summary.IllegalMoveEdges,
+                    UnresolvedActorForks = summary.UnresolvedActorForks
                 };
             }
 

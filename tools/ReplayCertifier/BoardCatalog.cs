@@ -50,7 +50,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     foreach (var prop in mapEl.GetProperty("layouts").EnumerateObject())
                     {
                         if (!int.TryParse(prop.Name, out int sceneId)) continue;
-                        var graph = ParseNodes(prop.Value.GetProperty("nodes"));
+                        var graph = ParseNodes(prop.Value.GetProperty("nodes"), mapId, sceneId, jsonPath);
                         if (!graph.ActiveNodes().Any())
                             throw new InvalidDataException($"Map {mapId} layout {sceneId} in \"{jsonPath}\" contains zero active nodes.");
                         scenes.Add((sceneId, graph));
@@ -70,7 +70,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 int mapId = idEl.GetInt32();
                 string name = root.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? mapId.ToString()) : mapId.ToString();
                 int sceneId = root.TryGetProperty("scene", out var sEl) ? sEl.GetInt32() : 0;
-                var graph = ParseNodes(nodesEl);
+                var graph = ParseNodes(nodesEl, mapId, sceneId, jsonPath);
                 if (!graph.ActiveNodes().Any())
                     throw new InvalidDataException($"Map {mapId} layout {sceneId} in \"{jsonPath}\" contains zero active nodes.");
                 _names[mapId] = name;
@@ -81,15 +81,38 @@ namespace MonsterPathPredictor.ReplayCertifier
             return 0;
         }
 
-        private static BoardGraph ParseNodes(JsonElement nodesEl)
+        private static BoardGraph ParseNodes(JsonElement nodesEl, int mapId, int sceneId, string jsonPath)
         {
             var nodes = new List<LandNodeSnapshot>();
+            var seenIds = new HashSet<int>();
             foreach (var nEl in nodesEl.EnumerateArray())
             {
                 int id = nEl.GetProperty("id").GetInt32();
+                if (!seenIds.Add(id))
+                {
+                    throw new InvalidDataException(
+                        $"Map {mapId} layout {sceneId} in \"{jsonPath}\" contains duplicate node id {id}.");
+                }
                 var nbs = nEl.GetProperty("neighbors").EnumerateArray().Select(x => x.GetInt32()).ToArray();
                 nodes.Add(new LandNodeSnapshot(id, nbs));
             }
+
+            for (int i = 0; i < nodes.Count; i++)
+            {
+                var node = nodes[i];
+                var nbs = node.NeighborIds;
+                if (nbs == null) continue;
+                for (int j = 0; j < nbs.Length; j++)
+                {
+                    int targetId = nbs[j];
+                    if (!seenIds.Contains(targetId))
+                    {
+                        throw new InvalidDataException(
+                            $"Map {mapId} layout {sceneId} in \"{jsonPath}\" tile {node.Id} references missing neighbor {targetId}.");
+                    }
+                }
+            }
+
             return new BoardGraph(nodes);
         }
     }

@@ -4,11 +4,6 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $tmp = New-E2ETempDir -Prefix 'e2e05'
-$distZip = Join-Path $Ctx.RepoRoot (Join-Path 'dist' $Ctx.DistZipName)
-$zipBackup = Join-Path $tmp 'backup-dist.zip'
-$hadDistZip = Test-Path -LiteralPath $distZip -PathType Leaf
-if ($hadDistZip) { Copy-Item -LiteralPath $distZip -Destination $zipBackup -Force }
-
 try {
     $protoDir = Join-Path $tmp 'Protocol Dir (v1) [test]'
     $mapsDir = Join-Path $tmp 'Map Files (space test)'
@@ -41,10 +36,12 @@ try {
         '-CacheDir', $cacheDir,
         '-JsonOut', $j5a,
         '-MdOut', $m5a,
-        '-Concurrency', '4'
+        '-Concurrency', '4',
+        '-Offline',
+        '-CertifierExe', $Ctx.CertifierExe
     )
     Assert-Equal 2 $r5a.ExitCode "5A spaces/brackets in all paths should evaluate cleanly (exit 2). Output:`n$($r5a.Combined)"
-    Assert-Contains $r5a.StdOut 'streamed=0' "5A must stay offline"
+    Assert-Contains $r5a.StdOut 'networkAttempts=0' "5A must stay offline"
     Assert-True (Test-Path -LiteralPath $j5a -PathType Leaf) "5A JSON output with spaces missing"
     Assert-True (Test-Path -LiteralPath $m5a -PathType Leaf) "5A MD output with spaces missing"
     $o5a = Get-Content -LiteralPath $j5a -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -60,29 +57,28 @@ try {
         '-CacheDir', ($cacheDir + '\'),
         '-JsonOut', $j5b,
         '-MdOut', $m5b,
-        '-Limit', '2'
+        '-Limit', '2',
+        '-Offline',
+        '-CertifierExe', $Ctx.CertifierExe
     )
     Assert-Equal 2 $r5b.ExitCode "5B trailing backslash on space-containing dirs should evaluate cleanly (exit 2). Output:`n$($r5b.Combined)"
-    Assert-Contains $r5b.StdOut 'streamed=0' "5B must stay offline"
+    Assert-Contains $r5b.StdOut 'networkAttempts=0' "5B must stay offline"
     Assert-True (Test-Path -LiteralPath $j5b -PathType Leaf) "5B JSON output missing"
     Assert-True (Test-Path -LiteralPath $m5b -PathType Leaf) "5B MD output missing"
     $o5b = Get-Content -LiteralPath $j5b -Raw -Encoding UTF8 | ConvertFrom-Json
     Assert-Equal 2 $o5b.replays.replaysVerified "5B verified count with -Limit 2"
 
-    # 5C: package.ps1 invoked from a working directory containing spaces and brackets
+    # 5C: package.ps1 invoked from a working directory containing spaces and brackets into an isolated -OutputDir
     $pkgSpaceCwd = Join-Path $tmp 'Pkg Work Dir (space) [1]'
+    $isolatedDist = Join-Path $tmp 'Dist Out (space) [5c]'
+    $isolatedZip = Join-Path $isolatedDist $Ctx.DistZipName
     [System.IO.Directory]::CreateDirectory($pkgSpaceCwd) | Out-Null
-    $r5c = Invoke-PsScriptFile -ScriptPath $Ctx.PackageScript -WorkingDirectory $pkgSpaceCwd -ScriptArgs @('-Configuration', 'Release')
+    $r5c = Invoke-PsScriptFile -ScriptPath $Ctx.PackageScript -WorkingDirectory $pkgSpaceCwd -ScriptArgs @('-Configuration', 'Release', '-OutputDir', $isolatedDist)
     Assert-Equal 0 $r5c.ExitCode "5C package.ps1 from space/bracket CWD should exit 0. Output:`n$($r5c.Combined)"
-    Assert-True (Test-Path -LiteralPath $distZip -PathType Leaf) "5C repo dist ZIP must exist"
+    Assert-True (Test-Path -LiteralPath $isolatedZip -PathType Leaf) "5C isolated dist ZIP must exist"
     Assert-Equal 0 @(Get-ChildItem -LiteralPath $pkgSpaceCwd -Force).Count "5C space CWD must stay clean"
 
     return "spaces/brackets/parentheses across all paths + trailing-backslash space dirs + package.ps1 space CWD verified"
 } finally {
-    if ($hadDistZip -and (Test-Path -LiteralPath $zipBackup -PathType Leaf)) {
-        Copy-Item -LiteralPath $zipBackup -Destination $distZip -Force
-    } elseif (-not $hadDistZip -and (Test-Path -LiteralPath $distZip)) {
-        Remove-Item -LiteralPath $distZip -Force -ErrorAction SilentlyContinue
-    }
     Remove-E2ETempDir -Path $tmp
 }

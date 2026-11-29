@@ -23,12 +23,81 @@ namespace MonsterPathPredictor.ReplayCertifier
     {
         private const string LockFileName = ".certifier-publish.lock";
 
+        public static long ReadLockGeneration(FileStream lockStream)
+        {
+            if (lockStream == null) return -1;
+            try
+            {
+                if (lockStream.Length < 8) return 0;
+                lockStream.Position = 0;
+                Span<byte> buf = stackalloc byte[8];
+                int read = 0;
+                while (read < 8)
+                {
+                    int n = lockStream.Read(buf.Slice(read));
+                    if (n <= 0) return 0;
+                    read += n;
+                }
+                return System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(buf);
+            }
+            catch
+            {
+                return -1;
+            }
+        }
+
+        public static long IncrementLockGeneration(FileStream lockStream)
+        {
+            if (lockStream == null) return -1;
+            try
+            {
+                long cur = ReadLockGeneration(lockStream);
+                long next = (cur < 0 ? 0 : cur) + 1;
+                Span<byte> buf = stackalloc byte[8];
+                System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(buf, next);
+                lockStream.Position = 0;
+                lockStream.Write(buf);
+                if (lockStream.Length != 8) lockStream.SetLength(8);
+                lockStream.Flush();
+                return next;
+            }
+            catch
+            {
+                return -1;
+            }
+        }
+
         public static FileStream AcquireCacheRootLock(string cacheRootDir, int timeoutMs = 15000)
         {
             if (string.IsNullOrWhiteSpace(cacheRootDir)) return null;
             string canonRoot = ReportWriter.ResolveCanonicalPath(cacheRootDir);
             if (string.IsNullOrEmpty(canonRoot)) return null;
+            if (File.Exists(canonRoot)) return null;
             Directory.CreateDirectory(canonRoot);
+            if (OperatingSystem.IsWindows())
+            {
+                // R7-M10: Verify root directory identity (non-reparse and exact canonical final path) before locking.
+                using var rootHandle = CreateFileW(
+                    canonRoot,
+                    FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    IntPtr.Zero,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                    IntPtr.Zero);
+                if (rootHandle.IsInvalid) return null;
+                if (!GetFileInformationByHandle(rootHandle, out var info) ||
+                    (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+                    (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                {
+                    return null;
+                }
+                string finalRoot = GetFinalWinPath(rootHandle);
+                if (string.IsNullOrEmpty(finalRoot) || !string.Equals(finalRoot, canonRoot, StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+            }
             string lockPath = Path.Combine(canonRoot, LockFileName);
             var sw = Stopwatch.StartNew();
             while (true)
@@ -214,24 +283,27 @@ namespace MonsterPathPredictor.ReplayCertifier
             try
             {
                 Directory.CreateDirectory(baseRoot);
+                // R7-M10: Open root WITHOUT following reparse points and verify final handle path matches baseRoot!
                 var rootHandle = CreateFileW(
                     baseRoot,
                     FILE_READ_ATTRIBUTES | SYNCHRONIZE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, // intentionally omit FILE_SHARE_DELETE
                     IntPtr.Zero,
                     OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS,
+                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
                     IntPtr.Zero);
                 if (rootHandle.IsInvalid) return false;
                 pinnedHandles.Add(rootHandle);
 
                 if (!GetFileInformationByHandle(rootHandle, out var rootInfo) ||
-                    (rootInfo.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+                    (rootInfo.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+                    (rootInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
                 {
                     return false;
                 }
                 string curDir = GetFinalWinPath(rootHandle);
-                if (string.IsNullOrEmpty(curDir)) return false;
+                if (string.IsNullOrEmpty(curDir) || !string.Equals(curDir, baseRoot, StringComparison.OrdinalIgnoreCase))
+                    return false;
 
                 for (int i = 0; i < intermediateDirs.Length; i++)
                 {
@@ -378,7 +450,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             GetUnixOpenFlags(out int oRdOnly, out int oWrOnly, out int oCreat, out int oExcl, out int oNoFollow, out int oDirectory, out int oCloExec);
 
             Directory.CreateDirectory(baseRoot);
-            int curFd = UnixOpen(baseRoot, oRdOnly | oDirectory | oCloExec);
+            // R7-M10: Refuse symlink-redirected cache roots on Unix as well as child segments.
+            int curFd = UnixOpen(baseRoot, oRdOnly | oDirectory | oNoFollow | oCloExec);
             if (curFd < 0) return false;
 
             string tmpName = null;

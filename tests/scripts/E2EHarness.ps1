@@ -7,9 +7,65 @@ function Assert-True {
 
 function Assert-Equal {
     param($Expected, $Actual, [string]$Message)
+    # Guard against PowerShell 5.1 implicit coercions (e.g., $true -eq 'false' evaluates to $true!).
+    if (($null -eq $Expected) -xor ($null -eq $Actual)) {
+        throw "ASSERTION FAILED: $Message (Expected: '$Expected', Actual: '$Actual')"
+    }
+    if (($Expected -is [bool]) -xor ($Actual -is [bool])) {
+        throw "ASSERTION FAILED: $Message (Type mismatch: Expected [$($Expected.GetType().Name)] '$Expected', Actual [$($Actual.GetType().Name)] '$Actual')"
+    }
+    if (($Expected -is [string]) -and ($Actual -is [string])) {
+        if (-not [string]::Equals($Expected, $Actual, [System.StringComparison]::Ordinal)) {
+            throw "ASSERTION FAILED: $Message (Expected: '$Expected', Actual: '$Actual')"
+        }
+        return
+    }
     if ($Expected -ne $Actual) {
         throw "ASSERTION FAILED: $Message (Expected: '$Expected', Actual: '$Actual')"
     }
+}
+
+function Format-PsSingleQuoted {
+    param([string]$Value)
+    if ($null -eq $Value) { return "''" }
+    return "'" + ($Value -replace "'", "''") + "'"
+}
+
+function Test-ValidReplayId {
+    param([string]$Id)
+    if ([string]::IsNullOrWhiteSpace($Id)) { return $false }
+    if ($Id.Length -gt 128 -or $Id -eq '.' -or $Id -eq '..') { return $false }
+    return $Id -match '^[A-Za-z0-9._-]+$'
+}
+
+function Resolve-OfflineCachedReplayPath {
+    param([string]$CacheDir, [string]$Id)
+    if (-not (Test-ValidReplayId $Id)) { return $null }
+    $flat = Join-Path $CacheDir $Id
+    if (Test-Path -LiteralPath $flat -PathType Leaf) { return $flat }
+    $nested = Join-Path (Join-Path $CacheDir $Id) $Id
+    if (Test-Path -LiteralPath $nested -PathType Leaf) { return $nested }
+    return $null
+}
+
+function Get-OfflineCachedReplayIds {
+    param([string]$CacheDir)
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    $ids = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Path -LiteralPath $CacheDir -PathType Container)) { return $ids }
+    foreach ($f in (Get-ChildItem -LiteralPath $CacheDir -File | Sort-Object Name)) {
+        if ((Test-ValidReplayId $f.Name) -and $seen.Add($f.Name)) {
+            [void]$ids.Add($f.Name)
+        }
+    }
+    foreach ($d in (Get-ChildItem -LiteralPath $CacheDir -Directory | Sort-Object Name)) {
+        if (-not (Test-ValidReplayId $d.Name)) { continue }
+        $nested = Join-Path $d.FullName $d.Name
+        if ((Test-Path -LiteralPath $nested -PathType Leaf) -and $seen.Add($d.Name)) {
+            [void]$ids.Add($d.Name)
+        }
+    }
+    return $ids
 }
 
 function Assert-Contains {
@@ -136,22 +192,28 @@ function Copy-OfflineReplaySubset {
     )
     [System.IO.Directory]::CreateDirectory($TargetCacheDir) | Out-Null
     $ids = New-Object System.Collections.Generic.List[string]
-    if ($SourceCorpusFile -and (Test-Path -LiteralPath $SourceCorpusFile -PathType Leaf)) {
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+    if (-not [string]::IsNullOrWhiteSpace($SourceCorpusFile)) {
+        Assert-True (Test-Path -LiteralPath $SourceCorpusFile -PathType Leaf) "Explicit SourceCorpusFile not found: $SourceCorpusFile"
         foreach ($line in Get-Content -LiteralPath $SourceCorpusFile -Encoding UTF8) {
             $t = $line.Trim()
-            if ($t -and -not $t.StartsWith('#') -and (Test-Path -LiteralPath (Join-Path $SourceCacheDir $t) -PathType Leaf)) {
+            if (-not $t -or $t.StartsWith('#')) { continue }
+            Assert-True (Test-ValidReplayId $t) "Invalid replay ID in corpus file '$SourceCorpusFile': $t"
+            if ((Resolve-OfflineCachedReplayPath -CacheDir $SourceCacheDir -Id $t) -and $seen.Add($t)) {
                 [void]$ids.Add($t)
             }
         }
     } else {
-        foreach ($f in (Get-ChildItem -LiteralPath $SourceCacheDir -File | Sort-Object Name)) {
-            [void]$ids.Add($f.Name)
+        foreach ($cid in (Get-OfflineCachedReplayIds -CacheDir $SourceCacheDir)) {
+            if ($seen.Add($cid)) { [void]$ids.Add($cid) }
         }
     }
     $selected = @($ids | Select-Object -Skip $Skip -First $Count)
     Assert-Equal $Count $selected.Count "Offline cache must provide $Count replay files"
     foreach ($id in $selected) {
-        Copy-Item -LiteralPath (Join-Path $SourceCacheDir $id) -Destination (Join-Path $TargetCacheDir $id) -Force
+        $srcPath = Resolve-OfflineCachedReplayPath -CacheDir $SourceCacheDir -Id $id
+        Assert-True ($null -ne $srcPath) "Missing cached replay file for ID: $id"
+        Copy-Item -LiteralPath $srcPath -Destination (Join-Path $TargetCacheDir $id) -Force
     }
     if ($CorpusOutPath) {
         $parent = Split-Path -Parent $CorpusOutPath

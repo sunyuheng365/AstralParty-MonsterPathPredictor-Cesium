@@ -160,8 +160,8 @@ namespace MonsterPathPredictor.Runtime
             get
             {
                 if (!IsOpen || _suppressedByViewport) return false;
-                if (GRoot.inst != null && (GRoot.inst.width < 60f || GRoot.inst.height < 80f)) return false;
-                return _root == null || (!_root.isDisposed && _root.visible);
+                if (_root == null || _root.isDisposed || !_root.visible || _root.parent == null) return false;
+                return GRoot.inst != null && GRoot.inst.width >= 60f && GRoot.inst.height >= 80f;
             }
         }
 

@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [ValidateSet("Debug", "Release")]
-    [string]$Configuration = "Release"
+    [string]$Configuration = "Release",
+    [string]$OutputDir
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,7 +24,11 @@ dotnet build $modProj -c $Configuration
 if ($LASTEXITCODE -ne 0) { throw "Mod build failed." }
 
 $binDir = Join-Path $root "src\MonsterPathPredictor\bin\$Configuration\netstandard2.0"
-$distDir = Join-Path $root "dist"
+$distDir = if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+    Join-Path $root "dist"
+} else {
+    [System.IO.Path]::GetFullPath($OutputDir)
+}
 [System.IO.Directory]::CreateDirectory($distDir) | Out-Null
 
 $stageRoot = Join-Path $distDir ("stage-" + [Guid]::NewGuid().ToString("N").Substring(0, 12))
@@ -35,6 +40,7 @@ $bakZipPath = Join-Path $distDir ("$modId-$version.zip." + [Guid]::NewGuid().ToS
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
+$publishSucceeded = $false
 try {
     [System.IO.Directory]::CreateDirectory($stageModDir) | Out-Null
 
@@ -67,24 +73,45 @@ try {
         $verify.Dispose()
     }
 
-    # Atomic same-volume publish without a destination-missing deletion window
-    if ([System.IO.File]::Exists($zipPath)) {
-        [System.IO.File]::Replace($tmpZipPath, $zipPath, $bakZipPath, $true)
-    } else {
-        try {
-            [System.IO.File]::Move($tmpZipPath, $zipPath)
-        } catch [System.IO.IOException] {
-            if ([System.IO.File]::Exists($zipPath)) {
-                [System.IO.File]::Replace($tmpZipPath, $zipPath, $bakZipPath, $true)
-            } else {
-                throw
+    # Atomic same-volume publish with documented Windows ReplaceFileW error-1177 recovery:
+    # if Replace fails leaving $zipPath missing while $bakZipPath holds the prior release, restore $bakZipPath!
+    try {
+        if ([System.IO.File]::Exists($zipPath)) {
+            [System.IO.File]::Replace($tmpZipPath, $zipPath, $bakZipPath, $true)
+        } else {
+            try {
+                [System.IO.File]::Move($tmpZipPath, $zipPath)
+            } catch [System.IO.IOException] {
+                if ([System.IO.File]::Exists($zipPath)) {
+                    [System.IO.File]::Replace($tmpZipPath, $zipPath, $bakZipPath, $true)
+                } else {
+                    throw
+                }
             }
         }
+        $publishSucceeded = $true
+    } catch {
+        if (-not [System.IO.File]::Exists($zipPath) -and [System.IO.File]::Exists($bakZipPath)) {
+            try {
+                [System.IO.File]::Move($bakZipPath, $zipPath)
+            } catch {
+                Write-Warning "Failed to restore backup archive '$bakZipPath' to '$zipPath'; preserving recovery files."
+            }
+        }
+        throw
     }
 } finally {
-    if (Test-Path -LiteralPath $tmpZipPath) { Remove-Item -LiteralPath $tmpZipPath -Force -ErrorAction SilentlyContinue }
-    if (Test-Path -LiteralPath $bakZipPath) { Remove-Item -LiteralPath $bakZipPath -Force -ErrorAction SilentlyContinue }
-    if (Test-Path -LiteralPath $stageRoot) { Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue }
+    $destPresent = [System.IO.File]::Exists($zipPath)
+    # Never delete surviving backup or staged ZIP when final destination is missing (error-1177 recovery safety).
+    if (($publishSucceeded -or $destPresent) -and (Test-Path -LiteralPath $tmpZipPath)) {
+        Remove-Item -LiteralPath $tmpZipPath -Force -ErrorAction SilentlyContinue
+    }
+    if (($publishSucceeded -or $destPresent) -and (Test-Path -LiteralPath $bakZipPath)) {
+        Remove-Item -LiteralPath $bakZipPath -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $stageRoot) {
+        Remove-Item -LiteralPath $stageRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Write-Host "=== Package created ==="

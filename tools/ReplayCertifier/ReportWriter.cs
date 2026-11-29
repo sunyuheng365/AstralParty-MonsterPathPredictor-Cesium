@@ -106,6 +106,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             bool hasHardIntegrityFailure =
                 s.MissingMap > 0 || s.ParseErrors > 0 || s.TruncatedOrCorrupt > 0 || s.DuplicateReplays > 0 ||
                 s.MissingPredictions > 0 || s.OutOfSupportPredictions > 0 || s.IllegalMoveEdges > 0 ||
+                s.UnresolvedActorForks > 0 || s.CacheWriteFailedReplays > 0 ||
                 !bucketCountsConsistent ||
                 (uniqueAttempted > 0 && dlFailRatio > t.MaxDownloadFailRatio);
 
@@ -180,11 +181,13 @@ namespace MonsterPathPredictor.ReplayCertifier
 
             eval.EvaluatedBins = evaluatedBins;
             eval.WorstAbsZ = worstZ;
-            eval.CalibrationGate = !thresholdsValid
+            // R7-L1: An observed calibration failure (|z| > MaxAbsZ on any evaluated bin) takes precedence
+            // over INSUFFICIENT_SAMPLE so a clearly miscalibrated bin is never masked by MinCalibratedBins!
+            eval.CalibrationGate = !thresholdsValid || !calibOk
                 ? GateStatus.Fail
                 : (evaluatedBins < t.MinCalibratedBins
                     ? GateStatus.InsufficientSample
-                    : (calibOk ? GateStatus.Pass : GateStatus.Fail));
+                    : GateStatus.Pass);
 
             return eval;
         }
@@ -411,20 +414,107 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
         }
 
-        private static void WriteTextAtomic(string path, string content)
+        private static void WriteTextFlushed(string path, string content)
         {
-            string full = Path.GetFullPath(path);
-            string dir = Path.GetDirectoryName(full);
-            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            string tmp = full + ".tmp." + Guid.NewGuid().ToString("N");
+            using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            byte[] bytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(content);
+            fs.Write(bytes, 0, bytes.Length);
+            fs.Flush(true);
+        }
+
+        private static void CommitReportsTransactionally(string jsonOut, string jsonContent, string mdOut, string mdContent)
+        {
+            var targets = new List<(string FinalPath, string Content, string TmpPath, string BakPath, bool ExistedBefore)>(2);
+            if (!string.IsNullOrWhiteSpace(jsonOut))
+            {
+                string full = Path.GetFullPath(jsonOut);
+                string dir = Path.GetDirectoryName(full);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                string token = Guid.NewGuid().ToString("N");
+                targets.Add((full, jsonContent, full + ".tmp." + token, full + ".bak." + token, File.Exists(full)));
+            }
+            if (!string.IsNullOrWhiteSpace(mdOut))
+            {
+                string full = Path.GetFullPath(mdOut);
+                string dir = Path.GetDirectoryName(full);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                string token = Guid.NewGuid().ToString("N");
+                targets.Add((full, mdContent, full + ".tmp." + token, full + ".bak." + token, File.Exists(full)));
+            }
+            if (targets.Count == 0) return;
+
+            int committedCount = 0;
             try
             {
-                File.WriteAllText(tmp, content, Encoding.UTF8);
-                File.Move(tmp, full, overwrite: true);
+                // Phase 1: Stage and flush all temporary files before replacing any destination.
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    WriteTextFlushed(targets[i].TmpPath, targets[i].Content);
+                }
+
+                // Phase 2: Publish each destination, retaining an atomic backup of any prior file for rollback.
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    var item = targets[i];
+                    if (File.Exists(item.FinalPath))
+                    {
+                        File.Replace(item.TmpPath, item.FinalPath, item.BakPath, ignoreMetadataErrors: true);
+                    }
+                    else
+                    {
+                        File.Move(item.TmpPath, item.FinalPath, overwrite: false);
+                    }
+                    committedCount = i + 1;
+                }
+
+                // Phase 3: Both destinations committed cleanly -> delete rollback backups.
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    try { if (File.Exists(targets[i].BakPath)) File.Delete(targets[i].BakPath); } catch { }
+                }
+            }
+            catch
+            {
+                // Roll back any earlier report that was replaced before the later report failed
+                // (prevents contradictory new-JSON + old-Markdown pairs on disk!).
+                for (int i = committedCount - 1; i >= 0; i--)
+                {
+                    var item = targets[i];
+                    try
+                    {
+                        if (item.ExistedBefore && File.Exists(item.BakPath))
+                        {
+                            if (File.Exists(item.FinalPath))
+                                File.Replace(item.BakPath, item.FinalPath, null, ignoreMetadataErrors: true);
+                            else
+                                File.Move(item.BakPath, item.FinalPath);
+                        }
+                        else if (!item.ExistedBefore && File.Exists(item.FinalPath))
+                        {
+                            File.Delete(item.FinalPath);
+                        }
+                    }
+                    catch { }
+                }
+                // Handle Windows error 1177 on the failing target itself (restore its backup if destination vanished).
+                if (committedCount < targets.Count)
+                {
+                    var failed = targets[committedCount];
+                    try
+                    {
+                        if (!File.Exists(failed.FinalPath) && File.Exists(failed.BakPath))
+                            File.Move(failed.BakPath, failed.FinalPath);
+                    }
+                    catch { }
+                }
+                throw;
             }
             finally
             {
-                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    try { if (File.Exists(targets[i].TmpPath)) File.Delete(targets[i].TmpPath); } catch { }
+                }
             }
         }
 
@@ -457,10 +547,108 @@ namespace MonsterPathPredictor.ReplayCertifier
                 ? $"[{wLow.Value * 100:F4}%, {wHigh.Value * 100:F4}%]"
                 : "[N/A]";
 
+            // Build and transactionally commit BOTH reports BEFORE printing the PASSED/FAILED banner
+            // so a failed report write can never emit a contradictory PASSED banner or split JSON/MD pair!
+            string jsonContent = null;
+            if (!string.IsNullOrWhiteSpace(jsonOut))
+            {
+                var payload = new
+                {
+                    generatedAtUtc = DateTime.UtcNow.ToString("O"),
+                    passed,
+                    elapsedSeconds = Math.Round(elapsedSec, 2),
+                    replays = new
+                    {
+                        s.ReplaysAttempted,
+                        uniqueAttempted = eval.UniqueAttempted,
+                        s.DuplicateReplays,
+                        s.ReplaysVerified,
+                        s.SkippedNonPve,
+                        s.MissingMap,
+                        s.DownloadFailed,
+                        s.TruncatedOrCorrupt,
+                        s.ParseErrors,
+                        s.MissingPredictions,
+                        s.OutOfSupportPredictions,
+                        s.IllegalMoveEdges,
+                        s.UnresolvedActorForks,
+                        s.CacheWriteFailedReplays,
+                        illegalMoveEdgeSamples = s.IllegalMoveEdgeSamples.Take(15),
+                        unresolvedActorForkSamples = s.UnresolvedActorForkSamples.Take(15)
+                    },
+                    gates = new
+                    {
+                        coverageGate = FormatGate(eval.CoverageGate),
+                        aggroGate = FormatGate(eval.AggroGate),
+                        thiefGate = FormatGate(eval.ThiefGate),
+                        calibGate = FormatGate(eval.CalibrationGate),
+                        minDetAcc = t.MinDetAccuracy,
+                        minThiefAcc = t.MinThiefAccuracy,
+                        maxAbsZ = t.MaxAbsZ,
+                        minAggroSamples = t.MinAggroSamples,
+                        minThiefSamples = t.MinThiefSamples,
+                        minCalibratedBins = t.MinCalibratedBins,
+                        maxDownloadFailRatio = t.MaxDownloadFailRatio,
+                        worstAbsZ = double.IsFinite(worstZ) ? worstZ : (double?)null,
+                        worstAbsZStatus = double.IsNaN(worstZ) ? "NaN" : (double.IsPositiveInfinity(worstZ) ? "+Infinity" : "finite"),
+                        evaluatedBins = eval.EvaluatedBins
+                    },
+                    aggressiveDeterministic = new { hits = aggroDetHits, total = aggroDetTotal, accuracy = aggroAcc, wilson95Low = wLow, wilson95High = wHigh },
+                    thiefDeterministic = new { hits = thiefB.DetHits, total = thiefB.DetTotal, probTotal = thiefB.ProbTotal, accuracy = thiefAcc },
+                    buckets = s.Buckets.Values.Select(b => new
+                    {
+                        b.Key,
+                        b.Name,
+                        b.Total,
+                        b.DetHits,
+                        b.DetTotal,
+                        b.ProbTotal,
+                        detMismatchCount = b.DetTotal - b.DetHits,
+                        outOfSupportCount = b.OutOfSupport,
+                        mismatchCount = (b.DetTotal - b.DetHits) + b.OutOfSupport,
+                        samples = b.Mismatches.Take(15)
+                    }),
+                    byMap = s.ByMap.OrderBy(k => k.Key).Select(k => new { mapId = k.Key, mapName = catalog.GetMapName(k.Key), k.Value.Replays, k.Value.DetHits, k.Value.DetTotal, k.Value.ProbTotal, k.Value.ThiefDetHits, k.Value.ThiefDetTotal, k.Value.ThiefProbTotal }),
+                    calibration = eval.CalibrationRows.Select(r => new { bin = r.Bin, n = r.N, predicted = r.Predicted, observed = r.Observed, diff = r.Diff, z = r.JsonZ, zStatus = r.ZStatus, shapes = r.Shapes }),
+                    frontAudit = s.FrontAudit
+                };
+                jsonContent = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
+            }
+
+            string mdContent = null;
+            if (!string.IsNullOrWhiteSpace(mdOut))
+            {
+                var sb = new StringBuilder();
+                sb.AppendLine($"# Replay Certification Report ({(passed ? "PASSED" : "FAILED")})");
+                sb.AppendLine();
+                sb.AppendLine($"- **Verified PVE Replays**: {s.ReplaysVerified:N0} ({s.ByMap.Count} maps, {elapsedSec:F1}s)");
+                sb.AppendLine($"- **Aggressive 100%-Deterministic Accuracy**: **{aggroDetHits:N0} / {aggroDetTotal:N0} = {FormatAccuracy(aggroDetHits, aggroDetTotal)}** (95% Wilson `{wilsonStr}`)");
+                sb.AppendLine($"- **Thief 100%-Deterministic Accuracy**: **{thiefB.DetHits:N0} / {thiefB.DetTotal:N0} = {FormatAccuracy(thiefB.DetHits, thiefB.DetTotal)}** (multi-branch: {thiefB.ProbTotal:N0})");
+                sb.AppendLine($"- **Probabilistic Multi-Branch Calibration**: {aggroProbTotal:N0} forks, {eval.EvaluatedBins} bins, max `|z| = {worstZ:F2}`");
+                sb.AppendLine();
+                sb.AppendLine("| Bucket | Total | Det Hits / Total | Accuracy | Multi-Branch |");
+                sb.AppendLine("| --- | ---: | ---: | ---: | ---: |");
+                foreach (var b in s.Buckets.Values)
+                {
+                    sb.AppendLine($"| {b.Name} | {b.Total:N0} | {b.DetHits:N0} / {b.DetTotal:N0} | {FormatAccuracy(b.DetHits, b.DetTotal)} | {b.ProbTotal:N0} |");
+                }
+                sb.AppendLine();
+                sb.AppendLine("| Map ID | Map Name | Replays | Det Hits / Total | Accuracy | Multi-Branch |");
+                sb.AppendLine("| --- | --- | ---: | ---: | ---: | ---: |");
+                foreach (var kv in s.ByMap.OrderBy(k => k.Key))
+                {
+                    var ms = kv.Value;
+                    sb.AppendLine($"| {kv.Key} | {catalog.GetMapName(kv.Key)} | {ms.Replays:N0} | {ms.DetHits:N0} / {ms.DetTotal:N0} | {FormatAccuracy(ms.DetHits, ms.DetTotal)} | {ms.ProbTotal:N0} |");
+                }
+                mdContent = sb.ToString();
+            }
+
+            CommitReportsTransactionally(jsonOut, jsonContent, mdOut, mdContent);
+
             Console.WriteLine();
             Console.WriteLine("=========================================================================");
             Console.WriteLine($"REPLAY CERTIFICATION {(passed ? "PASSED" : "FAILED")} | {s.ReplaysVerified:N0} PVE replays in {elapsedSec:F1}s");
-            Console.WriteLine($"  Attempted={s.ReplaysAttempted:N0}, Verified={s.ReplaysVerified:N0}, NonPVE={s.SkippedNonPve}, MissingMap={s.MissingMap}, DownloadFail={s.DownloadFailed}, Corrupt={s.TruncatedOrCorrupt}, Err={s.ParseErrors}, MissingPred={s.MissingPredictions}, OutOfSupport={s.OutOfSupportPredictions}, IllegalEdge={s.IllegalMoveEdges}");
+            Console.WriteLine($"  Attempted={s.ReplaysAttempted:N0}, Verified={s.ReplaysVerified:N0}, NonPVE={s.SkippedNonPve}, MissingMap={s.MissingMap}, DownloadFail={s.DownloadFailed}, Corrupt={s.TruncatedOrCorrupt}, Err={s.ParseErrors}, MissingPred={s.MissingPredictions}, OutOfSupport={s.OutOfSupportPredictions}, IllegalEdge={s.IllegalMoveEdges}, UnresolvedActor={s.UnresolvedActorForks}");
             Console.WriteLine("=========================================================================");
 
             foreach (var b in s.Buckets.Values)
@@ -469,7 +657,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 Console.WriteLine($"  {b.Name,-44} Total={b.Total,7:N0} | Det={b.DetHits,7:N0}/{b.DetTotal,-7:N0} ({accStr,8}) | Prob={b.ProbTotal,5:N0}");
             }
             Console.WriteLine("-------------------------------------------------------------------------");
-            Console.WriteLine($"  [GATE 0] Coverage & Integrity: verified={s.ReplaysVerified:N0}/{s.ReplaysAttempted:N0} (dlFail={eval.DownloadFailRatio * 100:F2}% <= {t.MaxDownloadFailRatio * 100:F1}%, corrupt={s.TruncatedOrCorrupt}, missingPred={s.MissingPredictions}, outOfSupport={s.OutOfSupportPredictions}, illegalEdge={s.IllegalMoveEdges}, bucketSumOk={eval.BucketCountsConsistent}) => {FormatGate(eval.CoverageGate)}");
+            Console.WriteLine($"  [GATE 0] Coverage & Integrity: verified={s.ReplaysVerified:N0}/{s.ReplaysAttempted:N0} (dlFail={eval.DownloadFailRatio * 100:F2}% <= {t.MaxDownloadFailRatio * 100:F1}%, corrupt={s.TruncatedOrCorrupt}, missingPred={s.MissingPredictions}, outOfSupport={s.OutOfSupportPredictions}, illegalEdge={s.IllegalMoveEdges}, unresolvedActor={s.UnresolvedActorForks}, cacheWriteFail={s.CacheWriteFailedReplays}, bucketSumOk={eval.BucketCountsConsistent}) => {FormatGate(eval.CoverageGate)}");
             Console.WriteLine($"  [GATE 1] Aggressive 100%-Det : {aggroDetHits:N0}/{aggroDetTotal:N0} = {FormatAccuracy(aggroDetHits, aggroDetTotal)} (95% Wilson {wilsonStr}, req >= {t.MinDetAccuracy * 100:F2}%, n >= {t.MinAggroSamples}) => {FormatGate(eval.AggroGate)}");
             Console.WriteLine($"  [GATE 2] Thief 100%-Det      : {thiefB.DetHits:N0}/{thiefB.DetTotal:N0} = {FormatAccuracy(thiefB.DetHits, thiefB.DetTotal)} (multi-branch={thiefB.ProbTotal:N0}, req >= {t.MinThiefAccuracy * 100:F2}%, n >= {t.MinThiefSamples}) => {FormatGate(eval.ThiefGate)}");
             Console.WriteLine($"  [GATE 3] Prob Calibration    : {aggroProbTotal:N0} multi-branch forks, {eval.EvaluatedBins} bins (n>=30), max |z|={worstZ:F2} (req <= {t.MaxAbsZ:F1}) => {FormatGate(eval.CalibrationGate)}");
@@ -503,6 +691,11 @@ namespace MonsterPathPredictor.ReplayCertifier
                 Console.WriteLine($"--- IllegalMoveEdges (count={s.IllegalMoveEdges}, showing up to {s.IllegalMoveEdgeSamples.Count}) ---");
                 foreach (var sample in s.IllegalMoveEdgeSamples.Take(15)) Console.WriteLine("  " + sample);
             }
+            if (s.UnresolvedActorForkSamples.Count > 0)
+            {
+                Console.WriteLine($"--- UnresolvedActorForks (count={s.UnresolvedActorForks}, showing up to {s.UnresolvedActorForkSamples.Count}) ---");
+                foreach (var sample in s.UnresolvedActorForkSamples.Take(15)) Console.WriteLine("  " + sample);
+            }
             foreach (var b in s.Buckets.Values)
             {
                 if (b.Mismatches.Count == 0) continue;
@@ -512,79 +705,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 foreach (var m in b.Mismatches.Take(12)) Console.WriteLine("  " + m);
             }
 
-            if (!string.IsNullOrWhiteSpace(jsonOut))
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(jsonOut))!);
-                var payload = new
-                {
-                    generatedAtUtc = DateTime.UtcNow.ToString("O"),
-                    passed,
-                    elapsedSeconds = Math.Round(elapsedSec, 2),
-                    replays = new { s.ReplaysAttempted, uniqueAttempted = eval.UniqueAttempted, s.DuplicateReplays, s.ReplaysVerified, s.SkippedNonPve, s.MissingMap, s.DownloadFailed, s.TruncatedOrCorrupt, s.ParseErrors, s.MissingPredictions, s.OutOfSupportPredictions, s.IllegalMoveEdges, illegalMoveEdgeSamples = s.IllegalMoveEdgeSamples.Take(15) },
-                    gates = new
-                    {
-                        coverageGate = FormatGate(eval.CoverageGate),
-                        aggroGate = FormatGate(eval.AggroGate),
-                        thiefGate = FormatGate(eval.ThiefGate),
-                        calibGate = FormatGate(eval.CalibrationGate),
-                        minDetAcc = t.MinDetAccuracy,
-                        minThiefAcc = t.MinThiefAccuracy,
-                        maxAbsZ = t.MaxAbsZ,
-                        worstAbsZ = double.IsFinite(worstZ) ? worstZ : (double?)null,
-                        worstAbsZStatus = double.IsNaN(worstZ) ? "NaN" : (double.IsPositiveInfinity(worstZ) ? "+Infinity" : "finite"),
-                        evaluatedBins = eval.EvaluatedBins
-                    },
-                    aggressiveDeterministic = new { hits = aggroDetHits, total = aggroDetTotal, accuracy = aggroAcc, wilson95Low = wLow, wilson95High = wHigh },
-                    thiefDeterministic = new { hits = thiefB.DetHits, total = thiefB.DetTotal, probTotal = thiefB.ProbTotal, accuracy = thiefAcc },
-                    buckets = s.Buckets.Values.Select(b => new
-                    {
-                        b.Key,
-                        b.Name,
-                        b.Total,
-                        b.DetHits,
-                        b.DetTotal,
-                        b.ProbTotal,
-                        detMismatchCount = b.DetTotal - b.DetHits,
-                        outOfSupportCount = b.OutOfSupport,
-                        mismatchCount = (b.DetTotal - b.DetHits) + b.OutOfSupport,
-                        samples = b.Mismatches.Take(15)
-                    }),
-                    byMap = s.ByMap.OrderBy(k => k.Key).Select(k => new { mapId = k.Key, mapName = catalog.GetMapName(k.Key), k.Value.Replays, k.Value.DetHits, k.Value.DetTotal, k.Value.ProbTotal, k.Value.ThiefDetHits, k.Value.ThiefDetTotal, k.Value.ThiefProbTotal }),
-                    calibration = eval.CalibrationRows.Select(r => new { bin = r.Bin, n = r.N, predicted = r.Predicted, observed = r.Observed, diff = r.Diff, z = r.JsonZ, zStatus = r.ZStatus, shapes = r.Shapes }),
-                    frontAudit = fa
-                };
-                WriteTextAtomic(jsonOut, JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true }));
-                Console.WriteLine($"\nWrote JSON report: {jsonOut}");
-            }
-
-            if (!string.IsNullOrWhiteSpace(mdOut))
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(mdOut))!);
-                var sb = new StringBuilder();
-                sb.AppendLine($"# Replay Certification Report ({(passed ? "PASSED" : "FAILED")})");
-                sb.AppendLine();
-                sb.AppendLine($"- **Verified PVE Replays**: {s.ReplaysVerified:N0} ({s.ByMap.Count} maps, {elapsedSec:F1}s)");
-                sb.AppendLine($"- **Aggressive 100%-Deterministic Accuracy**: **{aggroDetHits:N0} / {aggroDetTotal:N0} = {FormatAccuracy(aggroDetHits, aggroDetTotal)}** (95% Wilson `{wilsonStr}`)");
-                sb.AppendLine($"- **Thief 100%-Deterministic Accuracy**: **{thiefB.DetHits:N0} / {thiefB.DetTotal:N0} = {FormatAccuracy(thiefB.DetHits, thiefB.DetTotal)}** (multi-branch: {thiefB.ProbTotal:N0})");
-                sb.AppendLine($"- **Probabilistic Multi-Branch Calibration**: {aggroProbTotal:N0} forks, {eval.EvaluatedBins} bins, max `|z| = {worstZ:F2}`");
-                sb.AppendLine();
-                sb.AppendLine("| Bucket | Total | Det Hits / Total | Accuracy | Multi-Branch |");
-                sb.AppendLine("| --- | ---: | ---: | ---: | ---: |");
-                foreach (var b in s.Buckets.Values)
-                {
-                    sb.AppendLine($"| {b.Name} | {b.Total:N0} | {b.DetHits:N0} / {b.DetTotal:N0} | {FormatAccuracy(b.DetHits, b.DetTotal)} | {b.ProbTotal:N0} |");
-                }
-                sb.AppendLine();
-                sb.AppendLine("| Map ID | Map Name | Replays | Det Hits / Total | Accuracy | Multi-Branch |");
-                sb.AppendLine("| --- | --- | ---: | ---: | ---: | ---: |");
-                foreach (var kv in s.ByMap.OrderBy(k => k.Key))
-                {
-                    var ms = kv.Value;
-                    sb.AppendLine($"| {kv.Key} | {catalog.GetMapName(kv.Key)} | {ms.Replays:N0} | {ms.DetHits:N0} / {ms.DetTotal:N0} | {FormatAccuracy(ms.DetHits, ms.DetTotal)} | {ms.ProbTotal:N0} |");
-                }
-                WriteTextAtomic(mdOut, sb.ToString());
-                Console.WriteLine($"Wrote Markdown report: {mdOut}");
-            }
+            if (!string.IsNullOrWhiteSpace(jsonOut)) Console.WriteLine($"\nWrote JSON report: {jsonOut}");
+            if (!string.IsNullOrWhiteSpace(mdOut)) Console.WriteLine($"Wrote Markdown report: {mdOut}");
 
             return passed;
         }

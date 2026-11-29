@@ -5,7 +5,10 @@
     <Nullable>disable</Nullable>
     <AssemblyName>MonsterPathPredictor</AssemblyName>
     <RootNamespace>MonsterPathPredictor</RootNamespace>
-    <Version>1.0.6</Version>
+    <Version>1.0.7</Version>
+    <Deterministic>true</Deterministic>
+    <ContinuousIntegrationBuild Condition="'$(Configuration)' == 'Release'">true</ContinuousIntegrationBuild>
+    <PathMap Condition="'$(Configuration)' == 'Release'">$(MSBuildProjectDirectory)=/src/MonsterPathPredictor</PathMap>
     <RefsDir Condition="'$(RefsDir)' == ''">$(MSBuildThisFileDirectory)..\..\refs\</RefsDir>
   </PropertyGroup>
 

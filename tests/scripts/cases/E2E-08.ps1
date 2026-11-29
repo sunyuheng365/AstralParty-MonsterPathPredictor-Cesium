@@ -7,19 +7,16 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $tmp = New-E2ETempDir -Prefix 'e2e08'
-$distDir = Join-Path $Ctx.RepoRoot 'dist'
+$distDir = Join-Path $tmp 'dist-8'
 $distZip = Join-Path $distDir $Ctx.DistZipName
-$zipBackup = Join-Path $tmp 'backup-dist.zip'
-$hadDistZip = Test-Path -LiteralPath $distZip -PathType Leaf
-if ($hadDistZip) { Copy-Item -LiteralPath $distZip -Destination $zipBackup -Force }
 
 try {
-    $res = Invoke-PsScriptFile -ScriptPath $Ctx.PackageScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @('-Configuration', 'Release')
+    $res = Invoke-PsScriptFile -ScriptPath $Ctx.PackageScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @('-Configuration', 'Release', '-OutputDir', $distDir)
     Assert-Equal 0 $res.ExitCode "E2E-08 package.ps1 should exit 0. Output:`n$($res.Combined)"
     Assert-Contains $res.StdOut '=== Running unit tests ===' "E2E-08 package.ps1 ran unit tests"
     Assert-Contains $res.StdOut "=== Building $($Ctx.ModId) v$($Ctx.ModVersion) (Release) ===" "E2E-08 package.ps1 built Release mod"
     Assert-Contains $res.StdOut '=== Package created ===' "E2E-08 package.ps1 banner"
-    Assert-True (Test-Path -LiteralPath $distZip -PathType Leaf) "E2E-08 dist ZIP missing"
+    Assert-True (Test-Path -LiteralPath $distZip -PathType Leaf) "E2E-08 isolated dist ZIP missing"
     Assert-NoMatchingFiles -Directory $distDir -Patterns @('stage-*', '*.tmp', '*.bak') -Message "E2E-08 no staging/temp leftovers in dist"
 
     $expectedEntries = @(
@@ -56,6 +53,10 @@ try {
 
     $dllBytes = [System.IO.File]::ReadAllBytes($extDll)
     Assert-True ($dllBytes.Length -gt 1024 -and $dllBytes[0] -eq 0x4D -and $dllBytes[1] -eq 0x5A) "Packaged DLL must have valid PE (MZ) header"
+    # R7-L4: Packaged Release DLL must not leak absolute builder checkout path in its CodeView PDB record!
+    $dllAscii = [System.Text.Encoding]::ASCII.GetString($dllBytes)
+    Assert-True ($dllAscii.IndexOf($Ctx.RepoRoot, [System.StringComparison]::OrdinalIgnoreCase) -lt 0) "Packaged DLL must not contain builder RepoRoot checkout path"
+    Assert-True ($dllAscii.IndexOf('astral-party-plugin-dev', [System.StringComparison]::OrdinalIgnoreCase) -lt 0) "Packaged DLL must not contain local dev directory name"
     Assert-Equal (Get-FileSha256 (Join-Path $binDir 'MonsterPathPredictor.dll')) (Get-FileSha256 $extDll) "Packaged DLL SHA-256 matches Release build output"
     Assert-Equal (Get-FileSha256 (Join-Path $binDir 'MonsterPathPredictor.json')) (Get-FileSha256 $extManifest) "Packaged manifest SHA-256 matches build output"
     Assert-Equal (Get-FileSha256 (Join-Path $binDir 'config.json')) (Get-FileSha256 $extConfig) "Packaged config.json SHA-256 matches build output"
@@ -66,12 +67,7 @@ try {
     $configObj = [System.IO.File]::ReadAllText($extConfig, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
     Assert-True ($null -ne $configObj) "config.json parses as valid JSON"
 
-    return "ZIP verified: 3 forward-slash entries, MZ DLL & manifest/config SHA-256 match Release output, clean dist/"
+    return "ZIP verified: 3 forward-slash entries, MZ DLL (0 builder path leaks) & manifest/config SHA-256 match Release output, clean isolated dist/"
 } finally {
-    if ($hadDistZip -and (Test-Path -LiteralPath $zipBackup -PathType Leaf)) {
-        Copy-Item -LiteralPath $zipBackup -Destination $distZip -Force
-    } elseif (-not $hadDistZip -and (Test-Path -LiteralPath $distZip)) {
-        Remove-Item -LiteralPath $distZip -Force -ErrorAction SilentlyContinue
-    }
     Remove-E2ETempDir -Path $tmp
 }

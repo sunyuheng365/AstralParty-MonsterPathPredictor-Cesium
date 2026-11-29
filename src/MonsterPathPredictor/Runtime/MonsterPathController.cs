@@ -586,6 +586,17 @@ namespace MonsterPathPredictor.Runtime
                 _popupDataRevision++;
                 _popup.Invalidate();
             }
+            if (!_settings.Enabled)
+            {
+                if (_sessionStarted || _selectedMonsterId != 0 || _board != null || _popup.IsOpen)
+                {
+                    ResetBattleState();
+                }
+                else
+                {
+                    _tracker.SetEventCollectionEnabled(false);
+                }
+            }
 
             if (!outcome.SaveAttempted) return;
 

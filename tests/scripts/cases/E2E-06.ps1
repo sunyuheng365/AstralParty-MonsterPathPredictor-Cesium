@@ -19,10 +19,13 @@ try {
         '-CacheDir', $cache,
         '-JsonOut', $jOut,
         '-MdOut', $mOut,
-        '-Concurrency', '8'
+        '-Concurrency', '8',
+        '-Offline',
+        '-CertifierExe', $Ctx.CertifierExe
     )
     Assert-Equal 0 $r.ExitCode "E2E-06 certification should exit 0. Output:`n$($r.Combined)"
     Assert-Contains $r.StdOut 'streamed=0' "E2E-06 must stay offline"
+    Assert-Contains $r.StdOut 'networkAttempts=0' "E2E-06 must make zero network attempts"
 
     $rawJson = [System.IO.File]::ReadAllText($jOut, [System.Text.Encoding]::UTF8)
     $rawMd = [System.IO.File]::ReadAllText($mOut, [System.Text.Encoding]::UTF8)

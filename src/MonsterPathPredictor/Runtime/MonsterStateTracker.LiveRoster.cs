@@ -965,7 +965,7 @@ namespace MonsterPathPredictor.Runtime
                         if (bid != 2101001 && bid != 10470101) continue;
                         long uid = b.UniqueId != 0 ? b.UniqueId : kv.Key;
                         if (entries == null) entries = new List<LiveBuffEntry>(2);
-                        entries.Add(new LiveBuffEntry(uid, bid, b.Progress, b.Source != null ? b.Source.Id : 0));
+                        entries.Add(new LiveBuffEntry(uid, bid, b.Progress, b.Source != null ? b.Source.Id : 0, hasExplicitKey: true));
                     }
                     return entries != null ? (IReadOnlyList<LiveBuffEntry>)entries : Array.Empty<LiveBuffEntry>();
                 }
@@ -976,9 +976,10 @@ namespace MonsterPathPredictor.Runtime
                         if (!(de.Value is Buff b)) continue;
                         int bid = b.BuffId;
                         if (bid != 2101001 && bid != 10470101) continue;
+                        bool hasExplicitKey = b.UniqueId != 0 || de.Key is long;
                         long uid = b.UniqueId != 0 ? b.UniqueId : (de.Key is long lk ? lk : 0L);
                         if (entries == null) entries = new List<LiveBuffEntry>(2);
-                        entries.Add(new LiveBuffEntry(uid, bid, b.Progress, b.Source != null ? b.Source.Id : 0));
+                        entries.Add(new LiveBuffEntry(uid, bid, b.Progress, b.Source != null ? b.Source.Id : 0, hasExplicitKey: hasExplicitKey));
                     }
                     return entries != null ? (IReadOnlyList<LiveBuffEntry>)entries : Array.Empty<LiveBuffEntry>();
                 }

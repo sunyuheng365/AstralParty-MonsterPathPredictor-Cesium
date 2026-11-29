@@ -32,6 +32,11 @@ namespace MonsterPathPredictor.Config
             private long _adapterRev;
             private long _lastSyncedSdkRev;
             private string _lastValidatedText;
+            private Dictionary<string, object> _lastValidatedMap;
+            private bool _hasRawConfigVersionInfo;
+            private bool _rawHasConfigVersionKey;
+            private bool _rawConfigVersionValidInt;
+            private int _rawConfigVersionValue;
             private bool _hasObservedFileOnDisk;
             private bool _mergeDefaultDocsOnNextSave;
 
@@ -57,6 +62,18 @@ namespace MonsterPathPredictor.Config
             {
                 value = 0;
                 if (string.IsNullOrEmpty(key)) return false;
+                if (string.Equals(key, "configVersion", StringComparison.Ordinal))
+                {
+                    lock (_sync)
+                    {
+                        if (_hasRawConfigVersionInfo)
+                        {
+                            if (!_rawHasConfigVersionKey || !_rawConfigVersionValidInt) return false;
+                            value = _rawConfigVersionValue;
+                            return true;
+                        }
+                    }
+                }
                 var all = _cfg.All;
                 if (all == null || !all.TryGetValue(key, out object raw)) return false;
                 return TryConvertStrictInt(raw, out value);
@@ -67,7 +84,20 @@ namespace MonsterPathPredictor.Config
             public float GetFloat(string key, float defaultValue) => _cfg.GetFloat(key, defaultValue);
             public string GetString(string key, string defaultValue) => _cfg.GetString(key, defaultValue);
             public void Set(string key, bool value) => _cfg.Set(key, value);
-            public void Set(string key, int value) => _cfg.Set(key, value);
+            public void Set(string key, int value)
+            {
+                _cfg.Set(key, value);
+                if (string.Equals(key, "configVersion", StringComparison.Ordinal))
+                {
+                    lock (_sync)
+                    {
+                        _hasRawConfigVersionInfo = true;
+                        _rawHasConfigVersionKey = true;
+                        _rawConfigVersionValidInt = true;
+                        _rawConfigVersionValue = value;
+                    }
+                }
+            }
             public void Set(string key, float value) => _cfg.Set(key, value);
             public void Set(string key, string value) => _cfg.Set(key, value);
 
@@ -79,6 +109,28 @@ namespace MonsterPathPredictor.Config
                 }
             }
 
+            private void RecordValidatedSnapshotLocked(
+                string diskText,
+                Dictionary<string, object> diskMap,
+                bool hasVerKey,
+                bool verValidInt,
+                int verValue)
+            {
+                _lastValidatedText = diskText;
+                _lastValidatedMap = diskMap;
+                _hasRawConfigVersionInfo = true;
+                _rawHasConfigVersionKey = hasVerKey;
+                _rawConfigVersionValidInt = verValidInt;
+                _rawConfigVersionValue = verValue;
+            }
+
+            private void ClearValidatedSnapshotLocked()
+            {
+                _lastValidatedText = null;
+                _lastValidatedMap = null;
+                _hasRawConfigVersionInfo = false;
+            }
+
             private ConfigReloadStatus ReloadIfChangedLocked()
             {
                 string path = _cfg.Path;
@@ -87,7 +139,7 @@ namespace MonsterPathPredictor.Config
                 if (!File.Exists(path))
                 {
                     if (_hasObservedFileOnDisk) return ConfigReloadStatus.Failed;
-                    _lastValidatedText = null;
+                    ClearValidatedSnapshotLocked();
                     _lastSyncedSdkRev = _cfg.Revision;
                     return ConfigReloadStatus.Unchanged;
                 }
@@ -110,7 +162,12 @@ namespace MonsterPathPredictor.Config
                     return ConfigReloadStatus.Unchanged;
                 }
 
-                if (!TryDeserializeJsonObject(diskText, out var diskMap))
+                if (!TryDeserializeStrictJsonObject(
+                    diskText,
+                    out var diskMap,
+                    out bool hasVerKey,
+                    out bool verValidInt,
+                    out int verValue))
                 {
                     return ConfigReloadStatus.Failed;
                 }
@@ -121,25 +178,38 @@ namespace MonsterPathPredictor.Config
                 {
                     _lastSyncedSdkRev = revAfter;
                     _adapterRev++;
-                    _lastValidatedText = BusinessMapsEqual(diskMap, _cfg.All) ? diskText : null;
+                    if (BusinessMapsEqual(diskMap, _cfg.All))
+                    {
+                        RecordValidatedSnapshotLocked(diskText, diskMap, hasVerKey, verValidInt, verValue);
+                    }
+                    else
+                    {
+                        ClearValidatedSnapshotLocked();
+                    }
                     return ConfigReloadStatus.Reloaded;
                 }
 
                 if (_lastValidatedText == null && BusinessMapsEqual(diskMap, _cfg.All))
                 {
-                    _lastValidatedText = diskText;
+                    RecordValidatedSnapshotLocked(diskText, diskMap, hasVerKey, verValidInt, verValue);
                     return ConfigReloadStatus.Unchanged;
                 }
 
                 return ConfigReloadStatus.Failed;
             }
 
-            public bool TrySaveIfRevisionMatches(long expectedRevision, bool onlyIfDirty, out bool revisionConflict, out bool reloadFailed)
+            public bool TrySaveIfRevisionMatches(
+                long expectedRevision,
+                bool onlyIfDirty,
+                out bool revisionConflict,
+                out bool reloadFailed,
+                out bool externalReloadedAfterSave)
             {
                 lock (_sync)
                 {
                     revisionConflict = false;
                     reloadFailed = false;
+                    externalReloadedAfterSave = false;
 
                     string path = _cfg.Path;
                     if (string.IsNullOrEmpty(path))
@@ -166,18 +236,23 @@ namespace MonsterPathPredictor.Config
                             reloadFailed = true;
                             return false;
                         }
-                        return TryCreateNewFileLocked(path, out revisionConflict, out reloadFailed);
+                        return TryCreateNewFileLocked(path, out revisionConflict, out reloadFailed, out externalReloadedAfterSave);
                     }
 
                     _hasObservedFileOnDisk = true;
-                    return TryUpdateExistingFileLocked(path, out revisionConflict, out reloadFailed);
+                    return TryReplaceExistingFileAtomicallyLocked(path, out revisionConflict, out reloadFailed, out externalReloadedAfterSave);
                 }
             }
 
-            private bool TryCreateNewFileLocked(string path, out bool revisionConflict, out bool reloadFailed)
+            private bool TryCreateNewFileLocked(
+                string path,
+                out bool revisionConflict,
+                out bool reloadFailed,
+                out bool externalReloadedAfterSave)
             {
                 revisionConflict = false;
                 reloadFailed = false;
+                externalReloadedAfterSave = false;
                 try
                 {
                     string dir = Path.GetDirectoryName(path);
@@ -194,10 +269,7 @@ namespace MonsterPathPredictor.Config
 
                     _hasObservedFileOnDisk = true;
                     _mergeDefaultDocsOnNextSave = false;
-                    _cfg.ReloadIfChanged();
-                    _lastSyncedSdkRev = _cfg.Revision;
-                    _adapterRev++;
-                    _lastValidatedText = BusinessMapsEqual(writtenBusiness, _cfg.All) ? json : null;
+                    SyncSdkAfterWriteLocked(json, writtenBusiness, out externalReloadedAfterSave);
                     return true;
                 }
                 catch (IOException)
@@ -218,89 +290,170 @@ namespace MonsterPathPredictor.Config
                 }
             }
 
-            private bool TryUpdateExistingFileLocked(string path, out bool revisionConflict, out bool reloadFailed)
+            private bool TryReplaceExistingFileAtomicallyLocked(
+                string path,
+                out bool revisionConflict,
+                out bool reloadFailed,
+                out bool externalReloadedAfterSave)
             {
                 revisionConflict = false;
                 reloadFailed = false;
-                bool externalChanged = false;
-                bool wrote = false;
-                string diskText = null;
-                Dictionary<string, object> diskMap = null;
-                string writtenJson = null;
-                Dictionary<string, object> writtenBusiness = null;
+                externalReloadedAfterSave = false;
+
+                if (_lastValidatedText == null || _lastValidatedMap == null)
+                {
+                    var pre = ReloadIfChangedLocked();
+                    if (pre == ConfigReloadStatus.Failed) { reloadFailed = true; return false; }
+                    if (pre == ConfigReloadStatus.Reloaded) { revisionConflict = true; return false; }
+                    if (_lastValidatedText == null || _lastValidatedMap == null) { reloadFailed = true; return false; }
+                }
+
+                string token = Guid.NewGuid().ToString("N");
+                string tmpPath = path + ".mpp." + token + ".tmp";
+                string bakPath = path + ".mpp." + token + ".bak";
+                string writtenJson = BuildSerializedJson(_lastValidatedMap, _mergeDefaultDocsOnNextSave, out var writtenBusiness);
+                byte[] bytes = Utf8NoBom.GetBytes(writtenJson);
 
                 try
                 {
-                    using (var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
+                    // Stage and flush the complete replacement file in the same directory first;
+                    // the live config.json is never truncated or overwritten in-place.
+                    using (var tmpFs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     {
-                        using (var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 4096, leaveOpen: true))
-                        {
-                            diskText = reader.ReadToEnd();
-                        }
-
-                        if (!TryDeserializeJsonObject(diskText, out diskMap))
-                        {
-                            reloadFailed = true;
-                            return false;
-                        }
-
-                        if (_lastValidatedText == null || !string.Equals(diskText, _lastValidatedText, StringComparison.Ordinal))
-                        {
-                            externalChanged = true;
-                        }
-                        else
-                        {
-                            writtenJson = BuildSerializedJson(diskMap, _mergeDefaultDocsOnNextSave, out writtenBusiness);
-                            byte[] bytes = Utf8NoBom.GetBytes(writtenJson);
-                            fs.Position = 0;
-                            fs.Write(bytes, 0, bytes.Length);
-                            if (fs.Length != bytes.Length) fs.SetLength(bytes.Length);
-                            fs.Flush(true);
-                            wrote = true;
-                        }
+                        tmpFs.Write(bytes, 0, bytes.Length);
+                        tmpFs.Flush(true);
                     }
+
+                    File.Replace(tmpPath, path, bakPath, ignoreMetadataErrors: true);
                 }
                 catch (FileNotFoundException)
                 {
+                    TryRecoverAfterReplaceFailure(path, tmpPath, bakPath);
                     reloadFailed = true;
                     return false;
                 }
                 catch (IOException)
                 {
+                    TryRecoverAfterReplaceFailure(path, tmpPath, bakPath);
                     reloadFailed = true;
                     return false;
                 }
                 catch (UnauthorizedAccessException)
                 {
+                    TryRecoverAfterReplaceFailure(path, tmpPath, bakPath);
                     reloadFailed = true;
                     return false;
                 }
                 catch
                 {
+                    TryRecoverAfterReplaceFailure(path, tmpPath, bakPath);
                     return false;
                 }
 
-                if (externalChanged)
+                // Atomic CAS verification: File.Replace atomically moved whatever occupied `path` at the
+                // exact moment of replacement into `bakPath`. Verify it matches `_lastValidatedText`!
+                bool bakReadOk = TryReadTextShared(bakPath, out string evictedText);
+                if (bakReadOk && string.Equals(evictedText, _lastValidatedText, StringComparison.Ordinal))
                 {
-                    _cfg.ReloadIfChanged();
-                    _lastSyncedSdkRev = _cfg.Revision;
-                    _adapterRev++;
-                    _lastValidatedText = BusinessMapsEqual(diskMap, _cfg.All) ? diskText : null;
-                    revisionConflict = true;
-                    return false;
-                }
-
-                if (wrote)
-                {
+                    try { if (File.Exists(bakPath)) File.Delete(bakPath); } catch { }
                     _mergeDefaultDocsOnNextSave = false;
-                    _cfg.ReloadIfChanged();
-                    _lastSyncedSdkRev = _cfg.Revision;
-                    _adapterRev++;
-                    _lastValidatedText = BusinessMapsEqual(writtenBusiness, _cfg.All) ? writtenJson : null;
+                    SyncSdkAfterWriteLocked(writtenJson, writtenBusiness, out externalReloadedAfterSave);
                     return true;
                 }
 
+                // A concurrent external edit (or truncation) landed between preflight read and File.Replace!
+                // Immediately restore the evicted external file so not a single byte of external work is lost.
+                try
+                {
+                    if (File.Exists(bakPath))
+                    {
+                        File.Replace(bakPath, path, null, ignoreMetadataErrors: true);
+                    }
+                }
+                catch
+                {
+                    // Keep bakPath intact on disk as a recovery copy if restore fails.
+                    reloadFailed = true;
+                    ClearValidatedSnapshotLocked();
+                    return false;
+                }
+
+                if (!bakReadOk || !TryDeserializeStrictJsonObject(
+                    evictedText,
+                    out var evictedMap,
+                    out bool evHasVer,
+                    out bool evVerValid,
+                    out int evVerVal))
+                {
+                    ClearValidatedSnapshotLocked();
+                    reloadFailed = true;
+                    return false;
+                }
+
+                _cfg.ReloadIfChanged();
+                _lastSyncedSdkRev = _cfg.Revision;
+                _adapterRev++;
+                if (BusinessMapsEqual(evictedMap, _cfg.All))
+                {
+                    RecordValidatedSnapshotLocked(evictedText, evictedMap, evHasVer, evVerValid, evVerVal);
+                }
+                else
+                {
+                    ClearValidatedSnapshotLocked();
+                }
+                revisionConflict = true;
                 return false;
+            }
+
+            private static void TryRecoverAfterReplaceFailure(string path, string tmpPath, string bakPath)
+            {
+                try
+                {
+                    // Handle Windows ReplaceFileW error 1177: destination missing while backup holds original!
+                    if (!File.Exists(path) && File.Exists(bakPath))
+                    {
+                        File.Move(bakPath, path);
+                    }
+                }
+                catch { }
+                try
+                {
+                    // Only delete staging temp if destination exists; otherwise keep staging as recovery copy.
+                    if (File.Exists(path) && File.Exists(tmpPath))
+                    {
+                        File.Delete(tmpPath);
+                    }
+                }
+                catch { }
+            }
+
+            private void SyncSdkAfterWriteLocked(
+                string writtenJson,
+                Dictionary<string, object> writtenBusiness,
+                out bool externalReloadedAfterSave)
+            {
+                externalReloadedAfterSave = false;
+                _cfg.ReloadIfChanged();
+                _lastSyncedSdkRev = _cfg.Revision;
+                _adapterRev++;
+                if (BusinessMapsEqual(writtenBusiness, _cfg.All))
+                {
+                    if (TryDeserializeStrictJsonObject(writtenJson, out var parsedWritten, out bool hv, out bool vv, out int v))
+                    {
+                        RecordValidatedSnapshotLocked(writtenJson, parsedWritten, hv, vv, v);
+                    }
+                    else
+                    {
+                        ClearValidatedSnapshotLocked();
+                    }
+                }
+                else
+                {
+                    // An external edit landed after File.Replace and was already loaded by SDK's ReloadIfChanged()
+                    // while _savingSelfConfig suppressed OnConfigChanged: report it so caller immediately reconciles!
+                    ClearValidatedSnapshotLocked();
+                    externalReloadedAfterSave = true;
+                }
             }
 
             private string BuildSerializedJson(
@@ -362,10 +515,25 @@ namespace MonsterPathPredictor.Config
             }
         }
 
-        private static bool TryDeserializeJsonObject(string text, out Dictionary<string, object> map)
+        private static bool TryDeserializeStrictJsonObject(
+            string text,
+            out Dictionary<string, object> map,
+            out bool hasConfigVersionKey,
+            out bool configVersionValidInt,
+            out int configVersionValue)
         {
             map = null;
-            if (string.IsNullOrWhiteSpace(text)) return false;
+            hasConfigVersionKey = false;
+            configVersionValidInt = false;
+            configVersionValue = 0;
+            if (!ConfigMigrationLogic.ValidateStrictJsonObject(
+                text,
+                out hasConfigVersionKey,
+                out configVersionValidInt,
+                out configVersionValue))
+            {
+                return false;
+            }
             try
             {
                 if (!CesiumJson.TryDeserialize(text, out object parsed)) return false;
@@ -523,11 +691,20 @@ namespace MonsterPathPredictor.Config
                     comments[key] = entry;
                 }
 
-                if (!string.IsNullOrWhiteSpace(doc.ZhHans)) entry["zh-Hans"] = doc.ZhHans;
-                if (!string.IsNullOrWhiteSpace(doc.ZhHant)) entry["zh-Hant"] = doc.ZhHant;
-                if (!string.IsNullOrWhiteSpace(doc.En)) entry["en"] = doc.En;
-                if (!string.IsNullOrWhiteSpace(doc.Ja)) entry["ja"] = doc.Ja;
+                // Preserve user-customized translations for built-in languages; only fill missing/blank entries!
+                SetCommentIfMissing(entry, "zh-Hans", doc.ZhHans);
+                SetCommentIfMissing(entry, "zh-Hant", doc.ZhHant);
+                SetCommentIfMissing(entry, "en", doc.En);
+                SetCommentIfMissing(entry, "ja", doc.Ja);
             }
+        }
+
+        private static void SetCommentIfMissing(IDictionary<string, object> entry, string lang, string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return;
+            if (entry.TryGetValue(lang, out object existing) && existing is string s && !string.IsNullOrWhiteSpace(s))
+                return;
+            entry[lang] = value;
         }
 
         private static void RegisterDefault<T>(ModConfig cfg, string key, T defaultValue, ConfigDoc doc)

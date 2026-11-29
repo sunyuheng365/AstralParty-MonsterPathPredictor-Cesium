@@ -23,13 +23,14 @@ namespace MonsterPathPredictor.ReplayCertifier
         public int Concurrency = 24;
         public int Limit;
         public bool SaveCache;
+        public bool Offline;
         public GateThresholds Thresholds = new();
     }
 
     internal static class Program
     {
         private const string UsageText =
-            "Usage: ReplayCertifier --protocol-dir <dir> --maps <maps.json> [--maps <extra.json>] [--corpus <ids.txt>] [--cache-dir <dir>] [--save-cache] [--concurrency 24] [--limit N] [--json-out report.json] [--md-out report.md] | --self-test";
+            "Usage: ReplayCertifier --protocol-dir <dir> --maps <maps.json> [--maps <extra.json>] [--corpus <ids.txt>] [--cache-dir <dir>] [--save-cache] [--offline] [--concurrency 24] [--limit N] [--json-out report.json] [--md-out report.md] | --self-test";
 
         public static bool TryParseArgs(string[] args, out CliOptions opts, out string error)
         {
@@ -53,6 +54,11 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (string.Equals(tok, "--save-cache", StringComparison.OrdinalIgnoreCase))
                 {
                     opts.SaveCache = true;
+                    continue;
+                }
+                if (string.Equals(tok, "--offline", StringComparison.OrdinalIgnoreCase))
+                {
+                    opts.Offline = true;
                     continue;
                 }
 
@@ -283,6 +289,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             int concurrency = opts.Concurrency;
             int limit = opts.Limit;
             bool saveCache = opts.SaveCache;
+            bool offline = opts.Offline;
             var thresholds = opts.Thresholds;
 
             try
@@ -343,7 +350,16 @@ namespace MonsterPathPredictor.ReplayCertifier
                     Console.Error.WriteLine("ERROR: Specified --corpus file not found: " + corpusFile);
                     return 1;
                 }
-                string[] lines = File.ReadAllLines(corpusFile);
+                string[] lines;
+                try
+                {
+                    lines = File.ReadAllLines(corpusFile);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"ERROR: Failed to read --corpus file \"{corpusFile}\": {ex.Message}");
+                    return 1;
+                }
                 for (int li = 0; li < lines.Length; li++)
                 {
                     string trimmed = lines[li].Trim();
@@ -363,7 +379,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                     Console.Error.WriteLine("ERROR: Specified --cache-dir not found: " + cacheDir);
                     return 1;
                 }
-                replayIds.AddRange(DiscoverCachedReplayIds(cacheDir));
+                try
+                {
+                    replayIds.AddRange(DiscoverCachedReplayIds(cacheDir));
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"ERROR: Failed to scan --cache-dir \"{cacheDir}\": {ex.Message}");
+                    return 1;
+                }
             }
 
             replayIds = replayIds.Distinct(StringComparer.Ordinal).ToList();
@@ -376,12 +400,28 @@ namespace MonsterPathPredictor.ReplayCertifier
                 return 1;
             }
 
-            if (saveCache && !string.IsNullOrWhiteSpace(cacheDir)) Directory.CreateDirectory(cacheDir);
+            if (saveCache && !string.IsNullOrWhiteSpace(cacheDir))
+            {
+                if (File.Exists(cacheDir))
+                {
+                    Console.Error.WriteLine($"ERROR: Specified --cache-dir \"{cacheDir}\" points to an existing file.");
+                    return 1;
+                }
+                try
+                {
+                    Directory.CreateDirectory(cacheDir);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"ERROR: Failed to create --cache-dir \"{cacheDir}\": {ex.Message}");
+                    return 1;
+                }
+            }
 
-            Console.WriteLine($"Loaded {catalog.MapCount} official PVE maps. Certifying {replayIds.Count:N0} replays (concurrency={concurrency}, stream-only={!saveCache})...");
+            Console.WriteLine($"Loaded {catalog.MapCount} official PVE maps. Certifying {replayIds.Count:N0} replays (concurrency={concurrency}, stream-only={!saveCache}, offline={offline})...");
 
-            using var handler = new HttpClientHandler { UseProxy = false, MaxConnectionsPerServer = concurrency + 8 };
-            using var client = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(25) };
+            using var handler = offline ? null : new HttpClientHandler { UseProxy = false, MaxConnectionsPerServer = concurrency + 8 };
+            using var client = offline ? null : new HttpClient(handler!) { Timeout = TimeSpan.FromSeconds(25) };
 
             var sw = Stopwatch.StartNew();
             var perReplay = new ConcurrentBag<CertificationSummary>();
@@ -395,10 +435,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                 PreregisterExternalCacheIdentity(cacheDir, replayIds, decoder, cacheSeenSha, cacheSeenVerifiedId);
             }
             var recoveryQueue = new ConcurrentBag<(string Id, string SavePath, CertificationSummary CorruptLocal)>();
-            int processed = 0, cacheHits = 0, streamed = 0;
+            int processed = 0, cacheHits = 0, streamed = 0, networkAttempts = 0;
 
             Task<(byte[] Bytes, CertificationSummary Eval, bool ReceivedCorruptPayload)> DownloadAndEvalAsync(string id, CancellationToken ct)
             {
+                if (offline || client == null)
+                {
+                    return Task.FromResult<(byte[], CertificationSummary, bool)>((null, null, false));
+                }
+                Interlocked.Increment(ref networkAttempts);
                 string[] urls = cdnBase.Contains("sereplaycn", StringComparison.OrdinalIgnoreCase)
                     ? new[] { cdnBase + id, "https://sereplayjp.feimogames.com/prod/" + id }
                     : new[] { cdnBase + id };
@@ -414,12 +459,12 @@ namespace MonsterPathPredictor.ReplayCertifier
             {
                 int done = Interlocked.Increment(ref processed);
                 if (done % 250 == 0 || done == replayIds.Count)
-                    Console.WriteLine($"  progress: {done:N0}/{replayIds.Count:N0} ({sw.Elapsed.TotalSeconds:F1}s | cached={cacheHits:N0}, streamed={streamed:N0})");
+                    Console.WriteLine($"  progress: {done:N0}/{replayIds.Count:N0} ({sw.Elapsed.TotalSeconds:F1}s | cached={cacheHits:N0}, streamed={streamed:N0}, networkAttempts={networkAttempts:N0})");
             }
 
-            void PublishCacheIfUnique(string savePath, byte[] bytes, CertificationSummary local)
+            bool PublishCacheIfUnique(string savePath, byte[] bytes, CertificationSummary local, out bool writeFailed)
             {
-                TryPublishCacheIfUnique(savePath, cacheDir, saveCache, bytes, local, cacheSeenSha, cacheSeenVerifiedId, cachePublishLock, decoder);
+                return TryPublishCacheIfUnique(savePath, cacheDir, saveCache, bytes, local, cacheSeenSha, cacheSeenVerifiedId, cachePublishLock, decoder, out writeFailed);
             }
 
             // Phase 1: Read and register ALL existing local cached files first (no recovery writes yet),
@@ -483,12 +528,29 @@ namespace MonsterPathPredictor.ReplayCertifier
             // cached files, with full semantic evaluation inside the CDN fallback loop and post-registration cache dedup.
             async ValueTask DownloadOrRecoverPhaseAsync((string Id, string SavePath, CertificationSummary CorruptLocal) item, CancellationToken ct)
             {
-                var (bytes, eval, receivedCorruptRemote) = await DownloadAndEvalAsync(item.Id, ct);
-                CertificationSummary finalLocal = SelectRecoveryOutcome(
-                    item.Id, item.CorruptLocal, bytes, eval, receivedCorruptRemote, out bool shouldPublish);
-                if (shouldPublish)
+                CertificationSummary finalLocal;
+                if (offline)
                 {
-                    PublishCacheIfUnique(item.SavePath, bytes, finalLocal);
+                    finalLocal = item.CorruptLocal ?? new CertificationSummary
+                    {
+                        ReplaysAttempted = 1,
+                        RequestedReplayId = item.Id,
+                        DownloadFailed = 1
+                    };
+                }
+                else
+                {
+                    var (bytes, eval, receivedCorruptRemote) = await DownloadAndEvalAsync(item.Id, ct);
+                    finalLocal = SelectRecoveryOutcome(
+                        item.Id, item.CorruptLocal, bytes, eval, receivedCorruptRemote, out bool shouldPublish);
+                    if (shouldPublish)
+                    {
+                        PublishCacheIfUnique(item.SavePath, bytes, finalLocal, out bool writeFailed);
+                        if (saveCache && writeFailed)
+                        {
+                            finalLocal.CacheWriteFailedReplays = 1;
+                        }
+                    }
                 }
 
                 perReplay.Add(finalLocal);
@@ -827,7 +889,9 @@ namespace MonsterPathPredictor.ReplayCertifier
             if (items == null) return total;
 
             var seenSha = new HashSet<string>(StringComparer.Ordinal);
+            var seenCanonicalSha = new HashSet<string>(StringComparer.Ordinal);
             var seenVerifiedId = new HashSet<string>(StringComparer.Ordinal);
+            var seenLegacyId = new HashSet<string>(StringComparer.Ordinal);
 
             var ordered = items
                 .Select((item, idx) => (item, idx))
@@ -836,7 +900,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 .ToList();
 
             // Pass 1: Process all verified PVE & SkippedNonPve items first to establish canonical
-            // SHA-256 and 1016.ReplayId identity sets independent of requested replay ID sort order.
+            // SHA-256, canonical state-stream SHA-256, 1016.ReplayId, and legacy match identity sets
+            // independent of requested replay ID sort order or ignored post-finish trailer bytes.
             var remaining = new List<CertificationSummary>();
             foreach (var (item, _) in ordered)
             {
@@ -844,8 +909,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (item.ReplaysVerified > 0 || item.SkippedNonPve > 0)
                 {
                     bool dupSha = !string.IsNullOrEmpty(item.ContentSha256) && !seenSha.Add(item.ContentSha256);
+                    bool dupCanonical = !string.IsNullOrEmpty(item.CanonicalStreamSha256) && !seenCanonicalSha.Add(item.CanonicalStreamSha256);
                     bool dupId = !string.IsNullOrEmpty(item.VerifiedReplayId) && !seenVerifiedId.Add(item.VerifiedReplayId);
-                    if (dupSha || dupId)
+                    bool dupLegacy = !string.IsNullOrEmpty(item.LegacyMatchIdentity) && !seenLegacyId.Add(item.LegacyMatchIdentity);
+                    if (dupSha || dupCanonical || dupId || dupLegacy)
                     {
                         total.MergeFrom(new CertificationSummary
                         {
@@ -864,16 +931,18 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
 
             // Pass 2: Merge remaining items (corrupt, download failed, missing map, parse error).
-            // If a corrupt/ID-mismatch item carries the exact SHA-256 or verified ReplayId of an already
-            // verified/non-PVE replay, preserve its TruncatedOrCorrupt defect AND record DuplicateReplays=1
-            // so the duplicate request cannot dilute DownloadFailRatio's unique denominator.
+            // If a corrupt/ID-mismatch item carries the exact SHA-256, canonical state hash, verified ReplayId,
+            // or legacy match identity of an already verified/non-PVE replay, preserve its TruncatedOrCorrupt
+            // defect AND record DuplicateReplays=1 so it cannot dilute DownloadFailRatio's unique denominator.
             for (int i = 0; i < remaining.Count; i++)
             {
                 var item = remaining[i];
                 bool matchesVerifiedIdentity =
                     item.TruncatedOrCorrupt > 0 &&
                     ((!string.IsNullOrEmpty(item.ContentSha256) && seenSha.Contains(item.ContentSha256)) ||
-                     (!string.IsNullOrEmpty(item.VerifiedReplayId) && seenVerifiedId.Contains(item.VerifiedReplayId)));
+                     (!string.IsNullOrEmpty(item.CanonicalStreamSha256) && seenCanonicalSha.Contains(item.CanonicalStreamSha256)) ||
+                     (!string.IsNullOrEmpty(item.VerifiedReplayId) && seenVerifiedId.Contains(item.VerifiedReplayId)) ||
+                     (!string.IsNullOrEmpty(item.LegacyMatchIdentity) && seenLegacyId.Contains(item.LegacyMatchIdentity)));
 
                 if (matchesVerifiedIdentity && item.DuplicateReplays == 0)
                 {
@@ -884,7 +953,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                         DuplicateReplays = 1,
                         MissingPredictions = item.MissingPredictions,
                         OutOfSupportPredictions = item.OutOfSupportPredictions,
-                        IllegalMoveEdges = item.IllegalMoveEdges
+                        IllegalMoveEdges = item.IllegalMoveEdges,
+                        UnresolvedActorForks = item.UnresolvedActorForks
                     });
                 }
                 else
@@ -941,7 +1011,15 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
         }
 
-        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, Dictionary<string, (long Length, long LastWriteTicks)>> _publishDiskScanCache = new();
+        private sealed class PublishDiskInventoryState
+        {
+            public bool HasScanned;
+            public long LastLockGen = -1;
+            public long LastRootWriteTicks = -1;
+            public readonly Dictionary<string, (long Length, long LastWriteTicks)> FileSigs = new(StringComparer.Ordinal);
+        }
+
+        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, PublishDiskInventoryState> _publishDiskScanCache = new();
 
         public static bool TryPublishCacheIfUnique(
             string savePath,
@@ -954,23 +1032,70 @@ namespace MonsterPathPredictor.ReplayCertifier
             object publishLock,
             IProtocolDecoder decoder = null)
         {
+            return TryPublishCacheIfUnique(savePath, cacheRootDir, saveCache, bytes, local, cacheSeenSha, cacheSeenVerifiedId, publishLock, decoder, out _);
+        }
+
+        public static bool TryPublishCacheIfUnique(
+            string savePath,
+            string cacheRootDir,
+            bool saveCache,
+            byte[] bytes,
+            CertificationSummary local,
+            ConcurrentDictionary<string, byte> cacheSeenSha,
+            ConcurrentDictionary<string, byte> cacheSeenVerifiedId,
+            object publishLock,
+            IProtocolDecoder decoder,
+            out bool writeFailed)
+        {
+            writeFailed = false;
             if (!IsCacheableAndClean(local)) return false;
-            if (saveCache && string.IsNullOrWhiteSpace(savePath)) return false;
+            if (saveCache && string.IsNullOrWhiteSpace(savePath))
+            {
+                writeFailed = true;
+                return false;
+            }
 
             lock (publishLock)
             {
                 FileStream crossProcLock = null;
                 try
                 {
+                    PublishDiskInventoryState invState = null;
+                    string canonRoot = null;
                     if (saveCache && !string.IsNullOrWhiteSpace(cacheRootDir))
                     {
                         if (!IsCacheTargetInsideCacheRoot(savePath, cacheRootDir))
+                        {
+                            writeFailed = true;
                             return false;
+                        }
                         crossProcLock = SafeCacheWriter.AcquireCacheRootLock(cacheRootDir);
                         if (crossProcLock == null)
+                        {
+                            writeFailed = true;
                             return false;
+                        }
 
-                        RefreshDiskCacheIdentityLocked(cacheRootDir, savePath, decoder, cacheSeenSha, cacheSeenVerifiedId, publishLock);
+                        invState = _publishDiskScanCache.GetOrCreateValue(publishLock);
+                        canonRoot = ReportWriter.ResolveCanonicalPath(cacheRootDir);
+                        long diskGen = SafeCacheWriter.ReadLockGeneration(crossProcLock);
+                        long curRootTicks = (!string.IsNullOrEmpty(canonRoot) && Directory.Exists(canonRoot))
+                            ? Directory.GetLastWriteTimeUtc(canonRoot).Ticks
+                            : -1;
+
+                        // Opt #3: Skip O(n) full-directory scan when our generation counter inside the
+                        // cross-process lock AND root directory timestamp confirm zero external writers!
+                        bool needsScan = !invState.HasScanned ||
+                                         diskGen < 0 ||
+                                         diskGen != invState.LastLockGen ||
+                                         curRootTicks != invState.LastRootWriteTicks;
+                        if (needsScan)
+                        {
+                            RefreshDiskCacheIdentityLocked(cacheRootDir, savePath, decoder, cacheSeenSha, cacheSeenVerifiedId, invState);
+                            invState.HasScanned = true;
+                            invState.LastLockGen = diskGen;
+                            invState.LastRootWriteTicks = curRootTicks;
+                        }
                     }
 
                     bool alreadySeen =
@@ -983,11 +1108,19 @@ namespace MonsterPathPredictor.ReplayCertifier
                         // Commit dedup identity ONLY after pinned-directory atomic write succeeds inside cacheRootDir;
                         // if publishing fails, release identity so another valid target with the same replay can publish.
                         if (!TryWriteCacheAtomic(savePath, bytes, cacheRootDir))
-                            return false;
-
-                        if (!string.IsNullOrWhiteSpace(cacheRootDir))
                         {
-                            RecordPublishedFileScanStateLocked(publishLock, savePath);
+                            writeFailed = true;
+                            return false;
+                        }
+
+                        if (invState != null)
+                        {
+                            RecordPublishedFileScanStateLocked(invState, savePath);
+                            long nextGen = SafeCacheWriter.IncrementLockGeneration(crossProcLock);
+                            invState.LastLockGen = nextGen;
+                            invState.LastRootWriteTicks = (!string.IsNullOrEmpty(canonRoot) && Directory.Exists(canonRoot))
+                                ? Directory.GetLastWriteTimeUtc(canonRoot).Ticks
+                                : -1;
                         }
                     }
 
@@ -997,6 +1130,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 catch (Exception ex)
                 {
+                    writeFailed = true;
                     Console.Error.WriteLine($"WARN: Cache publish aborted for {savePath}: {ex.Message}");
                     return false;
                 }
@@ -1007,7 +1141,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
         }
 
-        private static void RecordPublishedFileScanStateLocked(object publishLock, string savePath)
+        private static void RecordPublishedFileScanStateLocked(PublishDiskInventoryState invState, string savePath)
         {
             try
             {
@@ -1015,8 +1149,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (string.IsNullOrEmpty(canon)) return;
                 var fi = new FileInfo(canon);
                 if (!fi.Exists) return;
-                var scanState = _publishDiskScanCache.GetOrCreateValue(publishLock);
-                scanState[canon] = (fi.Length, fi.LastWriteTimeUtc.Ticks);
+                invState.FileSigs[canon] = (fi.Length, fi.LastWriteTimeUtc.Ticks);
             }
             catch { }
         }
@@ -1027,10 +1160,10 @@ namespace MonsterPathPredictor.ReplayCertifier
             IProtocolDecoder decoder,
             ConcurrentDictionary<string, byte> cacheSeenSha,
             ConcurrentDictionary<string, byte> cacheSeenVerifiedId,
-            object publishLock)
+            PublishDiskInventoryState invState)
         {
             if (string.IsNullOrWhiteSpace(cacheRootDir) || !Directory.Exists(cacheRootDir)) return;
-            var scanState = _publishDiskScanCache.GetOrCreateValue(publishLock);
+            var scanState = invState.FileSigs;
             string canonCurrent = !string.IsNullOrWhiteSpace(currentSavePath) ? ReportWriter.ResolveCanonicalPath(currentSavePath) : null;
 
             var diskIds = DiscoverCachedReplayIds(cacheRootDir);

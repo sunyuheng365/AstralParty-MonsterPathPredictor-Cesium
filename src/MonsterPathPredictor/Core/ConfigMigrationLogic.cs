@@ -55,8 +55,9 @@ namespace MonsterPathPredictor.Core
 
         /// <summary>
         /// Overload that distinguishes an absent legacy <c>configVersion</c> from a present,
-        /// malformed/unreadable value (e.g. <c>"oops"</c>). Present but unreadable versions
-        /// never trigger destructive legacy default rewrites.
+        /// malformed/unreadable or out-of-range value (e.g. <c>"oops"</c>, <c>1.00000000000000001</c>,
+        /// <c>0</c>, or <c>-1</c>). Only absent legacy versions or explicit legacy versions <c>1</c>/<c>2</c>
+        /// trigger legacy default migrations.
         /// </summary>
         public static MigrationPlan PlanMigration(
             bool hasAnyKnownKey,
@@ -68,7 +69,7 @@ namespace MonsterPathPredictor.Core
             string normalizedClearKey,
             Func<string, string> normalizeHotkeyOrNull)
         {
-            if (hasVersionKey && !hasValidVersion)
+            if (hasVersionKey && (!hasValidVersion || existingVersion < 1))
             {
                 return new MigrationPlan(false, false, null, existingVersion);
             }
@@ -149,6 +150,273 @@ namespace MonsterPathPredictor.Core
             {
                 effectivePicker = registeredPickerDefault;
             }
+        }
+
+        /// <summary>
+        /// Strict full-input RFC 8259 JSON object validator that rejects trailing tokens
+        /// (such as torn writes like <c>{"a":1} {"fontSize":30</c>) and inspects the exact raw
+        /// top-level <c>configVersion</c> token so fractional literals like <c>1.00000000000000001</c>
+        /// are never silently rounded to integer <c>1</c>.
+        /// </summary>
+        public static bool ValidateStrictJsonObject(
+            string text,
+            out bool hasConfigVersionKey,
+            out bool configVersionIsValidInt,
+            out int configVersionValue)
+        {
+            hasConfigVersionKey = false;
+            configVersionIsValidInt = false;
+            configVersionValue = 0;
+            if (string.IsNullOrEmpty(text)) return false;
+
+            int pos = 0;
+            if (text[0] == '\uFEFF') pos = 1;
+            SkipWs(text, ref pos);
+            if (pos >= text.Length || text[pos] != '{') return false;
+
+            if (!ParseObject(text, ref pos, isTopLevel: true, depth: 0,
+                ref hasConfigVersionKey, ref configVersionIsValidInt, ref configVersionValue))
+            {
+                return false;
+            }
+
+            SkipWs(text, ref pos);
+            return pos == text.Length;
+        }
+
+        private static void SkipWs(string s, ref int pos)
+        {
+            while (pos < s.Length)
+            {
+                char c = s[pos];
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') pos++;
+                else break;
+            }
+        }
+
+        private static bool ParseObject(
+            string s,
+            ref int pos,
+            bool isTopLevel,
+            int depth,
+            ref bool hasConfigVersionKey,
+            ref bool configVersionIsValidInt,
+            ref int configVersionValue)
+        {
+            if (depth > 64 || pos >= s.Length || s[pos] != '{') return false;
+            pos++;
+            SkipWs(s, ref pos);
+            if (pos < s.Length && s[pos] == '}') { pos++; return true; }
+
+            while (pos < s.Length)
+            {
+                if (!ParseString(s, ref pos, out string key)) return false;
+                SkipWs(s, ref pos);
+                if (pos >= s.Length || s[pos] != ':') return false;
+                pos++;
+                SkipWs(s, ref pos);
+
+                int valStart = pos;
+                bool isVerKey = isTopLevel && string.Equals(key, "configVersion", StringComparison.Ordinal);
+                if (!ParseValue(s, ref pos, depth + 1, out bool wasString, out string strVal)) return false;
+                int valEnd = pos;
+
+                if (isVerKey)
+                {
+                    hasConfigVersionKey = true;
+                    configVersionIsValidInt = false;
+                    configVersionValue = 0;
+                    if (wasString)
+                    {
+                        if (TryParseStrictIntegerToken(strVal, out int parsedStrInt))
+                        {
+                            configVersionIsValidInt = true;
+                            configVersionValue = parsedStrInt;
+                        }
+                    }
+                    else
+                    {
+                        string rawToken = s.Substring(valStart, valEnd - valStart);
+                        if (TryParseStrictIntegerToken(rawToken, out int parsedNumInt))
+                        {
+                            configVersionIsValidInt = true;
+                            configVersionValue = parsedNumInt;
+                        }
+                    }
+                }
+
+                SkipWs(s, ref pos);
+                if (pos >= s.Length) return false;
+                if (s[pos] == '}') { pos++; return true; }
+                if (s[pos] != ',') return false;
+                pos++;
+                SkipWs(s, ref pos);
+            }
+            return false;
+        }
+
+        private static bool TryParseStrictIntegerToken(string token, out int value)
+        {
+            value = 0;
+            if (string.IsNullOrEmpty(token)) return false;
+            int i = 0;
+            if (token[0] == '-')
+            {
+                if (token.Length == 1) return false;
+                i = 1;
+            }
+            for (; i < token.Length; i++)
+            {
+                char c = token[i];
+                if (c < '0' || c > '9') return false;
+            }
+            return int.TryParse(token, System.Globalization.NumberStyles.AllowLeadingSign,
+                System.Globalization.CultureInfo.InvariantCulture, out value);
+        }
+
+        private static bool ParseValue(string s, ref int pos, int depth, out bool wasString, out string strVal)
+        {
+            wasString = false;
+            strVal = null;
+            if (depth > 64 || pos >= s.Length) return false;
+            char c = s[pos];
+            if (c == '"')
+            {
+                wasString = true;
+                return ParseString(s, ref pos, out strVal);
+            }
+            if (c == '{')
+            {
+                bool d1 = false, d2 = false; int d3 = 0;
+                return ParseObject(s, ref pos, isTopLevel: false, depth, ref d1, ref d2, ref d3);
+            }
+            if (c == '[') return ParseArray(s, ref pos, depth);
+            if (c == 't') return MatchLiteral(s, ref pos, "true");
+            if (c == 'f') return MatchLiteral(s, ref pos, "false");
+            if (c == 'n') return MatchLiteral(s, ref pos, "null");
+            if (c == '-' || (c >= '0' && c <= '9')) return ParseNumber(s, ref pos);
+            return false;
+        }
+
+        private static bool ParseArray(string s, ref int pos, int depth)
+        {
+            if (depth > 64 || pos >= s.Length || s[pos] != '[') return false;
+            pos++;
+            SkipWs(s, ref pos);
+            if (pos < s.Length && s[pos] == ']') { pos++; return true; }
+
+            while (pos < s.Length)
+            {
+                if (!ParseValue(s, ref pos, depth + 1, out _, out _)) return false;
+                SkipWs(s, ref pos);
+                if (pos >= s.Length) return false;
+                if (s[pos] == ']') { pos++; return true; }
+                if (s[pos] != ',') return false;
+                pos++;
+                SkipWs(s, ref pos);
+            }
+            return false;
+        }
+
+        private static bool ParseString(string s, ref int pos, out string value)
+        {
+            value = null;
+            if (pos >= s.Length || s[pos] != '"') return false;
+            pos++;
+            int start = pos;
+            System.Text.StringBuilder sb = null;
+            while (pos < s.Length)
+            {
+                char c = s[pos++];
+                if (c == '"')
+                {
+                    value = sb != null ? sb.ToString() : s.Substring(start, pos - 1 - start);
+                    return true;
+                }
+                if (c < 0x20) return false;
+                if (c == '\\')
+                {
+                    if (sb == null) sb = new System.Text.StringBuilder(s, start, pos - 1 - start, 32);
+                    if (pos >= s.Length) return false;
+                    char esc = s[pos++];
+                    switch (esc)
+                    {
+                        case '"': sb.Append('"'); break;
+                        case '\\': sb.Append('\\'); break;
+                        case '/': sb.Append('/'); break;
+                        case 'b': sb.Append('\b'); break;
+                        case 'f': sb.Append('\f'); break;
+                        case 'n': sb.Append('\n'); break;
+                        case 'r': sb.Append('\r'); break;
+                        case 't': sb.Append('\t'); break;
+                        case 'u':
+                            if (pos + 4 > s.Length) return false;
+                            int code = 0;
+                            for (int h = 0; h < 4; h++)
+                            {
+                                char hc = s[pos++];
+                                int d = (hc >= '0' && hc <= '9') ? (hc - '0')
+                                    : (hc >= 'a' && hc <= 'f') ? (hc - 'a' + 10)
+                                    : (hc >= 'A' && hc <= 'F') ? (hc - 'A' + 10)
+                                    : -1;
+                                if (d < 0) return false;
+                                code = (code << 4) | d;
+                            }
+                            sb.Append((char)code);
+                            break;
+                        default:
+                            return false;
+                    }
+                }
+                else if (sb != null)
+                {
+                    sb.Append(c);
+                }
+            }
+            return false;
+        }
+
+        private static bool ParseNumber(string s, ref int pos)
+        {
+            if (pos < s.Length && s[pos] == '-') pos++;
+            if (pos >= s.Length) return false;
+            if (s[pos] == '0')
+            {
+                pos++;
+            }
+            else if (s[pos] >= '1' && s[pos] <= '9')
+            {
+                while (pos < s.Length && s[pos] >= '0' && s[pos] <= '9') pos++;
+            }
+            else
+            {
+                return false;
+            }
+            if (pos < s.Length && s[pos] == '.')
+            {
+                pos++;
+                if (pos >= s.Length || s[pos] < '0' || s[pos] > '9') return false;
+                while (pos < s.Length && s[pos] >= '0' && s[pos] <= '9') pos++;
+            }
+            if (pos < s.Length && (s[pos] == 'e' || s[pos] == 'E'))
+            {
+                pos++;
+                if (pos < s.Length && (s[pos] == '+' || s[pos] == '-')) pos++;
+                if (pos >= s.Length || s[pos] < '0' || s[pos] > '9') return false;
+                while (pos < s.Length && s[pos] >= '0' && s[pos] <= '9') pos++;
+            }
+            return true;
+        }
+
+        private static bool MatchLiteral(string s, ref int pos, string literal)
+        {
+            if (pos + literal.Length > s.Length) return false;
+            for (int i = 0; i < literal.Length; i++)
+            {
+                if (s[pos + i] != literal[i]) return false;
+            }
+            pos += literal.Length;
+            return true;
         }
     }
 
@@ -280,7 +548,12 @@ namespace MonsterPathPredictor.Core
         void Set(string key, float value);
         void Set(string key, string value);
         ConfigReloadStatus ReloadIfChanged();
-        bool TrySaveIfRevisionMatches(long expectedRevision, bool onlyIfDirty, out bool revisionConflict, out bool reloadFailed);
+        bool TrySaveIfRevisionMatches(
+            long expectedRevision,
+            bool onlyIfDirty,
+            out bool revisionConflict,
+            out bool reloadFailed,
+            out bool externalReloadedAfterSave);
     }
 
     /// <summary>
@@ -405,11 +678,16 @@ namespace MonsterPathPredictor.Core
                         expectedRev,
                         onlyIfDirty: !_pendingMigrationSave,
                         out bool conflict,
-                        out bool commitReloadFailed);
+                        out bool commitReloadFailed,
+                        out bool externalReloadedAfterSave);
                     if (ok)
                     {
                         _pendingMigrationSave = false;
                         saveOk = true;
+                        if (externalReloadedAfterSave)
+                        {
+                            settings = ReadSettingsOnly(store, normalizeHotkeyOrNull);
+                        }
                         return settings;
                     }
 
@@ -494,11 +772,20 @@ namespace MonsterPathPredictor.Core
 
                     if (!dirty && !_pendingMigrationSave) return true;
 
-                    bool ok = store.TrySaveIfRevisionMatches(expectedRev, onlyIfDirty: false, out bool conflict, out bool commitReloadFailed);
+                    bool ok = store.TrySaveIfRevisionMatches(
+                        expectedRev,
+                        onlyIfDirty: false,
+                        out bool conflict,
+                        out bool commitReloadFailed,
+                        out bool externalReloadedAfterSave);
                     if (ok)
                     {
                         _pendingMigrationSave = false;
                         patch?.Clear();
+                        if (externalReloadedAfterSave)
+                        {
+                            mergedFromDisk = ReadSettingsOnly(store, normalizeHotkeyOrNull);
+                        }
                         return true;
                     }
                     if (commitReloadFailed)

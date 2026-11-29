@@ -113,7 +113,11 @@ namespace MonsterPathPredictor.ReplayCertifier
         public long MissingPredictions;
         public long OutOfSupportPredictions;
         public long IllegalMoveEdges;
+        public long UnresolvedActorForks;
+        public int LegacyIdentityExcludedReplays;
+        public int CacheWriteFailedReplays;
         public List<string> IllegalMoveEdgeSamples = new();
+        public List<string> UnresolvedActorForkSamples = new();
 
         public void RecordIllegalMoveEdge(string sample, int maxSamples = 25)
         {
@@ -124,10 +128,21 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
         }
 
+        public void RecordUnresolvedActorFork(string sample, int maxSamples = 25)
+        {
+            UnresolvedActorForks++;
+            if (!string.IsNullOrEmpty(sample) && UnresolvedActorForkSamples.Count < maxSamples)
+            {
+                UnresolvedActorForkSamples.Add(sample);
+            }
+        }
+
         // Per-replay identity metadata (set on single-replay evaluation for duplicate/spoof detection; not merged).
         public string RequestedReplayId;
         public string VerifiedReplayId;
+        public string LegacyMatchIdentity;
         public string ContentSha256;
+        public string CanonicalStreamSha256;
 
         public Dictionary<string, BucketStats> Buckets = new()
         {
@@ -155,10 +170,18 @@ namespace MonsterPathPredictor.ReplayCertifier
             MissingPredictions += other.MissingPredictions;
             OutOfSupportPredictions += other.OutOfSupportPredictions;
             IllegalMoveEdges += other.IllegalMoveEdges;
+            UnresolvedActorForks += other.UnresolvedActorForks;
+            LegacyIdentityExcludedReplays += other.LegacyIdentityExcludedReplays;
+            CacheWriteFailedReplays += other.CacheWriteFailedReplays;
             foreach (var sample in other.IllegalMoveEdgeSamples)
             {
                 if (IllegalMoveEdgeSamples.Count >= 25) break;
                 IllegalMoveEdgeSamples.Add(sample);
+            }
+            foreach (var sample in other.UnresolvedActorForkSamples)
+            {
+                if (UnresolvedActorForkSamples.Count >= 25) break;
+                UnresolvedActorForkSamples.Add(sample);
             }
             FrontAudit.MergeFrom(other.FrontAudit);
 

@@ -117,16 +117,18 @@ namespace MonsterPathPredictor.Runtime
             _prevBtn = CreateGhostButton("◀", 28f, 22f, null, fontSize: 11);
             _prevBtn.onTouchBegin.Add(ctx =>
             {
+                // Ignore presses on an outgoing tab's still-rendered pager while another touch defers tab rebuild!
+                if (_contentHostTab != (int)_activeTab) return;
                 int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
                 if (_pagerPressCapturesByTouchId.Count >= 8) _pagerPressCapturesByTouchId.Clear();
-                _pagerPressCapturesByTouchId[tid] = new PagerPressCapture { Tab = _activeTab, Delta = -1 };
+                _pagerPressCapturesByTouchId[tid] = new PagerPressCapture { Tab = (PickerPopupTab)_contentHostTab, Delta = -1 };
             });
             _prevBtn.onClick.Add(ctx =>
             {
                 int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
                 if (!_pagerPressCapturesByTouchId.TryGetValue(tid, out var cap)) return;
                 _pagerPressCapturesByTouchId.Remove(tid);
-                if (cap.Tab != _activeTab || cap.Delta != -1) return;
+                if (_contentHostTab != (int)_activeTab || cap.Tab != _activeTab || cap.Delta != -1) return;
                 StepActivePage(-1);
             });
             _prevBtn.SetXY(Padding, 3f);
@@ -145,16 +147,17 @@ namespace MonsterPathPredictor.Runtime
             _nextBtn = CreateGhostButton("▶", 28f, 22f, null, fontSize: 11);
             _nextBtn.onTouchBegin.Add(ctx =>
             {
+                if (_contentHostTab != (int)_activeTab) return;
                 int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
                 if (_pagerPressCapturesByTouchId.Count >= 8) _pagerPressCapturesByTouchId.Clear();
-                _pagerPressCapturesByTouchId[tid] = new PagerPressCapture { Tab = _activeTab, Delta = 1 };
+                _pagerPressCapturesByTouchId[tid] = new PagerPressCapture { Tab = (PickerPopupTab)_contentHostTab, Delta = 1 };
             });
             _nextBtn.onClick.Add(ctx =>
             {
                 int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
                 if (!_pagerPressCapturesByTouchId.TryGetValue(tid, out var cap)) return;
                 _pagerPressCapturesByTouchId.Remove(tid);
-                if (cap.Tab != _activeTab || cap.Delta != 1) return;
+                if (_contentHostTab != (int)_activeTab || cap.Tab != _activeTab || cap.Delta != 1) return;
                 StepActivePage(1);
             });
             _nextBtn.SetXY(PanelWidth - Padding - 28f, 3f);

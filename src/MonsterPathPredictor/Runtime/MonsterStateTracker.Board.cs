@@ -68,16 +68,22 @@ namespace MonsterPathPredictor.Runtime
                     {
                         _capturedMapIndex = ackedTargetIdx;
                     }
+                    else if (_mapTransitionTargetHistoryByVersion.TryGetValue(ackVer, out int histTargetIdx) && histTargetIdx >= 0)
+                    {
+                        _capturedMapIndex = histTargetIdx;
+                    }
                     else if (coversLatestTransition && _pendingTargetMapIndex >= 0)
                     {
                         _capturedMapIndex = _pendingTargetMapIndex;
                     }
-                    else if (_capturedMapIndex < 0)
+                    else if (_advertisedMapIndex >= 0)
                     {
-                        if (_advertisedMapIndex >= 0)
-                            _capturedMapIndex = _advertisedMapIndex;
-                        else if (liveMapIdx >= 0)
-                            _capturedMapIndex = liveMapIdx;
+                        _capturedMapIndex = _advertisedMapIndex;
+                        _advertisedMapIndex = -1;
+                    }
+                    else if (_capturedMapIndex < 0 && liveMapIdx >= 0)
+                    {
+                        _capturedMapIndex = liveMapIdx;
                     }
 
                     if (_pendingMapTransitionTargetByVersion.Count > 0)
@@ -402,8 +408,15 @@ namespace MonsterPathPredictor.Runtime
                             continue;
                         }
                         if (hp.MapTransitionVersion == targetTransVer &&
-                            TryMigratePlaceAcrossLayoutChange(hp, oldBoard, newBoard, oldValidatedSeq, newLayoutGen, newBoardScanMaxSeq))
+                            hp.MapTransitionVersion > _prevAckedTransitionVersion &&
+                            !IsCanceledMapTransitionVersion(targetTransVer) &&
+                            IsPlaceCompatibleWithBoard(hp, newBoard))
                         {
+                            hp.LayoutGeneration = newLayoutGen;
+                            hp.DuringPendingTransition = false;
+                            hp.ObservedIncompatibleWithPreviousBoard = false;
+                            hp.LastCheckedBoardRevision = Volatile.Read(ref _boardScanRevision);
+                            hp.ValidatedForCurrentLayout = newBoardScanMaxSeq > 0 && hp.PlaceSeq <= newBoardScanMaxSeq;
                             InsertPendingPlaceOrdered(hp);
                         }
                     }

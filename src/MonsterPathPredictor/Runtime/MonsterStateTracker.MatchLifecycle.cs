@@ -75,6 +75,7 @@ namespace MonsterPathPredictor.Runtime
             _eventCrimeOrderSeqByUnit.Clear();
             _eventNotSelectOrderSeqByUnit.Clear();
             _preRetiredFlushedBundlesBuf.Clear();
+            _preRetiredConsumedTilesBuf.Clear();
             _unitBuffLedgers.Clear();
             _latestLogicalLandByUnit.Clear();
             _pendingLogicalRelocByUnit.Clear();
@@ -82,6 +83,11 @@ namespace MonsterPathPredictor.Runtime
             _lastWalkSeqByUnit.Clear();
             _lastWalkEventSecByUnit.Clear();
             _lastHeroVisualLandForArrival.Clear();
+            _heroVisualConfirmedOnCurrentLayout.Clear();
+            _heroConfirmedOnCurrentLayout.Clear();
+            _lastHeroProtoNodeId.Clear();
+            _preLayoutHeroProtoNodeId.Clear();
+            _retiredZeroHpWardenIds.Clear();
             _skillMoveBundles.RemoveWhere(b => resetSeq <= 0 || b.BundleSeq <= resetSeq);
             lock (_eventOrderLock)
             {
@@ -115,6 +121,8 @@ namespace MonsterPathPredictor.Runtime
                 m.PendingExpectedVisualFromLandId = -1;
                 m.FacingOccurrenceEpoch++;
                 m.ArrowLoad.Reset();
+                m.ZeroHpSuspendedSinceSec = -1.0;
+                m.SawZeroLiveHpDuringSuspension = false;
             }
             // Rebaseline hero cached attributes & fallbacks so pre-reconnect values never override the replacement roster.
             foreach (var hc in _confirmedHeroFields.Values)
@@ -363,8 +371,24 @@ namespace MonsterPathPredictor.Runtime
             int ownedNewRolls = 0;
             if (hasCurrentActor && _pendingDiceByOwner.TryGetValue(curActorId, out var bufferedSeqs) && bufferedSeqs.Count > 0)
             {
-                ownedRollSeqs = bufferedSeqs;
-                ownedNewRolls = bufferedSeqs.Count;
+                for (int bi = bufferedSeqs.Count - 1; bi >= 0; bi--)
+                {
+                    var d = bufferedSeqs[bi];
+                    if ((d.EventSeq > 0 && _incarnationGate.IsSupersededByClosure(curActorId, d.EventSeq)) ||
+                        (_lastFullSnapshotResetSeq > 0 && d.EventSeq > 0 && d.EventSeq <= _lastFullSnapshotResetSeq))
+                    {
+                        bufferedSeqs.RemoveAt(bi);
+                    }
+                }
+                if (bufferedSeqs.Count > 0)
+                {
+                    ownedRollSeqs = bufferedSeqs;
+                    ownedNewRolls = bufferedSeqs.Count;
+                }
+                else
+                {
+                    _pendingDiceByOwner.Remove(curActorId);
+                }
             }
 
             bool isEarlierPriority = hasCurrentActor && IsEarlierMonsterPriority(curActorId, prevRawActorId);
@@ -488,13 +512,14 @@ namespace MonsterPathPredictor.Runtime
         }
 
 
-        private void ClearUnitIncarnationState(long unitId, bool preserveRetiredSpawnFingerprint = false)
+        private void ClearUnitIncarnationState(long unitId, bool preserveRetiredSpawnFingerprint = false, long retirementCutoffSeq = -1)
         {
             if (unitId <= 0) return;
             _pendingPlaceByMonster.Remove(unitId);
             _pendingPursuitByMonster.Remove(unitId);
             _pendingCombatByMonster.Remove(unitId);
             _pendingStealByMonster.Remove(unitId);
+            _pendingDiceByOwner.Remove(unitId);
             _unitBuffLedgers.Remove(unitId);
             _eventHpByUnit.Remove(unitId);
             _eventMaxHpByUnit.Remove(unitId);
@@ -541,7 +566,7 @@ namespace MonsterPathPredictor.Runtime
                 _lastExplicitSpawnByUnit.Remove(unitId);
             }
             _skillMoveBundles.ClearForMover(unitId);
-            RemoveSkillMoveWatchesForMover(unitId);
+            RemoveSkillMoveWatchesForMover(unitId, retirementCutoffSeq > 0 ? retirementCutoffSeq : long.MaxValue);
             if (_knownPlayerIds.Contains(unitId))
             {
                 if (_confirmedHeroFields.TryGetValue(unitId, out var hc))
@@ -557,7 +582,7 @@ namespace MonsterPathPredictor.Runtime
 
         private void RetireMonster(long monsterId, double nowSec, bool preserveReconnectBaselineForSpawn = false, long retirementCutoffSeq = -1)
         {
-            ClearUnitIncarnationState(monsterId, preserveRetiredSpawnFingerprint: !preserveReconnectBaselineForSpawn);
+            ClearUnitIncarnationState(monsterId, preserveRetiredSpawnFingerprint: !preserveReconnectBaselineForSpawn, retirementCutoffSeq: retirementCutoffSeq);
             _memories.Remove(monsterId);
             _rosterAliveMonsterIds.Remove(monsterId);
             _confirmedHeroFields.Remove(monsterId);
@@ -626,8 +651,8 @@ namespace MonsterPathPredictor.Runtime
                 _capturedMapIndex = -1;
                 _pendingTargetMapIndex = -1;
                 _pendingMapTransitionTargetByVersion.Clear();
+                _mapTransitionTargetHistoryByVersion.Clear();
                 _canceledMapTransitionVersions.Clear();
-                _activeSkillMoveWatches.Clear();
             }
             _nextRelocSubIndex = 0;
             _syncDirtyTracker.Clear();
@@ -674,7 +699,9 @@ namespace MonsterPathPredictor.Runtime
             _eventNotSelectOrderSeqByUnit.Clear();
             _deferredBatchBuf.Clear();
             _preRetiredFlushedBundlesBuf.Clear();
-            _closedUnitMaxSeqThisDrain.Clear();
+            _preRetiredConsumedTilesBuf.Clear();
+            _snapshottedConsumedTilesBuf.Clear();
+            _closedUnitCutoffsThisDrain.Clear();
             _latestLogicalLandByUnit.Clear();
             _lastWalkEventSecByUnit.Clear();
             _freshSpawnedMonsterIds.Clear();
@@ -740,7 +767,8 @@ namespace MonsterPathPredictor.Runtime
                     pl.ObservedIncompatibleWithPreviousBoard = false;
                     pl.LastCheckedBoardRevision = 0;
                     if (pl.PlaceSeq < minAdoptedPlaceSeq) minAdoptedPlaceSeq = pl.PlaceSeq;
-                    if (_placeQueue.Count < MaxQueuedEvents) _placeQueue.Enqueue(pl);
+                    if (_placeQueue.Count >= MaxQueuedEvents) _placeQueue.Dequeue();
+                    _placeQueue.Enqueue(pl);
                 }
             }
             Interlocked.Increment(ref _boardScanRevision);
@@ -750,6 +778,18 @@ namespace MonsterPathPredictor.Runtime
             // through presence-first drains!
             lock (_eventOrderLock)
             {
+                for (int i = _activeSkillMoveWatches.Count - 1; i >= 0; i--)
+                {
+                    var w = _activeSkillMoveWatches[i];
+                    if (w != null && IsIncomingMatchRecord(w.MatchRoomId, w.MatchStartTime, w.MatchGeneration))
+                    {
+                        w.MatchGeneration = newMatchGen;
+                    }
+                    else
+                    {
+                        _activeSkillMoveWatches.RemoveAt(i);
+                    }
+                }
                 var keptPresence = new List<QueuedPresenceEvent>(_parkedOtherMatchPresence.Count + _presenceEventQueue.Count);
                 for (int i = 0; i < _parkedOtherMatchPresence.Count; i++)
                 {
@@ -784,7 +824,8 @@ namespace MonsterPathPredictor.Runtime
                     if (IsIncomingMatchRecord(pt.MatchRoomId, pt.MatchStartTime, pt.MatchGeneration))
                     {
                         pt.MatchGeneration = newMatchGen;
-                        if (_protocolTurnQueue.Count < MaxQueuedEvents) _protocolTurnQueue.Enqueue(pt);
+                        if (_protocolTurnQueue.Count >= MaxQueuedEvents) _protocolTurnQueue.Dequeue();
+                        _protocolTurnQueue.Enqueue(pt);
                     }
                 }
 
@@ -800,7 +841,8 @@ namespace MonsterPathPredictor.Runtime
                         rel.MatchGeneration = newMatchGen;
                         rel.LayoutGeneration = newLayoutGen;
                         rel.NeedsLayoutValidation = true;
-                        if (_relocationQueue.Count < MaxQueuedEvents) _relocationQueue.Enqueue(rel);
+                        if (_relocationQueue.Count >= MaxQueuedEvents) _relocationQueue.Dequeue();
+                        _relocationQueue.Enqueue(rel);
                     }
                 }
 
@@ -814,7 +856,8 @@ namespace MonsterPathPredictor.Runtime
                     if (IsIncomingMatchRecord(la.MatchRoomId, la.MatchStartTime, la.MatchGeneration))
                     {
                         la.MatchGeneration = newMatchGen;
-                        if (_liveAttrQueue.Count < MaxQueuedEvents) _liveAttrQueue.Enqueue(la);
+                        if (_liveAttrQueue.Count >= MaxQueuedEvents) _liveAttrQueue.Dequeue();
+                        _liveAttrQueue.Enqueue(la);
                     }
                 }
 
@@ -829,7 +872,8 @@ namespace MonsterPathPredictor.Runtime
                     {
                         mv.MatchGeneration = newMatchGen;
                         mv.LayoutGeneration = newLayoutGen;
-                        if (_moveWalkQueue.Count < MaxQueuedEvents) _moveWalkQueue.Enqueue(mv);
+                        if (_moveWalkQueue.Count >= MaxQueuedEvents) _moveWalkQueue.Dequeue();
+                        _moveWalkQueue.Enqueue(mv);
                     }
                 }
 
@@ -844,7 +888,8 @@ namespace MonsterPathPredictor.Runtime
                     {
                         sm.MatchGeneration = newMatchGen;
                         sm.LayoutGeneration = newLayoutGen;
-                        if (_skillMoveQueue.Count < MaxQueuedEvents) _skillMoveQueue.Enqueue(sm);
+                        if (_skillMoveQueue.Count >= MaxQueuedEvents) _skillMoveQueue.Dequeue();
+                        _skillMoveQueue.Enqueue(sm);
                     }
                 }
 
@@ -862,7 +907,9 @@ namespace MonsterPathPredictor.Runtime
                         cq.PublishedActorAtEvent = 0;
                         cq.PublishedTurnSequenceAtEvent = 0;
                         cq.PublishedRoundAtEvent = -1;
-                        if (_combatQueue.Count < MaxQueuedEvents) _combatQueue.Enqueue(cq);
+                        if (cq.BattleId > 0) _battleRegistry.TryRegisterFirstReceipt(cq.BattleId);
+                        if (_combatQueue.Count >= MaxQueuedEvents) _combatQueue.Dequeue();
+                        _combatQueue.Enqueue(cq);
                     }
                 }
 
@@ -880,7 +927,8 @@ namespace MonsterPathPredictor.Runtime
                         tsq.PublishedActorAtEvent = 0;
                         tsq.PublishedTurnSequenceAtEvent = 0;
                         tsq.PublishedRoundAtEvent = -1;
-                        if (_thiefStealQueue.Count < MaxQueuedEvents) _thiefStealQueue.Enqueue(tsq);
+                        if (_thiefStealQueue.Count >= MaxQueuedEvents) _thiefStealQueue.Dequeue();
+                        _thiefStealQueue.Enqueue(tsq);
                     }
                 }
             }

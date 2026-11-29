@@ -1184,6 +1184,10 @@ namespace MonsterPathPredictor.Core
             {
                 _recentlyRemovedRef[unitId] = new WeakReference(pendingOld);
             }
+            else if (_pendingSpawnOldRef.TryGetValue(unitId, out var spawnOld) && spawnOld != null)
+            {
+                _recentlyRemovedRef[unitId] = new WeakReference(spawnOld);
+            }
             _baselines.Remove(unitId);
             _pendingRpcUnitIds.Remove(unitId);
             _pendingInferredReconnectIds.Remove(unitId);
@@ -1319,6 +1323,7 @@ namespace MonsterPathPredictor.Core
                     // Replacement reference for explicit spawn arrived!
                     _pendingSpawnOldRef.Remove(item.UnitId);
                     _baselines[item.UnitId] = item.HeroRef;
+                    swappedThisBatch.Add(item.UnitId);
                     spawnReplacedUnitIdsOut?.Add(item.UnitId);
                     continue;
                 }
@@ -1332,6 +1337,7 @@ namespace MonsterPathPredictor.Core
                     }
                     _pendingRpcOldRef.Remove(item.UnitId);
                     _baselines[item.UnitId] = item.HeroRef;
+                    swappedThisBatch.Add(item.UnitId);
                     snapshotReplacedUnitIdsOut?.Add(item.UnitId);
                     shouldReseedRoundTracker = true;
                     continue;

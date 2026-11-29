@@ -263,92 +263,7 @@ namespace MonsterPathPredictor.Runtime
                     _lastHeroVisualLandForArrival[entry.UnitId] = visLand;
                 }
             }
-            if (_arrivalLethalHpSeqByUnit.Count > 0)
-            {
-                // NEVER call RetireMonster inside foreach (RetireMonster removes from _arrivalLethalHpSeqByUnit,
-                // which throws InvalidOperationException on Unity Mono!). Bind lethal evidence to protocol
-                // incarnation first and attach a concrete Hero ONLY when NOT awaiting replacement!
-                foreach (var kvLethal in _arrivalLethalHpSeqByUnit)
-                {
-                    long lethalId = kvLethal.Key;
-                    long lethalSeq = kvLethal.Value;
-                    if (_presenceLedger.IsMarkedDisappeared(lethalId)) continue;
-                    if (_incarnationGate.IsSupersededByClosure(lethalId, lethalSeq)) continue;
-                    if (!_eventHpByUnit.TryGetValue(lethalId, out int evHp) || evHp > 0) continue;
-
-                    BattlePlayerData lethalPd = null;
-                    CharacterType lethalType = CharacterType.None;
-                    for (int i = 0; i < _rosterEntriesBuf.Count; i++)
-                    {
-                        if (_rosterEntriesBuf[i].UnitId == lethalId)
-                        {
-                            lethalPd = _rosterEntriesBuf[i].Pd;
-                            lethalType = _rosterEntriesBuf[i].CharType;
-                            break;
-                        }
-                    }
-                    bool awaitingRep = _reconnectReconciler.IsAwaitingReplacement(lethalId) ||
-                                       _reconnectReconciler.IsAwaitingPendingSpawnReplacement(lethalId);
-                    object lethalHeroRef = null;
-                    if (!awaitingRep)
-                    {
-                        try { lethalHeroRef = lethalPd != null && lethalPd.player != null ? lethalPd.player.Hero : null; } catch { }
-                    }
-
-                    bool isHeroUnit = lethalType == CharacterType.Hero ||
-                                      (lethalType == CharacterType.None && _knownPlayerIds.Contains(lethalId));
-                    if (isHeroUnit)
-                    {
-                        _confirmedLethalHeroByUnit[lethalId] = new LethalIncarnationRecord
-                        {
-                            EventSeq = lethalSeq,
-                            BoundHeroRef = lethalHeroRef != null ? new WeakReference(lethalHeroRef) : null,
-                            HasBoundHeroRef = lethalHeroRef != null
-                        };
-                        continue;
-                    }
-
-                    bool isMonsterUnit = lethalType == CharacterType.Monster ||
-                                         (lethalType == CharacterType.None && _memories.ContainsKey(lethalId));
-                    if (!isMonsterUnit) continue;
-
-                    if (awaitingRep)
-                    {
-                        // Do NOT bind or retire against the outgoing Hero object: store an unresolved incarnation
-                        // lethal record so it binds strictly once the replacement Hero object is accepted!
-                        _retiredLethalMonsterByUnit[lethalId] = new LethalIncarnationRecord
-                        {
-                            EventSeq = lethalSeq,
-                            BoundHeroRef = null,
-                            HasBoundHeroRef = false
-                        };
-                        continue;
-                    }
-
-                    int dyingHeroId = lethalPd != null ? SafeHeroId(lethalPd) : (_memories.TryGetValue(lethalId, out var lm) ? lm.LastHeroId : 0);
-                    int dyingMaxHp = 0;
-                    if (lethalPd != null) SafeHp(lethalPd, out _, out dyingMaxHp, out _, out _);
-                    if (EvaluateZeroHpWardenRevive(lethalId, lethalPd, dyingHeroId, dyingMaxHp, snapNowSec, allowStartTimer: true))
-                    {
-                        arrivalSuspendedWardenIds.Add(lethalId);
-                    }
-                    else
-                    {
-                        if (dyingHeroId == 1067 || (_memories.TryGetValue(lethalId, out var lm2) && lm2.LastHeroId == 1067))
-                        {
-                            _retiredZeroHpWardenIds.Add(lethalId);
-                        }
-                        _retiredLethalMonsterByUnit[lethalId] = new LethalIncarnationRecord
-                        {
-                            EventSeq = lethalSeq,
-                            BoundHeroRef = lethalHeroRef != null ? new WeakReference(lethalHeroRef) : null,
-                            HasBoundHeroRef = lethalHeroRef != null
-                        };
-                        explicitDeadMonsterIds.Add(lethalId);
-                    }
-                }
-                _arrivalLethalHpSeqByUnit.Clear();
-            }
+            ResolveArrivalLethals(snapNowSec, explicitDeadMonsterIds, arrivalSuspendedWardenIds);
 
             long preProjectionRevision = _appliedStateRevision;
             long hpBaselineObservedSeq = _lastDrainedPresenceSeq;
@@ -534,83 +449,14 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
 
-            // Single name lookup per living monster: carry (Name, IsProvisional, SpawnSeq, NameOrd) into the main loop
-            // and apply simultaneous provisional->authoritative rebinds in strict SpawnSequence order.
-            List<long> newlyDiscoveredIds = null;
-            var snapshotNameLookup = new Dictionary<long, (string Name, bool IsProvisional)>(16);
-            var quarantinedHiddenIds = new HashSet<long>();
-            List<(long Id, int SpawnSeq, string Name)> pendingRebinds = null;
-            for (int i = 0; i < _rosterEntriesBuf.Count; i++)
-            {
-                var entry = _rosterEntriesBuf[i];
-                if (entry.CharType != CharacterType.Monster) continue;
-                var pd = entry.Pd;
-                long mid = entry.UnitId;
-                if (snapshotNameLookup.ContainsKey(mid)) continue;
-                if (explicitDeadMonsterIds.Contains(mid) || arrivalSuspendedWardenIds.Contains(mid)) continue;
-                // Strict order: (1) explicit Disappear, (2) pending same-ID 1018 spawn replacement / retired lethal object,
-                // (3) confirmed HP death (with instant-revive suspension), (4) presence/quarantine check.
-                if (_presenceLedger.IsMarkedDisappeared(mid)) continue;
-                if (IsRetiredLethalMonsterStillSameObject(mid, pd)) continue;
-                if (_reconnectReconciler.IsAwaitingPendingSpawnReplacement(mid)) continue;
-                if (!TryCheckRosterMonsterAlive(pd, out bool alive) || !alive) continue;
-                if (_memories.TryGetValue(mid, out var nameSuspMem) && nameSuspMem.IsZeroHpSuspended && !HasFreshPositiveHpForRevival(pd, mid, nameSuspMem))
-                    continue;
-
-                var vis = TryGetAnimatorVisibility(pd);
-                if (EvaluateMonsterPresence(mid, pd, board, vis, allowRecordQuarantine: true) != UnitPresenceStatus.Present)
-                {
-                    quarantinedHiddenIds.Add(mid);
-                    continue;
-                }
-
-                string resolvedName = ResolveMonsterName(pd, SafeHeroId(pd), out bool isProv);
-                snapshotNameLookup[mid] = (resolvedName, isProv);
-
-                if (!_memories.TryGetValue(mid, out var existingMem))
-                {
-                    if (newlyDiscoveredIds == null) newlyDiscoveredIds = new List<long>(4);
-                    newlyDiscoveredIds.Add(mid);
-                }
-                else if ((existingMem.NameBucketIsProvisional && !isProv && !string.Equals(existingMem.NameBucket, resolvedName, StringComparison.Ordinal)) ||
-                         (string.Equals(existingMem.NameBucket, "怪物", StringComparison.Ordinal) && !string.Equals(resolvedName, "怪物", StringComparison.Ordinal)))
-                {
-                    if (pendingRebinds == null) pendingRebinds = new List<(long, int, string)>(4);
-                    pendingRebinds.Add((mid, existingMem.SpawnSequence, resolvedName));
-                }
-            }
-
-            if (pendingRebinds != null && pendingRebinds.Count > 0)
-            {
-                pendingRebinds.Sort((a, b) =>
-                {
-                    int cmp = a.SpawnSeq.CompareTo(b.SpawnSeq);
-                    return cmp != 0 ? cmp : a.Id.CompareTo(b.Id);
-                });
-                for (int i = 0; i < pendingRebinds.Count; i++)
-                {
-                    var rb = pendingRebinds[i];
-                    var em = _memories[rb.Id];
-                    em.NameBucket = rb.Name;
-                    em.NameOrdinal = AllocateNameOrdinal(rb.Name);
-                    em.NameBucketIsProvisional = snapshotNameLookup[rb.Id].IsProvisional;
-                }
-            }
-
-            Dictionary<long, int> batchSpawnSeq = null;
-            Dictionary<long, int> batchNameOrd = null;
-            if (newlyDiscoveredIds != null && newlyDiscoveredIds.Count > 0)
-            {
-                MonsterActionOrder.OrderBatchedNewSpawnIds(newlyDiscoveredIds);
-                batchSpawnSeq = new Dictionary<long, int>(newlyDiscoveredIds.Count);
-                batchNameOrd = new Dictionary<long, int>(newlyDiscoveredIds.Count);
-                for (int i = 0; i < newlyDiscoveredIds.Count; i++)
-                {
-                    long nid = newlyDiscoveredIds[i];
-                    batchSpawnSeq[nid] = _nextSpawnSequence++;
-                    batchNameOrd[nid] = AllocateNameOrdinal(snapshotNameLookup[nid].Name);
-                }
-            }
+            PrepareMonsterNames(
+                board,
+                explicitDeadMonsterIds,
+                arrivalSuspendedWardenIds,
+                out var snapshotNameLookup,
+                out var quarantinedHiddenIds,
+                out var batchSpawnSeq,
+                out var batchNameOrd);
 
             var logicalMonsters = new List<LiveMonsterInfo>();
             for (int i = 0; i < _rosterEntriesBuf.Count; i++)
@@ -1495,9 +1341,10 @@ namespace MonsterPathPredictor.Runtime
                 }
 
                 // If the active actor just received its 1003 replacement (or started while awaiting replacement),
-                // anchor _activeActorStartLandId directly to the accepted replacement's tile rather than outgoing state.
+                // anchor _activeActorStartLandId directly to the accepted replacement's tile; for non-replaced
+                // actors, require verified visual confirmation so a frozen pre-walk RoomPlayer.NodeId is never latched!
                 if (curActorId == mid && !awaitingHeroReplacement && onBoard && landId >= 0 && board.Contains(landId) &&
-                    (heroRefReplacedThisSample || (!_turnStartLayoutInvalidated && _activeActorStartLandId < 0)))
+                    (heroRefReplacedThisSample || (visualConfirmed && !_turnStartLayoutInvalidated && _activeActorStartLandId < 0)))
                 {
                     _activeActorStartLandId = landId;
                     _activeActorStartFromVisual = visualConfirmed;
@@ -1927,9 +1774,233 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
 
+            RecordRosterObservations(curLayoutGen, preProjectionRevision, conflictingUnitIds.Count > 0, curActorId, acceptedRound, turnSeq);
+            RecordUnappliedBundleWatermarks(hpBaselineObservedSeq);
+        }
+
+        private void ResolveArrivalLethals(
+            double snapNowSec,
+            HashSet<long> explicitDeadMonsterIds,
+            HashSet<long> arrivalSuspendedWardenIds)
+        {
+            if (_arrivalLethalHpSeqByUnit.Count == 0) return;
+            // NEVER call RetireMonster inside foreach (RetireMonster removes from _arrivalLethalHpSeqByUnit,
+            // which throws InvalidOperationException on Unity Mono!). Bind lethal evidence to protocol
+            // incarnation first and attach a concrete Hero ONLY when NOT awaiting replacement!
+            // Retain unresolved non-present entries so a lethal arrival before first roster projection is NOT forgotten!
+            List<long> resolvedLethalIds = null;
+            foreach (var kvLethal in _arrivalLethalHpSeqByUnit)
+            {
+                long lethalId = kvLethal.Key;
+                long lethalSeq = kvLethal.Value;
+                if (_presenceLedger.IsMarkedDisappeared(lethalId) ||
+                    _incarnationGate.IsSupersededByClosure(lethalId, lethalSeq) ||
+                    !_eventHpByUnit.TryGetValue(lethalId, out int evHp) ||
+                    evHp > 0)
+                {
+                    if (resolvedLethalIds == null) resolvedLethalIds = new List<long>(4);
+                    resolvedLethalIds.Add(lethalId);
+                    continue;
+                }
+
+                BattlePlayerData lethalPd = null;
+                CharacterType lethalType = CharacterType.None;
+                for (int i = 0; i < _rosterEntriesBuf.Count; i++)
+                {
+                    if (_rosterEntriesBuf[i].UnitId == lethalId)
+                    {
+                        lethalPd = _rosterEntriesBuf[i].Pd;
+                        lethalType = _rosterEntriesBuf[i].CharType;
+                        break;
+                    }
+                }
+                bool awaitingRep = _reconnectReconciler.IsAwaitingReplacement(lethalId) ||
+                                   _reconnectReconciler.IsAwaitingPendingSpawnReplacement(lethalId);
+                object lethalHeroRef = null;
+                if (!awaitingRep)
+                {
+                    try { lethalHeroRef = lethalPd != null && lethalPd.player != null ? lethalPd.player.Hero : null; } catch { }
+                }
+
+                bool isHeroUnit = lethalType == CharacterType.Hero ||
+                                  (lethalType == CharacterType.None && _knownPlayerIds.Contains(lethalId));
+                if (isHeroUnit)
+                {
+                    _confirmedLethalHeroByUnit[lethalId] = new LethalIncarnationRecord
+                    {
+                        EventSeq = lethalSeq,
+                        BoundHeroRef = lethalHeroRef != null ? new WeakReference(lethalHeroRef) : null,
+                        HasBoundHeroRef = lethalHeroRef != null
+                    };
+                    if (resolvedLethalIds == null) resolvedLethalIds = new List<long>(4);
+                    resolvedLethalIds.Add(lethalId);
+                    continue;
+                }
+
+                bool isMonsterUnit = lethalType == CharacterType.Monster ||
+                                     (lethalType == CharacterType.None && _memories.ContainsKey(lethalId));
+                if (!isMonsterUnit)
+                {
+                    // Unit has not yet projected onto the roster or into _memories (e.g. fresh 1018 spawn
+                    // that took deferred lethal damage before its model appeared): retain until projected!
+                    continue;
+                }
+
+                if (resolvedLethalIds == null) resolvedLethalIds = new List<long>(4);
+                resolvedLethalIds.Add(lethalId);
+
+                if (awaitingRep)
+                {
+                    // Do NOT bind or retire against the outgoing Hero object: store an unresolved incarnation
+                    // lethal record so it binds strictly once the replacement Hero object is accepted!
+                    _retiredLethalMonsterByUnit[lethalId] = new LethalIncarnationRecord
+                    {
+                        EventSeq = lethalSeq,
+                        BoundHeroRef = null,
+                        HasBoundHeroRef = false
+                    };
+                    continue;
+                }
+
+                int dyingHeroId = lethalPd != null ? SafeHeroId(lethalPd) : (_memories.TryGetValue(lethalId, out var lm) ? lm.LastHeroId : 0);
+                int dyingMaxHp = 0;
+                if (lethalPd != null) SafeHp(lethalPd, out _, out dyingMaxHp, out _, out _);
+                if (EvaluateZeroHpWardenRevive(lethalId, lethalPd, dyingHeroId, dyingMaxHp, snapNowSec, allowStartTimer: true))
+                {
+                    arrivalSuspendedWardenIds.Add(lethalId);
+                }
+                else
+                {
+                    if (dyingHeroId == 1067 || (_memories.TryGetValue(lethalId, out var lm2) && lm2.LastHeroId == 1067))
+                    {
+                        _retiredZeroHpWardenIds.Add(lethalId);
+                    }
+                    _retiredLethalMonsterByUnit[lethalId] = new LethalIncarnationRecord
+                    {
+                        EventSeq = lethalSeq,
+                        BoundHeroRef = lethalHeroRef != null ? new WeakReference(lethalHeroRef) : null,
+                        HasBoundHeroRef = lethalHeroRef != null
+                    };
+                    explicitDeadMonsterIds.Add(lethalId);
+                }
+            }
+            if (resolvedLethalIds != null)
+            {
+                for (int i = 0; i < resolvedLethalIds.Count; i++)
+                {
+                    _arrivalLethalHpSeqByUnit.Remove(resolvedLethalIds[i]);
+                }
+            }
+        }
+
+        private void PrepareMonsterNames(
+            BoardGraph board,
+            HashSet<long> explicitDeadMonsterIds,
+            HashSet<long> arrivalSuspendedWardenIds,
+            out Dictionary<long, (string Name, bool IsProvisional)> snapshotNameLookup,
+            out HashSet<long> quarantinedHiddenIds,
+            out Dictionary<long, int> batchSpawnSeq,
+            out Dictionary<long, int> batchNameOrd)
+        {
+            // Single name lookup per living monster: carry (Name, IsProvisional, SpawnSeq, NameOrd) into the main loop
+            // and apply simultaneous provisional->authoritative / hero-replacement rebinds in strict SpawnSequence order.
+            List<long> newlyDiscoveredIds = null;
+            snapshotNameLookup = new Dictionary<long, (string Name, bool IsProvisional)>(16);
+            quarantinedHiddenIds = new HashSet<long>();
+            List<(long Id, int SpawnSeq, string Name)> pendingRebinds = null;
+            for (int i = 0; i < _rosterEntriesBuf.Count; i++)
+            {
+                var entry = _rosterEntriesBuf[i];
+                if (entry.CharType != CharacterType.Monster) continue;
+                var pd = entry.Pd;
+                long mid = entry.UnitId;
+                if (snapshotNameLookup.ContainsKey(mid)) continue;
+                if (explicitDeadMonsterIds.Contains(mid) || arrivalSuspendedWardenIds.Contains(mid)) continue;
+                // Strict order: (1) explicit Disappear, (2) pending same-ID 1018 spawn replacement / retired lethal object,
+                // (3) confirmed HP death (with instant-revive suspension), (4) presence/quarantine check.
+                if (_presenceLedger.IsMarkedDisappeared(mid)) continue;
+                if (IsRetiredLethalMonsterStillSameObject(mid, pd)) continue;
+                if (_reconnectReconciler.IsAwaitingPendingSpawnReplacement(mid)) continue;
+                if (!TryCheckRosterMonsterAlive(pd, out bool alive) || !alive) continue;
+                if (_memories.TryGetValue(mid, out var nameSuspMem) && nameSuspMem.IsZeroHpSuspended && !HasFreshPositiveHpForRevival(pd, mid, nameSuspMem))
+                    continue;
+
+                var vis = TryGetAnimatorVisibility(pd);
+                if (EvaluateMonsterPresence(mid, pd, board, vis, allowRecordQuarantine: true) != UnitPresenceStatus.Present)
+                {
+                    quarantinedHiddenIds.Add(mid);
+                    continue;
+                }
+
+                int liveHeroId = SafeHeroId(pd);
+                string resolvedName = ResolveMonsterName(pd, liveHeroId, out bool isProv);
+                snapshotNameLookup[mid] = (resolvedName, isProv);
+
+                if (!_memories.TryGetValue(mid, out var existingMem))
+                {
+                    if (newlyDiscoveredIds == null) newlyDiscoveredIds = new List<long>(4);
+                    newlyDiscoveredIds.Add(mid);
+                }
+                else
+                {
+                    bool heroTypeChanged = existingMem.LastHeroId > 0 && liveHeroId > 0 && existingMem.LastHeroId != liveHeroId;
+                    bool replacedWithDifferentName = (_replacedUnitIdsThisSample.Contains(mid) || heroTypeChanged) &&
+                                                     !isProv &&
+                                                     !string.Equals(existingMem.NameBucket, resolvedName, StringComparison.Ordinal);
+                    if ((existingMem.NameBucketIsProvisional && !isProv && !string.Equals(existingMem.NameBucket, resolvedName, StringComparison.Ordinal)) ||
+                        (string.Equals(existingMem.NameBucket, "怪物", StringComparison.Ordinal) && !string.Equals(resolvedName, "怪物", StringComparison.Ordinal)) ||
+                        replacedWithDifferentName)
+                    {
+                        if (pendingRebinds == null) pendingRebinds = new List<(long, int, string)>(4);
+                        pendingRebinds.Add((mid, existingMem.SpawnSequence, resolvedName));
+                    }
+                }
+            }
+
+            if (pendingRebinds != null && pendingRebinds.Count > 0)
+            {
+                pendingRebinds.Sort((a, b) =>
+                {
+                    int cmp = a.SpawnSeq.CompareTo(b.SpawnSeq);
+                    return cmp != 0 ? cmp : a.Id.CompareTo(b.Id);
+                });
+                for (int i = 0; i < pendingRebinds.Count; i++)
+                {
+                    var rb = pendingRebinds[i];
+                    var em = _memories[rb.Id];
+                    em.NameBucket = rb.Name;
+                    em.NameOrdinal = AllocateNameOrdinal(rb.Name);
+                    em.NameBucketIsProvisional = snapshotNameLookup[rb.Id].IsProvisional;
+                }
+            }
+
+            batchSpawnSeq = null;
+            batchNameOrd = null;
+            if (newlyDiscoveredIds != null && newlyDiscoveredIds.Count > 0)
+            {
+                MonsterActionOrder.OrderBatchedNewSpawnIds(newlyDiscoveredIds);
+                batchSpawnSeq = new Dictionary<long, int>(newlyDiscoveredIds.Count);
+                batchNameOrd = new Dictionary<long, int>(newlyDiscoveredIds.Count);
+                for (int i = 0; i < newlyDiscoveredIds.Count; i++)
+                {
+                    long nid = newlyDiscoveredIds[i];
+                    batchSpawnSeq[nid] = _nextSpawnSequence++;
+                    batchNameOrd[nid] = AllocateNameOrdinal(snapshotNameLookup[nid].Name);
+                }
+            }
+        }
+
+        private void RecordRosterObservations(
+            int curLayoutGen,
+            long preProjectionRevision,
+            bool hasConflictingIds,
+            long curActorId,
+            int acceptedRound,
+            int turnSeq)
+        {
             // Capture raw per-roster-ID observations keyed to preProjectionRevision + accepted turn state so
             // arrival effects OR stationary actor/round transitions trigger an immediate follow-up sync!
-            _syncDirtyTracker.BeginSnapshot(curLayoutGen, preProjectionRevision, conflictingUnitIds.Count > 0, curActorId, acceptedRound, turnSeq);
+            _syncDirtyTracker.BeginSnapshot(curLayoutGen, preProjectionRevision, hasConflictingIds, curActorId, acceptedRound, turnSeq);
             var recordedHeroIds = new HashSet<long>();
             var recordedMonsterIds = new HashSet<long>();
             for (int i = 0; i < _rosterEntriesBuf.Count; i++)
@@ -1944,7 +2015,10 @@ namespace MonsterPathPredictor.Runtime
                 }
                 catch { }
             }
+        }
 
+        private void RecordUnappliedBundleWatermarks(long hpBaselineObservedSeq)
+        {
             // Record confirmed-unapplied sequence watermarks for active 1096 bundles still intact in
             // ActionLogic._MoveAttrDict so their deferred HP deltas apply cleanly against the exact
             // pre-application live HP baseline without ever double-subtracting!

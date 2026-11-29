@@ -55,6 +55,8 @@ namespace MonsterPathPredictor.Runtime
                     continue;
                 }
                 if (dr.OwnerId <= 0 || dr.DiceSeq <= _lastConsumedDiceSeq) continue;
+                if (dr.EventSeq > 0 && _incarnationGate.IsSupersededByClosure(dr.OwnerId, dr.EventSeq)) continue;
+                if (_lastFullSnapshotResetSeq > 0 && dr.EventSeq > 0 && dr.EventSeq <= _lastFullSnapshotResetSeq) continue;
                 if (!_pendingDiceByOwner.TryGetValue(dr.OwnerId, out var seqs))
                 {
                     seqs = new List<DiceRollRecord>(4);
@@ -146,7 +148,7 @@ namespace MonsterPathPredictor.Runtime
                     return;
                 }
             }
-            const int MaxRetiredSpawnHistoryPerUnit = 16;
+            const int MaxRetiredSpawnHistoryPerUnit = 512;
             if (history.Count >= MaxRetiredSpawnHistoryPerUnit)
             {
                 history.RemoveAt(0);
@@ -256,12 +258,20 @@ namespace MonsterPathPredictor.Runtime
         private void CapturePreRetirementFlushedBundle(long unitId, long disCutoff)
         {
             if (unitId <= 0 || disCutoff <= 0) return;
-            if (!_closedUnitMaxSeqThisDrain.TryGetValue(unitId, out long prevClose) || disCutoff > prevClose)
-                _closedUnitMaxSeqThisDrain[unitId] = disCutoff;
-            if (_drainSkillMovesBuf.Count == 0) return;
+            if (!_closedUnitCutoffsThisDrain.TryGetValue(unitId, out var cutoffs))
+            {
+                cutoffs = new List<long>(2);
+                _closedUnitCutoffsThisDrain[unitId] = cutoffs;
+            }
+            int cPos = cutoffs.Count;
+            while (cPos > 0 && cutoffs[cPos - 1] > disCutoff) cPos--;
+            cutoffs.Insert(cPos, disCutoff);
+
             if (!_skillMoveBundles.TryGetBundle(unitId, out var existingBundle) || existingBundle == null) return;
             int curLayoutGen = Volatile.Read(ref _layoutGeneration);
             long earliestFlushSeq = 0;
+            bool flushDuringTrans = false;
+            int flushTransVer = -1;
             for (int i = 0; i < _drainSkillMovesBuf.Count; i++)
             {
                 var sm = _drainSkillMovesBuf[i];
@@ -272,13 +282,77 @@ namespace MonsterPathPredictor.Runtime
                 if (sm.EventSeq > existingBundle.BundleSeq && sm.EventSeq <= disCutoff)
                 {
                     if (earliestFlushSeq == 0 || sm.EventSeq < earliestFlushSeq)
+                    {
                         earliestFlushSeq = sm.EventSeq;
+                        flushDuringTrans = sm.DuringPendingTransition;
+                        flushTransVer = sm.MapTransitionVersion;
+                    }
                 }
             }
             if (earliestFlushSeq > 0 && _skillMoveBundles.TryRemoveBundle(unitId, out var popped))
             {
-                _preRetiredFlushedBundlesBuf.Add((popped, earliestFlushSeq, true));
+                _preRetiredFlushedBundlesBuf.Add((popped, earliestFlushSeq, flushDuringTrans, flushTransVer, true));
+                return;
             }
+            // Even without a superseding 1096, preserve any tile already consumed BEFORE disCutoff
+            // so surviving target units do not lose effects that fired before the mover disappeared!
+            if (_snapshottedConsumedTilesBuf.Count > 0 && existingBundle.RemainingByLandId.Count > 0)
+            {
+                for (int si = _snapshottedConsumedTilesBuf.Count - 1; si >= 0; si--)
+                {
+                    var snap = _snapshottedConsumedTilesBuf[si];
+                    if (snap.MoverId == existingBundle.MoverId &&
+                        snap.BundleSeq == existingBundle.BundleSeq &&
+                        ReferenceEquals(snap.RawMsgRef, existingBundle.RawMsgRef) &&
+                        snap.Stamp.OrderSeq <= disCutoff &&
+                        _skillMoveBundles.TryConsumeTile(unitId, snap.LandId, out var attrs, out _))
+                    {
+                        _preRetiredConsumedTilesBuf.Add((existingBundle, snap.LandId, attrs, snap.Stamp));
+                        _snapshottedConsumedTilesBuf.RemoveAt(si);
+                    }
+                }
+            }
+        }
+
+        private bool TryFindEarliestClosureCutoffForEvent(long unitId, long eventSeq, out long earliestCutoff)
+        {
+            earliestCutoff = 0;
+            if (!_closedUnitCutoffsThisDrain.TryGetValue(unitId, out var cutoffs) || cutoffs == null) return false;
+            for (int i = 0; i < cutoffs.Count; i++)
+            {
+                if (cutoffs[i] >= eventSeq)
+                {
+                    earliestCutoff = cutoffs[i];
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private bool TryTakeSnapshottedConsumedStamp(
+            SkillMoveBundle<List<UpdateHeroAttrS2C>> b,
+            int landId,
+            long maxOrderSeqExclusive,
+            out ConsumedTileStamp stamp)
+        {
+            stamp = default;
+            if (b == null || _snapshottedConsumedTilesBuf.Count == 0) return false;
+            for (int i = 0; i < _snapshottedConsumedTilesBuf.Count; i++)
+            {
+                var snap = _snapshottedConsumedTilesBuf[i];
+                if (snap.MoverId == b.MoverId &&
+                    snap.BundleSeq == b.BundleSeq &&
+                    ReferenceEquals(snap.RawMsgRef, b.RawMsgRef) &&
+                    snap.LandId == landId &&
+                    snap.Stamp.OrderSeq > 0 &&
+                    snap.Stamp.OrderSeq < maxOrderSeqExclusive)
+                {
+                    stamp = snap.Stamp;
+                    _snapshottedConsumedTilesBuf.RemoveAt(i);
+                    return true;
+                }
+            }
+            return false;
         }
 
         private void ApplyDrainedTurnsAndPresenceMerged(double nowSec)
@@ -354,40 +428,114 @@ namespace MonsterPathPredictor.Runtime
                     {
                         continue;
                     }
+                    if (pe.CompactionSupersededSpawns != null && pe.CompactionSupersededSpawns.Count > 0)
+                    {
+                        for (int fi = 0; fi < pe.CompactionSupersededSpawns.Count; fi++)
+                        {
+                            var fsp = pe.CompactionSupersededSpawns[fi];
+                            if (fsp.Kind == PresenceEventKind.Spawn && fsp.UnitId == pe.UnitId)
+                            {
+                                ArchiveSpawnFingerprintAsRetired(pe.UnitId, CreateFingerprintFromSpawnEvent(fsp, nowSec));
+                            }
+                        }
+                    }
                     // Close the disappearing incarnation IMMEDIATELY at its actual Disappear sequence BEFORE any
                     // later Spawn so a same-batch Spawn -> Buff is NEVER discarded!
                     long disCutoff = pe.ClosureSeq > 0 ? pe.ClosureSeq : pe.Seq;
-                    CapturePreRetirementFlushedBundle(pe.UnitId, disCutoff);
-                    _incarnationGate.RecordIncarnationClosed(pe.UnitId, disCutoff);
-                    _presenceLedger.MarkDisappeared(pe.UnitId);
-                    _retiredLethalMonsterByUnit.Remove(pe.UnitId);
-                    ClearUnitIncarnationState(pe.UnitId, preserveRetiredSpawnFingerprint: true);
-                    if (_memories.ContainsKey(pe.UnitId) || _rosterAliveMonsterIds.Contains(pe.UnitId))
-                    {
-                        RetireMonster(pe.UnitId, nowSec, preserveReconnectBaselineForSpawn: false, retirementCutoffSeq: disCutoff);
-                    }
+                    ApplyPresenceDisappearCore(pe.UnitId, disCutoff, nowSec);
                 }
                 else if (pe.Kind == PresenceEventKind.Spawn && pe.UnitId > 0)
                 {
-                    bool isDuplicateSpawn = IsDuplicateExplicitSpawn(pe);
-                    if (isDuplicateSpawn)
+                    bool hasFoldedHistory = (pe.CompactionSupersededSpawns != null && pe.CompactionSupersededSpawns.Count > 0) ||
+                                            pe.LastExplicitDisappearSeq > 0;
+                    if (hasFoldedHistory)
                     {
-                        if (pe.ClosesPriorIncarnation)
+                        var folded = pe.CompactionSupersededSpawns;
+                        long expDisSeq = pe.LastExplicitDisappearSeq;
+                        bool disApplied = expDisSeq <= 0;
+                        if (folded != null)
                         {
-                            // Compaction folded a real Disappear into a duplicate replay of the same incarnation:
-                            // honor the prior-incarnation closure without resurrecting the monster!
-                            long disCutoff = pe.ClosureSeq > 0 ? pe.ClosureSeq : Math.Max(0, pe.Seq - 1);
-                            CapturePreRetirementFlushedBundle(pe.UnitId, disCutoff);
-                            _incarnationGate.RecordIncarnationClosed(pe.UnitId, disCutoff);
-                            _presenceLedger.MarkDisappeared(pe.UnitId);
-                            _retiredLethalMonsterByUnit.Remove(pe.UnitId);
-                            ClearUnitIncarnationState(pe.UnitId, preserveRetiredSpawnFingerprint: true);
-                            if (_memories.ContainsKey(pe.UnitId) || _rosterAliveMonsterIds.Contains(pe.UnitId))
+                            for (int fi = 0; fi < folded.Count; fi++)
                             {
-                                RetireMonster(pe.UnitId, nowSec, preserveReconnectBaselineForSpawn: false, retirementCutoffSeq: disCutoff);
+                                var fsp = folded[fi];
+                                if (!disApplied && expDisSeq <= fsp.Seq)
+                                {
+                                    ApplyPresenceDisappearCore(pe.UnitId, expDisSeq, nowSec);
+                                    disApplied = true;
+                                }
+                                ApplyPresenceSpawnCore(fsp, nowSec, foldedAlreadyReplayed: true);
                             }
-                            continue;
                         }
+                        if (!disApplied)
+                        {
+                            ApplyPresenceDisappearCore(pe.UnitId, expDisSeq, nowSec);
+                        }
+                        pe.ClosesPriorIncarnation = false;
+                        pe.ClosureSeq = 0;
+                        pe.LastExplicitDisappearSeq = 0;
+                        pe.CompactionSupersededSpawns = null;
+                    }
+                    ApplyPresenceSpawnCore(pe, nowSec, foldedAlreadyReplayed: hasFoldedHistory);
+                }
+            }
+            _drainTurnsBuf.Clear();
+            _drainPresenceBuf.Clear();
+            if (appliedAnyPresence) _appliedStateRevision++;
+        }
+
+        private ExplicitSpawnFingerprint CreateFingerprintFromSpawnEvent(QueuedPresenceEvent pe, double nowSec)
+        {
+            int spawnBoundaryRound = pe.SnapshotRound >= 0
+                ? Math.Max(pe.SnapshotRound, _roundTracker.LastObservedRound)
+                : _roundTracker.LastObservedRound;
+            long spawnBoundaryOrder = pe.SnapshotBossOrderSeq > 0
+                ? pe.SnapshotBossOrderSeq
+                : Interlocked.Increment(ref _bossOrderSeq);
+            return new ExplicitSpawnFingerprint
+            {
+                Seq = pe.Seq,
+                HeroId = pe.SpawnHeroId,
+                NodeId = pe.SpawnNodeId,
+                BackId = pe.SpawnBackId,
+                Hp = pe.SpawnHp,
+                HasHp = pe.HasSpawnHp,
+                MaxHp = pe.SpawnMaxHp,
+                MonsterIndex = pe.SpawnMonsterIndex,
+                UniqueNum = pe.SpawnUniqueNum,
+                FrontNodeIds = pe.SpawnFrontNodeIds ?? Array.Empty<int>(),
+                PayloadHash = pe.SpawnPayloadHash,
+                BoundaryRound = spawnBoundaryRound,
+                BoundaryTurnSeq = _roundTracker.TurnSequence,
+                BoundaryBossOrderSeq = spawnBoundaryOrder,
+                TimestampSec = pe.TimestampSec > 0.0 ? pe.TimestampSec : nowSec,
+                ObservedOnBoard = false
+            };
+        }
+
+        private void ApplyPresenceDisappearCore(long unitId, long disCutoff, double nowSec)
+        {
+            CapturePreRetirementFlushedBundle(unitId, disCutoff);
+            _incarnationGate.RecordIncarnationClosed(unitId, disCutoff);
+            _presenceLedger.MarkDisappeared(unitId);
+            _retiredLethalMonsterByUnit.Remove(unitId);
+            ClearUnitIncarnationState(unitId, preserveRetiredSpawnFingerprint: true, retirementCutoffSeq: disCutoff);
+            if (_memories.ContainsKey(unitId) || _rosterAliveMonsterIds.Contains(unitId))
+            {
+                RetireMonster(unitId, nowSec, preserveReconnectBaselineForSpawn: false, retirementCutoffSeq: disCutoff);
+            }
+        }
+
+        private void ApplyPresenceSpawnCore(QueuedPresenceEvent pe, double nowSec, bool foldedAlreadyReplayed)
+        {
+            bool isDuplicateSpawn = IsDuplicateExplicitSpawn(pe);
+            if (isDuplicateSpawn)
+            {
+                if (!foldedAlreadyReplayed && pe.ClosesPriorIncarnation)
+                {
+                    long disCutoff = pe.ClosureSeq > 0 ? pe.ClosureSeq : Math.Max(0, pe.Seq - 1);
+                    ApplyPresenceDisappearCore(pe.UnitId, disCutoff, nowSec);
+                    return;
+                }
                         // Strictly idempotent duplicate delivery: preserve current incarnation AND preserve ALL
                         // subsequent lifecycle mutations (lethal retirement, Warden retirement, visibility)!
                         if (!IsRetiredSpawnFingerprint(pe.UnitId) &&
@@ -405,84 +553,52 @@ namespace MonsterPathPredictor.Runtime
                                 _freshSpawnVisibilityExemptIds.Add(pe.UnitId);
                             }
                         }
-                        continue;
-                    }
+                        return;
+            }
 
-                    bool hasExistingIncarnation = pe.ClosesPriorIncarnation ||
-                                                  _memories.ContainsKey(pe.UnitId) ||
-                                                  _rosterAliveMonsterIds.Contains(pe.UnitId) ||
-                                                  _lastExplicitSpawnByUnit.ContainsKey(pe.UnitId) ||
-                                                  _retiredLethalMonsterByUnit.ContainsKey(pe.UnitId);
-                    long priorCloseSeq = pe.ClosureSeq > 0 ? pe.ClosureSeq : Math.Max(0, pe.Seq - 1);
-                    if (_lastExplicitSpawnByUnit.TryGetValue(pe.UnitId, out var outgoingFp))
-                    {
-                        ArchiveSpawnFingerprintAsRetired(pe.UnitId, outgoingFp);
-                    }
-                    if (hasExistingIncarnation)
-                    {
-                        CapturePreRetirementFlushedBundle(pe.UnitId, priorCloseSeq);
-                        _reconnectReconciler.OnExplicitSpawn(pe.UnitId);
-                        _incarnationGate.RecordIncarnationClosed(pe.UnitId, priorCloseSeq);
-                        ClearUnitIncarnationState(pe.UnitId);
-                        if (_memories.ContainsKey(pe.UnitId) || _rosterAliveMonsterIds.Contains(pe.UnitId))
-                        {
-                            RetireMonster(pe.UnitId, nowSec, preserveReconnectBaselineForSpawn: true, retirementCutoffSeq: priorCloseSeq);
-                        }
-                    }
-                    else
-                    {
-                        _reconnectReconciler.OnExplicitSpawn(pe.UnitId);
-                    }
-
-                    _incarnationGate.RecordIncarnationOpened(pe.UnitId, pe.Seq, hasExistingIncarnation, priorCloseSeq);
-                    _presenceLedger.MarkPresent(pe.UnitId);
-                    _freshSpawnedMonsterIds.Add(pe.UnitId);
-                    _freshSpawnVisibilityExemptIds.Add(pe.UnitId);
-                    _retiredMonsterSec.Remove(pe.UnitId);
-                    _retiredZeroHpWardenIds.Remove(pe.UnitId);
-                    _quarantinedMonsterIds.Remove(pe.UnitId);
-                    _retiredLethalMonsterByUnit.Remove(pe.UnitId);
-                    // Expose confirmed living spawn to subsequent ordered turn events BEFORE roster projection
-                    // so a monster that starts & finishes its turn before first projection gets credited!
-                    if (!pe.HasSpawnHp || pe.SpawnHp > 0)
-                    {
-                        _rosterAliveMonsterIds.Add(pe.UnitId);
-                    }
-                    int spawnBoundaryRound = pe.SnapshotRound >= 0
-                        ? Math.Max(pe.SnapshotRound, _roundTracker.LastObservedRound)
-                        : _roundTracker.LastObservedRound;
-                    long spawnBoundaryOrder = pe.SnapshotBossOrderSeq > 0
-                        ? pe.SnapshotBossOrderSeq
-                        : Interlocked.Increment(ref _bossOrderSeq);
-                    _lastExplicitSpawnByUnit[pe.UnitId] = new ExplicitSpawnFingerprint
-                    {
-                        Seq = pe.Seq,
-                        HeroId = pe.SpawnHeroId,
-                        NodeId = pe.SpawnNodeId,
-                        BackId = pe.SpawnBackId,
-                        Hp = pe.SpawnHp,
-                        HasHp = pe.HasSpawnHp,
-                        MaxHp = pe.SpawnMaxHp,
-                        MonsterIndex = pe.SpawnMonsterIndex,
-                        UniqueNum = pe.SpawnUniqueNum,
-                        FrontNodeIds = pe.SpawnFrontNodeIds ?? Array.Empty<int>(),
-                        PayloadHash = pe.SpawnPayloadHash,
-                        BoundaryRound = spawnBoundaryRound,
-                        BoundaryTurnSeq = _roundTracker.TurnSequence,
-                        BoundaryBossOrderSeq = spawnBoundaryOrder,
-                        TimestampSec = pe.TimestampSec > 0.0 ? pe.TimestampSec : nowSec,
-                        ObservedOnBoard = false
-                    };
-                    // Seed HP baseline ONLY from actual spawn HP (NEVER fabricate MaxHp as current HP!).
-                    if (pe.HasSpawnHp && (pe.SpawnHp > 0 || pe.SpawnMaxHp > 0))
-                    {
-                        _observedHpBaselineByUnit[pe.UnitId] = (pe.SpawnHp, pe.SpawnMaxHp, pe.Seq);
-                    }
+            bool hasExistingIncarnation = pe.ClosesPriorIncarnation ||
+                                          _memories.ContainsKey(pe.UnitId) ||
+                                          _rosterAliveMonsterIds.Contains(pe.UnitId) ||
+                                          _lastExplicitSpawnByUnit.ContainsKey(pe.UnitId) ||
+                                          _retiredLethalMonsterByUnit.ContainsKey(pe.UnitId);
+            long priorCloseSeq = pe.ClosureSeq > 0 ? pe.ClosureSeq : Math.Max(0, pe.Seq - 1);
+            if (_lastExplicitSpawnByUnit.TryGetValue(pe.UnitId, out var outgoingFp))
+            {
+                ArchiveSpawnFingerprintAsRetired(pe.UnitId, outgoingFp);
+            }
+            if (hasExistingIncarnation)
+            {
+                CapturePreRetirementFlushedBundle(pe.UnitId, priorCloseSeq);
+                _reconnectReconciler.OnExplicitSpawn(pe.UnitId);
+                _incarnationGate.RecordIncarnationClosed(pe.UnitId, priorCloseSeq);
+                ClearUnitIncarnationState(pe.UnitId, preserveRetiredSpawnFingerprint: false, retirementCutoffSeq: priorCloseSeq);
+                if (_memories.ContainsKey(pe.UnitId) || _rosterAliveMonsterIds.Contains(pe.UnitId))
+                {
+                    RetireMonster(pe.UnitId, nowSec, preserveReconnectBaselineForSpawn: true, retirementCutoffSeq: priorCloseSeq);
                 }
             }
-            _drainTurnsBuf.Clear();
-            _drainPresenceBuf.Clear();
-            if (appliedAnyPresence) _appliedStateRevision++;
+            else
+            {
+                _reconnectReconciler.OnExplicitSpawn(pe.UnitId);
+            }
+
+            _incarnationGate.RecordIncarnationOpened(pe.UnitId, pe.Seq, hasExistingIncarnation, priorCloseSeq);
+            _presenceLedger.MarkPresent(pe.UnitId);
+            _freshSpawnedMonsterIds.Add(pe.UnitId);
+            _freshSpawnVisibilityExemptIds.Add(pe.UnitId);
+            _retiredMonsterSec.Remove(pe.UnitId);
+            _retiredZeroHpWardenIds.Remove(pe.UnitId);
+            _quarantinedMonsterIds.Remove(pe.UnitId);
+            _retiredLethalMonsterByUnit.Remove(pe.UnitId);
+            if (!pe.HasSpawnHp || pe.SpawnHp > 0)
+            {
+                _rosterAliveMonsterIds.Add(pe.UnitId);
+            }
+            _lastExplicitSpawnByUnit[pe.UnitId] = CreateFingerprintFromSpawnEvent(pe, nowSec);
+            if (pe.HasSpawnHp && (pe.SpawnHp > 0 || pe.SpawnMaxHp > 0))
+            {
+                _observedHpBaselineByUnit[pe.UnitId] = (pe.SpawnHp, pe.SpawnMaxHp, pe.Seq);
+            }
         }
 
         private void DrainLiveAttrAndRelocationQueues()
@@ -496,15 +612,19 @@ namespace MonsterPathPredictor.Runtime
             _drainAttrsBuf.Clear();
             _deferredBatchBuf.Clear();
             _preRetiredFlushedBundlesBuf.Clear();
-            _closedUnitMaxSeqThisDrain.Clear();
+            _preRetiredConsumedTilesBuf.Clear();
+            _snapshottedConsumedTilesBuf.Clear();
+            _closedUnitCutoffsThisDrain.Clear();
 
-            // Detach turns, presence, AND all dependent streams ATOMICALLY under ONE _eventOrderLock acquisition
-            // so a RoundStart -> Snapshot, Spawn -> Buff, or 1096 -> HP pair can NEVER split across lock boundaries!
+            // Detach turns, presence, dependent streams, AND already-consumed tile stamps ATOMICALLY
+            // under ONE _eventOrderLock acquisition up to seqWatermark!
+            long seqWatermark;
             lock (_eventOrderLock)
             {
                 ProbeConsumedSkillMoveTilesLocked();
-                long seqWatermark = _nextEventSeq;
+                seqWatermark = _nextEventSeq;
                 if (seqWatermark > _lastDrainedPresenceSeq) _lastDrainedPresenceSeq = seqWatermark;
+                SnapshotConsumedSkillMoveTilesLocked(seqWatermark);
                 while (_protocolTurnQueue.Count > 0) _drainTurnsBuf.Add(_protocolTurnQueue.Dequeue());
                 if (_presenceEventQueue.Count > 0)
                 {
@@ -521,12 +641,12 @@ namespace MonsterPathPredictor.Runtime
             // Apply ALL turn & presence barriers through seqWatermark in strict unified Seq order FIRST!
             ApplyDrainedTurnsAndPresenceMerged(nowSec);
 
-            bool hasActiveWatches = _skillMoveBundles.Count > 0;
             if (_drainWalksBuf.Count == 0 && _drainRelocsBuf.Count == 0 &&
                 _drainSkillMovesBuf.Count == 0 && _drainAttrsBuf.Count == 0 &&
-                _preRetiredFlushedBundlesBuf.Count == 0 && !hasActiveWatches)
+                _preRetiredFlushedBundlesBuf.Count == 0 && _preRetiredConsumedTilesBuf.Count == 0 &&
+                _snapshottedConsumedTilesBuf.Count == 0)
             {
-                _closedUnitMaxSeqThisDrain.Clear();
+                _closedUnitCutoffsThisDrain.Clear();
                 return;
             }
 
@@ -534,8 +654,23 @@ namespace MonsterPathPredictor.Runtime
             int curSnapshotGen = _rosterSnapshotGeneration;
             var flushedBundles = ApplyDrainedWalkRelocationAndSkillMoveEvents(curLayoutGen, curSnapshotGen, nowSec);
 
-            // Expand pre-retirement flushed bundles, superseding-1096 flushed bundles, AND already-probed consumed
-            // tiles directly into _deferredBatchBuf — ZERO concurrent queue writes and ZERO second lock read!
+            // Expand pre-retirement consumed tiles, pre-retirement flushed bundles, superseding-1096 flushed
+            // bundles, AND snapshotted consumed tiles (strictly <= seqWatermark!) into _deferredBatchBuf!
+            if (_preRetiredConsumedTilesBuf.Count > 0)
+            {
+                _preRetiredConsumedTilesBuf.Sort((a, b) => a.Stamp.OrderSeq.CompareTo(b.Stamp.OrderSeq));
+                for (int i = 0; i < _preRetiredConsumedTilesBuf.Count; i++)
+                {
+                    var item = _preRetiredConsumedTilesBuf[i];
+                    if (!IsSkillMoveBundleValid(item.Bundle, curLayoutGen, preValidatedBeforeMoverClosure: true, allowEmptyRemaining: true)) continue;
+                    long cutoffSeq = item.Bundle.LastConfirmedUnappliedSeq > 0 ? item.Bundle.LastConfirmedUnappliedSeq + 1 : item.Bundle.BundleSeq;
+                    IngestSkillMoveBundleAttrs(
+                        item.Bundle, item.Attrs, cutoffSeq, item.Stamp.OrderSeq, _deferredBatchBuf,
+                        overrideDuringTransition: item.Stamp.DuringPendingTransition,
+                        overrideMapTransitionVersion: item.Stamp.MapTransitionVersion);
+                }
+                _preRetiredConsumedTilesBuf.Clear();
+            }
             if (_preRetiredFlushedBundlesBuf.Count > 0)
             {
                 ExpandFlushedSkillMoveBundlesToBatch(_preRetiredFlushedBundlesBuf, curLayoutGen, _deferredBatchBuf);
@@ -545,10 +680,11 @@ namespace MonsterPathPredictor.Runtime
             {
                 ExpandFlushedSkillMoveBundlesToBatch(flushedBundles, curLayoutGen, _deferredBatchBuf);
             }
-            if (_skillMoveBundles.Count > 0)
+            if (_snapshottedConsumedTilesBuf.Count > 0 && _skillMoveBundles.Count > 0)
             {
-                ExpandProbedConsumedSkillMoveTilesToBatch(curLayoutGen, _deferredBatchBuf);
+                ExpandSnapshottedConsumedSkillMoveTilesToBatch(curLayoutGen, _deferredBatchBuf);
             }
+            _snapshottedConsumedTilesBuf.Clear();
 
             if (_deferredBatchBuf.HasAny)
             {
@@ -556,7 +692,7 @@ namespace MonsterPathPredictor.Runtime
             }
 
             ApplyDrainedAttrEvents();
-            _closedUnitMaxSeqThisDrain.Clear();
+            _closedUnitCutoffsThisDrain.Clear();
         }
 
         private void ApplyDeferredDrainBatch(
@@ -599,7 +735,7 @@ namespace MonsterPathPredictor.Runtime
             batch.Clear();
         }
 
-        private List<(SkillMoveBundle<List<UpdateHeroAttrS2C>> Bundle, long FlushOrderSeq, bool PreValidatedBeforeMoverClosure)> ApplyDrainedWalkRelocationAndSkillMoveEvents(
+        private List<(SkillMoveBundle<List<UpdateHeroAttrS2C>> Bundle, long FlushOrderSeq, bool DuringPendingTransition, int MapTransitionVersion, bool PreValidatedBeforeMoverClosure)> ApplyDrainedWalkRelocationAndSkillMoveEvents(
             int curLayoutGen,
             int curSnapshotGen,
             double nowSec)
@@ -708,7 +844,7 @@ namespace MonsterPathPredictor.Runtime
 
             // 3-way Seq-ordered merge of Walk, Relocation, and 1096 SkillMove bundles so 1096 arrival vs
             // Move.End and superseding global 1096 flush ALWAYS execute in exact client receipt order!
-            List<(SkillMoveBundle<List<UpdateHeroAttrS2C>> Bundle, long FlushOrderSeq, bool PreValidatedBeforeMoverClosure)> flushedBundles = null;
+            List<(SkillMoveBundle<List<UpdateHeroAttrS2C>> Bundle, long FlushOrderSeq, bool DuringPendingTransition, int MapTransitionVersion, bool PreValidatedBeforeMoverClosure)> flushedBundles = null;
             List<SkillMoveBundle<List<UpdateHeroAttrS2C>>> flushedThisEvent = null;
             HashSet<SkillMoveBundle<List<UpdateHeroAttrS2C>>> transientClosedMoverBundles = null;
             int wi = 0, ri = 0, si = 0;
@@ -723,19 +859,61 @@ namespace MonsterPathPredictor.Runtime
                     var sm = _drainSkillMovesBuf[si++];
                     bool moverClosed = sm.MoverId > 0 && _incarnationGate.IsSupersededByClosure(sm.MoverId, sm.EventSeq);
                     bool allowTransientInstallForLaterFlush = false;
+                    long earliestMoverCutoff = 0;
                     if (moverClosed &&
                         sm.EntriesByLand != null && sm.EntriesByLand.Count > 0 &&
-                        _closedUnitMaxSeqThisDrain.TryGetValue(sm.MoverId, out long moverCloseCutoff) &&
-                        maxNonEmptySkillMoveSeq > sm.EventSeq)
+                        TryFindEarliestClosureCutoffForEvent(sm.MoverId, sm.EventSeq, out earliestMoverCutoff))
                     {
-                        // Same-drain 1096(A) -> 1096(B) -> Disappear(A): A was alive when B flushed it!
-                        for (int k = si; k < _drainSkillMovesBuf.Count; k++)
+                        // Compare strictly against the EARLIEST closure for THIS incarnation so a second
+                        // incarnation's later Disappear can NEVER authorize flushing an already-dead bundle!
+                        if (maxNonEmptySkillMoveSeq > sm.EventSeq)
                         {
-                            var later = _drainSkillMovesBuf[k];
-                            if (later.HasNonEmptyEffectMap && later.EventSeq > sm.EventSeq && later.EventSeq <= moverCloseCutoff)
+                            for (int k = si; k < _drainSkillMovesBuf.Count; k++)
                             {
-                                allowTransientInstallForLaterFlush = true;
-                                break;
+                                var later = _drainSkillMovesBuf[k];
+                                if (later.HasNonEmptyEffectMap && later.EventSeq > sm.EventSeq && later.EventSeq <= earliestMoverCutoff)
+                                {
+                                    allowTransientInstallForLaterFlush = true;
+                                    break;
+                                }
+                            }
+                        }
+                        // Also recover any tile consumed strictly BEFORE earliestMoverCutoff even without a later 1096!
+                        if (!allowTransientInstallForLaterFlush && _snapshottedConsumedTilesBuf.Count > 0)
+                        {
+                            SkillMoveBundle<List<UpdateHeroAttrS2C>> consumedOnlyBundle = null;
+                            for (int csi = _snapshottedConsumedTilesBuf.Count - 1; csi >= 0; csi--)
+                            {
+                                var snap = _snapshottedConsumedTilesBuf[csi];
+                                if (snap.MoverId == sm.MoverId &&
+                                    snap.BundleSeq == sm.EventSeq &&
+                                    ReferenceEquals(snap.RawMsgRef, sm.RawMsgRef) &&
+                                    snap.Stamp.OrderSeq <= earliestMoverCutoff)
+                                {
+                                    for (int ei = 0; ei < sm.EntriesByLand.Count; ei++)
+                                    {
+                                        if (sm.EntriesByLand[ei].LandId == snap.LandId && sm.EntriesByLand[ei].Attrs != null && sm.EntriesByLand[ei].Attrs.Count > 0)
+                                        {
+                                            if (consumedOnlyBundle == null)
+                                            {
+                                                consumedOnlyBundle = new SkillMoveBundle<List<UpdateHeroAttrS2C>>
+                                                {
+                                                    BundleSeq = sm.EventSeq,
+                                                    MoverId = sm.MoverId,
+                                                    LayoutGeneration = sm.LayoutGeneration,
+                                                    MatchRoomId = sm.MatchRoomId,
+                                                    MatchStartTime = sm.MatchStartTime,
+                                                    MatchGeneration = sm.MatchGeneration,
+                                                    RawMsgRef = sm.RawMsgRef
+                                                };
+                                            }
+                                            consumedOnlyBundle.RemainingByLandId[snap.LandId] = sm.EntriesByLand[ei].Attrs;
+                                            _preRetiredConsumedTilesBuf.Add((consumedOnlyBundle, snap.LandId, sm.EntriesByLand[ei].Attrs, snap.Stamp));
+                                            _snapshottedConsumedTilesBuf.RemoveAt(csi);
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -783,12 +961,12 @@ namespace MonsterPathPredictor.Runtime
                         _skillMoveBundles.InstallBundleGlobal(bundle, flushedThisEvent);
                         if (flushedThisEvent.Count > 0)
                         {
-                            if (flushedBundles == null) flushedBundles = new List<(SkillMoveBundle<List<UpdateHeroAttrS2C>>, long, bool)>(flushedThisEvent.Count);
+                            if (flushedBundles == null) flushedBundles = new List<(SkillMoveBundle<List<UpdateHeroAttrS2C>>, long, bool, int, bool)>(flushedThisEvent.Count);
                             for (int fi = 0; fi < flushedThisEvent.Count; fi++)
                             {
                                 var fb = flushedThisEvent[fi];
                                 bool preVal = transientClosedMoverBundles != null && transientClosedMoverBundles.Contains(fb);
-                                flushedBundles.Add((fb, sm.EventSeq, preVal));
+                                flushedBundles.Add((fb, sm.EventSeq, sm.DuringPendingTransition, sm.MapTransitionVersion, preVal));
                             }
                         }
                         if (bundle != null || flushedThisEvent.Count > 0)

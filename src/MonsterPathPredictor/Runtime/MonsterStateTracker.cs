@@ -164,6 +164,8 @@ namespace MonsterPathPredictor.Runtime
             public int SnapshotMapIndex;
             public long SnapshotBossOrderSeq;
             public double TimestampSec;
+            public long LastExplicitDisappearSeq;
+            public List<QueuedPresenceEvent> CompactionSupersededSpawns;
         }
 
         private struct PendingLogicalReloc
@@ -259,6 +261,7 @@ namespace MonsterPathPredictor.Runtime
             public long MatchStartTime;
             public int MatchGeneration;
             public int DiceSeq;
+            public long EventSeq;
         }
 
         private sealed class TurnStamp
@@ -325,6 +328,7 @@ namespace MonsterPathPredictor.Runtime
         private struct CombatRecord
         {
             public long EventSeq;
+            public long BattleId;
             public long CombatOrderSeq;
             public long AttackerId;
             public long DefenderId;
@@ -460,14 +464,26 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        private struct ConsumedTileStamp
+        {
+            public long OrderSeq;
+            public bool DuringPendingTransition;
+            public int MapTransitionVersion;
+        }
+
         private sealed class ActiveSkillMoveWatch
         {
             public long MoverId;
             public long BundleSeq;
+            public long MatchRoomId;
+            public long MatchStartTime;
+            public int MatchGeneration;
+            public bool DuringPendingTransition;
+            public int MapTransitionVersion;
             public HeroSkillMoveEffectS2C RawMsgRef;
             public bool ObservedInstalledInClient;
             public readonly List<int> RemainingLandIds = new List<int>(4);
-            public readonly Dictionary<int, long> ConsumedOrderSeqByLand = new Dictionary<int, long>(4);
+            public readonly Dictionary<int, ConsumedTileStamp> ConsumedStampsByLand = new Dictionary<int, ConsumedTileStamp>(4);
         }
 
         private struct SkillMoveQueueRecord
@@ -481,6 +497,8 @@ namespace MonsterPathPredictor.Runtime
             public long MatchStartTime;
             public int MatchGeneration;
             public int LayoutGeneration;
+            public bool DuringPendingTransition;
+            public int MapTransitionVersion;
         }
 
         private readonly RpcProtocolHookBridge _rpcHooks = new RpcProtocolHookBridge();
@@ -524,9 +542,13 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<CombatRecord> _drainCombatsBuf = new List<CombatRecord>(8);
         private readonly List<ThiefStealRecord> _drainStealsBuf = new List<ThiefStealRecord>(8);
         private readonly DeferredDrainBatch _deferredBatchBuf = new DeferredDrainBatch();
-        private readonly List<(SkillMoveBundle<List<UpdateHeroAttrS2C>> Bundle, long FlushOrderSeq, bool PreValidatedBeforeMoverClosure)> _preRetiredFlushedBundlesBuf =
-            new List<(SkillMoveBundle<List<UpdateHeroAttrS2C>>, long, bool)>(4);
-        private readonly Dictionary<long, long> _closedUnitMaxSeqThisDrain = new Dictionary<long, long>(8);
+        private readonly List<(SkillMoveBundle<List<UpdateHeroAttrS2C>> Bundle, long FlushOrderSeq, bool DuringPendingTransition, int MapTransitionVersion, bool PreValidatedBeforeMoverClosure)> _preRetiredFlushedBundlesBuf =
+            new List<(SkillMoveBundle<List<UpdateHeroAttrS2C>>, long, bool, int, bool)>(4);
+        private readonly List<(SkillMoveBundle<List<UpdateHeroAttrS2C>> Bundle, int LandId, List<UpdateHeroAttrS2C> Attrs, ConsumedTileStamp Stamp)> _preRetiredConsumedTilesBuf =
+            new List<(SkillMoveBundle<List<UpdateHeroAttrS2C>>, int, List<UpdateHeroAttrS2C>, ConsumedTileStamp)>(4);
+        private readonly List<(long MoverId, long BundleSeq, HeroSkillMoveEffectS2C RawMsgRef, int LandId, ConsumedTileStamp Stamp)> _snapshottedConsumedTilesBuf =
+            new List<(long, long, HeroSkillMoveEffectS2C, int, ConsumedTileStamp)>(8);
+        private readonly Dictionary<long, List<long>> _closedUnitCutoffsThisDrain = new Dictionary<long, List<long>>(8);
         private readonly List<ActiveSkillMoveWatch> _activeSkillMoveWatches = new List<ActiveSkillMoveWatch>(4);
         private readonly List<(BattlePlayerData Pd, long UnitId, CharacterType CharType)> _rosterEntriesBuf =
             new List<(BattlePlayerData, long, CharacterType)>(24);
@@ -561,6 +583,7 @@ namespace MonsterPathPredictor.Runtime
         private int _capturedMapIndex = -1;
         private int _pendingTargetMapIndex = -1;
         private readonly Dictionary<int, int> _pendingMapTransitionTargetByVersion = new Dictionary<int, int>(4);
+        private readonly Dictionary<int, int> _mapTransitionTargetHistoryByVersion = new Dictionary<int, int>(8);
         private readonly HashSet<int> _canceledMapTransitionVersions = new HashSet<int>();
         private int _nextRelocSubIndex;
         private readonly Dictionary<long, PendingLogicalReloc> _pendingLogicalRelocByUnit = new Dictionary<long, PendingLogicalReloc>(8);
@@ -867,6 +890,7 @@ namespace MonsterPathPredictor.Runtime
                 _capturedMapIndex = -1;
                 _pendingTargetMapIndex = -1;
                 _pendingMapTransitionTargetByVersion.Clear();
+                _mapTransitionTargetHistoryByVersion.Clear();
                 _canceledMapTransitionVersions.Clear();
                 _activeSkillMoveWatches.Clear();
             }
@@ -921,7 +945,9 @@ namespace MonsterPathPredictor.Runtime
             _eventNotSelectOrderSeqByUnit.Clear();
             _deferredBatchBuf.Clear();
             _preRetiredFlushedBundlesBuf.Clear();
-            _closedUnitMaxSeqThisDrain.Clear();
+            _preRetiredConsumedTilesBuf.Clear();
+            _snapshottedConsumedTilesBuf.Clear();
+            _closedUnitCutoffsThisDrain.Clear();
             _latestLogicalLandByUnit.Clear();
             _lastWalkEventSecByUnit.Clear();
             _freshSpawnedMonsterIds.Clear();

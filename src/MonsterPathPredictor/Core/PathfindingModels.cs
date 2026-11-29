@@ -150,6 +150,8 @@ namespace MonsterPathPredictor.Core
         public string Name { get; set; } = string.Empty;
         public int LandId { get; set; } = -1;
         public bool IsAlive { get; set; } = true;
+        /// <summary>True when the player was explicitly removed via <c>HeroAttrEffect.Disappear</c> (not ordinary HP death).</summary>
+        public bool IsConfirmedAbsent { get; set; }
         public bool IsTargetable { get; set; } = true;
         /// <summary>
         /// Whether aggressive monsters can initiate combat with this player on contact.
@@ -165,6 +167,12 @@ namespace MonsterPathPredictor.Core
         public bool HasProblemStudentMark { get; set; }
         /// <summary>Garden Courtyard (82015) Bronze Mandarin Duck mark (buff 10470101).</summary>
         public bool HasMandarinDuckMark { get; set; }
+        /// <summary>
+        /// True when a hero has positive HP but an unseen hidden animator (e.g. pre-absorbed before late
+        /// enablement or hidden across reconnect): suspended from monster targeting &amp; virtual editing
+        /// without destroying the user's virtual overrides or undo stack.
+        /// </summary>
+        public bool IsPresenceQuarantined { get; set; }
 
         public string SeatTag => "P" + (Slot + 1);
     }

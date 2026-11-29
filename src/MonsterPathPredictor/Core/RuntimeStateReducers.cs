@@ -52,6 +52,49 @@ namespace MonsterPathPredictor.Core
                     return null;
             }
         }
+
+        /// <summary>
+        /// Identifies monsters with a known instant-resurrection passive on zero HP (Library 82016
+        /// Phase-1 Warden 1067 passive 7809: maxHp &lt; 100 and not yet revealed into Phase 2).
+        /// </summary>
+        public static bool IsInstantReviveCandidate(int heroId, int maxHp, bool wardenRevealed)
+        {
+            return heroId == 1067 && !wardenRevealed && maxHp > 0 && maxHp < 100;
+        }
+
+        /// <summary>
+        /// Single shared deadline-aware zero-HP suspension decision used by BOTH snapshot processing
+        /// and <c>CheckMonsterLifecycle</c> so an expired or retired Warden never remains locked!
+        /// </summary>
+        public static bool IsWithinWardenReviveWindow(
+            bool hasActiveMemory,
+            bool alreadyRetiredCurrentIncarnation,
+            bool isMarkedDisappeared,
+            double suspendedSinceSec,
+            int heroId,
+            int maxHp,
+            bool wardenRevealed,
+            double nowSec,
+            double graceSec = 2.0)
+        {
+            if (isMarkedDisappeared || alreadyRetiredCurrentIncarnation) return false;
+            if (!IsInstantReviveCandidate(heroId, maxHp, wardenRevealed)) return false;
+            if (hasActiveMemory && suspendedSinceSec >= 0.0)
+            {
+                return (nowSec - suspendedSinceSec) < graceSec;
+            }
+            // Only enter suspension when the monster has active memory (never reconstructing a lock after retirement!).
+            return hasActiveMemory;
+        }
+
+        public static bool ShouldProtectSuspendedFromAbsence(
+            bool isSuspended,
+            double suspendedSinceSec,
+            double nowSec,
+            double graceSec = 2.0)
+        {
+            return isSuspended && suspendedSinceSec >= 0.0 && (nowSec - suspendedSinceSec) < graceSec;
+        }
     }
 
     /// <summary>
@@ -92,9 +135,92 @@ namespace MonsterPathPredictor.Core
         }
     }
 
+    public enum MonsterLifecycleVerdict
+    {
+        Alive = 0,
+        QuarantinedHidden = 1,
+        SuspendedReviving = 2,
+        ConfirmedDead = 3,
+        Indeterminate = 4,
+        IdentityConflict = 5,
+        PendingReplacement = 6
+    }
+
+    public enum AnimatorVisibilityState
+    {
+        Unknown = 0,
+        Visible = 1,
+        Hidden = 2
+    }
+
+    public enum UnitPresenceStatus
+    {
+        Present = 0,
+        HiddenQuarantined = 1,
+        ConfirmedAbsent = 2
+    }
+
+    public enum PresenceEventKind
+    {
+        Disappear = 1,
+        Spawn = 2,
+        FullSnapshotReset = 3
+    }
+
+    public readonly struct SequencedPresenceEvent
+    {
+        public long Sequence { get; }
+        public PresenceEventKind Kind { get; }
+        public long UnitId { get; }
+        public long MatchRoomId { get; }
+        public long MatchStartTime { get; }
+        public int MatchGeneration { get; }
+        /// <summary>
+        /// Preserved across burst compaction when an earlier <see cref="PresenceEventKind.Disappear"/>
+        /// occurred for <see cref="UnitId"/> before a subsequent <see cref="PresenceEventKind.Spawn"/>
+        /// or <see cref="PresenceEventKind.FullSnapshotReset"/>, ensuring prior incarnation closure still executes!
+        /// </summary>
+        public bool ClosesPriorIncarnation { get; }
+        /// <summary>
+        /// Exact sequence number of the latest <see cref="PresenceEventKind.Disappear"/> that closed
+        /// a prior incarnation for <see cref="UnitId"/>, so older unit mutations (buffs/HP/Place with
+        /// <c>EventSeq &lt;= ClosureSeq</c>) are discarded while newer post-Spawn mutations survive.
+        /// </summary>
+        public long ClosureSeq { get; }
+        /// <summary>
+        /// Content fingerprint for <see cref="PresenceEventKind.Spawn"/> payloads so burst compaction
+        /// distinguishes duplicate redelivery (preserving the original opening sequence) from a distinct
+        /// replacement spawn (preserving the closure boundary between spawns).
+        /// </summary>
+        public long SpawnPayloadHash { get; }
+
+        public SequencedPresenceEvent(
+            long sequence,
+            PresenceEventKind kind,
+            long unitId,
+            long matchRoomId = 0,
+            long matchStartTime = 0,
+            int matchGeneration = 0,
+            bool closesPriorIncarnation = false,
+            long closureSeq = 0,
+            long spawnPayloadHash = 0)
+        {
+            Sequence = sequence;
+            Kind = kind;
+            UnitId = unitId;
+            MatchRoomId = matchRoomId;
+            MatchStartTime = matchStartTime;
+            MatchGeneration = matchGeneration;
+            ClosesPriorIncarnation = closesPriorIncarnation;
+            ClosureSeq = closureSeq > 0 ? closureSeq : (kind == PresenceEventKind.Disappear || closesPriorIncarnation ? sequence : 0);
+            SpawnPayloadHash = spawnPayloadHash;
+        }
+    }
+
     /// <summary>
     /// Tracks board disappearance (<c>HeroAttrEffect.Disappear</c> -> <c>BattlePlayerData.Absorb()</c>)
-    /// separately from HP because <c>Absorb()</c> leaves the unit in <c>PlayerDatas</c> with positive HP.
+    /// separately from HP because <c>Absorb()</c> leaves the unit in <c>PlayerDatas</c> with positive HP,
+    /// and reconciles Disappear / Spawn / FullSnapshotReset events in strict receipt sequence order.
     /// </summary>
     public sealed class UnitPresenceLedger
     {
@@ -120,6 +246,331 @@ namespace MonsterPathPredictor.Core
         public bool IsEffectivelyAbsent(long unitId, bool animatorConfirmedHidden)
         {
             return (unitId > 0 && _disappearedUnitIds.Contains(unitId)) || animatorConfirmedHidden;
+        }
+
+        /// <summary>
+        /// Applies cross-queue presence mutations in strict receipt sequence order so a Spawn followed by
+        /// a Disappear (or a Disappear immediately after a FullSnapshotReset) is never reordered.
+        /// Returns true if any FullSnapshotReset was applied.
+        /// </summary>
+        public bool ApplySequencedEvents(IReadOnlyList<SequencedPresenceEvent> events)
+        {
+            if (events == null || events.Count == 0) return false;
+            var ordered = new List<SequencedPresenceEvent>(events.Count);
+            for (int i = 0; i < events.Count; i++) ordered.Add(events[i]);
+            ordered.Sort((a, b) => a.Sequence.CompareTo(b.Sequence));
+
+            bool sawReset = false;
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                var ev = ordered[i];
+                switch (ev.Kind)
+                {
+                    case PresenceEventKind.FullSnapshotReset:
+                        Reset();
+                        sawReset = true;
+                        break;
+                    case PresenceEventKind.Spawn:
+                        MarkPresent(ev.UnitId);
+                        break;
+                    case PresenceEventKind.Disappear:
+                        MarkDisappeared(ev.UnitId);
+                        break;
+                }
+            }
+            return sawReset;
+        }
+
+        /// <summary>
+        /// Losslessly compacts a bounded presence event list partitioned strictly by match identity
+        /// <c>(MatchRoomId, MatchStartTime, MatchGeneration)</c> so an outgoing-room reset/spawn never
+        /// overwrites an incoming-room event, AND preserves <c>ClosesPriorIncarnation</c> whenever a
+        /// <see cref="PresenceEventKind.Disappear"/> preceded a later <see cref="PresenceEventKind.Spawn"/>
+        /// or <see cref="PresenceEventKind.FullSnapshotReset"/>.
+        /// </summary>
+        public static List<SequencedPresenceEvent> CompactSequencedEvents(IReadOnlyList<SequencedPresenceEvent> events)
+        {
+            return CompactSequencedEvents(events, null);
+        }
+
+        /// <summary>
+        /// Match-partitioned lossless presence compaction preserving exact ordering across
+        /// <paramref name="barrierSequences"/> (e.g. queued protocol turn events) so compaction never
+        /// folds a <c>Disappear</c> past an intervening <c>ActionStart</c>/<c>RoundStart</c>!
+        /// </summary>
+        public static List<SequencedPresenceEvent> CompactSequencedEvents(
+            IReadOnlyList<SequencedPresenceEvent> events,
+            IReadOnlyList<long> barrierSequences)
+        {
+            if (events == null || events.Count == 0) return new List<SequencedPresenceEvent>();
+
+            long[] sortedBarriers = null;
+            if (barrierSequences != null && barrierSequences.Count > 0)
+            {
+                sortedBarriers = new long[barrierSequences.Count];
+                for (int i = 0; i < barrierSequences.Count; i++) sortedBarriers[i] = barrierSequences[i];
+                Array.Sort(sortedBarriers);
+            }
+
+            var partitions = new Dictionary<(long Room, long Start, int Gen), List<SequencedPresenceEvent>>();
+            for (int i = 0; i < events.Count; i++)
+            {
+                var ev = events[i];
+                var key = (ev.MatchRoomId, ev.MatchStartTime, (ev.MatchRoomId != 0 || ev.MatchStartTime != 0) ? 0 : ev.MatchGeneration);
+                if (!partitions.TryGetValue(key, out var list))
+                {
+                    list = new List<SequencedPresenceEvent>();
+                    partitions[key] = list;
+                }
+                list.Add(ev);
+            }
+
+            var result = new List<SequencedPresenceEvent>(events.Count);
+
+            void CompactSegment(List<SequencedPresenceEvent> seg, int segStart, int segEnd)
+            {
+                if (segEnd < segStart) return;
+                var latestByUnit = new Dictionary<long, SequencedPresenceEvent>();
+                var closedSeq = new Dictionary<long, long>();
+                for (int i = segStart; i <= segEnd; i++)
+                {
+                    var ev = seg[i];
+                    if (ev.UnitId <= 0) continue;
+                    if (ev.Kind == PresenceEventKind.Disappear || ev.ClosesPriorIncarnation)
+                    {
+                        long cSeq = ev.ClosureSeq > 0 ? ev.ClosureSeq : ev.Sequence;
+                        if (!closedSeq.TryGetValue(ev.UnitId, out long prev) || cSeq > prev)
+                        {
+                            closedSeq[ev.UnitId] = cSeq;
+                        }
+                    }
+
+                    if (ev.Kind == PresenceEventKind.Spawn &&
+                        latestByUnit.TryGetValue(ev.UnitId, out var prevEv) &&
+                        prevEv.Kind == PresenceEventKind.Spawn)
+                    {
+                        bool isDuplicateDelivery = !ev.ClosesPriorIncarnation &&
+                                                   ev.SpawnPayloadHash != 0 &&
+                                                   prevEv.SpawnPayloadHash == ev.SpawnPayloadHash;
+                        if (isDuplicateDelivery)
+                        {
+                            // Preserve the ORIGINAL opening sequence so valid buffs between the first delivery
+                            // and the duplicate redelivery are NEVER shifted behind a later opening sequence!
+                            continue;
+                        }
+                        // Distinct replacement Spawn B after Spawn A without an intervening Disappear:
+                        // attach a prior-incarnation closure watermark at B.Sequence - 1 so A's buffs are rejected!
+                        long synthClose = Math.Max(prevEv.Sequence, ev.Sequence - 1);
+                        if (!closedSeq.TryGetValue(ev.UnitId, out long prevClose) || synthClose > prevClose)
+                        {
+                            closedSeq[ev.UnitId] = synthClose;
+                        }
+                    }
+
+                    bool closes = closedSeq.TryGetValue(ev.UnitId, out long finalCloseSeq);
+                    latestByUnit[ev.UnitId] = new SequencedPresenceEvent(
+                        ev.Sequence,
+                        ev.Kind,
+                        ev.UnitId,
+                        ev.MatchRoomId,
+                        ev.MatchStartTime,
+                        ev.MatchGeneration,
+                        closesPriorIncarnation: closes,
+                        closureSeq: closes ? finalCloseSeq : 0,
+                        spawnPayloadHash: ev.SpawnPayloadHash);
+                }
+                foreach (var kv in latestByUnit)
+                {
+                    result.Add(kv.Value);
+                }
+            }
+
+            void CompactSpanRespectingBarriers(List<SequencedPresenceEvent> part, int startIdx, int endIdx)
+            {
+                if (endIdx < startIdx) return;
+                if (sortedBarriers == null || sortedBarriers.Length == 0)
+                {
+                    CompactSegment(part, startIdx, endIdx);
+                    return;
+                }
+                int segStart = startIdx;
+                int bIdx = 0;
+                while (segStart <= endIdx)
+                {
+                    long firstSeq = part[segStart].Sequence;
+                    while (bIdx < sortedBarriers.Length && sortedBarriers[bIdx] < firstSeq) bIdx++;
+                    long nextBarrier = bIdx < sortedBarriers.Length ? sortedBarriers[bIdx] : long.MaxValue;
+                    int segEnd = segStart;
+                    while (segEnd + 1 <= endIdx && part[segEnd + 1].Sequence <= nextBarrier) segEnd++;
+                    CompactSegment(part, segStart, segEnd);
+                    segStart = segEnd + 1;
+                }
+            }
+
+            foreach (var part in partitions.Values)
+            {
+                // Preserve strict receipt order within each match partition.
+                part.Sort((a, b) => a.Sequence.CompareTo(b.Sequence));
+
+                int lastResetIdx = -1;
+                for (int i = 0; i < part.Count; i++)
+                {
+                    if (part[i].Kind == PresenceEventKind.FullSnapshotReset)
+                    {
+                        lastResetIdx = i;
+                    }
+                }
+
+                if (lastResetIdx >= 0)
+                {
+                    var resetEv = part[lastResetIdx];
+                    bool hasBarrierBeforeReset = false;
+                    if (sortedBarriers != null && lastResetIdx > 0)
+                    {
+                        long minPreSeq = part[0].Sequence;
+                        for (int bi = 0; bi < sortedBarriers.Length; bi++)
+                        {
+                            if (sortedBarriers[bi] > minPreSeq && sortedBarriers[bi] < resetEv.Sequence)
+                            {
+                                hasBarrierBeforeReset = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (hasBarrierBeforeReset)
+                    {
+                        int spanStart = 0;
+                        for (int i = 0; i < lastResetIdx; i++)
+                        {
+                            if (part[i].Kind == PresenceEventKind.FullSnapshotReset)
+                            {
+                                CompactSpanRespectingBarriers(part, spanStart, i - 1);
+                                result.Add(part[i]);
+                                spanStart = i + 1;
+                            }
+                        }
+                        CompactSpanRespectingBarriers(part, spanStart, lastResetIdx - 1);
+                    }
+                    else
+                    {
+                        var closedSeqBeforeReset = new Dictionary<long, long>();
+                        var reopenedSpawnBeforeReset = new Dictionary<long, SequencedPresenceEvent>();
+                        for (int i = 0; i < lastResetIdx; i++)
+                        {
+                            var ev = part[i];
+                            if (ev.UnitId <= 0) continue;
+                            if (ev.Kind == PresenceEventKind.Disappear || ev.ClosesPriorIncarnation)
+                            {
+                                long cSeq = ev.ClosureSeq > 0 ? ev.ClosureSeq : ev.Sequence;
+                                if (!closedSeqBeforeReset.TryGetValue(ev.UnitId, out long prev) || cSeq > prev)
+                                {
+                                    closedSeqBeforeReset[ev.UnitId] = cSeq;
+                                }
+                                if (ev.Kind == PresenceEventKind.Disappear)
+                                {
+                                    reopenedSpawnBeforeReset.Remove(ev.UnitId);
+                                }
+                            }
+                            if (ev.Kind == PresenceEventKind.Spawn)
+                            {
+                                reopenedSpawnBeforeReset[ev.UnitId] = ev;
+                            }
+                        }
+                        foreach (var kv in closedSeqBeforeReset)
+                        {
+                            long cSeq = Math.Min(kv.Value, Math.Max(0, resetEv.Sequence - 1));
+                            result.Add(new SequencedPresenceEvent(
+                                cSeq,
+                                PresenceEventKind.Disappear,
+                                kv.Key,
+                                resetEv.MatchRoomId,
+                                resetEv.MatchStartTime,
+                                resetEv.MatchGeneration,
+                                closesPriorIncarnation: true,
+                                closureSeq: kv.Value));
+                        }
+                        foreach (var kv in reopenedSpawnBeforeReset)
+                        {
+                            var spEv = kv.Value;
+                            bool hadClose = closedSeqBeforeReset.TryGetValue(kv.Key, out long cSeq);
+                            if (!hadClose || spEv.Sequence > cSeq)
+                            {
+                                long emitSeq = Math.Min(spEv.Sequence, Math.Max(0, resetEv.Sequence - 1));
+                                result.Add(new SequencedPresenceEvent(
+                                    emitSeq,
+                                    PresenceEventKind.Spawn,
+                                    spEv.UnitId,
+                                    spEv.MatchRoomId,
+                                    spEv.MatchStartTime,
+                                    spEv.MatchGeneration,
+                                    closesPriorIncarnation: false,
+                                    closureSeq: 0,
+                                    spawnPayloadHash: spEv.SpawnPayloadHash));
+                            }
+                        }
+                    }
+                    result.Add(resetEv);
+                }
+
+                CompactSpanRespectingBarriers(part, Math.Max(0, lastResetIdx + 1), part.Count - 1);
+            }
+
+            result.Sort((a, b) => a.Sequence.CompareTo(b.Sequence));
+            return result;
+        }
+
+        /// <summary>
+        /// Shared sticky presence decision for both heroes and monsters across snapshots and live UI validation:
+        /// explicit Disappear is always ConfirmedAbsent; an initially hidden unit with no confirmed visible
+        /// observation (and not a fresh-spawn visibility-exempt unit) is HiddenQuarantined; once quarantined,
+        /// an unreadable/Unknown animator retains HiddenQuarantined until positively observed Visible!
+        /// </summary>
+        public UnitPresenceStatus EvaluatePresence(
+            long unitId,
+            AnimatorVisibilityState visibility,
+            bool hasBeenObservedVisible,
+            bool wasQuarantined,
+            bool isFreshSpawn = false)
+        {
+            if (IsMarkedDisappeared(unitId)) return UnitPresenceStatus.ConfirmedAbsent;
+            if (visibility == AnimatorVisibilityState.Hidden && !hasBeenObservedVisible && !isFreshSpawn)
+                return UnitPresenceStatus.HiddenQuarantined;
+            // Once quarantined, NEVER release back to Present until hasBeenObservedVisible is verified on the current board!
+            if (wasQuarantined && !hasBeenObservedVisible)
+                return UnitPresenceStatus.HiddenQuarantined;
+            return UnitPresenceStatus.Present;
+        }
+
+        public UnitPresenceStatus EvaluatePresence(
+            long unitId,
+            bool animatorConfirmedHidden,
+            bool hasBeenObservedVisible,
+            bool isFreshSpawn = false)
+        {
+            return EvaluatePresence(
+                unitId,
+                animatorConfirmedHidden ? AnimatorVisibilityState.Hidden : AnimatorVisibilityState.Visible,
+                hasBeenObservedVisible,
+                wasQuarantined: false,
+                isFreshSpawn: isFreshSpawn);
+        }
+
+        /// <summary>
+        /// True ONLY when the unit is authoritatively gone (<see cref="UnitPresenceStatus.ConfirmedAbsent"/>)
+        /// and its memory should be retired (never retiring a <see cref="UnitPresenceStatus.HiddenQuarantined"/> unit!).
+        /// </summary>
+        public bool ShouldRetireAsAbsent(long unitId, bool animatorConfirmedHidden, bool hasBeenObservedVisible, bool isFreshSpawn = false)
+        {
+            return EvaluatePresence(unitId, animatorConfirmedHidden, hasBeenObservedVisible, isFreshSpawn) == UnitPresenceStatus.ConfirmedAbsent;
+        }
+
+        /// <summary>
+        /// True when the unit should be excluded from the current visible projection (either ConfirmedAbsent or HiddenQuarantined).
+        /// </summary>
+        public bool IsExcludedFromCurrentProjection(long unitId, AnimatorVisibilityState visibility, bool hasBeenObservedVisible, bool wasQuarantined, bool isFreshSpawn = false)
+        {
+            return EvaluatePresence(unitId, visibility, hasBeenObservedVisible, wasQuarantined, isFreshSpawn) != UnitPresenceStatus.Present;
         }
     }
 
@@ -155,6 +606,345 @@ namespace MonsterPathPredictor.Core
     }
 
     /// <summary>
+    /// Raw per-unit observation snapshots used by <see cref="UnitSyncDirtyTracker"/> so visibility
+    /// transitions (visible -> hidden -> hidden -> visible), same-count arrow swaps, tween next-tile
+    /// transitions, and logical hero teleports with lagging visuals fire exactly one immediate sync
+    /// per state change without defeating the 120 ms idle throttle.
+    /// </summary>
+    public readonly struct HeroSyncObservation : IEquatable<HeroSyncObservation>
+    {
+        public object CharacterRef { get; }
+        public object HeroRef { get; }
+        public object StandLandRef { get; }
+        public int StandLandId { get; }
+        public int ProtoNodeId { get; }
+        public long PendingLogicalEventSeq { get; }
+        public int PendingLogicalLandId { get; }
+        public long AcknowledgedLogicalEventSeq { get; }
+        public bool Alive { get; }
+        public bool LivenessReadable { get; }
+        public AnimatorVisibilityState Visibility { get; }
+        public bool MarkedDisappeared { get; }
+
+        public HeroSyncObservation(
+            object standLandRef,
+            int standLandId,
+            long pendingLogicalEventSeq,
+            int pendingLogicalLandId,
+            AnimatorVisibilityState visibility,
+            bool markedDisappeared,
+            object characterRef = null,
+            int protoNodeId = -1,
+            long acknowledgedLogicalEventSeq = 0,
+            bool alive = true,
+            object heroRef = null,
+            bool livenessReadable = true)
+        {
+            CharacterRef = characterRef;
+            HeroRef = heroRef;
+            StandLandRef = standLandRef;
+            StandLandId = standLandId;
+            ProtoNodeId = protoNodeId;
+            PendingLogicalEventSeq = pendingLogicalEventSeq;
+            PendingLogicalLandId = pendingLogicalLandId;
+            AcknowledgedLogicalEventSeq = acknowledgedLogicalEventSeq;
+            Alive = alive;
+            LivenessReadable = livenessReadable;
+            Visibility = visibility;
+            MarkedDisappeared = markedDisappeared;
+        }
+
+        public bool Equals(HeroSyncObservation other)
+        {
+            return ReferenceEquals(CharacterRef, other.CharacterRef) &&
+                   ReferenceEquals(HeroRef, other.HeroRef) &&
+                   ReferenceEquals(StandLandRef, other.StandLandRef) &&
+                   StandLandId == other.StandLandId &&
+                   ProtoNodeId == other.ProtoNodeId &&
+                   PendingLogicalEventSeq == other.PendingLogicalEventSeq &&
+                   PendingLogicalLandId == other.PendingLogicalLandId &&
+                   AcknowledgedLogicalEventSeq == other.AcknowledgedLogicalEventSeq &&
+                   Alive == other.Alive &&
+                   LivenessReadable == other.LivenessReadable &&
+                   Visibility == other.Visibility &&
+                   MarkedDisappeared == other.MarkedDisappeared;
+        }
+
+        public override bool Equals(object obj) => obj is HeroSyncObservation o && Equals(o);
+        public override int GetHashCode() => (StandLandId * 397) ^ PendingLogicalLandId ^ ProtoNodeId ^ ((int)Visibility << 4);
+    }
+
+    public readonly struct MonsterSyncObservation : IEquatable<MonsterSyncObservation>
+    {
+        public object CharacterRef { get; }
+        public object HeroRef { get; }
+        public object StandLandRef { get; }
+        public int RawLandId { get; }
+        public int RawFromLandId { get; }
+        public int RawNextStandLandId { get; }
+        public int ArrowCount { get; }
+        public int ArrowDirectionHash { get; }
+        public int ResolvedArrowsHash { get; }
+        public VisualArrowReadStatus ArrowReadStatus { get; }
+        public int FirstEffectInstanceId { get; }
+        public AnimatorVisibilityState Visibility { get; }
+        public bool Alive { get; }
+        public bool LivenessReadable { get; }
+        public bool MarkedDisappeared { get; }
+        public bool IsFreshSpawn { get; }
+
+        public MonsterSyncObservation(
+            object characterRef,
+            object standLandRef,
+            int rawLandId,
+            int rawFromLandId,
+            int rawNextStandLandId,
+            int arrowCount,
+            int arrowDirectionHash,
+            AnimatorVisibilityState visibility,
+            bool alive,
+            bool markedDisappeared,
+            bool isFreshSpawn,
+            int resolvedArrowsHash = 0,
+            object heroRef = null,
+            VisualArrowReadStatus arrowReadStatus = VisualArrowReadStatus.Empty,
+            int firstEffectInstanceId = 0,
+            bool livenessReadable = true)
+        {
+            CharacterRef = characterRef;
+            HeroRef = heroRef;
+            StandLandRef = standLandRef;
+            RawLandId = rawLandId;
+            RawFromLandId = rawFromLandId;
+            RawNextStandLandId = rawNextStandLandId;
+            ArrowCount = arrowCount;
+            ArrowDirectionHash = arrowDirectionHash;
+            ResolvedArrowsHash = resolvedArrowsHash;
+            ArrowReadStatus = arrowReadStatus;
+            FirstEffectInstanceId = firstEffectInstanceId;
+            Visibility = visibility;
+            Alive = alive;
+            LivenessReadable = livenessReadable;
+            MarkedDisappeared = markedDisappeared;
+            IsFreshSpawn = isFreshSpawn;
+        }
+
+        public bool Equals(MonsterSyncObservation other)
+        {
+            return ReferenceEquals(CharacterRef, other.CharacterRef) &&
+                   ReferenceEquals(HeroRef, other.HeroRef) &&
+                   ReferenceEquals(StandLandRef, other.StandLandRef) &&
+                   RawLandId == other.RawLandId &&
+                   RawFromLandId == other.RawFromLandId &&
+                   RawNextStandLandId == other.RawNextStandLandId &&
+                   ArrowCount == other.ArrowCount &&
+                   ArrowDirectionHash == other.ArrowDirectionHash &&
+                   ResolvedArrowsHash == other.ResolvedArrowsHash &&
+                   ArrowReadStatus == other.ArrowReadStatus &&
+                   FirstEffectInstanceId == other.FirstEffectInstanceId &&
+                   Visibility == other.Visibility &&
+                   Alive == other.Alive &&
+                   LivenessReadable == other.LivenessReadable &&
+                   MarkedDisappeared == other.MarkedDisappeared &&
+                   IsFreshSpawn == other.IsFreshSpawn;
+        }
+
+        public override bool Equals(object obj) => obj is MonsterSyncObservation o && Equals(o);
+        public override int GetHashCode() => (RawLandId * 397) ^ (RawFromLandId * 31) ^ ArrowDirectionHash ^ ResolvedArrowsHash ^ FirstEffectInstanceId ^ (ArrowCount << 16);
+    }
+
+    /// <summary>
+    /// Order-independent quantized + resolved-exit arrow signature and per-roster-ID sync cache,
+    /// with explicit revision, duplicate-ID, and roster-unavailability latches.
+    /// </summary>
+    public sealed class UnitSyncDirtyTracker
+    {
+        private readonly Dictionary<long, HeroSyncObservation> _heroes = new Dictionary<long, HeroSyncObservation>(8);
+        private readonly Dictionary<long, MonsterSyncObservation> _monsters = new Dictionary<long, MonsterSyncObservation>(16);
+        private int _capturedLayoutGen = -1;
+        private long _capturedStateRevision = -1;
+        private long _capturedActorId;
+        private int _capturedRound = -1;
+        private int _capturedTurnSeq = -1;
+        private bool _hasCaptured;
+        private bool _rosterUnavailable;
+        private bool _hasDuplicateId;
+
+        public bool HasCaptured => _hasCaptured;
+        public int CapturedLayoutGen => _capturedLayoutGen;
+        public long CapturedStateRevision => _capturedStateRevision;
+        public long CapturedActorId => _capturedActorId;
+        public int CapturedRound => _capturedRound;
+        public int CapturedTurnSeq => _capturedTurnSeq;
+        public bool RosterUnavailable => _rosterUnavailable;
+        public bool HasDuplicateId => _hasDuplicateId;
+        public int HeroCount => _heroes.Count;
+        public int MonsterCount => _monsters.Count;
+
+        public void Clear()
+        {
+            _heroes.Clear();
+            _monsters.Clear();
+            _capturedLayoutGen = -1;
+            _capturedStateRevision = -1;
+            _capturedActorId = 0;
+            _capturedRound = -1;
+            _capturedTurnSeq = -1;
+            _hasCaptured = false;
+            _rosterUnavailable = false;
+            _hasDuplicateId = false;
+        }
+
+        public void BeginSnapshot(
+            int layoutGen,
+            long stateRevision = 0,
+            bool hasDuplicateId = false,
+            long acceptedActorId = 0,
+            int acceptedRound = -1,
+            int turnSeq = -1)
+        {
+            _heroes.Clear();
+            _monsters.Clear();
+            _capturedLayoutGen = layoutGen;
+            _capturedStateRevision = stateRevision;
+            _capturedActorId = acceptedActorId;
+            _capturedRound = acceptedRound;
+            _capturedTurnSeq = turnSeq;
+            _hasCaptured = true;
+            _rosterUnavailable = false;
+            _hasDuplicateId = hasDuplicateId;
+        }
+
+        public void RecordUnavailableSnapshot(
+            int layoutGen,
+            long stateRevision = 0,
+            long acceptedActorId = 0,
+            int acceptedRound = -1,
+            int turnSeq = -1)
+        {
+            _heroes.Clear();
+            _monsters.Clear();
+            _capturedLayoutGen = layoutGen;
+            _capturedStateRevision = stateRevision;
+            _capturedActorId = acceptedActorId;
+            _capturedRound = acceptedRound;
+            _capturedTurnSeq = turnSeq;
+            _hasCaptured = true;
+            _rosterUnavailable = true;
+            _hasDuplicateId = false;
+        }
+
+        public bool IsTurnStateChanged(long acceptedActorId, int acceptedRound, int turnSeq)
+        {
+            return !_hasCaptured ||
+                   _capturedActorId != acceptedActorId ||
+                   _capturedRound != acceptedRound ||
+                   _capturedTurnSeq != turnSeq;
+        }
+
+        public static int HashResolvedArrows(IReadOnlyList<int> resolvedIds)
+        {
+            if (resolvedIds == null) return -1; // distinct sentinel for ambiguous/unmatched arrows
+            if (resolvedIds.Count == 0) return 0;
+            unchecked
+            {
+                int h = 17;
+                for (int i = 0; i < resolvedIds.Count; i++)
+                {
+                    h = (h * 31) ^ (resolvedIds[i] + 3);
+                }
+                return h == 0 || h == -1 ? 2 : h;
+            }
+        }
+
+        public void RecordHero(long id, HeroSyncObservation obs)
+        {
+            if (id > 0) _heroes[id] = obs;
+        }
+
+        public void RecordMonster(long id, MonsterSyncObservation obs)
+        {
+            if (id > 0) _monsters[id] = obs;
+        }
+
+        public bool IsHeroChanged(long id, HeroSyncObservation current)
+        {
+            if (!_hasCaptured) return true;
+            return !_heroes.TryGetValue(id, out var prev) || !prev.Equals(current);
+        }
+
+        public bool IsMonsterChanged(long id, MonsterSyncObservation current)
+        {
+            if (!_hasCaptured) return true;
+            return !_monsters.TryGetValue(id, out var prev) || !prev.Equals(current);
+        }
+
+        /// <summary>
+        /// Evaluates the pre-roster dirty gate used by <c>HasLiveUnitStateChanged</c>:
+        /// returns <c>true</c> to trigger sync immediately, <c>false</c> to throttle/skip (e.g. repeated
+        /// unavailable-roster frames with queued undrainable events), or <c>null</c> to proceed to per-unit diffs.
+        /// </summary>
+        public bool? EvaluatePreRosterProbe(
+            int currentLayoutGen,
+            long currentStateRevision,
+            long acceptedActorId,
+            int acceptedRound,
+            int turnSeq,
+            bool rosterAvailable,
+            bool hasQueuedRouteMutations)
+        {
+            if (!_hasCaptured ||
+                _capturedLayoutGen != currentLayoutGen ||
+                _capturedStateRevision != currentStateRevision ||
+                IsTurnStateChanged(acceptedActorId, acceptedRound, turnSeq))
+            {
+                return true;
+            }
+            if (!rosterAvailable)
+            {
+                // Trigger ONCE on transition to unavailable, then wait for 120ms idle retry or recovery
+                // (never letting undrainable combat/steal/skill queues spin full snapshots every frame!).
+                return !_rosterUnavailable;
+            }
+            if (_rosterUnavailable || hasQueuedRouteMutations)
+            {
+                return true;
+            }
+            return null;
+        }
+
+        public static int QuantizeDirectionToken(float fx, float fz)
+        {
+            int qx = (int)Math.Round(fx * 64f);
+            int qz = (int)Math.Round(fz * 64f);
+            unchecked
+            {
+                uint ux = (uint)(qx + 4096);
+                uint uz = (uint)(qz + 4096);
+                uint h = (ux * 0x9E3779B1u) ^ (uz * 0x85EBCA77u) ^ (ux << 16) ^ uz;
+                h ^= h >> 16;
+                h *= 0x85EBCA6Bu;
+                h ^= h >> 13;
+                h *= 0xC2B2AE35u;
+                h ^= h >> 16;
+                return h == 0u ? 1 : (int)h;
+            }
+        }
+
+        public static int CombineDirectionSignature(int tokenSum, int tokenXor)
+        {
+            unchecked
+            {
+                uint s = (uint)tokenSum;
+                uint x = (uint)tokenXor;
+                uint h = (s * 0x9E3779B1u) ^ (x * 0xC2B2AE35u) ^ (x >> 13);
+                h ^= h >> 16;
+                return (int)h;
+            }
+        }
+    }
+
+    /// <summary>
     /// Client-matching HP delta computation matching <c>BattleProperty.OnLifeChanged</c> IL:
     /// nonzero <c>RealHp</c> wins; otherwise <c>priorHp + realChangeHp</c>, clamped to <c>[0, maxHp]</c>.
     /// </summary>
@@ -167,6 +957,503 @@ namespace MonsterPathPredictor.Core
             int clamped = Math.Max(0, raw);
             if (effectiveMax > 0) clamped = Math.Min(effectiveMax, clamped);
             return clamped;
+        }
+
+        /// <summary>
+        /// Resolves an event HP update against either an existing event HP value or a confirmed PRE-EVENT
+        /// live observation (<c>observedSeq &lt; eventOrderSeq</c>), refusing to apply a delta-only update
+        /// (<c>realHp == 0</c>) against an invented or post-event baseline (preventing double-subtraction!).
+        /// </summary>
+        public static bool TryResolveEventHp(
+            bool hasPriorEventHp,
+            int priorEventHp,
+            bool hasObservedBaseline,
+            int observedHp,
+            int observedMaxHp,
+            long observedSeq,
+            long eventOrderSeq,
+            int priorEventMaxHp,
+            int realHp,
+            int realChangeHp,
+            int reportedMaxHp,
+            out int nextHp,
+            out int nextMaxHp)
+        {
+            nextHp = 0;
+            nextMaxHp = reportedMaxHp > 0 ? reportedMaxHp : priorEventMaxHp;
+
+            bool hasBaseline = hasPriorEventHp;
+            int baselineHp = priorEventHp;
+            if (!hasBaseline && hasObservedBaseline && observedSeq < eventOrderSeq && (observedHp > 0 || observedMaxHp > 0))
+            {
+                baselineHp = observedHp;
+                hasBaseline = true;
+                if (observedMaxHp > 0 && nextMaxHp <= 0)
+                    nextMaxHp = observedMaxHp;
+            }
+
+            if (realHp <= 0 && !hasBaseline)
+            {
+                return false;
+            }
+
+            nextHp = Apply(baselineHp, nextMaxHp, realHp, realChangeHp, reportedMaxHp);
+            return true;
+        }
+    }
+
+    public static class LivePresenceEvaluator
+    {
+        /// <summary>
+        /// Shared current-observation presence decision used by both <c>EvaluateHeroPresence</c> and
+        /// <c>EvaluateMonsterPresence</c>: computes current verified-tile visibility BEFORE quarantine filtering
+        /// so an initially hidden quarantined unit ALWAYS recovers once visibly verified on the current board,
+        /// even without a prior memory or during read-only UI checks!
+        /// </summary>
+        public static UnitPresenceStatus EvaluateWithCurrentObservation(
+            UnitPresenceLedger ledger,
+            long unitId,
+            AnimatorVisibilityState animVis,
+            bool hasLiveCharacter,
+            bool awaitingReplacement,
+            bool hasVerifiedBoardTile,
+            bool previouslyObservedVisible,
+            bool wasQuarantined,
+            bool isFreshSpawn,
+            out bool currentlyVerifiedVisible)
+        {
+            currentlyVerifiedVisible = animVis == AnimatorVisibilityState.Visible &&
+                                       hasLiveCharacter &&
+                                       !awaitingReplacement &&
+                                       hasVerifiedBoardTile;
+            bool observedVis = previouslyObservedVisible || currentlyVerifiedVisible;
+            return ledger.EvaluatePresence(unitId, animVis, observedVis, wasQuarantined, isFreshSpawn);
+        }
+    }
+
+    /// <summary>
+    /// Controller unit-sync scheduling decision so startup / replacement-board waits and unavailable rosters
+    /// throttle cleanly via <paramref name="nextUnitSyncSec"/> and lightweight recovery probes instead of
+    /// spinning full snapshots every frame.
+    /// </summary>
+    public static class RuntimeSyncScheduler
+    {
+        public static bool ShouldRunUnitSync(
+            double nowSec,
+            double nextUnitSyncSec,
+            bool needsUnitSync,
+            bool awaitingPostLayoutSync,
+            bool rosterUnavailable,
+            bool liveProbeChanged)
+        {
+            if (needsUnitSync || liveProbeChanged) return true;
+            if (nowSec >= nextUnitSyncSec) return true;
+            // Even while awaiting post-layout hero confirmation or roster recovery, wait for either the
+            // 120ms deadline OR a positive probe signal instead of running full snapshots every frame.
+            _ = awaitingPostLayoutSync;
+            _ = rosterUnavailable;
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Tracks per-unit <c>RoomPlayer.Hero</c> reference baselines across non-conflicting roster samples,
+    /// reconciling 1003 full-snapshot RPCs, delayed multi-sample inferred reconnects, and delayed explicit-spawn
+    /// reference publication without double-resetting presence, while returning the EXACT unit IDs whose new
+    /// references arrived so per-unit frozen fields (<c>ActionEnd</c>, <c>BossTargetId</c>, <c>IsLaunchFight</c>)
+    /// are seeded strictly once per replacement reference.
+    /// </summary>
+    public sealed class RosterReconnectReconciler
+    {
+        private readonly Dictionary<long, object> _baselines = new Dictionary<long, object>(16);
+        private readonly HashSet<long> _pendingRpcUnitIds = new HashSet<long>();
+        private readonly HashSet<long> _pendingInferredReconnectIds = new HashSet<long>();
+        private readonly Dictionary<long, object> _pendingRpcOldRef = new Dictionary<long, object>(16);
+        private readonly Dictionary<long, object> _pendingSpawnOldRef = new Dictionary<long, object>(8);
+        private readonly Dictionary<long, WeakReference> _recentlyRemovedRef = new Dictionary<long, WeakReference>(8);
+        private bool _awaitingInitialBaselineAfterRpc;
+
+        public void Reset()
+        {
+            _baselines.Clear();
+            _pendingRpcUnitIds.Clear();
+            _pendingInferredReconnectIds.Clear();
+            _pendingRpcOldRef.Clear();
+            _pendingSpawnOldRef.Clear();
+            _recentlyRemovedRef.Clear();
+            _awaitingInitialBaselineAfterRpc = false;
+        }
+
+        private void PruneDeadRemovedRefs()
+        {
+            if (_recentlyRemovedRef.Count == 0) return;
+            List<long> dead = null;
+            foreach (var kv in _recentlyRemovedRef)
+            {
+                if (kv.Value == null || !kv.Value.IsAlive)
+                {
+                    if (dead == null) dead = new List<long>();
+                    dead.Add(kv.Key);
+                }
+            }
+            if (dead != null)
+            {
+                for (int i = 0; i < dead.Count; i++) _recentlyRemovedRef.Remove(dead[i]);
+            }
+        }
+
+        public bool IsAwaitingReplacement(long unitId)
+        {
+            return unitId > 0 &&
+                   (_pendingRpcUnitIds.Contains(unitId) ||
+                    _pendingInferredReconnectIds.Contains(unitId) ||
+                    _pendingRpcOldRef.ContainsKey(unitId) ||
+                    _pendingSpawnOldRef.ContainsKey(unitId));
+        }
+
+        public bool IsAwaitingPendingSpawnReplacement(long unitId)
+        {
+            return unitId > 0 && _pendingSpawnOldRef.ContainsKey(unitId);
+        }
+
+        public bool HasUnannouncedReplacement(IReadOnlyList<(long UnitId, object HeroRef)> nonConflictingUnits)
+        {
+            if (nonConflictingUnits == null || nonConflictingUnits.Count == 0) return false;
+            for (int i = 0; i < nonConflictingUnits.Count; i++)
+            {
+                var item = nonConflictingUnits[i];
+                if (item.UnitId <= 0 || item.HeroRef == null) continue;
+                if (_pendingSpawnOldRef.ContainsKey(item.UnitId) || _pendingRpcOldRef.ContainsKey(item.UnitId)) continue;
+                if (_baselines.TryGetValue(item.UnitId, out var prevRef) &&
+                    prevRef != null &&
+                    !ReferenceEquals(prevRef, item.HeroRef) &&
+                    !_pendingRpcUnitIds.Contains(item.UnitId) &&
+                    !_pendingInferredReconnectIds.Contains(item.UnitId))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public void OnUnitRemoved(long unitId)
+        {
+            if (unitId <= 0) return;
+            PruneDeadRemovedRefs();
+            if (_baselines.TryGetValue(unitId, out var oldRef) && oldRef != null)
+            {
+                _recentlyRemovedRef[unitId] = new WeakReference(oldRef);
+            }
+            else if (_pendingRpcOldRef.TryGetValue(unitId, out var pendingOld) && pendingOld != null)
+            {
+                _recentlyRemovedRef[unitId] = new WeakReference(pendingOld);
+            }
+            _baselines.Remove(unitId);
+            _pendingRpcUnitIds.Remove(unitId);
+            _pendingInferredReconnectIds.Remove(unitId);
+            _pendingRpcOldRef.Remove(unitId);
+            _pendingSpawnOldRef.Remove(unitId);
+        }
+
+        public void OnExplicitSpawn(long unitId)
+        {
+            if (unitId <= 0) return;
+            PruneDeadRemovedRefs();
+            // Retain the outgoing Hero ref (including across a Disappear -> Spawn or 1003 -> Spawn pair!)
+            // so a lagging roster sample still holding the old ref cannot become the new baseline!
+            if (_baselines.TryGetValue(unitId, out var oldRef) && oldRef != null)
+            {
+                _pendingSpawnOldRef[unitId] = oldRef;
+            }
+            else if (_pendingRpcOldRef.TryGetValue(unitId, out var rpcOld) && rpcOld != null)
+            {
+                _pendingSpawnOldRef[unitId] = rpcOld;
+            }
+            else if (_recentlyRemovedRef.TryGetValue(unitId, out var removedWeak) && removedWeak != null)
+            {
+                object removedRef = removedWeak.Target;
+                if (removedRef != null)
+                {
+                    _pendingSpawnOldRef[unitId] = removedRef;
+                }
+            }
+            _recentlyRemovedRef.Remove(unitId);
+            _baselines.Remove(unitId);
+            _pendingRpcUnitIds.Remove(unitId);
+            _pendingInferredReconnectIds.Remove(unitId);
+            _pendingRpcOldRef.Remove(unitId);
+        }
+
+        public void OnFullSnapshotRpcApplied()
+        {
+            PruneDeadRemovedRefs();
+            _pendingRpcUnitIds.Clear();
+            _pendingInferredReconnectIds.Clear();
+
+            // Transfer any pending pre-snapshot 1018 spawn references onto the new 1003 snapshot boundary
+            // while retaining their outgoing Hero refs so they reconcile as snapshot replacements (NOT cleared spawns)!
+            if (_pendingSpawnOldRef.Count > 0)
+            {
+                foreach (var kv in _pendingSpawnOldRef)
+                {
+                    if (kv.Value != null) _pendingRpcOldRef[kv.Key] = kv.Value;
+                }
+                _pendingSpawnOldRef.Clear();
+            }
+
+            // Carry still-live recently-removed Hero references into snapshot reconciliation so a lagging
+            // pre-Disappear outgoing Hero visible after 1003 is rejected instead of triggering a spurious second reset!
+            if (_recentlyRemovedRef.Count > 0)
+            {
+                foreach (var kv in _recentlyRemovedRef)
+                {
+                    object target = kv.Value?.Target;
+                    if (target != null && !_baselines.ContainsKey(kv.Key))
+                    {
+                        _pendingRpcOldRef[kv.Key] = target;
+                    }
+                }
+                _recentlyRemovedRef.Clear();
+            }
+
+            if (_baselines.Count == 0 && _pendingRpcOldRef.Count == 0)
+            {
+                _awaitingInitialBaselineAfterRpc = true;
+                return;
+            }
+            _awaitingInitialBaselineAfterRpc = false;
+            foreach (long uid in _baselines.Keys)
+            {
+                _pendingRpcUnitIds.Add(uid);
+            }
+        }
+
+        public void Reconcile(
+            IReadOnlyList<(long UnitId, object HeroRef)> nonConflictingUnits,
+            out bool triggerReconnectReset,
+            out bool shouldReseedRoundTracker)
+        {
+            Reconcile(nonConflictingUnits, null, out triggerReconnectReset, out shouldReseedRoundTracker);
+        }
+
+        public void Reconcile(
+            IReadOnlyList<(long UnitId, object HeroRef)> nonConflictingUnits,
+            List<long> replacedUnitIdsOut,
+            out bool triggerReconnectReset,
+            out bool shouldReseedRoundTracker)
+        {
+            Reconcile(nonConflictingUnits, replacedUnitIdsOut, replacedUnitIdsOut, out triggerReconnectReset, out shouldReseedRoundTracker);
+        }
+
+        /// <summary>
+        /// Reconciles non-conflicting roster <c>Hero</c> references while separating snapshot/reconnect
+        /// replacements (<paramref name="snapshotReplacedUnitIdsOut"/>) from explicit 1018 spawn replacements
+        /// (<paramref name="spawnReplacedUnitIdsOut"/>) so a later 1018 spawn never inherits an unrelated
+        /// earlier 1003 snapshot's boundary!
+        /// </summary>
+        public void Reconcile(
+            IReadOnlyList<(long UnitId, object HeroRef)> nonConflictingUnits,
+            List<long> snapshotReplacedUnitIdsOut,
+            List<long> spawnReplacedUnitIdsOut,
+            out bool triggerReconnectReset,
+            out bool shouldReseedRoundTracker)
+        {
+            triggerReconnectReset = false;
+            shouldReseedRoundTracker = false;
+            snapshotReplacedUnitIdsOut?.Clear();
+            if (spawnReplacedUnitIdsOut != null && !ReferenceEquals(spawnReplacedUnitIdsOut, snapshotReplacedUnitIdsOut))
+                spawnReplacedUnitIdsOut.Clear();
+            if (nonConflictingUnits == null || nonConflictingUnits.Count == 0) return;
+
+            bool anyObserved = false;
+            var swappedThisBatch = new HashSet<long>();
+            for (int i = 0; i < nonConflictingUnits.Count; i++)
+            {
+                var item = nonConflictingUnits[i];
+                if (item.UnitId <= 0 || item.HeroRef == null) continue;
+                anyObserved = true;
+
+                if (_pendingSpawnOldRef.TryGetValue(item.UnitId, out var outgoingRef))
+                {
+                    if (ReferenceEquals(outgoingRef, item.HeroRef))
+                    {
+                        // Lagging sample still exposes the pre-spawn Hero object -> wait without setting baseline.
+                        continue;
+                    }
+                    // Replacement reference for explicit spawn arrived!
+                    _pendingSpawnOldRef.Remove(item.UnitId);
+                    _baselines[item.UnitId] = item.HeroRef;
+                    spawnReplacedUnitIdsOut?.Add(item.UnitId);
+                    continue;
+                }
+
+                if (_pendingRpcOldRef.TryGetValue(item.UnitId, out var outgoingRpcRef))
+                {
+                    if (ReferenceEquals(outgoingRpcRef, item.HeroRef))
+                    {
+                        // Lagging sample still exposes outgoing Hero object from pre-1003 removal/spawn -> wait!
+                        continue;
+                    }
+                    _pendingRpcOldRef.Remove(item.UnitId);
+                    _baselines[item.UnitId] = item.HeroRef;
+                    snapshotReplacedUnitIdsOut?.Add(item.UnitId);
+                    shouldReseedRoundTracker = true;
+                    continue;
+                }
+
+                if (_baselines.TryGetValue(item.UnitId, out var prevRef) && prevRef != null && !ReferenceEquals(prevRef, item.HeroRef))
+                {
+                    swappedThisBatch.Add(item.UnitId);
+                    snapshotReplacedUnitIdsOut?.Add(item.UnitId);
+                    if (_pendingRpcUnitIds.Remove(item.UnitId))
+                    {
+                        shouldReseedRoundTracker = true;
+                    }
+                    else if (_pendingInferredReconnectIds.Remove(item.UnitId))
+                    {
+                        // Delayed second-sample replacement from an already-inferred reconnect -> no second reset!
+                        shouldReseedRoundTracker = true;
+                    }
+                    else
+                    {
+                        triggerReconnectReset = true;
+                        shouldReseedRoundTracker = true;
+                    }
+                }
+                else if (_awaitingInitialBaselineAfterRpc && !_baselines.ContainsKey(item.UnitId))
+                {
+                    snapshotReplacedUnitIdsOut?.Add(item.UnitId);
+                }
+                _baselines[item.UnitId] = item.HeroRef;
+            }
+
+            if (anyObserved && _awaitingInitialBaselineAfterRpc)
+            {
+                _awaitingInitialBaselineAfterRpc = false;
+                shouldReseedRoundTracker = true;
+            }
+            if (triggerReconnectReset)
+            {
+                _pendingRpcUnitIds.Clear();
+                _pendingInferredReconnectIds.Clear();
+                foreach (long uid in _baselines.Keys)
+                {
+                    if (!swappedThisBatch.Contains(uid))
+                    {
+                        _pendingInferredReconnectIds.Add(uid);
+                    }
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Tracks per-unit closed-incarnation intervals so mutations enqueued BEFORE a
+    /// <see cref="PresenceEventKind.Disappear"/> OR strictly within the closed interval between
+    /// <c>Disappear</c> and a later <c>Spawn</c> (including after burst compaction) are discarded,
+    /// while post-Spawn mutations survive.
+    /// </summary>
+    public sealed class UnitIncarnationEventGate
+    {
+        private struct UnitGateState
+        {
+            public bool IsClosed;
+            public long ClosedSinceSeq;
+            public long LatestRejectedSeq;
+        }
+
+        private readonly Dictionary<long, UnitGateState> _stateByUnit = new Dictionary<long, UnitGateState>(16);
+
+        public void Reset() => _stateByUnit.Clear();
+
+        public void RecordIncarnationClosed(long unitId, long closureSeq)
+        {
+            if (unitId <= 0 || closureSeq <= 0) return;
+            _stateByUnit.TryGetValue(unitId, out var st);
+            if (!st.IsClosed)
+            {
+                st.IsClosed = true;
+                st.ClosedSinceSeq = closureSeq;
+            }
+            if (closureSeq > st.LatestRejectedSeq) st.LatestRejectedSeq = closureSeq;
+            _stateByUnit[unitId] = st;
+        }
+
+        public void RecordIncarnationOpened(long unitId, long spawnSeq, bool closedPriorIncarnation = false, long priorClosureSeq = 0)
+        {
+            if (unitId <= 0 || spawnSeq <= 0) return;
+            _stateByUnit.TryGetValue(unitId, out var st);
+            if (st.IsClosed || closedPriorIncarnation)
+            {
+                long intervalEnd = Math.Max(priorClosureSeq, spawnSeq - 1);
+                if (intervalEnd > st.LatestRejectedSeq) st.LatestRejectedSeq = intervalEnd;
+                st.IsClosed = false;
+                st.ClosedSinceSeq = 0;
+                _stateByUnit[unitId] = st;
+            }
+        }
+
+        /// <summary>
+        /// Reopens a unit previously closed before a full snapshot (<paramref name="snapshotResetSeq"/>) once
+        /// the replacement roster reference is confirmed, preserving rejection of all pre-snapshot events while
+        /// leaving any post-snapshot Disappear (<c>ClosedSinceSeq &gt; snapshotResetSeq</c>) closed!
+        /// </summary>
+        public void ReopenFromFullSnapshot(long unitId, long snapshotResetSeq)
+        {
+            if (unitId <= 0) return;
+            if (!_stateByUnit.TryGetValue(unitId, out var st) || !st.IsClosed) return;
+            // Honor any Disappear received AFTER the snapshot reset!
+            if (snapshotResetSeq > 0 && st.ClosedSinceSeq > snapshotResetSeq) return;
+            long cutoff = Math.Max(st.LatestRejectedSeq, Math.Max(st.ClosedSinceSeq, snapshotResetSeq));
+            st.LatestRejectedSeq = cutoff;
+            st.IsClosed = false;
+            st.ClosedSinceSeq = 0;
+            _stateByUnit[unitId] = st;
+        }
+
+        /// <summary>
+        /// Reopens all units closed BEFORE a full snapshot (<paramref name="snapshotResetSeq"/>), converting
+        /// their closure into a strict pre-snapshot rejection cutoff (<c>LatestRejectedSeq</c>) so same-frame
+        /// post-snapshot events (e.g. <c>Disappear(10) -> 1003(20) -> Buff(25)</c>) survive while pre-snapshot
+        /// events remain rejected and any post-snapshot Disappear stays closed!
+        /// </summary>
+        public void ReopenAllClosedBeforeSnapshot(long snapshotResetSeq)
+        {
+            if (_stateByUnit.Count == 0) return;
+            List<long> toReopen = null;
+            foreach (var kv in _stateByUnit)
+            {
+                if (!kv.Value.IsClosed) continue;
+                if (snapshotResetSeq > 0 && kv.Value.ClosedSinceSeq > snapshotResetSeq) continue;
+                if (toReopen == null) toReopen = new List<long>(4);
+                toReopen.Add(kv.Key);
+            }
+            if (toReopen == null) return;
+            for (int i = 0; i < toReopen.Count; i++)
+            {
+                ReopenFromFullSnapshot(toReopen[i], snapshotResetSeq);
+            }
+        }
+
+        /// <summary>
+        /// Records a non-Disappear retirement cutoff (e.g., HP death or confirmed roster departure) so old
+        /// deferred effects queued before <paramref name="cutoffSeq"/> cannot kill a later same-ID respawn!
+        /// </summary>
+        public void RecordRetirementCutoff(long unitId, long cutoffSeq)
+        {
+            if (unitId <= 0 || cutoffSeq <= 0) return;
+            _stateByUnit.TryGetValue(unitId, out var st);
+            if (cutoffSeq > st.LatestRejectedSeq) st.LatestRejectedSeq = cutoffSeq;
+            _stateByUnit[unitId] = st;
+        }
+
+        public bool IsSupersededByClosure(long unitId, long eventSeq)
+        {
+            if (unitId <= 0 || eventSeq <= 0) return false;
+            if (!_stateByUnit.TryGetValue(unitId, out var st)) return false;
+            if (eventSeq <= st.LatestRejectedSeq) return true;
+            if (st.IsClosed && eventSeq >= st.ClosedSinceSeq) return true;
+            return false;
         }
     }
 }

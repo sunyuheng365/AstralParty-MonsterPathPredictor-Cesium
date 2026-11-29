@@ -10,8 +10,8 @@ namespace MonsterPathPredictor.Runtime
     /// Safely hooks unconflicted <c>NetManager.RPC</c> server-callback delegates (never touching RPCs
     /// already managed by <c>CesiumLoader.SDK.Gameplay.GameEvents.HookSlot</c>) so live protocol packets
     /// (<c>1026</c>, <c>1015</c>, <c>1117</c>, <c>5022</c>, <c>5214</c>, <c>1086</c>, <c>1018</c>,
-    /// <c>1096</c>, <c>RefreshRoomStateS2C</c>, <c>WatchRefreshRoomStateS2C</c>) are observed synchronously
-    /// on arrival before presentation <c>UniTask</c> awaits.
+    /// <c>1096</c>, <c>RunningGameS2C</c>, <c>SyncRoomS2C</c>, <c>WatchRefreshRoomStateS2C</c>) are
+    /// observed synchronously on arrival before presentation <c>UniTask</c> awaits.
     /// </summary>
     internal sealed class RpcProtocolHookBridge
     {
@@ -23,7 +23,9 @@ namespace MonsterPathPredictor.Runtime
         public event Action<MapIndexChangeS2C> MapIndexChanged;
         public event Action<MonsterRefreshS2C> MonsterRefreshed;
         public event Action<HeroSkillMoveEffectS2C> SkillMoveEffectsQueued;
-        public event Action FullRoomSnapshotReceived;
+        public event Action<party.model.Room> FullRoomSnapshotReceived;
+
+        public object CurrentActionLogic => _skillMoveEffect.Original?.Target;
 
         private sealed class Slot<TDelegate> where TDelegate : Delegate
         {
@@ -61,7 +63,8 @@ namespace MonsterPathPredictor.Runtime
         private readonly Slot<MapIndexChangeS2CRPC.OnMapIndexChangeS2CServerDelegate> _mapIndexChange = new Slot<MapIndexChangeS2CRPC.OnMapIndexChangeS2CServerDelegate>();
         private readonly Slot<MonsterRefreshS2CRPC.OnMonsterRefreshS2CServerDelegate> _monsterRefresh = new Slot<MonsterRefreshS2CRPC.OnMonsterRefreshS2CServerDelegate>();
         private readonly Slot<HeroSkillMoveEffectS2CRPC.OnHeroSkillMoveEffectS2CServerDelegate> _skillMoveEffect = new Slot<HeroSkillMoveEffectS2CRPC.OnHeroSkillMoveEffectS2CServerDelegate>();
-        private readonly Slot<RefreshRoomStateS2CRPC.OnRefreshRoomStateS2CServerDelegate> _refreshRoom = new Slot<RefreshRoomStateS2CRPC.OnRefreshRoomStateS2CServerDelegate>();
+        private readonly Slot<RunningGameS2CRPC.OnRunningGameS2CServerDelegate> _runningGame = new Slot<RunningGameS2CRPC.OnRunningGameS2CServerDelegate>();
+        private readonly Slot<SyncRoomS2CRPC.OnSyncRoomS2CServerDelegate> _syncRoom = new Slot<SyncRoomS2CRPC.OnSyncRoomS2CServerDelegate>();
         private readonly Slot<WatchRefreshRoomStateS2CRPC.OnWatchRefreshRoomStateS2CServerDelegate> _watchRefreshRoom = new Slot<WatchRefreshRoomStateS2CRPC.OnWatchRefreshRoomStateS2CServerDelegate>();
 
         private static RPCMsgManager TryGetRpc()
@@ -122,14 +125,35 @@ namespace MonsterPathPredictor.Runtime
                         orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(SkillMoveEffectsQueued, m); return orig(m, err, d); },
                         w => rpc.HeroSkillMoveEffectS2C.OnHeroSkillMoveEffectS2CServerCallBackAsync = w);
 
-                if (rpc.RefreshRoomStateS2C != null)
-                    _refreshRoom.Ensure(rpc.RefreshRoomStateS2C, rpc.RefreshRoomStateS2C.OnRefreshRoomStateS2CServerCallBackAsync,
-                        orig => (m, err, d) => { if (err == 0) SafeInvoke(FullRoomSnapshotReceived); return orig(m, err, d); },
-                        w => rpc.RefreshRoomStateS2C.OnRefreshRoomStateS2CServerCallBackAsync = w);
+                // Hook ONLY roster-bearing full room snapshot callbacks (RunningGameS2C=1003, SyncRoomS2C,
+                // WatchRefreshRoomStateS2C) and require a non-null Room in State.Running (matching shipped
+                // RoomLogic.OnRunningGameS2CServerCallBack / OnSyncRoomS2CServerCallBack IL where Ready1/Wait/Finish
+                // do NOT start/sync a battle roster!). Never hook RefreshRoomStateS2C (non-roster metadata ack).
+                if (rpc.RunningGameS2C != null)
+                    _runningGame.Ensure(rpc.RunningGameS2C, rpc.RunningGameS2C.OnRunningGameS2CServerCallBackAsync,
+                        orig => (m, err, d) =>
+                        {
+                            if (TryExtractRunningRoom(m, err, out var room)) SafeInvoke(FullRoomSnapshotReceived, room);
+                            return orig(m, err, d);
+                        },
+                        w => rpc.RunningGameS2C.OnRunningGameS2CServerCallBackAsync = w);
+
+                if (rpc.SyncRoomS2C != null)
+                    _syncRoom.Ensure(rpc.SyncRoomS2C, rpc.SyncRoomS2C.OnSyncRoomS2CServerCallBackAsync,
+                        orig => (m, err, d) =>
+                        {
+                            if (TryExtractSyncRoom(m, err, out var room)) SafeInvoke(FullRoomSnapshotReceived, room);
+                            return orig(m, err, d);
+                        },
+                        w => rpc.SyncRoomS2C.OnSyncRoomS2CServerCallBackAsync = w);
 
                 if (rpc.WatchRefreshRoomStateS2C != null)
                     _watchRefreshRoom.Ensure(rpc.WatchRefreshRoomStateS2C, rpc.WatchRefreshRoomStateS2C.OnWatchRefreshRoomStateS2CServerCallBackAsync,
-                        orig => (m, err, d) => { if (err == 0) SafeInvoke(FullRoomSnapshotReceived); return orig(m, err, d); },
+                        orig => (m, err, d) =>
+                        {
+                            if (TryExtractWatchRoom(m, err, out var room)) SafeInvoke(FullRoomSnapshotReceived, room);
+                            return orig(m, err, d);
+                        },
                         w => rpc.WatchRefreshRoomStateS2C.OnWatchRefreshRoomStateS2CServerCallBackAsync = w);
             }
             catch { }
@@ -158,8 +182,10 @@ namespace MonsterPathPredictor.Runtime
                         _monsterRefresh.Restore(rpc.MonsterRefreshS2C, rpc.MonsterRefreshS2C.OnMonsterRefreshS2CServerCallBackAsync, w => rpc.MonsterRefreshS2C.OnMonsterRefreshS2CServerCallBackAsync = w);
                     if (rpc.HeroSkillMoveEffectS2C != null)
                         _skillMoveEffect.Restore(rpc.HeroSkillMoveEffectS2C, rpc.HeroSkillMoveEffectS2C.OnHeroSkillMoveEffectS2CServerCallBackAsync, w => rpc.HeroSkillMoveEffectS2C.OnHeroSkillMoveEffectS2CServerCallBackAsync = w);
-                    if (rpc.RefreshRoomStateS2C != null)
-                        _refreshRoom.Restore(rpc.RefreshRoomStateS2C, rpc.RefreshRoomStateS2C.OnRefreshRoomStateS2CServerCallBackAsync, w => rpc.RefreshRoomStateS2C.OnRefreshRoomStateS2CServerCallBackAsync = w);
+                    if (rpc.RunningGameS2C != null)
+                        _runningGame.Restore(rpc.RunningGameS2C, rpc.RunningGameS2C.OnRunningGameS2CServerCallBackAsync, w => rpc.RunningGameS2C.OnRunningGameS2CServerCallBackAsync = w);
+                    if (rpc.SyncRoomS2C != null)
+                        _syncRoom.Restore(rpc.SyncRoomS2C, rpc.SyncRoomS2C.OnSyncRoomS2CServerCallBackAsync, w => rpc.SyncRoomS2C.OnSyncRoomS2CServerCallBackAsync = w);
                     if (rpc.WatchRefreshRoomStateS2C != null)
                         _watchRefreshRoom.Restore(rpc.WatchRefreshRoomStateS2C, rpc.WatchRefreshRoomStateS2C.OnWatchRefreshRoomStateS2CServerCallBackAsync, w => rpc.WatchRefreshRoomStateS2C.OnWatchRefreshRoomStateS2CServerCallBackAsync = w);
                 }
@@ -167,14 +193,33 @@ namespace MonsterPathPredictor.Runtime
             catch { }
         }
 
+        internal static bool TryExtractRunningRoom(RunningGameS2C m, int err, out party.model.Room room)
+        {
+            room = (err == 0 && m != null && m.Room != null && m.Room.State == party.model.Room.Types.State.Running)
+                ? m.Room
+                : null;
+            return room != null;
+        }
+
+        internal static bool TryExtractSyncRoom(SyncRoomS2C m, int err, out party.model.Room room)
+        {
+            room = (err == 0 && m != null && m.Room != null && m.Room.State == party.model.Room.Types.State.Running)
+                ? m.Room
+                : null;
+            return room != null;
+        }
+
+        internal static bool TryExtractWatchRoom(WatchRefreshRoomStateS2C m, int err, out party.model.Room room)
+        {
+            room = (err == 0 && m != null && m.Room != null && m.Room.State == party.model.Room.Types.State.Running)
+                ? m.Room
+                : null;
+            return room != null;
+        }
+
         private static void SafeInvoke<T>(Action<T> handler, T arg)
         {
             try { handler?.Invoke(arg); } catch { }
-        }
-
-        private static void SafeInvoke(Action handler)
-        {
-            try { handler?.Invoke(); } catch { }
         }
     }
 }

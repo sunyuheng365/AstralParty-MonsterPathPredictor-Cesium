@@ -65,6 +65,7 @@ namespace MonsterPathPredictor.Runtime
         private bool _temporarilyHidden;
         private bool _positioned;
         private bool _styleSaveFailed;
+        private bool _anyMeasureFailed;
         private readonly HashSet<int> _activePopupTouchIds = new HashSet<int>();
         private readonly HashSet<int> _mouseOriginatedTouchIds = new HashSet<int>();
         private Stage _hookedStage;
@@ -72,12 +73,20 @@ namespace MonsterPathPredictor.Runtime
         private int _currentMatchGen;
         private int _currentLayoutGen;
         private long _currentSelectedMonsterId;
+        private int _currentSelectedMonsterSpawnSeq;
         private bool _currentHadVirtualState;
-        private bool _clearPressCaptured;
-        private long _clearPressSelectedMonsterId;
-        private bool _clearPressHadVirtualState;
-        private int _clearPressMatchGen;
-        private int _clearPressLayoutGen;
+        private struct ClearPressCapture
+        {
+            public long SelectedMonsterId;
+            public int SelectedSpawnSeq;
+            public bool HadVirtualState;
+            public int MatchGen;
+            public int LayoutGen;
+        }
+
+        private readonly Dictionary<int, ClearPressCapture> _clearPressCapturesByTouchId = new Dictionary<int, ClearPressCapture>(4);
+        private readonly HashSet<int> _minusPressTouchIds = new HashSet<int>();
+        private readonly HashSet<int> _plusPressTouchIds = new HashSet<int>();
         private int _popupLocalRevision;
         private int _lastRefreshDataRev = -1;
         private int _lastRefreshLocalRev = -1;
@@ -106,15 +115,56 @@ namespace MonsterPathPredictor.Runtime
 
         public void CancelPendingPress()
         {
+            CancelStageClicksForActiveTouches();
             _activePopupTouchIds.Clear();
             _mouseOriginatedTouchIds.Clear();
-            _clearPressCaptured = false;
+            _clearPressCapturesByTouchId.Clear();
+            _minusPressTouchIds.Clear();
+            _plusPressTouchIds.Clear();
             _popupLocalRevision++;
             _lastSignature = string.Empty;
         }
 
-        public event Action<long, int> MonsterSelected;
-        public event Action<long, bool, int, int> ClearRequested;
+        private void CancelStageClicksForActiveTouches()
+        {
+            try
+            {
+                var st = Stage.inst;
+                if (st == null) return;
+                // Cancel ONLY touches STILL actively owned by this popup (never canceling a touch ID
+                // that already ended outside a footer button and may have been reused by a game control!).
+                foreach (int tid in _activePopupTouchIds)
+                {
+                    try { st.CancelClick(tid); } catch { }
+                }
+            }
+            catch { }
+        }
+
+        private void PruneInactiveFooterCaptures()
+        {
+            if (_clearPressCapturesByTouchId.Count > 0)
+            {
+                List<int> stale = null;
+                foreach (int tid in _clearPressCapturesByTouchId.Keys)
+                {
+                    if (!_activePopupTouchIds.Contains(tid))
+                    {
+                        if (stale == null) stale = new List<int>(2);
+                        stale.Add(tid);
+                    }
+                }
+                if (stale != null)
+                {
+                    for (int i = 0; i < stale.Count; i++) _clearPressCapturesByTouchId.Remove(stale[i]);
+                }
+            }
+            if (_minusPressTouchIds.Count > 0) _minusPressTouchIds.IntersectWith(_activePopupTouchIds);
+            if (_plusPressTouchIds.Count > 0) _plusPressTouchIds.IntersectWith(_activePopupTouchIds);
+        }
+
+        public event Action<long, int, int, int> MonsterSelected;
+        public event Action<long, int, bool, int, int> ClearRequested;
         public event Action<int> StepsDeltaRequested;
 
         public event Action<long, int, int> VirtualPlayerSelected;
@@ -133,16 +183,19 @@ namespace MonsterPathPredictor.Runtime
             else Show();
         }
 
+        private bool _suppressedByViewport;
+
         public void Show()
         {
             _isOpen = true;
             _temporarilyHidden = false;
+            _suppressedByViewport = GRoot.inst != null && (GRoot.inst.width < 60f || GRoot.inst.height < 80f);
             _popupLocalRevision++;
             _lastSignature = string.Empty;
             EnsureCreated();
             if (_root != null && !_root.isDisposed)
             {
-                _root.visible = true;
+                _root.visible = !_suppressedByViewport;
                 // Re-insert within our sortingOrder band so reopening brings the popup to the front
                 // of any equal-sortingOrder sibling (SetChildIndex is ignored by FairyGUI for sorted children).
                 if (GRoot.inst != null && _root.parent == GRoot.inst)
@@ -157,8 +210,12 @@ namespace MonsterPathPredictor.Runtime
         {
             _isOpen = false;
             _temporarilyHidden = false;
+            CancelStageClicksForActiveTouches();
             _activePopupTouchIds.Clear();
             _mouseOriginatedTouchIds.Clear();
+            _clearPressCapturesByTouchId.Clear();
+            _minusPressTouchIds.Clear();
+            _plusPressTouchIds.Clear();
             if (_root != null && !_root.isDisposed)
             {
                 _root.visible = false;
@@ -177,8 +234,12 @@ namespace MonsterPathPredictor.Runtime
             _temporarilyHidden = hidden;
             if (hidden)
             {
+                CancelStageClicksForActiveTouches();
                 _activePopupTouchIds.Clear();
                 _mouseOriginatedTouchIds.Clear();
+                _clearPressCapturesByTouchId.Clear();
+                _minusPressTouchIds.Clear();
+                _plusPressTouchIds.Clear();
             }
             else
             {
@@ -186,13 +247,13 @@ namespace MonsterPathPredictor.Runtime
             }
             if (_root != null && !_root.isDisposed)
             {
-                _root.visible = _isOpen && !_temporarilyHidden;
+                _root.visible = _isOpen && !_temporarilyHidden && !_suppressedByViewport;
             }
         }
 
         public bool ContainsStagePoint(Vector2 stagePos)
         {
-            if (!IsOpen || _root == null || _root.isDisposed || !_root.visible) return false;
+            if (!IsOpen || _suppressedByViewport || _root == null || _root.isDisposed || !_root.visible) return false;
             try
             {
                 Vector2 local = _root.GlobalToLocal(stagePos);
@@ -213,7 +274,8 @@ namespace MonsterPathPredictor.Runtime
             long selectedMonsterId,
             PredictorSettings settings,
             int matchGeneration = 0,
-            int dataRevision = 0)
+            int dataRevision = 0,
+            int selectedMonsterSpawnSeq = 0)
         {
             if (!IsOpen) return;
             EnsureCreated();
@@ -222,12 +284,41 @@ namespace MonsterPathPredictor.Runtime
             _currentMatchGen = matchGeneration;
             _currentLayoutGen = sandbox != null ? sandbox.LayoutGeneration : 0;
             _currentSelectedMonsterId = selectedMonsterId;
+            _currentSelectedMonsterSpawnSeq = selectedMonsterSpawnSeq;
             _currentHadVirtualState = sandbox != null && sandbox.HasAnyState;
 
-            float stageWidth = GRoot.inst != null && GRoot.inst.width > 0f ? GRoot.inst.width : PanelWidth;
-            float stageHeight = GRoot.inst != null && GRoot.inst.height > 0f ? GRoot.inst.height : 720f;
+            // Treat an existing GRoot with 0 width or height as undersized (never substituting large fallbacks!).
+            float stageWidth = GRoot.inst != null ? GRoot.inst.width : PanelWidth;
+            float stageHeight = GRoot.inst != null ? GRoot.inst.height : 720f;
             int stageWInt = (int)Math.Round(stageWidth);
             int stageHInt = (int)Math.Round(stageHeight);
+
+            // Handle minimum legible viewport suppression & restoration BEFORE active-press and cache fast paths!
+            // Minimum 60x80 guarantees legible header (>=16px), close button (>=12px), tab strip (>=14px),
+            // footer (>=18px), and at least one readable list row (>=14px) without clipping glyphs.
+            bool viewportTooSmall = stageWidth < 60f || stageHeight < 80f;
+            if (viewportTooSmall)
+            {
+                if (!_suppressedByViewport)
+                {
+                    CancelPendingPress();
+                    _suppressedByViewport = true;
+                    _lastSignature = string.Empty;
+                }
+                if (_root != null && !_root.isDisposed) _root.visible = false;
+                return;
+            }
+            if (_suppressedByViewport)
+            {
+                _suppressedByViewport = false;
+                _lastSignature = string.Empty;
+                _popupLocalRevision++;
+                if (_root != null && !_root.isDisposed) _root.visible = _isOpen && !_temporarilyHidden;
+            }
+            else if (_root != null && !_root.isDisposed && !_root.visible && _isOpen && !_temporarilyHidden)
+            {
+                _root.visible = true;
+            }
 
             // Defer destructive content rebuild while any pointer/touch press that began inside our popup
             // is still active — independent of _lastSignature so Invalidate() or briefly dragging
@@ -237,6 +328,9 @@ namespace MonsterPathPredictor.Runtime
                 if (_positioned) ClampToStage();
                 return;
             }
+            // In LateUpdate (strictly after FairyGUI click dispatch), expire any footer button capture
+            // whose press already ended outside the button so later touch-ID reuse never lingers!
+            PruneInactiveFooterCaptures();
 
             // Fast-path cache hit: skip row layout, pagination, neighbor enumeration, and signature building
             // whenever neither external data/sandbox/settings nor local tab/page/stage dimensions changed.
@@ -266,11 +360,12 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
 
-            float panelW = Math.Min(PanelWidth, Math.Max(48f, stageWidth));
+            float panelW = Math.Min(PanelWidth, stageWidth);
             float padX = panelW < 220f ? 4f : Padding;
-            float contentW = Math.Max(40f, panelW - padX * 2f);
+            float contentW = Math.Max(8f, panelW - padX * 2f);
 
-            bool hasVirtualOverrides = sandbox != null && sandbox.HasOverrides;
+            int activeVirtualOverrides = sandbox != null ? sandbox.CountActiveOverrides(players) : 0;
+            bool hasVirtualOverrides = activeVirtualOverrides > 0;
             int rowsPerPage = ComputeRowsPerPage(stageHeight, hasVirtualOverrides);
             int totalPages;
             int activePageIndex;
@@ -325,9 +420,9 @@ namespace MonsterPathPredictor.Runtime
             }
 
             bool showPager = totalPages > 1;
+            _anyMeasureFailed = false;
 
-            _stepsLabel.text = panelW < 100f ? settings.PreviewSteps.ToString() : (panelW < 180f ? (settings.PreviewSteps + "格") : ("延伸 " + settings.PreviewSteps + " 格"));
-            ApplyChromeLayout(layout, panelW, padX, sandbox != null ? sandbox.OverrideCount : 0, settings.PickerHotkey);
+            ApplyChromeLayout(layout, panelW, padX, activeVirtualOverrides, settings.PickerHotkey, settings.PreviewSteps);
 
             _contentHost.RemoveChildren(0, -1, true);
             _contentHost.visible = true;
@@ -338,7 +433,7 @@ namespace MonsterPathPredictor.Runtime
 
             if (_activeTab == PickerPopupTab.Monsters)
             {
-                contentHeight = BuildMonstersTab(_visibleMonstersBuf, sandbox, selectedMonsterId, layout, contentW, padX, contentY, rowsPerPage);
+                contentHeight = BuildMonstersTab(_visibleMonstersBuf, players, sandbox, selectedMonsterId, layout, contentW, padX, contentY, rowsPerPage);
             }
             else if (_activeTab == PickerPopupTab.VirtualMove)
             {
@@ -358,9 +453,32 @@ namespace MonsterPathPredictor.Runtime
                 _pagerHost.visible = showPager && layout.PagerH > 0f;
                 if (_pagerHost.visible)
                 {
-                    _pageLabel.text = _activeTab == PickerPopupTab.Monsters
-                        ? ((activePageIndex + 1) + " / " + totalPages + " (" + _visibleMonstersBuf.Count + "只)")
-                        : ("第 " + (activePageIndex + 1) + " / " + totalPages + " 页");
+                    string[] pageCands = _activeTab == PickerPopupTab.Monsters
+                        ? new[]
+                        {
+                            (activePageIndex + 1) + " / " + totalPages + " (" + _visibleMonstersBuf.Count + "只)",
+                            (activePageIndex + 1) + "/" + totalPages + " · " + _visibleMonstersBuf.Count,
+                            (activePageIndex + 1) + "/" + totalPages,
+                            (activePageIndex + 1).ToString()
+                        }
+                        : new[]
+                        {
+                            "第 " + (activePageIndex + 1) + " / " + totalPages + " 页",
+                            (activePageIndex + 1) + " / " + totalPages,
+                            (activePageIndex + 1) + "/" + totalPages,
+                            (activePageIndex + 1).ToString()
+                        };
+                    float pageW = Math.Max(4f, _pageLabel.width);
+                    string chosenPage = pageCands[pageCands.Length - 1];
+                    for (int pi = 0; pi < pageCands.Length; pi++)
+                    {
+                        if (TryMeasureFieldTextWidth(_pageLabel, pageCands[pi], out float pw) && pw <= pageW + 0.25f)
+                        {
+                            chosenPage = pageCands[pi];
+                            break;
+                        }
+                    }
+                    FitSingleLineText(_pageLabel, chosenPage, pageW);
                     _pagerHost.SetXY(0f, contentY + contentHeight);
                 }
             }
@@ -386,15 +504,22 @@ namespace MonsterPathPredictor.Runtime
             }
             ClampToStage();
 
-            // Commit signature only AFTER full tab construction and layout succeed.
+            // Commit signature only AFTER full tab construction, layout, and every text measurement succeed.
             _hasRenderedContent = true;
-            _lastSignature = sig;
-            _lastRefreshDataRev = dataRevision;
-            _lastRefreshLocalRev = _popupLocalRevision;
-            _lastRefreshStageW = stageWInt;
-            _lastRefreshStageH = stageHInt;
-            _lastRefreshMatchGen = matchGeneration;
-            _lastRefreshSelectedId = selectedMonsterId;
+            if (!_anyMeasureFailed)
+            {
+                _lastSignature = sig;
+                _lastRefreshDataRev = dataRevision;
+                _lastRefreshLocalRev = _popupLocalRevision;
+                _lastRefreshStageW = stageWInt;
+                _lastRefreshStageH = stageHInt;
+                _lastRefreshMatchGen = matchGeneration;
+                _lastRefreshSelectedId = selectedMonsterId;
+            }
+            else
+            {
+                _lastSignature = string.Empty;
+            }
         }
 
         private static int ClampPage(int index, int totalPages)
@@ -419,12 +544,18 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnPopupTouchBegin(EventContext ctx)
         {
-            int touchId = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : -1;
-            // In FairyGUI, mouse pointers carry negative touchId (-1) while touch fingers carry >= 0.
-            // Track every concurrent touchId independently so a second finger never loses rebuild deferral
-            // and a touch is never misclassified as mouse merely because a mouse button is held simultaneously.
+            int touchId = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
+            // Clear any expired footer capture from a prior released press before starting a new press on touchId!
+            if (!_activePopupTouchIds.Contains(touchId))
+            {
+                _clearPressCapturesByTouchId.Remove(touchId);
+                _minusPressTouchIds.Remove(touchId);
+                _plusPressTouchIds.Remove(touchId);
+            }
+            // In FairyGUI desktop/mouse mode, mouse pointers use touchId == 0 while !Stage.touchScreen!
             _activePopupTouchIds.Add(touchId);
-            if (touchId < 0)
+            bool isMouse = touchId < 0 || (touchId == 0 && !Stage.touchScreen);
+            if (isMouse)
             {
                 _mouseOriginatedTouchIds.Add(touchId);
             }
@@ -435,8 +566,7 @@ namespace MonsterPathPredictor.Runtime
             if (_activePopupTouchIds.Count == 0) return;
             if (ctx == null || ctx.inputEvent == null)
             {
-                // Unidentified end event: reconcile against live Stage.touchCount instead of blindly
-                // wiping other still-held fingers!
+                // Unidentified end event: reconcile against live Stage touches instead of wiping held fingers!
                 ReconcileActiveTouchesWithStage();
                 return;
             }
@@ -455,10 +585,40 @@ namespace MonsterPathPredictor.Runtime
                     foreach (int mid in _mouseOriginatedTouchIds) _activePopupTouchIds.Remove(mid);
                     _mouseOriginatedTouchIds.Clear();
                 }
-                if (Stage.inst != null && Stage.inst.touchCount == 0 && !mouseHeld)
+                if (Stage.inst != null)
                 {
-                    _activePopupTouchIds.Clear();
-                    _mouseOriginatedTouchIds.Clear();
+                    if (Stage.inst.touchCount == 0 && !mouseHeld)
+                    {
+                        _activePopupTouchIds.Clear();
+                        _mouseOriginatedTouchIds.Clear();
+                        return;
+                    }
+                    int[] liveIds = Stage.inst.GetAllTouch(null);
+                    if (liveIds != null && _activePopupTouchIds.Count > 0)
+                    {
+                        List<int> ended = null;
+                        foreach (int trackedId in _activePopupTouchIds)
+                        {
+                            bool stillLive = false;
+                            for (int i = 0; i < liveIds.Length; i++)
+                            {
+                                if (liveIds[i] == trackedId) { stillLive = true; break; }
+                            }
+                            if (!stillLive && !(mouseHeld && _mouseOriginatedTouchIds.Contains(trackedId)))
+                            {
+                                if (ended == null) ended = new List<int>();
+                                ended.Add(trackedId);
+                            }
+                        }
+                        if (ended != null)
+                        {
+                            for (int i = 0; i < ended.Count; i++)
+                            {
+                                _activePopupTouchIds.Remove(ended[i]);
+                                _mouseOriginatedTouchIds.Remove(ended[i]);
+                            }
+                        }
+                    }
                 }
             }
             catch { }
@@ -485,20 +645,8 @@ namespace MonsterPathPredictor.Runtime
             if (_activePopupTouchIds.Count > 0)
             {
                 ReconcileActiveTouchesWithStage();
-                if (_activePopupTouchIds.Count > 0) return true;
+                return _activePopupTouchIds.Count > 0;
             }
-
-            try
-            {
-                if ((InputService.IsMouseButtonHeld(0) || InputService.IsMouseButtonPressed(0)) &&
-                    Stage.inst != null && ContainsStagePoint(Stage.inst.touchPosition))
-                {
-                    _activePopupTouchIds.Add(-1);
-                    _mouseOriginatedTouchIds.Add(-1);
-                    return true;
-                }
-            }
-            catch { }
             return false;
         }
 

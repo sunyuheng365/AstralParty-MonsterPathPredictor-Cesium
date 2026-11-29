@@ -18,7 +18,9 @@ namespace MonsterPathPredictor.Core
         public int LastEvaluatedTurnSequence;
         public int AssignedTurnSequence;
         public long AssignedOrderSequence;
+        public long LastExplicitAssignmentOrderSequence;
         public int ClearedTurnSequence;
+        public long LastClearOrderSequence;
         public int AssignmentVersion;
 
         public void SeedFromFreshSnapshot(long serverBossTargetId, int snapshotGeneration, int currentTurnSequence, long orderSeq)
@@ -28,10 +30,42 @@ namespace MonsterPathPredictor.Core
             ActiveBossTargetId = serverBossTargetId;
             AssignedTurnSequence = currentTurnSequence;
             AssignedOrderSequence = orderSeq;
+            if (serverBossTargetId != 0 && orderSeq > LastExplicitAssignmentOrderSequence)
+                LastExplicitAssignmentOrderSequence = orderSeq;
             AssignmentVersion++;
             if (serverBossTargetId == 0 && ClearedTurnSequence == currentTurnSequence)
             {
                 // Keep cleared status for current turn if already cleared; fresh 0 simply confirms no lock.
+            }
+            else if (serverBossTargetId != 0)
+            {
+                ClearedTurnSequence = -1;
+            }
+        }
+
+        /// <summary>
+        /// Seeds a delayed replacement snapshot at its captured boundary <c>(snapshotTurnSequence, snapshotOrderSeq)</c>
+        /// so a positive target assignment or marked combat received AFTER the snapshot boundary (including
+        /// later in the same turn) is preserved, while a no-op <see cref="EvaluateTurnStart"/> (0) still adopts
+        /// the authoritative snapshot correction!
+        /// </summary>
+        public void SeedFromSnapshotBoundary(long serverBossTargetId, int snapshotGeneration, int snapshotTurnSequence, long snapshotOrderSeq)
+        {
+            if (snapshotGeneration <= SeededSnapshotGeneration) return;
+            SeededSnapshotGeneration = snapshotGeneration;
+            if (snapshotOrderSeq > 0 &&
+                (LastExplicitAssignmentOrderSequence > snapshotOrderSeq || LastClearOrderSequence > snapshotOrderSeq))
+            {
+                return;
+            }
+            ActiveBossTargetId = serverBossTargetId;
+            AssignedTurnSequence = snapshotTurnSequence;
+            AssignedOrderSequence = snapshotOrderSeq;
+            if (serverBossTargetId != 0 && snapshotOrderSeq > LastExplicitAssignmentOrderSequence)
+                LastExplicitAssignmentOrderSequence = snapshotOrderSeq;
+            AssignmentVersion++;
+            if (serverBossTargetId == 0 && ClearedTurnSequence == snapshotTurnSequence)
+            {
             }
             else if (serverBossTargetId != 0)
             {
@@ -47,6 +81,8 @@ namespace MonsterPathPredictor.Core
             LastEvaluatedTurnSequence = currentTurnSequence;
             if (nearestMarkedPlayerId != 0)
             {
+                if (orderSeq > LastExplicitAssignmentOrderSequence)
+                    LastExplicitAssignmentOrderSequence = orderSeq;
                 if (ActiveBossTargetId != nearestMarkedPlayerId)
                 {
                     ActiveBossTargetId = nearestMarkedPlayerId;
@@ -82,6 +118,7 @@ namespace MonsterPathPredictor.Core
             if (assignmentIsNewer) return false;
 
             ActiveBossTargetId = 0;
+            if (combatOrderSequence > LastClearOrderSequence) LastClearOrderSequence = combatOrderSequence;
             AssignmentVersion++;
             if (isCurrentTurn)
             {

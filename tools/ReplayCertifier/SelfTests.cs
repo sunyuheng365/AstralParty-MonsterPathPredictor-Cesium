@@ -447,8 +447,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                 return 1;
             }
 
-            // Test 17: Sherry (30601) 1040.Place onto 3-neighbor fork with Front=[Red(3)] -> 5022 -> 5028 moving Blue(4)
-            //          MUST pass SkillMoveKind.ShirleyThrow to MonsterPathEngine (3-way multi-branch, 0 Det mismatch, 0 OOS).
+            // Test 17: Sherry (30602) 1040.Place onto 3-neighbor fork:
+            //   17a: When FrontNodeIds=[3] is transmitted (100% of real server casts), MUST predict 100% deterministic exit 3.
+            //   17b: When FrontNodeIds is empty (fallback without arrows), falls back to 3-way multi-branch (0 OOS).
             var dec17 = new StubDecoder();
             int tokRun17 = dec17.Register(new StubRunning
             {
@@ -459,21 +460,36 @@ namespace MonsterPathPredictor.ReplayCertifier
                     Monsters = new List<StubUnit> { new StubUnit { Id = 400, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 1, BackNodeId = -1, FrontNodeIds = new[] { 2 } } } }
                 }
             });
-            int tokPlace17 = dec17.Register(new StubAttr
+            int tokPlace17a = dec17.Register(new StubAttr
             {
                 PlayerId = 1,
-                Cause = new StubCause { Id = 30601 },
-                EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 400, Place = new StubPlace { Place = new StubPlaceInner { NodeId = 2, BackNodeId = 1, FrontNodeIds = new[] { 3 } } } } }
+                Cause = new StubCause { Id = 30602 },
+                EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 400, Place = new StubPlace { Place = new StubPlaceInner { NodeId = 2, BackNodeId = -1, FrontNodeIds = new[] { 3 } } } } }
             });
             int tokRoll17 = dec17.Register(new StubThrowDice { PlayerId = 400 });
-            int tokMove17 = dec17.Register(new StubMove { PlayerId = 400, NodeIds = new[] { 2, 4 } });
+            int tokMove17a = dec17.Register(new StubMove { PlayerId = 400, NodeIds = new[] { 2, 3 } });
             int tokFin17 = dec17.Register(new StubFinish());
-            var res17 = ReplayEvaluator.EvaluateBytes("sherry-1040",
-                ConcatFrames(MakeFrame(1003, tokRun17), MakeFrame(1040, tokPlace17), MakeFrame(5022, tokRoll17), MakeFrame(5028, tokMove17), MakeFrame(1016, tokFin17)),
+            var res17a = ReplayEvaluator.EvaluateBytes("sherry-1040-known-front",
+                ConcatFrames(MakeFrame(1003, tokRun17), MakeFrame(1040, tokPlace17a), MakeFrame(5022, tokRoll17), MakeFrame(5028, tokMove17a), MakeFrame(1016, tokFin17)),
                 dec17, forkCatalog);
-            if (res17.ReplaysVerified != 1 || res17.Buckets["ForkStart"].ProbTotal != 1 || res17.Buckets["ForkStart"].DetTotal != 0 || res17.OutOfSupportPredictions != 0)
+            if (res17a.ReplaysVerified != 1 || res17a.Buckets["ForkStart"].DetHits != 1 || res17a.Buckets["ForkStart"].DetTotal != 1 || res17a.Buckets["ForkStart"].ProbTotal != 0)
             {
-                Console.Error.WriteLine($"SELF-TEST FAILED (Test 17): Sherry SkillMoveKind not propagated (prob={res17.Buckets["ForkStart"].ProbTotal}, det={res17.Buckets["ForkStart"].DetTotal}, oos={res17.OutOfSupportPredictions}).");
+                Console.Error.WriteLine($"SELF-TEST FAILED (Test 17a): Sherry known FrontNodeIds must be 100% deterministic (det={res17a.Buckets["ForkStart"].DetHits}/{res17a.Buckets["ForkStart"].DetTotal}, prob={res17a.Buckets["ForkStart"].ProbTotal}).");
+                return 1;
+            }
+            int tokPlace17b = dec17.Register(new StubAttr
+            {
+                PlayerId = 1,
+                Cause = new StubCause { Id = 30602 },
+                EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 400, Place = new StubPlace { Place = new StubPlaceInner { NodeId = 2, BackNodeId = -1, FrontNodeIds = Array.Empty<int>() } } } }
+            });
+            int tokMove17b = dec17.Register(new StubMove { PlayerId = 400, NodeIds = new[] { 2, 4 } });
+            var res17b = ReplayEvaluator.EvaluateBytes("sherry-1040-empty-front",
+                ConcatFrames(MakeFrame(1003, tokRun17), MakeFrame(1040, tokPlace17b), MakeFrame(5022, tokRoll17), MakeFrame(5028, tokMove17b), MakeFrame(1016, tokFin17)),
+                dec17, forkCatalog);
+            if (res17b.ReplaysVerified != 1 || res17b.Buckets["ForkStart"].ProbTotal != 1 || res17b.Buckets["ForkStart"].DetTotal != 0 || res17b.OutOfSupportPredictions != 0)
+            {
+                Console.Error.WriteLine($"SELF-TEST FAILED (Test 17b): Sherry empty FrontNodeIds fallback broken (prob={res17b.Buckets["ForkStart"].ProbTotal}, det={res17b.Buckets["ForkStart"].DetTotal}, oos={res17b.OutOfSupportPredictions}).");
                 return 1;
             }
 

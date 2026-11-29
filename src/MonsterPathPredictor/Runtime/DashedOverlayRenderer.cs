@@ -69,6 +69,7 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<GGraph> _lineGraphPool = new List<GGraph>();
         private readonly List<PooledPill> _pillPool = new List<PooledPill>();
         private long _stableHeaderMonsterId;
+        private int _stableHeaderSpawnSeq;
         private float _stableHeaderHeight;
         private readonly Dictionary<int, Point2> _screenCache = new Dictionary<int, Point2>();
         private readonly Dictionary<int, int> _forkTagStack = new Dictionary<int, int>();
@@ -589,9 +590,10 @@ namespace MonsterPathPredictor.Runtime
             float measuredHeight = vb.FromSprite ? Math.Max(1.0f, vb.TopWorld.y - basePos.y) : 1.95f;
 
             long mid = selectedMonster.State != null ? selectedMonster.State.MonsterId : 0;
+            int spawnSeq = selectedMonster.State != null ? selectedMonster.State.SpawnSequence : 0;
             if (mid != 0)
             {
-                if (_stableHeaderMonsterId == mid)
+                if (_stableHeaderMonsterId == mid && _stableHeaderSpawnSeq == spawnSeq)
                 {
                     if (measuredHeight > _stableHeaderHeight + 0.08f || _stableHeaderHeight - measuredHeight > 0.60f)
                     {
@@ -602,6 +604,7 @@ namespace MonsterPathPredictor.Runtime
                 else
                 {
                     _stableHeaderMonsterId = mid;
+                    _stableHeaderSpawnSeq = spawnSeq;
                     _stableHeaderHeight = measuredHeight;
                 }
             }
@@ -882,35 +885,136 @@ namespace MonsterPathPredictor.Runtime
                     size = effFontSize,
                     bold = true,
                     color = textColor,
+                    align = AlignType.Center,
                     outline = 1.5f,
                     outlineColor = outlineCol
                 };
+                bool hasExplicitNewline = text.IndexOf('\n') >= 0;
                 pill.Text.autoSize = AutoSizeType.Both;
+                pill.Text.singleLine = !hasExplicitNewline;
                 pill.Text.text = text;
 
-                float measuredH = (float)Math.Ceiling(Math.Max(compact ? 18f : 16f, pill.Text.height + padY * 2f));
-                float maxAllowedH = maxPillHeight > 8f ? maxPillHeight : float.MaxValue;
-                float h = Math.Min(measuredH, maxAllowedH);
-                float minW = compact ? Math.Min(h, 24f) : 18f;
-                float maxAllowedW = maxPillWidth > 20f ? maxPillWidth : float.MaxValue;
-                float measuredW = (float)Math.Ceiling(Math.Max(minW, pill.Text.width + padX * 2f));
-                float w = Math.Min(measuredW, maxAllowedW);
-                if (measuredW > maxAllowedW || measuredH > maxAllowedH)
+                float rawTextW = pill.Text.width;
+                float rawTextH = pill.Text.height;
+                bool measureOk = PopupPagination.IsValidMeasuredWidth(rawTextW) && PopupPagination.IsValidMeasuredWidth(rawTextH);
+                if (!measureOk)
                 {
-                    pill.Text.autoSize = AutoSizeType.None;
-                    pill.Text.singleLine = true;
-                    pill.Text.verticalAlign = VertAlignType.Middle;
-                    pill.Text.SetSize(Math.Max(8f, w - padX * 2f), Math.Max(6f, h - padY * 2f));
+                    rawTextW = 0f;
+                    rawTextH = 0f;
                 }
 
-                pill.Root.SetSize(w, h);
-                pill.Bg.SetSize(w, h);
-                float r = Math.Min(6f, Math.Min(h, w) * 0.5f);
-                var pillBorder = new Color(textColor.r, textColor.g, textColor.b, 0.38f * alphaFactor);
-                pill.Bg.shape.DrawRoundRect(1f, pillBorder, bgColor, r, r, r, r);
-                pill.Text.SetXY(
-                    (float)Math.Round((w - pill.Text.width) * 0.5f),
-                    (float)Math.Round((h - pill.Text.height) * 0.5f));
+                float measuredH = (float)Math.Ceiling(Math.Max(compact ? 18f : 16f, rawTextH + padY * 2f));
+                float maxAllowedH = maxPillHeight > 0f ? maxPillHeight : float.MaxValue;
+                float h = Math.Min(measuredH, maxAllowedH);
+                float minW = compact ? Math.Min(h, 24f) : 18f;
+                float maxAllowedW = maxPillWidth > 0f ? maxPillWidth : float.MaxValue;
+                PopupPagination.ComputePillHorizontalBudget(maxAllowedW, padX, out float effPadX, out float maxInnerW);
+                float measuredW = (float)Math.Ceiling(Math.Max(minW, rawTextW + effPadX * 2f));
+                float w = Math.Min(measuredW, maxAllowedW);
+                if (pill.Root.container != null) pill.Root.container.clipRect = null;
+                if (measureOk && (measuredW > maxAllowedW || measuredH > maxAllowedH))
+                {
+                    try
+                    {
+                        pill.Text.autoSize = AutoSizeType.Both;
+                        pill.Text.singleLine = true;
+                        bool fitOk = PopupPagination.TryResolvePillOverflowLayout(
+                            text,
+                            compact,
+                            padX,
+                            padY,
+                            maxAllowedW,
+                            maxAllowedH,
+                            cand =>
+                            {
+                                pill.Text.text = cand;
+                                return (pill.Text.textWidth, pill.Text.height);
+                            },
+                            out string finalText,
+                            out float resolvedW,
+                            out float resolvedH,
+                            out bool needsFixedBox);
+                        measureOk = fitOk && !string.IsNullOrEmpty(finalText);
+                        w = resolvedW;
+                        h = resolvedH;
+                        if (measureOk && needsFixedBox)
+                        {
+                            float innerW = Math.Max(0f, Math.Min(maxInnerW, w - effPadX * 2f));
+                            float innerH = Math.Max(4f, h - padY * 2f);
+                            if (innerW <= 0f)
+                            {
+                                measureOk = false;
+                            }
+                            else
+                            {
+                                // Fit line height inside innerH so FairyGUI's single-line line-0 layout never overflows!
+                                int curFs = fontSize;
+                                while (curFs > 7)
+                                {
+                                    pill.Text.autoSize = AutoSizeType.Both;
+                                    pill.Text.singleLine = true;
+                                    pill.Text.text = finalText;
+                                    if (PopupPagination.IsValidMeasuredWidth(pill.Text.height) && pill.Text.height <= innerH + 0.25f)
+                                        break;
+                                    curFs--;
+                                    var shrunkFmt = pill.Text.textFormat;
+                                    shrunkFmt.size = curFs;
+                                    pill.Text.textFormat = shrunkFmt;
+                                }
+                                pill.Text.autoSize = AutoSizeType.None;
+                                pill.Text.singleLine = true;
+                                pill.Text.verticalAlign = VertAlignType.Middle;
+                                pill.Text.SetSize(innerW, innerH);
+                                if (pill.Root.container != null) pill.Root.container.clipRect = new Rect(0f, 0f, w, h);
+                            }
+                        }
+                        else if (measureOk)
+                        {
+                            pill.Text.autoSize = AutoSizeType.Both;
+                            pill.Text.singleLine = true;
+                            if (pill.Root.container != null) pill.Root.container.clipRect = null;
+                        }
+                        pill.Text.text = measureOk ? finalText : string.Empty;
+                    }
+                    catch
+                    {
+                        measureOk = false;
+                        try { pill.Text.text = string.Empty; } catch { }
+                    }
+                }
+
+                if (measureOk)
+                {
+                    float tw = pill.Text.width;
+                    float th = pill.Text.height;
+                    if (!PopupPagination.IsValidMeasuredWidth(tw) || !PopupPagination.IsValidMeasuredWidth(th) ||
+                        !PopupPagination.IsValidMeasuredWidth(w) || !PopupPagination.IsValidMeasuredWidth(h))
+                    {
+                        measureOk = false;
+                    }
+                    else
+                    {
+                        pill.Root.SetSize(w, h);
+                        if (pill.Root.container != null && pill.Root.container.clipRect.HasValue)
+                            pill.Root.container.clipRect = new Rect(0f, 0f, w, h);
+                        pill.Bg.SetSize(w, h);
+                        float r = Math.Min(6f, Math.Min(h, w) * 0.5f);
+                        var pillBorder = new Color(textColor.r, textColor.g, textColor.b, 0.38f * alphaFactor);
+                        pill.Bg.shape.DrawRoundRect(1f, pillBorder, bgColor, r, r, r, r);
+                        pill.Text.SetXY(
+                            (float)Math.Round((w - tw) * 0.5f),
+                            (float)Math.Round((h - th) * 0.5f));
+                    }
+                }
+                if (!measureOk)
+                {
+                    // Never pass NaN/invalid dimensions into FairyGUI positioning; keep hidden for clean retry!
+                    try { pill.Text.text = string.Empty; } catch { }
+                    try { pill.Text.SetXY(0f, 0f); } catch { }
+                    try { pill.Root.visible = false; } catch { }
+                    w = 0f;
+                    h = 0f;
+                }
 
                 pill.Width = w;
                 pill.Height = h;
@@ -920,7 +1024,8 @@ namespace MonsterPathPredictor.Runtime
                 pill.LastCompact = compact;
                 pill.LastMaxWidth = maxPillWidth;
                 pill.LastMaxHeight = maxPillHeight;
-                pill.HasContent = true;
+                // Only cache as final when text measurement succeeded so transient font errors retry next frame.
+                pill.HasContent = measureOk;
             }
 
             return pill;
@@ -928,8 +1033,10 @@ namespace MonsterPathPredictor.Runtime
 
         private void PlacePill(PooledPill pill, Point2 center)
         {
+            if (pill == null || !pill.HasContent || pill.Width <= 0f || pill.Height <= 0f) return;
             float left = (float)Math.Round(center.X - pill.Width * 0.5f);
             float top = (float)Math.Round(center.Y - pill.Height * 0.5f);
+            if (float.IsNaN(left) || float.IsInfinity(left) || float.IsNaN(top) || float.IsInfinity(top)) return;
             if (!pill.HasPos || Math.Abs(left - pill.LastX) >= 0.5f || Math.Abs(top - pill.LastY) >= 0.5f)
             {
                 pill.Root.SetXY(left, top);
@@ -950,9 +1057,16 @@ namespace MonsterPathPredictor.Runtime
         private void DrawPillLabel(Point2 center, string text, int fontSize, Color textColor, float viewW, float viewH, bool compact = false)
         {
             if (textColor.a <= 0f || !IsAnchorNearViewport(center, viewW, viewH)) return;
-            float maxW = Math.Max(24f, viewW - 8f);
-            float maxH = Math.Max(10f, viewH - 4f);
+            float maxW = Math.Min(viewW, viewW - 8f);
+            float maxH = Math.Min(viewH, viewH - 4f);
+            if (maxW < 18f || maxH < 10f) return;
             var pill = PreparePill(text, fontSize, textColor, compact, maxW, maxH);
+            if (!pill.HasContent)
+            {
+                _usedPills--;
+                HidePooledPill(pill);
+                return;
+            }
             var chosen = FindNonOverlappingPillCenter(center, pill.Width, pill.Height, compact ? 2f : 4f, viewW, viewH, out bool hasOverlap);
             // When viewport is saturated, suppress low-priority compact step badges instead of drawing over primary labels.
             if (compact && hasOverlap)
@@ -978,9 +1092,16 @@ namespace MonsterPathPredictor.Runtime
         {
             placedTopY = hasPriorTop ? priorTopY : baseCenter.Y;
             if (textColor.a <= 0f || !IsAnchorNearViewport(baseCenter, viewW, viewH)) return false;
-            float maxW = Math.Max(24f, viewW - 8f);
-            float maxH = Math.Max(10f, viewH - 4f);
+            float maxW = Math.Min(viewW, viewW - 8f);
+            float maxH = Math.Min(viewH, viewH - 4f);
+            if (maxW < 18f || maxH < 10f) return false;
             var pill = PreparePill(text, fontSize, textColor, compact: false, maxW, maxH);
+            if (!pill.HasContent)
+            {
+                _usedPills--;
+                HidePooledPill(pill);
+                return false;
+            }
             float prefY = hasPriorTop
                 ? (priorTopY - gapPx - pill.Height * 0.5f)
                 : baseCenter.Y;
@@ -1007,9 +1128,16 @@ namespace MonsterPathPredictor.Runtime
             float viewH)
         {
             if (textColor.a <= 0f || !IsAnchorNearViewport(baseCenter, viewW, viewH)) return;
-            float maxW = Math.Max(24f, viewW - 8f);
-            float maxH = Math.Max(10f, viewH - 4f);
+            float maxW = Math.Min(viewW, viewW - 8f);
+            float maxH = Math.Min(viewH, viewH - 4f);
+            if (maxW < 18f || maxH < 10f) return;
             var pill = PreparePill(text, fontSize, textColor, compact: false, maxW, maxH);
+            if (!pill.HasContent)
+            {
+                _usedPills--;
+                HidePooledPill(pill);
+                return;
+            }
             var chosen = FindNonOverlappingPillCenter(baseCenter, pill.Width, pill.Height, gapPx, viewW, viewH, out _);
             PlacePill(pill, chosen);
         }
@@ -1233,6 +1361,7 @@ namespace MonsterPathPredictor.Runtime
         public void ClearStableHeaderCache()
         {
             _stableHeaderMonsterId = 0;
+            _stableHeaderSpawnSeq = 0;
             _stableHeaderHeight = 0f;
         }
 

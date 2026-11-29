@@ -4,6 +4,9 @@
     <IsPackable>false</IsPackable>
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>
+    <RefsDir Condition="'$(RefsDir)' == ''">$(MSBuildThisFileDirectory)..\..\refs\</RefsDir>
+    <HasGameRefs Condition="Exists('$(RefsDir)AstralParty.Runtime.dll') and Exists('$(RefsDir)CesiumLoader.SDK.dll') and Exists('$(RefsDir)UnityEngine.CoreModule.dll') and Exists('$(RefsDir)UniTask.dll') and Exists('$(RefsDir)Google.Protobuf.Runtime.dll')">true</HasGameRefs>
+    <DefineConstants Condition="'$(HasGameRefs)' == 'true'">$(DefineConstants);HAS_GAME_REFS</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
@@ -12,7 +15,35 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
   </ItemGroup>
 
-  <ItemGroup>
+  <ItemGroup Condition="'$(HasGameRefs)' == 'true'">
+    <ProjectReference Include="..\..\src\MonsterPathPredictor\MonsterPathPredictor.csproj" />
+    <Reference Include="CesiumLoader.SDK">
+      <HintPath>$(RefsDir)CesiumLoader.SDK.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="AstralParty.Runtime">
+      <HintPath>$(RefsDir)AstralParty.Runtime.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(RefsDir)UnityEngine.CoreModule.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="UniTask">
+      <HintPath>$(RefsDir)UniTask.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="Google.Protobuf.Runtime">
+      <HintPath>$(RefsDir)Google.Protobuf.Runtime.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(HasGameRefs)' != 'true'">
     <Compile Include="..\..\src\MonsterPathPredictor\Core\*.cs" Link="Core\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="Unicode15_1_GraphemeBreakTest.txt" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

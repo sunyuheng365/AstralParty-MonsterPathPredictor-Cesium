@@ -40,6 +40,8 @@ namespace MonsterPathPredictor.Core
         private readonly Dictionary<long, bool> _provisionalInferredActedSawServerTrue = new Dictionary<long, bool>();
         private readonly Dictionary<long, (bool Value, int Round, bool IsCarriedStale)> _serverActionEndHistory =
             new Dictionary<long, (bool Value, int Round, bool IsCarriedStale)>();
+        private readonly Dictionary<long, int> _lastActedTurnSeqByMonster = new Dictionary<long, int>();
+        private readonly Dictionary<long, int> _provisionalLastActedTurnSeqByMonster = new Dictionary<long, int>();
 
         private long _activeActorId;
         private int _activeActorStartedRound = -1;
@@ -70,6 +72,8 @@ namespace MonsterPathPredictor.Core
             _serverActedMonsterIdsThisRound.Clear();
             _provisionalInferredActedSawServerTrue.Clear();
             _serverActionEndHistory.Clear();
+            _lastActedTurnSeqByMonster.Clear();
+            _provisionalLastActedTurnSeqByMonster.Clear();
             _activeActorId = 0;
             _activeActorStartedRound = -1;
             _lastObservedRound = -1;
@@ -206,6 +210,11 @@ namespace MonsterPathPredictor.Core
 
         public void ReseedFromFullSnapshot(int snapshotRound, IReadOnlyList<(long MonsterId, bool ActionEnd)> entries)
         {
+            ReseedFromSnapshotBoundary(snapshotRound, snapshotTurnSeq: int.MaxValue, entries);
+        }
+
+        public void ReseedFromSnapshotBoundary(int snapshotRound, int snapshotTurnSeq, IReadOnlyList<(long MonsterId, bool ActionEnd)> entries)
+        {
             if (snapshotRound >= 0)
             {
                 if (_lastObservedRound >= 0 && snapshotRound < _lastObservedRound)
@@ -230,11 +239,41 @@ namespace MonsterPathPredictor.Core
 
             if (entries == null || entries.Count == 0) return;
             int roundKey = snapshotRound >= 0 ? snapshotRound : EffectiveRoundNumber;
+            // When a provisional next round (e.g. R7) is already active and this delayed snapshot belongs to
+            // the earlier confirmed round (e.g. R6), apply snapshot entries strictly to the confirmed round's
+            // sets without erasing or polluting provisional-round completions!
+            bool applyOnlyToConfirmedRound = _hasProvisionalNextRound &&
+                                             snapshotRound >= 0 &&
+                                             snapshotRound < _provisionalNextRoundNumber;
             for (int i = 0; i < entries.Count; i++)
             {
                 long mid = entries[i].MonsterId;
                 bool actionEnd = entries[i].ActionEnd;
                 if (mid == 0) continue;
+
+                // Preserve any turn completion observed AFTER this snapshot boundary!
+                if (!actionEnd &&
+                    snapshotTurnSeq < int.MaxValue &&
+                    ((_lastActedTurnSeqByMonster.TryGetValue(mid, out int actedTurn) && actedTurn > snapshotTurnSeq) ||
+                     (_hasProvisionalNextRound && _provisionalLastActedTurnSeqByMonster.TryGetValue(mid, out int provActedTurn) && provActedTurn > snapshotTurnSeq)))
+                {
+                    continue;
+                }
+
+                if (applyOnlyToConfirmedRound)
+                {
+                    _serverActionEndHistory[mid] = (actionEnd, roundKey, false);
+                    if (actionEnd)
+                    {
+                        _serverActedMonsterIdsThisRound.Add(mid);
+                    }
+                    else
+                    {
+                        _serverActedMonsterIdsThisRound.Remove(mid);
+                        _inferredActedSawServerTrue.Remove(mid);
+                    }
+                    continue;
+                }
 
                 // A fresh full roster / reconnect snapshot is authoritative for its round even when
                 // the numeric ActionEnd value equals a prior round's cached true!
@@ -343,10 +382,17 @@ namespace MonsterPathPredictor.Core
                                             (_activeActorStartedRound < 0 || effectiveRound < 0 || _activeActorStartedRound == effectiveRound);
                 if (startedInActiveRound)
                 {
+                    int completedTurnSeq = _turnSequence + 1;
                     if (_hasProvisionalNextRound)
+                    {
                         _provisionalInferredActedSawServerTrue[_activeActorId] = _activeActorSawServerActionEndTrue;
+                        _provisionalLastActedTurnSeqByMonster[_activeActorId] = completedTurnSeq;
+                    }
                     else
+                    {
                         _inferredActedSawServerTrue[_activeActorId] = _activeActorSawServerActionEndTrue;
+                        _lastActedTurnSeqByMonster[_activeActorId] = completedTurnSeq;
+                    }
                 }
             }
 
@@ -361,6 +407,7 @@ namespace MonsterPathPredictor.Core
                     _hasProvisionalNextRound = true;
                     _provisionalNextRoundNumber = _lastObservedRound + 1;
                     _provisionalInferredActedSawServerTrue.Clear();
+                    _provisionalLastActedTurnSeqByMonster.Clear();
                     _activeActorProvisionalNextRound = true;
                 }
             }
@@ -436,12 +483,15 @@ namespace MonsterPathPredictor.Core
             _serverActedMonsterIdsThisRound.Remove(monsterId);
             _provisionalInferredActedSawServerTrue.Remove(monsterId);
             _serverActionEndHistory.Remove(monsterId);
+            _lastActedTurnSeqByMonster.Remove(monsterId);
+            _provisionalLastActedTurnSeqByMonster.Remove(monsterId);
         }
 
         private void ClearActedSetsForNewRound()
         {
             _inferredActedSawServerTrue.Clear();
             _serverActedMonsterIdsThisRound.Clear();
+            _lastActedTurnSeqByMonster.Clear();
         }
 
         private void PromoteProvisionalRound(int acceptedRound)
@@ -453,6 +503,10 @@ namespace MonsterPathPredictor.Core
                 {
                     _inferredActedSawServerTrue[kv.Key] = kv.Value;
                 }
+                foreach (var kv in _provisionalLastActedTurnSeqByMonster)
+                {
+                    _lastActedTurnSeqByMonster[kv.Key] = kv.Value;
+                }
                 if (_activeActorProvisionalNextRound)
                 {
                     _activeActorStartedRound = acceptedRound;
@@ -460,6 +514,7 @@ namespace MonsterPathPredictor.Core
                 }
             }
             _provisionalInferredActedSawServerTrue.Clear();
+            _provisionalLastActedTurnSeqByMonster.Clear();
             _hasProvisionalNextRound = false;
             _provisionalNextRoundNumber = -1;
             _activeActorProvisionalNextRound = false;
@@ -639,13 +694,16 @@ namespace MonsterPathPredictor.Core
                                             (_activeActorStartedRound < 0 || effectiveRound < 0 || _activeActorStartedRound == effectiveRound);
                 if (startedInActiveRound)
                 {
+                    int completedTurnSeq = _turnSequence + Math.Max(1, remainingRolls);
                     if (_hasProvisionalNextRound)
                     {
                         _provisionalInferredActedSawServerTrue[_activeActorId] = _activeActorSawServerActionEndTrue;
+                        _provisionalLastActedTurnSeqByMonster[_activeActorId] = completedTurnSeq;
                     }
                     else
                     {
                         _inferredActedSawServerTrue[_activeActorId] = _activeActorSawServerActionEndTrue;
+                        _lastActedTurnSeqByMonster[_activeActorId] = completedTurnSeq;
                     }
                 }
             }
@@ -661,6 +719,7 @@ namespace MonsterPathPredictor.Core
                     _hasProvisionalNextRound = true;
                     _provisionalNextRoundNumber = _lastObservedRound + 1;
                     _provisionalInferredActedSawServerTrue.Clear();
+                    _provisionalLastActedTurnSeqByMonster.Clear();
                     _activeActorProvisionalNextRound = true;
                 }
             }

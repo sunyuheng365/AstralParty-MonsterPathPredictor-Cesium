@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using FairyGUI;
 using UnityEngine;
 
@@ -26,6 +27,7 @@ namespace MonsterPathPredictor.Runtime
         private static readonly Color DangerSoft = new Color(1f, 0.48f, 0.42f, 0.15f);
         private static readonly Color TextPrimary = new Color(0.91f, 0.93f, 0.96f, 1f);
         private static readonly Color TextSecondary = new Color(0.60f, 0.65f, 0.72f, 1f);
+        private static readonly Color TextActed = new Color(0.75f, 0.79f, 0.85f, 1f);
         private static readonly Color TextDim = new Color(0.40f, 0.44f, 0.51f, 1f);
 
         // Compatibility aliases mapped to the Midnight Glass palette
@@ -123,6 +125,113 @@ namespace MonsterPathPredictor.Runtime
             g.DrawEllipse(d, d, fill);
         }
 
+        private static TextFormat CreateTextFormat(
+            int size,
+            Color color,
+            bool bold = false,
+            AlignType align = AlignType.Left,
+            int letterSpacing = 0)
+        {
+            return new TextFormat
+            {
+                size = size,
+                bold = bold,
+                color = color,
+                align = align,
+                letterSpacing = letterSpacing
+            };
+        }
+
+        /// <summary>
+        /// Measures live FairyGUI textWidth and trims on grapheme-cluster boundaries with a trailing ellipsis
+        /// only when the string exceeds <paramref name="maxWidth"/>, flagging <c>_anyMeasureFailed</c> on any
+        /// nonfinite, negative, or thrown measurement so the popup retries on the next refresh.
+        /// </summary>
+        private bool FitSingleLineText(GTextField tf, string fullText, float maxWidth)
+        {
+            if (tf == null || tf.isDisposed)
+            {
+                _anyMeasureFailed = true;
+                return false;
+            }
+            string s = fullText ?? string.Empty;
+            if (s.Length == 0 || maxWidth <= 0f)
+            {
+                tf.text = string.Empty;
+                return true;
+            }
+
+            string lastVerified = string.Empty;
+            try
+            {
+                bool ok = Core.PopupPagination.TryFitTextToWidth(s, maxWidth, cand =>
+                {
+                    tf.text = cand;
+                    float w = tf.textWidth;
+                    if (Core.PopupPagination.IsValidMeasuredWidth(w) && w <= maxWidth + 0.25f)
+                        lastVerified = cand;
+                    return w;
+                }, out string fitted);
+                tf.text = ok ? fitted : lastVerified;
+                if (!ok) _anyMeasureFailed = true;
+                return ok;
+            }
+            catch
+            {
+                _anyMeasureFailed = true;
+                try { tf.text = lastVerified; } catch { }
+                return false;
+            }
+        }
+
+        private bool TryMeasureFieldTextWidth(GTextField tf, string candidate, out float width)
+        {
+            width = 0f;
+            if (tf == null || tf.isDisposed)
+            {
+                _anyMeasureFailed = true;
+                return false;
+            }
+            string prev = tf.text;
+            try
+            {
+                tf.text = candidate ?? string.Empty;
+                float w = tf.textWidth;
+                if (!Core.PopupPagination.IsValidMeasuredWidth(w))
+                {
+                    _anyMeasureFailed = true;
+                    return false;
+                }
+                width = w;
+                return true;
+            }
+            catch
+            {
+                _anyMeasureFailed = true;
+                return false;
+            }
+            finally
+            {
+                try { tf.text = prev ?? string.Empty; } catch { }
+            }
+        }
+
+        private void FitBestCandidate(GTextField tf, IReadOnlyList<string> candidates, float maxWidth)
+        {
+            if (tf == null || tf.isDisposed)
+            {
+                _anyMeasureFailed = true;
+                return;
+            }
+            bool ok = Core.PopupPagination.TryChooseBestCandidateToFit(
+                candidates,
+                maxWidth,
+                cand => TryMeasureFieldTextWidth(tf, cand, out float w) ? w : float.NaN,
+                out string fitted);
+            if (!ok) _anyMeasureFailed = true;
+            tf.text = fitted;
+        }
+
         private sealed class ButtonSkin
         {
             public GComponent Root;
@@ -135,9 +244,21 @@ namespace MonsterPathPredictor.Runtime
             public Color HoverBorder;
             public Color HoverText;
             public float Radius;
+            public float LabelInsetLeft;
+            public float LabelInsetRight;
+            public bool AutoContrastText;
             public bool Hover;
             public bool Pressed;
             public bool Enabled = true;
+
+            public void ApplyLabelLayout()
+            {
+                if (Root == null || Root.isDisposed || Label == null || Label.isDisposed) return;
+                float x = Math.Max(0f, LabelInsetLeft);
+                float w = Math.Max(1f, Root.width - x - Math.Max(0f, LabelInsetRight));
+                Label.SetXY(x, 0f);
+                Label.SetSize(w, Math.Max(1f, Root.height));
+            }
 
             public void Redraw()
             {
@@ -152,6 +273,22 @@ namespace MonsterPathPredictor.Runtime
                     drawFill = drawFill.a > 0.001f
                         ? new Color(drawFill.r * 0.82f, drawFill.g * 0.82f, drawFill.b * 0.82f, drawFill.a)
                         : new Color(1f, 1f, 1f, 0.03f);
+                }
+
+                if (AutoContrastText && drawFill.a > 0.001f)
+                {
+                    var backdrop = new Core.RgbaColor(
+                        (byte)Math.Round(Surface0.r * 255f),
+                        (byte)Math.Round(Surface0.g * 255f),
+                        (byte)Math.Round(Surface0.b * 255f),
+                        255);
+                    var fgFill = new Core.RgbaColor(
+                        (byte)Math.Max(0, Math.Min(255, (int)Math.Round(drawFill.r * 255f))),
+                        (byte)Math.Max(0, Math.Min(255, (int)Math.Round(drawFill.g * 255f))),
+                        (byte)Math.Max(0, Math.Min(255, (int)Math.Round(drawFill.b * 255f))),
+                        (byte)Math.Max(0, Math.Min(255, (int)Math.Round(drawFill.a * 255f))));
+                    var finalBg = Core.StyleColor.CompositeOver(fgFill, backdrop);
+                    drawText = Core.StyleColor.ShouldUseDarkTextOnBackground(finalBg) ? Color.black : Color.white;
                 }
 
                 DrawRound(Bg, Root.width, Root.height, Radius, drawFill, drawBorder);
@@ -170,7 +307,7 @@ namespace MonsterPathPredictor.Runtime
                 float safeH = Math.Max(1f, h);
                 Root.SetSize(safeW, safeH);
                 if (Bg != null && !Bg.isDisposed) Bg.SetSize(safeW, safeH);
-                if (Label != null && !Label.isDisposed) Label.SetSize(safeW, safeH);
+                ApplyLabelLayout();
                 Redraw();
             }
         }
@@ -210,9 +347,8 @@ namespace MonsterPathPredictor.Runtime
                 touchable = false,
                 autoSize = AutoSizeType.None,
                 singleLine = true,
-                align = AlignType.Center,
                 verticalAlign = VertAlignType.Middle,
-                textFormat = new TextFormat { size = fontSize, bold = true, color = textColor },
+                textFormat = CreateTextFormat(fontSize, textColor, bold: true, align: AlignType.Center),
                 text = text ?? string.Empty
             };
             tf.SetSize(safeW, safeH);
@@ -349,7 +485,7 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
-        private static void StyleTabButton(GComponent btn, string label, float w, float h, bool active, bool accentViolet)
+        private void StyleTabButton(GComponent btn, string[] candidates, float w, float h, bool active, bool accentViolet)
         {
             if (btn == null || btn.isDisposed) return;
             var skin = GetSkin(btn);
@@ -368,16 +504,16 @@ namespace MonsterPathPredictor.Runtime
             skin.HoverText = active ? activeText : TextPrimary;
             skin.Radius = RadiusButton;
 
+            skin.Resize(w, h);
             if (skin.Label != null && !skin.Label.isDisposed)
             {
+                float maxLblW = Math.Max(4f, w - 2f);
                 var fmt = skin.Label.textFormat;
-                fmt.size = w < 64f ? 11 : 12;
+                fmt.size = w < 24f ? 8 : (w < 64f ? 10 : 12);
                 fmt.color = active ? activeText : inactiveText;
                 skin.Label.textFormat = fmt;
-                skin.Label.text = label ?? string.Empty;
+                FitBestCandidate(skin.Label, candidates, maxLblW);
             }
-
-            skin.Resize(w, h);
         }
     }
 }

@@ -184,7 +184,9 @@ namespace MonsterPathPredictor.ReplayCertifier
             double denom = 1.0 + z2 / total;
             double center = (p + z2 / (2.0 * total)) / denom;
             double half = (z * Math.Sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)) / denom;
-            return (Math.Max(0.0, center - half), Math.Min(1.0, center + half));
+            double lower = hits <= 0 ? 0.0 : Math.Max(0.0, center - half);
+            double upper = hits >= total ? 1.0 : Math.Min(1.0, center + half);
+            return (lower, upper);
         }
     }
 }

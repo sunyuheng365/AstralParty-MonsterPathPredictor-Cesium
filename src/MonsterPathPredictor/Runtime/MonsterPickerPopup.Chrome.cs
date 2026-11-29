@@ -37,7 +37,9 @@ namespace MonsterPathPredictor.Runtime
                 sortingOrder = 2200,
                 visible = IsOpen
             };
-            _root.onTouchBegin.Add(OnPopupTouchBegin);
+            // Register in FairyGUI's capture phase so OnPopupTouchBegin cleans stale captures and
+            // marks touchId active BEFORE child footer buttons (_minusBtn/_plusBtn/_clearBtn) run onTouchBegin!
+            _root.onTouchBegin.AddCapture(OnPopupTouchBegin);
             if (Stage.inst != null)
             {
                 _hookedStage = Stage.inst;
@@ -77,9 +79,8 @@ namespace MonsterPathPredictor.Runtime
                 touchable = false,
                 autoSize = AutoSizeType.None,
                 singleLine = true,
-                align = AlignType.Center,
                 verticalAlign = VertAlignType.Middle,
-                textFormat = new TextFormat { size = 11, bold = true, color = TextSecondary }
+                textFormat = CreateTextFormat(11, TextSecondary, bold: true, align: AlignType.Center)
             };
             _hotkeyChip.AddChild(chipTf);
             _root.AddChild(_hotkeyChip);
@@ -120,9 +121,9 @@ namespace MonsterPathPredictor.Runtime
             {
                 touchable = false,
                 autoSize = AutoSizeType.None,
-                align = AlignType.Center,
+                singleLine = true,
                 verticalAlign = VertAlignType.Middle,
-                textFormat = new TextFormat { size = 12, color = TextSecondary }
+                textFormat = CreateTextFormat(12, TextSecondary, align: AlignType.Center)
             };
             _pageLabel.SetXY(44f, 4f);
             _pageLabel.SetSize(PanelWidth - 88f, 20f);
@@ -155,54 +156,82 @@ namespace MonsterPathPredictor.Runtime
             _minusBtn = CreateStyledButton(
                 "－", 26f, 24f,
                 Color.clear, Color.clear, TextPrimary,
-                () => StepsDeltaRequested?.Invoke(-1),
+                null,
                 fontSize: 13,
                 radius: RadiusButton,
                 hoverFill: new Color(1f, 1f, 1f, 0.06f),
                 hoverBorder: Color.clear,
                 hoverText: Accent);
+            _minusBtn.onTouchBegin.Add(ctx =>
+            {
+                int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
+                _minusPressTouchIds.Add(tid);
+            });
+            _minusBtn.onClick.Add(ctx =>
+            {
+                int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
+                if (!_minusPressTouchIds.Remove(tid)) return;
+                StepsDeltaRequested?.Invoke(-1);
+            });
             _footerHost.AddChild(_minusBtn);
 
             _stepsLabel = new GTextField
             {
                 touchable = false,
                 autoSize = AutoSizeType.None,
-                align = AlignType.Center,
+                singleLine = true,
                 verticalAlign = VertAlignType.Middle,
-                textFormat = new TextFormat { size = 13, bold = true, color = TextPrimary }
+                textFormat = CreateTextFormat(13, TextPrimary, bold: true, align: AlignType.Center)
             };
             _footerHost.AddChild(_stepsLabel);
 
             _plusBtn = CreateStyledButton(
                 "＋", 26f, 24f,
                 Color.clear, Color.clear, TextPrimary,
-                () => StepsDeltaRequested?.Invoke(1),
+                null,
                 fontSize: 13,
                 radius: RadiusButton,
                 hoverFill: new Color(1f, 1f, 1f, 0.06f),
                 hoverBorder: Color.clear,
                 hoverText: Accent);
+            _plusBtn.onTouchBegin.Add(ctx =>
+            {
+                int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
+                _plusPressTouchIds.Add(tid);
+            });
+            _plusBtn.onClick.Add(ctx =>
+            {
+                int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
+                if (!_plusPressTouchIds.Remove(tid)) return;
+                StepsDeltaRequested?.Invoke(1);
+            });
             _footerHost.AddChild(_plusBtn);
 
-            _clearBtn = CreateDangerButton("清除预览", 76f, 24f, () =>
+            _clearBtn = CreateDangerButton("清除预览", 76f, 24f, null, fontSize: 12);
+            _clearBtn.onTouchBegin.Add(ctx =>
             {
-                if (_clearPressCaptured)
+                int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
+                if (_clearPressCapturesByTouchId.Count >= 8) _clearPressCapturesByTouchId.Clear();
+                _clearPressCapturesByTouchId[tid] = new ClearPressCapture
                 {
-                    _clearPressCaptured = false;
-                    ClearRequested?.Invoke(_clearPressSelectedMonsterId, _clearPressHadVirtualState, _clearPressMatchGen, _clearPressLayoutGen);
-                }
-                else
-                {
-                    ClearRequested?.Invoke(_currentSelectedMonsterId, _currentHadVirtualState, _currentMatchGen, _currentLayoutGen);
-                }
-            }, fontSize: 12);
-            _clearBtn.onTouchBegin.Add(_ =>
+                    SelectedMonsterId = _currentSelectedMonsterId,
+                    SelectedSpawnSeq = _currentSelectedMonsterSpawnSeq,
+                    HadVirtualState = _currentHadVirtualState,
+                    MatchGen = _currentMatchGen,
+                    LayoutGen = _currentLayoutGen
+                };
+            });
+            _clearBtn.onClick.Add(ctx =>
             {
-                _clearPressSelectedMonsterId = _currentSelectedMonsterId;
-                _clearPressHadVirtualState = _currentHadVirtualState;
-                _clearPressMatchGen = _currentMatchGen;
-                _clearPressLayoutGen = _currentLayoutGen;
-                _clearPressCaptured = true;
+                int clickTouchId = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
+                if (!_clearPressCapturesByTouchId.TryGetValue(clickTouchId, out var cap)) return;
+                _clearPressCapturesByTouchId.Remove(clickTouchId);
+                ClearRequested?.Invoke(
+                    cap.SelectedMonsterId,
+                    cap.SelectedSpawnSeq,
+                    cap.HadVirtualState,
+                    cap.MatchGen,
+                    cap.LayoutGen);
             });
             _footerHost.AddChild(_clearBtn);
 
@@ -277,21 +306,19 @@ namespace MonsterPathPredictor.Runtime
 
             pad = 1f;
             rowGap = 1f;
-            float desiredRowH = Math.Min(20f, Math.Max(12f, stageHeight * 0.25f));
-            float listBudget = desiredRowH + rowGap;
-            float chromeBudget = Math.Max(0f, stageHeight - listBudget - pad * 2f);
-            float baseChrome = 15f + 15f + 18f + (showPager ? 14f : 0f);
-            float chromeScale = baseChrome > 0f ? Math.Min(1f, chromeBudget / baseChrome) : 1f;
-            headerH = 15f * chromeScale;
-            tabH = 15f * chromeScale;
-            footerH = 18f * chromeScale;
-            pagerH = showPager ? 14f * chromeScale : 0f;
+            // Guarantee minimum legible control heights (header >= 16px, tab >= 14px, footer >= 16px,
+            // row >= 14px) AND always keep compact 14px pager controls whenever multiple pages exist
+            // (16+14+14+16+2 = 62px chrome leaves 18px content at stageHeight=80px so every page is reachable!).
+            headerH = 16f;
+            tabH = 14f;
+            footerH = 16f;
+            pagerH = showPager ? 14f : 0f;
             float maxContentH = Math.Max(0f, stageHeight - headerH - tabH - footerH - pagerH - pad * 2f);
-            float finalRowH = Math.Min(22f, Math.Max(10f, maxContentH - rowGap));
+            float finalRowH = Math.Min(22f, Math.Max(14f, maxContentH - rowGap));
             return new CompactLayout(headerH, tabH, footerH, pagerH, pad, finalRowH, rowGap, maxContentH);
         }
 
-        private void ApplyChromeLayout(CompactLayout layout, float panelW, float padX, int virtualOverrideCount, string hotkey)
+        private void ApplyChromeLayout(CompactLayout layout, float panelW, float padX, int virtualOverrideCount, string hotkey, int previewSteps)
         {
             float innerW = Math.Max(1f, panelW - 2f);
             float headerBandH = Math.Max(1f, layout.HeaderH + layout.TabH - 1f);
@@ -337,17 +364,19 @@ namespace MonsterPathPredictor.Runtime
 
             string safeHotkey = string.IsNullOrEmpty(hotkey) ? "F10" : hotkey;
             bool showChip = panelW >= 220f && layout.HeaderH >= 28f;
-            _titleText.text = showChip ? "怪物寻路" : (panelW < 100f ? safeHotkey : ("怪物寻路 [" + safeHotkey + "]"));
+            string titleStr = showChip ? "怪物寻路" : (panelW < 100f ? safeHotkey : ("怪物寻路 [" + safeHotkey + "]"));
+            FitSingleLineText(_titleText, titleStr, titleW);
             if (_hotkeyChip != null && !_hotkeyChip.isDisposed)
             {
-                if (showChip && _titleText.visible)
+                if (showChip && _titleText.visible && TryMeasureFieldTextWidth(_titleText, titleStr, out float measuredTitleW))
                 {
-                    float chipX = padX + _titleText.textWidth + 8f;
+                    float chipX = padX + measuredTitleW + 8f;
                     var chipBg = _hotkeyChip.numChildren >= 1 ? _hotkeyChip.GetChildAt(0) as GGraph : null;
                     var chipTf = _hotkeyChip.numChildren >= 2 ? _hotkeyChip.GetChildAt(1) as GTextField : null;
                     if (chipTf != null) chipTf.text = safeHotkey;
-                    float chipW = chipTf != null ? Math.Max(26f, chipTf.textWidth + 12f) : 34f;
-                    if (chipX + chipW <= closeX - 4f)
+                    float chipW = 34f;
+                    bool chipMeasOk = chipTf == null || TryMeasureFieldTextWidth(chipTf, safeHotkey, out float measuredChipW) && (chipW = Math.Max(26f, measuredChipW + 12f)) > 0f;
+                    if (chipMeasOk && chipX + chipW <= closeX - 4f)
                     {
                         float chipH = 18f;
                         float chipY = (layout.HeaderH - chipH) * 0.5f;
@@ -398,17 +427,15 @@ namespace MonsterPathPredictor.Runtime
                 tabStartX = padX;
             }
 
-            string monstersLabel = tabW < 42f ? "怪" : (panelW < 210f ? "怪物" : "怪物列表");
-            string virtualLabel = tabW < 42f
-                ? (virtualOverrideCount > 0 ? ("虚" + virtualOverrideCount) : "虚")
-                : (panelW < 210f
-                    ? (virtualOverrideCount > 0 ? "虚(" + virtualOverrideCount + ")" : "虚拟")
-                    : (virtualOverrideCount > 0 ? ("虚拟(" + virtualOverrideCount + ")") : "虚拟走位"));
-            string styleLabel = tabW < 42f ? "样" : (panelW < 210f ? "样式" : "路线样式");
+            string[] monstersCands = { "怪物列表", "怪物", "怪" };
+            string[] virtualCands = virtualOverrideCount > 0
+                ? new[] { "虚拟(" + virtualOverrideCount + ")", "虚(" + virtualOverrideCount + ")", "虚" + virtualOverrideCount, "虚" }
+                : new[] { "虚拟走位", "虚拟", "虚" };
+            string[] styleCands = { "路线样式", "样式", "样" };
 
-            StyleTabButton(_tabMonstersBtn, monstersLabel, tabW, tabBtnH, _activeTab == PickerPopupTab.Monsters, accentViolet: false);
-            StyleTabButton(_tabVirtualBtn, virtualLabel, tabW, tabBtnH, _activeTab == PickerPopupTab.VirtualMove, accentViolet: virtualOverrideCount > 0);
-            StyleTabButton(_tabStyleBtn, styleLabel, tabW, tabBtnH, _activeTab == PickerPopupTab.RouteStyle, accentViolet: false);
+            StyleTabButton(_tabMonstersBtn, monstersCands, tabW, tabBtnH, _activeTab == PickerPopupTab.Monsters, accentViolet: false);
+            StyleTabButton(_tabVirtualBtn, virtualCands, tabW, tabBtnH, _activeTab == PickerPopupTab.VirtualMove, accentViolet: virtualOverrideCount > 0);
+            StyleTabButton(_tabStyleBtn, styleCands, tabW, tabBtnH, _activeTab == PickerPopupTab.RouteStyle, accentViolet: false);
 
             _tabMonstersBtn.SetXY(tabStartX, tabBtnY);
             _tabVirtualBtn.SetXY(tabStartX + tabW + tabGap, tabBtnY);
@@ -461,13 +488,14 @@ namespace MonsterPathPredictor.Runtime
                 _stepsGroupBg.visible = false;
             }
 
-            int stepSignFont = (stepBtnW < 16f || fBtnH < 14f) ? Math.Max(8, Math.Min(11, (int)Math.Max(8f, fBtnH - 1f))) : 13;
+            int stepSignFont = (stepBtnW < 12f || fBtnH < 14f) ? Math.Max(7, Math.Min(10, (int)Math.Max(7f, fBtnH - 1f))) : (stepBtnW < 16f ? 11 : 13);
             var minusSkin = GetSkin(_minusBtn);
             if (minusSkin != null && minusSkin.Label != null)
             {
                 var mf = minusSkin.Label.textFormat;
                 mf.size = stepSignFont;
                 minusSkin.Label.textFormat = mf;
+                minusSkin.Label.text = stepBtnW < 14f ? "-" : "－";
             }
             ResizeMiniButton(_minusBtn, stepBtnW, fBtnH);
             _minusBtn.SetXY(minusX, fBtnY);
@@ -476,8 +504,12 @@ namespace MonsterPathPredictor.Runtime
             _stepsLabel.SetXY(stepsX, sLblY);
             _stepsLabel.SetSize(stepsW, sLblH);
             var stepsFmt = _stepsLabel.textFormat;
-            stepsFmt.size = (stepsW < 24f || sLblH < 14f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, sLblH - 1f))) : 13;
+            int stepsFont = (stepsW < 18f || sLblH < 12f) ? 7 : ((stepsW < 28f || sLblH < 14f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, sLblH - 1f))) : 13);
+            stepsFmt.size = stepsFont;
             _stepsLabel.textFormat = stepsFmt;
+            string stepsDigits = previewSteps.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            string[] stepsCands = { "延伸 " + stepsDigits + " 格", stepsDigits + "格", stepsDigits };
+            FitBestCandidate(_stepsLabel, stepsCands, Math.Max(4f, stepsW));
 
             var plusSkin = GetSkin(_plusBtn);
             if (plusSkin != null && plusSkin.Label != null)
@@ -485,6 +517,7 @@ namespace MonsterPathPredictor.Runtime
                 var pf = plusSkin.Label.textFormat;
                 pf.size = stepSignFont;
                 plusSkin.Label.textFormat = pf;
+                plusSkin.Label.text = stepBtnW < 14f ? "+" : "＋";
             }
             ResizeMiniButton(_plusBtn, stepBtnW, fBtnH);
             _plusBtn.SetXY(plusX, fBtnY);
@@ -533,7 +566,8 @@ namespace MonsterPathPredictor.Runtime
             var sb = _sigBuilder;
             sb.Clear();
             sb.Append((int)_activeTab).Append('|')
-              .Append(_currentMatchGen).Append('|')
+              .Append(_currentMatchGen).Append(':')
+              .Append(_currentLayoutGen).Append('|')
               .Append((int)_selectedColorRole).Append('|')
               .Append(_styleSaveFailed ? 'E' : 'O').Append('|')
               .Append(selectedId).Append('|')
@@ -548,7 +582,8 @@ namespace MonsterPathPredictor.Runtime
             {
                 sb.Append("VS:").Append(sandbox.SelectedPlayerId).Append(':')
                   .Append(sandbox.BoardPickArmed ? '1' : '0').Append(':')
-                  .Append(sandbox.OverrideCount).Append(':')
+                  .Append(sandbox.OverrideCount).Append('/')
+                  .Append(sandbox.CountActiveOverrides(players)).Append(':')
                   .Append(sandbox.HasAnyState ? '1' : '0').Append(':')
                   .Append(sandbox.CanUndo(sandbox.SelectedPlayerId) ? '1' : '0').Append('|');
             }
@@ -558,7 +593,8 @@ namespace MonsterPathPredictor.Runtime
                 for (int i = 0; i < visibleMonsters.Count; i++)
                 {
                     var st = visibleMonsters[i].State;
-                    sb.Append(st.MonsterId).Append(':')
+                    sb.Append(st.MonsterId).Append('#')
+                      .Append(st.SpawnSequence).Append(':')
                       .Append(st.ActionOrderRank).Append(':')
                       .Append(st.IsCurrentlyActing ? 'C' : (st.HasActedThisRound ? 'D' : 'W')).Append(':')
                       .Append(st.DisplayName).Append(':')
@@ -579,7 +615,8 @@ namespace MonsterPathPredictor.Runtime
                     sb.Append(p.PlayerId).Append(':')
                       .Append(p.Slot).Append(':')
                       .Append(p.Name).Append(':')
-                      .Append(p.IsAlive ? '1' : '0').Append(':')
+                      .Append(p.IsAlive ? '1' : '0')
+                      .Append(p.IsPresenceQuarantined ? 'Q' : 'P').Append(':')
                       .Append(p.LandId).Append('>').Append(eff).Append(';');
                 }
                 if (virtualNeighbors != null && virtualNeighbors.Count > 0)
@@ -617,8 +654,12 @@ namespace MonsterPathPredictor.Runtime
             _lastSignature = string.Empty;
             _positioned = false;
             _temporarilyHidden = false;
+            _suppressedByViewport = false;
             _activePopupTouchIds.Clear();
             _mouseOriginatedTouchIds.Clear();
+            _clearPressCapturesByTouchId.Clear();
+            _minusPressTouchIds.Clear();
+            _plusPressTouchIds.Clear();
             _hasRenderedContent = false;
             _lastRefreshDataRev = -1;
             _lastRefreshLocalRev = -1;
@@ -634,7 +675,7 @@ namespace MonsterPathPredictor.Runtime
             _hookedStage = null;
             if (_root != null)
             {
-                try { _root.onTouchBegin.Remove(OnPopupTouchBegin); } catch { }
+                try { _root.onTouchBegin.RemoveCapture(OnPopupTouchBegin); } catch { }
                 try { _root.Dispose(); } catch { }
                 _root = null;
             }

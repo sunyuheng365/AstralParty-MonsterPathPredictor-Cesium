@@ -185,6 +185,20 @@ namespace MonsterPathPredictor.Core
             }
         }
 
+        public static string GetShortRoleLabel(RouteColorRole role)
+        {
+            switch (role)
+            {
+                case RouteColorRole.Deterministic: return "主线";
+                case RouteColorRole.MajorBranch: return "高概";
+                case RouteColorRole.MinorBranch: return "低概";
+                case RouteColorRole.PostCombat: return "续行";
+                case RouteColorRole.GuideRed: return "红箭";
+                case RouteColorRole.GuideBlue: return "蓝箭";
+                default: return "主线";
+            }
+        }
+
         public static RgbaColor GetRoleDefault(RouteColorRole role)
         {
             switch (role)
@@ -230,6 +244,58 @@ namespace MonsterPathPredictor.Core
                 case RouteColorRole.GuideBlue: settings.GuideBlueColorHex = normalized; break;
                 default: settings.DeterministicColorHex = normalized; break;
             }
+        }
+
+        /// <summary>
+        /// Computes WCAG 2.2 linearized sRGB relative luminance in [0, 1].
+        /// </summary>
+        public static double RelativeLuminance(RgbaColor color)
+        {
+            return 0.2126 * LinearizeSrgbChannel(color.R) +
+                   0.7152 * LinearizeSrgbChannel(color.G) +
+                   0.0722 * LinearizeSrgbChannel(color.B);
+        }
+
+        /// <summary>
+        /// Computes WCAG 2.2 contrast ratio in [1, 21] between two opaque sRGB colors.
+        /// </summary>
+        public static double ContrastRatio(RgbaColor a, RgbaColor b)
+        {
+            double l1 = RelativeLuminance(a);
+            double l2 = RelativeLuminance(b);
+            double lighter = Math.Max(l1, l2);
+            double darker = Math.Min(l1, l2);
+            return (lighter + 0.05) / (darker + 0.05);
+        }
+
+        /// <summary>
+        /// Alpha-composites <paramref name="foreground"/> over opaque <paramref name="backdrop"/> in sRGB.
+        /// </summary>
+        public static RgbaColor CompositeOver(RgbaColor foreground, RgbaColor backdrop)
+        {
+            double a = foreground.A / 255.0;
+            double inv = 1.0 - a;
+            byte r = (byte)ClampByte((long)Math.Round(foreground.R * a + backdrop.R * inv), 0, 255);
+            byte g = (byte)ClampByte((long)Math.Round(foreground.G * a + backdrop.G * inv), 0, 255);
+            byte b = (byte)ClampByte((long)Math.Round(foreground.B * a + backdrop.B * inv), 0, 255);
+            return new RgbaColor(r, g, b, 255);
+        }
+
+        /// <summary>
+        /// Selects black or white foreground by comparing exact WCAG 2.2 contrast ratios on <paramref name="bg"/>.
+        /// </summary>
+        public static bool ShouldUseDarkTextOnBackground(RgbaColor bg)
+        {
+            double l = RelativeLuminance(bg);
+            double contrastBlack = (l + 0.05) / 0.05;
+            double contrastWhite = 1.05 / (l + 0.05);
+            return contrastBlack >= contrastWhite;
+        }
+
+        private static double LinearizeSrgbChannel(byte channel)
+        {
+            double s = channel / 255.0;
+            return s <= 0.04045 ? (s / 12.92) : Math.Pow((s + 0.055) / 1.055, 2.4);
         }
 
         private static long ClampByte(long v, long min, long max)

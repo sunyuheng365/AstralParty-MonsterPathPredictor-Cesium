@@ -10,6 +10,7 @@ namespace MonsterPathPredictor.Runtime
     {
         private float BuildMonstersTab(
             IReadOnlyList<LiveMonsterInfo> visible,
+            IReadOnlyList<TrackedPlayer> players,
             VirtualPlayerSandbox sandbox,
             long selectedMonsterId,
             CompactLayout layout,
@@ -19,13 +20,14 @@ namespace MonsterPathPredictor.Runtime
             int rowsPerPage)
         {
             float y = 0f;
-            bool hasVirtual = sandbox != null && sandbox.HasOverrides;
+            int activeVirtualCount = sandbox != null ? sandbox.CountActiveOverrides(players) : 0;
+            bool hasVirtual = activeVirtualCount > 0;
             float bannerH = rowW < 120f ? Math.Min(layout.MaxContentHeight, 28f) : (layout.RowH < 28f ? 22f : 26f);
             // Always reserve space for at least one selectable monster row FIRST before showing the virtual banner.
             float minForBannerAndOneRow = bannerH + layout.RowGap + (visible.Count > 0 ? layout.RowH : 22f);
             if (hasVirtual && layout.MaxContentHeight >= minForBannerAndOneRow)
             {
-                var banner = BuildVirtualActiveBanner(sandbox.OverrideCount, rowW, bannerH, sandbox.LayoutGeneration);
+                var banner = BuildVirtualActiveBanner(activeVirtualCount, rowW, bannerH, sandbox.LayoutGeneration);
                 banner.SetXY(0f, y);
                 _contentHost.AddChild(banner);
                 y += bannerH + layout.RowGap;
@@ -84,13 +86,13 @@ namespace MonsterPathPredictor.Runtime
                 touchable = false,
                 autoSize = AutoSizeType.None,
                 singleLine = true,
-                align = stacked ? AlignType.Center : AlignType.Left,
                 verticalAlign = VertAlignType.Middle,
-                textFormat = new TextFormat { size = txtSize, bold = true, color = Violet },
+                textFormat = CreateTextFormat(txtSize, Violet, bold: true, align: stacked ? AlignType.Center : AlignType.Left),
                 text = bannerText
             };
             txt.SetXY(textX, textY);
             txt.SetSize(textW, textH);
+            FitSingleLineText(txt, bannerText, textW);
             bar.AddChild(txt);
 
             int capturedMatchGen = _currentMatchGen;
@@ -133,36 +135,6 @@ namespace MonsterPathPredictor.Runtime
                     row.AddChild(accentBar);
                 }
 
-                float badgeD = Math.Min(24f, rowHeight - 16f);
-                float badgeY = (rowHeight - badgeD) * 0.5f;
-                Color badgeFill = isActing
-                    ? GreenSoft
-                    : (isSelected ? GoldSoft : (hasActed ? new Color(1f, 1f, 1f, 0.04f) : new Color(1f, 1f, 1f, 0.07f)));
-                Color badgeTextCol = isActing
-                    ? Green
-                    : (isSelected ? Gold : (hasActed ? TextDim : TextPrimary));
-
-                var badgeCircle = new GGraph { touchable = false };
-                badgeCircle.SetXY(12f, badgeY);
-                DrawCircle(badgeCircle, badgeD, badgeFill);
-                row.AddChild(badgeCircle);
-
-                var badgeTf = new GTextField
-                {
-                    touchable = false,
-                    autoSize = AutoSizeType.None,
-                    singleLine = true,
-                    align = AlignType.Center,
-                    verticalAlign = VertAlignType.Middle,
-                    textFormat = new TextFormat { size = 12, bold = true, color = badgeTextCol },
-                    text = st.ActionOrderRank > 0 ? st.ActionOrderRank.ToString() : "·"
-                };
-                badgeTf.SetXY(12f, badgeY);
-                badgeTf.SetSize(badgeD, badgeD);
-                row.AddChild(badgeTf);
-
-                float textX = 12f + badgeD + 10f;
-
                 string chipText = null;
                 Color chipTextCol = TextSecondary;
                 Color chipFill = Color.clear;
@@ -175,7 +147,7 @@ namespace MonsterPathPredictor.Runtime
                 else if (hasActed)
                 {
                     chipText = "已行动";
-                    chipTextCol = TextDim;
+                    chipTextCol = TextActed;
                     chipFill = new Color(1f, 1f, 1f, 0.05f);
                 }
                 else if (!st.IsNormalAggressive)
@@ -186,8 +158,37 @@ namespace MonsterPathPredictor.Runtime
                 }
 
                 bool hasChip = chipText != null;
-                float chipW = 50f;
-                float chipX = rowW - 8f - chipW;
+                PopupPagination.ComputeMonsterRichRowGeometry(
+                    rowW, rowHeight, hasChip, st.MaxHp > 0, st.HasHp,
+                    out float badgeX, out float badgeY, out float badgeD,
+                    out float textX, out float chipX, out float chipW, out float nameW,
+                    out _, out _, out _, out _, out _);
+
+                Color badgeFill = isActing
+                    ? GreenSoft
+                    : (isSelected ? GoldSoft : (hasActed ? new Color(1f, 1f, 1f, 0.04f) : new Color(1f, 1f, 1f, 0.07f)));
+                Color badgeTextCol = isActing
+                    ? Green
+                    : (isSelected ? Gold : (hasActed ? TextActed : TextPrimary));
+
+                var badgeCircle = new GGraph { touchable = false };
+                badgeCircle.SetXY(badgeX, badgeY);
+                DrawCircle(badgeCircle, badgeD, badgeFill);
+                row.AddChild(badgeCircle);
+
+                var badgeTf = new GTextField
+                {
+                    touchable = false,
+                    autoSize = AutoSizeType.None,
+                    singleLine = true,
+                    verticalAlign = VertAlignType.Middle,
+                    textFormat = CreateTextFormat(12, badgeTextCol, bold: true, align: AlignType.Center),
+                    text = st.ActionOrderRank > 0 ? st.ActionOrderRank.ToString() : "·"
+                };
+                badgeTf.SetXY(badgeX, badgeY);
+                badgeTf.SetSize(badgeD, badgeD);
+                row.AddChild(badgeTf);
+
                 if (hasChip)
                 {
                     var chipBg = new GGraph { touchable = false };
@@ -200,9 +201,8 @@ namespace MonsterPathPredictor.Runtime
                         touchable = false,
                         autoSize = AutoSizeType.None,
                         singleLine = true,
-                        align = AlignType.Center,
                         verticalAlign = VertAlignType.Middle,
-                        textFormat = new TextFormat { size = 11, bold = true, color = chipTextCol },
+                        textFormat = CreateTextFormat(11, chipTextCol, bold: true, align: AlignType.Center),
                         text = chipText
                     };
                     chipTf.SetXY(chipX, 5f);
@@ -210,100 +210,101 @@ namespace MonsterPathPredictor.Runtime
                     row.AddChild(chipTf);
                 }
 
-                float nameW = Math.Max(20f, (hasChip ? (chipX - 6f) : (rowW - 10f)) - textX);
                 var nameTf = new GTextField
                 {
                     touchable = false,
                     autoSize = AutoSizeType.None,
                     singleLine = true,
                     verticalAlign = VertAlignType.Middle,
-                    textFormat = new TextFormat
-                    {
-                        size = 14,
-                        bold = isSelected || isActing,
-                        color = (hasActed && !isSelected) ? TextDim : TextPrimary
-                    },
-                    text = displayName
+                    textFormat = CreateTextFormat(14, (hasActed && !isSelected) ? TextActed : TextPrimary, bold: isSelected || isActing, align: AlignType.Left)
                 };
                 nameTf.SetXY(textX, 5f);
                 nameTf.SetSize(nameW, 20f);
+                FitSingleLineText(nameTf, displayName, nameW);
                 row.AddChild(nameTf);
 
                 float line2Y = rowHeight - 19f;
-                float hpLabelRight = rowW - 10f;
-
-                if (st.MaxHp > 0)
-                {
-                    float barW = 72f;
-                    float barX = rowW - 82f;
-                    float barY = rowHeight - 12f;
-                    var hpTrack = new GGraph { touchable = false };
-                    hpTrack.SetXY(barX, barY);
-                    DrawRound(hpTrack, barW, 4f, 2f, new Color(1f, 1f, 1f, 0.08f), Color.clear);
-                    row.AddChild(hpTrack);
-
-                    if (st.HasHp)
-                    {
-                        float ratio = Math.Max(0f, Math.Min(1f, (float)st.Hp / st.MaxHp));
-                        if (ratio > 0f)
-                        {
-                            Color hpCol = ratio > 0.5f ? Green : (ratio > 0.25f ? Gold : Danger);
-                            var hpFill = new GGraph { touchable = false };
-                            hpFill.SetXY(barX, barY);
-                            DrawRound(hpFill, Math.Max(2f, barW * ratio), 4f, 2f, hpCol, Color.clear);
-                            row.AddChild(hpFill);
-                        }
-                    }
-
-                    string hpText = st.HasHp ? ("HP " + st.Hp + "/" + st.MaxHp) : ("HP ?/" + st.MaxHp);
-                    float hpTextX = barX - 6f - 90f;
-                    hpLabelRight = barX - 6f;
-                    var hpTf = new GTextField
-                    {
-                        touchable = false,
-                        autoSize = AutoSizeType.None,
-                        singleLine = true,
-                        align = AlignType.Right,
-                        verticalAlign = VertAlignType.Middle,
-                        textFormat = new TextFormat { size = 11, color = TextSecondary },
-                        text = hpText
-                    };
-                    hpTf.SetXY(hpTextX, line2Y);
-                    hpTf.SetSize(90f, 16f);
-                    row.AddChild(hpTf);
-                    hpLabelRight = hpTextX;
-                }
-                else if (st.HasHp)
-                {
-                    float hpTextX = rowW - 10f - 90f;
-                    var hpTf = new GTextField
-                    {
-                        touchable = false,
-                        autoSize = AutoSizeType.None,
-                        singleLine = true,
-                        align = AlignType.Right,
-                        verticalAlign = VertAlignType.Middle,
-                        textFormat = new TextFormat { size = 11, color = TextSecondary },
-                        text = "HP " + st.Hp
-                    };
-                    hpTf.SetXY(hpTextX, line2Y);
-                    hpTf.SetSize(90f, 16f);
-                    row.AddChild(hpTf);
-                    hpLabelRight = hpTextX;
-                }
-
-                float tileW = Math.Max(20f, hpLabelRight - textX - 4f);
+                string tileText = "格 #" + st.CurrentLandId;
+                string compactTileText = "#" + st.CurrentLandId;
                 var tileTf = new GTextField
                 {
                     touchable = false,
                     autoSize = AutoSizeType.None,
                     singleLine = true,
                     verticalAlign = VertAlignType.Middle,
-                    textFormat = new TextFormat { size = 11, color = TextSecondary },
-                    text = "格 #" + st.CurrentLandId
+                    textFormat = CreateTextFormat(11, TextSecondary, align: AlignType.Left)
                 };
+
+                bool hasMaxHp = st.MaxHp > 0;
+                bool hasHp = st.HasHp;
+                GTextField hpTf = null;
+                string hpFullText = hasMaxHp
+                    ? (hasHp ? ("HP " + st.Hp + "/" + st.MaxHp) : ("HP ?/" + st.MaxHp))
+                    : (hasHp ? ("HP " + st.Hp) : string.Empty);
+                string hpCompactText = hasMaxHp
+                    ? (hasHp ? (st.Hp + "/" + st.MaxHp) : ("?/" + st.MaxHp))
+                    : (hasHp ? ("HP" + st.Hp) : string.Empty);
+
+                bool tileMeasOk = TryMeasureFieldTextWidth(tileTf, tileText, out float measuredTileW);
+                if (!tileMeasOk) measuredTileW = tileText.Length * 7f;
+                float measuredHpW = 0f;
+                bool hpMeasOk = true;
+                if (hasMaxHp || hasHp)
+                {
+                    hpTf = new GTextField
+                    {
+                        touchable = false,
+                        autoSize = AutoSizeType.None,
+                        singleLine = true,
+                        verticalAlign = VertAlignType.Middle,
+                        textFormat = CreateTextFormat(11, TextSecondary, align: AlignType.Right)
+                    };
+                    hpMeasOk = TryMeasureFieldTextWidth(hpTf, hpFullText, out measuredHpW);
+                    if (!hpMeasOk) measuredHpW = hpFullText.Length * 7f;
+                }
+
+                // Measure numeric HP & tile text first, shrinking or hiding the HP bar when narrow so numeric
+                // values never clip!
+                PopupPagination.AdjustMonsterRichRowLine2ForMeasuredText(
+                    rowW, textX, hasMaxHp, hasHp, measuredTileW, measuredHpW,
+                    out float finalTileW, out float finalHpX, out float finalHpW,
+                    out float finalBarX, out float finalBarW, out bool showBar);
+
+                if (hasMaxHp && showBar)
+                {
+                    float barY = rowHeight - 12f;
+                    var hpTrack = new GGraph { touchable = false };
+                    hpTrack.SetXY(finalBarX, barY);
+                    DrawRound(hpTrack, finalBarW, 4f, 2f, new Color(1f, 1f, 1f, 0.08f), Color.clear);
+                    row.AddChild(hpTrack);
+
+                    if (hasHp)
+                    {
+                        float ratio = Math.Max(0f, Math.Min(1f, (float)st.Hp / st.MaxHp));
+                        if (ratio > 0f)
+                        {
+                            Color hpCol = ratio > 0.5f ? Green : (ratio > 0.25f ? Gold : Danger);
+                            var hpFill = new GGraph { touchable = false };
+                            hpFill.SetXY(finalBarX, barY);
+                            DrawRound(hpFill, Math.Max(2f, finalBarW * ratio), 4f, 2f, hpCol, Color.clear);
+                            row.AddChild(hpFill);
+                        }
+                    }
+                }
+
+                if (hpTf != null)
+                {
+                    string chosenHp = (hpMeasOk && measuredHpW <= finalHpW + 0.25f) ? hpFullText : hpCompactText;
+                    hpTf.SetXY(finalHpX, line2Y);
+                    hpTf.SetSize(finalHpW, 16f);
+                    FitSingleLineText(hpTf, chosenHp, finalHpW);
+                    row.AddChild(hpTf);
+                }
+
+                string chosenTile = (tileMeasOk && measuredTileW <= finalTileW + 0.25f) ? tileText : compactTileText;
                 tileTf.SetXY(textX, line2Y);
-                tileTf.SetSize(tileW, 16f);
+                tileTf.SetSize(finalTileW, 16f);
+                FitSingleLineText(tileTf, chosenTile, finalTileW);
                 row.AddChild(tileTf);
             }
             else
@@ -311,7 +312,7 @@ namespace MonsterPathPredictor.Runtime
                 int nameFontSize = rowHeight < 30f ? Math.Max(8, Math.Min(13, (int)Math.Max(8f, rowHeight - 2f))) : 14;
                 PopupPagination.ClampChildVertical(rowHeight, (rowHeight - 20f) * 0.5f, Math.Min(22f, rowHeight), out float nameY, out float nameH);
                 PopupPagination.ComputeSplitRowGeometry(rowW, 6f, 0.54f, out float nameX, out float nameW, out float metaX, out float metaW);
-                Color nameColor = isSelected ? Gold : (isActing ? Green : (hasActed ? TextDim : TextPrimary));
+                Color nameColor = isSelected ? Gold : (isActing ? Green : (hasActed ? TextActed : TextPrimary));
 
                 string rankTag = st.ActionOrderRank > 0 ? ("#" + st.ActionOrderRank + " ") : string.Empty;
                 string prefix = isSelected ? "▶" : (isActing ? "★" : string.Empty);
@@ -322,11 +323,11 @@ namespace MonsterPathPredictor.Runtime
                     autoSize = AutoSizeType.None,
                     singleLine = true,
                     verticalAlign = VertAlignType.Middle,
-                    textFormat = new TextFormat { size = nameFontSize, bold = isSelected || isActing, color = nameColor },
-                    text = prefix + rankTag + displayName
+                    textFormat = CreateTextFormat(nameFontSize, nameColor, bold: isSelected || isActing, align: AlignType.Left)
                 };
                 nameTf.SetXY(nameX, nameY);
                 nameTf.SetSize(nameW, nameH);
+                FitSingleLineText(nameTf, prefix + rankTag + displayName, nameW);
                 row.AddChild(nameTf);
 
                 int metaFontSize = rowHeight < 30f ? Math.Max(8, Math.Min(11, (int)Math.Max(8f, rowHeight - 2f))) : 12;
@@ -348,25 +349,26 @@ namespace MonsterPathPredictor.Runtime
                         touchable = false,
                         autoSize = AutoSizeType.None,
                         singleLine = true,
-                        align = AlignType.Right,
                         verticalAlign = VertAlignType.Middle,
-                        textFormat = new TextFormat { size = metaFontSize, bold = isActing, color = metaColor },
-                        text = tilePart + (hpPart.Length > 0 ? " " + hpPart : string.Empty) + statusPart
+                        textFormat = CreateTextFormat(metaFontSize, metaColor, bold: isActing, align: AlignType.Right)
                     };
                     metaTf.SetXY(metaX, metaY);
                     metaTf.SetSize(metaW, metaH);
+                    FitSingleLineText(metaTf, tilePart + (hpPart.Length > 0 ? " " + hpPart : string.Empty) + statusPart, metaW);
                     row.AddChild(metaTf);
                 }
             }
 
             long capturedId = st.MonsterId;
             int capturedMatchGen = _currentMatchGen;
+            int capturedLayoutGen = _currentLayoutGen;
+            int capturedSpawnSeq = st.SpawnSequence;
             row.onRollOver.Add(() => DrawRowBg(bg, rowW, rowHeight, isSelected, hasActed, isActing, hovered: true));
             row.onRollOut.Add(() => DrawRowBg(bg, rowW, rowHeight, isSelected, hasActed, isActing, hovered: false));
             row.onClick.Add(() =>
             {
-                // Auto-close is owned by the controller after validating and committing the selection.
-                MonsterSelected?.Invoke(capturedId, capturedMatchGen);
+                // Auto-close is owned by the controller after validating match, layout, incarnation, and renderability.
+                MonsterSelected?.Invoke(capturedId, capturedMatchGen, capturedLayoutGen, capturedSpawnSeq);
             });
             return row;
         }

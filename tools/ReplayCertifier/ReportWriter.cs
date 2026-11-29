@@ -390,7 +390,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                    IsPathInsideDirectory(pathB, pathA, conflictCmp);
         }
 
-        private static void ValidateWritableReportPath(string path, string label)
+        public static void ValidateWritableReportPath(string path, string label)
         {
             if (string.IsNullOrWhiteSpace(path)) return;
             string full = Path.GetFullPath(path);

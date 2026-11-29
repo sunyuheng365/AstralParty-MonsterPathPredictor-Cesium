@@ -201,8 +201,10 @@ namespace MonsterPathPredictor.Core
                       .Append(p.Slot).Append(':')
                       .Append(p.LandId).Append(':')
                       .Append(p.IsAlive ? '1' : '0')
+                      .Append(p.IsConfirmedAbsent ? '1' : '0')
                       .Append(p.IsTargetable ? '1' : '0')
                       .Append(p.CanBeAttacked ? '1' : '0')
+                      .Append(p.IsPresenceQuarantined ? '1' : '0')
                       .Append(p.HasProblemStudentMark ? '1' : '0')
                       .Append(p.HasMandarinDuckMark ? '1' : '0').Append(':')
                       .Append(p.Gold).Append(':').Append(p.CrimeNum).Append(';');
@@ -867,6 +869,55 @@ namespace MonsterPathPredictor.Core
             var all = board.GetValidNeighbors(cur);
             if (all.Count == 0) return EmptyOutcome();
 
+            // Replay-verified across 957/957 official skill displacements (Sherry 30602: 850/850,
+            // Trashcan 10902/10903: 36/36, Lingling 12802: 45/45, zero deviations): once the skill
+            // lands, the server has already rolled and transmitted the authoritative FrontNodeIds.
+            var validFront = FilterValidNeighbors(board, cur, monster.FrontNodeIds);
+            if (validFront.Count == 1)
+            {
+                string label;
+                ForkReasonKind reason;
+                if (monster.SkillMoveKind == SkillMoveKind.ShirleyThrow)
+                {
+                    label = "雪莉·朝向";
+                    reason = ForkReasonKind.CurrentFacing;
+                }
+                else if (monster.SkillMoveKind == SkillMoveKind.TrashcanPull)
+                {
+                    label = "垃圾箱·朝向";
+                    reason = ForkReasonKind.CurrentFacing;
+                }
+                else if (monster.SkillMoveKind == SkillMoveKind.LinglingPush)
+                {
+                    label = "玲玲·推向";
+                    reason = ForkReasonKind.SkillLinglingPushDir;
+                }
+                else
+                {
+                    label = "当前朝向";
+                    reason = ForkReasonKind.CurrentFacing;
+                }
+                return SingleTransition(validFront[0], isForkDecision: isFork, reason, label);
+            }
+            if (validFront.Count >= 2 &&
+                board.TryGetPriorityAmongCandidates(cur, validFront, out int frontNextId, out bool frontIsRed))
+            {
+                if (monster.SkillMoveKind == SkillMoveKind.TrashcanPull)
+                {
+                    return SingleTransition(frontNextId, isForkDecision: true, ForkReasonKind.SkillTrashcanRed, frontIsRed ? "垃圾箱·红箭" : "垃圾箱·蓝箭");
+                }
+                if (monster.SkillMoveKind == SkillMoveKind.LinglingPush)
+                {
+                    return SingleTransition(frontNextId, isForkDecision: true, ForkReasonKind.SkillLinglingRedBlue, frontIsRed ? "玲玲·红箭" : "玲玲·蓝箭");
+                }
+                return SingleTransition(
+                    frontNextId,
+                    isForkDecision: true,
+                    frontIsRed ? ForkReasonKind.ForkStartRed : ForkReasonKind.ForkStartBlue,
+                    frontIsRed ? "起步·红箭" : "起步·蓝箭");
+            }
+
+            // Fallback ONLY when FrontNodeIds is unavailable (e.g. pre-cast / hypothetical state):
             switch (monster.SkillMoveKind)
             {
                 case SkillMoveKind.TrashcanPull:
@@ -882,22 +933,10 @@ namespace MonsterPathPredictor.Core
                 case SkillMoveKind.LinglingPush:
                     if (isFork)
                     {
-                        var frontOnFork = FilterValidNeighbors(board, cur, monster.FrontNodeIds);
-                        bool resolved;
-                        int nextId;
-                        bool isGlobalRed;
-                        if (frontOnFork.Count > 0)
-                        {
-                            resolved = board.TryGetPriorityAmongCandidates(cur, frontOnFork, out nextId, out isGlobalRed);
-                        }
-                        else
-                        {
-                            int exclude = board.IsValidNeighbor(cur, monster.SkillMovePushFromLandId)
-                                ? monster.SkillMovePushFromLandId
-                                : -1;
-                            resolved = board.TryGetPriorityForwardNeighbor(cur, exclude, out nextId, out isGlobalRed);
-                        }
-                        if (resolved)
+                        int exclude = board.IsValidNeighbor(cur, monster.SkillMovePushFromLandId)
+                            ? monster.SkillMovePushFromLandId
+                            : -1;
+                        if (board.TryGetPriorityForwardNeighbor(cur, exclude, out int nextId, out bool isGlobalRed))
                         {
                             string tag = isGlobalRed ? "玲玲·红箭" : "玲玲·蓝箭";
                             return SingleTransition(nextId, isForkDecision: true, ForkReasonKind.SkillLinglingRedBlue, tag);
@@ -907,11 +946,6 @@ namespace MonsterPathPredictor.Core
                     if (board.IsValidNeighbor(cur, monster.SkillMovePushDirectionLandId))
                     {
                         return SingleTransition(monster.SkillMovePushDirectionLandId, isForkDecision: true, ForkReasonKind.SkillLinglingPushDir, "玲玲·推向");
-                    }
-                    var front = FilterValidNeighbors(board, cur, monster.FrontNodeIds);
-                    if (front.Count == 1)
-                    {
-                        return SingleTransition(front[0], isForkDecision: true, ForkReasonKind.SkillLinglingPushDir, "玲玲·推向");
                     }
                     return UniformSplit(all, ForkReasonKind.SkillNormalRandom, "玲玲·推向");
 
@@ -1813,7 +1847,7 @@ namespace MonsterPathPredictor.Core
                     break;
                 }
             }
-            if (target == null || !board.Contains(target.LandId) || target.LandId == curLandId) return false;
+            if (target == null || target.IsPresenceQuarantined || target.IsConfirmedAbsent || !board.Contains(target.LandId) || target.LandId == curLandId) return false;
 
             if (!cache.TryGetValue(target.LandId, out var field))
             {

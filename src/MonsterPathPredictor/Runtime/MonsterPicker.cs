@@ -22,12 +22,16 @@ namespace MonsterPathPredictor.Runtime
         private readonly PointerClickTracker _rightClickTracker = new PointerClickTracker(DragThresholdPx);
         private readonly List<ProjectedBoardTile> _tileProjBuf = new List<ProjectedBoardTile>(96);
         private int _lastProcessedFrame = -1;
+        private int _downHitSpawnSeq;
+        private int _downLayoutGen = -1;
         private long _rightDownPlayerId;
         private int _rightDownLayoutGen;
 
         public void CancelPendingPointer()
         {
             _clickTracker.Reset();
+            _downHitSpawnSeq = 0;
+            _downLayoutGen = -1;
             CancelRightClickOnly();
         }
 
@@ -42,17 +46,27 @@ namespace MonsterPathPredictor.Runtime
             GComponent layer,
             Camera camera,
             BoardGraph board,
+            MonsterStateTracker tracker,
             IReadOnlyList<LiveMonsterInfo> monsters,
             PredictorSettings settings,
             MonsterPickerPopup popup,
             bool virtualBoardPickArmed,
             long activeVirtualPlayerId,
             int layoutGeneration,
-            ref long selectedMonsterId,
+            long currentSelectedMonsterId,
+            int currentSelectedSpawnSeq,
+            out long candidateMonsterId,
+            out int candidateMonsterSpawnSeq,
+            out long expectedDeselectMonsterId,
+            out int gestureLayoutGeneration,
             out int pickedVirtualLandId,
             out long pickedVirtualPlayerId,
             out bool clearVirtualRequested)
         {
+            candidateMonsterId = currentSelectedMonsterId;
+            candidateMonsterSpawnSeq = currentSelectedSpawnSeq;
+            expectedDeselectMonsterId = 0;
+            gestureLayoutGeneration = layoutGeneration;
             pickedVirtualLandId = -1;
             pickedVirtualPlayerId = 0;
             clearVirtualRequested = false;
@@ -81,9 +95,10 @@ namespace MonsterPathPredictor.Runtime
                     popup.Hide();
                     return false;
                 }
-                if (selectedMonsterId != 0)
+                if (currentSelectedMonsterId != 0)
                 {
-                    selectedMonsterId = 0;
+                    candidateMonsterId = 0;
+                    candidateMonsterSpawnSeq = 0;
                     return true;
                 }
                 clearVirtualRequested = true;
@@ -109,6 +124,15 @@ namespace MonsterPathPredictor.Runtime
             if (!isDown && !isHeld && !isUp && !_clickTracker.IsTracking)
                 return false;
 
+            // Cancel in-flight left-click if board layout changed mid-gesture.
+            if (_clickTracker.IsTracking && _downLayoutGen >= 0 && _downLayoutGen != layoutGeneration)
+            {
+                _clickTracker.Reset();
+                _downHitSpawnSeq = 0;
+                _downLayoutGen = -1;
+                if (!isDown) return false;
+            }
+
             bool hasPos = TryGetStageAndLayerMouse(layer, out Vector2 stagePos, out Vector2 localPos);
 
             bool blockedOnDown = false;
@@ -120,13 +144,21 @@ namespace MonsterPathPredictor.Runtime
                     IsPointerOverBlockingUi())
                 {
                     blockedOnDown = true;
+                    _downHitSpawnSeq = 0;
+                    _downLayoutGen = -1;
                 }
                 else
                 {
-                    // Snapshot hit right on MouseDown so clicking a fast-moving monster still resolves accurately on MouseUp
-                    downHitId = HitTestMonsters(layer, camera, monsters, localPos, settings);
+                    // Snapshot hit, incarnation SpawnSequence, and layoutGeneration right on MouseDown so clicking
+                    // a fast-moving monster resolves accurately on MouseUp without following an ID respawn or board swap!
+                    downHitId = HitTestMonsters(layer, camera, tracker, monsters, localPos, settings);
+                    _downHitSpawnSeq = FindSpawnSequence(monsters, downHitId);
+                    _downLayoutGen = layoutGeneration;
                 }
             }
+
+            int capturedDownSpawnSeq = _downHitSpawnSeq;
+            int capturedDownLayoutGen = _downLayoutGen;
 
             // Track pointer displacement in layer-local coordinates so DragThresholdPx matches
             // ClickRadius and sprite hitboxes consistently across all FairyGUI GRoot scale factors.
@@ -139,6 +171,11 @@ namespace MonsterPathPredictor.Runtime
                 blockedByUiOnDown: blockedOnDown,
                 downHitMonsterId: downHitId);
 
+            if (!_clickTracker.IsTracking)
+            {
+                _downHitSpawnSeq = 0;
+                _downLayoutGen = -1;
+            }
             if (!outcome.IsBoardClick) return false;
 
             // Reject releases that land inside our open popup or blocking game UI.
@@ -147,26 +184,43 @@ namespace MonsterPathPredictor.Runtime
                 return false;
             }
 
-            // Revalidate MouseDown hit against the LIVE roster (distinguishing unavailable roster from dead/empty).
+            // Revalidate MouseDown hit against the LIVE roster and captured incarnation SpawnSequence.
+            // Check live state directly even if the ID transiently left the rendered list (e.g. duplicate conflict),
+            // and exclude any dead/replaced captured ID from fallback hit-testing so a same-ID respawn at the same
+            // pixel cannot hijack a press that targeted the old incarnation!
+            bool startedOnMonster = outcome.DownHitMonsterId != 0;
             long hitMonsterId = 0;
+            int hitSpawnSeq = 0;
             bool liveLookupIndeterminate = false;
-            if (IsMonsterEligible(monsters, outcome.DownHitMonsterId, settings))
+            long excludedReplacementId = 0;
+            if (startedOnMonster)
             {
-                var liveCheck = MonsterStateTracker.CheckMonsterLiveAndEligible(outcome.DownHitMonsterId, settings.AllowNonAggressiveMonsters);
-                if (liveCheck == LiveMonsterCheckResult.Eligible)
-                {
-                    hitMonsterId = outcome.DownHitMonsterId;
-                }
-                else if (liveCheck == LiveMonsterCheckResult.Indeterminate)
+                var liveCheck = tracker != null
+                    ? tracker.CheckMonsterLiveAndEligibleWithIncarnation(outcome.DownHitMonsterId, settings.AllowNonAggressiveMonsters, capturedDownSpawnSeq)
+                    : MonsterStateTracker.CheckMonsterLiveAndEligible(outcome.DownHitMonsterId, settings.AllowNonAggressiveMonsters);
+                if (liveCheck == LiveMonsterCheckResult.Indeterminate)
                 {
                     liveLookupIndeterminate = true;
+                }
+                else if (liveCheck == LiveMonsterCheckResult.Eligible &&
+                         IsMonsterEligible(monsters, outcome.DownHitMonsterId, capturedDownSpawnSeq, settings))
+                {
+                    hitMonsterId = outcome.DownHitMonsterId;
+                    hitSpawnSeq = capturedDownSpawnSeq;
+                }
+                else
+                {
+                    // Captured incarnation is gone/ineligible: exclude its ID from fallback so a respawned
+                    // replacement with the same ID at the same spot is never selected by this press!
+                    excludedReplacementId = outcome.DownHitMonsterId;
                 }
             }
             if (hitMonsterId == 0 && !liveLookupIndeterminate)
             {
                 // Fallback hit test filters candidates through live eligibility so a dead foreground sprite
                 // never hides a living stacked monster underneath it!
-                hitMonsterId = HitTestMonsters(layer, camera, monsters, localPos, settings, requireLiveEligible: true, out liveLookupIndeterminate);
+                hitMonsterId = HitTestMonsters(layer, camera, tracker, monsters, localPos, settings, requireLiveEligible: true, out liveLookupIndeterminate, excludedMonsterId: excludedReplacementId);
+                hitSpawnSeq = FindSpawnSequence(monsters, hitMonsterId);
             }
             if (liveLookupIndeterminate)
             {
@@ -174,14 +228,43 @@ namespace MonsterPathPredictor.Runtime
                 return false;
             }
 
-            long nextSelected = PointerClickTracker.ApplyBoardClickSelection(
-                selectedMonsterId,
-                hitMonsterId,
-                settings.ClearOnEmptyClick);
-
-            if (nextSelected != selectedMonsterId)
+            long nextSelected;
+            int nextSpawnSeq;
+            if (hitMonsterId != 0)
             {
-                selectedMonsterId = nextSelected;
+                bool sameIncarnation = hitMonsterId == currentSelectedMonsterId &&
+                                       (currentSelectedSpawnSeq <= 0 || hitSpawnSeq <= 0 || hitSpawnSeq == currentSelectedSpawnSeq);
+                if (sameIncarnation)
+                {
+                    nextSelected = 0;
+                    nextSpawnSeq = 0;
+                    expectedDeselectMonsterId = hitMonsterId;
+                    candidateMonsterSpawnSeq = hitSpawnSeq;
+                }
+                else
+                {
+                    nextSelected = hitMonsterId;
+                    nextSpawnSeq = hitSpawnSeq;
+                }
+            }
+            else if (startedOnMonster)
+            {
+                // Press started on a monster whose incarnation became stale/replaced with no eligible stacked
+                // fallback underneath -> cancel the gesture rather than treating it as an empty-board click
+                // that would clear an unrelated selection!
+                return false;
+            }
+            else
+            {
+                nextSelected = settings.ClearOnEmptyClick ? 0 : currentSelectedMonsterId;
+                nextSpawnSeq = nextSelected != 0 ? currentSelectedSpawnSeq : 0;
+            }
+
+            if (nextSelected != currentSelectedMonsterId || nextSpawnSeq != currentSelectedSpawnSeq)
+            {
+                candidateMonsterId = nextSelected;
+                if (expectedDeselectMonsterId == 0) candidateMonsterSpawnSeq = nextSpawnSeq;
+                gestureLayoutGeneration = capturedDownLayoutGen >= 0 ? capturedDownLayoutGen : layoutGeneration;
                 return true;
             }
 
@@ -304,13 +387,26 @@ namespace MonsterPathPredictor.Runtime
             return BoardTileHitTester.PickTile(new Point2(clickLocal.x, clickLocal.y), _tileProjBuf, BoardTilePickRadiusPx);
         }
 
-        private static bool IsMonsterEligible(IReadOnlyList<LiveMonsterInfo> monsters, long monsterId, PredictorSettings settings)
+        private static int FindSpawnSequence(IReadOnlyList<LiveMonsterInfo> monsters, long monsterId)
+        {
+            if (monsterId == 0 || monsters == null) return 0;
+            for (int i = 0; i < monsters.Count; i++)
+            {
+                var m = monsters[i];
+                if (m != null && m.State != null && m.State.MonsterId == monsterId)
+                    return m.State.SpawnSequence;
+            }
+            return 0;
+        }
+
+        private static bool IsMonsterEligible(IReadOnlyList<LiveMonsterInfo> monsters, long monsterId, int expectedSpawnSeq, PredictorSettings settings)
         {
             if (monsterId == 0 || monsters == null) return false;
             for (int i = 0; i < monsters.Count; i++)
             {
                 var m = monsters[i];
                 if (m == null || m.State == null || m.State.MonsterId != monsterId) continue;
+                if (expectedSpawnSeq > 0 && m.State.SpawnSequence != expectedSpawnSeq) return false;
                 return settings == null || settings.AllowNonAggressiveMonsters || m.State.IsNormalAggressive;
             }
             return false;
@@ -386,21 +482,24 @@ namespace MonsterPathPredictor.Runtime
         private static long HitTestMonsters(
             GComponent layer,
             Camera camera,
+            MonsterStateTracker tracker,
             IReadOnlyList<LiveMonsterInfo> monsters,
             Vector2 clickLocal,
             PredictorSettings settings)
         {
-            return HitTestMonsters(layer, camera, monsters, clickLocal, settings, requireLiveEligible: false, out _);
+            return HitTestMonsters(layer, camera, tracker, monsters, clickLocal, settings, requireLiveEligible: false, out _);
         }
 
         private static long HitTestMonsters(
             GComponent layer,
             Camera camera,
+            MonsterStateTracker tracker,
             IReadOnlyList<LiveMonsterInfo> monsters,
             Vector2 clickLocal,
             PredictorSettings settings,
             bool requireLiveEligible,
-            out bool liveLookupIndeterminate)
+            out bool liveLookupIndeterminate,
+            long excludedMonsterId = 0)
         {
             liveLookupIndeterminate = false;
             if (monsters == null || monsters.Count == 0 || camera == null) return 0;
@@ -414,6 +513,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 var m = monsters[i];
                 if (m == null || m.State == null) continue;
+                if (excludedMonsterId != 0 && m.State.MonsterId == excludedMonsterId) continue;
                 if (!settings.AllowNonAggressiveMonsters && !m.State.IsNormalAggressive) continue;
 
                 // Refresh live visual bounds right on click so moving/stacked sprites are pixel-accurate
@@ -439,7 +539,10 @@ namespace MonsterPathPredictor.Runtime
                 settings.ClickRadius,
                 monsterId =>
                 {
-                    var chk = MonsterStateTracker.CheckMonsterLiveAndEligible(monsterId, allowNonAgg);
+                    int expectedSeq = FindSpawnSequence(monsters, monsterId);
+                    var chk = tracker != null
+                        ? tracker.CheckMonsterLiveAndEligibleWithIncarnation(monsterId, allowNonAgg, expectedSeq)
+                        : MonsterStateTracker.CheckMonsterLiveAndEligible(monsterId, allowNonAgg);
                     if (chk == LiveMonsterCheckResult.Eligible) return 1;
                     if (chk == LiveMonsterCheckResult.Indeterminate) return -1;
                     return 0;

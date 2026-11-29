@@ -31,7 +31,7 @@ namespace MonsterPathPredictor.Runtime
                     var p = players[i];
                     if (p != null && p.PlayerId == sandbox.SelectedPlayerId)
                     {
-                        hasLivingSelected = p.IsAlive;
+                        hasLivingSelected = p.IsAlive && !p.IsPresenceQuarantined;
                         if (hasLivingSelected && board != null)
                         {
                             int eff = sandbox.GetEffectiveLandId(p);
@@ -117,7 +117,7 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
 
-            bool hasLivingSelected = selectedPlayer != null && selectedPlayer.IsAlive;
+            bool hasLivingSelected = selectedPlayer != null && selectedPlayer.IsAlive && !selectedPlayer.IsPresenceQuarantined;
             int effLand = hasLivingSelected ? sandbox.GetEffectiveLandId(selectedPlayer) : -1;
             int matchGen = _currentMatchGen;
             int layoutGen = sandbox.LayoutGeneration;
@@ -135,17 +135,25 @@ namespace MonsterPathPredictor.Runtime
                 {
                     case PopupPagination.VirtualRowKind.Hint:
                     {
+                        float hintW = Math.Max(4f, contentW - 4f);
                         var hint = new GTextField
                         {
                             touchable = false,
                             autoSize = AutoSizeType.None,
                             singleLine = true,
                             verticalAlign = VertAlignType.Middle,
-                            textFormat = new TextFormat { size = 11, color = TextSecondary },
-                            text = "虚拟移位不影响实战，点怪物即可看转向变化"
+                            textFormat = CreateTextFormat(contentW < 120f ? 9 : 11, TextSecondary, align: AlignType.Left)
                         };
                         hint.SetXY(2f, y);
-                        hint.SetSize(contentW - 4f, item.Height);
+                        hint.SetSize(hintW, item.Height);
+                        string[] hintCands =
+                        {
+                            "虚拟移位不影响实战，点怪物即可看转向变化",
+                            "虚拟移位不影响实战，点怪看转向",
+                            "虚拟移位预览",
+                            "虚拟站位"
+                        };
+                        FitBestCandidate(hint, hintCands, hintW);
                         _contentHost.AddChild(hint);
                         break;
                     }
@@ -172,8 +180,12 @@ namespace MonsterPathPredictor.Runtime
                             string swLabel = !hasLivingSelected
                                 ? "暂无存活角色可移位"
                                 : (armed ? "右键棋盘任意格移位 · 已开启" : "右键点棋盘格快速移位");
+                            string swShortLabel = !hasLivingSelected
+                                ? "暂无可移位角色"
+                                : (armed ? "右键棋盘移位·开" : "右键棋盘移位·关");
                             var swRow = BuildSwitchRow(
                                 swLabel,
+                                swShortLabel,
                                 armed,
                                 hasLivingSelected,
                                 contentW,
@@ -184,14 +196,14 @@ namespace MonsterPathPredictor.Runtime
                         }
                         else
                         {
-                            string toggleLabel = contentW < 100f
-                                ? (!hasLivingSelected ? "无活人" : (armed ? "●右选" : "○右选"))
-                                : (!hasLivingSelected
-                                    ? "○ 暂无存活角色可右键移位"
-                                    : (armed ? "● 右键点击棋盘任意格移位：已开启" : "○ 开启「右键点击棋盘格」快速移位"));
-                            int btnFont = (contentW < 100f || item.Height < 15f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, item.Height - 2f))) : 12;
+                            string[] toggleCands = !hasLivingSelected
+                                ? new[] { "暂无可移位角色", "不可移位", "无活人" }
+                                : (armed
+                                    ? new[] { "● 右键棋盘移位·开", "● 右键移位·开", "●右选" }
+                                    : new[] { "○ 右键棋盘移位·关", "○ 右键移位·关", "○右选" });
+                            int btnFont = (contentW < 100f || item.Height < 15f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, item.Height - 2f))) : 11;
                             var pickBtn = CreateStyledButton(
-                                toggleLabel,
+                                toggleCands[toggleCands.Length - 1],
                                 contentW,
                                 item.Height,
                                 armed ? VioletSoft : BtnBg,
@@ -200,6 +212,11 @@ namespace MonsterPathPredictor.Runtime
                                 () => VirtualBoardPickToggled?.Invoke(capturedOwnerId, !armed, matchGen, layoutGen),
                                 fontSize: btnFont,
                                 radius: RadiusCard);
+                            var pickSkin = GetSkin(pickBtn);
+                            if (pickSkin != null && pickSkin.Label != null)
+                            {
+                                FitBestCandidate(pickSkin.Label, toggleCands, Math.Max(4f, contentW - 6f));
+                            }
                             SetButtonEnabled(pickBtn, hasLivingSelected);
                             pickBtn.SetXY(0f, y);
                             _contentHost.AddChild(pickBtn);
@@ -211,19 +228,36 @@ namespace MonsterPathPredictor.Runtime
                     {
                         if (hasLivingSelected)
                         {
+                            float hdrW = Math.Max(4f, contentW - 4f);
                             var nbTitle = new GTextField
                             {
                                 touchable = false,
                                 autoSize = AutoSizeType.None,
                                 singleLine = true,
                                 verticalAlign = VertAlignType.Middle,
-                                textFormat = new TextFormat { size = item.Height < 14f ? Math.Max(8, (int)item.Height) : 12, bold = true, color = TextSecondary },
-                                text = contentW < 100f
-                                    ? (selectedPlayer.SeatTag + "#" + effLand)
-                                    : (selectedPlayer.SeatTag + " 当前格 #" + effLand + (neighbors.Count > 0 ? " · 相邻格" : "（无相邻格）"))
+                                textFormat = new TextFormat { size = item.Height < 14f ? Math.Max(8, (int)item.Height) : 12, bold = true, color = TextSecondary }
                             };
                             nbTitle.SetXY(2f, y);
-                            nbTitle.SetSize(Math.Max(0f, contentW - 4f), item.Height);
+                            nbTitle.SetSize(hdrW, item.Height);
+                            string seat = selectedPlayer.SeatTag ?? string.Empty;
+                            string[] nbCands = neighbors.Count > 0
+                                ? new[]
+                                {
+                                    seat + " 当前格 #" + effLand + " · 相邻格",
+                                    seat + " #" + effLand + " · 相邻格",
+                                    seat + " #" + effLand,
+                                    "#" + effLand,
+                                    effLand.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                                }
+                                : new[]
+                                {
+                                    seat + " 当前格 #" + effLand + "（无相邻格）",
+                                    seat + " #" + effLand + " 无邻格",
+                                    seat + " #" + effLand,
+                                    "#" + effLand,
+                                    effLand.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                                };
+                            FitBestCandidate(nbTitle, nbCands, hdrW);
                             _contentHost.AddChild(nbTitle);
                         }
                         break;
@@ -270,8 +304,8 @@ namespace MonsterPathPredictor.Runtime
                         float aGap = contentW < 100f ? 2f : 4f;
                         float aW = (contentW - aGap * (count - 1)) / count;
                         long selId = sandbox.SelectedPlayerId;
-                        bool canUndo = sandbox.CanUndo(selId);
-                        bool selHasState = sandbox.HasPlayerState(selId);
+                        bool canUndo = hasLivingSelected && sandbox.CanUndo(selId);
+                        bool selHasState = hasLivingSelected && sandbox.HasPlayerState(selId);
                         bool anyState = sandbox.HasAnyState;
                         int aFont = (aW < 54f || item.Height < 15f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, item.Height - 2f))) : 12;
 
@@ -325,7 +359,7 @@ namespace MonsterPathPredictor.Runtime
             return Math.Min(maxH, Math.Max(0f, y));
         }
 
-        private static GComponent BuildSwitchRow(string label, bool on, bool enabled, float w, float h, Action onClick)
+        private GComponent BuildSwitchRow(string label, string shortLabel, bool on, bool enabled, float w, float h, Action onClick)
         {
             var row = new GComponent { touchable = enabled, opaque = true };
             row.SetSize(w, h);
@@ -340,22 +374,21 @@ namespace MonsterPathPredictor.Runtime
             DrawRound(bg, w, h, RadiusCard, fill, border);
             row.AddChild(bg);
 
+            float lblW = Math.Max(10f, w - 52f);
             var lbl = new GTextField
             {
                 touchable = false,
                 autoSize = AutoSizeType.None,
                 singleLine = true,
                 verticalAlign = VertAlignType.Middle,
-                textFormat = new TextFormat
-                {
-                    size = 12,
-                    bold = on,
-                    color = enabled ? (on ? Violet : TextPrimary) : TextDim
-                },
-                text = label ?? string.Empty
+                textFormat = CreateTextFormat(12, enabled ? (on ? Violet : TextPrimary) : TextActed, bold: on, align: AlignType.Left)
             };
             lbl.SetXY(10f, 0f);
-            lbl.SetSize(Math.Max(10f, w - 52f), h);
+            lbl.SetSize(lblW, h);
+            string chosenLbl = (TryMeasureFieldTextWidth(lbl, label, out float fullW) && fullW <= lblW + 0.25f)
+                ? (label ?? string.Empty)
+                : (shortLabel ?? label ?? string.Empty);
+            FitSingleLineText(lbl, chosenLbl, lblW);
             row.AddChild(lbl);
 
             float trackW = 30f;
@@ -419,12 +452,13 @@ namespace MonsterPathPredictor.Runtime
         {
             bool hasVirt = sandbox.TryGetVirtualLand(player.PlayerId, out int virtLand) && virtLand != player.LandId;
             bool isLocal = player.PlayerId == localPlayerId;
+            bool editableRow = player.IsAlive && !player.IsPresenceQuarantined;
 
-            var row = new GComponent { touchable = player.IsAlive, opaque = true };
+            var row = new GComponent { touchable = editableRow, opaque = true };
             row.SetSize(rowW, rowH);
 
             var bg = new GGraph { touchable = false };
-            DrawPlayerRowBg(bg, rowW, rowH, isSelected, hasVirt, player.IsAlive, hovered: false);
+            DrawPlayerRowBg(bg, rowW, rowH, isSelected, hasVirt, editableRow, hovered: false);
             row.AddChild(bg);
 
             if (rowW >= 200f && rowH >= 22f)
@@ -445,9 +479,8 @@ namespace MonsterPathPredictor.Runtime
                     touchable = false,
                     autoSize = AutoSizeType.None,
                     singleLine = true,
-                    align = AlignType.Center,
                     verticalAlign = VertAlignType.Middle,
-                    textFormat = new TextFormat { size = 11, bold = true, color = chipTextCol },
+                    textFormat = CreateTextFormat(11, chipTextCol, bold: true, align: AlignType.Center),
                     text = player.SeatTag ?? string.Empty
                 };
                 seatTf.SetXY(8f, chipY);
@@ -456,101 +489,125 @@ namespace MonsterPathPredictor.Runtime
 
                 string baseName = string.IsNullOrEmpty(player.Name) ? player.SeatTag : player.Name;
                 string pName = isLocal ? (baseName + " · 我") : baseName;
-                float rightW = Math.Max(64f, rowW * 0.36f);
-                float rightX = rowW - 8f - rightW;
-                float nameX = 42f;
-                float nameW = Math.Max(20f, rightX - nameX - 4f);
+                bool editablePlayer = player.IsAlive && !player.IsPresenceQuarantined;
+                PopupPagination.ComputeVirtualRichRowGeometry(rowW, hasVirt, out float nameX, out float nameW, out float rightX, out float rightW);
 
-                var nameTf = new GTextField
-                {
-                    touchable = false,
-                    autoSize = AutoSizeType.None,
-                    singleLine = true,
-                    verticalAlign = VertAlignType.Middle,
-                    textFormat = new TextFormat
-                    {
-                        size = 13,
-                        bold = isSelected || isLocal,
-                        color = !player.IsAlive ? TextDim : TextPrimary
-                    },
-                    text = pName
-                };
-                nameTf.SetXY(nameX, 0f);
-                nameTf.SetSize(nameW, rowH);
-                row.AddChild(nameTf);
-
-                string posText = !player.IsAlive
-                    ? "倒地"
-                    : (hasVirt ? ("格 " + player.LandId + " → 虚 " + virtLand) : ("格 " + player.LandId));
                 var posTf = new GTextField
                 {
                     touchable = false,
                     autoSize = AutoSizeType.None,
                     singleLine = true,
-                    align = AlignType.Right,
                     verticalAlign = VertAlignType.Middle,
-                    textFormat = new TextFormat
-                    {
-                        size = 12,
-                        bold = hasVirt,
-                        color = !player.IsAlive ? Danger : (hasVirt ? Violet : TextSecondary)
-                    },
-                    text = posText
+                    textFormat = CreateTextFormat(12, !player.IsAlive ? Danger : (player.IsPresenceQuarantined ? TextSecondary : (hasVirt ? Violet : TextSecondary)), bold: hasVirt, align: AlignType.Right)
                 };
+
+                // Destination-first measurement: preserve virtual destination tile before source tile or name!
+                string chosenPos;
+                if (player.IsPresenceQuarantined)
+                {
+                    chosenPos = "同步中";
+                }
+                else
+                {
+                    string fullPosText = !player.IsAlive
+                        ? "倒地"
+                        : (hasVirt ? ("格 " + player.LandId + " → 虚 " + virtLand) : ("格 " + player.LandId));
+                    string compactPosText = !player.IsAlive
+                        ? "倒地"
+                        : (hasVirt ? ("格" + player.LandId + "→虚" + virtLand) : ("格" + player.LandId));
+                    if (TryMeasureFieldTextWidth(posTf, fullPosText, out float fullPosW) && fullPosW <= rightW + 0.25f)
+                    {
+                        chosenPos = fullPosText;
+                    }
+                    else if (TryMeasureFieldTextWidth(posTf, compactPosText, out float compactW))
+                    {
+                        if (compactW > rightW + 0.25f)
+                        {
+                            PopupPagination.AdjustVirtualRichRowForMeasuredPos(rowW, compactW, out nameX, out nameW, out rightX, out rightW);
+                        }
+                        if (!PopupPagination.TryFormatVirtualPosToFit(
+                                player.LandId, hasVirt, virtLand, player.IsAlive, rightW,
+                                cand => TryMeasureFieldTextWidth(posTf, cand, out float cw) ? cw : float.NaN,
+                                out chosenPos))
+                        {
+                            _anyMeasureFailed = true;
+                        }
+                    }
+                    else
+                    {
+                        _anyMeasureFailed = true;
+                        chosenPos = compactPosText;
+                    }
+                }
                 posTf.SetXY(rightX, 0f);
                 posTf.SetSize(rightW, rowH);
-                row.AddChild(posTf);
-            }
-            else
-            {
-                PopupPagination.ComputeSplitRowGeometry(rowW, 6f, 0.52f, out float leftX, out float leftW, out float rightX, out float rightW);
-                string selfTag = isLocal ? "(我)" : string.Empty;
-                string pName = string.IsNullOrEmpty(player.Name) ? player.SeatTag : (player.SeatTag + selfTag + " " + player.Name);
+                FitSingleLineText(posTf, chosenPos, rightW);
+
                 var nameTf = new GTextField
                 {
                     touchable = false,
                     autoSize = AutoSizeType.None,
                     singleLine = true,
                     verticalAlign = VertAlignType.Middle,
-                    textFormat = new TextFormat
-                    {
-                        size = rowH < 18f ? Math.Max(8, (int)Math.Max(8f, rowH - 2f)) : 12,
-                        bold = isSelected || isLocal,
-                        color = !player.IsAlive ? TextDim : (isSelected ? Gold : TextPrimary)
-                    },
-                    text = (isSelected ? "▶ " : "  ") + pName
+                    textFormat = CreateTextFormat(13, !editablePlayer ? TextActed : TextPrimary, bold: isSelected || isLocal, align: AlignType.Left)
                 };
-                nameTf.SetXY(leftX, 0f);
-                nameTf.SetSize(leftW, rowH);
+                nameTf.SetXY(nameX, 0f);
+                nameTf.SetSize(nameW, rowH);
+                FitSingleLineText(nameTf, pName, nameW);
                 row.AddChild(nameTf);
+                row.AddChild(posTf);
+            }
+            else
+            {
+                bool editablePlayer = player.IsAlive && !player.IsPresenceQuarantined;
+                PopupPagination.ComputeSplitRowGeometry(rowW, 6f, 0.52f, out float leftX, out float leftW, out float rightX, out float rightW);
+                string selfTag = isLocal ? "(我)" : string.Empty;
+                string pName = string.IsNullOrEmpty(player.Name) ? player.SeatTag : (player.SeatTag + selfTag + " " + player.Name);
+                int nameFont = rowH < 18f ? Math.Max(8, (int)Math.Max(8f, rowH - 2f)) : 12;
+                var nameTf = new GTextField
+                {
+                    touchable = false,
+                    autoSize = AutoSizeType.None,
+                    singleLine = true,
+                    verticalAlign = VertAlignType.Middle,
+                    textFormat = CreateTextFormat(nameFont, !editablePlayer ? TextActed : (isSelected ? Gold : TextPrimary), bold: isSelected || isLocal, align: AlignType.Left)
+                };
 
                 if (rightW >= 14f)
                 {
-                    string posText = !player.IsAlive
-                        ? "倒地"
-                        : (hasVirt ? ("格" + player.LandId + "→虚#" + virtLand) : ("格" + player.LandId));
+                    int posFont = rowH < 18f ? Math.Max(8, (int)Math.Max(8f, rowH - 2f)) : 11;
                     var posTf = new GTextField
                     {
                         touchable = false,
                         autoSize = AutoSizeType.None,
                         singleLine = true,
-                        align = AlignType.Right,
                         verticalAlign = VertAlignType.Middle,
-                        textFormat = new TextFormat
-                        {
-                            size = rowH < 18f ? Math.Max(8, (int)Math.Max(8f, rowH - 2f)) : 11,
-                            bold = hasVirt,
-                            color = !player.IsAlive ? Danger : (hasVirt ? Violet : TextSecondary)
-                        },
-                        text = posText
+                        textFormat = CreateTextFormat(posFont, !player.IsAlive ? Danger : (player.IsPresenceQuarantined ? TextSecondary : (hasVirt ? Violet : TextSecondary)), bold: hasVirt, align: AlignType.Right)
                     };
+                    string chosenPos;
+                    if (player.IsPresenceQuarantined)
+                    {
+                        chosenPos = "同步中";
+                    }
+                    else if (!PopupPagination.TryFormatVirtualPosToFit(
+                                 player.LandId, hasVirt, virtLand, player.IsAlive, rightW,
+                                 cand => TryMeasureFieldTextWidth(posTf, cand, out float cw) ? cw : float.NaN,
+                                 out chosenPos))
+                    {
+                        _anyMeasureFailed = true;
+                    }
                     posTf.SetXY(rightX, 0f);
                     posTf.SetSize(rightW, rowH);
+                    FitSingleLineText(posTf, chosenPos, rightW);
                     row.AddChild(posTf);
                 }
+                nameTf.SetXY(leftX, 0f);
+                nameTf.SetSize(leftW, rowH);
+                FitSingleLineText(nameTf, (isSelected ? "▶ " : "  ") + pName, leftW);
+                row.AddChild(nameTf);
             }
 
-            if (player.IsAlive)
+            if (player.IsAlive && !player.IsPresenceQuarantined)
             {
                 long capturedId = player.PlayerId;
                 int capturedMatchGen = _currentMatchGen;

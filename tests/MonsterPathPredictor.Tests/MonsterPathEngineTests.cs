@@ -375,6 +375,64 @@ namespace MonsterPathPredictor.Tests
         }
 
         [Fact]
+        public void SkillDisplacement_WithAuthoritativeFrontNodeIds_IsStrictlyDeterministic()
+        {
+            var board = BuildTJunctionBoard();
+            var noPlayers = new List<TrackedPlayer>();
+
+            // 1. 雪莉扔到岔路口且客户端已收到服务端选定朝向 Front=[55] -> 100% 确定走 55，不再画 33.3% 三向随机
+            var shirleyKnown = new MonsterState
+            {
+                MonsterId = 211,
+                CurrentLandId = 23,
+                FrontNodeIds = new[] { 55 },
+                SkillMoveKind = SkillMoveKind.ShirleyThrow
+            };
+            var p1 = MonsterPathEngine.Plan(board, shirleyKnown, noPlayers, new PlanOptions { MaxSteps = 1 });
+            Assert.Single(p1.Forks[0].Exits);
+            Assert.Equal(55, p1.Forks[0].Exits[0].NextLandId);
+            Assert.Equal(1.0, p1.Forks[0].Exits[0].ConditionalProbability, 6);
+
+            // 2. 垃圾箱拉到普通格且已收到唯一朝向 Front=[25] -> 100% 确定走 25，不再画 50%/50%
+            var trashcanNormalKnown = new MonsterState
+            {
+                MonsterId = 212,
+                CurrentLandId = 24,
+                FrontNodeIds = new[] { 25 },
+                SkillMoveKind = SkillMoveKind.TrashcanPull
+            };
+            var p2 = MonsterPathEngine.Plan(board, trashcanNormalKnown, noPlayers, new PlanOptions { MaxSteps = 1 });
+            Assert.Single(p2.Edges);
+            Assert.Equal(25, p2.Edges[0].ToLandId);
+            Assert.Equal(1.0, p2.Edges[0].Probability, 6);
+
+            // 3. 垃圾箱拉到岔路口且收到全三向 Front=[22,55,24] -> 100% 走红箭 22
+            var trashcanForkKnown = new MonsterState
+            {
+                MonsterId = 213,
+                CurrentLandId = 23,
+                FrontNodeIds = new[] { 22, 55, 24 },
+                SkillMoveKind = SkillMoveKind.TrashcanPull
+            };
+            var p3 = MonsterPathEngine.Plan(board, trashcanForkKnown, noPlayers, new PlanOptions { MaxSteps = 1 });
+            Assert.Single(p3.Forks[0].Exits);
+            Assert.Equal(22, p3.Forks[0].Exits[0].NextLandId);
+
+            // 4. 玲玲推到普通格且收到唯一朝向 Front=[23] -> 100% 确定走 23
+            var linglingNormalKnown = new MonsterState
+            {
+                MonsterId = 214,
+                CurrentLandId = 24,
+                FrontNodeIds = new[] { 23 },
+                SkillMoveKind = SkillMoveKind.LinglingPush
+            };
+            var p4 = MonsterPathEngine.Plan(board, linglingNormalKnown, noPlayers, new PlanOptions { MaxSteps = 1 });
+            Assert.Single(p4.Edges);
+            Assert.Equal(23, p4.Edges[0].ToLandId);
+            Assert.Equal(1.0, p4.Edges[0].Probability, 6);
+        }
+
+        [Fact]
         public void DeadAndUntargetablePlayersAreExcludedFromTracking()
         {
             var board = BuildTJunctionBoard();

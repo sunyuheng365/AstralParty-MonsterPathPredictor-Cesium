@@ -85,22 +85,36 @@ namespace MonsterPathPredictor.Core
             out float clearW)
         {
             float avail = Math.Max(24f, panelW - padX * 2f);
-            float gap = panelW < 140f ? 1f : (panelW < 220f ? 2f : 4f);
+            float gap = panelW < 100f ? 1f : (panelW < 140f ? 1f : (panelW < 220f ? 2f : 4f));
 
-            stepBtnW = panelW < 120f ? 14f : (panelW < 160f ? 16f : (panelW < 200f ? 20f : 26f));
-            clearW = panelW < 120f
-                ? Math.Max(18f, avail * 0.30f)
-                : (panelW < 160f ? Math.Max(26f, avail * 0.34f) : (panelW < 200f ? 48f : (panelW < 260f ? 68f : 76f)));
+            stepBtnW = panelW < 76f ? 8f : (panelW < 120f ? 12f : (panelW < 160f ? 16f : (panelW < 200f ? 20f : 26f)));
+            clearW = panelW < 76f
+                ? 10f
+                : (panelW < 120f
+                    ? Math.Max(16f, avail * 0.26f)
+                    : (panelW < 160f ? Math.Max(26f, avail * 0.34f) : (panelW < 200f ? 48f : (panelW < 260f ? 68f : 76f))));
 
-            // Guarantee all 4 controls + 3 gaps fit strictly inside avail even on extreme narrow stages.
-            float minStepsW = panelW < 120f ? 10f : 16f;
+            // Guarantee all 4 controls + 3 gaps fit strictly inside avail while reserving readable digits ("30")
+            // for stepsW even at 48px panel width!
+            float minStepsW = panelW < 76f ? 12f : (panelW < 120f ? 14f : 16f);
             float needed = stepBtnW * 2f + minStepsW + clearW + gap * 3f;
             if (needed > avail)
             {
-                float scale = avail / needed;
-                stepBtnW = Math.Max(4f, stepBtnW * scale);
-                clearW = Math.Max(6f, clearW * scale);
-                gap = Math.Max(0.5f, gap * scale);
+                float remForChrome = avail - minStepsW - gap * 3f;
+                if (remForChrome >= 16f)
+                {
+                    float chromeTotal = stepBtnW * 2f + clearW;
+                    float scale = remForChrome / Math.Max(1f, chromeTotal);
+                    stepBtnW = Math.Max(4f, stepBtnW * scale);
+                    clearW = Math.Max(6f, clearW * scale);
+                }
+                else
+                {
+                    float scale = avail / needed;
+                    stepBtnW = Math.Max(4f, stepBtnW * scale);
+                    clearW = Math.Max(6f, clearW * scale);
+                    gap = Math.Max(0.5f, gap * scale);
+                }
             }
 
             clearX = Math.Max(padX, panelW - padX - clearW);
@@ -126,20 +140,33 @@ namespace MonsterPathPredictor.Core
             out float valW,
             out float plusX)
         {
-            float pad = w < 100f ? 2f : 4f;
+            float pad = w < 100f ? 1f : 4f;
             float gap = w < 100f ? 1f : 2f;
             float avail = Math.Max(20f, w - pad * 2f);
 
-            tagW = w < 90f ? 10f : 18f;
-            btnW = w < 90f ? 12f : Math.Min(24f, Math.Max(16f, w * 0.22f));
-            float minValW = w < 90f ? 10f : 16f;
-            float needed = tagW + btnW * 2f + minValW + gap * 3f;
+            tagW = w < 70f ? 8f : (w < 96f ? 10f : 18f);
+            // Reserve sufficient numeric width (20-26px for "255"/"100%") before giving excess to buttons.
+            float desiredMinValW = w < 70f ? 20f : (w < 96f ? 24f : 26f);
+            btnW = w < 70f ? 7f : (w < 96f ? 10f : Math.Min(24f, Math.Max(16f, w * 0.22f)));
+            float needed = tagW + btnW * 2f + desiredMinValW + gap * 3f;
             if (needed > avail)
             {
-                float scale = avail / needed;
-                tagW = Math.Max(4f, tagW * scale);
-                btnW = Math.Max(6f, btnW * scale);
-                gap = Math.Max(0.5f, gap * scale);
+                // Shrink buttons and tag first to preserve readable numeric values.
+                float remForChrome = avail - desiredMinValW - gap * 3f;
+                if (remForChrome >= 14f)
+                {
+                    float chromeTotal = tagW + btnW * 2f;
+                    float scale = remForChrome / Math.Max(1f, chromeTotal);
+                    tagW = Math.Max(4f, tagW * scale);
+                    btnW = Math.Max(5f, btnW * scale);
+                }
+                else
+                {
+                    float scale = avail / Math.Max(1f, needed);
+                    tagW = Math.Max(4f, tagW * scale);
+                    btnW = Math.Max(4f, btnW * scale);
+                    gap = Math.Max(0.5f, gap * scale);
+                }
             }
 
             tagX = pad;
@@ -239,7 +266,8 @@ namespace MonsterPathPredictor.Core
             if (safeW >= 150f)
             {
                 float btnW = Math.Min(24f, Math.Max(16f, safeW * 0.09f));
-                float valW = Math.Min(48f, Math.Max(30f, safeW * 0.16f));
+                float maxValForLabel = Math.Max(30f, usable - btnW * 2f - gap * 3f - 48f);
+                float valW = Math.Min(Math.Min(72f, maxValForLabel), Math.Max(30f, safeW * 0.22f));
                 float rightBlock = btnW * 2f + valW + gap * 2f;
                 float labelW = Math.Max(20f, usable - rightBlock - gap);
                 float minusX = pad + labelW + gap;
@@ -249,7 +277,8 @@ namespace MonsterPathPredictor.Core
                 return new StepperLayout(false, true, pad, cy, labelW, ch, minusX, cy, btnW, ch, valX, cy, valW, ch, plusX);
             }
 
-            // Narrow width (< 150px): stack label above [- val +] when height allows; otherwise compact single-band.
+            // Narrow width (< 150px): stack label above [- val +] when height allows; prioritize numeric value width
+            // on extreme narrow widths (40-80px) by shrinking button width down to 8px so values like "0.45" fit cleanly.
             bool stacked = safeH >= 18f;
             float topH = stacked ? Math.Max(7f, (float)Math.Floor(safeH * 0.42f)) : 0f;
             float botY = stacked ? topH : 0f;
@@ -257,7 +286,9 @@ namespace MonsterPathPredictor.Core
             ClampChildVertical(botH, 0.5f, Math.Max(1f, botH - 1f), out float relBy, out float btnH);
             float cyBot = botY + relBy;
 
-            float nBtnW = Math.Max(4f, Math.Min(14f, (usable - gap * 2f) * 0.28f));
+            float nBtnW = safeW < 64f
+                ? Math.Max(4f, Math.Min(8f, (usable - gap * 2f) * 0.20f))
+                : Math.Max(6f, Math.Min(14f, (usable - gap * 2f) * 0.25f));
             float nValW = Math.Max(4f, usable - nBtnW * 2f - gap * 2f);
             float nMinusX = pad;
             float nValX = nMinusX + nBtnW + gap;
@@ -508,6 +539,643 @@ namespace MonsterPathPredictor.Core
                 items.Add(new VirtualRowItem(VirtualRowKind.ActionsRow, btnH, start, Math.Min(actionCols, 3 - start)));
             }
             return items;
+        }
+
+        public static void ComputeColorRoleChipGeometry(
+            float chipW,
+            float chipH,
+            out bool showDot,
+            out float dotX,
+            out float dotY,
+            out float dotD,
+            out float labelX,
+            out float labelW)
+        {
+            float safeW = Math.Max(1f, chipW);
+            float safeH = Math.Max(1f, chipH);
+            showDot = safeW >= 32f && safeH >= 8f;
+            if (!showDot)
+            {
+                dotX = 0f;
+                dotY = 0f;
+                dotD = 0f;
+                labelX = 0f;
+                labelW = safeW;
+                return;
+            }
+
+            float desiredDot = Math.Max(3f, Math.Min(8f, safeH - 4f));
+            ClampChildVertical(safeH, (safeH - desiredDot) * 0.5f, desiredDot, out dotY, out dotD);
+            dotX = safeW < 64f ? 4f : 8f;
+            float dotGap = safeW < 64f ? 2f : 4f;
+            float rightPad = safeW < 64f ? 2f : 4f;
+            labelX = dotX + dotD + dotGap;
+            if (labelX + 4f > safeW - rightPad)
+            {
+                showDot = false;
+                dotX = 0f;
+                dotY = 0f;
+                dotD = 0f;
+                labelX = 0f;
+                labelW = safeW;
+                return;
+            }
+            labelW = Math.Max(4f, safeW - labelX - rightPad);
+        }
+
+        public static void ComputeMonsterRichRowGeometry(
+            float rowW,
+            float rowH,
+            bool hasChip,
+            bool hasMaxHp,
+            bool hasHp,
+            out float badgeX,
+            out float badgeY,
+            out float badgeD,
+            out float textX,
+            out float chipX,
+            out float chipW,
+            out float nameW,
+            out float barX,
+            out float barW,
+            out float hpTextX,
+            out float hpTextW,
+            out float tileW)
+        {
+            float safeW = Math.Max(120f, rowW);
+            float safeH = Math.Max(20f, rowH);
+            badgeX = 12f;
+            badgeD = Math.Max(12f, Math.Min(24f, safeH - 16f));
+            badgeY = (safeH - badgeD) * 0.5f;
+            textX = badgeX + badgeD + 10f;
+
+            chipW = 50f;
+            chipX = safeW - 8f - chipW;
+            nameW = Math.Max(20f, (hasChip ? (chipX - 6f) : (safeW - 10f)) - textX);
+
+            float rightEdge = safeW - 10f;
+            float availLine2 = Math.Max(40f, rightEdge - textX);
+            const float MinTileW = 46f;
+            const float Gap = 4f;
+
+            barX = 0f;
+            barW = 0f;
+            hpTextX = 0f;
+            hpTextW = 0f;
+
+            if (hasMaxHp)
+            {
+                const float BarGap = 6f;
+                barW = Math.Min(72f, Math.Max(32f, (availLine2 - MinTileW - BarGap - Gap) * 0.44f));
+                barX = rightEdge - barW;
+                float maxHpTextW = Math.Max(20f, (barX - BarGap) - (textX + MinTileW + Gap));
+                hpTextW = Math.Min(90f, maxHpTextW);
+                hpTextX = barX - BarGap - hpTextW;
+                tileW = Math.Max(20f, hpTextX - textX - Gap);
+            }
+            else if (hasHp)
+            {
+                float maxHpTextW = Math.Max(20f, rightEdge - (textX + MinTileW + Gap));
+                hpTextW = Math.Min(90f, maxHpTextW);
+                hpTextX = rightEdge - hpTextW;
+                tileW = Math.Max(20f, hpTextX - textX - Gap);
+            }
+            else
+            {
+                tileW = Math.Max(20f, rightEdge - textX);
+            }
+        }
+
+        public static void ComputeVirtualRichRowGeometry(
+            float rowW,
+            bool hasVirtualMove,
+            out float nameX,
+            out float nameW,
+            out float posX,
+            out float posW)
+        {
+            float safeW = Math.Max(120f, rowW);
+            nameX = 42f;
+            float rightPad = 8f;
+            float gap = 6f;
+            float desiredPosW = hasVirtualMove
+                ? Math.Min(108f, Math.Max(78f, safeW * 0.31f))
+                : Math.Min(52f, Math.Max(42f, safeW * 0.15f));
+            float maxPosW = Math.Max(24f, safeW - nameX - rightPad - gap - 40f);
+            posW = Math.Min(desiredPosW, maxPosW);
+            posX = safeW - rightPad - posW;
+            nameW = Math.Max(20f, posX - nameX - gap);
+        }
+
+        /// <summary>
+        /// Refines virtual rich-row geometry using the actual measured width of the right-hand tile
+        /// metadata so destination tile IDs never clip at narrow widths (240-260 px).
+        /// </summary>
+        public static void AdjustVirtualRichRowForMeasuredPos(
+            float rowW,
+            float measuredPosW,
+            out float nameX,
+            out float nameW,
+            out float posX,
+            out float posW)
+        {
+            float safeW = Math.Max(120f, rowW);
+            nameX = 42f;
+            const float RightPad = 8f;
+            const float Gap = 6f;
+            const float MinNameW = 40f;
+            float maxPosW = Math.Max(24f, safeW - nameX - RightPad - Gap - MinNameW);
+            float needed = Math.Max(36f, (float)Math.Ceiling(measuredPosW) + 2f);
+            posW = Math.Min(maxPosW, needed);
+            posX = safeW - RightPad - posW;
+            nameW = Math.Max(20f, posX - nameX - Gap);
+        }
+
+        /// <summary>
+        /// Refines monster rich-row line 2 (tile label, HP text, HP bar) using the measured HP and tile widths,
+        /// shrinking or hiding the HP bar when needed so numeric HP values and tile numbers never clip.
+        /// </summary>
+        public static void AdjustMonsterRichRowLine2ForMeasuredText(
+            float rowW,
+            float textX,
+            bool hasMaxHp,
+            bool hasHp,
+            float measuredTileW,
+            float measuredHpW,
+            out float tileW,
+            out float hpTextX,
+            out float hpTextW,
+            out float barX,
+            out float barW,
+            out bool showBar)
+        {
+            float rightEdge = Math.Max(textX + 40f, rowW - 10f);
+            float avail = Math.Max(40f, rightEdge - textX);
+            const float Gap = 4f;
+            const float BarGap = 6f;
+            const float MinBarW = 16f;
+            const float MaxBarW = 72f;
+
+            float reqTile = Math.Max(28f, (float)Math.Ceiling(measuredTileW) + 2f);
+            float reqHp = Math.Max(24f, (float)Math.Ceiling(measuredHpW) + 2f);
+
+            barX = 0f;
+            barW = 0f;
+            showBar = false;
+            hpTextX = 0f;
+            hpTextW = 0f;
+
+            if (hasMaxHp)
+            {
+                float remForBar = avail - reqTile - Gap - reqHp - BarGap;
+                if (remForBar >= MinBarW)
+                {
+                    showBar = true;
+                    barW = Math.Min(MaxBarW, remForBar);
+                    barX = rightEdge - barW;
+                    hpTextW = Math.Min(reqHp, Math.Max(20f, barX - BarGap - (textX + 24f + Gap)));
+                    hpTextX = barX - BarGap - hpTextW;
+                    tileW = Math.Max(20f, hpTextX - textX - Gap);
+                    return;
+                }
+                // Hide bar to preserve numeric HP and tile text without clipping.
+                hpTextW = Math.Min(reqHp, Math.Max(20f, avail - Math.Min(reqTile, avail * 0.42f) - Gap));
+                hpTextX = rightEdge - hpTextW;
+                tileW = Math.Max(20f, hpTextX - textX - Gap);
+                return;
+            }
+
+            if (hasHp)
+            {
+                hpTextW = Math.Min(reqHp, Math.Max(20f, avail - Math.Min(reqTile, avail * 0.42f) - Gap));
+                hpTextX = rightEdge - hpTextW;
+                tileW = Math.Max(20f, hpTextX - textX - Gap);
+                return;
+            }
+
+            tileW = Math.Max(20f, avail);
+        }
+
+        public static bool IsValidMeasuredWidth(float width)
+        {
+            return !float.IsNaN(width) && !float.IsInfinity(width) && width >= 0f;
+        }
+
+        public static bool TryChooseColorRoleChipDisplay(
+            float chipW,
+            float chipH,
+            string fullLabel,
+            string shortLabel,
+            Func<string, float> measureWidth,
+            out bool showDot,
+            out float dotX,
+            out float dotY,
+            out float dotD,
+            out float labelX,
+            out float labelW,
+            out string chosenLabel)
+        {
+            ComputeColorRoleChipGeometry(
+                chipW, chipH,
+                out bool canDot, out float dX, out float dY, out float dD,
+                out float lX, out float lW);
+
+            string full = fullLabel ?? string.Empty;
+            string sh = string.IsNullOrEmpty(shortLabel) ? full : shortLabel;
+            float fullW = measureWidth != null ? measureWidth(full) : 0f;
+            float shortW = measureWidth != null ? measureWidth(sh) : 0f;
+            bool fullOk = measureWidth == null || IsValidMeasuredWidth(fullW);
+            bool shortOk = measureWidth == null || IsValidMeasuredWidth(shortW);
+            if (!fullOk || !shortOk)
+            {
+                showDot = false; dotX = 0f; dotY = 0f; dotD = 0f;
+                float failPad = chipW < 40f ? 1f : 2f;
+                labelX = failPad;
+                labelW = Math.Max(1f, chipW - failPad * 2f);
+                chosenLabel = sh;
+                return false;
+            }
+
+            if (canDot)
+            {
+                if (fullW <= lW + 0.25f)
+                {
+                    showDot = true; dotX = dX; dotY = dY; dotD = dD; labelX = lX; labelW = lW; chosenLabel = full;
+                    return true;
+                }
+                if (shortW <= lW + 0.25f)
+                {
+                    showDot = true; dotX = dX; dotY = dY; dotD = dD; labelX = lX; labelW = lW; chosenLabel = sh;
+                    return true;
+                }
+            }
+
+            // Drop dot to reclaim horizontal budget when neither full nor short fits alongside it.
+            showDot = false; dotX = 0f; dotY = 0f; dotD = 0f;
+            float pad = chipW < 40f ? 1f : 2f;
+            labelX = pad;
+            labelW = Math.Max(1f, chipW - pad * 2f);
+            if (fullW <= labelW + 0.25f)
+            {
+                chosenLabel = full;
+                return true;
+            }
+            if (shortW <= labelW + 0.25f)
+            {
+                chosenLabel = sh;
+                return true;
+            }
+            return TryFitTextToWidth(sh, labelW, measureWidth, out chosenLabel);
+        }
+
+        /// <summary>
+        /// Chooses color-role chip text and dot visibility using actual measured text width so labels
+        /// never clip at narrow reachable widths (e.g. 160 px -> 51.3 px chip).
+        /// </summary>
+        public static void ChooseColorRoleChipDisplay(
+            float chipW,
+            float chipH,
+            string fullLabel,
+            string shortLabel,
+            Func<string, float> measureWidth,
+            out bool showDot,
+            out float dotX,
+            out float dotY,
+            out float dotD,
+            out float labelX,
+            out float labelW,
+            out string chosenLabel)
+        {
+            TryChooseColorRoleChipDisplay(
+                chipW, chipH, fullLabel, shortLabel, measureWidth,
+                out showDot, out dotX, out dotY, out dotD,
+                out labelX, out labelW, out chosenLabel);
+        }
+
+        /// <summary>
+        /// Selects the widest virtual-position string that fits <paramref name="maxW"/> while prioritizing
+        /// the virtual destination tile (<c>→#virt</c> down to bare digits) ahead of the source tile so
+        /// the destination being edited is never truncated unnecessarily.
+        /// </summary>
+        public static bool TryFormatVirtualPosToFit(
+            int landId,
+            bool hasVirtualMove,
+            int virtualLandId,
+            bool isAlive,
+            float maxW,
+            Func<string, float> measureWidth,
+            out string fitted)
+        {
+            if (!isAlive) return TryFitTextToWidth("倒地", maxW, measureWidth, out fitted);
+
+            string[] candidates = hasVirtualMove
+                ? new[]
+                {
+                    "格 " + landId + " → 虚 " + virtualLandId,
+                    "格" + landId + "→虚" + virtualLandId,
+                    landId + "→" + virtualLandId,
+                    "→#" + virtualLandId,
+                    "→" + virtualLandId,
+                    "#" + virtualLandId,
+                    virtualLandId.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                }
+                : new[]
+                {
+                    "格 " + landId,
+                    "格" + landId,
+                    "#" + landId,
+                    landId.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                };
+
+            if (measureWidth == null)
+            {
+                fitted = candidates[0];
+                return true;
+            }
+            if (!IsValidMeasuredWidth(maxW) || maxW <= 0f)
+            {
+                fitted = string.Empty;
+                return IsValidMeasuredWidth(maxW) && maxW <= 0f;
+            }
+            for (int i = 0; i < candidates.Length; i++)
+            {
+                float cw = measureWidth(candidates[i]);
+                if (!IsValidMeasuredWidth(cw))
+                {
+                    fitted = string.Empty;
+                    return false;
+                }
+                if (cw <= maxW + 0.25f)
+                {
+                    fitted = candidates[i];
+                    return true;
+                }
+            }
+            return TryFitTextToWidth(candidates[candidates.Length - 1], maxW, measureWidth, out fitted);
+        }
+
+        public static string FormatVirtualPosToFit(
+            int landId,
+            bool hasVirtualMove,
+            int virtualLandId,
+            bool isAlive,
+            float maxW,
+            Func<string, float> measureWidth)
+        {
+            TryFormatVirtualPosToFit(landId, hasVirtualMove, virtualLandId, isAlive, maxW, measureWidth, out string fitted);
+            return fitted;
+        }
+
+        /// <summary>
+        /// Returns UTF-16 end-offset boundaries for complete Unicode 15.1.0 UAX #29 extended grapheme clusters
+        /// (rules GB1-GB999 including CRLF, Control/CR/LF barriers, Hangul Jamo, Prepend, Indic conjuncts GB9c,
+        /// Extended_Pictographic ZWJ sequences GB11, and Regional_Indicator pairs GB12/13).
+        /// </summary>
+        public static int[] GetGraphemeBoundaries(string s)
+        {
+            return UnicodeGraphemeSegmenter.GetGraphemeBoundaries(s);
+        }
+
+        /// <summary>
+        /// Binary-searches grapheme-cluster boundaries to fit <paramref name="fullText"/> into
+        /// <paramref name="maxWidth"/> with a trailing ellipsis, treating any nonfinite or negative
+        /// measurement as a failure and propagating that status to the caller.
+        /// </summary>
+        public static bool TryFitTextToWidth(
+            string fullText,
+            float maxWidth,
+            Func<string, float> measureWidth,
+            out string fitted,
+            string ellipsis = "…")
+        {
+            string s = fullText ?? string.Empty;
+            if (!IsValidMeasuredWidth(maxWidth))
+            {
+                fitted = string.Empty;
+                return false;
+            }
+            if (s.Length == 0 || maxWidth <= 0f)
+            {
+                fitted = string.Empty;
+                return true;
+            }
+            if (measureWidth == null)
+            {
+                fitted = s;
+                return true;
+            }
+
+            float fullW = measureWidth(s);
+            if (!IsValidMeasuredWidth(fullW))
+            {
+                fitted = string.Empty;
+                return false;
+            }
+            if (fullW <= maxWidth + 0.25f)
+            {
+                fitted = s;
+                return true;
+            }
+
+            string ell = ellipsis ?? "…";
+            float ellW = measureWidth(ell);
+            if (!IsValidMeasuredWidth(ellW))
+            {
+                fitted = string.Empty;
+                return false;
+            }
+            if (ellW > maxWidth + 0.25f)
+            {
+                fitted = string.Empty;
+                return true;
+            }
+
+            int[] bounds = GetGraphemeBoundaries(s);
+            int lo = 0;
+            int hi = Math.Max(0, bounds.Length - 2);
+            string best = ell;
+            while (lo <= hi)
+            {
+                int mid = (lo + hi) >> 1;
+                int cut = bounds[mid];
+                string cand = (cut > 0 ? s.Substring(0, cut) : string.Empty) + ell;
+                float candW = measureWidth(cand);
+                if (!IsValidMeasuredWidth(candW))
+                {
+                    fitted = best;
+                    return false;
+                }
+                if (candW <= maxWidth + 0.25f)
+                {
+                    best = cand;
+                    lo = mid + 1;
+                }
+                else
+                {
+                    hi = mid - 1;
+                }
+            }
+            fitted = best;
+            return true;
+        }
+
+        public static string FitTextToWidth(
+            string fullText,
+            float maxWidth,
+            Func<string, float> measureWidth,
+            string ellipsis = "…")
+        {
+            TryFitTextToWidth(fullText, maxWidth, measureWidth, out string fitted, ellipsis);
+            return fitted;
+        }
+
+        /// <summary>
+        /// Single shared inner-width budget calculation used by both pill text fitting and pill rendering:
+        /// shrinks horizontal padding down to 2 px on ultra-narrow pills so <c>effectivePadX * 2 + maxInnerW &lt;= maxAllowedW</c>
+        /// always holds and fitted text is never clipped inside a narrower fixed box!
+        /// </summary>
+        public static void ComputePillHorizontalBudget(
+            float maxAllowedW,
+            float nominalPadX,
+            out float effectivePadX,
+            out float maxInnerW)
+        {
+            if (maxAllowedW >= float.MaxValue * 0.5f)
+            {
+                effectivePadX = nominalPadX;
+                maxInnerW = float.MaxValue;
+                return;
+            }
+            if (maxAllowedW <= 0f)
+            {
+                effectivePadX = 0f;
+                maxInnerW = 0f;
+                return;
+            }
+            effectivePadX = Math.Min(nominalPadX, Math.Max(2f, (maxAllowedW - 8f) * 0.5f));
+            if (effectivePadX * 2f > maxAllowedW)
+            {
+                effectivePadX = Math.Max(0f, maxAllowedW * 0.25f);
+            }
+            maxInnerW = Math.Max(0f, maxAllowedW - effectivePadX * 2f);
+        }
+
+        /// <summary>
+        /// Pure-C# reducer for single-line pill overflow normalization (height-only OR width-only overflow):
+        /// flattens multiline text first, measures against the exact shared inner width (never lying about
+        /// available inner width on 18-20 px pills), fits if needed, and recomputes BOTH final pill width and height.
+        /// </summary>
+        public static bool TryResolvePillOverflowLayout(
+            string text,
+            bool compact,
+            float padX,
+            float padY,
+            float maxAllowedW,
+            float maxAllowedH,
+            Func<string, (float width, float height)> measureSingleLine,
+            out string finalText,
+            out float finalW,
+            out float finalH,
+            out bool needsFixedBox)
+        {
+            string s = text ?? string.Empty;
+            string singleText = s.IndexOf('\n') >= 0 ? s.Replace("\r\n", " ").Replace("\n", " ") : s;
+            ComputePillHorizontalBudget(maxAllowedW, padX, out float effPadX, out float maxInnerW);
+
+            var nat = measureSingleLine(singleText);
+            if (!IsValidMeasuredWidth(nat.width) || !IsValidMeasuredWidth(nat.height) || maxInnerW <= 0f)
+            {
+                finalText = string.Empty;
+                finalW = Math.Min(compact ? 18f : 18f, Math.Max(0f, maxAllowedW));
+                finalH = Math.Min(compact ? 18f : 16f, Math.Max(0f, maxAllowedH));
+                needsFixedBox = true;
+                return false;
+            }
+
+            float textW = nat.width;
+            float textH = nat.height;
+            bool ok = true;
+            needsFixedBox = false;
+            finalText = singleText;
+
+            if (nat.width > maxInnerW + 0.25f)
+            {
+                needsFixedBox = true;
+                ok = TryFitTextToWidth(singleText, maxInnerW, cand => measureSingleLine(cand).width, out finalText);
+                if (ok)
+                {
+                    var fm = measureSingleLine(finalText);
+                    if (!IsValidMeasuredWidth(fm.width) || !IsValidMeasuredWidth(fm.height))
+                    {
+                        ok = false;
+                        textW = maxInnerW;
+                    }
+                    else
+                    {
+                        textW = Math.Min(maxInnerW, fm.width);
+                        textH = fm.height;
+                    }
+                }
+                else
+                {
+                    finalText = string.Empty;
+                    textW = 0f;
+                }
+            }
+
+            float unclippedH = (float)Math.Ceiling(Math.Max(compact ? 18f : 16f, textH + padY * 2f));
+            if (unclippedH > maxAllowedH + 0.25f)
+            {
+                // Height still exceeds budget even after single-line flattening -> request fixed clipped box!
+                needsFixedBox = true;
+            }
+            finalH = Math.Min(unclippedH, maxAllowedH);
+            float minW = compact ? Math.Min(finalH, 24f) : 18f;
+            finalW = Math.Min((float)Math.Ceiling(Math.Max(minW, textW + effPadX * 2f)), maxAllowedW);
+            return ok;
+        }
+
+        /// <summary>
+        /// Selects the widest fitting string from ordered priority candidates, returning false on any
+        /// nonfinite or negative measurement and falling back to ellipsizing the highest-priority fallback.
+        /// </summary>
+        public static bool TryChooseBestCandidateToFit(
+            IReadOnlyList<string> candidates,
+            float maxWidth,
+            Func<string, float> measureWidth,
+            out string fitted)
+        {
+            if (candidates == null || candidates.Count == 0)
+            {
+                fitted = string.Empty;
+                return true;
+            }
+            if (!IsValidMeasuredWidth(maxWidth))
+            {
+                fitted = string.Empty;
+                return false;
+            }
+            if (measureWidth == null)
+            {
+                fitted = candidates[0] ?? string.Empty;
+                return true;
+            }
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                string cand = candidates[i] ?? string.Empty;
+                float cw = measureWidth(cand);
+                if (!IsValidMeasuredWidth(cw))
+                {
+                    fitted = string.Empty;
+                    return false;
+                }
+                if (cw <= maxWidth + 0.25f)
+                {
+                    fitted = cand;
+                    return true;
+                }
+            }
+            return TryFitTextToWidth(candidates[candidates.Count - 1], maxWidth, measureWidth, out fitted);
         }
 
         public static List<PageSlice> PaginateStyleRows(IReadOnlyList<StyleRowItem> items, float gap, float maxPageHeight)

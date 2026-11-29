@@ -1,0 +1,89 @@
+[CmdletBinding()]
+param(
+    [string[]]$Rounds = @('All'),
+    [switch]$FullGrayCorpus,
+    [string]$CacheSourceDir = $env:MPP_CACHE_DIR,
+    [string]$MapsSourceDir = $env:MPP_MAPS_DIR,
+    [string]$GrayCorpusFile = $env:MPP_GRAY_CORPUS_FILE
+)
+
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+$ScriptDir = $PSScriptRoot
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $ScriptDir)
+. (Join-Path $ScriptDir 'E2EHarness.ps1')
+
+Assert-True (-not [string]::IsNullOrWhiteSpace($CacheSourceDir)) "Specify -CacheSourceDir (or set MPP_CACHE_DIR) pointing to an offline replay cache directory"
+Assert-True (-not [string]::IsNullOrWhiteSpace($MapsSourceDir)) "Specify -MapsSourceDir (or set MPP_MAPS_DIR) pointing to the map JSON directory"
+
+$Context = [pscustomobject]@{
+    RepoRoot       = $RepoRoot
+    CertifyScript  = Join-Path $RepoRoot 'scripts\certify-replays.ps1'
+    PackageScript  = Join-Path $RepoRoot 'scripts\package.ps1'
+    ProtocolDir    = Join-Path $RepoRoot 'refs'
+    MapMain        = Join-Path $MapsSourceDir 'maps-3301.json'
+    Map82016       = Join-Path $MapsSourceDir 'map_82016.json'
+    CacheSourceDir = $CacheSourceDir
+    MapsSourceDir  = $MapsSourceDir
+    GrayCorpusFile = $GrayCorpusFile
+    FullGrayCorpus = [bool]$FullGrayCorpus
+}
+
+Assert-True (Test-Path -LiteralPath $Context.CertifyScript -PathType Leaf) "Missing certify-replays.ps1"
+Assert-True (Test-Path -LiteralPath $Context.PackageScript -PathType Leaf) "Missing package.ps1"
+Assert-True (Test-Path -LiteralPath $Context.ProtocolDir -PathType Container) "Missing refs protocol dir"
+Assert-True (Test-Path -LiteralPath $Context.MapMain -PathType Leaf) "Missing maps-3301.json"
+Assert-True (Test-Path -LiteralPath $Context.Map82016 -PathType Leaf) "Missing map_82016.json"
+Assert-True (Test-Path -LiteralPath $Context.CacheSourceDir -PathType Container) "Missing offline replay cache dir"
+
+$casesDir = Join-Path $ScriptDir 'cases'
+$allCaseFiles = @(Get-ChildItem -LiteralPath $casesDir -Filter 'E2E-*.ps1' -File | Sort-Object Name)
+$selectedFiles = @()
+if ($Rounds.Count -eq 1 -and $Rounds[0] -eq 'All') {
+    $selectedFiles = $allCaseFiles
+} else {
+    $wanted = @{}
+    foreach ($r in $Rounds) {
+        foreach ($tok in ($r -split ',')) {
+            $t = $tok.Trim().ToUpperInvariant()
+            if ($t) { $wanted[$t] = $true }
+        }
+    }
+    foreach ($f in $allCaseFiles) {
+        $id = [System.IO.Path]::GetFileNameWithoutExtension($f.Name).ToUpperInvariant()
+        if ($wanted.ContainsKey($id)) { $selectedFiles += $f }
+    }
+}
+
+Assert-True ($selectedFiles.Count -gt 0) "No E2E round scripts matched: $($Rounds -join ', ')"
+
+$passed = 0
+$failed = 0
+$failures = New-Object System.Collections.Generic.List[string]
+
+foreach ($caseFile in $selectedFiles) {
+    $roundId = [System.IO.Path]::GetFileNameWithoutExtension($caseFile.Name)
+    Write-Host "=== [$roundId] Running ===" -ForegroundColor Cyan
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        $details = & $caseFile.FullName -Ctx $Context
+        $sw.Stop()
+        $passed++
+        Write-Host ("PASS [{0}] ({1:F1}s) {2}" -f $roundId, $sw.Elapsed.TotalSeconds, $details) -ForegroundColor Green
+    } catch {
+        $sw.Stop()
+        $failed++
+        $msg = $_.Exception.Message
+        [void]$failures.Add("${roundId}: $msg")
+        Write-Host ("FAIL [{0}] ({1:F1}s): {2}" -f $roundId, $sw.Elapsed.TotalSeconds, $msg) -ForegroundColor Red
+    }
+}
+
+Write-Host ""
+Write-Host ("=== E2E Summary: {0} passed, {1} failed ===" -f $passed, $failed) -ForegroundColor ($(if ($failed -eq 0) { 'Green' } else { 'Red' }))
+if ($failed -gt 0) {
+    foreach ($f in $failures) { Write-Host "  - $f" -ForegroundColor Red }
+    exit 1
+}
+exit 0

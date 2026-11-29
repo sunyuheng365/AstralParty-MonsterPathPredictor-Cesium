@@ -86,7 +86,7 @@ namespace MonsterPathPredictor.Core
             for (int i = 0; i < livePlayers.Count; i++)
             {
                 var p = livePlayers[i];
-                if (p != null && p.PlayerId == SelectedPlayerId && p.IsAlive)
+                if (p != null && p.PlayerId == SelectedPlayerId && p.IsAlive && !p.IsPresenceQuarantined)
                 {
                     ownerAlive = true;
                     break;
@@ -112,6 +112,22 @@ namespace MonsterPathPredictor.Core
             }
         }
 
+        public int CountActiveOverrides(IReadOnlyList<TrackedPlayer> livePlayers)
+        {
+            if (_overrides.Count == 0 || livePlayers == null) return 0;
+            int count = 0;
+            for (int i = 0; i < livePlayers.Count; i++)
+            {
+                var p = livePlayers[i];
+                if (p == null || !p.IsAlive || p.IsPresenceQuarantined) continue;
+                if (_overrides.TryGetValue(p.PlayerId, out int virt) && virt != p.LandId)
+                {
+                    count++;
+                }
+            }
+            return count;
+        }
+
         public bool TryGetVirtualLand(long playerId, out int landId)
         {
             return _overrides.TryGetValue(playerId, out landId);
@@ -120,7 +136,7 @@ namespace MonsterPathPredictor.Core
         public int GetEffectiveLandId(TrackedPlayer player)
         {
             if (player == null) return -1;
-            if (player.IsAlive && _overrides.TryGetValue(player.PlayerId, out int virt))
+            if (player.IsAlive && !player.IsPresenceQuarantined && _overrides.TryGetValue(player.PlayerId, out int virt))
                 return virt;
             return player.LandId;
         }
@@ -258,13 +274,20 @@ namespace MonsterPathPredictor.Core
             bool changed = false;
 
             var aliveById = new Dictionary<long, TrackedPlayer>();
+            var editableById = new Dictionary<long, TrackedPlayer>();
             if (livePlayers != null)
             {
                 for (int i = 0; i < livePlayers.Count; i++)
                 {
                     var p = livePlayers[i];
                     if (p != null && p.PlayerId != 0 && p.IsAlive)
+                    {
+                        // Preserve overrides & undo history while a living hero is transiently hidden/quarantined
+                        // (e.g. during reconnect), while suspending interactive editing & board-picking!
                         aliveById[p.PlayerId] = p;
+                        if (!p.IsPresenceQuarantined)
+                            editableById[p.PlayerId] = p;
+                    }
                 }
             }
 
@@ -283,7 +306,7 @@ namespace MonsterPathPredictor.Core
                         if (toRemoveWithHistory == null) toRemoveWithHistory = new List<long>();
                         toRemoveWithHistory.Add(kv.Key);
                     }
-                    else if (kv.Value == liveP.LandId)
+                    else if (!liveP.IsPresenceQuarantined && kv.Value == liveP.LandId)
                     {
                         // Real player arrived at the virtual tile: clear the now-redundant override
                         // while preserving valid undo entries so the user can still step back.
@@ -327,19 +350,27 @@ namespace MonsterPathPredictor.Core
                 }
             }
 
-            // Ensure SelectedPlayerId points to a valid player in the current roster.
-            // If the previously edited player died/vanished and had board-picking armed, disarm to prevent
-            // accidentally moving a different auto-selected player on the next right-click.
+            // Ensure SelectedPlayerId points to a valid editable player; if quarantined, disarm board picking
+            // without deleting the user's overrides or undo history.
             bool hadSelected = SelectedPlayerId != 0;
-            bool selectedValid = hadSelected && aliveById.ContainsKey(SelectedPlayerId);
-            if (!selectedValid)
+            bool selectedEditable = hadSelected && editableById.ContainsKey(SelectedPlayerId);
+            bool selectedQuarantined = hadSelected && !selectedEditable && aliveById.ContainsKey(SelectedPlayerId);
+            if (selectedQuarantined)
             {
                 if (BoardPickArmed)
                 {
                     BoardPickArmed = false;
                     changed = true;
                 }
-                if (localPlayerId != 0 && aliveById.ContainsKey(localPlayerId))
+            }
+            else if (!selectedEditable)
+            {
+                if (BoardPickArmed)
+                {
+                    BoardPickArmed = false;
+                    changed = true;
+                }
+                if (localPlayerId != 0 && editableById.ContainsKey(localPlayerId))
                 {
                     SelectedPlayerId = localPlayerId;
                 }
@@ -351,7 +382,7 @@ namespace MonsterPathPredictor.Core
                         for (int i = 0; i < livePlayers.Count; i++)
                         {
                             var p = livePlayers[i];
-                            if (p == null || p.PlayerId == 0 || !p.IsAlive) continue;
+                            if (p == null || p.PlayerId == 0 || !p.IsAlive || p.IsPresenceQuarantined) continue;
                             if (best == null || p.Slot < best.Slot || (p.Slot == best.Slot && p.PlayerId < best.PlayerId))
                                 best = p;
                         }
@@ -379,6 +410,7 @@ namespace MonsterPathPredictor.Core
 
                 int effectiveLand = p.LandId;
                 if (p.IsAlive &&
+                    !p.IsPresenceQuarantined &&
                     board != null &&
                     _overrides.TryGetValue(p.PlayerId, out int virtLand) &&
                     board.TryGetNode(virtLand, out var node) &&
@@ -399,7 +431,9 @@ namespace MonsterPathPredictor.Core
                     Gold = p.Gold,
                     CrimeNum = p.CrimeNum,
                     HasProblemStudentMark = p.HasProblemStudentMark,
-                    HasMandarinDuckMark = p.HasMandarinDuckMark
+                    HasMandarinDuckMark = p.HasMandarinDuckMark,
+                    IsPresenceQuarantined = p.IsPresenceQuarantined,
+                    IsConfirmedAbsent = p.IsConfirmedAbsent
                 });
             }
 
@@ -422,7 +456,7 @@ namespace MonsterPathPredictor.Core
             for (int i = 0; i < livePlayers.Count; i++)
             {
                 var p = livePlayers[i];
-                if (p == null || !p.IsAlive) continue;
+                if (p == null || !p.IsAlive || p.IsPresenceQuarantined) continue;
                 if (!_overrides.TryGetValue(p.PlayerId, out int virtLand)) continue;
                 if (virtLand == p.LandId) continue;
                 if (!board.TryGetNode(virtLand, out var node) || node.Disabled) continue;

@@ -490,23 +490,42 @@ namespace MonsterPathPredictor.Tests
             var postForkPlan = MonsterPathEngine.Plan(bossBoard, bossUnready, playersWithFarMark, new PlanOptions { MaxSteps = 2 });
             Assert.Equal(3, Assert.Single(postForkPlan.Forks).Exits[0].NextLandId); // Still did NOT re-infer P2 mid-turn!
 
-            // R6-M12: Taunt + ShirleyThrow on step 0 MUST follow ShirleyThrow random exits (consistent displacement precedence)!
-            var tauntedThrown = new MonsterState
+            // R6-M12: Taunt + ShirleyThrow on step 0 MUST honor ShirleyThrow precedence over Taunt:
+            //   - When FrontNodeIds is empty (pre-cast fallback): 3 random exits {1,3,4}, not overridden by Taunt.
+            //   - When FrontNodeIds=[3] (real post-cast server arrow): deterministic exit 3, not overridden by Taunt.
+            var tauntedThrownFallback = new MonsterState
             {
                 MonsterId = 9103,
                 Name = "史莱姆",
                 DisplayName = "史莱姆",
                 CurrentLandId = 2,
                 FromLandId = 1,
-                FrontNodeIds = new[] { 3, 4 },
+                FrontNodeIds = Array.Empty<int>(),
                 IsNormalAggressive = true,
                 IsTaunted = true,
                 TauntTargetPlayerId = 2,
                 SkillMoveKind = SkillMoveKind.ShirleyThrow
             };
-            var throwPlan = MonsterPathEngine.Plan(bossBoard, tauntedThrown, playersWithFarMark, new PlanOptions { MaxSteps = 1 });
+            var throwPlan = MonsterPathEngine.Plan(bossBoard, tauntedThrownFallback, playersWithFarMark, new PlanOptions { MaxSteps = 1 });
             var throwFork = Assert.Single(throwPlan.Forks, f => f.ForkLandId == 2);
-            Assert.Equal(3, throwFork.Exits.Count); // Random across all 3 neighbors {1,3,4}, not overridden by Taunt!
+            Assert.Equal(3, throwFork.Exits.Count); // Fallback random across all 3 neighbors {1,3,4}, not overridden by Taunt!
+
+            var tauntedThrownKnown = new MonsterState
+            {
+                MonsterId = 9105,
+                Name = "史莱姆",
+                DisplayName = "史莱姆",
+                CurrentLandId = 2,
+                FromLandId = -1,
+                FrontNodeIds = new[] { 3 },
+                IsNormalAggressive = true,
+                IsTaunted = true,
+                TauntTargetPlayerId = 2,
+                SkillMoveKind = SkillMoveKind.ShirleyThrow
+            };
+            var throwKnownPlan = MonsterPathEngine.Plan(bossBoard, tauntedThrownKnown, playersWithFarMark, new PlanOptions { MaxSteps = 1 });
+            var throwKnownFork = Assert.Single(throwKnownPlan.Forks, f => f.ForkLandId == 2);
+            Assert.Equal(3, Assert.Single(throwKnownFork.Exits).NextLandId); // Known post-cast arrow 3, not overridden by Taunt!
 
             // R6-L3: Lingling push fork MUST report IncomingLandId == SkillMovePushFromLandId (not stale FromLandId)!
             var linglingMonster = new MonsterState

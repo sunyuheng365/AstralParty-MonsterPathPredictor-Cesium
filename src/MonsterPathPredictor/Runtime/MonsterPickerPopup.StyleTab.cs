@@ -54,33 +54,38 @@ namespace MonsterPathPredictor.Runtime
 
             void AddSectionHeader(string title, float h)
             {
+                float maxSecW = Math.Max(4f, contentW - 4f);
                 var secTf = new GTextField
                 {
                     touchable = false,
-                    autoSize = AutoSizeType.Both,
+                    autoSize = AutoSizeType.None,
                     singleLine = true,
-                    textFormat = new TextFormat { size = 11, bold = true, letterSpacing = 1, color = TextSecondary },
-                    text = title
+                    verticalAlign = VertAlignType.Middle,
+                    textFormat = CreateTextFormat(contentW < 100f ? 9 : 11, TextSecondary, bold: true, align: AlignType.Left, letterSpacing: contentW < 100f ? 0 : 1)
                 };
-                float secY = y + Math.Max(0f, (h - secTf.height) * 0.5f);
-                secTf.SetXY(2f, secY);
+                secTf.SetXY(2f, y);
+                secTf.SetSize(maxSecW, h);
+                FitSingleLineText(secTf, title, maxSecW);
                 _contentHost.AddChild(secTf);
 
-                float lineX = 2f + Math.Max(secTf.textWidth, secTf.width) + 8f;
-                float lineW = contentW - lineX;
-                if (lineW >= 12f)
+                if (TryMeasureFieldTextWidth(secTf, secTf.text, out float measuredSecW))
                 {
-                    var line = new GGraph { touchable = false };
-                    line.SetXY(lineX, (float)Math.Round(y + h * 0.5f));
-                    line.SetSize(lineW, 1f);
-                    line.DrawRect(lineW, 1f, 0, Color.clear, Hairline);
-                    _contentHost.AddChild(line);
+                    float lineX = 2f + Math.Min(maxSecW, measuredSecW) + 8f;
+                    float lineW = contentW - lineX;
+                    if (lineW >= 12f)
+                    {
+                        var line = new GGraph { touchable = false };
+                        line.SetXY(lineX, (float)Math.Round(y + h * 0.5f));
+                        line.SetSize(lineW, 1f);
+                        line.DrawRect(lineW, 1f, 0, Color.clear, Hairline);
+                        _contentHost.AddChild(line);
+                    }
                 }
             }
 
-            void AddStepper(string label, string shortLabel, string valueText, string shortValueText, float h, Action onMinus, Action onPlus)
+            void AddStepper(string label, string shortLabel, string compactTag, string valueText, string shortValueText, float h, Action onMinus, Action onPlus)
             {
-                var row = BuildStyleStepperRow(label, shortLabel, valueText, shortValueText, contentW, h, onMinus, onPlus);
+                var row = BuildStyleStepperRow(label, shortLabel, compactTag, valueText, shortValueText, contentW, h, onMinus, onPlus);
                 row.SetXY(0f, y);
                 _contentHost.AddChild(row);
             }
@@ -90,9 +95,11 @@ namespace MonsterPathPredictor.Runtime
                 int safeCount = Math.Max(1, Math.Min(count, 6 - startRoleIndex));
                 float cGap = contentW < 100f ? 2f : 3f;
                 float cW = (contentW - cGap * (safeCount - 1)) / safeCount;
-                float dotSize = Math.Max(3f, Math.Min(8f, chipH - 4f));
-                bool showDot = cW >= 28f && chipH >= 8f;
-                int chipFont = (cW < 54f || chipH < 14f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, chipH - 2f))) : 11;
+                PopupPagination.ComputeColorRoleChipGeometry(
+                    cW, chipH,
+                    out _, out _, out _, out _,
+                    out _, out float estLabelW);
+                int chipFont = (estLabelW < 46f || chipH < 14f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, chipH - 2f))) : 11;
                 for (int c = 0; c < safeCount; c++)
                 {
                     int roleIdx = startRoleIndex + c;
@@ -101,7 +108,8 @@ namespace MonsterPathPredictor.Runtime
                     bool sel = role == activeRole;
                     var roleCol = StyleColor.GetRoleColor(settings, role);
 
-                    string roleTxt = showDot ? ("  " + StyleColor.GetRoleLabel(role)) : StyleColor.GetRoleLabel(role);
+                    string roleTxt = StyleColor.GetRoleLabel(role);
+                    string shortRoleTxt = StyleColor.GetShortRoleLabel(role);
                     var chip = CreateStyledButton(
                         roleTxt,
                         cW,
@@ -116,13 +124,29 @@ namespace MonsterPathPredictor.Runtime
                         hoverBorder: sel ? Accent : HairlineStrong,
                         hoverText: TextPrimary);
 
+                    var chipSkin = GetSkin(chip);
+                    bool chipOk = PopupPagination.TryChooseColorRoleChipDisplay(
+                        cW, chipH, roleTxt, shortRoleTxt,
+                        cand => (chipSkin != null && TryMeasureFieldTextWidth(chipSkin.Label, cand, out float cw)) ? cw : float.NaN,
+                        out bool showDot, out float dotX, out float dotY, out float dotD,
+                        out float labelX, out float labelW, out string chosenLabel);
+                    if (!chipOk) _anyMeasureFailed = true;
+                    float rightPad = Math.Max(0f, cW - (labelX + labelW));
+
                     if (showDot)
                     {
-                        PopupPagination.ClampChildVertical(chipH, (chipH - dotSize) * 0.5f, dotSize, out float dotY, out float dotH);
                         var dot = new GGraph { touchable = false };
-                        dot.SetXY(cW < 64f ? 4f : 8f, dotY);
-                        DrawCircle(dot, dotH, new Color(roleCol.Rf, roleCol.Gf, roleCol.Bf, 1f));
+                        dot.SetXY(dotX, dotY);
+                        DrawCircle(dot, dotD, new Color(roleCol.Rf, roleCol.Gf, roleCol.Bf, 1f));
                         chip.AddChild(dot);
+                    }
+
+                    if (chipSkin != null)
+                    {
+                        chipSkin.LabelInsetLeft = labelX;
+                        chipSkin.LabelInsetRight = rightPad;
+                        chipSkin.ApplyLabelLayout();
+                        FitSingleLineText(chipSkin.Label, chosenLabel, labelW);
                     }
 
                     chip.SetXY(c * (cW + cGap), y);
@@ -140,16 +164,35 @@ namespace MonsterPathPredictor.Runtime
                 {
                     case PopupPagination.StyleRowKind.SaveWarning:
                     {
+                        float warnW = Math.Max(8f, contentW - 4f);
                         var warn = new GTextField
                         {
                             touchable = false,
                             autoSize = AutoSizeType.None,
-                            singleLine = true,
-                            textFormat = new TextFormat { size = 11, bold = true, color = Danger },
-                            text = "⚠ 样式写入 config.json 失败（仅本局临时生效）"
+                            singleLine = item.Height < 28f,
+                            verticalAlign = VertAlignType.Middle,
+                            textFormat = CreateTextFormat(item.Height < 14f ? 9 : 11, Danger, bold: true, align: AlignType.Left)
                         };
                         warn.SetXY(2f, y);
-                        warn.SetSize(contentW - 4f, item.Height);
+                        warn.SetSize(warnW, item.Height);
+                        string[] warnCands =
+                        {
+                            "⚠ 样式写入 config.json 失败（仅本局临时生效）",
+                            "⚠ 样式保存失败（仅本局生效）",
+                            "⚠ 样式保存失败",
+                            "⚠ 写失败"
+                        };
+                        string chosenWarn = warnCands[warnCands.Length - 1];
+                        for (int wi = 0; wi < warnCands.Length; wi++)
+                        {
+                            if (TryMeasureFieldTextWidth(warn, warnCands[wi], out float ww) && ww <= warnW + 0.25f)
+                            {
+                                chosenWarn = warnCands[wi];
+                                break;
+                            }
+                        }
+                        if (warn.singleLine) FitSingleLineText(warn, chosenWarn, warnW);
+                        else warn.text = warnCands[0];
                         _contentHost.AddChild(warn);
                         break;
                     }
@@ -161,7 +204,7 @@ namespace MonsterPathPredictor.Runtime
                         break;
                     case PopupPagination.StyleRowKind.LineWidth:
                         AddStepper(
-                            "线条宽度", "线宽",
+                            "线条宽度", "线宽", "宽",
                             settings.LineWidth.ToString("0.0", CultureInfo.InvariantCulture) + " px",
                             settings.LineWidth.ToString("0.0", CultureInfo.InvariantCulture),
                             item.Height,
@@ -170,7 +213,7 @@ namespace MonsterPathPredictor.Runtime
                         break;
                     case PopupPagination.StyleRowKind.DashSpeed:
                         AddStepper(
-                            "行进速度", "速度",
+                            "行进速度", "速度", "速",
                             settings.DashSpeed <= 0.01f ? "静态 (0)" : ((int)Math.Round(settings.DashSpeed) + " px/s"),
                             settings.DashSpeed <= 0.01f ? "0" : ((int)Math.Round(settings.DashSpeed)).ToString(CultureInfo.InvariantCulture),
                             item.Height,
@@ -179,7 +222,7 @@ namespace MonsterPathPredictor.Runtime
                         break;
                     case PopupPagination.StyleRowKind.DashLength:
                         AddStepper(
-                            "虚线长度", "线长",
+                            "虚线长度", "线长", "长",
                             ((int)Math.Round(settings.DashLength)) + " px",
                             ((int)Math.Round(settings.DashLength)).ToString(CultureInfo.InvariantCulture),
                             item.Height,
@@ -188,7 +231,7 @@ namespace MonsterPathPredictor.Runtime
                         break;
                     case PopupPagination.StyleRowKind.GapLength:
                         AddStepper(
-                            "虚线间距", "间距",
+                            "虚线间距", "间距", "距",
                             ((int)Math.Round(settings.GapLength)) + " px",
                             ((int)Math.Round(settings.GapLength)).ToString(CultureInfo.InvariantCulture),
                             item.Height,
@@ -197,7 +240,7 @@ namespace MonsterPathPredictor.Runtime
                         break;
                     case PopupPagination.StyleRowKind.FontSize:
                         AddStepper(
-                            "标签字号", "字号",
+                            "标签字号", "字号", "字",
                             settings.FontSize + " pt",
                             settings.FontSize.ToString(CultureInfo.InvariantCulture),
                             item.Height,
@@ -206,9 +249,9 @@ namespace MonsterPathPredictor.Runtime
                         break;
                     case PopupPagination.StyleRowKind.HeightOffset:
                         AddStepper(
-                            "悬浮高度", "高度",
+                            "悬浮高度", "高度", "高",
                             settings.HeightOffset.ToString("0.00", CultureInfo.InvariantCulture),
-                            settings.HeightOffset.ToString("0.0", CultureInfo.InvariantCulture),
+                            settings.HeightOffset.ToString("0.00", CultureInfo.InvariantCulture),
                             item.Height,
                             () => StyleMutationRequested?.Invoke(s => s.HeightOffset = (float)Math.Round(s.HeightOffset - 0.1f, 2)),
                             () => StyleMutationRequested?.Invoke(s => s.HeightOffset = (float)Math.Round(s.HeightOffset + 0.1f, 2)));
@@ -264,17 +307,25 @@ namespace MonsterPathPredictor.Runtime
                     {
                         bool showSwatch = contentW >= 68f;
                         float titleW = showSwatch ? Math.Max(12f, contentW - 44f) : Math.Max(12f, contentW - 4f);
+                        string hex = activeRgba.ToHex();
                         var colTitle = new GTextField
                         {
                             touchable = false,
                             autoSize = AutoSizeType.None,
                             singleLine = true,
                             verticalAlign = VertAlignType.Middle,
-                            textFormat = new TextFormat { size = 12, bold = true, color = TextSecondary },
-                            text = "配色 · " + StyleColor.GetRoleLabel(activeRole) + "  " + activeRgba.ToHex()
+                            textFormat = new TextFormat { size = titleW < 88f ? 10 : 12, bold = true, color = TextSecondary }
                         };
                         colTitle.SetXY(2f, y);
                         colTitle.SetSize(titleW, item.Height);
+                        string[] colCands =
+                        {
+                            "配色 · " + StyleColor.GetRoleLabel(activeRole) + "  " + hex,
+                            StyleColor.GetRoleLabel(activeRole) + " " + hex,
+                            StyleColor.GetShortRoleLabel(activeRole) + " " + hex,
+                            hex
+                        };
+                        FitBestCandidate(colTitle, colCands, titleW);
                         _contentHost.AddChild(colTitle);
 
                         if (showSwatch)
@@ -326,7 +377,8 @@ namespace MonsterPathPredictor.Runtime
                         float halfGap = 4f;
                         float halfW = (contentW - halfGap) * 0.5f;
                         AddChannelControl("B", activeRgba.B.ToString(CultureInfo.InvariantCulture), 2, 16, 0, 0f, y, halfW, item.Height, activeRole, new Color(0.48f, 0.78f, 1f, 1f));
-                        AddChannelControl("透", alphaPct + "%", 3, 15, 0, halfW + halfGap, y, halfW, item.Height, activeRole, activeUnityCol);
+                        // Always use high-contrast TextPrimary for "透" (never editable RGB which can be dark 1:1 on Surface2!).
+                        AddChannelControl("透", alphaPct + "%", 3, 15, 0, halfW + halfGap, y, halfW, item.Height, activeRole, TextPrimary);
                         break;
                     }
                     case PopupPagination.StyleRowKind.RgbaSingleR:
@@ -339,11 +391,18 @@ namespace MonsterPathPredictor.Runtime
                         AddChannelControl("B", activeRgba.B.ToString(CultureInfo.InvariantCulture), 2, 16, 0, 0f, y, contentW, item.Height, activeRole, new Color(0.48f, 0.78f, 1f, 1f));
                         break;
                     case PopupPagination.StyleRowKind.RgbaSingleA:
-                        AddChannelControl("透", alphaPct + "%", 3, 15, 0, 0f, y, contentW, item.Height, activeRole, activeUnityCol);
+                        AddChannelControl("透", alphaPct + "%", 3, 15, 0, 0f, y, contentW, item.Height, activeRole, TextPrimary);
                         break;
                     case PopupPagination.StyleRowKind.ResetDefaults:
                     {
-                        var resetBtn = CreateDangerButton("恢复默认样式", contentW, item.Height, () => StyleResetRequested?.Invoke(), fontSize: 12);
+                        int rFont = (contentW < 80f || item.Height < 14f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, item.Height - 2f))) : 12;
+                        var resetBtn = CreateDangerButton("重置", contentW, item.Height, () => StyleResetRequested?.Invoke(), fontSize: rFont);
+                        var resetSkin = GetSkin(resetBtn);
+                        if (resetSkin != null && resetSkin.Label != null)
+                        {
+                            string[] resetCands = { "恢复默认样式", "恢复默认", "默认样式", "重置" };
+                            FitBestCandidate(resetSkin.Label, resetCands, Math.Max(4f, contentW - 4f));
+                        }
                         resetBtn.SetXY(0f, y);
                         _contentHost.AddChild(resetBtn);
                         break;
@@ -367,13 +426,27 @@ namespace MonsterPathPredictor.Runtime
                 var pc = preset.Color;
                 bool matches = pc == activeRgba;
                 Color baseFill = new Color(pc.Rf, pc.Gf, pc.Bf, 0.95f);
+                var backdropRgba = new RgbaColor(
+                    (byte)Math.Round(Surface0.r * 255f),
+                    (byte)Math.Round(Surface0.g * 255f),
+                    (byte)Math.Round(Surface0.b * 255f),
+                    255);
+                var displayedBase = StyleColor.CompositeOver(new RgbaColor(pc.R, pc.G, pc.B, (byte)Math.Round(0.95f * 255f)), backdropRgba);
+                Color hoverFill = new Color(Math.Min(1f, pc.Rf + 0.08f), Math.Min(1f, pc.Gf + 0.08f), Math.Min(1f, pc.Bf + 0.08f), 1f);
+                var displayedHover = new RgbaColor(
+                    (byte)Math.Round(hoverFill.r * 255f),
+                    (byte)Math.Round(hoverFill.g * 255f),
+                    (byte)Math.Round(hoverFill.b * 255f),
+                    255);
+                Color baseText = StyleColor.ShouldUseDarkTextOnBackground(displayedBase) ? Color.black : Color.white;
+                Color hoverText = StyleColor.ShouldUseDarkTextOnBackground(displayedHover) ? Color.black : Color.white;
                 var sw = CreateStyledButton(
                     sW < 26f ? string.Empty : preset.Name,
                     sW,
                     swatchH,
                     baseFill,
                     matches ? Color.white : new Color(0f, 0f, 0f, 0.25f),
-                    (pc.R + pc.G + pc.B > 500) ? Color.black : Color.white,
+                    baseText,
                     () =>
                     {
                         var capturedHex = preset.Hex;
@@ -382,8 +455,15 @@ namespace MonsterPathPredictor.Runtime
                     },
                     fontSize: 10,
                     radius: RadiusChip,
-                    hoverFill: new Color(Math.Min(1f, pc.Rf + 0.08f), Math.Min(1f, pc.Gf + 0.08f), Math.Min(1f, pc.Bf + 0.08f), 1f),
-                    hoverBorder: Color.white);
+                    hoverFill: hoverFill,
+                    hoverBorder: Color.white,
+                    hoverText: hoverText);
+                var swSkin = GetSkin(sw);
+                if (swSkin != null)
+                {
+                    swSkin.AutoContrastText = true;
+                    swSkin.Redraw();
+                }
                 sw.SetXY(i * (sW + sGap), y);
                 _contentHost.AddChild(sw);
             }
@@ -439,22 +519,44 @@ namespace MonsterPathPredictor.Runtime
                 out float valX, out float valW,
                 out float plusX);
             PopupPagination.ClampChildVertical(h, 1f, Math.Max(1f, h - 2f), out float btnY, out float btnH);
-            int smallFont = (w < 100f || h < 14f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, h - 2f))) : 11;
+            bool ultraCompact = w < 70f || btnW < 12f || tagW < 11f;
+            int smallFont = ultraCompact
+                ? Math.Max(7, Math.Min(8, (int)Math.Max(7f, h - 2f)))
+                : ((w < 100f || h < 14f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, h - 2f))) : 11);
 
+            string displayTag = (ultraCompact && tag == "透") ? "A" : tag;
             var tagTf = new GTextField
             {
                 touchable = false,
                 autoSize = AutoSizeType.None,
                 singleLine = true,
                 verticalAlign = VertAlignType.Middle,
-                textFormat = new TextFormat { size = smallFont, bold = true, color = tagColor },
-                text = tag
+                textFormat = CreateTextFormat(smallFont, tagColor, bold: true, align: AlignType.Center),
+                text = displayTag
             };
+            if (TryMeasureFieldTextWidth(tagTf, displayTag, out float tagMeasuredW) && tagMeasuredW > tagW + 0.25f)
+            {
+                if (displayTag == "透")
+                {
+                    displayTag = "A";
+                    tagTf.text = displayTag;
+                }
+                if (TryMeasureFieldTextWidth(tagTf, displayTag, out float tagRetryW) && tagRetryW > tagW + 0.25f && smallFont > 7)
+                {
+                    var tfmt = tagTf.textFormat;
+                    tfmt.size = 7;
+                    tagTf.textFormat = tfmt;
+                }
+            }
             tagTf.SetXY(tagX, 0f);
             tagTf.SetSize(tagW, h);
             host.AddChild(tagTf);
 
-            var minus = CreateGhostButton("－", btnW, btnH, () =>
+            string minusGlyph = btnW < 14f ? "-" : "－";
+            string plusGlyph = btnW < 14f ? "+" : "＋";
+            int chBtnFont = btnW < 10f ? 7 : smallFont;
+
+            var minus = CreateGhostButton(minusGlyph, btnW, btnH, () =>
             {
                 StyleMutationRequested?.Invoke(s =>
                 {
@@ -462,11 +564,20 @@ namespace MonsterPathPredictor.Runtime
                     var next = StyleColor.AdjustChannel(cur, channelIndex, -step, minAlpha);
                     StyleColor.SetRoleHex(s, role, next.ToHex());
                 });
-            }, fontSize: smallFont);
+            }, fontSize: chBtnFont);
+            var minusSkin = GetSkin(minus);
+            if (minusSkin != null && minusSkin.Label != null &&
+                TryMeasureFieldTextWidth(minusSkin.Label, minusGlyph, out float mGlyphW) && mGlyphW > btnW + 0.25f)
+            {
+                var mfmt = minusSkin.Label.textFormat;
+                mfmt.size = 7;
+                minusSkin.Label.textFormat = mfmt;
+                minusSkin.Label.text = "-";
+            }
             minus.SetXY(minusX, btnY);
             host.AddChild(minus);
 
-            var plus = CreateGhostButton("＋", btnW, btnH, () =>
+            var plus = CreateGhostButton(plusGlyph, btnW, btnH, () =>
             {
                 StyleMutationRequested?.Invoke(s =>
                 {
@@ -474,22 +585,49 @@ namespace MonsterPathPredictor.Runtime
                     var next = StyleColor.AdjustChannel(cur, channelIndex, step, minAlpha);
                     StyleColor.SetRoleHex(s, role, next.ToHex());
                 });
-            }, fontSize: smallFont);
+            }, fontSize: chBtnFont);
+            var plusSkin = GetSkin(plus);
+            if (plusSkin != null && plusSkin.Label != null &&
+                TryMeasureFieldTextWidth(plusSkin.Label, plusGlyph, out float pGlyphW) && pGlyphW > btnW + 0.25f)
+            {
+                var pfmt = plusSkin.Label.textFormat;
+                pfmt.size = 7;
+                plusSkin.Label.textFormat = pfmt;
+                plusSkin.Label.text = "+";
+            }
             plus.SetXY(plusX, btnY);
             host.AddChild(plus);
 
             if (valW >= 6f)
             {
+                int chValFont = smallFont;
                 var valTf = new GTextField
                 {
                     touchable = false,
                     autoSize = AutoSizeType.None,
                     singleLine = true,
-                    align = AlignType.Center,
                     verticalAlign = VertAlignType.Middle,
-                    textFormat = new TextFormat { size = smallFont, color = TextPrimary },
+                    textFormat = CreateTextFormat(chValFont, TextPrimary, align: AlignType.Center),
                     text = valText
                 };
+                if (TryMeasureFieldTextWidth(valTf, valText, out float curValW) && curValW > valW + 0.25f)
+                {
+                    if (chValFont > 7)
+                    {
+                        var shrunk = valTf.textFormat;
+                        shrunk.size = 7;
+                        valTf.textFormat = shrunk;
+                    }
+                    // Verify after shrinking; if "%" still clips (e.g. "100%" on 40px narrow panel), drop suffix
+                    // or fit cleanly via FitSingleLineText so meaningful digits never clip!
+                    if (TryMeasureFieldTextWidth(valTf, valText, out float afterShrinkW) && afterShrinkW > valW + 0.25f)
+                    {
+                        string compactVal = valText.EndsWith("%", StringComparison.Ordinal)
+                            ? valText.Substring(0, valText.Length - 1)
+                            : valText;
+                        FitSingleLineText(valTf, compactVal, valW);
+                    }
+                }
                 valTf.SetXY(valX, 0f);
                 valTf.SetSize(valW, h);
                 host.AddChild(valTf);
@@ -498,9 +636,10 @@ namespace MonsterPathPredictor.Runtime
             _contentHost.AddChild(host);
         }
 
-        private static GComponent BuildStyleStepperRow(
+        private GComponent BuildStyleStepperRow(
             string label,
             string shortLabel,
+            string compactTag,
             string valueText,
             string shortValueText,
             float w,
@@ -520,7 +659,7 @@ namespace MonsterPathPredictor.Runtime
                 ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, geo.LabelH - 1f)))
                 : (w < 190f ? 10 : 12);
             int valFont = (geo.ValW < 34f || geo.ValH < 14f)
-                ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, geo.ValH - 1f)))
+                ? Math.Max(7, Math.Min(9, (int)Math.Max(7f, geo.ValH - 1f)))
                 : 12;
             int btnFont = (geo.BtnW < 16f || geo.BtnH < 14f)
                 ? Math.Max(8, Math.Min(11, (int)Math.Max(8f, geo.BtnH - 1f)))
@@ -533,18 +672,20 @@ namespace MonsterPathPredictor.Runtime
                     touchable = false,
                     autoSize = AutoSizeType.None,
                     singleLine = true,
-                    align = geo.Stacked ? AlignType.Center : AlignType.Left,
                     verticalAlign = VertAlignType.Middle,
-                    textFormat = new TextFormat { size = lblFont, color = TextSecondary },
-                    text = geo.LabelW < 56f ? shortLabel : label
+                    textFormat = CreateTextFormat(lblFont, TextSecondary, align: geo.Stacked ? AlignType.Center : AlignType.Left)
                 };
                 lbl.SetXY(geo.LabelX, geo.LabelY);
                 lbl.SetSize(geo.LabelW, geo.LabelH);
+                string chosenLbl = (TryMeasureFieldTextWidth(lbl, label, out float lw) && lw <= geo.LabelW - 1f)
+                    ? label
+                    : ((TryMeasureFieldTextWidth(lbl, shortLabel, out float sw) && sw <= geo.LabelW - 1f) ? shortLabel : compactTag);
+                FitSingleLineText(lbl, chosenLbl, Math.Max(4f, geo.LabelW - 1f));
                 row.AddChild(lbl);
             }
 
             float btnRadius = Math.Min(5f, geo.BtnH * 0.5f);
-            var minus = CreateGhostButton("－", geo.BtnW, geo.BtnH, onMinus, fontSize: btnFont, radius: btnRadius);
+            var minus = CreateGhostButton(geo.BtnW < 14f ? "-" : "－", geo.BtnW, geo.BtnH, onMinus, fontSize: btnFont, radius: btnRadius);
             minus.SetXY(geo.MinusX, geo.MinusY);
             row.AddChild(minus);
 
@@ -556,32 +697,43 @@ namespace MonsterPathPredictor.Runtime
                 row.AddChild(valWell);
             }
 
-            string displayVal;
-            if (!geo.ShowLabel)
-            {
-                // Extreme compact row (<18px tall): prefix 1-char setting identifier onto value so all 6 settings remain distinguishable!
-                string tagPrefix = !string.IsNullOrEmpty(shortLabel) ? shortLabel.Substring(0, 1) : string.Empty;
-                displayVal = tagPrefix + shortValueText;
-            }
-            else
-            {
-                displayVal = geo.ValW < 34f ? shortValueText : valueText;
-            }
             var val = new GTextField
             {
                 touchable = false,
                 autoSize = AutoSizeType.None,
                 singleLine = true,
-                align = AlignType.Center,
                 verticalAlign = VertAlignType.Middle,
-                textFormat = new TextFormat { size = valFont, bold = true, color = Accent },
-                text = displayVal
+                textFormat = CreateTextFormat(valFont, Accent, bold: true, align: AlignType.Center)
             };
             val.SetXY(geo.ValX, geo.ValY);
             val.SetSize(geo.ValW, geo.ValH);
+            float valBudget = Math.Max(4f, geo.ValW - 1f);
+            string displayVal;
+            if (!geo.ShowLabel)
+            {
+                // Distinct 1-char setting identifier (宽/速/长/距/字/高) when stacked label doesn't fit,
+                // dropping prefix only when the numeric value itself requires the entire width!
+                string prefixed = (compactTag ?? string.Empty) + shortValueText;
+                displayVal = (TryMeasureFieldTextWidth(val, prefixed, out float pw) && pw <= valBudget + 0.25f)
+                    ? prefixed
+                    : shortValueText;
+            }
+            else
+            {
+                displayVal = (TryMeasureFieldTextWidth(val, valueText, out float vw) && vw <= valBudget + 0.25f)
+                    ? valueText
+                    : shortValueText;
+            }
+            if (TryMeasureFieldTextWidth(val, displayVal, out float curW) && curW > valBudget + 0.25f && valFont > 7)
+            {
+                var shrunk = val.textFormat;
+                shrunk.size = 7;
+                val.textFormat = shrunk;
+            }
+            val.text = displayVal;
             row.AddChild(val);
 
-            var plus = CreateGhostButton("＋", geo.BtnW, geo.BtnH, onPlus, fontSize: btnFont, radius: btnRadius);
+            var plus = CreateGhostButton(geo.BtnW < 14f ? "+" : "＋", geo.BtnW, geo.BtnH, onPlus, fontSize: btnFont, radius: btnRadius);
             plus.SetXY(geo.PlusX, geo.MinusY);
             row.AddChild(plus);
 

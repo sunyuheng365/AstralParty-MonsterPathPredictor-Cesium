@@ -39,6 +39,7 @@ namespace MonsterPathPredictor.Runtime
         private List<TrackedPlayer> _players = new List<TrackedPlayer>();
 
         private long _selectedMonsterId;
+        private int _selectedMonsterSpawnSeq;
 
         private double _nextBoardScanSec;
         private double _nextUnitSyncSec;
@@ -50,6 +51,7 @@ namespace MonsterPathPredictor.Runtime
         private bool _awaitingPostLayoutUnitSync;
         private bool _lastSnapshotInvalid;
         private bool _savingSelfConfig;
+        private bool _inSelectionCommit;
         private int _activeBattleSceneHandle = -1;
         private int _popupDataRevision = 1;
         private IReadOnlyList<TrackedPlayer> _cachedEffectivePlayers;
@@ -137,24 +139,8 @@ namespace MonsterPathPredictor.Runtime
 
         public override void OnSceneUnloaded(UnityEngine.SceneManagement.Scene scene)
         {
-            // Compare against the CURRENT live BattleSceneController owner BEFORE tearing down: if scene B
-            // already replaced scene A while an overlay was open, unloading old scene A must NOT reset B!
-            int liveOwnerHandle = -1;
-            try
-            {
-                var sc = BattleSceneController.inst;
-                if (sc != null && sc.gameObject != null)
-                    liveOwnerHandle = sc.gameObject.scene.handle;
-            }
-            catch { }
-            if (liveOwnerHandle >= 0 && liveOwnerHandle != scene.handle)
-            {
-                _activeBattleSceneHandle = liveOwnerHandle;
-                return;
-            }
-
-            // Only tear down battle state when the owning battle scene itself unloaded, battle settled,
-            // or SceneManager explicitly left SceneType.Battle (never on an additive scene unload during a room lookup hiccup).
+            // Evaluate settlement and SceneType departure independently of live owner handle so
+            // leaving SceneType.Battle or settling a match always tears down state cleanly.
             bool leftBattleSceneType = false;
             try
             {
@@ -165,9 +151,36 @@ namespace MonsterPathPredictor.Runtime
             }
             catch { }
 
-            if ((_activeBattleSceneHandle >= 0 && scene.handle == _activeBattleSceneHandle) ||
-                leftBattleSceneType ||
-                IsBattleSettled())
+            if (leftBattleSceneType || IsBattleSettled())
+            {
+                ResetBattleState();
+                return;
+            }
+
+            // Use the live BattleSceneController handle as authoritative ownership whenever available:
+            // if a different live battle scene now owns the session, retain it; if the live owner itself
+            // unloaded (even if ownership changed between LateUpdates), tear down immediately!
+            int liveOwnerHandle = -1;
+            try
+            {
+                var sc = BattleSceneController.inst;
+                if (sc != null && sc.gameObject != null)
+                    liveOwnerHandle = sc.gameObject.scene.handle;
+            }
+            catch { }
+
+            if (liveOwnerHandle >= 0)
+            {
+                if (liveOwnerHandle != scene.handle)
+                {
+                    _activeBattleSceneHandle = liveOwnerHandle;
+                    return;
+                }
+                ResetBattleState();
+                return;
+            }
+
+            if (_activeBattleSceneHandle >= 0 && scene.handle == _activeBattleSceneHandle)
             {
                 ResetBattleState();
             }
@@ -222,55 +235,100 @@ namespace MonsterPathPredictor.Runtime
             return expectedMatchGen == _tracker.MatchGeneration;
         }
 
-        private void OnPopupMonsterSelected(long monsterId, int expectedMatchGen)
+        private bool TryValidateLiveBoardForDeferredAction(out BoardGraph liveBoard, bool requireCamera = false)
         {
-            if (_awaitingPostLayoutUnitSync || _lastSnapshotInvalid || _boardScanIncomplete) return;
-            if (!RefreshMatchAndVerifyGeneration(expectedMatchGen)) return;
-            if (_selectedMonsterId == monsterId)
+            liveBoard = null;
+            if (!TryGetLandManager(out var landManager) || (requireCamera && !TryGetCamera(out _)))
             {
-                _selectedMonsterId = 0;
-                _selectedMissingSinceSec = -1.0;
-                MarkPlanInputsChanged();
-                if (_settings.ClosePickerOnSelect) _popup.Hide();
-                return;
+                SuspendForIncompleteBoard();
+                return false;
             }
-
-            // Revalidate live monster existence and current eligibility (never trusting a stale 120ms cache
-            // on a press-deferred popup row!).
-            if (!MonsterStateTracker.TryIsMonsterLiveAndEligible(monsterId, _settings.AllowNonAggressiveMonsters))
+            // Allow topology scan even while a 1086 map transition is pending so in-place topology
+            // changes are detected immediately, while NEVER authorizing input on the outgoing board!
+            long scanSeq = _tracker.LatestPlaceSequence;
+            int scanTransVer = _tracker.CurrentMapTransitionVersion;
+            var freshBoard = _tracker.CaptureBoard(landManager, out bool boardComplete);
+            if (!boardComplete)
             {
-                _needsUnitSync = true;
-                _popupDataRevision++;
-                _popup.Invalidate();
-                return;
+                SuspendForIncompleteBoard();
+                return false;
             }
-            var picked = FindMonster(monsterId);
-            if (picked == null || picked.State == null)
+            bool managerOrTopologyChanged = _board == null || !_board.SameTopology(freshBoard) || _tracker.IsLandManagerInstanceReplaced(landManager);
+            if (managerOrTopologyChanged || _tracker.ShouldForceTopologyReplaced(landManager, scanTransVer))
             {
-                _needsUnitSync = true;
-                _popupDataRevision++;
-                _popup.Invalidate();
-                return;
+                _tracker.MarkMapLayoutCaptured(landManager, scanTransVer, boardReplaced: managerOrTopologyChanged);
+                try { _renderer.HideAll(force: true); } catch { }
+                HandleBoardTopologyReplaced(freshBoard, scanSeq, scanTransVer);
+                return false;
             }
-
-            _selectedMonsterId = monsterId;
-            _selectedMissingSinceSec = -1.0;
-            MarkPlanInputsChanged();
-            if (_settings.ClosePickerOnSelect) _popup.Hide();
-            Log.Info("弹窗已锁定怪物：" + picked.State.DisplayName + "（地块 #" + picked.State.CurrentLandId + "）");
+            if (_tracker.HasPendingMapLayoutTransition)
+            {
+                SuspendForIncompleteBoard();
+                return false;
+            }
+            _tracker.MarkMapLayoutCaptured(landManager, scanTransVer, boardReplaced: false);
+            _tracker.AcknowledgeBoardValidatedUpTo(_board, scanSeq, scanTransVer);
+            liveBoard = _board;
+            return true;
         }
 
-        private void OnPopupClearRequested(long expectedSelectedMonsterId, bool expectedHadVirtualState, int expectedMatchGen, int expectedLayoutGen)
+        private void OnPopupMonsterSelected(long monsterId, int expectedMatchGen, int expectedLayoutGen, int expectedSpawnSeq)
         {
             if (_awaitingPostLayoutUnitSync || _lastSnapshotInvalid || _boardScanIncomplete) return;
             if (!RefreshMatchAndVerifyGeneration(expectedMatchGen)) return;
             if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
 
-            // Execute ONLY the exact intent captured at press start so a concurrent selection change
-            // between press and release can never clear a different monster or silently switch to ResetAll!
+            // ALWAYS perform full board capture + topology + manager identity verification on deferred popup
+            // release (for BOTH select AND deselect!) so a same-match board mutation or replacement between
+            // press and release never commits or redraws ghosts on stale geometry.
+            if (!TryValidateLiveBoardForDeferredAction(out _, requireCamera: true)) return;
+            if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
+
+            // Revalidate live monster existence, incarnation SpawnSequence, eligibility, and renderability
+            // BEFORE branching into deselect vs select so a respawned incarnation never triggers stale deselection!
+            if (!_tracker.TryIsMonsterLiveAndEligible(monsterId, _settings.AllowNonAggressiveMonsters, requireRenderable: true, expectedSpawnSeq: expectedSpawnSeq))
+            {
+                _needsUnitSync = true;
+                _popupDataRevision++;
+                _popup.Invalidate();
+                return;
+            }
+
+            bool isDeselectSameIncarnation = _selectedMonsterId == monsterId &&
+                (_selectedMonsterSpawnSeq <= 0 || expectedSpawnSeq <= 0 || _selectedMonsterSpawnSeq == expectedSpawnSeq);
+
+            // Stage locally, run fresh unit sync, verify incarnation + render gate, and ONLY THEN commit
+            // selection/deselection, log, and auto-close popup!
+            if (!TryCommitImmediateSelectionRender(
+                forceSync: true,
+                candidateMonsterId: isDeselectSameIncarnation ? 0L : monsterId,
+                candidateSpawnSeq: expectedSpawnSeq,
+                expectedDeselectMonsterId: isDeselectSameIncarnation ? monsterId : 0L,
+                closePopupOnSuccess: true,
+                logPrefix: "弹窗已锁定怪物：",
+                hideOnGateClosed: false,
+                out _))
+            {
+                _needsUnitSync = true;
+                _popupDataRevision++;
+                _popup.Invalidate();
+            }
+        }
+
+        private void OnPopupClearRequested(long expectedSelectedMonsterId, int expectedSelectedSpawnSeq, bool expectedHadVirtualState, int expectedMatchGen, int expectedLayoutGen)
+        {
+            if (_awaitingPostLayoutUnitSync || _lastSnapshotInvalid || _boardScanIncomplete) return;
+            if (!RefreshMatchAndVerifyGeneration(expectedMatchGen)) return;
+            if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
+            if (!TryValidateLiveBoardForDeferredAction(out _)) return;
+            if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
+
+            // Execute ONLY the exact intent captured at press start (including SpawnSequence) so a concurrent
+            // replacement selection between press and release can never clear a different monster or reset virtual state!
             if (expectedSelectedMonsterId != 0)
             {
-                if (_selectedMonsterId == expectedSelectedMonsterId)
+                if (_selectedMonsterId == expectedSelectedMonsterId &&
+                    (expectedSelectedSpawnSeq <= 0 || _selectedMonsterSpawnSeq <= 0 || _selectedMonsterSpawnSeq == expectedSelectedSpawnSeq))
                 {
                     ClearSelectionAndOverlay();
                 }
@@ -291,7 +349,9 @@ namespace MonsterPathPredictor.Runtime
             if (_awaitingPostLayoutUnitSync || _lastSnapshotInvalid || _boardScanIncomplete) return;
             if (!RefreshMatchAndVerifyGeneration(expectedMatchGen)) return;
             if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
-            if (!_tracker.TryReadLiveHeroState(playerId, _board, out bool liveIsAlive, out _) || !liveIsAlive)
+            if (!TryValidateLiveBoardForDeferredAction(out var liveBoard)) return;
+            if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
+            if (!_tracker.TryReadLiveHeroState(playerId, liveBoard, out bool liveIsAlive, out _) || !liveIsAlive)
             {
                 _needsUnitSync = true;
                 _popupDataRevision++;
@@ -311,25 +371,9 @@ namespace MonsterPathPredictor.Runtime
             if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
             if (playerId == 0 || playerId != _virtualSandbox.SelectedPlayerId) return;
 
-            // Validate against the LIVE board topology AND LIVE hero liveness/position at commit time
-            // (never falling back to stale cached player position or liveness when live lookup fails!).
-            if (!TryGetLandManager(out var landManager))
-            {
-                SuspendForIncompleteBoard();
-                return;
-            }
-            long scanSeq = _tracker.LatestPlaceSequence;
-            var liveBoard = _tracker.CaptureBoard(landManager, out bool liveBoardComplete);
-            if (!liveBoardComplete)
-            {
-                SuspendForIncompleteBoard();
-                return;
-            }
-            if (!_board.SameTopology(liveBoard))
-            {
-                HandleBoardTopologyReplaced(liveBoard, scanSeq);
-                return;
-            }
+            // Validate against the LIVE LandManager/topology AND LIVE hero liveness/position at commit time.
+            if (!TryValidateLiveBoardForDeferredAction(out var liveBoard)) return;
+            if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
 
             if (!_tracker.TryReadLiveHeroState(playerId, liveBoard, out bool liveIsAlive, out int liveLand) || !liveIsAlive)
             {
@@ -342,7 +386,6 @@ namespace MonsterPathPredictor.Runtime
             bool hasOverride = _virtualSandbox.TryGetVirtualLand(playerId, out int virtLand) && liveBoard.Contains(virtLand);
             if (!hasOverride && !liveBoard.Contains(liveLand))
             {
-                // Following live position but live position cannot be verified on board -> defer/resync!
                 _needsUnitSync = true;
                 _popupDataRevision++;
                 _popup.Invalidate();
@@ -390,23 +433,8 @@ namespace MonsterPathPredictor.Runtime
             if (!RefreshMatchAndVerifyGeneration(expectedMatchGen)) return;
             if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
             if (playerId == 0 || playerId != _virtualSandbox.SelectedPlayerId) return;
-            if (!TryGetLandManager(out var landManager))
-            {
-                SuspendForIncompleteBoard();
-                return;
-            }
-            long scanSeq = _tracker.LatestPlaceSequence;
-            var liveBoard = _tracker.CaptureBoard(landManager, out bool liveBoardComplete);
-            if (!liveBoardComplete)
-            {
-                SuspendForIncompleteBoard();
-                return;
-            }
-            if (!_board.SameTopology(liveBoard))
-            {
-                HandleBoardTopologyReplaced(liveBoard, scanSeq);
-                return;
-            }
+            if (!TryValidateLiveBoardForDeferredAction(out var liveBoard)) return;
+            if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
 
             if (!_tracker.TryReadLiveHeroState(playerId, liveBoard, out bool liveIsAlive, out int liveLand) || !liveIsAlive)
             {
@@ -428,6 +456,15 @@ namespace MonsterPathPredictor.Runtime
             if (!RefreshMatchAndVerifyGeneration(expectedMatchGen)) return;
             if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
             if (playerId == 0 || playerId != _virtualSandbox.SelectedPlayerId) return;
+            if (!TryValidateLiveBoardForDeferredAction(out var liveBoard)) return;
+            if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
+            if (!_tracker.TryReadLiveHeroState(playerId, liveBoard, out bool liveIsAlive, out _) || !liveIsAlive)
+            {
+                _needsUnitSync = true;
+                _popupDataRevision++;
+                _popup.Invalidate();
+                return;
+            }
             if (_virtualSandbox.ResetPlayer(playerId))
             {
                 MarkPlanInputsChanged();
@@ -439,6 +476,8 @@ namespace MonsterPathPredictor.Runtime
         {
             if (_awaitingPostLayoutUnitSync || _lastSnapshotInvalid || _boardScanIncomplete) return;
             if (!RefreshMatchAndVerifyGeneration(expectedMatchGen)) return;
+            if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
+            if (!TryValidateLiveBoardForDeferredAction(out _)) return;
             if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
             if (_virtualSandbox.ResetAll(disarmBoardPick: false))
             {
@@ -453,7 +492,9 @@ namespace MonsterPathPredictor.Runtime
             if (!RefreshMatchAndVerifyGeneration(expectedMatchGen)) return;
             if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
             if (expectedOwnerId == 0 || expectedOwnerId != _virtualSandbox.SelectedPlayerId) return;
-            if (!_tracker.TryReadLiveHeroState(expectedOwnerId, _board, out bool liveIsAlive, out _) || !liveIsAlive)
+            if (!TryValidateLiveBoardForDeferredAction(out var liveBoard)) return;
+            if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
+            if (!_tracker.TryReadLiveHeroState(expectedOwnerId, liveBoard, out bool liveIsAlive, out _) || !liveIsAlive)
             {
                 _needsUnitSync = true;
                 _popupDataRevision++;
@@ -543,11 +584,11 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
-        private void HandleBoardTopologyReplaced(BoardGraph nextBoard, long scanMaxPlaceSeq)
+        private void HandleBoardTopologyReplaced(BoardGraph nextBoard, long scanMaxPlaceSeq, int capturedTransitionVersion)
         {
             _board = nextBoard;
             _boardScanIncomplete = false;
-            _tracker.NotifyBoardTopologyChanged(nextBoard, scanMaxPlaceSeq);
+            _tracker.NotifyBoardTopologyChanged(nextBoard, scanMaxPlaceSeq, capturedTransitionVersion);
             _virtualSandbox.NotifyBoardLayoutChanged();
             _picker.CancelPendingPointer();
             _monsters.Clear();
@@ -558,6 +599,43 @@ namespace MonsterPathPredictor.Runtime
             _popup.CancelPendingPress();
             _popup.SetTemporarilyHidden(true);
             _popup.Invalidate();
+        }
+
+        private void ApplyConfirmedAbsentHeroes(IReadOnlyList<long> confirmedAbsentHeroIds)
+        {
+            if (confirmedAbsentHeroIds == null || confirmedAbsentHeroIds.Count == 0 || _players.Count == 0) return;
+            bool anyUpdated = false;
+            for (int i = 0; i < confirmedAbsentHeroIds.Count; i++)
+            {
+                long absPid = confirmedAbsentHeroIds[i];
+                for (int j = 0; j < _players.Count; j++)
+                {
+                    var existing = _players[j];
+                    if (existing != null && existing.PlayerId == absPid)
+                    {
+                        if (existing.IsAlive || !existing.IsConfirmedAbsent || existing.IsTargetable || existing.CanBeAttacked)
+                        {
+                            existing.IsAlive = false;
+                            existing.IsConfirmedAbsent = true;
+                            existing.IsTargetable = false;
+                            existing.CanBeAttacked = false;
+                            anyUpdated = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (anyUpdated)
+            {
+                long prevSelPlayer = _virtualSandbox.SelectedPlayerId;
+                bool prevArmed = _virtualSandbox.BoardPickArmed;
+                _virtualSandbox.Reconcile(_players, _board, _tracker.LocalPlayerId);
+                if (_virtualSandbox.SelectedPlayerId != prevSelPlayer || _virtualSandbox.BoardPickArmed != prevArmed)
+                {
+                    _picker.CancelRightClickOnly();
+                }
+                MarkPlanInputsChanged();
+            }
         }
 
         private void MergePartialPlayerUpdates(List<TrackedPlayer> partialPlayers)
@@ -584,6 +662,8 @@ namespace MonsterPathPredictor.Runtime
                         if (!string.IsNullOrEmpty(upd.Name)) existing.Name = upd.Name;
                         existing.LandId = mergedLand;
                         existing.IsAlive = upd.IsAlive;
+                        existing.IsConfirmedAbsent = upd.IsConfirmedAbsent;
+                        existing.IsPresenceQuarantined = upd.IsPresenceQuarantined;
                         existing.IsTargetable = upd.IsTargetable;
                         existing.CanBeAttacked = upd.CanBeAttacked;
                         existing.Gold = upd.Gold;
@@ -618,6 +698,77 @@ namespace MonsterPathPredictor.Runtime
                 }
                 MarkPlanInputsChanged();
             }
+        }
+
+        /// <summary>
+        /// Performs a live unit snapshot sync and reconciles match switch, player cache, and virtual sandbox.
+        /// Returns <c>false</c> if the match switched and the current frame should abort immediately.
+        /// </summary>
+        private bool RunUnitSync(BattleLogic battle, Camera camera, double nowSec)
+        {
+            _nextUnitSyncSec = nowSec + 0.12;
+            _needsUnitSync = false;
+            _tracker.SyncAndSnapshot(
+                _board, battle, camera, _settings,
+                out var nextMonsters, out var nextPlayers,
+                out var confirmedAbsentHeroIds,
+                out var matchSync, out bool snapshotValid,
+                out bool playersAuthoritative, out bool playerPositionsReady);
+            if (matchSync == MatchSyncResult.Switched ||
+                (matchSync == MatchSyncResult.InitialAcquired &&
+                 (_board != null || _monsters.Count > 0 || _players.Count > 0 || _selectedMonsterId != 0 || _virtualSandbox.HasAnyState)))
+            {
+                InvalidateMatchCache();
+                return false;
+            }
+            _lastSnapshotInvalid = !snapshotValid;
+            if (snapshotValid)
+            {
+                _monsters = nextMonsters;
+                MarkPlanInputsChanged();
+                if (playersAuthoritative)
+                {
+                    // On an established layout, preserve any previously confirmed same-layout player tile
+                    // if a living hero's tile was transiently unreadable on this frame (never dropping the hero).
+                    if (!_awaitingPostLayoutUnitSync && !playerPositionsReady && _players.Count > 0 && _board != null)
+                    {
+                        for (int ni = 0; ni < nextPlayers.Count; ni++)
+                        {
+                            var np = nextPlayers[ni];
+                            if (np == null || !np.IsAlive || (np.LandId >= 0 && _board.Contains(np.LandId))) continue;
+                            for (int oi = 0; oi < _players.Count; oi++)
+                            {
+                                var op = _players[oi];
+                                if (op != null && op.PlayerId == np.PlayerId && op.LandId >= 0 && _board.Contains(op.LandId))
+                                {
+                                    np.LandId = op.LandId;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    _players = nextPlayers;
+                    long prevSelPlayer = _virtualSandbox.SelectedPlayerId;
+                    bool prevArmed = _virtualSandbox.BoardPickArmed;
+                    _virtualSandbox.Reconcile(_players, _board, _tracker.LocalPlayerId);
+                    if (_virtualSandbox.SelectedPlayerId != prevSelPlayer || _virtualSandbox.BoardPickArmed != prevArmed)
+                    {
+                        _picker.CancelRightClickOnly();
+                    }
+                    if (playerPositionsReady)
+                    {
+                        _awaitingPostLayoutUnitSync = false;
+                    }
+                }
+                else if (!_awaitingPostLayoutUnitSync)
+                {
+                    // Merge confirmed per-ID updates (e.g. hero death) without wiping temporarily absent heroes,
+                    // AND immediately apply confirmed Disappear events even for missing/conflicting hero rows!
+                    MergePartialPlayerUpdates(nextPlayers);
+                    ApplyConfirmedAbsentHeroes(confirmedAbsentHeroIds);
+                }
+            }
+            return true;
         }
 
         private void DrawAndTrack()
@@ -705,18 +856,12 @@ namespace MonsterPathPredictor.Runtime
                     return;
                 }
 
-                if (_tracker.IsAwaitingMapLayoutReplacement(landManager))
-                {
-                    // 1086 MapIndexChangeS2C arrived and MapSceneChange() has not replaced LandManager yet:
-                    // suspend tile-dependent planning and input until the replacement board loads.
-                    SuspendForIncompleteBoard();
-                    return;
-                }
-
                 double nowSec = MonotonicSeconds();
                 long placeSeqSnapshot = _tracker.LatestPlaceSequence;
-                bool managerForceReplace = _tracker.ShouldForceTopologyReplaced(landManager);
-                bool forceBoardScan = _board == null || _boardScanIncomplete || managerForceReplace || nowSec >= _nextBoardScanSec || _tracker.HasUnvalidatedPlace;
+                int scanTransVer = _tracker.CurrentMapTransitionVersion;
+                bool pendingTransition = _tracker.HasPendingMapLayoutTransition;
+                bool managerForceReplace = _tracker.ShouldForceTopologyReplaced(landManager, scanTransVer);
+                bool forceBoardScan = _board == null || _boardScanIncomplete || pendingTransition || managerForceReplace || nowSec >= _nextBoardScanSec || _tracker.HasUnvalidatedPlace;
 
                 if (forceBoardScan)
                 {
@@ -728,21 +873,29 @@ namespace MonsterPathPredictor.Runtime
                         if (_board == null)
                         {
                             _board = nextBoard;
-                            _tracker.MarkMapLayoutCaptured(landManager);
+                            _tracker.MarkMapLayoutCaptured(landManager, scanTransVer, boardReplaced: true);
                             _awaitingPostLayoutUnitSync = true;
                             _needsUnitSync = true;
                             MarkPlanInputsChanged(forceReplan: true);
-                            _tracker.AcknowledgeBoardValidatedUpTo(_board, placeSeqSnapshot);
+                            _tracker.AcknowledgeBoardValidatedUpTo(_board, placeSeqSnapshot, scanTransVer);
                         }
-                        else if (!_board.SameTopology(nextBoard) || managerForceReplace)
+                        else if (!_board.SameTopology(nextBoard) || _tracker.IsLandManagerInstanceReplaced(landManager) || managerForceReplace)
                         {
-                            _tracker.MarkMapLayoutCaptured(landManager);
-                            HandleBoardTopologyReplaced(nextBoard, placeSeqSnapshot);
+                            bool actualBoardReplaced = !_board.SameTopology(nextBoard) || _tracker.IsLandManagerInstanceReplaced(landManager);
+                            _tracker.MarkMapLayoutCaptured(landManager, scanTransVer, boardReplaced: actualBoardReplaced);
+                            HandleBoardTopologyReplaced(nextBoard, placeSeqSnapshot, scanTransVer);
+                        }
+                        else if (_tracker.HasPendingMapLayoutTransition)
+                        {
+                            // 1086 MapIndexChangeS2C is still awaiting actual map replacement (no LandManager/NodeDict
+                            // or topology change observed yet): suspend planning & input on the outgoing board!
+                            SuspendForIncompleteBoard();
+                            return;
                         }
                         else
                         {
-                            _tracker.MarkMapLayoutCaptured(landManager);
-                            _tracker.AcknowledgeBoardValidatedUpTo(_board, placeSeqSnapshot);
+                            _tracker.MarkMapLayoutCaptured(landManager, scanTransVer, boardReplaced: false);
+                            _tracker.AcknowledgeBoardValidatedUpTo(_board, placeSeqSnapshot, scanTransVer);
                         }
                     }
                     else
@@ -752,92 +905,31 @@ namespace MonsterPathPredictor.Runtime
                     }
                 }
 
-                if (_board == null || _boardScanIncomplete)
+                if (_board == null || _boardScanIncomplete || _tracker.HasPendingMapLayoutTransition)
                 {
                     SuspendForIncompleteBoard();
                     return;
                 }
 
-                // Detect tile-to-tile movement of the tracked monster immediately (0-frame lag)
-                if (_selectedMonsterId != 0 && !_needsUnitSync && !_awaitingPostLayoutUnitSync)
+                // Detect live hero moves, monster moves, same-tile facing reversals, arrow spawns, turn changes,
+                // and unavailable-roster recovery with 0-frame lag without forcing full snapshots every frame!
+                bool liveProbeChanged = false;
+                if (!_needsUnitSync)
                 {
-                    var prevSel = FindMonster(_selectedMonsterId);
-                    if (prevSel != null && prevSel.CharacterRef != null && UnityObject.IsAlive(prevSel.CharacterRef))
+                    liveProbeChanged = _tracker.HasLiveUnitStateChanged(_monsters, _players, _selectedMonsterId, checkAllMonsters: true);
+                    if (liveProbeChanged)
                     {
-                        try
-                        {
-                            int liveLandId = prevSel.CharacterRef.standLand != null ? prevSel.CharacterRef.standLand.Id : -1;
-                            if (liveLandId >= 0 && liveLandId != prevSel.State.CurrentLandId)
-                            {
-                                _needsUnitSync = true;
-                            }
-                        }
-                        catch { }
+                        _needsUnitSync = true;
                     }
                 }
 
-                // Strictly throttle unit sampling (~120 ms) even when idle (no selected monster)
-                if (nowSec >= _nextUnitSyncSec || _needsUnitSync || _awaitingPostLayoutUnitSync)
+                // Strictly throttle periodic idle & unavailable-roster retries (~120 ms), while immediate dirty
+                // detection and initial post-layout _needsUnitSync ensure 0-frame lag on real changes.
+                bool syncedThisFrame = false;
+                if (RuntimeSyncScheduler.ShouldRunUnitSync(nowSec, _nextUnitSyncSec, _needsUnitSync, _awaitingPostLayoutUnitSync, _lastSnapshotInvalid, liveProbeChanged))
                 {
-                    _nextUnitSyncSec = nowSec + 0.12;
-                    _needsUnitSync = false;
-                    _tracker.SyncAndSnapshot(
-                        _board, battle, camera, _settings,
-                        out var nextMonsters, out var nextPlayers,
-                        out var matchSync, out bool snapshotValid,
-                        out bool playersAuthoritative, out bool playerPositionsReady);
-                    if (matchSync == MatchSyncResult.Switched ||
-                        (matchSync == MatchSyncResult.InitialAcquired &&
-                         (_board != null || _monsters.Count > 0 || _players.Count > 0 || _selectedMonsterId != 0 || _virtualSandbox.HasAnyState)))
-                    {
-                        InvalidateMatchCache();
-                        return;
-                    }
-                    _lastSnapshotInvalid = !snapshotValid;
-                    if (snapshotValid)
-                    {
-                        _monsters = nextMonsters;
-                        MarkPlanInputsChanged();
-                        if (playersAuthoritative)
-                        {
-                            // On an established layout, preserve any previously confirmed same-layout player tile
-                            // if a living hero's tile was transiently unreadable on this frame (never dropping the hero).
-                            if (!_awaitingPostLayoutUnitSync && !playerPositionsReady && _players.Count > 0 && _board != null)
-                            {
-                                for (int ni = 0; ni < nextPlayers.Count; ni++)
-                                {
-                                    var np = nextPlayers[ni];
-                                    if (np == null || !np.IsAlive || (np.LandId >= 0 && _board.Contains(np.LandId))) continue;
-                                    for (int oi = 0; oi < _players.Count; oi++)
-                                    {
-                                        var op = _players[oi];
-                                        if (op != null && op.PlayerId == np.PlayerId && op.LandId >= 0 && _board.Contains(op.LandId))
-                                        {
-                                            np.LandId = op.LandId;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            _players = nextPlayers;
-                            long prevSelPlayer = _virtualSandbox.SelectedPlayerId;
-                            bool prevArmed = _virtualSandbox.BoardPickArmed;
-                            _virtualSandbox.Reconcile(_players, _board, _tracker.LocalPlayerId);
-                            if (_virtualSandbox.SelectedPlayerId != prevSelPlayer || _virtualSandbox.BoardPickArmed != prevArmed)
-                            {
-                                _picker.CancelRightClickOnly();
-                            }
-                            if (playerPositionsReady)
-                            {
-                                _awaitingPostLayoutUnitSync = false;
-                            }
-                        }
-                        else if (!_awaitingPostLayoutUnitSync)
-                        {
-                            // Merge confirmed per-ID updates (e.g. hero death) without wiping temporarily absent heroes.
-                            MergePartialPlayerUpdates(nextPlayers);
-                        }
-                    }
+                    syncedThisFrame = true;
+                    if (!RunUnitSync(battle, camera, nowSec)) return;
                 }
 
                 // Suspend board input, popup interaction, and planning while waiting for authoritative player positions
@@ -856,43 +948,37 @@ namespace MonsterPathPredictor.Runtime
                 var layer = _renderer.EnsureLayer();
                 if (layer == null) return;
 
-                long beforeSelection = _selectedMonsterId;
                 bool virtualPickArmed = _virtualSandbox.BoardPickArmed && _virtualSandbox.SelectedPlayerId != 0;
                 bool selectionChanged = _picker.ProcessInput(
                     layer,
                     camera,
                     _board,
+                    _tracker,
                     _monsters,
                     _settings,
                     _popup,
                     virtualPickArmed,
                     _virtualSandbox.SelectedPlayerId,
                     _virtualSandbox.LayoutGeneration,
-                    ref _selectedMonsterId,
+                    _selectedMonsterId,
+                    _selectedMonsterSpawnSeq,
+                    out long candidateMonsterId,
+                    out int candidateMonsterSpawnSeq,
+                    out long expectedDeselectMonsterId,
+                    out int gestureLayoutGen,
                     out int pickedVirtualLandId,
                     out long pickedVirtualPlayerId,
                     out bool clearVirtualRequested);
 
                 if (pickedVirtualLandId >= 0 && pickedVirtualPlayerId != 0)
                 {
-                    // Re-verify board topology right at RMB commit so a layout switch inside the 500ms scan window
-                    // cannot place a player onto an obsolete board graph.
-                    long rmbScanSeq = _tracker.LatestPlaceSequence;
-                    var commitBoard = _tracker.CaptureBoard(landManager, out bool commitComplete);
-                    if (commitComplete && _board.SameTopology(commitBoard))
+                    // Re-verify LandManager identity, transition state, and topology right at RMB commit so a
+                    // layout replacement inside the 500ms scan window cannot place a player onto stale geometry.
+                    if (!TryValidateLiveBoardForDeferredAction(out var commitBoard))
                     {
-                        OnVirtualMoveRequested(pickedVirtualPlayerId, pickedVirtualLandId, commitBoard);
-                    }
-                    else if (commitComplete)
-                    {
-                        HandleBoardTopologyReplaced(commitBoard, rmbScanSeq);
                         return;
                     }
-                    else
-                    {
-                        SuspendForIncompleteBoard();
-                        return;
-                    }
+                    OnVirtualMoveRequested(pickedVirtualPlayerId, pickedVirtualLandId, commitBoard);
                 }
                 if (clearVirtualRequested && _virtualSandbox.HasAnyState)
                 {
@@ -901,109 +987,44 @@ namespace MonsterPathPredictor.Runtime
 
                 if (selectionChanged)
                 {
-                    _selectedMissingSinceSec = -1.0;
-                    MarkPlanInputsChanged();
-                    if (_selectedMonsterId != 0 && _selectedMonsterId != beforeSelection)
+                    // Revalidate live board topology and gesture layout generation before committing any world
+                    // selection or deselection (matching popup & RMB validation!).
+                    if (gestureLayoutGen != _virtualSandbox.LayoutGeneration)
                     {
-                        var picked = FindMonster(_selectedMonsterId);
-                        if (picked != null)
-                        {
-                            Log.Info("已选中怪物：" + picked.State.DisplayName + "（地块 #" + picked.State.CurrentLandId + "），规划 " + _settings.PreviewSteps + " 格");
-                        }
+                        return;
+                    }
+                    if (!TryValidateLiveBoardForDeferredAction(out _, requireCamera: true) ||
+                        gestureLayoutGen != _virtualSandbox.LayoutGeneration)
+                    {
+                        return;
+                    }
+                    bool committed = TryCommitImmediateSelectionRender(
+                        forceSync: (candidateMonsterId != 0 || expectedDeselectMonsterId != 0) && !syncedThisFrame,
+                        candidateMonsterId: candidateMonsterId,
+                        candidateSpawnSeq: candidateMonsterSpawnSeq,
+                        expectedDeselectMonsterId: expectedDeselectMonsterId,
+                        closePopupOnSuccess: false,
+                        logPrefix: "已选中怪物：",
+                        hideOnGateClosed: false,
+                        out bool commitThrew);
+                    if (committed || commitThrew || _awaitingPostLayoutUnitSync || _lastSnapshotInvalid || _boardScanIncomplete)
+                    {
+                        return;
+                    }
+                    if (candidateMonsterId != 0)
+                    {
+                        _needsUnitSync = true;
+                        _popupDataRevision++;
+                        _popup.Invalidate();
                     }
                 }
 
                 if (_popup.IsOpen)
                 {
-                    _popup.Refresh(_monsters, _players, _board, _virtualSandbox, _tracker.LocalPlayerId, _selectedMonsterId, _settings, _tracker.MatchGeneration, _popupDataRevision);
+                    _popup.Refresh(_monsters, _players, _board, _virtualSandbox, _tracker.LocalPlayerId, _selectedMonsterId, _settings, _tracker.MatchGeneration, _popupDataRevision, _selectedMonsterSpawnSeq);
                 }
 
-                _virtualSandbox.BuildGhostsInto(_players, _board, _tracker.LocalPlayerId, _ghostBuf);
-
-                if (_selectedMonsterId == 0)
-                {
-                    _planCache.Clear();
-                    if (_ghostBuf.Count > 0)
-                        _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
-                    else
-                        _renderer.HideAll();
-                    return;
-                }
-
-                var selected = FindMonster(_selectedMonsterId);
-                if (selected == null)
-                {
-                    if (_tracker.IsMonsterConfirmedDead(_selectedMonsterId))
-                    {
-                        ClearSelectionAndOverlay();
-                        if (_ghostBuf.Count > 0)
-                            _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
-                        return;
-                    }
-
-                    // Monster is still alive in the battle roster (only its CharacterInst/model is
-                    // momentarily unrendered/rebuilding): keep lock & memory intact, hide path overlay only.
-                    if (_tracker.IsMonsterInAliveRoster(_selectedMonsterId))
-                    {
-                        _selectedMissingSinceSec = -1.0;
-                        if (_ghostBuf.Count > 0)
-                            _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
-                        else
-                            _renderer.HideAll();
-                        return;
-                    }
-
-                    // Roster temporarily empty/unavailable: brief grace window before clearing
-                    if (_selectedMissingSinceSec < 0.0)
-                    {
-                        _selectedMissingSinceSec = nowSec;
-                    }
-                    else if ((nowSec - _selectedMissingSinceSec) >= 0.35)
-                    {
-                        ClearSelectionAndOverlay();
-                        if (_ghostBuf.Count > 0)
-                            _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
-                        return;
-                    }
-
-                    if (_ghostBuf.Count > 0)
-                        _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
-                    else
-                        _renderer.HideAll();
-                    return;
-                }
-                _selectedMissingSinceSec = -1.0;
-
-                // Revision-gated signature cache: skips player cloning & signature building between snapshots,
-                // AND skips MonsterPathEngine.Plan completely on unchanged 120ms snapshots!
-                var effectivePlayers = _cachedEffectivePlayers;
-                if (effectivePlayers == null)
-                {
-                    effectivePlayers = _virtualSandbox.HasOverrides
-                        ? (IReadOnlyList<TrackedPlayer>)_virtualSandbox.ApplyOverrides(_players, _board)
-                        : _players;
-                    _cachedEffectivePlayers = effectivePlayers;
-                }
-                var planOpts = new PlanOptions
-                {
-                    MaxSteps = _settings.PreviewSteps,
-                    SimulateCombatOnFork = _settings.SimulateCombatOnFork,
-                    PostCombatMode = _settings.PostCombatMode
-                };
-                var activePlan = _planCache.GetOrCompute(
-                    _board,
-                    selected.State,
-                    effectivePlayers,
-                    planOpts,
-                    _virtualSandbox.LayoutGeneration);
-
-                // Refresh live sprite bounds every frame so the header badge smoothly tracks moving monsters
-                if (selected.CharacterRef != null && UnityObject.IsAlive(selected.CharacterRef))
-                {
-                    selected.VisualBounds = SpriteBoundsReader.Capture(selected.CharacterRef, selected.FeetWorldPos, camera);
-                }
-
-                _renderer.Render(camera, _board, selected, activePlan, _settings, _ghostBuf);
+                RenderActiveOverlay(camera, nowSec);
             }
             catch (Exception ex)
             {
@@ -1021,6 +1042,250 @@ namespace MonsterPathPredictor.Runtime
                     Log.Warn("怪物寻路预测暂不可用：" + ex.Message);
                 }
             }
+        }
+
+        private bool TryCommitImmediateSelectionRender(
+            bool forceSync,
+            long candidateMonsterId,
+            int candidateSpawnSeq,
+            long expectedDeselectMonsterId,
+            bool closePopupOnSuccess,
+            string logPrefix,
+            bool hideOnGateClosed,
+            out bool threwException)
+        {
+            threwException = false;
+            if (_inSelectionCommit || !_settings.Enabled ||
+                _awaitingPostLayoutUnitSync || _lastSnapshotInvalid || _boardScanIncomplete || _board == null ||
+                IsTemporaryOverlayOpen() ||
+                GetPveSessionState(out var battle) != PveSessionState.Active ||
+                !TryGetLandManager(out var landManager) || !TryGetCamera(out var camera) ||
+                _tracker.IsAwaitingMapLayoutReplacement(landManager))
+            {
+                if (hideOnGateClosed)
+                {
+                    _planCache.Clear();
+                    try { _renderer.HideAll(force: true); } catch { }
+                }
+                return false;
+            }
+
+            _inSelectionCommit = true;
+            long prevSelectedId = _selectedMonsterId;
+            int prevSelectedSpawnSeq = _selectedMonsterSpawnSeq;
+            double prevMissingSince = _selectedMissingSinceSec;
+            bool stagedSelection = false;
+            try
+            {
+                double nowSec = MonotonicSeconds();
+                if (forceSync)
+                {
+                    if (!RunUnitSync(battle, camera, nowSec)) return false;
+                    if (_awaitingPostLayoutUnitSync || _lastSnapshotInvalid)
+                    {
+                        _picker.CancelPendingPointer();
+                        _popup.CancelPendingPress();
+                        _popup.SetTemporarilyHidden(true);
+                        _renderer.HideAll(force: true);
+                        return false;
+                    }
+                }
+
+                // Verify overlay layer render gate BEFORE committing selection, deselection, or auto-closing popup!
+                if (_renderer.EnsureLayer() == null)
+                {
+                    if (hideOnGateClosed) _renderer.HideAll(force: true);
+                    return false;
+                }
+
+                LiveMonsterInfo picked = null;
+                if (candidateMonsterId != 0)
+                {
+                    picked = FindMonster(candidateMonsterId);
+                    if (picked == null || picked.State == null || picked.CharacterRef == null ||
+                        (!_settings.AllowNonAggressiveMonsters && !picked.State.IsNormalAggressive) ||
+                        (candidateSpawnSeq > 0 && picked.State.SpawnSequence != candidateSpawnSeq))
+                    {
+                        return false;
+                    }
+                    _selectedMonsterId = candidateMonsterId;
+                    _selectedMonsterSpawnSeq = picked.State.SpawnSequence;
+                    _selectedMissingSinceSec = -1.0;
+                    stagedSelection = true;
+                    MarkPlanInputsChanged();
+                }
+                else
+                {
+                    if (expectedDeselectMonsterId != 0)
+                    {
+                        // Popup row deselect: reverify live incarnation AND that stored selection still matches!
+                        var liveDesel = FindMonster(expectedDeselectMonsterId);
+                        if (liveDesel == null || liveDesel.State == null || liveDesel.CharacterRef == null ||
+                            (candidateSpawnSeq > 0 && liveDesel.State.SpawnSequence != candidateSpawnSeq) ||
+                            _selectedMonsterId != expectedDeselectMonsterId ||
+                            (_selectedMonsterSpawnSeq > 0 && candidateSpawnSeq > 0 && _selectedMonsterSpawnSeq != candidateSpawnSeq))
+                        {
+                            return false;
+                        }
+                    }
+                    _selectedMonsterId = 0;
+                    _selectedMonsterSpawnSeq = 0;
+                    _selectedMissingSinceSec = -1.0;
+                    stagedSelection = true;
+                    MarkPlanInputsChanged();
+                }
+
+                if (_selectedMonsterId != prevSelectedId || _selectedMonsterSpawnSeq != prevSelectedSpawnSeq)
+                {
+                    _renderer.ClearStableHeaderCache();
+                }
+
+                // Execute BOTH popup refresh (when remaining open) AND overlay render inside the transaction
+                // BEFORE logging or auto-closing so any throw rolls back the staged selection atomically!
+                bool willClosePopup = closePopupOnSuccess && _settings.ClosePickerOnSelect;
+                if (_popup.IsOpen && !willClosePopup)
+                {
+                    _popup.Refresh(_monsters, _players, _board, _virtualSandbox, _tracker.LocalPlayerId, _selectedMonsterId, _settings, _tracker.MatchGeneration, _popupDataRevision, _selectedMonsterSpawnSeq);
+                }
+
+                RenderActiveOverlay(camera, nowSec);
+
+                if (willClosePopup)
+                {
+                    _popup.Hide();
+                }
+                if (picked != null && (_selectedMonsterId != prevSelectedId || _selectedMonsterSpawnSeq != prevSelectedSpawnSeq))
+                {
+                    Log.Info((logPrefix ?? "已选中怪物：") + picked.State.DisplayName + "（地块 #" + picked.State.CurrentLandId + "），规划 " + _settings.PreviewSteps + " 格");
+                }
+                return true;
+            }
+            catch
+            {
+                threwException = true;
+                // Roll back staged selection/deselection on render or popup refresh exception!
+                if (stagedSelection)
+                {
+                    _selectedMonsterId = prevSelectedId;
+                    _selectedMonsterSpawnSeq = prevSelectedSpawnSeq;
+                    _selectedMissingSinceSec = prevMissingSince;
+                }
+                _cachedEffectivePlayers = null;
+                _needsUnitSync = true;
+                MarkPlanInputsChanged(forceReplan: true);
+                try { _renderer.HideAll(force: true); } catch { }
+                try { _renderer.ClearStableHeaderCache(); } catch { }
+                return false;
+            }
+            finally
+            {
+                _inSelectionCommit = false;
+            }
+        }
+
+        private void RenderActiveOverlay(Camera camera, double nowSec)
+        {
+            _virtualSandbox.BuildGhostsInto(_players, _board, _tracker.LocalPlayerId, _ghostBuf);
+
+            if (_selectedMonsterId == 0)
+            {
+                _planCache.Clear();
+                if (_ghostBuf.Count > 0)
+                    _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
+                else
+                    _renderer.HideAll();
+                return;
+            }
+
+            var selected = FindMonster(_selectedMonsterId);
+            if (selected != null && _selectedMonsterSpawnSeq > 0 && selected.State.SpawnSequence != _selectedMonsterSpawnSeq)
+            {
+                // Original incarnation closed and the same MonsterId respawned between frames -> clear stale lock!
+                ClearSelectionAndOverlay();
+                if (_ghostBuf.Count > 0)
+                    _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
+                return;
+            }
+            if (selected == null)
+            {
+                var lifecycle = _tracker.CheckMonsterLifecycle(_selectedMonsterId, _selectedMonsterSpawnSeq);
+                if (lifecycle == MonsterLifecycleVerdict.ConfirmedDead)
+                {
+                    ClearSelectionAndOverlay();
+                    if (_ghostBuf.Count > 0)
+                        _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
+                    return;
+                }
+
+                // Retain selection while hiding the route overlay if the monster is alive (unrendered),
+                // hidden/quarantined with positive HP, suspended mid-instant-revival (e.g. Warden 1067),
+                // awaiting an authoritative replacement Hero reference, or temporarily hidden by an
+                // identity-conflict duplicate ID (never clearing on 350ms grace!).
+                if (lifecycle == MonsterLifecycleVerdict.Alive ||
+                    lifecycle == MonsterLifecycleVerdict.QuarantinedHidden ||
+                    lifecycle == MonsterLifecycleVerdict.SuspendedReviving ||
+                    lifecycle == MonsterLifecycleVerdict.IdentityConflict ||
+                    lifecycle == MonsterLifecycleVerdict.PendingReplacement)
+                {
+                    _selectedMissingSinceSec = -1.0;
+                    if (_ghostBuf.Count > 0)
+                        _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
+                    else
+                        _renderer.HideAll();
+                    return;
+                }
+
+                // Roster temporarily empty/unavailable: brief grace window before clearing
+                if (_selectedMissingSinceSec < 0.0)
+                {
+                    _selectedMissingSinceSec = nowSec;
+                }
+                else if ((nowSec - _selectedMissingSinceSec) >= 0.35)
+                {
+                    ClearSelectionAndOverlay();
+                    if (_ghostBuf.Count > 0)
+                        _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
+                    return;
+                }
+
+                if (_ghostBuf.Count > 0)
+                    _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
+                else
+                    _renderer.HideAll();
+                return;
+            }
+            _selectedMissingSinceSec = -1.0;
+
+            // Revision-gated signature cache: skips player cloning & signature building between snapshots,
+            // AND skips MonsterPathEngine.Plan completely on unchanged 120ms snapshots!
+            var effectivePlayers = _cachedEffectivePlayers;
+            if (effectivePlayers == null)
+            {
+                effectivePlayers = _virtualSandbox.HasOverrides
+                    ? (IReadOnlyList<TrackedPlayer>)_virtualSandbox.ApplyOverrides(_players, _board)
+                    : _players;
+                _cachedEffectivePlayers = effectivePlayers;
+            }
+            var planOpts = new PlanOptions
+            {
+                MaxSteps = _settings.PreviewSteps,
+                SimulateCombatOnFork = _settings.SimulateCombatOnFork,
+                PostCombatMode = _settings.PostCombatMode
+            };
+            var activePlan = _planCache.GetOrCompute(
+                _board,
+                selected.State,
+                effectivePlayers,
+                planOpts,
+                _virtualSandbox.LayoutGeneration);
+
+            // Refresh live sprite bounds every frame so the header badge smoothly tracks moving monsters
+            if (selected.CharacterRef != null && UnityObject.IsAlive(selected.CharacterRef))
+            {
+                selected.VisualBounds = SpriteBoundsReader.Capture(selected.CharacterRef, selected.FeetWorldPos, camera);
+            }
+
+            _renderer.Render(camera, _board, selected, activePlan, _settings, _ghostBuf);
         }
 
         private LiveMonsterInfo FindMonster(long monsterId)
@@ -1122,6 +1387,7 @@ namespace MonsterPathPredictor.Runtime
         private void ClearSelectionAndOverlay()
         {
             _selectedMonsterId = 0;
+            _selectedMonsterSpawnSeq = 0;
             _selectedMissingSinceSec = -1.0;
             _planCache.Clear();
             _popupDataRevision++;

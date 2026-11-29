@@ -285,7 +285,27 @@ namespace MonsterPathPredictor.ReplayCertifier
             bool saveCache = opts.SaveCache;
             var thresholds = opts.Thresholds;
 
-            var decoder = new ProtocolDecoder(protocolDir);
+            try
+            {
+                ReportWriter.ValidateWritableReportPath(jsonOut, "JSON");
+                ReportWriter.ValidateWritableReportPath(mdOut, "Markdown");
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"ERROR: {ex.Message}");
+                return 1;
+            }
+
+            ProtocolDecoder decoder;
+            try
+            {
+                decoder = new ProtocolDecoder(protocolDir);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"ERROR: Failed to initialize --protocol-dir \"{protocolDir}\": {ex.Message}");
+                return 1;
+            }
             var catalog = new BoardCatalog();
             foreach (var mf in mapFiles)
             {
@@ -492,8 +512,16 @@ namespace MonsterPathPredictor.ReplayCertifier
             sw.Stop();
             var total = DeduplicateAndMerge(perReplay);
 
-            bool passed = ReportWriter.PrintAndExport(total, catalog, sw.Elapsed.TotalSeconds, thresholds, jsonOut, mdOut);
-            return passed ? 0 : 2;
+            try
+            {
+                bool passed = ReportWriter.PrintAndExport(total, catalog, sw.Elapsed.TotalSeconds, thresholds, jsonOut, mdOut);
+                return passed ? 0 : 2;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"ERROR: Failed to write certification report: {ex.Message}");
+                return 1;
+            }
         }
 
         public static bool HasCacheInputPathConflict(

@@ -62,30 +62,69 @@ namespace MonsterPathPredictor.Core
     public sealed class LiveBuffMap
     {
         private readonly Dictionary<long, LiveBuffEntry> _byUniqueId = new Dictionary<long, LiveBuffEntry>();
+        private readonly List<(int Op, List<LiveBuffEntry> Entries)> _pendingIncrementalOps = new List<(int, List<LiveBuffEntry>)>(8);
+        private readonly HashSet<int> _explicitlyRemovedBuffIds = new HashSet<int>();
         private long _syntheticKeyCounter = -1;
         private bool _hasConfirmedState;
+        private bool _hasCompleteInventory;
         private bool _wardenRevealedLatched;
 
         public bool HasConfirmedState => _hasConfirmedState;
+        public bool HasCompleteInventory => _hasCompleteInventory;
         public bool WardenRevealedLatched => _wardenRevealedLatched;
         public int Count => _byUniqueId.Count;
+
+        public bool WasBuffExplicitlyRemoved(int buffId) => _explicitlyRemovedBuffIds.Contains(buffId);
 
         public void ClearAll()
         {
             _byUniqueId.Clear();
+            _pendingIncrementalOps.Clear();
+            _explicitlyRemovedBuffIds.Clear();
             _hasConfirmedState = false;
+            _hasCompleteInventory = false;
             _wardenRevealedLatched = false;
         }
 
         public void ApplyFullReplace(IReadOnlyList<LiveBuffEntry> entries)
         {
             _byUniqueId.Clear();
+            _pendingIncrementalOps.Clear();
+            _explicitlyRemovedBuffIds.Clear();
             _hasConfirmedState = true;
+            _hasCompleteInventory = true;
             if (entries == null) return;
             for (int i = 0; i < entries.Count; i++)
             {
                 PutEntry(entries[i]);
             }
+        }
+
+        /// <summary>
+        /// Seeds an authoritative snapshot baseline when only partial incremental ops (op 1/2/3) have been
+        /// observed so far, then replays all buffered incremental operations in exact receipt order so
+        /// both keyed and ID-less removals preserve exact one-removal-per-operation semantics!
+        /// </summary>
+        public void SeedBaselineIfIncomplete(IReadOnlyList<LiveBuffEntry> baselineEntries)
+        {
+            if (_hasCompleteInventory) return;
+            _byUniqueId.Clear();
+            _hasCompleteInventory = true;
+            _hasConfirmedState = true;
+            if (baselineEntries != null)
+            {
+                for (int i = 0; i < baselineEntries.Count; i++)
+                {
+                    if (baselineEntries[i].BuffId > 0) PutEntry(baselineEntries[i]);
+                }
+            }
+            for (int i = 0; i < _pendingIncrementalOps.Count; i++)
+            {
+                var pending = _pendingIncrementalOps[i];
+                ApplyIncrementalEntries(pending.Op, pending.Entries, recordPending: false);
+            }
+            _pendingIncrementalOps.Clear();
+            _explicitlyRemovedBuffIds.Clear();
         }
 
         public void ApplyOperation(int op, IReadOnlyList<LiveBuffEntry> entries)
@@ -97,15 +136,28 @@ namespace MonsterPathPredictor.Core
             }
             if (entries == null) return;
             _hasConfirmedState = true;
+            ApplyIncrementalEntries(op, entries, recordPending: !_hasCompleteInventory);
+        }
+
+        private void ApplyIncrementalEntries(int op, IReadOnlyList<LiveBuffEntry> entries, bool recordPending)
+        {
+            if (recordPending && entries.Count > 0)
+            {
+                var copy = new List<LiveBuffEntry>(entries.Count);
+                for (int i = 0; i < entries.Count; i++) copy.Add(entries[i]);
+                _pendingIncrementalOps.Add((op, copy));
+            }
             for (int i = 0; i < entries.Count; i++)
             {
                 var e = entries[i];
                 if (op == 2)
                 {
+                    if (recordPending && e.BuffId > 0) _explicitlyRemovedBuffIds.Add(e.BuffId);
                     RemoveEntry(e);
                 }
                 else if (op == 1 || op == 3)
                 {
+                    if (e.BuffId > 0) _explicitlyRemovedBuffIds.Remove(e.BuffId);
                     PutEntry(e);
                 }
             }
@@ -214,7 +266,34 @@ namespace MonsterPathPredictor.Core
         private readonly Dictionary<(long MoverId, int TriggerLandId), Queue<TPayload>> _pending =
             new Dictionary<(long, int), Queue<TPayload>>();
 
+        public int Count => _pending.Count;
+
         public void Clear() => _pending.Clear();
+
+        public void RemoveWhere(Predicate<TPayload> shouldRemove)
+        {
+            if (shouldRemove == null || _pending.Count == 0) return;
+            List<(long, int)> emptyKeys = null;
+            foreach (var kv in _pending)
+            {
+                var q = kv.Value;
+                int count = q.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    var item = q.Dequeue();
+                    if (!shouldRemove(item)) q.Enqueue(item);
+                }
+                if (q.Count == 0)
+                {
+                    if (emptyKeys == null) emptyKeys = new List<(long, int)>();
+                    emptyKeys.Add(kv.Key);
+                }
+            }
+            if (emptyKeys != null)
+            {
+                for (int i = 0; i < emptyKeys.Count; i++) _pending.Remove(emptyKeys[i]);
+            }
+        }
 
         public void ClearForMover(long moverId)
         {
@@ -257,6 +336,130 @@ namespace MonsterPathPredictor.Core
             while (q.Count > 0) payloads.Add(q.Dequeue());
             _pending.Remove(key);
             return true;
+        }
+    }
+
+    /// <summary>
+    /// Tracks active per-mover <c>1096 HeroSkillMoveEffectS2C</c> bundles matching shipped
+    /// <c>ActionLogic._MoveAttrDict</c> semantics: installing a new nonempty bundle flushes and returns
+    /// any unconsumed entries from the previous bundle, per-tile arrivals consume individual keys once,
+    /// and movement stop flushes all remaining entries exactly once.
+    /// </summary>
+    public sealed class SkillMoveBundle<TAttr>
+    {
+        public long BundleSeq;
+        public long MoverId;
+        public int MoverSpawnSequence;
+        public int LayoutGeneration;
+        public long MatchRoomId;
+        public long MatchStartTime;
+        public int MatchGeneration;
+        public object RawMsgRef;
+        public bool ObservedInstalledInClient;
+        public bool MoveEndRpcReceived;
+        public long MoveEndSeq;
+        public long LastConfirmedUnappliedSeq;
+        public readonly Dictionary<int, TAttr> RemainingByLandId = new Dictionary<int, TAttr>(4);
+    }
+
+    public sealed class SkillMoveBundleLedger<TAttr>
+    {
+        private readonly Dictionary<long, SkillMoveBundle<TAttr>> _byMover = new Dictionary<long, SkillMoveBundle<TAttr>>(8);
+
+        public int Count => _byMover.Count;
+
+        public IEnumerable<SkillMoveBundle<TAttr>> ActiveBundles => _byMover.Values;
+
+        public void Clear() => _byMover.Clear();
+
+        public void ClearForMover(long moverId)
+        {
+            if (moverId != 0) _byMover.Remove(moverId);
+        }
+
+        public bool TryGetBundle(long moverId, out SkillMoveBundle<TAttr> bundle)
+        {
+            return _byMover.TryGetValue(moverId, out bundle);
+        }
+
+        public void FlushAllBundles(List<SkillMoveBundle<TAttr>> flushedOut)
+        {
+            if (_byMover.Count == 0) return;
+            if (flushedOut != null)
+            {
+                foreach (var kv in _byMover)
+                {
+                    if (kv.Value != null && kv.Value.RemainingByLandId.Count > 0)
+                        flushedOut.Add(kv.Value);
+                }
+            }
+            _byMover.Clear();
+        }
+
+        /// <summary>
+        /// Mirrors shipped <c>ActionLogic.OnHeroSkillMoveEffectS2CServerCallBack</c>: any nonempty incoming
+        /// <c>EffectData</c> map flushes ALL existing movers in <c>_MoveAttrDict</c>, clears the dictionary,
+        /// and then installs the incoming bundle (if it carries any non-empty tile effects).
+        /// </summary>
+        public void InstallBundleGlobal(SkillMoveBundle<TAttr> incoming, List<SkillMoveBundle<TAttr>> flushedOut)
+        {
+            FlushAllBundles(flushedOut);
+            if (incoming != null && incoming.MoverId != 0 && incoming.RemainingByLandId.Count > 0)
+            {
+                _byMover[incoming.MoverId] = incoming;
+            }
+        }
+
+        public void InstallBundle(SkillMoveBundle<TAttr> incoming, out SkillMoveBundle<TAttr> supersededPrevious)
+        {
+            supersededPrevious = null;
+            if (incoming == null || incoming.MoverId == 0 || incoming.RemainingByLandId.Count == 0) return;
+            if (_byMover.TryGetValue(incoming.MoverId, out var existing) && existing != null && existing.RemainingByLandId.Count > 0)
+            {
+                supersededPrevious = existing;
+            }
+            _byMover[incoming.MoverId] = incoming;
+        }
+
+        public bool TryConsumeTile(long moverId, int landId, out TAttr attr, out SkillMoveBundle<TAttr> ownerBundle)
+        {
+            attr = default;
+            ownerBundle = null;
+            if (moverId == 0 || landId < 0 || !_byMover.TryGetValue(moverId, out var b) || b == null) return false;
+            if (!b.RemainingByLandId.TryGetValue(landId, out attr)) return false;
+            b.RemainingByLandId.Remove(landId);
+            ownerBundle = b;
+            if (b.RemainingByLandId.Count == 0) _byMover.Remove(moverId);
+            return true;
+        }
+
+        public bool TryRemoveBundle(long moverId, out SkillMoveBundle<TAttr> removed)
+        {
+            if (moverId != 0 && _byMover.TryGetValue(moverId, out removed))
+            {
+                _byMover.Remove(moverId);
+                return removed != null && removed.RemainingByLandId.Count > 0;
+            }
+            removed = null;
+            return false;
+        }
+
+        public void RemoveWhere(Predicate<SkillMoveBundle<TAttr>> shouldRemove)
+        {
+            if (shouldRemove == null || _byMover.Count == 0) return;
+            List<long> toRemove = null;
+            foreach (var kv in _byMover)
+            {
+                if (kv.Value == null || kv.Value.RemainingByLandId.Count == 0 || shouldRemove(kv.Value))
+                {
+                    if (toRemove == null) toRemove = new List<long>(4);
+                    toRemove.Add(kv.Key);
+                }
+            }
+            if (toRemove != null)
+            {
+                for (int i = 0; i < toRemove.Count; i++) _byMover.Remove(toRemove[i]);
+            }
         }
     }
 }

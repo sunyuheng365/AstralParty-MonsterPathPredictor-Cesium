@@ -486,6 +486,7 @@ namespace MonsterPathPredictor.Core
             {
                 _activeActorIncarnationRetired = true;
                 _activeActorSawServerActionEndTrue = false;
+                _actorAwaitingFirstDice = false;
             }
             _inferredActedSawServerTrue.Remove(monsterId);
             _serverActedMonsterIdsThisRound.Remove(monsterId);

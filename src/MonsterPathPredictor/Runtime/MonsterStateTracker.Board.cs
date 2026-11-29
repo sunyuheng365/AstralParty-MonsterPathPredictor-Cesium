@@ -1,0 +1,619 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Reflection;
+using System.Threading;
+using CesiumLoader.SDK.Engine;
+using CesiumLoader.SDK.Gameplay;
+using Core.Unit;
+using GameLogic;
+using party.model;
+using party.protocol;
+using UnityEngine;
+using MonsterPathPredictor.Core;
+
+namespace MonsterPathPredictor.Runtime
+{
+    internal sealed partial class MonsterStateTracker
+    {
+        public bool HasPendingMapLayoutTransition => _pendingMapLayoutTransition;
+        public int CurrentMapTransitionVersion => Volatile.Read(ref _mapIndexTransitionVersion);
+
+        public bool IsLandManagerInstanceReplaced(LandManager manager)
+        {
+            if (manager == null) return false;
+            if (_lastCapturedLandManager != null && !ReferenceEquals(_lastCapturedLandManager, manager))
+            {
+                return true;
+            }
+            if (_lastCapturedNodeDict != null && manager.NodeDict != null && !ReferenceEquals(_lastCapturedNodeDict, manager.NodeDict))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        public bool IsAwaitingMapLayoutReplacement(LandManager manager)
+        {
+            if (!_pendingMapLayoutTransition) return false;
+            return !IsLandManagerInstanceReplaced(manager);
+        }
+
+        public bool ShouldForceTopologyReplaced(LandManager manager, int capturedTransitionVersion = -1)
+        {
+            _ = capturedTransitionVersion;
+            // Require POSITIVE replacement evidence (replaced LandManager or NodeDict instance) rather than
+            // blindly forcing topology replacement on the still-live old board after a timeout!
+            return IsLandManagerInstanceReplaced(manager);
+        }
+
+        public void MarkMapLayoutCaptured(LandManager manager, int capturedTransitionVersion = -1, bool boardReplaced = false)
+        {
+            _lastCapturedLandManager = manager;
+            _lastCapturedNodeDict = manager != null ? manager.NodeDict : null;
+            // Only acknowledge a pending 1086 transition on POSITIVE replacement evidence (initial capture,
+            // topology change, or replaced LandManager/NodeDict instance) — never clearing held post-1086
+            // events onto the still-live old board!
+            if (boardReplaced)
+            {
+                int liveMapIdx = TryReadCurrentMapIndex();
+                lock (_eventOrderLock)
+                {
+                    int currentVer = Volatile.Read(ref _mapIndexTransitionVersion);
+                    int ackVer = capturedTransitionVersion >= 0 ? capturedTransitionVersion : currentVer;
+                    bool coversLatestTransition = currentVer <= ackVer;
+
+                    if (_pendingMapTransitionTargetByVersion.TryGetValue(ackVer, out int ackedTargetIdx) && ackedTargetIdx >= 0)
+                    {
+                        _capturedMapIndex = ackedTargetIdx;
+                    }
+                    else if (coversLatestTransition && _pendingTargetMapIndex >= 0)
+                    {
+                        _capturedMapIndex = _pendingTargetMapIndex;
+                    }
+                    else if (_capturedMapIndex < 0)
+                    {
+                        if (_advertisedMapIndex >= 0)
+                            _capturedMapIndex = _advertisedMapIndex;
+                        else if (liveMapIdx >= 0)
+                            _capturedMapIndex = liveMapIdx;
+                    }
+
+                    if (_pendingMapTransitionTargetByVersion.Count > 0)
+                    {
+                        List<int> staleVersions = null;
+                        foreach (int v in _pendingMapTransitionTargetByVersion.Keys)
+                        {
+                            if (v <= ackVer)
+                            {
+                                if (staleVersions == null) staleVersions = new List<int>(4);
+                                staleVersions.Add(v);
+                            }
+                        }
+                        if (staleVersions != null)
+                        {
+                            for (int i = 0; i < staleVersions.Count; i++)
+                                _pendingMapTransitionTargetByVersion.Remove(staleVersions[i]);
+                        }
+                    }
+
+                    if (ackVer > _ackedMapIndexTransitionVersion)
+                    {
+                        _prevAckedTransitionVersion = _ackedMapIndexTransitionVersion;
+                        _ackedMapIndexTransitionVersion = ackVer;
+                    }
+                    if (coversLatestTransition)
+                    {
+                        _pendingTargetMapIndex = -1;
+                        _pendingMapLayoutTransition = false;
+                    }
+                }
+            }
+        }
+
+        public void AcknowledgeBoardValidatedUpTo(BoardGraph completeBoard, long placeSeq, int capturedTransitionVersion = -1)
+        {
+            if (completeBoard == null) return;
+            int ackVer = capturedTransitionVersion >= 0 ? capturedTransitionVersion : _ackedMapIndexTransitionVersion;
+            int curLayoutGen = Volatile.Read(ref _layoutGeneration);
+            // Flush held transition records ONLY when this exact transition version was positively acknowledged
+            // and no newer 1086 transition is pending!
+            if (!_pendingMapLayoutTransition && ackVer == _ackedMapIndexTransitionVersion &&
+                (_heldTransitionPlaces.Count > 0 || _heldTransitionRelocations.Count > 0))
+            {
+                if (_heldTransitionPlaces.Count > 0)
+                {
+                    var remainingPlaces = new List<SkillDisplacementRecord>(_heldTransitionPlaces.Count);
+                    for (int i = 0; i < _heldTransitionPlaces.Count; i++)
+                    {
+                        var hp = _heldTransitionPlaces[i];
+                        if (hp.MapTransitionVersion > ackVer)
+                        {
+                            remainingPlaces.Add(hp);
+                            continue;
+                        }
+                        if (hp.MapTransitionVersion == ackVer && hp.MapTransitionVersion > _prevAckedTransitionVersion &&
+                            IsPlaceCompatibleWithBoard(hp, completeBoard))
+                        {
+                            hp.LayoutGeneration = curLayoutGen;
+                            InsertPendingPlaceOrdered(hp);
+                        }
+                    }
+                    _heldTransitionPlaces.Clear();
+                    _heldTransitionPlaces.AddRange(remainingPlaces);
+                }
+                if (_heldTransitionRelocations.Count > 0)
+                {
+                    var remainingRelocs = new List<UnitRelocationEvent>(_heldTransitionRelocations.Count);
+                    lock (_eventOrderLock)
+                    {
+                        for (int i = 0; i < _heldTransitionRelocations.Count; i++)
+                        {
+                            var hr = _heldTransitionRelocations[i];
+                            if (hr.MapTransitionVersion > ackVer)
+                            {
+                                remainingRelocs.Add(hr);
+                                continue;
+                            }
+                            if (hr.MapTransitionVersion == ackVer && hr.MapTransitionVersion > _prevAckedTransitionVersion &&
+                                IsRelocationCompatibleWithBoard(hr, completeBoard))
+                            {
+                                hr.LayoutGeneration = curLayoutGen;
+                                hr.NeedsLayoutValidation = true;
+                                if (_relocationQueue.Count >= MaxQueuedEvents) _relocationQueue.Dequeue();
+                                _relocationQueue.Enqueue(hr);
+                            }
+                        }
+                    }
+                    _heldTransitionRelocations.Clear();
+                    _heldTransitionRelocations.AddRange(remainingRelocs);
+                }
+            }
+            DrainPlaceQueue();
+            int curBoardRev = Interlocked.Increment(ref _boardScanRevision);
+            lock (_placeQueueLock)
+            {
+                _lastValidatedBoard = completeBoard;
+                if (placeSeq > _validatedPlaceSeq) _validatedPlaceSeq = placeSeq;
+            }
+
+            foreach (var list in _pendingPlaceByMonster.Values)
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var rec = list[i];
+                    if (rec.LayoutGeneration != curLayoutGen || rec.PlaceSeq > placeSeq) continue;
+                    rec.LastCheckedBoardRevision = curBoardRev;
+                    bool compatible = IsPlaceCompatibleWithBoard(rec, completeBoard);
+                    if (compatible)
+                    {
+                        rec.ValidatedForCurrentLayout = true;
+                        rec.ObservedIncompatibleWithPreviousBoard = false;
+                    }
+                    else
+                    {
+                        rec.ValidatedForCurrentLayout = false;
+                        rec.ObservedIncompatibleWithPreviousBoard = true;
+                    }
+                }
+            }
+        }
+
+        private static bool AreNodeAndFacingCompatibleWithBoard(int landId, int backLandId, int[] frontNodeIds, BoardGraph board)
+        {
+            if (board == null || !board.Contains(landId)) return false;
+            // BackLandId may be non-adjacent (e.g. after teleport/displacement), so verify node membership only.
+            if (backLandId >= 0 && !board.Contains(backLandId)) return false;
+            // Supplied FrontNodeIds represent outgoing exits from landId: verify outgoing adjacency.
+            if (frontNodeIds != null && frontNodeIds.Length > 0)
+            {
+                for (int i = 0; i < frontNodeIds.Length; i++)
+                {
+                    int fid = frontNodeIds[i];
+                    if (fid >= 0 && !board.IsValidNeighbor(landId, fid)) return false;
+                }
+            }
+            return true;
+        }
+
+        private static bool IsRelocationCompatibleWithBoard(UnitRelocationEvent rel, BoardGraph board)
+        {
+            return AreNodeAndFacingCompatibleWithBoard(rel.LandId, rel.BackLandId, rel.FrontNodeIds, board);
+        }
+
+        private static bool IsPlaceCompatibleWithBoard(SkillDisplacementRecord rec, BoardGraph board)
+        {
+            return rec != null && AreNodeAndFacingCompatibleWithBoard(rec.NewLandId, rec.BackLandId, rec.FrontNodeIds, board);
+        }
+
+        private static bool IsPursuitCompatibleWithBoard(PendingPursuitRecord p, BoardGraph board)
+        {
+            return p != null && AreNodeAndFacingCompatibleWithBoard(p.LandId, p.BackLandId, p.FrontNodeIds, board);
+        }
+
+        private bool TryMigratePlaceAcrossLayoutChange(
+            SkillDisplacementRecord rec,
+            BoardGraph oldBoard,
+            BoardGraph newBoard,
+            long oldValidatedSeq,
+            int newLayoutGen,
+            long newBoardScanMaxSeq)
+        {
+            if (rec == null || newBoard == null) return false;
+            if (!IsPlaceCompatibleWithBoard(rec, newBoard)) return false;
+            _ = oldValidatedSeq;
+
+            // Positive new-layout evidence ONLY: previously observed incompatible with oldBoard,
+            // directly incompatible with oldBoard, OR received DURING this specific non-canceled pending 1086
+            // transition bound to ONE (sourceLayoutGen -> targetLayoutGen) pair! Consume eligibility on adoption
+            // so the same Place can NEVER migrate twice across a subsequent topology-only change!
+            bool isCanceledVer = rec.DuringPendingTransition && IsCanceledMapTransitionVersion(rec.MapTransitionVersion);
+            if (isCanceledVer) return false;
+            bool receivedDuringThisTransition = rec.DuringPendingTransition &&
+                                                _ackedTransitionSourceLayoutGen >= 0 &&
+                                                rec.LayoutGeneration == _ackedTransitionSourceLayoutGen &&
+                                                _ackedTransitionTargetLayoutGen == newLayoutGen &&
+                                                rec.MapTransitionVersion > _prevAckedTransitionVersion &&
+                                                rec.MapTransitionVersion == _ackedMapIndexTransitionVersion;
+            bool positiveNewLayoutEvidence =
+                rec.ObservedIncompatibleWithPreviousBoard ||
+                (oldBoard != null && !IsPlaceCompatibleWithBoard(rec, oldBoard)) ||
+                receivedDuringThisTransition;
+
+            if (positiveNewLayoutEvidence)
+            {
+                rec.LayoutGeneration = newLayoutGen;
+                rec.DuringPendingTransition = false;
+                rec.ObservedIncompatibleWithPreviousBoard = false;
+                rec.LastCheckedBoardRevision = Volatile.Read(ref _boardScanRevision);
+                rec.ValidatedForCurrentLayout = newBoardScanMaxSeq > 0 && rec.PlaceSeq <= newBoardScanMaxSeq;
+                return true;
+            }
+
+            // Otherwise the record's tile IDs & facing exits existed on oldBoard: quarantine ambiguous overlapping IDs.
+            return false;
+        }
+
+
+
+        /// <summary>
+        /// Clears old-layout turn-start anchor and tile-scoped memory when the board topology switches mid-match,
+        /// migrating ONLY records with positive new-layout evidence and quarantining old/ambiguous overlapping IDs.
+        /// </summary>
+        public void NotifyBoardTopologyChanged(BoardGraph newBoard = null, long newBoardScanMaxSeq = 0, int capturedTransitionVersion = -1)
+        {
+            int targetTransVer = capturedTransitionVersion >= 0 ? capturedTransitionVersion : _ackedMapIndexTransitionVersion;
+            BoardGraph oldBoard;
+            long oldValidatedSeq;
+            int prevLayoutGen;
+            int newLayoutGen;
+            lock (_placeQueueLock)
+            {
+                oldBoard = _lastValidatedBoard;
+                oldValidatedSeq = _validatedPlaceSeq;
+                _lastOldLayoutValidatedSeq = oldValidatedSeq;
+                _previousBoardBeforeTopologyChange = oldBoard;
+                _lastValidatedBoard = newBoard;
+                if (newBoard != null && newBoardScanMaxSeq > _validatedPlaceSeq)
+                {
+                    _validatedPlaceSeq = newBoardScanMaxSeq;
+                }
+                prevLayoutGen = Volatile.Read(ref _layoutGeneration);
+                newLayoutGen = Interlocked.Increment(ref _layoutGeneration);
+            }
+
+            _activeActorStartLandId = -1;
+            _activeActorStartFromVisual = false;
+            _activeActorLastSeenLandId = -1;
+            _activeActorLastSeenFromVisual = false;
+            _turnStartLayoutInvalidated = true;
+            _recentSkills.Clear();
+            _recentExactDisplacements.Clear();
+
+            // Snapshot pre-layout hero protocol tiles and drop old-layout pending relocations & walk timers so
+            // overlapping tile IDs or old walk timestamps can NEVER validate or classify the replacement board!
+            _preLayoutHeroProtoNodeId.Clear();
+            foreach (var kv in _lastHeroProtoNodeId) _preLayoutHeroProtoNodeId[kv.Key] = kv.Value;
+            _heroConfirmedOnCurrentLayout.Clear();
+            _heroVisualConfirmedOnCurrentLayout.Clear();
+            // Bind each acknowledged, non-canceled 1086 transition strictly ONCE to ONE (sourceGen -> targetGen) pair
+            // so a subsequent topology-only B -> C change can NEVER rebind the old version or migrate a Place twice!
+            bool canBindMigrationPair = newBoard != null &&
+                                        targetTransVer > _prevAckedTransitionVersion &&
+                                        targetTransVer == _ackedMapIndexTransitionVersion &&
+                                        targetTransVer != _consumedMigrationTransitionVersion &&
+                                        !IsCanceledMapTransitionVersion(targetTransVer);
+            if (canBindMigrationPair)
+            {
+                _consumedMigrationTransitionVersion = targetTransVer;
+                _ackedTransitionSourceLayoutGen = prevLayoutGen;
+                _ackedTransitionTargetLayoutGen = newLayoutGen;
+            }
+            else
+            {
+                _ackedTransitionSourceLayoutGen = -1;
+                _ackedTransitionTargetLayoutGen = -1;
+            }
+            _lastHeroVisualLandForArrival.Clear();
+            _pendingLogicalRelocByUnit.Clear();
+            _observedWalkSinceSnapshotIds.Clear();
+            _lastWalkSeqByUnit.Clear();
+            _lastWalkEventSecByUnit.Clear();
+            _skillMoveBundles.Clear();
+            foreach (var hc in _confirmedHeroFields.Values)
+            {
+                hc.LandId = -1;
+            }
+            _pendingPursuitByMonster.Clear();
+            _latestLogicalLandByUnit.Clear();
+            _awaitingPostLayoutHeroConfirmation = newBoard != null;
+            Interlocked.Increment(ref _boardScanRevision);
+
+            // Validate and re-enqueue ONLY held transition-period relocations matching this exact captured transition
+            // version in FIFO order (discarding older intermediate-map records and keeping newer transitions held!).
+            if (_heldTransitionRelocations.Count > 0)
+            {
+                if (newBoard == null)
+                {
+                    _heldTransitionRelocations.Clear();
+                }
+                else
+                {
+                    var keepRelocs = new List<UnitRelocationEvent>(_heldTransitionRelocations.Count);
+                    lock (_eventOrderLock)
+                    {
+                        for (int i = 0; i < _heldTransitionRelocations.Count; i++)
+                        {
+                            var hr = _heldTransitionRelocations[i];
+                            if (hr.MapTransitionVersion > targetTransVer)
+                            {
+                                keepRelocs.Add(hr);
+                                continue;
+                            }
+                            if (hr.MapTransitionVersion == targetTransVer && IsRelocationCompatibleWithBoard(hr, newBoard))
+                            {
+                                hr.LayoutGeneration = newLayoutGen;
+                                hr.NeedsLayoutValidation = true;
+                                if (_relocationQueue.Count >= MaxQueuedEvents) _relocationQueue.Dequeue();
+                                _relocationQueue.Enqueue(hr);
+                            }
+                        }
+                    }
+                    _heldTransitionRelocations.Clear();
+                    _heldTransitionRelocations.AddRange(keepRelocs);
+                }
+            }
+            if (_heldTransitionPlaces.Count > 0)
+            {
+                if (newBoard == null)
+                {
+                    _heldTransitionPlaces.Clear();
+                }
+                else
+                {
+                    var keepPlaces = new List<SkillDisplacementRecord>(_heldTransitionPlaces.Count);
+                    for (int i = 0; i < _heldTransitionPlaces.Count; i++)
+                    {
+                        var hp = _heldTransitionPlaces[i];
+                        if (hp.MapTransitionVersion > targetTransVer)
+                        {
+                            keepPlaces.Add(hp);
+                            continue;
+                        }
+                        if (hp.MapTransitionVersion == targetTransVer &&
+                            TryMigratePlaceAcrossLayoutChange(hp, oldBoard, newBoard, oldValidatedSeq, newLayoutGen, newBoardScanMaxSeq))
+                        {
+                            InsertPendingPlaceOrdered(hp);
+                        }
+                    }
+                    _heldTransitionPlaces.Clear();
+                    _heldTransitionPlaces.AddRange(keepPlaces);
+                }
+            }
+
+            DrainPlaceQueue();
+            if (newBoard == null)
+            {
+                _pendingPlaceByMonster.Clear();
+            }
+            else
+            {
+                List<long> emptyKeys = null;
+                foreach (var kv in _pendingPlaceByMonster)
+                {
+                    var list = kv.Value;
+                    for (int i = list.Count - 1; i >= 0; i--)
+                    {
+                        var rec = list[i];
+                        if (rec.LayoutGeneration == newLayoutGen)
+                        {
+                            // Already produced under newLayoutGen (or migrated on drain): validate compatibility.
+                            if (IsPlaceCompatibleWithBoard(rec, newBoard))
+                            {
+                                if (newBoardScanMaxSeq > 0 && rec.PlaceSeq <= newBoardScanMaxSeq)
+                                    rec.ValidatedForCurrentLayout = true;
+                            }
+                            else
+                            {
+                                rec.ObservedIncompatibleWithPreviousBoard = true;
+                                rec.ValidatedForCurrentLayout = false;
+                            }
+                        }
+                        else if (!TryMigratePlaceAcrossLayoutChange(rec, oldBoard, newBoard, oldValidatedSeq, newLayoutGen, newBoardScanMaxSeq))
+                        {
+                            list.RemoveAt(i);
+                        }
+                    }
+                    if (list.Count == 0)
+                    {
+                        if (emptyKeys == null) emptyKeys = new List<long>();
+                        emptyKeys.Add(kv.Key);
+                    }
+                }
+                if (emptyKeys != null)
+                {
+                    for (int i = 0; i < emptyKeys.Count; i++) _pendingPlaceByMonster.Remove(emptyKeys[i]);
+                }
+            }
+
+            foreach (var mem in _memories.Values)
+            {
+                mem.LastLandId = -1;
+                mem.LastVisualLandId = -1;
+                mem.LastFromLandId = -1;
+                mem.LastAppliedFacingEventSeq = 0;
+                mem.ArrivedByNormalWalk = false;
+                mem.AwaitingFreshSnapshotBaseline = false;
+                mem.JustSpawnedOnFork = false;
+                mem.JustFoughtOnFork = false;
+                mem.CombatForkLandId = -1;
+                mem.SkillMoveKind = SkillMoveKind.None;
+                mem.SkillMoveFromHeuristic = false;
+                mem.HeuristicSkillCast = null;
+                mem.HeuristicClaims.Clear();
+                mem.UnmatchedOffTurnMoveSeq = -1;
+                mem.UnmatchedOffTurnFromLandId = -1;
+                mem.UnmatchedOffTurnToLandId = -1;
+                mem.SkillMoveLandId = -1;
+                mem.SkillMovePushDirId = -1;
+                mem.SkillMovePushFromId = -1;
+                mem.ExplicitFrontNodeIds = null;
+                mem.ExplicitFrontLandId = -1;
+                mem.ExplicitFrontFromLandId = -1;
+                mem.ExplicitFrontFromUpdateLand = false;
+                mem.HasPendingExpectedFrom = false;
+                mem.PendingExpectedCoversAll = false;
+                mem.PendingExpectedVisualFromLandId = -1;
+                mem.FacingOccurrenceEpoch++;
+                mem.ArrowLoad.Reset();
+            }
+            _syncDirtyTracker.Clear();
+        }
+
+
+
+        public BoardGraph CaptureBoard(LandManager manager, out bool isComplete)
+        {
+            var nodes = new List<LandNodeSnapshot>();
+            isComplete = false;
+            if (manager == null || manager.NodeDict == null || manager.NodeDict.Count == 0)
+                return new BoardGraph(nodes);
+
+            bool complete = true;
+            var presentNodeIds = new HashSet<int>();
+            var activeNodeIds = new HashSet<int>();
+            var liveLandObjs = new Dictionary<int, object>(manager.NodeDict.Count);
+            foreach (var pair in manager.NodeDict)
+            {
+                var land = pair.Value;
+                if (!UnityObject.IsAlive(land))
+                {
+                    complete = false;
+                    continue;
+                }
+
+                bool disabled;
+                try
+                {
+                    disabled = land.Disable;
+                }
+                catch
+                {
+                    complete = false;
+                    continue;
+                }
+
+                Vector3 pos = Vector3.zero;
+                try { pos = TransformService.GetPosition(UnityObject.GetTransform(land)); }
+                catch
+                {
+                    if (!disabled)
+                    {
+                        complete = false;
+                        continue;
+                    }
+                }
+
+                if (disabled)
+                {
+                    // Disabled placeholder tiles do not require neighbor metadata; record membership only.
+                    presentNodeIds.Add(pair.Key);
+                    nodes.Add(new LandNodeSnapshot(pair.Key, Array.Empty<int>(), true, pos.x, pos.y, pos.z));
+                    continue;
+                }
+
+                int[] neighborIds;
+                try
+                {
+                    var nodeInfo = land.GetNodeInfo();
+                    if (nodeInfo == null || nodeInfo.neighborLandIds == null)
+                    {
+                        complete = false;
+                        continue;
+                    }
+                    var raw = nodeInfo.neighborLandIds;
+                    neighborIds = new int[raw.Count];
+                    for (int i = 0; i < raw.Count; i++) neighborIds[i] = raw[i];
+                }
+                catch
+                {
+                    complete = false;
+                    continue;
+                }
+
+                presentNodeIds.Add(pair.Key);
+                activeNodeIds.Add(pair.Key);
+                liveLandObjs[pair.Key] = land;
+                nodes.Add(new LandNodeSnapshot(pair.Key, neighborIds, false, pos.x, pos.y, pos.z));
+            }
+
+            // Validate active-graph closure and reject degenerate graphs with no active-to-active edges:
+            // require every active node's non-sentinel neighbor (>= 0) to exist in presentNodeIds,
+            // and count ONLY distinct active-to-active edges toward activeEdgeCount.
+            int activeEdgeCount = 0;
+            if (complete && activeNodeIds.Count >= 2)
+            {
+                for (int i = 0; i < nodes.Count; i++)
+                {
+                    var node = nodes[i];
+                    if (node.Disabled) continue;
+                    var nbs = node.NeighborIds;
+                    for (int j = 0; j < nbs.Length; j++)
+                    {
+                        int nid = nbs[j];
+                        if (nid >= 0)
+                        {
+                            if (!presentNodeIds.Contains(nid))
+                            {
+                                complete = false;
+                                break;
+                            }
+                            if (nid != node.Id && activeNodeIds.Contains(nid)) activeEdgeCount++;
+                        }
+                    }
+                    if (!complete) break;
+                }
+            }
+
+            isComplete = complete && activeNodeIds.Count >= 2 && activeEdgeCount > 0;
+            if (isComplete)
+            {
+                _currentLayoutLandById.Clear();
+                foreach (var kv in liveLandObjs) _currentLayoutLandById[kv.Key] = kv.Value;
+            }
+            return new BoardGraph(nodes);
+        }
+
+
+
+        private bool IsCanceledMapTransitionVersion(int version)
+        {
+            lock (_eventOrderLock)
+            {
+                return _canceledMapTransitionVersions.Contains(version);
+            }
+        }
+
+    }
+}

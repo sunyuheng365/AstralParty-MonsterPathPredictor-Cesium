@@ -332,6 +332,7 @@ namespace MonsterPathPredictor.Core
                 if (segEnd < segStart) return;
                 var latestByUnit = new Dictionary<long, SequencedPresenceEvent>();
                 var closedSeq = new Dictionary<long, long>();
+                Dictionary<long, HashSet<long>> retiredSpawnHashes = null;
                 for (int i = segStart; i <= segEnd; i++)
                 {
                     var ev = seg[i];
@@ -345,25 +346,60 @@ namespace MonsterPathPredictor.Core
                         }
                     }
 
-                    if (ev.Kind == PresenceEventKind.Spawn &&
-                        latestByUnit.TryGetValue(ev.UnitId, out var prevEv) &&
-                        prevEv.Kind == PresenceEventKind.Spawn)
+                    if (ev.Kind == PresenceEventKind.Disappear)
                     {
-                        bool isDuplicateDelivery = !ev.ClosesPriorIncarnation &&
-                                                   ev.SpawnPayloadHash != 0 &&
-                                                   prevEv.SpawnPayloadHash == ev.SpawnPayloadHash;
-                        if (isDuplicateDelivery)
+                        if (latestByUnit.TryGetValue(ev.UnitId, out var prevDispEv) &&
+                            prevDispEv.Kind == PresenceEventKind.Spawn &&
+                            prevDispEv.SpawnPayloadHash != 0)
                         {
-                            // Preserve the ORIGINAL opening sequence so valid buffs between the first delivery
-                            // and the duplicate redelivery are NEVER shifted behind a later opening sequence!
+                            if (retiredSpawnHashes == null) retiredSpawnHashes = new Dictionary<long, HashSet<long>>();
+                            if (!retiredSpawnHashes.TryGetValue(ev.UnitId, out var set))
+                            {
+                                set = new HashSet<long>();
+                                retiredSpawnHashes[ev.UnitId] = set;
+                            }
+                            set.Add(prevDispEv.SpawnPayloadHash);
+                        }
+                    }
+                    else if (ev.Kind == PresenceEventKind.Spawn)
+                    {
+                        if (ev.SpawnPayloadHash != 0 &&
+                            retiredSpawnHashes != null &&
+                            retiredSpawnHashes.TryGetValue(ev.UnitId, out var rSet) &&
+                            rSet.Contains(ev.SpawnPayloadHash))
+                        {
+                            // Replay of an incarnation already closed/superseded earlier in this segment.
                             continue;
                         }
-                        // Distinct replacement Spawn B after Spawn A without an intervening Disappear:
-                        // attach a prior-incarnation closure watermark at B.Sequence - 1 so A's buffs are rejected!
-                        long synthClose = Math.Max(prevEv.Sequence, ev.Sequence - 1);
-                        if (!closedSeq.TryGetValue(ev.UnitId, out long prevClose) || synthClose > prevClose)
+                        if (latestByUnit.TryGetValue(ev.UnitId, out var prevEv) &&
+                            prevEv.Kind == PresenceEventKind.Spawn)
                         {
-                            closedSeq[ev.UnitId] = synthClose;
+                            bool isDuplicateDelivery = !ev.ClosesPriorIncarnation &&
+                                                       ev.SpawnPayloadHash != 0 &&
+                                                       prevEv.SpawnPayloadHash == ev.SpawnPayloadHash;
+                            if (isDuplicateDelivery)
+                            {
+                                // Preserve the ORIGINAL opening sequence so valid buffs between the first delivery
+                                // and the duplicate redelivery are NEVER shifted behind a later opening sequence!
+                                continue;
+                            }
+                            if (prevEv.SpawnPayloadHash != 0)
+                            {
+                                if (retiredSpawnHashes == null) retiredSpawnHashes = new Dictionary<long, HashSet<long>>();
+                                if (!retiredSpawnHashes.TryGetValue(ev.UnitId, out var set))
+                                {
+                                    set = new HashSet<long>();
+                                    retiredSpawnHashes[ev.UnitId] = set;
+                                }
+                                set.Add(prevEv.SpawnPayloadHash);
+                            }
+                            // Distinct replacement Spawn B after Spawn A without an intervening Disappear:
+                            // attach a prior-incarnation closure watermark at B.Sequence - 1 so A's buffs are rejected!
+                            long synthClose = Math.Max(prevEv.Sequence, ev.Sequence - 1);
+                            if (!closedSeq.TryGetValue(ev.UnitId, out long prevClose) || synthClose > prevClose)
+                            {
+                                closedSeq[ev.UnitId] = synthClose;
+                            }
                         }
                     }
 

@@ -1,0 +1,1215 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Reflection;
+using System.Threading;
+using CesiumLoader.SDK.Engine;
+using CesiumLoader.SDK.Gameplay;
+using Core.Unit;
+using GameLogic;
+using party.model;
+using party.protocol;
+using UnityEngine;
+using MonsterPathPredictor.Core;
+
+namespace MonsterPathPredictor.Runtime
+{
+    internal sealed partial class MonsterStateTracker
+    {
+
+        private void OnThrowDiceNotify(ThrowDiceS2C msg)
+        {
+            if (!_acceptEvents || msg == null || msg.PlayerId <= 0) return;
+            TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
+            int matchGen = Volatile.Read(ref _matchGeneration);
+            // Publish DiceSeq and enqueue atomically for real 5022 ThrowDiceS2C movement rolls!
+            lock (_diceQueueLock)
+            {
+                int diceSeq = ++_totalDiceSeq;
+                if (_diceQueue.Count >= MaxQueuedEvents) _diceQueue.Dequeue();
+                _diceQueue.Enqueue(new DiceRollRecord
+                {
+                    OwnerId = msg.PlayerId,
+                    MatchRoomId = matchRoomId,
+                    MatchStartTime = matchStartTime,
+                    MatchGeneration = matchGen,
+                    DiceSeq = diceSeq
+                });
+            }
+        }
+
+        private void EnqueueProtocolTurnLocked(ProtocolTurnEvent ev)
+        {
+            if (ev.Seq <= 0) ev.Seq = ++_nextEventSeq;
+            if (_protocolTurnQueue.Count >= MaxQueuedEvents) _protocolTurnQueue.Dequeue();
+            _protocolTurnQueue.Enqueue(ev);
+        }
+
+        private void OnActionStartNotify(ActionStartNotifyS2C msg)
+        {
+            if (!_acceptEvents || msg == null || msg.PlayerId <= 0) return;
+            TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
+            int matchGen = Volatile.Read(ref _matchGeneration);
+            lock (_eventOrderLock)
+            {
+                EnqueueProtocolTurnLocked(new ProtocolTurnEvent
+                {
+                    Kind = 1,
+                    ActorId = msg.PlayerId,
+                    Round = -1,
+                    MatchRoomId = matchRoomId,
+                    MatchStartTime = matchStartTime,
+                    MatchGeneration = matchGen
+                });
+            }
+        }
+
+        private void OnRoundStartNotify(RoundStartS2C msg)
+        {
+            if (!_acceptEvents || msg == null || msg.Round < 0) return;
+            TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
+            int matchGen = Volatile.Read(ref _matchGeneration);
+            lock (_eventOrderLock)
+            {
+                EnqueueProtocolTurnLocked(new ProtocolTurnEvent
+                {
+                    Kind = 2,
+                    ActorId = 0,
+                    Round = msg.Round,
+                    MatchRoomId = matchRoomId,
+                    MatchStartTime = matchStartTime,
+                    MatchGeneration = matchGen
+                });
+            }
+        }
+
+        private void OnGameRoundChangedNotify(GameRoundChangeS2C msg)
+        {
+            if (!_acceptEvents || msg == null || msg.Round < 0) return;
+            TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
+            int matchGen = Volatile.Read(ref _matchGeneration);
+            lock (_eventOrderLock)
+            {
+                EnqueueProtocolTurnLocked(new ProtocolTurnEvent
+                {
+                    Kind = 2,
+                    ActorId = 0,
+                    Round = msg.Round,
+                    MatchRoomId = matchRoomId,
+                    MatchStartTime = matchStartTime,
+                    MatchGeneration = matchGen
+                });
+            }
+        }
+
+        private static long ComputeSpawnPayloadHash(
+            int heroId,
+            int nodeId,
+            int backId,
+            int hp,
+            bool hasHp,
+            int maxHp,
+            int monsterIndex,
+            int uniqueNum,
+            int[] frontIds)
+        {
+            unchecked
+            {
+                ulong h = 14695981039346656037UL;
+                h = (h ^ (uint)heroId) * 1099511628211UL;
+                h = (h ^ (uint)(nodeId + 17)) * 1099511628211UL;
+                h = (h ^ (uint)(backId + 31)) * 1099511628211UL;
+                h = (h ^ (uint)(hasHp ? (hp + 7) : -1)) * 1099511628211UL;
+                h = (h ^ (uint)maxHp) * 1099511628211UL;
+                h = (h ^ (uint)(monsterIndex + 41)) * 1099511628211UL;
+                h = (h ^ (uint)(uniqueNum + 67)) * 1099511628211UL;
+                int len = frontIds != null ? frontIds.Length : 0;
+                h = (h ^ (uint)len) * 1099511628211UL;
+                for (int i = 0; i < len; i++)
+                {
+                    h = (h ^ (uint)(frontIds[i] + 53)) * 1099511628211UL;
+                }
+                long signed = (long)h;
+                return signed == 0 ? 1L : signed;
+            }
+        }
+
+        private long EnqueuePresenceEventLocked(
+            PresenceEventKind kind,
+            long unitId,
+            long matchRoomId,
+            long matchStartTime,
+            int matchGen,
+            long overrideSeq = 0,
+            bool fromDeferredEffect = false,
+            int spawnHeroId = 0,
+            int spawnNodeId = -1,
+            int spawnBackId = -1,
+            int spawnHp = 0,
+            bool hasSpawnHp = false,
+            int spawnMaxHp = 0,
+            int spawnMonsterIndex = 0,
+            int spawnUniqueNum = 0,
+            int[] spawnFrontIds = null,
+            int snapshotRound = -1,
+            int snapshotMapIndex = -1,
+            long snapshotBossOrderSeq = 0,
+            double timestampSec = 0.0)
+        {
+            // Caller MUST already hold _eventOrderLock!
+            long pSeq = overrideSeq > 0 ? overrideSeq : ++_nextEventSeq;
+            long payloadHash = kind == PresenceEventKind.Spawn
+                ? ComputeSpawnPayloadHash(spawnHeroId, spawnNodeId, spawnBackId, spawnHp, hasSpawnHp, spawnMaxHp, spawnMonsterIndex, spawnUniqueNum, spawnFrontIds)
+                : 0L;
+            _presenceEventQueue.Add(new QueuedPresenceEvent
+            {
+                Seq = pSeq,
+                Kind = kind,
+                UnitId = unitId,
+                MatchRoomId = matchRoomId,
+                MatchStartTime = matchStartTime,
+                MatchGeneration = matchGen,
+                ClosesPriorIncarnation = kind == PresenceEventKind.Disappear,
+                ClosureSeq = kind == PresenceEventKind.Disappear ? pSeq : 0,
+                FromDeferredEffect = fromDeferredEffect,
+                SpawnHeroId = spawnHeroId,
+                SpawnNodeId = spawnNodeId,
+                SpawnBackId = spawnBackId,
+                SpawnHp = spawnHp,
+                HasSpawnHp = hasSpawnHp,
+                SpawnMaxHp = spawnMaxHp,
+                SpawnMonsterIndex = spawnMonsterIndex,
+                SpawnUniqueNum = spawnUniqueNum,
+                SpawnFrontNodeIds = spawnFrontIds,
+                SpawnPayloadHash = payloadHash,
+                SnapshotRound = snapshotRound,
+                SnapshotMapIndex = snapshotMapIndex,
+                SnapshotBossOrderSeq = snapshotBossOrderSeq,
+                TimestampSec = timestampSec
+            });
+            if (_presenceEventQueue.Count > _presenceCompactionThreshold)
+            {
+                // Amortized, match-partitioned lossless compaction preserving turn barriers (so compaction
+                // never folds a Disappear past an intervening ActionStart/RoundStart!), distinct spawn
+                // boundaries, real spawn HP/MonsterIndex/UniqueNum metadata, and stamped snapshot boundaries!
+                List<long> turnBarriers = null;
+                if (_protocolTurnQueue.Count > 0)
+                {
+                    turnBarriers = new List<long>(_protocolTurnQueue.Count);
+                    foreach (var tev in _protocolTurnQueue)
+                    {
+                        if (tev.Seq > 0) turnBarriers.Add(tev.Seq);
+                    }
+                }
+                var seqEvents = new List<SequencedPresenceEvent>(_presenceEventQueue.Count);
+                var metaByKey = new Dictionary<(long Seq, long UnitId), QueuedPresenceEvent>(_presenceEventQueue.Count);
+                for (int i = 0; i < _presenceEventQueue.Count; i++)
+                {
+                    var ev = _presenceEventQueue[i];
+                    metaByKey[(ev.Seq, ev.UnitId)] = ev;
+                    seqEvents.Add(new SequencedPresenceEvent(
+                        ev.Seq,
+                        ev.Kind,
+                        ev.UnitId,
+                        ev.MatchRoomId,
+                        ev.MatchStartTime,
+                        ev.MatchGeneration,
+                        ev.ClosesPriorIncarnation,
+                        ev.ClosureSeq,
+                        ev.SpawnPayloadHash));
+                }
+                var compacted = UnitPresenceLedger.CompactSequencedEvents(seqEvents, turnBarriers);
+                _presenceEventQueue.Clear();
+                for (int i = 0; i < compacted.Count; i++)
+                {
+                    var c = compacted[i];
+                    metaByKey.TryGetValue((c.Sequence, c.UnitId), out var meta);
+                    meta.Seq = c.Sequence;
+                    meta.Kind = c.Kind;
+                    meta.UnitId = c.UnitId;
+                    meta.MatchRoomId = c.MatchRoomId;
+                    meta.MatchStartTime = c.MatchStartTime;
+                    meta.MatchGeneration = c.MatchGeneration;
+                    meta.ClosesPriorIncarnation = c.ClosesPriorIncarnation;
+                    meta.ClosureSeq = c.ClosureSeq;
+                    meta.SpawnPayloadHash = c.SpawnPayloadHash;
+                    _presenceEventQueue.Add(meta);
+                }
+                _presenceCompactionThreshold = Math.Max(MaxQueuedEvents, _presenceEventQueue.Count * 2);
+            }
+            return pSeq;
+        }
+
+        private void OnFullRoomSnapshotNotify(party.model.Room room)
+        {
+            if (!_acceptEvents || room == null) return;
+            long matchRoomId = room.Id;
+            long matchStartTime = room.StartTime;
+            if (matchRoomId == 0 && matchStartTime == 0)
+            {
+                TryStampCurrentMatch(out matchRoomId, out matchStartTime);
+            }
+            int matchGen = Volatile.Read(ref _matchGeneration);
+            int snapshotRound = room.Round >= 0 ? room.Round : TryReadCurrentRound();
+            // Capture receipt-order domain for snapshot boss assignments alongside OnFightResolved/OnBattleUpdate!
+            // Carry room.MapIndex inside the match-stamped snapshot record so an incoming other-room packet
+            // NEVER overwrites the active room's captured map index before match acceptance!
+            long snapshotBossOrderSeq = Interlocked.Increment(ref _bossOrderSeq);
+            int snapshotMapIndex = room.MapIndex;
+            lock (_eventOrderLock)
+            {
+                EnqueuePresenceEventLocked(
+                    PresenceEventKind.FullSnapshotReset,
+                    0,
+                    matchRoomId,
+                    matchStartTime,
+                    matchGen,
+                    snapshotRound: snapshotRound,
+                    snapshotMapIndex: snapshotMapIndex,
+                    snapshotBossOrderSeq: snapshotBossOrderSeq);
+                EnqueueProtocolTurnLocked(new ProtocolTurnEvent
+                {
+                    Kind = 3,
+                    ActorId = 0,
+                    Round = snapshotRound,
+                    MatchRoomId = matchRoomId,
+                    MatchStartTime = matchStartTime,
+                    MatchGeneration = matchGen
+                });
+            }
+        }
+
+        private void OnGameMove(long playerId, int nodeCount, bool isEnd)
+        {
+            if (!_acceptEvents || playerId <= 0) return;
+            TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
+            int matchGen = Volatile.Read(ref _matchGeneration);
+            int layoutGen = Volatile.Read(ref _layoutGeneration);
+            double recvSec = MonotonicSeconds();
+            lock (_eventOrderLock)
+            {
+                long seq = ++_nextEventSeq;
+                if (_moveWalkQueue.Count >= MaxQueuedEvents) _moveWalkQueue.Dequeue();
+                _moveWalkQueue.Enqueue(new MoveWalkRecord
+                {
+                    Seq = seq,
+                    UnitId = playerId,
+                    IsMoveEnd = isEnd,
+                    MatchRoomId = matchRoomId,
+                    MatchStartTime = matchStartTime,
+                    MatchGeneration = matchGen,
+                    LayoutGeneration = layoutGen,
+                    TimestampSec = recvSec
+                });
+            }
+        }
+
+        private void OnMapIndexChangedNotify(MapIndexChangeS2C msg)
+        {
+            if (!_acceptEvents || msg == null) return;
+            if (_lastCapturedLandManager == null)
+            {
+                // Before initial board capture, record the advertised target index without stranding
+                // a pending transition awaiting a replacement of a non-existent board!
+                lock (_eventOrderLock)
+                {
+                    _pendingTargetMapIndex = msg.NewIndex;
+                }
+                return;
+            }
+            int liveMapIdxBeforeChange = (_capturedMapIndex < 0 && _advertisedMapIndex < 0 && !_pendingMapLayoutTransition)
+                ? TryReadCurrentMapIndex()
+                : -1;
+            lock (_eventOrderLock)
+            {
+                if (_capturedMapIndex < 0 && _advertisedMapIndex < 0 && !_pendingMapLayoutTransition &&
+                    liveMapIdxBeforeChange >= 0 && liveMapIdxBeforeChange != msg.NewIndex)
+                {
+                    // Late-enable fallback: our prefix hook runs before the client updates Room.MapIndex,
+                    // so capture the active map index before entering the pending transition.
+                    _capturedMapIndex = liveMapIdxBeforeChange;
+                }
+                int activeCapturedIdx = _capturedMapIndex >= 0 ? _capturedMapIndex : _advertisedMapIndex;
+                if (activeCapturedIdx >= 0 && msg.NewIndex == activeCapturedIdx)
+                {
+                    // Same-index no-op OR authoritative cancellation of a pending transition back to the captured map:
+                    // cancel ALL unacknowledged pending transition versions (including chained 0 -> 1 -> 2 -> 0)
+                    // and advance version so abandoned destination events can NEVER leak onto the captured board!
+                    if (_pendingMapLayoutTransition)
+                    {
+                        int canceledVer = Volatile.Read(ref _mapIndexTransitionVersion);
+                        _canceledMapTransitionVersions.Add(canceledVer);
+                        foreach (int pendingVer in _pendingMapTransitionTargetByVersion.Keys)
+                        {
+                            _canceledMapTransitionVersions.Add(pendingVer);
+                        }
+                        _pendingMapTransitionTargetByVersion.Clear();
+                        Interlocked.Increment(ref _mapIndexTransitionVersion);
+                        _pendingTargetMapIndex = -1;
+                        _pendingMapLayoutTransition = false;
+                    }
+                    return;
+                }
+                if (_pendingMapLayoutTransition && msg.NewIndex == _pendingTargetMapIndex)
+                {
+                    return;
+                }
+                _pendingTargetMapIndex = msg.NewIndex;
+                int newVer = Interlocked.Increment(ref _mapIndexTransitionVersion);
+                _pendingMapTransitionTargetByVersion[newVer] = msg.NewIndex;
+                _pendingMapLayoutTransition = true;
+            }
+        }
+
+        private void OnMonsterPursuitNotify(MonsterPursuitS2C msg)
+        {
+            if (!_acceptEvents || msg == null || msg.PlayerId <= 0 || msg.NodeId < 0) return;
+            TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
+            int matchGen = Volatile.Read(ref _matchGeneration);
+            int layoutGen = Volatile.Read(ref _layoutGeneration);
+            bool duringTrans = _pendingMapLayoutTransition;
+            int transVer = Volatile.Read(ref _mapIndexTransitionVersion);
+            double recvSec = MonotonicSeconds();
+            int[] frontIds = Array.Empty<int>();
+            try
+            {
+                if (msg.FrontIds != null && msg.FrontIds.Count > 0)
+                {
+                    frontIds = new int[msg.FrontIds.Count];
+                    for (int i = 0; i < msg.FrontIds.Count; i++) frontIds[i] = msg.FrontIds[i];
+                }
+            }
+            catch { }
+            lock (_eventOrderLock)
+            {
+                long seq = ++_nextEventSeq;
+                if (_relocationQueue.Count >= MaxQueuedEvents) _relocationQueue.Dequeue();
+                _relocationQueue.Enqueue(new UnitRelocationEvent
+                {
+                    Seq = seq,
+                    UnitId = msg.PlayerId,
+                    LandId = msg.NodeId,
+                    BackLandId = msg.BackId,
+                    FrontNodeIds = frontIds,
+                    IsPursuit = true,
+                    IsExitPursuit = msg.Exit,
+                    DuringPendingTransition = duringTrans,
+                    TimestampSec = recvSec,
+                    MatchRoomId = matchRoomId,
+                    MatchStartTime = matchStartTime,
+                    MatchGeneration = matchGen,
+                    LayoutGeneration = layoutGen,
+                    MapTransitionVersion = transVer
+                });
+            }
+        }
+
+        private void OnMonsterRefreshNotify(MonsterRefreshS2C msg)
+        {
+            if (!_acceptEvents || msg == null || msg.Monster == null || msg.Monster.Id <= 0) return;
+            TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
+            int matchGen = Volatile.Read(ref _matchGeneration);
+            int layoutGen = Volatile.Read(ref _layoutGeneration);
+            bool duringTrans = _pendingMapLayoutTransition;
+            int transVer = Volatile.Read(ref _mapIndexTransitionVersion);
+            double recvSec = MonotonicSeconds();
+            int heroId = 0;
+            int hp = 0;
+            bool hasHp = false;
+            int maxHp = 0;
+            int monsterIndex = 0;
+            int uniqueNum = 0;
+            int nodeId = -1;
+            int backId = -1;
+            int[] frontIds = Array.Empty<int>();
+            try
+            {
+                var h = msg.Monster.Hero;
+                if (h != null)
+                {
+                    heroId = h.HeroId;
+                    hp = h.Hp;
+                    maxHp = h.MaxHp;
+                    hasHp = hp > 0 || maxHp > 0;
+                    monsterIndex = h.MonsterIndex;
+                    uniqueNum = h.UniqueNum;
+                    nodeId = h.NodeId;
+                    backId = h.BackNodeId;
+                    if (h.FrontNodeIds != null && h.FrontNodeIds.Count > 0)
+                    {
+                        frontIds = new int[h.FrontNodeIds.Count];
+                        for (int i = 0; i < h.FrontNodeIds.Count; i++) frontIds[i] = h.FrontNodeIds[i];
+                    }
+                }
+            }
+            catch { }
+            long spawnBossOrderSeq = Interlocked.Increment(ref _bossOrderSeq);
+            int spawnRound = TryReadCurrentRound();
+            long payloadHash = ComputeSpawnPayloadHash(heroId, nodeId, backId, hp, hasHp, maxHp, monsterIndex, uniqueNum, frontIds);
+            // Reserve and publish Spawn presence + Spawn relocation ATOMICALLY under one _eventOrderLock
+            // acquisition so overlapping 1018 callbacks can NEVER interleave parts of two incarnations!
+            lock (_eventOrderLock)
+            {
+                long spawnPresenceSeq = EnqueuePresenceEventLocked(
+                    PresenceEventKind.Spawn,
+                    msg.Monster.Id,
+                    matchRoomId,
+                    matchStartTime,
+                    matchGen,
+                    spawnHeroId: heroId,
+                    spawnNodeId: nodeId,
+                    spawnBackId: backId,
+                    spawnHp: hp,
+                    hasSpawnHp: hasHp,
+                    spawnMaxHp: maxHp,
+                    spawnMonsterIndex: monsterIndex,
+                    spawnUniqueNum: uniqueNum,
+                    spawnFrontIds: frontIds,
+                    snapshotRound: spawnRound,
+                    snapshotBossOrderSeq: spawnBossOrderSeq,
+                    timestampSec: recvSec);
+                long seq = ++_nextEventSeq;
+                int subIdx = ++_nextRelocSubIndex;
+                if (_relocationQueue.Count >= MaxQueuedEvents) _relocationQueue.Dequeue();
+                _relocationQueue.Enqueue(new UnitRelocationEvent
+                {
+                    Seq = seq,
+                    SubIndex = subIdx,
+                    UnitId = msg.Monster.Id,
+                    LandId = nodeId,
+                    BackLandId = backId,
+                    FrontNodeIds = frontIds,
+                    IsSpawn = true,
+                    SpawnPayloadHash = spawnPresenceSeq,
+                    DuringPendingTransition = duringTrans,
+                    TimestampSec = recvSec,
+                    MatchRoomId = matchRoomId,
+                    MatchStartTime = matchStartTime,
+                    MatchGeneration = matchGen,
+                    LayoutGeneration = layoutGen,
+                    MapTransitionVersion = transVer
+                });
+            }
+        }
+
+        private void ProbeConsumedSkillMoveTilesLocked()
+        {
+            if (_activeSkillMoveWatches.Count == 0) return;
+            IDictionary<long, HeroSkillMoveEffectS2C> moveAttrDict = null;
+            bool moveAttrDictChecked = false;
+            for (int wi = 0; wi < _activeSkillMoveWatches.Count; wi++)
+            {
+                var w = _activeSkillMoveWatches[wi];
+                if (w == null || w.RemainingLandIds.Count == 0 || w.RawMsgRef == null) continue;
+                bool removedFromClientDict = false;
+                if (w.ObservedInstalledInClient)
+                {
+                    if (!moveAttrDictChecked)
+                    {
+                        moveAttrDictChecked = true;
+                        TryReadActionLogicMoveAttrDict(out moveAttrDict);
+                    }
+                    if (moveAttrDict != null &&
+                        (!moveAttrDict.TryGetValue(w.MoverId, out var liveMsg) || !ReferenceEquals(liveMsg, w.RawMsgRef)))
+                    {
+                        removedFromClientDict = true;
+                    }
+                }
+                for (int li = w.RemainingLandIds.Count - 1; li >= 0; li--)
+                {
+                    int landId = w.RemainingLandIds[li];
+                    bool missing = removedFromClientDict;
+                    if (!missing)
+                    {
+                        try
+                        {
+                            var ed = w.RawMsgRef.EffectData;
+                            missing = ed == null || !ed.ContainsKey(landId);
+                        }
+                        catch { missing = false; }
+                    }
+                    if (missing)
+                    {
+                        long consumedSeq = ++_nextEventSeq;
+                        w.ConsumedOrderSeqByLand[landId] = consumedSeq;
+                        w.RemainingLandIds.RemoveAt(li);
+                    }
+                }
+            }
+        }
+
+        private void RemoveSkillMoveWatchesForMover(long moverId)
+        {
+            if (moverId <= 0) return;
+            lock (_eventOrderLock)
+            {
+                for (int i = _activeSkillMoveWatches.Count - 1; i >= 0; i--)
+                {
+                    if (_activeSkillMoveWatches[i].MoverId == moverId)
+                        _activeSkillMoveWatches.RemoveAt(i);
+                }
+            }
+        }
+
+        private void RemoveSkillMoveWatchForBundle(SkillMoveBundle<List<UpdateHeroAttrS2C>> b)
+        {
+            if (b == null) return;
+            lock (_eventOrderLock)
+            {
+                for (int i = _activeSkillMoveWatches.Count - 1; i >= 0; i--)
+                {
+                    var w = _activeSkillMoveWatches[i];
+                    if (w.BundleSeq == b.BundleSeq && w.MoverId == b.MoverId && ReferenceEquals(w.RawMsgRef, b.RawMsgRef))
+                    {
+                        _activeSkillMoveWatches.RemoveAt(i);
+                    }
+                }
+            }
+        }
+
+        private void MarkSkillMoveWatchInstalled(SkillMoveBundle<List<UpdateHeroAttrS2C>> b)
+        {
+            if (b == null) return;
+            lock (_eventOrderLock)
+            {
+                for (int i = 0; i < _activeSkillMoveWatches.Count; i++)
+                {
+                    var w = _activeSkillMoveWatches[i];
+                    if (w.BundleSeq == b.BundleSeq && w.MoverId == b.MoverId && ReferenceEquals(w.RawMsgRef, b.RawMsgRef))
+                    {
+                        w.ObservedInstalledInClient = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        private bool TryTakeWatchConsumedSeq(SkillMoveBundle<List<UpdateHeroAttrS2C>> b, int landId, out long consumedOrderSeq)
+        {
+            consumedOrderSeq = 0;
+            if (b == null) return false;
+            lock (_eventOrderLock)
+            {
+                for (int i = 0; i < _activeSkillMoveWatches.Count; i++)
+                {
+                    var w = _activeSkillMoveWatches[i];
+                    if (w.BundleSeq == b.BundleSeq && w.MoverId == b.MoverId && ReferenceEquals(w.RawMsgRef, b.RawMsgRef))
+                    {
+                        if (w.ConsumedOrderSeqByLand.TryGetValue(landId, out consumedOrderSeq))
+                        {
+                            w.ConsumedOrderSeqByLand.Remove(landId);
+                            w.RemainingLandIds.Remove(landId);
+                            return true;
+                        }
+                        w.RemainingLandIds.Remove(landId);
+                        return false;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private void OnSkillMoveEffectsNotify(HeroSkillMoveEffectS2C msg)
+        {
+            if (!_acceptEvents || msg == null || msg.EffectData == null || msg.EffectData.Count == 0) return;
+            TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
+            int matchGen = Volatile.Read(ref _matchGeneration);
+            int layoutGen = Volatile.Read(ref _layoutGeneration);
+            // Mirror shipped ActionLogic.OnHeroSkillMoveEffectS2CServerCallBack: ANY nonempty EffectData map
+            // (even one whose per-tile effect lists are all empty!) triggers a GLOBAL flush of all existing
+            // movers in _MoveAttrDict before installing the incoming message!
+            var entriesByLand = new List<(int LandId, List<UpdateHeroAttrS2C> Attrs)>(msg.EffectData.Count);
+            foreach (var kv in msg.EffectData)
+            {
+                int triggerTile = kv.Key;
+                var bundle = kv.Value;
+                if (triggerTile < 0 || bundle == null || bundle.Effects == null || bundle.Effects.Count == 0) continue;
+                var list = new List<UpdateHeroAttrS2C>(bundle.Effects.Count);
+                for (int i = 0; i < bundle.Effects.Count; i++)
+                {
+                    if (bundle.Effects[i] != null) list.Add(bundle.Effects[i]);
+                }
+                if (list.Count > 0) entriesByLand.Add((triggerTile, list));
+            }
+
+            lock (_eventOrderLock)
+            {
+                ProbeConsumedSkillMoveTilesLocked();
+                long seq = ++_nextEventSeq;
+                if (msg.PlayerId > 0 && entriesByLand.Count > 0)
+                {
+                    var watch = new ActiveSkillMoveWatch
+                    {
+                        MoverId = msg.PlayerId,
+                        BundleSeq = seq,
+                        RawMsgRef = msg
+                    };
+                    for (int ei = 0; ei < entriesByLand.Count; ei++)
+                    {
+                        watch.RemainingLandIds.Add(entriesByLand[ei].LandId);
+                    }
+                    if (_activeSkillMoveWatches.Count >= 16) _activeSkillMoveWatches.RemoveAt(0);
+                    _activeSkillMoveWatches.Add(watch);
+                }
+                if (_skillMoveQueue.Count >= MaxQueuedEvents) _skillMoveQueue.Dequeue();
+                _skillMoveQueue.Enqueue(new SkillMoveQueueRecord
+                {
+                    EventSeq = seq,
+                    MoverId = msg.PlayerId,
+                    RawMsgRef = msg,
+                    HasNonEmptyEffectMap = true,
+                    EntriesByLand = entriesByLand,
+                    MatchRoomId = matchRoomId,
+                    MatchStartTime = matchStartTime,
+                    MatchGeneration = matchGen,
+                    LayoutGeneration = layoutGen
+                });
+            }
+        }
+
+        private static void TryStampCurrentMatch(out long roomId, out long startTime)
+        {
+            roomId = 0;
+            startTime = 0;
+            try
+            {
+                if (Players.TryGetMatch(out var info))
+                {
+                    roomId = info.RoomId;
+                    startTime = info.StartTime;
+                }
+            }
+            catch { }
+        }
+
+        private void OnHeroAttrUpdated(UpdateHeroAttrS2C attr)
+        {
+            if (!_acceptEvents || attr == null || attr.EffectDatas == null || attr.EffectDatas.Count == 0) return;
+            IngestHeroAttrEffects(attr, allowThiefSteal: true);
+        }
+
+        private void IngestHeroAttrEffects(
+            UpdateHeroAttrS2C attr,
+            bool allowThiefSteal,
+            long overrideEventSeq = 0,
+            bool fromDeferredEffect = false,
+            long overrideBaselineCutoffSeq = 0,
+            long overrideOrderSeq = 0,
+            DeferredDrainBatch targetBatch = null,
+            long overrideMatchRoomId = 0,
+            long overrideMatchStartTime = 0,
+            int overrideMatchGeneration = -1,
+            int overrideLayoutGeneration = -1)
+        {
+            if (attr == null || attr.EffectDatas == null || attr.EffectDatas.Count == 0) return;
+
+            long ownerId = attr.PlayerId;
+            var pubTurn = Volatile.Read(ref _publishedTurn);
+            int curRound = TryReadCurrentRound();
+            int curDiceSeq = CommittedDiceSequence;
+            long curPlaceSeq = LatestPlaceSequence;
+            long liveActorId = TryReadCurrentActorId();
+            int causeId = attr.Cause != null ? (int)attr.Cause.Id : 0;
+            long matchRoomId;
+            long matchStartTime;
+            if (overrideMatchGeneration >= 0)
+            {
+                matchRoomId = overrideMatchRoomId;
+                matchStartTime = overrideMatchStartTime;
+            }
+            else
+            {
+                TryStampCurrentMatch(out matchRoomId, out matchStartTime);
+            }
+            int matchGen = overrideMatchGeneration >= 0 ? overrideMatchGeneration : Volatile.Read(ref _matchGeneration);
+            int eventLayoutGen = overrideLayoutGeneration >= 0 ? overrideLayoutGeneration : Volatile.Read(ref _layoutGeneration);
+            int transVer = Volatile.Read(ref _mapIndexTransitionVersion);
+            bool duringTrans = _pendingMapLayoutTransition;
+            double nowSec = MonotonicSeconds();
+
+            for (int i = 0; i < attr.EffectDatas.Count; i++)
+            {
+                var eff = attr.EffectDatas[i];
+                if (eff == null) continue;
+
+                // Pre-extract Place / Steal payloads outside locks, then publish ALL effects from this
+                // HeroAttrEffect atomically under one _eventOrderLock acquisition with monotonic SubIndex!
+                bool hasSteal = allowThiefSteal && ownerId > 0 && eff.Gold != null && eff.Gold.ChangeGold < 0 && eff.PlayerId > 0 && eff.PlayerId != ownerId && !TryIsUnitHero(ownerId);
+                int stealOwnerLand = hasSteal ? TryReadLiveUnitLandId(ownerId) : -1;
+
+                bool hasPlace = eff.Place != null && eff.Place.Place != null && eff.Place.Place.NodeId >= 0 && eff.PlayerId != 0;
+                // Distinguish unavailable FrontNodeIds (null on read failure) from an explicitly empty list (Array.Empty<int>())
+                // so shipped UnitLand.GetNextLandId(emptyList) matches the first valid neighbor!
+                int[] placeFrontIds = null;
+                bool placeTargetIsHero = false;
+                if (hasPlace)
+                {
+                    try
+                    {
+                        var rf = eff.Place.Place.FrontNodeIds;
+                        if (rf != null)
+                        {
+                            if (rf.Count > 0)
+                            {
+                                placeFrontIds = new int[rf.Count];
+                                for (int fi = 0; fi < rf.Count; fi++) placeFrontIds[fi] = rf[fi];
+                            }
+                            else
+                            {
+                                placeFrontIds = Array.Empty<int>();
+                            }
+                        }
+                    }
+                    catch { }
+                    placeTargetIsHero = TryIsUnitHero(eff.PlayerId);
+                }
+
+                if (targetBatch != null)
+                {
+                    // Expand directly into the caller's unbounded local drain batch — zero round-trip through
+                    // bounded 256-cap concurrent queues and zero extra event-boundary lock reads!
+                    AppendDeferredAttrDeltas(
+                        eff,
+                        matchRoomId,
+                        matchStartTime,
+                        matchGen,
+                        overrideEventSeq,
+                        fromDeferredEffect,
+                        overrideBaselineCutoffSeq,
+                        overrideOrderSeq,
+                        nowSec,
+                        targetBatch);
+
+                    if (hasPlace)
+                    {
+                        long relocSeq = overrideEventSeq > 0 ? overrideEventSeq : overrideOrderSeq;
+                        long relocOrderSeq = overrideOrderSeq > 0 ? overrideOrderSeq : relocSeq;
+                        int relocSub = Interlocked.Increment(ref _nextRelocSubIndex);
+                        targetBatch.Relocs.Add(new UnitRelocationEvent
+                        {
+                            Seq = relocSeq,
+                            OrderSeq = relocOrderSeq,
+                            SubIndex = relocSub,
+                            UnitId = eff.PlayerId,
+                            LandId = eff.Place.Place.NodeId,
+                            BackLandId = eff.Place.Place.BackNodeId,
+                            FrontNodeIds = placeFrontIds,
+                            DuringPendingTransition = duringTrans,
+                            TimestampSec = nowSec,
+                            MatchRoomId = matchRoomId,
+                            MatchStartTime = matchStartTime,
+                            MatchGeneration = matchGen,
+                            LayoutGeneration = eventLayoutGen,
+                            MapTransitionVersion = transVer
+                        });
+
+                        if (!placeTargetIsHero)
+                        {
+                            long placeSeq;
+                            lock (_placeQueueLock)
+                            {
+                                placeSeq = ++_nextPlaceSeq;
+                            }
+                            targetBatch.Places.Add(new SkillDisplacementRecord
+                            {
+                                EventSeq = relocSeq,
+                                OrderSeq = relocOrderSeq,
+                                PlaceSeq = placeSeq,
+                                TargetMonsterId = eff.PlayerId,
+                                CasterPlayerId = ownerId,
+                                SkillId = causeId,
+                                NewLandId = eff.Place.Place.NodeId,
+                                BackLandId = eff.Place.Place.BackNodeId,
+                                FrontNodeIds = placeFrontIds,
+                                MatchRoomId = matchRoomId,
+                                MatchStartTime = matchStartTime,
+                                MatchGeneration = matchGen,
+                                LayoutGeneration = eventLayoutGen,
+                                MapTransitionVersion = transVer,
+                                DuringPendingTransition = duringTrans,
+                                TimestampSec = nowSec
+                            });
+                        }
+                    }
+                    continue;
+                }
+
+                lock (_eventOrderLock)
+                {
+                    if (i == 0)
+                    {
+                        ProbeConsumedSkillMoveTilesLocked();
+                    }
+                    EnqueueLiveAttrDeltasLocked(
+                        eff,
+                        matchRoomId,
+                        matchStartTime,
+                        matchGen,
+                        overrideEventSeq,
+                        fromDeferredEffect,
+                        overrideBaselineCutoffSeq,
+                        overrideOrderSeq);
+
+                    if (hasSteal)
+                    {
+                        long stealSeq = overrideEventSeq > 0 ? overrideEventSeq : ++_nextEventSeq;
+                        if (_thiefStealQueue.Count >= MaxQueuedEvents) _thiefStealQueue.Dequeue();
+                        _thiefStealQueue.Enqueue(new ThiefStealRecord
+                        {
+                            EventSeq = stealSeq,
+                            ThiefId = ownerId,
+                            VictimId = eff.PlayerId,
+                            LandId = stealOwnerLand,
+                            ActiveActorAtEvent = liveActorId,
+                            PublishedActorAtEvent = pubTurn.RawActorId,
+                            PublishedTurnSequenceAtEvent = pubTurn.TurnSequence,
+                            PublishedRoundAtEvent = pubTurn.AcceptedRound,
+                            DiceSeqAtEvent = curDiceSeq,
+                            PlaceSeqAtEvent = curPlaceSeq,
+                            Round = curRound,
+                            MatchRoomId = matchRoomId,
+                            MatchStartTime = matchStartTime,
+                            MatchGeneration = matchGen,
+                            LayoutGeneration = eventLayoutGen
+                        });
+                    }
+
+                    if (hasPlace)
+                    {
+                        long relocSeq = overrideEventSeq > 0 ? overrideEventSeq : ++_nextEventSeq;
+                        long relocOrderSeq = overrideOrderSeq > 0 ? overrideOrderSeq : relocSeq;
+                        int relocSub = Interlocked.Increment(ref _nextRelocSubIndex);
+                        if (_relocationQueue.Count >= MaxQueuedEvents) _relocationQueue.Dequeue();
+                        _relocationQueue.Enqueue(new UnitRelocationEvent
+                        {
+                            Seq = relocSeq,
+                            OrderSeq = relocOrderSeq,
+                            SubIndex = relocSub,
+                            UnitId = eff.PlayerId,
+                            LandId = eff.Place.Place.NodeId,
+                            BackLandId = eff.Place.Place.BackNodeId,
+                            FrontNodeIds = placeFrontIds,
+                            DuringPendingTransition = duringTrans,
+                            TimestampSec = nowSec,
+                            MatchRoomId = matchRoomId,
+                            MatchStartTime = matchStartTime,
+                            MatchGeneration = matchGen,
+                            LayoutGeneration = eventLayoutGen,
+                            MapTransitionVersion = transVer
+                        });
+
+                        if (!placeTargetIsHero)
+                        {
+                            // Consistent lock order (_eventOrderLock -> _placeQueueLock) guarantees logical
+                            // relocation and exact Place publish atomically as one ordered operation!
+                            lock (_placeQueueLock)
+                            {
+                                long placeSeq = ++_nextPlaceSeq;
+                                if (_placeQueue.Count >= MaxQueuedEvents) _placeQueue.Dequeue();
+                                _placeQueue.Enqueue(new SkillDisplacementRecord
+                                {
+                                    EventSeq = relocSeq,
+                                    OrderSeq = relocOrderSeq,
+                                    PlaceSeq = placeSeq,
+                                    TargetMonsterId = eff.PlayerId,
+                                    CasterPlayerId = ownerId,
+                                    SkillId = causeId,
+                                    NewLandId = eff.Place.Place.NodeId,
+                                    BackLandId = eff.Place.Place.BackNodeId,
+                                    FrontNodeIds = placeFrontIds,
+                                    MatchRoomId = matchRoomId,
+                                    MatchStartTime = matchStartTime,
+                                    MatchGeneration = matchGen,
+                                    LayoutGeneration = eventLayoutGen,
+                                    MapTransitionVersion = transVer,
+                                    DuringPendingTransition = duringTrans,
+                                    TimestampSec = nowSec
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private static bool TryExtractLiveAttrEvent(
+            HeroAttrEffect eff,
+            long matchRoomId,
+            long matchStartTime,
+            int matchGen,
+            out LiveAttrEvent rec)
+        {
+            long targetId = eff.PlayerId;
+            bool any = false;
+            rec = new LiveAttrEvent
+            {
+                UnitId = targetId,
+                MatchRoomId = matchRoomId,
+                MatchStartTime = matchStartTime,
+                MatchGeneration = matchGen
+            };
+
+            if (eff.Hp != null)
+            {
+                rec.HasHp = true;
+                rec.RealHp = eff.Hp.RealHp;
+                rec.RealChangeHp = eff.Hp.RealChangeHp;
+                rec.MaxHp = eff.Hp.MaxHp;
+                if (eff.Hp.PlayerId > 0) rec.UnitId = eff.Hp.PlayerId;
+                any = true;
+            }
+            if (eff.Gold != null)
+            {
+                rec.HasGold = true;
+                rec.CurrGold = eff.Gold.CurrGold;
+                rec.ChangeGold = eff.Gold.ChangeGold;
+                any = true;
+            }
+            if (eff.CrimeNum != null)
+            {
+                rec.HasCrimeNum = true;
+                rec.CrimeNum = Math.Max(0, eff.CrimeNum.CurrNum);
+                any = true;
+            }
+            if (eff.NotSelect != null)
+            {
+                rec.HasNotSelect = true;
+                rec.NotSelect = eff.NotSelect.NotSelect;
+                any = true;
+            }
+            if (eff.Buff != null)
+            {
+                rec.HasBuff = true;
+                rec.BuffOp = (int)eff.Buff.Op;
+                if (eff.Buff.PlayerId > 0) rec.UnitId = eff.Buff.PlayerId;
+                var entries = new List<LiveBuffEntry>(4);
+                if (eff.Buff.Buff != null)
+                {
+                    var b = eff.Buff.Buff;
+                    entries.Add(new LiveBuffEntry(b.UniqueId, b.BuffId, b.Progress, b.Source != null ? b.Source.Id : 0));
+                }
+                else if (eff.Buff.Buffs != null)
+                {
+                    foreach (var kv in eff.Buff.Buffs)
+                    {
+                        var b = kv.Value;
+                        if (b == null) continue;
+                        long uid = b.UniqueId != 0 ? b.UniqueId : kv.Key;
+                        entries.Add(new LiveBuffEntry(uid, b.BuffId, b.Progress, b.Source != null ? b.Source.Id : 0));
+                    }
+                }
+                rec.BuffEntries = entries;
+                any = true;
+            }
+            return any;
+        }
+
+        private static void AppendDeferredAttrDeltas(
+            HeroAttrEffect eff,
+            long matchRoomId,
+            long matchStartTime,
+            int matchGen,
+            long overrideEventSeq,
+            bool fromDeferredEffect,
+            long overrideBaselineCutoffSeq,
+            long overrideOrderSeq,
+            double nowSec,
+            DeferredDrainBatch targetBatch)
+        {
+            if (TryExtractLiveAttrEvent(eff, matchRoomId, matchStartTime, matchGen, out var rec))
+            {
+                rec.Seq = overrideEventSeq > 0 ? overrideEventSeq : overrideOrderSeq;
+                rec.OrderSeq = overrideOrderSeq > 0 ? overrideOrderSeq : rec.Seq;
+                rec.BaselineCutoffSeq = overrideBaselineCutoffSeq > 0 ? overrideBaselineCutoffSeq : rec.Seq;
+                rec.FromDeferredEffect = fromDeferredEffect;
+                targetBatch.Attrs.Add(rec);
+            }
+
+            if (eff.Disappear != null)
+            {
+                long disUnitId = eff.Disappear.PlayerId > 0 ? eff.Disappear.PlayerId : eff.PlayerId;
+                long disOrderSeq = overrideOrderSeq > 0 ? overrideOrderSeq : overrideEventSeq;
+                long disIncarnationSeq = overrideEventSeq > 0 ? overrideEventSeq : disOrderSeq;
+                if (disUnitId > 0)
+                {
+                    targetBatch.Presence.Add(new QueuedPresenceEvent
+                    {
+                        Seq = disIncarnationSeq,
+                        Kind = PresenceEventKind.Disappear,
+                        UnitId = disUnitId,
+                        MatchRoomId = matchRoomId,
+                        MatchStartTime = matchStartTime,
+                        MatchGeneration = matchGen,
+                        FromDeferredEffect = fromDeferredEffect,
+                        ClosureSeq = disOrderSeq,
+                        TimestampSec = nowSec
+                    });
+                }
+            }
+        }
+
+        private void EnqueueLiveAttrDeltasLocked(
+            HeroAttrEffect eff,
+            long matchRoomId,
+            long matchStartTime,
+            int matchGen,
+            long overrideEventSeq = 0,
+            bool fromDeferredEffect = false,
+            long overrideBaselineCutoffSeq = 0,
+            long overrideOrderSeq = 0)
+        {
+            // Caller MUST already hold _eventOrderLock so attr + Disappear publish atomically!
+            long targetId = eff.PlayerId;
+            if (TryExtractLiveAttrEvent(eff, matchRoomId, matchStartTime, matchGen, out var rec))
+            {
+                long applySeq = ++_nextEventSeq;
+                rec.Seq = overrideEventSeq > 0 ? overrideEventSeq : applySeq;
+                rec.OrderSeq = overrideOrderSeq > 0 ? overrideOrderSeq : applySeq;
+                rec.BaselineCutoffSeq = overrideBaselineCutoffSeq > 0 ? overrideBaselineCutoffSeq : rec.Seq;
+                rec.FromDeferredEffect = fromDeferredEffect;
+                if (_liveAttrQueue.Count >= MaxQueuedEvents) _liveAttrQueue.Dequeue();
+                _liveAttrQueue.Enqueue(rec);
+            }
+
+            if (eff.Disappear != null)
+            {
+                long disUnitId = eff.Disappear.PlayerId > 0 ? eff.Disappear.PlayerId : targetId;
+                EnqueuePresenceEventLocked(
+                    PresenceEventKind.Disappear,
+                    disUnitId,
+                    matchRoomId,
+                    matchStartTime,
+                    matchGen,
+                    overrideSeq: overrideEventSeq,
+                    fromDeferredEffect: fromDeferredEffect);
+            }
+        }
+
+        private void OnFightResolved(FightSnapshot snap)
+        {
+            if (!_acceptEvents) return;
+            if (snap.AttackerPlayerId == 0 && snap.DefenderPlayerId == 0) return;
+            // Deduplicate against earlier BattleUpdate(1007) by BattleId so delayed FightResolved
+            // never binds the same battle onto a later actor's turn or post-combat marks!
+            if (!_battleRegistry.TryRegisterFirstReceipt(snap.BattleId)) return;
+            TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
+            int matchGen = Volatile.Read(ref _matchGeneration);
+            int layoutGen = Volatile.Read(ref _layoutGeneration);
+            var pubTurn = Volatile.Read(ref _publishedTurn);
+            int curDiceSeq = CommittedDiceSequence;
+            long curPlaceSeq = LatestPlaceSequence;
+            long orderSeq = Interlocked.Increment(ref _bossOrderSeq);
+            TryReadUnitBossMarks(snap.AttackerPlayerId, out bool? atkPs, out bool? atkMd);
+            TryReadUnitBossMarks(snap.DefenderPlayerId, out bool? defPs, out bool? defMd);
+            int atkLand = TryReadLiveUnitLandId(snap.AttackerPlayerId);
+            int defLand = TryReadLiveUnitLandId(snap.DefenderPlayerId);
+            long liveActor = TryReadCurrentActorId();
+            int curRound = TryReadCurrentRound();
+            lock (_eventOrderLock)
+            {
+                long seq = ++_nextEventSeq;
+                if (_combatQueue.Count >= MaxQueuedEvents) _combatQueue.Dequeue();
+                _combatQueue.Enqueue(new CombatRecord
+                {
+                    EventSeq = seq,
+                    CombatOrderSeq = orderSeq,
+                    AttackerId = snap.AttackerPlayerId,
+                    DefenderId = snap.DefenderPlayerId,
+                    AttackerLandId = atkLand,
+                    DefenderLandId = defLand,
+                    AttackerHadProblemStudent = atkPs,
+                    AttackerHadMandarinDuck = atkMd,
+                    DefenderHadProblemStudent = defPs,
+                    DefenderHadMandarinDuck = defMd,
+                    ActiveActorAtEvent = liveActor,
+                    PublishedActorAtEvent = pubTurn.RawActorId,
+                    PublishedTurnSequenceAtEvent = pubTurn.TurnSequence,
+                    PublishedRoundAtEvent = pubTurn.AcceptedRound,
+                    DiceSeqAtEvent = curDiceSeq,
+                    PlaceSeqAtEvent = curPlaceSeq,
+                    Round = curRound,
+                    MatchRoomId = matchRoomId,
+                    MatchStartTime = matchStartTime,
+                    MatchGeneration = matchGen,
+                    LayoutGeneration = layoutGen
+                });
+            }
+        }
+
+        private void OnBattleUpdate(Battle b)
+        {
+            if (!_acceptEvents || b == null) return;
+            long atk = b.Attacker != null ? b.Attacker.PlayerId : 0;
+            long def = b.Defender != null ? b.Defender.PlayerId : 0;
+            if (atk != 0 || def != 0)
+            {
+                // Bind actor, turn, logical tile, and combat-start marks strictly on first BattleId receipt!
+                if (!_battleRegistry.TryRegisterFirstReceipt(b.BattleId)) return;
+                TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
+                int matchGen = Volatile.Read(ref _matchGeneration);
+                int layoutGen = Volatile.Read(ref _layoutGeneration);
+                var pubTurn = Volatile.Read(ref _publishedTurn);
+                int curDiceSeq = CommittedDiceSequence;
+                long curPlaceSeq = LatestPlaceSequence;
+                long orderSeq = Interlocked.Increment(ref _bossOrderSeq);
+                TryReadUnitBossMarks(atk, out bool? atkPs, out bool? atkMd);
+                TryReadUnitBossMarks(def, out bool? defPs, out bool? defMd);
+                int atkLand = TryReadLiveUnitLandId(atk);
+                int defLand = TryReadLiveUnitLandId(def);
+                long liveActor = TryReadCurrentActorId();
+                int curRound = TryReadCurrentRound();
+                lock (_eventOrderLock)
+                {
+                    long seq = ++_nextEventSeq;
+                    if (_combatQueue.Count >= MaxQueuedEvents) _combatQueue.Dequeue();
+                    _combatQueue.Enqueue(new CombatRecord
+                    {
+                        EventSeq = seq,
+                        CombatOrderSeq = orderSeq,
+                        AttackerId = atk,
+                        DefenderId = def,
+                        AttackerLandId = atkLand,
+                        DefenderLandId = defLand,
+                        AttackerHadProblemStudent = atkPs,
+                        AttackerHadMandarinDuck = atkMd,
+                        DefenderHadProblemStudent = defPs,
+                        DefenderHadMandarinDuck = defMd,
+                        ActiveActorAtEvent = liveActor,
+                        PublishedActorAtEvent = pubTurn.RawActorId,
+                        PublishedTurnSequenceAtEvent = pubTurn.TurnSequence,
+                        PublishedRoundAtEvent = pubTurn.AcceptedRound,
+                        DiceSeqAtEvent = curDiceSeq,
+                        PlaceSeqAtEvent = curPlaceSeq,
+                        Round = curRound,
+                        MatchRoomId = matchRoomId,
+                        MatchStartTime = matchStartTime,
+                        MatchGeneration = matchGen,
+                        LayoutGeneration = layoutGen
+                    });
+                }
+            }
+        }
+
+
+
+        private void OnSkillUsed(long playerId, int skillId)
+        {
+            if (!_acceptEvents) return;
+            TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
+            int matchGen = Volatile.Read(ref _matchGeneration);
+            int layoutGen = Volatile.Read(ref _layoutGeneration);
+            if (_skillQueue.Count >= MaxQueuedEvents) _skillQueue.TryDequeue(out _);
+            _skillQueue.Enqueue(new SkillCastRecord
+            {
+                CasterPlayerId = playerId,
+                SkillId = skillId,
+                MatchRoomId = matchRoomId,
+                MatchStartTime = matchStartTime,
+                MatchGeneration = matchGen,
+                LayoutGeneration = layoutGen,
+                TimestampSec = MonotonicSeconds()
+            });
+        }
+    }
+}

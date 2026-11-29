@@ -1,0 +1,1631 @@
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Reflection;
+using System.Threading;
+using CesiumLoader.SDK.Engine;
+using CesiumLoader.SDK.Gameplay;
+using Core.Unit;
+using GameLogic;
+using party.model;
+using party.protocol;
+using UnityEngine;
+using MonsterPathPredictor.Core;
+
+namespace MonsterPathPredictor.Runtime
+{
+    internal sealed partial class MonsterStateTracker
+    {
+        public bool IsMonsterInAliveRoster(long monsterId)
+        {
+            return monsterId != 0 && _rosterAliveMonsterIds.Contains(monsterId);
+        }
+
+        /// <summary>
+        /// Authoritative live lookup for a hero's current liveness and board tile (never falling back to stale cache).
+        /// Uses the exact same protocol-first authoritative land definition as <see cref="BuildTrackedPlayer"/>.
+        /// </summary>
+        public bool TryReadLiveHeroState(long playerId, BoardGraph board, out bool isAlive, out int authoritativeLandId)
+        {
+            isAlive = false;
+            authoritativeLandId = -1;
+            if (playerId <= 0) return false;
+            try
+            {
+                // Drain pending presence AND hero movement/relocation events first so an already-queued
+                // Disappear or 1040.Place immediately reflects in live validation before deferred virtual edits commit!
+                DrainLiveAttrAndRelocationQueues();
+                // Suspend virtual-edit validation while awaiting an authoritative 1003 replacement Hero reference
+                // so outgoing zero-HP or stale-tile objects never mutate or erase virtual overrides!
+                if (_reconnectReconciler.IsAwaitingReplacement(playerId)) return false;
+                var all = Players.All();
+                if (all == null) return false;
+                BattlePlayerData matched = null;
+                // Scan the entire roster for cross-type/same-type duplicate ID conflicts before accepting any hero.
+                for (int i = 0; i < all.Count; i++)
+                {
+                    var pd = all[i];
+                    if (pd == null || pd.player == null || pd.player.Id != playerId) continue;
+                    if (pd.characterType != CharacterType.Hero) return false;
+                    if (matched != null) return false;
+                    matched = pd;
+                }
+                if (matched == null) return false;
+                var presence = EvaluateHeroPresence(playerId, matched, board, allowRecordVisible: false);
+                if (presence != UnitPresenceStatus.Present)
+                {
+                    isAlive = false;
+                    authoritativeLandId = -1;
+                    return true;
+                }
+                if (IsHeroConfirmedLethalByEvent(playerId, matched))
+                {
+                    isAlive = false;
+                    authoritativeLandId = -1;
+                    return true;
+                }
+                var verdict = TryEvaluateUnitLiveness(matched);
+                // Require a fresh authoritative liveness verdict for live-owner mutations (never fall back to cached alive).
+                if (!verdict.HasValue) return false;
+                isAlive = verdict.Value;
+                // Read-only UI validation MUST NEVER mutate _lastHeroProtoNodeId or acknowledge pending teleports!
+                authoritativeLandId = SafeAuthoritativeHeroLandId(matched, board, out bool posConfirmed, readOnly: true);
+                if (isAlive && !posConfirmed) authoritativeLandId = -1;
+                return true;
+            }
+            catch { }
+            return false;
+        }
+
+        private static AnimatorVisibilityState TryGetAnimatorVisibility(BattlePlayerData pd)
+        {
+            if (pd == null) return AnimatorVisibilityState.Unknown;
+            try
+            {
+                var ch = pd.CharacterInst;
+                if (!UnityObject.IsAlive(ch)) return AnimatorVisibilityState.Unknown;
+                var anim = ch.characterAnimator;
+                if (!UnityObject.IsAlive(anim)) return AnimatorVisibilityState.Unknown;
+                return anim.IsHide() ? AnimatorVisibilityState.Hidden : AnimatorVisibilityState.Visible;
+            }
+            catch { return AnimatorVisibilityState.Unknown; }
+        }
+
+        private bool IsHeroConfirmedLethalByEvent(long playerId, BattlePlayerData pd)
+        {
+            if (playerId <= 0) return false;
+            if (!_confirmedLethalHeroByUnit.TryGetValue(playerId, out var rec)) return false;
+            if (!_eventHpByUnit.TryGetValue(playerId, out int evHp) || evHp > 0)
+            {
+                _confirmedLethalHeroByUnit.Remove(playerId);
+                return false;
+            }
+            if (_incarnationGate.IsSupersededByClosure(playerId, rec.EventSeq))
+            {
+                _confirmedLethalHeroByUnit.Remove(playerId);
+                return false;
+            }
+            object curHeroRef = null;
+            try { curHeroRef = pd != null && pd.player != null ? pd.player.Hero : null; } catch { }
+            if (rec.HasBoundHeroRef)
+            {
+                object recordedRef = rec.BoundHeroRef?.Target;
+                if (recordedRef == null || (curHeroRef != null && !ReferenceEquals(recordedRef, curHeroRef)))
+                {
+                    _confirmedLethalHeroByUnit.Remove(playerId);
+                    return false;
+                }
+            }
+            else if (curHeroRef != null && !_reconnectReconciler.IsAwaitingReplacement(playerId))
+            {
+                // Attach the concrete Hero object ONLY once the accepted incarnation is present (never an outgoing ref!).
+                rec.BoundHeroRef = new WeakReference(curHeroRef);
+                rec.HasBoundHeroRef = true;
+                _confirmedLethalHeroByUnit[playerId] = rec;
+            }
+            // Once the live roster itself transitions to dead (HP <= 0 / HealthState.Dead), the lethal
+            // roster transition is acknowledged: yield back to live liveness so a later revive resumes cleanly!
+            var liveVerdict = TryEvaluateUnitLiveness(pd);
+            if (liveVerdict.HasValue && !liveVerdict.Value)
+            {
+                _confirmedLethalHeroByUnit.Remove(playerId);
+                return false;
+            }
+            return true;
+        }
+
+        private bool IsRetiredLethalMonsterStillSameObject(long monsterId, BattlePlayerData pd)
+        {
+            if (monsterId <= 0 || !_retiredLethalMonsterByUnit.TryGetValue(monsterId, out var rec)) return false;
+            // Keep the retired Hero identity independently of _incarnationGate.RecordRetirementCutoff
+            // (which records a cutoff >= rec.EventSeq for rejecting stale incoming mutations!); this record
+            // clears ONLY on Hero ref replacement, roster death acknowledgement, Disappear, non-duplicate
+            // Spawn, post-retirement positive HP revival, or full snapshot/match reset!
+            object curHeroRef = null;
+            try { curHeroRef = pd != null && pd.player != null ? pd.player.Hero : null; } catch { }
+            if (rec.HasBoundHeroRef)
+            {
+                object recordedRef = rec.BoundHeroRef?.Target;
+                if (recordedRef == null || (curHeroRef != null && !ReferenceEquals(recordedRef, curHeroRef)))
+                {
+                    _retiredLethalMonsterByUnit.Remove(monsterId);
+                    return false;
+                }
+            }
+            else
+            {
+                // Unresolved post-spawn lethal record: wait until the replacement Hero object is accepted before binding!
+                if (_reconnectReconciler.IsAwaitingReplacement(monsterId)) return true;
+                if (curHeroRef != null)
+                {
+                    rec.BoundHeroRef = new WeakReference(curHeroRef);
+                    rec.HasBoundHeroRef = true;
+                    _retiredLethalMonsterByUnit[monsterId] = rec;
+                }
+            }
+            // Once the live roster entry itself transitions to dead, the retirement is acknowledged by the roster.
+            var liveVerdict = TryEvaluateUnitLiveness(pd);
+            if (liveVerdict.HasValue && !liveVerdict.Value)
+            {
+                _retiredLethalMonsterByUnit.Remove(monsterId);
+                return false;
+            }
+            return !rec.HasBoundHeroRef || (curHeroRef != null && ReferenceEquals(rec.BoundHeroRef?.Target, curHeroRef));
+        }
+
+        private bool IsObservedVisibleForCurrentIncarnation(long monsterId, object heroRef, Character ch)
+        {
+            if (_memories.TryGetValue(monsterId, out var existing) &&
+                existing.HasBeenObservedVisible &&
+                existing.VisibleHeroRef != null &&
+                ReferenceEquals(existing.VisibleHeroRef, heroRef) &&
+                ReferenceEquals(existing.VisibleCharacterRef, ch) &&
+                existing.VisibleSnapshotGen == _rosterSnapshotGeneration)
+            {
+                return true;
+            }
+            return _observedVisibleMonsters.TryGetValue(monsterId, out var seen) &&
+                   seen.HeroRef != null &&
+                   ReferenceEquals(seen.HeroRef, heroRef) &&
+                   ReferenceEquals(seen.CharRef, ch) &&
+                   seen.SnapshotGen == _rosterSnapshotGeneration;
+        }
+
+        private UnitPresenceStatus EvaluateHeroPresence(long playerId, BattlePlayerData pd, BoardGraph board, bool allowRecordVisible)
+        {
+            var vis = TryGetAnimatorVisibility(pd);
+            Character ch = null;
+            try { ch = pd != null ? pd.CharacterInst : null; } catch { }
+            bool hasLiveChar = UnityObject.IsAlive(ch);
+            bool awaitingReplacement = _reconnectReconciler.IsAwaitingReplacement(playerId);
+            bool previouslyObservedVis = hasLiveChar &&
+                                         _observedVisibleHeroes.TryGetValue(playerId, out var seen) &&
+                                         ReferenceEquals(seen.CharRef, ch) &&
+                                         seen.SnapshotGen == _rosterSnapshotGeneration;
+            bool hasVerifiedBoardTile = false;
+            if (vis == AnimatorVisibilityState.Visible && hasLiveChar && !awaitingReplacement)
+            {
+                int visLand = ReadUnitLandIdVerified(pd, out bool landFromVisual);
+                hasVerifiedBoardTile = landFromVisual && (board == null ? visLand >= 0 : board.Contains(visLand));
+            }
+
+            bool wasQuarantined = _quarantinedHeroIds.Contains(playerId);
+            var status = LivePresenceEvaluator.EvaluateWithCurrentObservation(
+                _presenceLedger,
+                playerId,
+                vis,
+                hasLiveChar,
+                awaitingReplacement,
+                hasVerifiedBoardTile,
+                previouslyObservedVis,
+                wasQuarantined,
+                isFreshSpawn: false,
+                out bool currentlyVerifiedVisible);
+
+            if (allowRecordVisible)
+            {
+                if (currentlyVerifiedVisible)
+                {
+                    _observedVisibleHeroes[playerId] = (ch, _rosterSnapshotGeneration);
+                    _quarantinedHeroIds.Remove(playerId);
+                }
+                if (status == UnitPresenceStatus.HiddenQuarantined)
+                    _quarantinedHeroIds.Add(playerId);
+                else if (status == UnitPresenceStatus.ConfirmedAbsent)
+                    _quarantinedHeroIds.Remove(playerId);
+            }
+            return status;
+        }
+
+        private UnitPresenceStatus EvaluateMonsterPresence(long monsterId, BattlePlayerData pd, BoardGraph board, AnimatorVisibilityState vis, bool allowRecordQuarantine)
+        {
+            Character ch = null;
+            object heroRef = null;
+            try { ch = pd != null ? pd.CharacterInst : null; } catch { }
+            try { heroRef = pd != null && pd.player != null ? pd.player.Hero : null; } catch { }
+            bool hasLiveChar = UnityObject.IsAlive(ch);
+            bool awaitingReplacement = _reconnectReconciler.IsAwaitingReplacement(monsterId);
+            bool previouslyObservedVis = hasLiveChar && heroRef != null && IsObservedVisibleForCurrentIncarnation(monsterId, heroRef, ch);
+            bool hasVerifiedBoardTile = false;
+            if (vis == AnimatorVisibilityState.Visible && hasLiveChar && heroRef != null && !awaitingReplacement)
+            {
+                int visLand = ReadUnitLandIdVerified(pd, out bool landFromVisual);
+                hasVerifiedBoardTile = landFromVisual && (board == null ? visLand >= 0 : board.Contains(visLand));
+            }
+
+            bool isFresh = _freshSpawnVisibilityExemptIds.Contains(monsterId);
+            bool wasQuarantined = _quarantinedMonsterIds.Contains(monsterId);
+            var status = LivePresenceEvaluator.EvaluateWithCurrentObservation(
+                _presenceLedger,
+                monsterId,
+                vis,
+                hasLiveChar,
+                awaitingReplacement,
+                hasVerifiedBoardTile,
+                previouslyObservedVis,
+                wasQuarantined,
+                isFresh,
+                out bool currentlyVerifiedVisible);
+
+            if (allowRecordQuarantine)
+            {
+                if (currentlyVerifiedVisible && heroRef != null)
+                {
+                    // Single authoritative writer for monster visibility, keyed strictly to accepted (HeroRef, Character, SnapshotGen)!
+                    _observedVisibleMonsters[monsterId] = (heroRef, ch, _rosterSnapshotGeneration);
+                    _quarantinedMonsterIds.Remove(monsterId);
+                    _freshSpawnVisibilityExemptIds.Remove(monsterId);
+                    if (_memories.TryGetValue(monsterId, out var visMem))
+                    {
+                        visMem.HasBeenObservedVisible = true;
+                        visMem.VisibleHeroRef = heroRef;
+                        visMem.VisibleCharacterRef = ch;
+                        visMem.VisibleSnapshotGen = _rosterSnapshotGeneration;
+                    }
+                }
+                if (status == UnitPresenceStatus.HiddenQuarantined)
+                    _quarantinedMonsterIds.Add(monsterId);
+                else if (status == UnitPresenceStatus.ConfirmedAbsent || currentlyVerifiedVisible)
+                    _quarantinedMonsterIds.Remove(monsterId);
+            }
+            return status;
+        }
+
+        /// <summary>
+        /// Shared roster-identity scan used by BOTH <see cref="SyncAndSnapshot"/> and
+        /// <see cref="HasLiveUnitStateChanged"/> so cross-type duplicates (including <c>CharacterType.None</c>)
+        /// are detected identically without causing per-frame sync loops.
+        /// </summary>
+        private static void ScanRosterIdentities(
+            IReadOnlyList<BattlePlayerData> allUnits,
+            HashSet<long> allSeenUnitIds,
+            HashSet<long> conflictingUnitIds,
+            out bool anyInvalidOrNullEntry)
+        {
+            allSeenUnitIds.Clear();
+            conflictingUnitIds.Clear();
+            anyInvalidOrNullEntry = false;
+            if (allUnits == null) return;
+            for (int i = 0; i < allUnits.Count; i++)
+            {
+                var pd = allUnits[i];
+                if (pd == null || pd.player == null)
+                {
+                    anyInvalidOrNullEntry = true;
+                    continue;
+                }
+                long uid;
+                try { uid = pd.player.Id; } catch { anyInvalidOrNullEntry = true; continue; }
+                if (uid > 0)
+                {
+                    if (!allSeenUnitIds.Add(uid))
+                    {
+                        conflictingUnitIds.Add(uid);
+                    }
+                }
+                else
+                {
+                    anyInvalidOrNullEntry = true;
+                }
+            }
+        }
+
+        private bool IsVerifiedCurrentLayoutLand(UnitLand land)
+        {
+            if (land == null || !UnityObject.IsAlive(land)) return false;
+            int id;
+            try { id = land.Id; } catch { return false; }
+            if (id < 0) return false;
+            if (_currentLayoutLandById.Count == 0) return false;
+            return _currentLayoutLandById.TryGetValue(id, out var expected) && ReferenceEquals(expected, land);
+        }
+
+        private bool HasQueuedPresenceEvents()
+        {
+            lock (_eventOrderLock) return _presenceEventQueue.Count > 0;
+        }
+
+        private bool HasQueuedRouteMutationEvents(bool rosterUnavailable)
+        {
+            lock (_eventOrderLock)
+            {
+                // When roster is currently unavailable, undrainable combat/steal/skill queues MUST NOT
+                // bypass the 120ms retry throttle; wait for roster recovery or a state-revision change!
+                if (_presenceEventQueue.Count > 0 ||
+                    _relocationQueue.Count > 0 ||
+                    _liveAttrQueue.Count > 0 ||
+                    _moveWalkQueue.Count > 0 ||
+                    _skillMoveQueue.Count > 0 ||
+                    _protocolTurnQueue.Count > 0)
+                {
+                    return true;
+                }
+                if (!rosterUnavailable && (_combatQueue.Count > 0 || _thiefStealQueue.Count > 0))
+                {
+                    return true;
+                }
+            }
+            if (!rosterUnavailable)
+            {
+                lock (_placeQueueLock)
+                {
+                    if (_placeQueue.Count > 0) return true;
+                }
+                if (!_skillQueue.IsEmpty) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Zero-allocation per-frame dirty check across the live battle roster (~8-14 units) backed by
+        /// per-unit raw snapshot caches, applied-mutation revision, and duplicate/unavailability latches.
+        /// </summary>
+        public bool HasLiveUnitStateChanged(
+            IReadOnlyList<LiveMonsterInfo> trackedMonsters,
+            IReadOnlyList<TrackedPlayer> trackedPlayers,
+            long selectedMonsterId,
+            bool checkAllMonsters)
+        {
+            IReadOnlyList<BattlePlayerData> all = null;
+            bool rosterAvailable = false;
+            try
+            {
+                all = Players.All();
+                rosterAvailable = all != null && all.Count > 0;
+            }
+            catch { }
+
+            bool? preRosterDecision = _syncDirtyTracker.EvaluatePreRosterProbe(
+                Volatile.Read(ref _layoutGeneration),
+                _appliedStateRevision,
+                _roundTracker.EffectiveActiveActorId,
+                _roundTracker.LastObservedRound,
+                _roundTracker.TurnSequence,
+                rosterAvailable,
+                rosterAvailable && HasQueuedRouteMutationEvents(rosterUnavailable: false));
+            if (preRosterDecision.HasValue)
+            {
+                return preRosterDecision.Value;
+            }
+
+            ScanRosterIdentities(all, _dirtySeenAllIds, _dirtyConflictingIds, out _);
+            bool hasDuplicate = _dirtyConflictingIds.Count > 0;
+            if (hasDuplicate != _syncDirtyTracker.HasDuplicateId) return true;
+
+            _dirtySeenHeroIds.Clear();
+            _dirtySeenMonsterIds.Clear();
+
+            for (int i = 0; i < all.Count; i++)
+            {
+                try
+                {
+                    var pd = all[i];
+                    if (pd == null || pd.player == null) continue;
+                    long uid = pd.player.Id;
+                    if (uid <= 0 || _dirtyConflictingIds.Contains(uid)) continue;
+
+                    CharacterType cType = pd.characterType;
+                    if (cType == CharacterType.Hero)
+                    {
+                        if (!_dirtySeenHeroIds.Add(uid)) continue;
+                        var obs = ReadRawHeroSyncObservation(uid, pd);
+                        if (_syncDirtyTracker.IsHeroChanged(uid, obs)) return true;
+                    }
+                    else if (cType == CharacterType.Monster)
+                    {
+                        if (!_dirtySeenMonsterIds.Add(uid)) continue;
+                        var obs = ReadRawMonsterSyncObservation(uid, pd);
+                        if (_syncDirtyTracker.IsMonsterChanged(uid, obs)) return true;
+                    }
+                }
+                catch
+                {
+                    // Isolate unreadable roster entries so one mid-init unit never masks later changes.
+                }
+            }
+
+            if (_dirtySeenHeroIds.Count != _syncDirtyTracker.HeroCount || _dirtySeenMonsterIds.Count != _syncDirtyTracker.MonsterCount)
+                return true;
+
+            return false;
+        }
+
+        private HeroSyncObservation ReadRawHeroSyncObservation(long uid, BattlePlayerData pd)
+        {
+            object charRef = null;
+            object heroRef = null;
+            object standRef = null;
+            int standId = -1;
+            try { if (pd.player != null) heroRef = pd.player.Hero; } catch { }
+            try
+            {
+                var ch = pd.CharacterInst;
+                if (UnityObject.IsAlive(ch))
+                {
+                    charRef = ch;
+                    if (ch.standLand != null && UnityObject.IsAlive(ch.standLand))
+                    {
+                        standRef = ch.standLand;
+                        standId = ch.standLand.Id;
+                    }
+                }
+            }
+            catch { }
+            int protoNode = SafeRoomPlayerNodeId(pd);
+            long pendingSeq = 0;
+            int pendingLand = -1;
+            long ackedSeq = 0;
+            if (_pendingLogicalRelocByUnit.TryGetValue(uid, out var plr))
+            {
+                pendingSeq = plr.EventSeq;
+                pendingLand = plr.LandId;
+                ackedSeq = plr.AcknowledgedEventSeq;
+            }
+            bool? liveness = TryEvaluateUnitLiveness(pd);
+            return new HeroSyncObservation(
+                standRef,
+                standId,
+                pendingSeq,
+                pendingLand,
+                TryGetAnimatorVisibility(pd),
+                _presenceLedger.IsMarkedDisappeared(uid),
+                charRef,
+                protoNode,
+                ackedSeq,
+                alive: liveness ?? false,
+                heroRef: heroRef,
+                livenessReadable: liveness.HasValue);
+        }
+
+        private MonsterSyncObservation ReadRawMonsterSyncObservation(long uid, BattlePlayerData pd)
+        {
+            Character ch = null;
+            object heroRef = null;
+            object standRef = null;
+            int rawLand = -1;
+            int rawFrom = -1;
+            int rawNext = -1;
+            int arrowCount = 0;
+            int arrowHash = 0;
+            int resolvedHash = 0;
+            VisualArrowReadStatus arrowReadStatus = VisualArrowReadStatus.Unreadable;
+            int firstEffectInstanceId = 0;
+            try { if (pd.player != null) heroRef = pd.player.Hero; } catch { }
+            try
+            {
+                ch = pd.CharacterInst;
+                if (UnityObject.IsAlive(ch))
+                {
+                    if (ch.standLand != null && UnityObject.IsAlive(ch.standLand))
+                    {
+                        standRef = ch.standLand;
+                        rawLand = ch.standLand.Id;
+                    }
+                    rawFrom = ch.fromLandId;
+                    rawNext = TryReadNextStandLandId(ch);
+                    TryReadLiveArrowSignature(ch, _lastValidatedBoard, rawLand, out arrowCount, out arrowHash, out resolvedHash, out arrowReadStatus, out firstEffectInstanceId);
+                }
+                else
+                {
+                    ch = null;
+                }
+            }
+            catch { }
+
+            bool livenessReadable = TryCheckRosterMonsterAlive(pd, out bool alive);
+            return new MonsterSyncObservation(
+                ch,
+                standRef,
+                rawLand,
+                rawFrom,
+                rawNext,
+                arrowCount,
+                arrowHash,
+                TryGetAnimatorVisibility(pd),
+                livenessReadable && alive,
+                _presenceLedger.IsMarkedDisappeared(uid),
+                _freshSpawnVisibilityExemptIds.Contains(uid),
+                resolvedHash,
+                heroRef,
+                arrowReadStatus,
+                firstEffectInstanceId,
+                livenessReadable: livenessReadable);
+        }
+
+        /// <summary>
+        /// Checks live monster roster presence &amp; eligibility across the full unit list.
+        /// For new click selections (<paramref name="requireRenderable"/> = true), requires confirmed
+        /// <see cref="AnimatorVisibilityState.Visible"/> AND verified current-manager stand-land identity,
+        /// returning <see cref="LiveMonsterCheckResult.Indeterminate"/> when either cannot yet be verified.
+        /// </summary>
+        public static LiveMonsterCheckResult CheckMonsterLiveAndEligible(long monsterId, bool allowNonAggressive, bool requireRenderable = true)
+        {
+            return CheckMonsterLiveAndEligibleCore(_activeInstance, monsterId, allowNonAggressive, expectedSpawnSeq: 0, requireRenderable);
+        }
+
+        public LiveMonsterCheckResult CheckMonsterLiveAndEligibleWithIncarnation(long monsterId, bool allowNonAggressive, int expectedSpawnSeq, bool requireRenderable = true)
+        {
+            return CheckMonsterLiveAndEligibleCore(this, monsterId, allowNonAggressive, expectedSpawnSeq, requireRenderable);
+        }
+
+        private static LiveMonsterCheckResult CheckMonsterLiveAndEligibleCore(
+            MonsterStateTracker inst,
+            long monsterId,
+            bool allowNonAggressive,
+            int expectedSpawnSeq,
+            bool requireRenderable)
+        {
+            if (monsterId <= 0) return LiveMonsterCheckResult.DeadOrIneligible;
+            try
+            {
+                if (inst != null)
+                {
+                    inst.DrainPresenceEventQueue();
+                    if (inst._presenceLedger.IsMarkedDisappeared(monsterId))
+                        return LiveMonsterCheckResult.DeadOrIneligible;
+                    if (expectedSpawnSeq > 0)
+                    {
+                        if (!inst._memories.TryGetValue(monsterId, out var seqMem) || seqMem.SpawnSequence != expectedSpawnSeq)
+                            return LiveMonsterCheckResult.DeadOrIneligible;
+                    }
+                }
+                var all = Players.All();
+                if (all == null || all.Count == 0) return LiveMonsterCheckResult.Indeterminate;
+                BattlePlayerData matchedMonster = null;
+                int matchedIdCount = 0;
+                bool matchedNoneOrUnreadable = false;
+                bool anyUnreadableEntry = false;
+                // Full scan FIRST so a cross-type duplicate or CharacterType.None conflict returns Indeterminate
+                // rather than falsely classifying a monster click as an empty-board click!
+                for (int i = 0; i < all.Count; i++)
+                {
+                    var pd = all[i];
+                    if (pd == null || pd.player == null)
+                    {
+                        anyUnreadableEntry = true;
+                        continue;
+                    }
+                    long uid;
+                    try { uid = pd.player.Id; } catch { anyUnreadableEntry = true; continue; }
+                    if (uid != monsterId) continue;
+                    matchedIdCount++;
+                    CharacterType ct;
+                    try { ct = pd.characterType; }
+                    catch
+                    {
+                        matchedNoneOrUnreadable = true;
+                        continue;
+                    }
+                    if (ct == CharacterType.Monster)
+                    {
+                        matchedMonster = pd;
+                    }
+                    else if (ct == CharacterType.None)
+                    {
+                        matchedNoneOrUnreadable = true;
+                    }
+                }
+                if (matchedIdCount > 1 || matchedNoneOrUnreadable)
+                    return LiveMonsterCheckResult.Indeterminate;
+                if (matchedMonster == null)
+                {
+                    return (matchedIdCount == 0 && anyUnreadableEntry)
+                        ? LiveMonsterCheckResult.Indeterminate
+                        : LiveMonsterCheckResult.DeadOrIneligible;
+                }
+                if (!TryCheckRosterMonsterAlive(matchedMonster, out bool alive)) return LiveMonsterCheckResult.Indeterminate;
+                if (!alive) return LiveMonsterCheckResult.DeadOrIneligible;
+
+                var vis = TryGetAnimatorVisibility(matchedMonster);
+                if (requireRenderable)
+                {
+                    Character ch = null;
+                    try { ch = matchedMonster.CharacterInst; } catch { return LiveMonsterCheckResult.Indeterminate; }
+                    if (!UnityObject.IsAlive(ch) || vis == AnimatorVisibilityState.Unknown)
+                    {
+                        return LiveMonsterCheckResult.Indeterminate;
+                    }
+                    if (vis == AnimatorVisibilityState.Hidden)
+                    {
+                        return LiveMonsterCheckResult.DeadOrIneligible;
+                    }
+                    try
+                    {
+                        var sl = ch.standLand;
+                        if (sl == null || !UnityObject.IsAlive(sl) || sl.Id < 0)
+                            return LiveMonsterCheckResult.Indeterminate;
+                        if (inst != null && !inst.IsVerifiedCurrentLayoutLand(sl))
+                            return LiveMonsterCheckResult.Indeterminate;
+                    }
+                    catch { return LiveMonsterCheckResult.Indeterminate; }
+                }
+                else
+                {
+                    if (inst != null && inst.EvaluateMonsterPresence(monsterId, matchedMonster, inst._lastValidatedBoard, vis, allowRecordQuarantine: false) != UnitPresenceStatus.Present)
+                    {
+                        return LiveMonsterCheckResult.DeadOrIneligible;
+                    }
+                    if (inst == null && vis == AnimatorVisibilityState.Hidden)
+                    {
+                        return LiveMonsterCheckResult.DeadOrIneligible;
+                    }
+                }
+                if (!allowNonAggressive)
+                {
+                    var aggOpt = TryReadIsNormalAggressive(matchedMonster);
+                    if (!aggOpt.HasValue) return LiveMonsterCheckResult.Indeterminate;
+                    if (!aggOpt.Value) return LiveMonsterCheckResult.DeadOrIneligible;
+                }
+                return LiveMonsterCheckResult.Eligible;
+            }
+            catch
+            {
+                return LiveMonsterCheckResult.Indeterminate;
+            }
+        }
+
+        public static bool TryIsMonsterLiveAndEligible(long monsterId, bool allowNonAggressive, bool requireRenderable = true)
+        {
+            return CheckMonsterLiveAndEligible(monsterId, allowNonAggressive, requireRenderable) == LiveMonsterCheckResult.Eligible;
+        }
+
+        public bool TryIsMonsterLiveAndEligible(long monsterId, bool allowNonAggressive, bool requireRenderable, int expectedSpawnSeq)
+        {
+            return CheckMonsterLiveAndEligibleWithIncarnation(monsterId, allowNonAggressive, expectedSpawnSeq, requireRenderable) == LiveMonsterCheckResult.Eligible;
+        }
+
+        public int TryReadLiveUnitLandId(long unitId)
+        {
+            if (unitId == 0) return -1;
+            int curLayoutGen = Volatile.Read(ref _layoutGeneration);
+            try
+            {
+                var all = Players.All();
+                if (all != null)
+                {
+                    for (int i = 0; i < all.Count; i++)
+                    {
+                        var pd = all[i];
+                        if (pd != null && pd.player != null && pd.player.Id == unitId)
+                        {
+                            // For heroes, route through read-only HeroPositionResolver (honors pending 1040.Place / 5214.Pursuit
+                            // and current-manager standLand verification without mutating provenance!).
+                            if (pd.characterType == CharacterType.Hero)
+                            {
+                                int heroLand = SafeAuthoritativeHeroLandId(pd, _lastValidatedBoard, out bool confirmed, readOnly: true);
+                                if (confirmed && heroLand >= 0) return heroLand;
+                                if (_confirmedHeroFields.TryGetValue(unitId, out var hc) && hc.LandId >= 0) return hc.LandId;
+                                return -1;
+                            }
+                            int verifiedLand = ReadUnitLandIdVerified(pd, out bool fromVis);
+                            if (fromVis && verifiedLand >= 0) return verifiedLand;
+                            if (_latestLogicalLandByUnit.TryGetValue(unitId, out var logRec) && logRec.LayoutGen == curLayoutGen && logRec.LandId >= 0)
+                                return logRec.LandId;
+                            if (_memories.TryGetValue(unitId, out var mem) && mem.LastLandId >= 0) return mem.LastLandId;
+                            return verifiedLand;
+                        }
+                    }
+                }
+            }
+            catch { }
+            if (_latestLogicalLandByUnit.TryGetValue(unitId, out var fallbackLog) && fallbackLog.LayoutGen == curLayoutGen && fallbackLog.LandId >= 0)
+                return fallbackLog.LandId;
+            return -1;
+        }
+
+        private static readonly FieldInfo BattleCurPlayerIdField = typeof(BattleLogic).GetField(
+            "CurPlayerId",
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
+        private static long TryReadRawCurPlayerId(BattleLogic battle)
+        {
+            if (battle == null) return 0;
+            try
+            {
+                if (BattleCurPlayerIdField != null && BattleCurPlayerIdField.GetValue(battle) is long rawId)
+                {
+                    // Raw BattleLogic.CurPlayerId preserves 0 (no active actor) instead of get_curPlayerId()'s
+                    // PlayerDatas[0] fallback!
+                    return rawId > 0 ? rawId : 0;
+                }
+            }
+            catch { }
+            var cur = SafeGetCurrentPlayer(battle);
+            return (cur != null && cur.player != null) ? cur.player.Id : 0;
+        }
+
+        private static long TryReadCurrentActorId()
+        {
+            try
+            {
+                return TryReadCurrentActorIdCore();
+            }
+            catch { return 0; }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static long TryReadCurrentActorIdCore()
+        {
+            if (!Tools.SimpleSingletonProvider<GameLogicManager>.hasInstance) return 0;
+            return TryReadRawCurPlayerId(Tools.SimpleSingletonProvider<GameLogicManager>.inst.battle);
+        }
+
+        private static bool _roundMemberResolved;
+        private static MemberInfo _roundMember;
+
+        private static int TryReadCurrentRound()
+        {
+            try
+            {
+                return TryReadCurrentRoundCore();
+            }
+            catch { return -1; }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static int TryReadCurrentRoundCore()
+        {
+            if (!Tools.SimpleSingletonProvider<GameLogicManager>.hasInstance) return -1;
+            var room = Tools.SimpleSingletonProvider<GameLogicManager>.inst.room;
+            var info = room != null ? room.curRoomInfo : null;
+            if (info == null) return -1;
+
+            if (!_roundMemberResolved)
+            {
+                _roundMemberResolved = true;
+                var t = info.GetType();
+                _roundMember = (MemberInfo)t.GetProperty("Round", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                    ?? (MemberInfo)t.GetProperty("round", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                    ?? (MemberInfo)t.GetField("Round", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                    ?? t.GetField("round", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            }
+
+            if (_roundMember != null)
+            {
+                object raw = _roundMember is PropertyInfo pi ? pi.GetValue(info) : ((FieldInfo)_roundMember).GetValue(info);
+                if (raw is int iv) return iv;
+                if (raw != null)
+                {
+                    var valProp = raw.GetType().GetProperty("Value");
+                    if (valProp != null && valProp.GetValue(raw) is int rv) return rv;
+                }
+            }
+            return -1;
+        }
+
+        private static int TryReadCurrentMapIndex()
+        {
+            try
+            {
+                return TryReadCurrentMapIndexCore();
+            }
+            catch { return -1; }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static int TryReadCurrentMapIndexCore()
+        {
+            if (!Tools.SimpleSingletonProvider<GameLogicManager>.hasInstance) return -1;
+            var room = Tools.SimpleSingletonProvider<GameLogicManager>.inst.room;
+            var info = room != null ? room.curRoomInfo : null;
+            if (info == null) return -1;
+            int idx = info.MapIndex;
+            return idx >= 0 ? idx : -1;
+        }
+
+        private static bool TryIsUnitThief(long unitId)
+        {
+            if (unitId == 0) return false;
+            try
+            {
+                var pd = Players.Get(unitId);
+                return pd != null && IsThiefMonster(pd);
+            }
+            catch { return false; }
+        }
+
+        private static bool TryIsUnitHero(long unitId)
+        {
+            if (unitId == 0) return false;
+            try
+            {
+                var pd = Players.Get(unitId);
+                return pd != null && pd.characterType == CharacterType.Hero;
+            }
+            catch { return false; }
+        }
+
+        private static readonly FieldInfo BuffContainerDictField = typeof(BuffContainer).GetField(
+            "_buffDict",
+            BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
+        private static bool TryReadDirectLiveBuffEntries(BattlePlayerData pd, out List<LiveBuffEntry> entries)
+        {
+            entries = null;
+            if (pd == null) return false;
+            try
+            {
+                var bc = pd.buffContainer;
+                if (bc == null || BuffContainerDictField == null) return false;
+                if (!(BuffContainerDictField.GetValue(bc) is System.Collections.IDictionary dict)) return false;
+                var list = new List<LiveBuffEntry>(dict.Count);
+                foreach (System.Collections.DictionaryEntry de in dict)
+                {
+                    if (!(de.Value is Buff b)) continue;
+                    int bid = b.BuffId;
+                    if (bid <= 0) continue;
+                    int prog = b.Progress;
+                    int srcSkill = b.Source != null ? b.Source.Id : 0;
+                    long uid = b.UniqueId != 0 ? b.UniqueId : (de.Key is long lk ? lk : 0L);
+                    list.Add(new LiveBuffEntry(uid, bid, prog, srcSkill));
+                }
+                entries = list;
+                return true;
+            }
+            catch
+            {
+                entries = null;
+                return false;
+            }
+        }
+
+        private void TryReadUnitBossMarks(long unitId, out bool? hasProblemStudent, out bool? hasMandarinDuck)
+        {
+            hasProblemStudent = null;
+            hasMandarinDuck = null;
+            if (unitId == 0) return;
+
+            // 1. Direct live BuffContainer._buffDict read (skip outgoing Hero while awaiting 1003 replacement!).
+            bool awaitingReplacement = _reconnectReconciler.IsAwaitingReplacement(unitId);
+            if (!awaitingReplacement)
+            {
+                try
+                {
+                    var pd = Players.Get(unitId);
+                    if (TryReadDirectLiveBuffEntries(pd, out var directEntries))
+                    {
+                        bool foundPs = false;
+                        bool foundMd = false;
+                        for (int i = 0; i < directEntries.Count; i++)
+                        {
+                            int bid = directEntries[i].BuffId;
+                            if (bid == 2101001) foundPs = true;
+                            else if (bid == 10470101) foundMd = true;
+                        }
+                        hasProblemStudent = foundPs;
+                        hasMandarinDuck = foundMd;
+                        return;
+                    }
+                }
+                catch { }
+            }
+
+            // 2. Event-driven live buff ledger: report absence (false) ONLY from a complete inventory!
+            //    On a partial incremental ledger, removing one keyed instance cannot prove no other stack exists.
+            if (_unitBuffLedgers.TryGetValue(unitId, out var ledger) && ledger.HasConfirmedState)
+            {
+                var summary = ledger.BuildSummary();
+                if (ledger.HasCompleteInventory)
+                {
+                    hasProblemStudent = summary.HasProblemStudent;
+                    hasMandarinDuck = summary.HasMandarinDuck;
+                    return;
+                }
+                if (summary.HasProblemStudent) hasProblemStudent = true;
+                if (summary.HasMandarinDuck) hasMandarinDuck = true;
+            }
+
+            // 3. Fallback to last confirmed hero cache ONLY for still-unknown marks and when NOT awaiting replacement.
+            if (!awaitingReplacement && _confirmedHeroFields.TryGetValue(unitId, out var hc) && hc.HasBuffRead)
+            {
+                if (!hasProblemStudent.HasValue) hasProblemStudent = hc.HasProblemStudentMark;
+                if (!hasMandarinDuck.HasValue) hasMandarinDuck = hc.HasMandarinDuckMark;
+            }
+        }
+
+        /// <summary>
+        /// Tri-state unit liveness evaluator with strict source precedence and isolated field reads:
+        /// live <c>Property.HealthState</c>, <c>Property.HP</c>, and <c>Property.maxHP</c> are read
+        /// independently so a throwing getter never skips readable live evidence.
+        /// </summary>
+        private static bool? TryEvaluateUnitLiveness(BattlePlayerData pd)
+        {
+            if (pd == null) return null;
+            bool propHealthNotDead = false;
+            bool propHasPositiveMaxHp = false;
+            bool propHpReadable = false;
+            int propCurHp = 0;
+
+            try
+            {
+                // Read pd.Property ONCE inside try and reuse the captured reference for all isolated property checks.
+                var prop = pd.Property;
+                if (prop != null)
+                {
+                    try
+                    {
+                        if (prop.HealthState == HealthState.Dead) return false;
+                        propHealthNotDead = true;
+                    }
+                    catch { }
+
+                    try
+                    {
+                        if (prop.maxHP > 0) propHasPositiveMaxHp = true;
+                    }
+                    catch { }
+
+                    try
+                    {
+                        if (prop.HP != null)
+                        {
+                            propCurHp = prop.HP.Value;
+                            propHpReadable = true;
+                        }
+                    }
+                    catch { }
+
+                    if (propHpReadable)
+                    {
+                        if (propCurHp > 0) return true;
+                        if (propHasPositiveMaxHp && propCurHp <= 0) return false;
+                        return null;
+                    }
+                }
+            }
+            catch { }
+
+            // Only consult fallback protocol Hero.Hp when live Property.HP was unavailable;
+            // isolate hero.Hp and hero.MaxHp reads so one throwing getter cannot mask the other.
+            try
+            {
+                var hero = pd.player != null ? pd.player.Hero : null;
+                if (hero != null)
+                {
+                    bool heroHpOk = false;
+                    int heroHp = 0;
+                    bool heroMaxOk = false;
+                    int heroMax = 0;
+                    try { heroHp = hero.Hp; heroHpOk = true; } catch { }
+                    try { heroMax = hero.MaxHp; heroMaxOk = true; } catch { }
+                    if (heroHpOk && heroHp > 0) return true;
+                    if (heroHpOk && heroMaxOk && heroMax > 0 && heroHp <= 0) return false;
+                }
+            }
+            catch { }
+
+            return (propHealthNotDead && propHasPositiveMaxHp) ? (bool?)true : null;
+        }
+
+
+
+        private static void SafeHp(BattlePlayerData pd, out int hp, out int maxHp, out bool hasHp, out bool hasMaxHp)
+        {
+            hp = 0;
+            maxHp = 0;
+            hasHp = false;
+            hasMaxHp = false;
+            try
+            {
+                // Capture pd.Property ONCE inside try so a throwing getter never escapes or aborts snapshots.
+                var prop = pd != null ? pd.Property : null;
+                if (prop != null)
+                {
+                    try
+                    {
+                        if (prop.HP != null)
+                        {
+                            hp = prop.HP.Value;
+                            hasHp = true;
+                        }
+                    }
+                    catch { }
+                    try
+                    {
+                        if (prop.maxHP > 0)
+                        {
+                            maxHp = prop.maxHP;
+                            hasMaxHp = true;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+
+            if (!hasHp || !hasMaxHp)
+            {
+                try
+                {
+                    var hero = pd != null && pd.player != null ? pd.player.Hero : null;
+                    if (hero != null)
+                    {
+                        // Isolate protocol hero.Hp and hero.MaxHp reads so a throwing Hp getter never skips a readable MaxHp.
+                        bool heroHpOk = false;
+                        int heroHp = 0;
+                        bool heroMaxOk = false;
+                        int heroMax = 0;
+                        try { heroHp = hero.Hp; heroHpOk = true; } catch { }
+                        try { heroMax = hero.MaxHp; heroMaxOk = true; } catch { }
+
+                        if (!hasMaxHp && heroMaxOk && heroMax > 0)
+                        {
+                            maxHp = heroMax;
+                            hasMaxHp = true;
+                        }
+                        // Shared evidence rule: only accept protocol Hero.Hp as known when Hero.Hp > 0 or Hero.MaxHp > 0
+                        // (never treating an uninitialized protocol Hero.Hp=0, MaxHp=0 as invented "HP 0/max").
+                        if (!hasHp && heroHpOk && (heroHp > 0 || (heroMaxOk && heroMax > 0)))
+                        {
+                            hp = heroHp;
+                            hasHp = true;
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private static bool TryCheckRosterMonsterAlive(BattlePlayerData pd, out bool isAlive)
+        {
+            isAlive = true;
+            if (pd == null) return false;
+            var verdict = TryEvaluateUnitLiveness(pd);
+            if (!verdict.HasValue) return false;
+            isAlive = verdict.Value;
+            return true;
+        }
+
+        private bool HasFreshPositiveHpForRevival(BattlePlayerData pd, long unitId, MonsterMemory mem)
+        {
+            // Accept either a confirmed post-suspension positive HP event OR an observed live 0 -> positive transition
+            // (never resuming from stale pre-death positive Property.HP before deferred lethal presentation applies!).
+            if (unitId > 0 && _eventHpByUnit.TryGetValue(unitId, out int evHp) && evHp > 0)
+            {
+                return true;
+            }
+            if (pd != null)
+            {
+                try
+                {
+                    var prop = pd.Property;
+                    if (prop != null)
+                    {
+                        try
+                        {
+                            if (prop.HealthState == HealthState.Dead)
+                            {
+                                if (mem != null) mem.SawZeroLiveHpDuringSuspension = true;
+                                return false;
+                            }
+                        }
+                        catch { }
+                        try
+                        {
+                            if (prop.HP != null)
+                            {
+                                if (prop.HP.Value <= 0)
+                                {
+                                    if (mem != null) mem.SawZeroLiveHpDuringSuspension = true;
+                                    return false;
+                                }
+                                return mem != null && mem.SawZeroLiveHpDuringSuspension;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            }
+            return false;
+        }
+
+        private bool EvaluateZeroHpWardenRevive(long monsterId, BattlePlayerData pd, int reportedHeroId, int reportedMaxHp, double nowSec, bool allowStartTimer)
+        {
+            if (monsterId <= 0) return false;
+            bool hasMem = _memories.TryGetValue(monsterId, out var mem);
+            if (hasMem && mem.LastHeroId > 0 && reportedHeroId > 0 && mem.LastHeroId != reportedHeroId) return false;
+
+            int effHeroId = reportedHeroId > 0 ? reportedHeroId : (hasMem ? mem.LastHeroId : 0);
+            int effMaxHp = reportedMaxHp > 0 ? reportedMaxHp : (hasMem ? mem.LastMaxHp : 0);
+            bool wardenRevealed = hasMem && mem.WardenRevealedLatched;
+            if (!wardenRevealed && effHeroId == 1067 && IsWardenTrueCulpritRevealed(pd, monsterId))
+            {
+                wardenRevealed = true;
+                if (hasMem) mem.WardenRevealedLatched = true;
+            }
+            bool within = MonsterClassifier.IsWithinWardenReviveWindow(
+                hasActiveMemory: hasMem,
+                alreadyRetiredCurrentIncarnation: _retiredZeroHpWardenIds.Contains(monsterId),
+                isMarkedDisappeared: _presenceLedger.IsMarkedDisappeared(monsterId),
+                suspendedSinceSec: hasMem ? mem.ZeroHpSuspendedSinceSec : -1.0,
+                heroId: effHeroId,
+                maxHp: effMaxHp,
+                wardenRevealed: wardenRevealed,
+                nowSec: nowSec,
+                graceSec: WardenReviveGraceSec);
+            if (within && hasMem && allowStartTimer && mem.ZeroHpSuspendedSinceSec < 0.0)
+            {
+                mem.ZeroHpSuspendedSinceSec = nowSec;
+                // Record whether live Property.HP has already dropped to <= 0 / Dead so deferred lethal damage
+                // cannot resume immediately from stale pre-death positive Property.HP!
+                bool liveAlreadyZeroOrDead = false;
+                if (pd != null)
+                {
+                    try
+                    {
+                        var prop = pd.Property;
+                        if (prop != null)
+                        {
+                            try { if (prop.HealthState == HealthState.Dead) liveAlreadyZeroOrDead = true; } catch { }
+                            try { if (prop.HP != null && prop.HP.Value <= 0) liveAlreadyZeroOrDead = true; } catch { }
+                        }
+                    }
+                    catch { }
+                }
+                mem.SawZeroLiveHpDuringSuspension = liveAlreadyZeroOrDead;
+                // Drop any pre-death positive event HP so revival strictly requires fresh post-suspension positive HP!
+                if (_eventHpByUnit.TryGetValue(monsterId, out int priorEvHp) && priorEvHp > 0)
+                {
+                    _eventHpByUnit.Remove(monsterId);
+                }
+            }
+            return within;
+        }
+
+        public MonsterLifecycleVerdict CheckMonsterLifecycle(long monsterId, int expectedSpawnSeq = 0)
+        {
+            if (monsterId == 0) return MonsterLifecycleVerdict.ConfirmedDead;
+            try
+            {
+                DrainPresenceEventQueue();
+                if (_presenceLedger.IsMarkedDisappeared(monsterId)) return MonsterLifecycleVerdict.ConfirmedDead;
+                if (expectedSpawnSeq > 0)
+                {
+                    if (_memories.TryGetValue(monsterId, out var seqMem))
+                    {
+                        if (seqMem.SpawnSequence != expectedSpawnSeq) return MonsterLifecycleVerdict.ConfirmedDead;
+                    }
+                    else if (_retiredMonsterSec.ContainsKey(monsterId) || _retiredZeroHpWardenIds.Contains(monsterId))
+                    {
+                        return MonsterLifecycleVerdict.ConfirmedDead;
+                    }
+                }
+                var allUnits = Players.All();
+                if (allUnits == null || allUnits.Count == 0) return MonsterLifecycleVerdict.Indeterminate;
+
+                bool allEntriesReadable = true;
+                bool sawAnyMonster = false;
+                var seenKnownHeroes = new HashSet<long>();
+                BattlePlayerData matchedMonster = null;
+                int matchedIdCount = 0;
+                bool matchedNonMonster = false;
+
+                for (int i = 0; i < allUnits.Count; i++)
+                {
+                    var pd = allUnits[i];
+                    if (pd == null || pd.player == null)
+                    {
+                        allEntriesReadable = false;
+                        continue;
+                    }
+                    long uid;
+                    try { uid = pd.player.Id; } catch { allEntriesReadable = false; continue; }
+                    CharacterType cType = CharacterType.None;
+                    try { cType = pd.characterType; } catch { allEntriesReadable = false; continue; }
+
+                    if (cType == CharacterType.Hero && _knownPlayerIds.Contains(uid))
+                    {
+                        seenKnownHeroes.Add(uid);
+                    }
+                    else if (cType == CharacterType.Monster)
+                    {
+                        sawAnyMonster = true;
+                    }
+
+                    if (uid == monsterId)
+                    {
+                        matchedIdCount++;
+                        if (cType == CharacterType.Monster) matchedMonster = pd;
+                        else matchedNonMonster = true;
+                    }
+                }
+
+                if (matchedIdCount > 1)
+                {
+                    if (_memories.TryGetValue(monsterId, out var dupMem) &&
+                        (expectedSpawnSeq <= 0 || dupMem.SpawnSequence == expectedSpawnSeq))
+                    {
+                        return MonsterLifecycleVerdict.IdentityConflict;
+                    }
+                    return MonsterLifecycleVerdict.Indeterminate;
+                }
+                if (matchedIdCount == 1)
+                {
+                    if (matchedNonMonster || matchedMonster == null) return MonsterLifecycleVerdict.Indeterminate;
+                    if (_presenceLedger.IsMarkedDisappeared(monsterId)) return MonsterLifecycleVerdict.ConfirmedDead;
+                    if (IsRetiredLethalMonsterStillSameObject(monsterId, matchedMonster)) return MonsterLifecycleVerdict.ConfirmedDead;
+                    if (_reconnectReconciler.IsAwaitingPendingSpawnReplacement(monsterId)) return MonsterLifecycleVerdict.PendingReplacement;
+                    bool isSuspendedWarden = _memories.TryGetValue(monsterId, out var suspMem) && suspMem.IsZeroHpSuspended;
+                    if (!TryCheckRosterMonsterAlive(matchedMonster, out bool isAlive)) return MonsterLifecycleVerdict.Indeterminate;
+                    if (!isAlive || (isSuspendedWarden && !HasFreshPositiveHpForRevival(matchedMonster, monsterId, suspMem)))
+                    {
+                        // Match SyncAndSnapshot's replacement decision: do NOT unlock/clear selection on an outgoing
+                        // zero-HP corpse while a 1003 reconnect replacement is still pending!
+                        if (_reconnectReconciler.IsAwaitingReplacement(monsterId))
+                            return MonsterLifecycleVerdict.PendingReplacement;
+                        // Shared deadline-aware decision with SyncAndSnapshot: NEVER reconstruct SuspendedReviving
+                        // after the 2.0s deadline has expired or the current incarnation was retired!
+                        int heroId = SafeHeroId(matchedMonster);
+                        SafeHp(matchedMonster, out _, out int maxHp, out _, out _);
+                        double nowSec = MonotonicSeconds();
+                        if (EvaluateZeroHpWardenRevive(monsterId, matchedMonster, heroId, maxHp, nowSec, allowStartTimer: true))
+                            return MonsterLifecycleVerdict.SuspendedReviving;
+                        return MonsterLifecycleVerdict.ConfirmedDead;
+                    }
+                    var vis = TryGetAnimatorVisibility(matchedMonster);
+                    var presence = EvaluateMonsterPresence(monsterId, matchedMonster, _lastValidatedBoard, vis, allowRecordQuarantine: false);
+                    if (presence == UnitPresenceStatus.ConfirmedAbsent) return MonsterLifecycleVerdict.ConfirmedDead;
+                    if (presence == UnitPresenceStatus.HiddenQuarantined) return MonsterLifecycleVerdict.QuarantinedHidden;
+                    return MonsterLifecycleVerdict.Alive;
+                }
+
+                // If the monster is absent from the roster while within its 2.0s Warden suspension window,
+                // retain SuspendedReviving until either revival or deadline expiration!
+                double absentNowSec = MonotonicSeconds();
+                if (_memories.TryGetValue(monsterId, out var absentMem) &&
+                    MonsterClassifier.ShouldProtectSuspendedFromAbsence(absentMem.IsZeroHpSuspended, absentMem.ZeroHpSuspendedSinceSec, absentNowSec, WardenReviveGraceSec))
+                {
+                    return MonsterLifecycleVerdict.SuspendedReviving;
+                }
+
+                if (!allEntriesReadable || seenKnownHeroes.Count < _knownPlayerIds.Count) return MonsterLifecycleVerdict.Indeterminate;
+                if (_retiredMonsterSec.ContainsKey(monsterId) || _retiredZeroHpWardenIds.Contains(monsterId))
+                    return MonsterLifecycleVerdict.ConfirmedDead;
+                if (sawAnyMonster && !_memories.ContainsKey(monsterId) && !_rosterAliveMonsterIds.Contains(monsterId))
+                    return MonsterLifecycleVerdict.ConfirmedDead;
+                return MonsterLifecycleVerdict.Indeterminate;
+            }
+            catch
+            {
+                return MonsterLifecycleVerdict.Indeterminate;
+            }
+        }
+
+        public bool IsMonsterConfirmedDead(long monsterId)
+        {
+            return CheckMonsterLifecycle(monsterId) == MonsterLifecycleVerdict.ConfirmedDead;
+        }
+
+
+
+        private static bool? TryReadIsNormalAggressive(BattlePlayerData pd)
+        {
+            try
+            {
+                var hero = pd != null && pd.player != null ? pd.player.Hero : null;
+                if (hero == null) return null;
+                return MonsterClassifier.TryClassifyAggressive((int)hero.MonsterType);
+            }
+            catch { return null; }
+        }
+
+        private static bool SafeIsLaunchFight(BattlePlayerData pd)
+        {
+            try { return pd.player != null && pd.player.Hero != null && pd.player.Hero.IsLaunchFight; }
+            catch { return false; }
+        }
+
+        private static BattlePlayerData SafeGetCurrentPlayer(BattleLogic battle)
+        {
+            try { return battle.GetCurrentPlayer(); } catch { return null; }
+        }
+
+        private static int SafeLandId(BattlePlayerData pd)
+        {
+            return SafeLandId(pd, out _);
+        }
+
+        private static int SafeLandId(BattlePlayerData pd, out bool fromVisual)
+        {
+            fromVisual = false;
+            if (pd == null) return -1;
+            try
+            {
+                if (UnityObject.IsAlive(pd.CharacterInst) && pd.CharacterInst.standLand != null && UnityObject.IsAlive(pd.CharacterInst.standLand))
+                {
+                    // Set fromVisual ONLY AFTER standLand.Id succeeds so an exception never mislabels protocol fallback as visual!
+                    int slId = pd.CharacterInst.standLand.Id;
+                    fromVisual = true;
+                    return slId;
+                }
+            }
+            catch { }
+            try
+            {
+                if (pd.player != null) return pd.player.NodeId;
+            }
+            catch { }
+            return -1;
+        }
+
+        /// <summary>
+        /// Reads a unit's board tile while verifying that any visual <c>standLand</c> object belongs to the
+        /// currently captured <see cref="LandManager"/> (rejecting stale pre-replacement standLand instances
+        /// with overlapping tile IDs).
+        /// </summary>
+        private int ReadUnitLandIdVerified(BattlePlayerData pd, out bool fromVerifiedVisual)
+        {
+            fromVerifiedVisual = false;
+            if (pd == null) return -1;
+            try
+            {
+                if (UnityObject.IsAlive(pd.CharacterInst) && pd.CharacterInst.standLand != null && UnityObject.IsAlive(pd.CharacterInst.standLand))
+                {
+                    var sl = pd.CharacterInst.standLand;
+                    int slId = sl.Id;
+                    bool verified = _currentLayoutLandById.Count > 0 &&
+                                    _currentLayoutLandById.TryGetValue(slId, out var expectedLand) &&
+                                    ReferenceEquals(sl, expectedLand);
+                    if (verified)
+                    {
+                        fromVerifiedVisual = true;
+                        return slId;
+                    }
+                }
+            }
+            catch { }
+            try
+            {
+                if (pd.player != null) return pd.player.NodeId;
+            }
+            catch { }
+            return -1;
+        }
+
+        /// <summary>
+        /// Authoritative live hero tile resolver verified against <c>AstralParty.Runtime.dll</c> movement semantics:
+        /// prefers <c>Character.standLand</c> verified on the current <c>LandManager</c> (because normal dice
+        /// movement <c>MoveS2C</c> only updates <c>Character.standLand</c> and leaves <c>RoomPlayer.NodeId</c>
+        /// frozen at the hero's spawn or last <c>1040.Place</c> tile), falling back to <c>RoomPlayer.NodeId</c>
+        /// only when <c>standLand</c> is unavailable and <c>RoomPlayer.NodeId</c> is proven fresh.
+        /// </summary>
+        private int SafeAuthoritativeHeroLandId(BattlePlayerData pd, BoardGraph board, out bool confirmedOnCurrentLayout, bool readOnly = false)
+        {
+            confirmedOnCurrentLayout = false;
+            if (pd == null) return -1;
+
+            long pid = 0;
+            int protoNode = -1;
+            try
+            {
+                if (pd.player != null)
+                {
+                    pid = pd.player.Id;
+                    protoNode = pd.player.NodeId;
+                }
+            }
+            catch { }
+
+            int standLandId = -1;
+            bool standLandVerifiedOnCurrentManager = false;
+            try
+            {
+                if (UnityObject.IsAlive(pd.CharacterInst) && pd.CharacterInst.standLand != null && UnityObject.IsAlive(pd.CharacterInst.standLand))
+                {
+                    var sl = pd.CharacterInst.standLand;
+                    int idRead = sl.Id;
+                    standLandId = idRead;
+                    standLandVerifiedOnCurrentManager =
+                        _currentLayoutLandById.Count > 0 &&
+                        _currentLayoutLandById.TryGetValue(standLandId, out var expectedLand) &&
+                        ReferenceEquals(sl, expectedLand);
+                }
+            }
+            catch { }
+
+            bool hasPriorLayout = _previousBoardBeforeTopologyChange != null || _preLayoutHeroProtoNodeId.Count > 0;
+            bool prevBoardContainsProto = protoNode >= 0 &&
+                                          _previousBoardBeforeTopologyChange != null &&
+                                          _previousBoardBeforeTopologyChange.Contains(protoNode);
+            int? preLayoutProto = (pid > 0 && _preLayoutHeroProtoNodeId.TryGetValue(pid, out int oldProto)) ? (int?)oldProto : null;
+            int? lastSeenProto = (pid > 0 && _lastHeroProtoNodeId.TryGetValue(pid, out int prevProto)) ? (int?)prevProto : null;
+            bool visualConfirmedBefore = pid > 0 && _heroVisualConfirmedOnCurrentLayout.Contains(pid);
+
+            int curLayoutGen = Volatile.Read(ref _layoutGeneration);
+            int curSnapGen = _rosterSnapshotGeneration;
+            int pendingLand = -1;
+            long pendingSeq = 0;
+            long ackedSeq = 0;
+            if (pid > 0 && _pendingLogicalRelocByUnit.TryGetValue(pid, out var plr) &&
+                plr.LayoutGen == curLayoutGen && plr.SnapshotGen == curSnapGen)
+            {
+                pendingLand = plr.LandId;
+                pendingSeq = plr.EventSeq;
+                bool subAcked = plr.AcknowledgedEventSeq > plr.EventSeq ||
+                                (plr.AcknowledgedEventSeq == plr.EventSeq && plr.AcknowledgedSubIndex >= plr.SubIndex);
+                ackedSeq = subAcked ? plr.EventSeq : Math.Min(plr.AcknowledgedEventSeq, plr.EventSeq - 1);
+            }
+            bool walkedSinceSnap = pid > 0 && _observedWalkSinceSnapshotIds.Contains(pid);
+
+            var resolved = HeroPositionResolver.ResolveWithEvents(
+                board,
+                standLandId,
+                standLandVerifiedOnCurrentManager,
+                hasCurrentManagerLandMap: _currentLayoutLandById.Count > 0,
+                protoNodeId: protoNode,
+                hasPriorLayout: hasPriorLayout,
+                prevBoardContainsProto: prevBoardContainsProto,
+                preLayoutProtoNodeId: preLayoutProto,
+                lastSeenProtoNodeId: lastSeenProto,
+                visualConfirmedOnCurrentLayout: visualConfirmedBefore,
+                pendingLogicalLandId: pendingLand,
+                pendingLogicalEventSeq: pendingSeq,
+                acknowledgedLogicalEventSeq: ackedSeq,
+                hasFreshFullSnapshot: _hasSeenFreshFullSnapshot,
+                observedWalkSinceSnapshot: walkedSinceSnap);
+
+            if (!readOnly)
+            {
+                if (resolved.ShouldBaselineUnconfirmedPostLayoutProto && pid > 0 && protoNode >= 0)
+                {
+                    _preLayoutHeroProtoNodeId[pid] = protoNode;
+                }
+                if (resolved.ConfirmedOnCurrentLayout && resolved.LandId >= 0 && pid > 0)
+                {
+                    _heroConfirmedOnCurrentLayout.Add(pid);
+                    if (resolved.UsedVerifiedVisual) _heroVisualConfirmedOnCurrentLayout.Add(pid);
+                    if (resolved.ShouldUpdateLastSeenProto && protoNode >= 0) _lastHeroProtoNodeId[pid] = protoNode;
+                    if (_pendingLogicalRelocByUnit.TryGetValue(pid, out var plrMut) &&
+                        plrMut.LayoutGen == curLayoutGen &&
+                        plrMut.SnapshotGen == curSnapGen &&
+                        resolved.AcknowledgedEventSeq >= plrMut.EventSeq &&
+                        (plrMut.EventSeq > plrMut.AcknowledgedEventSeq ||
+                         (plrMut.EventSeq == plrMut.AcknowledgedEventSeq && plrMut.SubIndex > plrMut.AcknowledgedSubIndex)))
+                    {
+                        plrMut.AcknowledgedEventSeq = plrMut.EventSeq;
+                        plrMut.AcknowledgedSubIndex = plrMut.SubIndex;
+                        _pendingLogicalRelocByUnit[pid] = plrMut;
+                    }
+                }
+            }
+
+            if (resolved.ConfirmedOnCurrentLayout && resolved.LandId >= 0)
+            {
+                confirmedOnCurrentLayout = true;
+                return resolved.LandId;
+            }
+
+            return -1;
+        }
+
+        private static int SafeRoomPlayerNodeId(BattlePlayerData pd)
+        {
+            if (pd == null) return -1;
+            try
+            {
+                if (pd.player != null) return pd.player.NodeId;
+            }
+            catch { }
+            return -1;
+        }
+
+        private static int SafeRoomPlayerBackNodeId(BattlePlayerData pd)
+        {
+            if (pd == null) return -1;
+            try
+            {
+                if (pd.player != null) return pd.player.BackNodeId;
+            }
+            catch { }
+            return -1;
+        }
+
+        private static int SafeFromLandId(BattlePlayerData pd)
+        {
+            if (pd == null) return -1;
+            try
+            {
+                var ch = pd.CharacterInst;
+                if (UnityObject.IsAlive(ch))
+                    return ch.fromLandId; // Trust live Character.fromLandId directly (including explicit -1!)
+            }
+            catch { }
+            try
+            {
+                // Trust live RoomPlayer.BackNodeId directly (including explicit -1!) without falling through to frozen Hero.BackNodeId!
+                if (pd.player != null)
+                    return pd.player.BackNodeId;
+            }
+            catch { }
+            return -1;
+        }
+
+
+
+        private static int SafeCanStep(Character ch)
+        {
+            try { return ch != null ? Math.Max(0, ch.canStep) : 0; } catch { return 0; }
+        }
+
+        private static int SafeHeroId(BattlePlayerData pd)
+        {
+            try
+            {
+                if (pd.player != null && pd.player.Hero != null && pd.player.Hero.HeroId > 0)
+                    return pd.player.Hero.HeroId;
+            }
+            catch { }
+            try
+            {
+                if (pd.player != null && pd.player.characterConfig != null)
+                    return pd.player.characterConfig.Id;
+            }
+            catch { }
+            return 0;
+        }
+
+        private static int? TryReadActionWeight(BattlePlayerData pd)
+        {
+            try
+            {
+                if (pd == null || pd.player == null || pd.player.Hero == null) return null;
+                return pd.player.Hero.ActionWeight;
+            }
+            catch { return null; }
+        }
+
+        private static bool? SafeActionEnd(BattlePlayerData pd)
+        {
+            try
+            {
+                if (pd == null || pd.player == null || pd.player.Hero == null) return null;
+                return pd.player.Hero.ActionEnd;
+            }
+            catch { return null; }
+        }
+
+        private static string ResolveMonsterName(BattlePlayerData pd, int heroId, out bool isProvisional)
+        {
+            isProvisional = false;
+            try
+            {
+                if (heroId > 0)
+                {
+                    string n = CharacterHandle.GetCharacterName(heroId, CharacterType.Monster);
+                    if (!string.IsNullOrEmpty(n)) return n;
+                }
+            }
+            catch { }
+            isProvisional = true;
+            try
+            {
+                string n = Players.SafeNick(pd);
+                if (!string.IsNullOrEmpty(n)) return n;
+            }
+            catch { }
+            return "怪物";
+        }
+    }
+}

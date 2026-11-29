@@ -3,8 +3,10 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using MonsterPathPredictor.Core;
+#if HAS_GAME_REFS
 using MonsterPathPredictor.Runtime;
 using party.protocol;
+#endif
 using Xunit;
 
 namespace MonsterPathPredictor.Tests
@@ -97,6 +99,33 @@ namespace MonsterPathPredictor.Tests
             Assert.False(rtPolled.HasActedThisRound(501));
         }
 
+        [Fact]
+        public void R2_CoreFixes_SameIdReplacementFirstRoll_And_CompactedSpawnReplay()
+        {
+            // R2-M2: Poll 501 before first roll -> retire 501 -> respawn 501 -> poll 1 owned roll -> switch to 502.
+            // Replacement's first owned roll must NOT be absorbed by dead actor's _actorAwaitingFirstDice!
+            var rt = new ActionRoundTracker();
+            rt.ObserveWithOwnedRolls(true, 501, 1, 0, id => id == 501 || id == 502, _ => false);
+            int seqBefore = rt.TurnSequence;
+            rt.RemoveDeadMonster(501);
+            var step = rt.ObserveWithOwnedRolls(true, 501, 1, 1, id => id == 501 || id == 502, _ => false);
+            Assert.True(step.BoundaryAdvanced);
+            Assert.Equal(seqBefore + 1, rt.TurnSequence);
+            rt.ObserveWithOwnedRolls(true, 502, 1, 0, id => id == 501 || id == 502, _ => false);
+            Assert.True(rt.HasActedThisRound(501));
+
+            // R2-H4 (Core segment compaction): Spawn(A) -> Disappear -> Replay Spawn(A) stays Disappear!
+            var compacted = UnitPresenceLedger.CompactSequencedEvents(new[]
+            {
+                new SequencedPresenceEvent(10, PresenceEventKind.Spawn, 808, spawnPayloadHash: 777L),
+                new SequencedPresenceEvent(11, PresenceEventKind.Disappear, 808),
+                new SequencedPresenceEvent(12, PresenceEventKind.Spawn, 808, spawnPayloadHash: 777L)
+            });
+            var ev = Assert.Single(compacted);
+            Assert.Equal(PresenceEventKind.Disappear, ev.Kind);
+        }
+
+#if HAS_GAME_REFS
         [Fact]
         public void R1_TrackerFixes_Canceled1086_Repeated1086_And_RetiredDuplicateSpawn()
         {
@@ -213,5 +242,237 @@ namespace MonsterPathPredictor.Tests
             Assert.True(retiredSec.ContainsKey(808L));
             Assert.False(hpBase.Contains(808L));
         }
+
+        [Fact]
+        public void R2_TrackerFixes_1096DisappearFlush_ConsumedTileOrder_DeferredPlace_And_LargeBundle257()
+        {
+            var t = typeof(MonsterStateTracker);
+            var mSkillMove = t.GetMethod("OnSkillMoveEffectsNotify", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mAttr = t.GetMethod("OnHeroAttrUpdated", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mDrain = t.GetMethod("DrainLiveAttrAndRelocationQueues", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fEventHp = t.GetField("_eventHpByUnit", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fLatestLog = t.GetField("_latestLogicalLandByUnit", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fPendingReloc = t.GetField("_pendingLogicalRelocByUnit", BindingFlags.Instance | BindingFlags.NonPublic);
+
+            MonsterStateTracker NewTracker()
+            {
+                var tr = new MonsterStateTracker();
+                t.GetField("_acceptEvents", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tr, true);
+                t.GetField("_layoutGeneration", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tr, 1);
+                return tr;
+            }
+
+            HeroSkillMoveEffectS2C MakeHpBundle(long moverId, int landId, long targetId, int realHp, int changeHp = 0, int maxHp = 10)
+            {
+                var msg = new HeroSkillMoveEffectS2C { PlayerId = moverId };
+                var tile = new HeroSkillMoveEffect();
+                var upd = new UpdateHeroAttrS2C { PlayerId = moverId };
+                upd.EffectDatas.Add(new HeroAttrEffect
+                {
+                    PlayerId = targetId,
+                    Hp = new HeroHpChangeS2C { PlayerId = targetId, RealHp = realHp, RealChangeHp = changeHp, MaxHp = maxHp }
+                });
+                tile.Effects.Add(upd);
+                msg.EffectData[landId] = tile;
+                return msg;
+            }
+
+            UpdateHeroAttrS2C MakeDisappear(long unitId)
+            {
+                var upd = new UpdateHeroAttrS2C { PlayerId = unitId };
+                upd.EffectDatas.Add(new HeroAttrEffect
+                {
+                    PlayerId = unitId,
+                    Disappear = new HeroDisappearS2C { PlayerId = unitId }
+                });
+                return upd;
+            }
+
+            // R2-H2 Variant A: Install A(HP(501)=2), then 1096(B) + Disappear(B) -> A still flushes!
+            var trA = NewTracker();
+            mSkillMove.Invoke(trA, new object[] { MakeHpBundle(101, 5, 501, 2) });
+            mDrain.Invoke(trA, null);
+            var msgBEmpty = new HeroSkillMoveEffectS2C { PlayerId = 102 };
+            msgBEmpty.EffectData[6] = new HeroSkillMoveEffect();
+            mSkillMove.Invoke(trA, new object[] { msgBEmpty });
+            mAttr.Invoke(trA, new object[] { MakeDisappear(102) });
+            mDrain.Invoke(trA, null);
+            Assert.Equal(2, ((Dictionary<long, int>)fEventHp.GetValue(trA))[501L]);
+
+            // R2-H2 Variant B: Install A(HP(501)=2), then 1096(B) + Disappear(A) -> A flushes BEFORE retirement!
+            var trB = NewTracker();
+            mSkillMove.Invoke(trB, new object[] { MakeHpBundle(101, 5, 501, 2) });
+            mDrain.Invoke(trB, null);
+            mSkillMove.Invoke(trB, new object[] { msgBEmpty });
+            mAttr.Invoke(trB, new object[] { MakeDisappear(101) });
+            mDrain.Invoke(trB, null);
+            Assert.Equal(2, ((Dictionary<long, int>)fEventHp.GetValue(trB))[501L]);
+
+            // R2-H3 Half 1 & Half 2: Tile 5 consumed before ordinary HP(501)=9, then superseding 1096(B) flushes tile 6.
+            var trC = NewTracker();
+            var msgTwo = MakeHpBundle(101, 5, 501, 2);
+            var tile6 = new HeroSkillMoveEffect();
+            var upd6 = new UpdateHeroAttrS2C { PlayerId = 101 };
+            upd6.EffectDatas.Add(new HeroAttrEffect
+            {
+                PlayerId = 502,
+                Hp = new HeroHpChangeS2C { PlayerId = 502, RealHp = 4, MaxHp = 10 }
+            });
+            tile6.Effects.Add(upd6);
+            msgTwo.EffectData[6] = tile6;
+            mSkillMove.Invoke(trC, new object[] { msgTwo });
+            mDrain.Invoke(trC, null);
+            msgTwo.EffectData.Remove(5); // Client consumes tile 5
+            var ord9 = new UpdateHeroAttrS2C { PlayerId = 102 };
+            ord9.EffectDatas.Add(new HeroAttrEffect { PlayerId = 501, Hp = new HeroHpChangeS2C { PlayerId = 501, RealHp = 9, MaxHp = 10 } });
+            mAttr.Invoke(trC, new object[] { ord9 });
+            mSkillMove.Invoke(trC, new object[] { msgBEmpty });
+            mDrain.Invoke(trC, null);
+            var hpC = (Dictionary<long, int>)fEventHp.GetValue(trC);
+            Assert.Equal(9, hpC[501L]);
+            Assert.Equal(4, hpC[502L]);
+
+            // R2-M1: Deferred Place(501, 9) flushed after ordinary Place(501, 4) finishes at 9.
+            var trD = NewTracker();
+            var msgPlace = new HeroSkillMoveEffectS2C { PlayerId = 101 };
+            var tileP = new HeroSkillMoveEffect();
+            var updP = new UpdateHeroAttrS2C { PlayerId = 101 };
+            updP.EffectDatas.Add(new HeroAttrEffect
+            {
+                PlayerId = 501,
+                Place = new HeroPlaceChangeS2C { PlayerId = 501, Place = new party.model.HeroPlace { NodeId = 9, BackNodeId = 8 } }
+            });
+            tileP.Effects.Add(updP);
+            msgPlace.EffectData[5] = tileP;
+            mSkillMove.Invoke(trD, new object[] { msgPlace });
+            mDrain.Invoke(trD, null);
+            var ordPlace4 = new UpdateHeroAttrS2C { PlayerId = 102 };
+            ordPlace4.EffectDatas.Add(new HeroAttrEffect
+            {
+                PlayerId = 501,
+                Place = new HeroPlaceChangeS2C { PlayerId = 501, Place = new party.model.HeroPlace { NodeId = 4, BackNodeId = 3 } }
+            });
+            mAttr.Invoke(trD, new object[] { ordPlace4 });
+            mSkillMove.Invoke(trD, new object[] { msgBEmpty });
+            mDrain.Invoke(trD, null);
+            var latestD = (Dictionary<long, (int LandId, long Seq, int SubIndex, int LayoutGen)>)fLatestLog.GetValue(trD);
+            Assert.Equal(9, latestD[501L].LandId);
+            Assert.True(((System.Collections.IDictionary)fPendingReloc.GetValue(trD)).Contains(501L));
+
+            // R2-L1: Single 1096 bundle with 257 -1 HP deltas on 1000 HP ends at 743 (zero queue eviction!).
+            var trE = NewTracker();
+            var init1000 = new UpdateHeroAttrS2C { PlayerId = 501 };
+            init1000.EffectDatas.Add(new HeroAttrEffect { PlayerId = 501, Hp = new HeroHpChangeS2C { PlayerId = 501, RealHp = 1000, MaxHp = 1000 } });
+            mAttr.Invoke(trE, new object[] { init1000 });
+            mDrain.Invoke(trE, null);
+            var msg257 = new HeroSkillMoveEffectS2C { PlayerId = 101 };
+            var tile257 = new HeroSkillMoveEffect();
+            var upd257 = new UpdateHeroAttrS2C { PlayerId = 101 };
+            for (int i = 0; i < 257; i++)
+            {
+                upd257.EffectDatas.Add(new HeroAttrEffect { PlayerId = 501, Hp = new HeroHpChangeS2C { PlayerId = 501, RealHp = 0, RealChangeHp = -1, MaxHp = 1000 } });
+            }
+            tile257.Effects.Add(upd257);
+            msg257.EffectData[5] = tile257;
+            mSkillMove.Invoke(trE, new object[] { msg257 });
+            mDrain.Invoke(trE, null);
+            mSkillMove.Invoke(trE, new object[] { msgBEmpty });
+            mDrain.Invoke(trE, null);
+            Assert.Equal(743, ((Dictionary<long, int>)fEventHp.GetValue(trE))[501L]);
+        }
+
+        [Fact]
+        public void R2_TrackerFixes_CompactedDuplicate1018_OlderIncarnationReplay_Chained1086Cancel_And_StaleScanVersion()
+        {
+            var t = typeof(MonsterStateTracker);
+            var mSpawn = t.GetMethod("OnMonsterRefreshNotify", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mAttr = t.GetMethod("OnHeroAttrUpdated", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mMapChange = t.GetMethod("OnMapIndexChangedNotify", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mPursuit = t.GetMethod("OnMonsterPursuitNotify", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mDrain = t.GetMethod("DrainLiveAttrAndRelocationQueues", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fAliveIds = t.GetField("_rosterAliveMonsterIds", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fHpBase = t.GetField("_observedHpBaselineByUnit", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fLatestLog = t.GetField("_latestLogicalLandByUnit", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fCapturedIdx = t.GetField("_capturedMapIndex", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fPendingTarget = t.GetField("_pendingTargetMapIndex", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fPendingTrans = t.GetField("_pendingMapLayoutTransition", BindingFlags.Instance | BindingFlags.NonPublic);
+
+            MonsterStateTracker NewTracker()
+            {
+                var tr = new MonsterStateTracker();
+                t.GetField("_acceptEvents", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tr, true);
+                t.GetField("_lastCapturedLandManager", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tr, new object());
+                fCapturedIdx.SetValue(tr, 0);
+                t.GetField("_layoutGeneration", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tr, 1);
+                return tr;
+            }
+
+            // R2-H4: Spawn 808 -> drain -> Disappear(808) + Replay Spawn(808) + 260 unrelated disappears (compaction!) -> 808 stays retired!
+            var tr1 = NewTracker();
+            var spawnA = new MonsterRefreshS2C
+            {
+                Monster = new party.model.Player
+                {
+                    Id = 808,
+                    Hero = new party.model.Hero { HeroId = 1001, UniqueNum = 1, NodeId = 2, BackNodeId = -1, Hp = 3, MaxHp = 10 }
+                }
+            };
+            mSpawn.Invoke(tr1, new object[] { spawnA });
+            mDrain.Invoke(tr1, null);
+            var dis808 = new UpdateHeroAttrS2C { PlayerId = 808 };
+            dis808.EffectDatas.Add(new HeroAttrEffect { PlayerId = 808, Disappear = new HeroDisappearS2C { PlayerId = 808 } });
+            mAttr.Invoke(tr1, new object[] { dis808 });
+            mSpawn.Invoke(tr1, new object[] { spawnA });
+            for (int i = 0; i < 260; i++)
+            {
+                long uid = 9000 + i;
+                var d = new UpdateHeroAttrS2C { PlayerId = uid };
+                d.EffectDatas.Add(new HeroAttrEffect { PlayerId = uid, Disappear = new HeroDisappearS2C { PlayerId = uid } });
+                mAttr.Invoke(tr1, new object[] { d });
+            }
+            mDrain.Invoke(tr1, null);
+            Assert.DoesNotContain(808L, (HashSet<long>)fAliveIds.GetValue(tr1));
+
+            // R2-H5: Spawn A (UniqueNum=1, HP=3) -> Spawn B (UniqueNum=2, HP=8) -> Replay A -> B & HP 8/10 stay intact!
+            var tr2 = NewTracker();
+            var spawnB = new MonsterRefreshS2C
+            {
+                Monster = new party.model.Player
+                {
+                    Id = 808,
+                    Hero = new party.model.Hero { HeroId = 1001, UniqueNum = 2, NodeId = 2, BackNodeId = -1, Hp = 8, MaxHp = 10 }
+                }
+            };
+            mSpawn.Invoke(tr2, new object[] { spawnA });
+            mDrain.Invoke(tr2, null);
+            mSpawn.Invoke(tr2, new object[] { spawnB });
+            mDrain.Invoke(tr2, null);
+            mSpawn.Invoke(tr2, new object[] { spawnA });
+            mDrain.Invoke(tr2, null);
+            var hpBase2 = (Dictionary<long, (int Hp, int MaxHp, long ObservedSeq)>)fHpBase.GetValue(tr2);
+            Assert.Equal(8, hpBase2[808L].Hp);
+
+            // R2-H6: Chained 1086 cancellation 0 -> 1 -> Pursuit(701, 42) -> 2 -> 0 drops version-1 relocation!
+            var tr3 = NewTracker();
+            mMapChange.Invoke(tr3, new object[] { new MapIndexChangeS2C { MapId = 82012, NewIndex = 1 } });
+            mPursuit.Invoke(tr3, new object[] { new MonsterPursuitS2C { PlayerId = 701, NodeId = 42 } });
+            mMapChange.Invoke(tr3, new object[] { new MapIndexChangeS2C { MapId = 82012, NewIndex = 2 } });
+            mMapChange.Invoke(tr3, new object[] { new MapIndexChangeS2C { MapId = 82012, NewIndex = 0 } });
+            mDrain.Invoke(tr3, null);
+            Assert.False(((System.Collections.IDictionary)fLatestLog.GetValue(tr3)).Contains(701L));
+
+            // R2-H7: Stale version-1 board scan after 1086(2) MUST record captured=1 and keep pending=2!
+            var tr4 = NewTracker();
+            mMapChange.Invoke(tr4, new object[] { new MapIndexChangeS2C { MapId = 82012, NewIndex = 1 } });
+            int ver1 = tr4.CurrentMapTransitionVersion;
+            mMapChange.Invoke(tr4, new object[] { new MapIndexChangeS2C { MapId = 82012, NewIndex = 2 } });
+            tr4.MarkMapLayoutCaptured(null, capturedTransitionVersion: ver1, boardReplaced: true);
+            Assert.Equal(1, (int)fCapturedIdx.GetValue(tr4));
+            Assert.Equal(2, (int)fPendingTarget.GetValue(tr4));
+            Assert.True((bool)fPendingTrans.GetValue(tr4));
+            mMapChange.Invoke(tr4, new object[] { new MapIndexChangeS2C { MapId = 82012, NewIndex = 2 } });
+            Assert.True((bool)fPendingTrans.GetValue(tr4));
+        }
+#endif
     }
 }

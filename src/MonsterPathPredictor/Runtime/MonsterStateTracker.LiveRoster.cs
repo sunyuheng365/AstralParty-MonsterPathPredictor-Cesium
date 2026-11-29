@@ -940,86 +940,90 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
-        private void TryReadLiveBuffContainerBossMarks(long unitId, out bool? hasProblemStudent, out bool? hasMandarinDuck)
+        private IReadOnlyList<LiveBuffEntry> TryReadLiveBuffContainerBossMarkEntries(long unitId)
         {
-            hasProblemStudent = null;
-            hasMandarinDuck = null;
-            if (unitId == 0) return;
-
+            if (unitId == 0) return null;
             // Direct live BuffContainer._buffDict read only (skip outgoing Hero while awaiting 1003 replacement!).
-            // Event-driven buff ledger & cached hero fallbacks are resolved at exact c.EventSeq during drain so
-            // earlier queued 1040/1096 buff operations are applied BEFORE capturing combat marks!
-            if (_reconnectReconciler.IsAwaitingReplacement(unitId)) return;
+            // Preserve concrete UIDs for Problem Student (2101001) and Mandarin Duck (10470101) so partial
+            // ledgers can reconcile removals at exact combat EventSeq while keeping other stacks intact!
+            if (_reconnectReconciler.IsAwaitingReplacement(unitId)) return null;
             try
             {
                 var pd = Players.Get(unitId);
                 var bc = pd != null ? pd.buffContainer : null;
-                if (bc == null || BuffContainerDictField == null) return;
+                if (bc == null || BuffContainerDictField == null) return null;
                 object rawDict = BuffContainerDictField.GetValue(bc);
+                List<LiveBuffEntry> entries = null;
                 if (rawDict is Dictionary<long, Buff> typedDict)
                 {
-                    bool foundPs = false;
-                    bool foundMd = false;
                     foreach (var kv in typedDict)
                     {
                         var b = kv.Value;
                         if (b == null) continue;
                         int bid = b.BuffId;
-                        if (bid == 2101001) foundPs = true;
-                        else if (bid == 10470101) foundMd = true;
+                        if (bid != 2101001 && bid != 10470101) continue;
+                        long uid = b.UniqueId != 0 ? b.UniqueId : kv.Key;
+                        if (entries == null) entries = new List<LiveBuffEntry>(2);
+                        entries.Add(new LiveBuffEntry(uid, bid, b.Progress, b.Source != null ? b.Source.Id : 0));
                     }
-                    hasProblemStudent = foundPs;
-                    hasMandarinDuck = foundMd;
+                    return entries != null ? (IReadOnlyList<LiveBuffEntry>)entries : Array.Empty<LiveBuffEntry>();
                 }
-                else if (rawDict is System.Collections.IDictionary dict)
+                if (rawDict is System.Collections.IDictionary dict)
                 {
-                    bool foundPs = false;
-                    bool foundMd = false;
                     foreach (System.Collections.DictionaryEntry de in dict)
                     {
                         if (!(de.Value is Buff b)) continue;
                         int bid = b.BuffId;
-                        if (bid == 2101001) foundPs = true;
-                        else if (bid == 10470101) foundMd = true;
+                        if (bid != 2101001 && bid != 10470101) continue;
+                        long uid = b.UniqueId != 0 ? b.UniqueId : (de.Key is long lk ? lk : 0L);
+                        if (entries == null) entries = new List<LiveBuffEntry>(2);
+                        entries.Add(new LiveBuffEntry(uid, bid, b.Progress, b.Source != null ? b.Source.Id : 0));
                     }
-                    hasProblemStudent = foundPs;
-                    hasMandarinDuck = foundMd;
+                    return entries != null ? (IReadOnlyList<LiveBuffEntry>)entries : Array.Empty<LiveBuffEntry>();
                 }
             }
             catch { }
+            return null;
         }
 
         private void ResolveUnitBossMarksAtDrain(
             long unitId,
-            bool? liveProblemStudent,
-            bool? liveMandarinDuck,
+            IReadOnlyList<LiveBuffEntry> liveEntriesAtCallback,
+            bool? existingProblemStudent,
+            bool? existingMandarinDuck,
             out bool? hasProblemStudent,
             out bool? hasMandarinDuck)
         {
-            hasProblemStudent = null;
-            hasMandarinDuck = null;
+            hasProblemStudent = existingProblemStudent;
+            hasMandarinDuck = existingMandarinDuck;
             if (unitId == 0) return;
 
-            // 1. Event-driven live buff ledger at exact combat EventSeq: complete inventory is authoritative
-            //    (even when presentation BuffContainer.UpdateBuff lagged); partial inventory contributes positives.
-            if (_unitBuffLedgers.TryGetValue(unitId, out var ledger) && ledger.HasConfirmedState)
+            // 1. Event-driven live buff ledger at exact combat EventSeq: complete inventory is authoritative;
+            //    incomplete inventory reconciles buffered ops against callback-time live UID entries (excluding
+            //    removed UIDs while keeping surviving stacks of the same mark!).
+            if (_unitBuffLedgers.TryGetValue(unitId, out var ledger) && (ledger.HasConfirmedState || ledger.HasCompleteInventory))
             {
-                var summary = ledger.BuildSummary();
-                if (ledger.HasCompleteInventory)
+                ledger.ResolveBossMarksWithLiveFallback(liveEntriesAtCallback, out bool? ledgerPs, out bool? ledgerMd);
+                if (ledgerPs.HasValue) hasProblemStudent = ledgerPs;
+                if (ledgerMd.HasValue) hasMandarinDuck = ledgerMd;
+                if (hasProblemStudent.HasValue && hasMandarinDuck.HasValue) return;
+            }
+            else if (liveEntriesAtCallback != null)
+            {
+                bool foundPs = false;
+                bool foundMd = false;
+                for (int i = 0; i < liveEntriesAtCallback.Count; i++)
                 {
-                    hasProblemStudent = summary.HasProblemStudent;
-                    hasMandarinDuck = summary.HasMandarinDuck;
-                    return;
+                    int bid = liveEntriesAtCallback[i].BuffId;
+                    if (bid == 2101001) foundPs = true;
+                    else if (bid == 10470101) foundMd = true;
                 }
-                if (summary.HasProblemStudent) hasProblemStudent = true;
-                if (summary.HasMandarinDuck) hasMandarinDuck = true;
+                if (!hasProblemStudent.HasValue) hasProblemStudent = foundPs;
+                if (!hasMandarinDuck.HasValue) hasMandarinDuck = foundMd;
+                if (hasProblemStudent.HasValue && hasMandarinDuck.HasValue) return;
             }
 
-            // 2. Callback-time live BuffContainer observation for any mark still unresolved by the protocol ledger.
-            if (!hasProblemStudent.HasValue && liveProblemStudent.HasValue) hasProblemStudent = liveProblemStudent;
-            if (!hasMandarinDuck.HasValue && liveMandarinDuck.HasValue) hasMandarinDuck = liveMandarinDuck;
-
-            // 3. Fallback to last confirmed hero cache ONLY for still-unknown marks and when NOT awaiting replacement.
+            // 2. Fallback to last confirmed hero cache ONLY for still-unknown marks and when NOT awaiting replacement.
             if (!_reconnectReconciler.IsAwaitingReplacement(unitId) &&
                 _confirmedHeroFields.TryGetValue(unitId, out var hc) &&
                 hc.HasBuffRead)

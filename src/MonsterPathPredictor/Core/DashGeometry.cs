@@ -82,8 +82,82 @@ namespace MonsterPathPredictor.Core
     {
         public long MonsterId;
         public HitRect2D Rect;
+        /// <summary>
+        /// Optional projected 2D sprite polygon (3+ ordered vertices). When supplied, <see cref="ContainsPoint"/>
+        /// and <see cref="DistanceToPoint"/> test against the exact polygon instead of the axis-aligned
+        /// bounding box so empty corners of rotated foreground sprites cannot steal hits on rear monsters.
+        /// </summary>
+        public Point2[] Polygon;
         /// <summary>Camera-forward world depth (smaller = visually in front).</summary>
         public float CameraDepth;
+
+        public bool ContainsPoint(Point2 p)
+        {
+            if (!Rect.Contains(p, margin: 0f)) return false;
+            var poly = Polygon;
+            if (poly == null || poly.Length < 3) return true;
+            return IsPointInPolygon(p, poly);
+        }
+
+        public float DistanceToPoint(Point2 p)
+        {
+            var poly = Polygon;
+            if (poly == null || poly.Length < 3) return Rect.DistanceToPoint(p);
+            if (Rect.Contains(p, margin: 0f) && IsPointInPolygon(p, poly)) return 0f;
+            float minDistSq = float.MaxValue;
+            int n = poly.Length;
+            for (int i = 0; i < n; i++)
+            {
+                float dSq = DistanceToSegmentSq(p, poly[i], poly[(i + 1) % n]);
+                if (dSq < minDistSq) minDistSq = dSq;
+            }
+            return minDistSq < float.MaxValue ? (float)Math.Sqrt(minDistSq) : Rect.DistanceToPoint(p);
+        }
+
+        private static bool IsPointInPolygon(Point2 p, Point2[] poly)
+        {
+            int n = poly.Length;
+            // Treat points lying right on a polygon edge as inside (prevents numerical edge dropouts).
+            for (int i = 0; i < n; i++)
+            {
+                if (DistanceToSegmentSq(p, poly[i], poly[(i + 1) % n]) <= 1e-6f)
+                    return true;
+            }
+            bool inside = false;
+            for (int i = 0, j = n - 1; i < n; j = i++)
+            {
+                float xi = poly[i].X, yi = poly[i].Y;
+                float xj = poly[j].X, yj = poly[j].Y;
+                bool straddles = (yi > p.Y) != (yj > p.Y);
+                if (straddles)
+                {
+                    double xIntersect = xj + ((double)(p.Y - yj) * (xi - xj)) / (yi - yj);
+                    if (p.X < xIntersect) inside = !inside;
+                }
+            }
+            return inside;
+        }
+
+        private static float DistanceToSegmentSq(Point2 p, Point2 a, Point2 b)
+        {
+            float dx = b.X - a.X;
+            float dy = b.Y - a.Y;
+            float lenSq = dx * dx + dy * dy;
+            if (lenSq <= 1e-10f)
+            {
+                float ex = p.X - a.X;
+                float ey = p.Y - a.Y;
+                return ex * ex + ey * ey;
+            }
+            float t = ((p.X - a.X) * dx + (p.Y - a.Y) * dy) / lenSq;
+            if (t < 0f) t = 0f;
+            else if (t > 1f) t = 1f;
+            float px = a.X + t * dx;
+            float py = a.Y + t * dy;
+            float rx = p.X - px;
+            float ry = p.Y - py;
+            return rx * rx + ry * ry;
+        }
     }
 
     /// <summary>
@@ -112,7 +186,7 @@ namespace MonsterPathPredictor.Core
             {
                 var box = boxes[i];
                 if (box == null) continue;
-                if (box.Rect.Contains(click, margin: 0f))
+                if (box.ContainsPoint(click))
                 {
                     directHits.Add(box);
                 }
@@ -170,7 +244,7 @@ namespace MonsterPathPredictor.Core
             {
                 var box = boxes[i];
                 if (box == null) continue;
-                float edgeDist = box.Rect.DistanceToPoint(click);
+                float edgeDist = box.DistanceToPoint(click);
                 if (edgeDist < minEdgeDist) minEdgeDist = edgeDist;
             }
 
@@ -179,7 +253,7 @@ namespace MonsterPathPredictor.Core
             {
                 var box = boxes[i];
                 if (box == null) continue;
-                float edgeDist = box.Rect.DistanceToPoint(click);
+                float edgeDist = box.DistanceToPoint(click);
                 if (edgeDist > maxDist || edgeDist > minEdgeDist + 1.5f) continue;
                 float d = box.Rect.Center.DistanceTo(click);
                 if (d < minCenter) minCenter = d;
@@ -190,7 +264,7 @@ namespace MonsterPathPredictor.Core
             {
                 var box = boxes[i];
                 if (box == null) continue;
-                float edgeDist = box.Rect.DistanceToPoint(click);
+                float edgeDist = box.DistanceToPoint(click);
                 if (edgeDist > maxDist || edgeDist > minEdgeDist + 1.5f) continue;
                 if (box.Rect.Center.DistanceTo(click) > minCenter + 1f) continue;
 
@@ -314,6 +388,12 @@ namespace MonsterPathPredictor.Core
         {
             if (output == null) return;
             output.Clear();
+            if (IsNonFinite(start.X) || IsNonFinite(start.Y) || IsNonFinite(end.X) || IsNonFinite(end.Y) ||
+                IsNonFinite(dashLength) || IsNonFinite(gapLength) || IsNonFinite(thickness) ||
+                IsNonFinite(trimStart) || IsNonFinite(trimEnd))
+            {
+                return;
+            }
             if (dashLength <= 0.5f || thickness <= 0.25f) return;
             gapLength = Math.Max(0f, gapLength);
 
@@ -505,6 +585,19 @@ namespace MonsterPathPredictor.Core
                 return false;
             }
 
+            // Zero-allocation fast paths for segments wholly inside the viewport rectangle or trivially
+            // outside one half-plane; retain exact IEEE-754 rational Liang-Barsky whenever crossing an edge.
+            if (a.X >= minX && a.X <= maxX && a.Y >= minY && a.Y <= maxY &&
+                b.X >= minX && b.X <= maxX && b.Y >= minY && b.Y <= maxY)
+            {
+                return true;
+            }
+            if ((a.X < minX && b.X < minX) || (a.X > maxX && b.X > maxX) ||
+                (a.Y < minY && b.Y < minY) || (a.Y > maxY && b.Y > maxY))
+            {
+                return false;
+            }
+
             // Decode exact binary IEEE-754 single representation: v = (-1)^neg * mant * 2^exp
             DecodeFloat(a.X, out bool axNeg, out uint axM, out int axE);
             DecodeFloat(a.Y, out bool ayNeg, out uint ayM, out int ayE);
@@ -633,10 +726,97 @@ namespace MonsterPathPredictor.Core
         }
 
         /// <summary>
+        /// Zero-allocation bounded-error fast sign classifier for <c>Dot(P - C, F) - planeDist</c>.
+        /// Returns true with mathematically guaranteed sign (+1 or -1) when far enough from zero that
+        /// IEEE-754 double rounding cannot flip the sign; returns false near the boundary or under
+        /// large cancellation so callers fall back to exact arbitrary-precision arithmetic.
+        /// </summary>
+        private static bool TryClassifySignedDepthFast(
+            float x, float y, float z,
+            float camX, float camY, float camZ,
+            float fwdX, float fwdY, float fwdZ,
+            float planeDist,
+            out int sign,
+            out double approxSignedDepth)
+        {
+            double dx = (double)x - (double)camX;
+            double dy = (double)y - (double)camY;
+            double dz = (double)z - (double)camZ;
+            double tx = dx * (double)fwdX;
+            double ty = dy * (double)fwdY;
+            double tz = dz * (double)fwdZ;
+            double pd = (double)planeDist;
+            approxSignedDepth = (tx + ty + tz) - pd;
+            double errMag =
+                (Math.Abs((double)x) + Math.Abs((double)camX)) * Math.Abs((double)fwdX) +
+                (Math.Abs((double)y) + Math.Abs((double)camY)) * Math.Abs((double)fwdY) +
+                (Math.Abs((double)z) + Math.Abs((double)camZ)) * Math.Abs((double)fwdZ) +
+                Math.Abs(pd);
+            if (!double.IsNaN(approxSignedDepth) && !double.IsInfinity(approxSignedDepth) && !double.IsInfinity(errMag))
+            {
+                double errBound = errMag * 1e-12;
+                if (approxSignedDepth > errBound)
+                {
+                    sign = 1;
+                    return true;
+                }
+                if (approxSignedDepth < -errBound)
+                {
+                    sign = -1;
+                    return true;
+                }
+            }
+            sign = 0;
+            return false;
+        }
+
+        /// <summary>
+        /// Zero-allocation fast-path depth interval test <c>nearDist &lt;= depth &lt;= farDist</c>
+        /// (falling back to exact arithmetic near either clip plane or under large cancellation).
+        /// </summary>
+        public static bool IsPointInCameraDepthRange(
+            float x, float y, float z,
+            float camX, float camY, float camZ,
+            float fwdX, float fwdY, float fwdZ,
+            float nearDist,
+            float farDist,
+            out double depth)
+        {
+            depth = double.NaN;
+            if (IsNonFinite(x) || IsNonFinite(y) || IsNonFinite(z) ||
+                IsNonFinite(camX) || IsNonFinite(camY) || IsNonFinite(camZ) ||
+                IsNonFinite(fwdX) || IsNonFinite(fwdY) || IsNonFinite(fwdZ) ||
+                IsNonFinite(nearDist))
+            {
+                return false;
+            }
+            bool checkFar = !IsNonFinite(farDist) && farDist > nearDist;
+            if (TryClassifySignedDepthFast(x, y, z, camX, camY, camZ, fwdX, fwdY, fwdZ, nearDist, out int nearSign, out double nearApprox))
+            {
+                if (nearSign < 0) return false;
+                if (!checkFar)
+                {
+                    depth = nearApprox + nearDist;
+                    return true;
+                }
+                if (TryClassifySignedDepthFast(x, y, z, camX, camY, camZ, -fwdX, -fwdY, -fwdZ, -farDist, out int farSign, out _))
+                {
+                    if (farSign < 0) return false;
+                    depth = nearApprox + nearDist;
+                    return true;
+                }
+            }
+            depth = ComputeCameraDepth(x, y, z, camX, camY, camZ, fwdX, fwdY, fwdZ);
+            if (double.IsNaN(depth) || double.IsInfinity(depth)) return false;
+            if (depth < nearDist) return false;
+            if (checkFar && depth > farDist) return false;
+            return true;
+        }
+
+        /// <summary>
         /// Clips a 3D world-space segment against the camera near plane defined by
-        /// <c>Dot(P - planeOrigin, planeNormal) >= nearDist</c> using exact rational arithmetic over
-        /// binary IEEE-754 float inputs. Eliminates cancellation in depth evaluation, handles symmetric
-        /// huge endpoints (e.g. +/-2^60), and never rejects genuinely crossing segments due to small denominators.
+        /// <c>Dot(P - planeOrigin, planeNormal) >= nearDist</c> using zero-allocation bounded-error
+        /// fast classification with exact rational arithmetic fallback near the boundary.
         /// </summary>
         public static bool TryClipSegmentToNearPlane(
             float ax, float ay, float az,
@@ -661,6 +841,13 @@ namespace MonsterPathPredictor.Core
                 IsNonFinite(nearDist))
             {
                 return false;
+            }
+
+            if (TryClassifySignedDepthFast(ax, ay, az, camX, camY, camZ, fwdX, fwdY, fwdZ, nearDist, out int signA, out _) &&
+                TryClassifySignedDepthFast(bx, by, bz, camX, camY, camZ, fwdX, fwdY, fwdZ, nearDist, out int signB, out _))
+            {
+                if (signA > 0 && signB > 0) return true;
+                if (signA < 0 && signB < 0) return false;
             }
 
             ExactSignedDepth(ax, ay, az, camX, camY, camZ, fwdX, fwdY, fwdZ, nearDist, out ExactInt dANum, out int dAExp);
@@ -703,6 +890,51 @@ namespace MonsterPathPredictor.Core
                 clippedEnd = true;
             }
 
+            return true;
+        }
+
+        /// <summary>
+        /// Clips a 3D world-space segment against BOTH the camera near plane (<c>depth &gt;= nearDist</c>)
+        /// and far plane (<c>depth &lt;= farDist</c> when <paramref name="farDist"/> is finite and greater
+        /// than <paramref name="nearDist"/>).
+        /// </summary>
+        public static bool TryClipSegmentToDepthRange(
+            float ax, float ay, float az,
+            float bx, float by, float bz,
+            float camX, float camY, float camZ,
+            float fwdX, float fwdY, float fwdZ,
+            float nearDist,
+            float farDist,
+            out float outAx, out float outAy, out float outAz,
+            out float outBx, out float outBy, out float outBz,
+            out bool clippedStart,
+            out bool clippedEnd)
+        {
+            if (!TryClipSegmentToNearPlane(
+                    ax, ay, az, bx, by, bz,
+                    camX, camY, camZ, fwdX, fwdY, fwdZ,
+                    nearDist,
+                    out outAx, out outAy, out outAz,
+                    out outBx, out outBy, out outBz,
+                    out clippedStart, out clippedEnd))
+            {
+                return false;
+            }
+            if (!IsNonFinite(farDist) && farDist > nearDist)
+            {
+                if (!TryClipSegmentToNearPlane(
+                        outAx, outAy, outAz, outBx, outBy, outBz,
+                        camX, camY, camZ, -fwdX, -fwdY, -fwdZ,
+                        -farDist,
+                        out outAx, out outAy, out outAz,
+                        out outBx, out outBy, out outBz,
+                        out bool farClipStart, out bool farClipEnd))
+                {
+                    return false;
+                }
+                clippedStart |= farClipStart;
+                clippedEnd |= farClipEnd;
+            }
             return true;
         }
 
@@ -781,6 +1013,11 @@ namespace MonsterPathPredictor.Core
             float tipRatio = 0.62f)
         {
             triangle = default;
+            if (IsNonFinite(start.X) || IsNonFinite(start.Y) || IsNonFinite(end.X) || IsNonFinite(end.Y) ||
+                IsNonFinite(arrowLength) || IsNonFinite(arrowHalfWidth) || IsNonFinite(tipRatio))
+            {
+                return false;
+            }
             if (arrowLength <= 1f || arrowHalfWidth <= 0.5f) return false;
 
             float dx = end.X - start.X;
@@ -804,6 +1041,10 @@ namespace MonsterPathPredictor.Core
             var p0 = tip;
             var p1 = new Point2(baseX + nx, baseY + ny);
             var p2 = new Point2(baseX - nx, baseY - ny);
+            if (IsNonFinite(p0.X) || IsNonFinite(p0.Y) || IsNonFinite(p1.X) || IsNonFinite(p1.Y) || IsNonFinite(p2.X) || IsNonFinite(p2.Y))
+            {
+                return false;
+            }
             double area2 =
                 (double)p0.X * p1.Y - (double)p1.X * p0.Y +
                 (double)p1.X * p2.Y - (double)p2.X * p1.Y +

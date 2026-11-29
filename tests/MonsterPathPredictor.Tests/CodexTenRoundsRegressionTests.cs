@@ -179,23 +179,20 @@ namespace MonsterPathPredictor.Tests
             Assert.False(mapSeed.WardenRevealedLatched);
             Assert.Equal(0, mapSeed.Count);
 
-            // R4-M5 (Core): ReconcileLiveSnapshot must NOT let a lagging empty BuffContainer erase received stealth 1270202
-            // or let a lagging pre-removal BuffContainer resurrect a removed stealth buff!
+            // R4-M5 + R5-M3 (Core): ReconcileLiveSnapshot must NOT let a lagging empty BuffContainer erase received stealth 1270202
+            // or let an ABA presentation catch-up resurrect a removed stealth buff!
             var stealthMap = new LiveBuffMap();
             stealthMap.ApplyOperation(1, new[] { new LiveBuffEntry(99, 1270202, 1, 0) });
             stealthMap.ReconcileLiveSnapshot(Array.Empty<LiveBuffEntry>());
             Assert.True(stealthMap.BuildSummary().HasUnchallengeableStealth);
-            Assert.True(stealthMap.IsAwaitingLiveCatchup);
+            Assert.True(stealthMap.HasProtocolAuthority);
             stealthMap.ReconcileLiveSnapshot(new[] { new LiveBuffEntry(99, 1270202, 1, 0) });
             Assert.True(stealthMap.BuildSummary().HasUnchallengeableStealth);
-            Assert.False(stealthMap.IsAwaitingLiveCatchup);
 
             stealthMap.ApplyOperation(2, new[] { new LiveBuffEntry(99, 1270202, 0, 0) });
-            stealthMap.ReconcileLiveSnapshot(new[] { new LiveBuffEntry(99, 1270202, 1, 0) });
+            stealthMap.ReconcileLiveSnapshot(Array.Empty<LiveBuffEntry>()); // ABA: matches empty pre-add state
+            stealthMap.ReconcileLiveSnapshot(new[] { new LiveBuffEntry(99, 1270202, 1, 0) }); // Delayed intermediate add!
             Assert.False(stealthMap.BuildSummary().HasUnchallengeableStealth);
-            Assert.True(stealthMap.IsAwaitingLiveCatchup);
-            stealthMap.ReconcileLiveSnapshot(Array.Empty<LiveBuffEntry>());
-            Assert.False(stealthMap.IsAwaitingLiveCatchup);
 
             // R4-M8: Same-ID replacement after retiring active monster 101 must NOT inherit active turn before first action!
             var rtRetire = new ActionRoundTracker();
@@ -215,6 +212,96 @@ namespace MonsterPathPredictor.Tests
             rtUndated.ObserveExplicitRoundChange(5);
             rtUndated.ObserveExplicitActionStart(102, 5, id => id == 101 || id == 102, _ => false);
             Assert.False(rtUndated.HasActedThisRound(101));
+        }
+
+        [Fact]
+        public void R5_CoreFixes_PartialBuffMarkRemoval_DeferredOp3AndUidZero_PolygonHit_FarPlane_DisabledTopology_And_PointerGap()
+        {
+            // R5-H3: Incomplete ledger with op=2 removal of UID 777 reconciled against lagging live entries.
+            var partialRem = new LiveBuffMap();
+            partialRem.ApplyOperation(2, new[] { new LiveBuffEntry(777, 2101001, 0, 0) });
+            partialRem.ResolveBossMarksWithLiveFallback(
+                new[] { new LiveBuffEntry(777, 2101001, 1, 0) },
+                out bool? psSingle, out _);
+            Assert.Equal((bool?)false, psSingle);
+            partialRem.ResolveBossMarksWithLiveFallback(
+                new[] { new LiveBuffEntry(777, 2101001, 1, 0), new LiveBuffEntry(888, 2101001, 1, 0) },
+                out bool? psDouble, out _);
+            Assert.Equal((bool?)true, psDouble);
+
+            // R5-H4: Unresolved op=3 on incomplete ledger must NOT latch Warden reveal before baseline;
+            // and op=3 with UID=0 on complete empty inventory must NOT create synthetic entry!
+            var incompleteOp3 = new LiveBuffMap();
+            incompleteOp3.ApplyOperation(3, new[] { new LiveBuffEntry(42, 10671303, 1, 0) });
+            Assert.False(incompleteOp3.WardenRevealedLatched);
+            Assert.False(incompleteOp3.BuildSummary().HasWardenReveal);
+            incompleteOp3.SeedBaselineIfIncomplete(Array.Empty<LiveBuffEntry>());
+            Assert.False(incompleteOp3.WardenRevealedLatched);
+            Assert.Equal(0, incompleteOp3.Count);
+
+            var completeUidZero = new LiveBuffMap();
+            completeUidZero.ApplyFullReplace(Array.Empty<LiveBuffEntry>());
+            completeUidZero.ApplyOperation(3, new[] { new LiveBuffEntry(0, 10671303, 1, 0) });
+            Assert.False(completeUidZero.WardenRevealedLatched);
+            Assert.Equal(0, completeUidZero.Count);
+
+            // R5-M4: Rotated foreground diamond corner must NOT steal direct hit on rear sprite at (5,5)!
+            var fgDiamond = new MonsterHitBox
+            {
+                MonsterId = 101,
+                Rect = new HitRect2D(0f, 0f, 200f, 200f),
+                Polygon = new[] { new Point2(100f, 0f), new Point2(200f, 100f), new Point2(100f, 200f), new Point2(0f, 100f) },
+                CameraDepth = 1f
+            };
+            var rearBox = new MonsterHitBox
+            {
+                MonsterId = 202,
+                Rect = new HitRect2D(0f, 0f, 20f, 20f),
+                Polygon = new[] { new Point2(0f, 0f), new Point2(20f, 0f), new Point2(20f, 20f), new Point2(0f, 20f) },
+                CameraDepth = 2f
+            };
+            Assert.Equal(202L, MonsterHitTester.PickMonster(new Point2(5f, 5f), new[] { fgDiamond, rearBox }, 28f));
+
+            // R5-M5: Far clip plane rejects points & segments beyond far=50 and clips crossing segments to 50.
+            Assert.False(DashGeometry.IsPointInCameraDepthRange(0f, 0f, 60f, 0f, 0f, 0f, 0f, 0f, 1f, 0.3f, 50f, out _));
+            Assert.True(DashGeometry.IsPointInCameraDepthRange(0f, 0f, 25f, 0f, 0f, 0f, 0f, 0f, 1f, 0.3f, 50f, out double d25));
+            Assert.InRange(d25, 24.99, 25.01);
+            Assert.False(DashGeometry.TryClipSegmentToDepthRange(0f, 0f, 60f, 0f, 0f, 80f, 0f, 0f, 0f, 0f, 0f, 1f, 0.3f, 50f,
+                out _, out _, out _, out _, out _, out _, out _, out _));
+            Assert.True(DashGeometry.TryClipSegmentToDepthRange(0f, 0f, 40f, 0f, 0f, 60f, 0f, 0f, 0f, 0f, 0f, 1f, 0.3f, 50f,
+                out _, out _, out float czA, out _, out _, out float czB, out bool cs, out bool ce));
+            Assert.False(cs);
+            Assert.True(ce);
+            Assert.InRange(czA, 39.99f, 40.01f);
+            Assert.InRange(czB, 49.99f, 50.01f);
+
+            // R5-M7: Moving a disabled placeholder tile must NOT break BoardGraph.SameTopology!
+            var board1 = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(1, new[] { 2 }, false, 0f, 0f, 0f),
+                new LandNodeSnapshot(2, new[] { 1 }, false, 1f, 0f, 0f),
+                new LandNodeSnapshot(99, Array.Empty<int>(), true, 0f, 0f, 0f)
+            });
+            var board2 = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(1, new[] { 2 }, false, 0f, 0f, 0f),
+                new LandNodeSnapshot(2, new[] { 1 }, false, 1f, 0f, 0f),
+                new LandNodeSnapshot(99, Array.Empty<int>(), true, 5f, 2f, -3f)
+            });
+            Assert.True(board1.SameTopology(board2));
+
+            // R5-L1: Missing pointer position on a held frame cancels tracking so release at press point is NOT a click.
+            var pt = new PointerClickTracker(8f);
+            pt.Update(true, true, false, true, new Point2(100f, 100f), false, 101L);
+            pt.Update(false, true, false, false, default, false, 0);
+            var gapOutcome = pt.Update(false, false, true, true, new Point2(100f, 100f), false, 0);
+            Assert.False(gapOutcome.IsBoardClick);
+
+            // R5-L2: NaN arguments in DashGeometry must never emit NaN quads or triangles.
+            var quads = new List<DashQuad>();
+            DashGeometry.BuildDashedSegmentsInto(quads, new Point2(0f, 0f), new Point2(50f, 0f), 12f, 8f, float.NaN);
+            Assert.Empty(quads);
+            Assert.False(DashGeometry.TryBuildArrowHead(new Point2(0f, 0f), new Point2(50f, 0f), 14f, 7f, out _, float.NaN));
         }
 
 #if HAS_GAME_REFS
@@ -1039,6 +1126,107 @@ namespace MonsterPathPredictor.Tests
             var mCaughtUp = t.GetMethod("IsPendingExpectedFromCaughtUp", BindingFlags.Static | BindingFlags.NonPublic);
             Assert.False((bool)mCaughtUp.Invoke(null, new object[] { mem, -1, 0 }));
             Assert.True((bool)mCaughtUp.Invoke(null, new object[] { mem, -1, -1 }));
+        }
+
+        [Fact]
+        public void R5_RuntimeFixes_PartialArrivalOrder_PartialCombatRemoval_MultiOwnerRpcSlot_And_Version()
+        {
+            var t = typeof(MonsterStateTracker);
+            var mSkillMove = t.GetMethod("OnSkillMoveEffectsNotify", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mAttr = t.GetMethod("OnHeroAttrUpdated", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mDrain = t.GetMethod("DrainLiveAttrAndRelocationQueues", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mDrainEv = t.GetMethod("DrainEventQueues", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mArrivedTile = t.GetMethod("OnUnitArrivedAtTile", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mRawAction = t.GetMethod("OnRawAction", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fEventHp = t.GetField("_eventHpByUnit", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fCombatQ = t.GetField("_combatQueue", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fPendingCombat = t.GetField("_pendingCombatByMonster", BindingFlags.Instance | BindingFlags.NonPublic);
+
+            MonsterStateTracker NewTracker()
+            {
+                var tr = new MonsterStateTracker();
+                t.GetField("_acceptEvents", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tr, true);
+                t.GetField("_layoutGeneration", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tr, 1);
+                t.GetField("_matchRoomId", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tr, 100L);
+                t.GetField("_matchStartTime", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(tr, 1000L);
+                return tr;
+            }
+            UpdateHeroAttrS2C MakeHp(long uid, int hp)
+            {
+                var u = new UpdateHeroAttrS2C { PlayerId = uid };
+                u.EffectDatas.Add(new HeroAttrEffect { PlayerId = uid, Hp = new HeroHpChangeS2C { PlayerId = uid, RealHp = hp, MaxHp = 10 } });
+                return u;
+            }
+
+            // R5-H2: 1096 {6: HP=7, 5: HP=2}, 5028 walk [6, 5], remove both, deliver ONLY later minimap arrival 5 -> final HP=2!
+            var trH2 = NewTracker();
+            var mTwo = new HeroSkillMoveEffectS2C { PlayerId = 101 };
+            var e6 = new HeroSkillMoveEffect(); e6.Effects.Add(MakeHp(501, 7)); mTwo.EffectData[6] = e6;
+            var e5 = new HeroSkillMoveEffect(); e5.Effects.Add(MakeHp(501, 2)); mTwo.EffectData[5] = e5;
+            mSkillMove.Invoke(trH2, new object[] { mTwo });
+            mDrain.Invoke(trH2, null);
+            var mv = new MoveS2C { PlayerId = 101, End = true };
+            mv.NodeIds.Add(6); mv.NodeIds.Add(5);
+            byte[] mvBytes = new byte[mv.CalculateSize()];
+            using (var cos = new Google.Protobuf.CodedOutputStream(mvBytes)) { mv.WriteTo(cos); }
+            mRawAction.Invoke(trH2, new object[] { new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5028, Sn = 1L, PlayerId = 101L, Data = mvBytes } });
+            mTwo.EffectData.Remove(6);
+            mTwo.EffectData.Remove(5);
+            mArrivedTile.Invoke(trH2, new object[] { 101L, 5 });
+            mDrain.Invoke(trH2, null);
+            Assert.Equal(2, ((Dictionary<long, int>)fEventHp.GetValue(trH2))[501L]);
+
+            // R5-H3: Incomplete hero ledger + queued op=2 removal of UID 777 + lagging callback live entry [UID 777] -> DefenderHadProblemStudent=false!
+            var trH3 = NewTracker();
+            var remPs = new UpdateHeroAttrS2C { PlayerId = 501 };
+            var remBuff = new HeroBuffChangeS2C { Op = (HeroBuffChangeS2C.Types.Oper)2 };
+            remBuff.Buffs[777] = new party.model.Buff { UniqueId = 777, BuffId = 2101001 };
+            remPs.EffectDatas.Add(new HeroAttrEffect { PlayerId = 501, Buff = remBuff });
+            mAttr.Invoke(trH3, new object[] { remPs });
+            var combatType = t.GetNestedType("CombatRecord", BindingFlags.NonPublic);
+            object cb = Activator.CreateInstance(combatType);
+            combatType.GetField("EventSeq").SetValue(cb, 50L);
+            combatType.GetField("BattleId").SetValue(cb, 8888L);
+            combatType.GetField("AttackerId").SetValue(cb, 101L);
+            combatType.GetField("DefenderId").SetValue(cb, 501L);
+            combatType.GetField("DefenderLiveBossMarkEntries").SetValue(cb, (IReadOnlyList<LiveBuffEntry>)new[] { new LiveBuffEntry(777, 2101001, 1, 0) });
+            combatType.GetField("MatchRoomId").SetValue(cb, 100L);
+            combatType.GetField("MatchStartTime").SetValue(cb, 1000L);
+            object cqObj = fCombatQ.GetValue(trH3);
+            cqObj.GetType().GetMethod("Enqueue").Invoke(cqObj, new[] { cb });
+            mDrain.Invoke(trH3, null);
+            mDrainEv.Invoke(trH3, null);
+            var pcDict = (System.Collections.IDictionary)fPendingCombat.GetValue(trH3);
+            object pc0 = Assert.Single(((System.Collections.IEnumerable)pcDict[101L]).Cast<object>());
+            Assert.Equal((bool?)false, (bool?)pc0.GetType().GetField("OpponentHadProblemStudent").GetValue(pc0));
+
+            // R5-H5: Slot<Action> across Ensure(A) -> Ensure(B) -> Ensure(A) -> Restore(A) -> Restore(B)
+            var slotType = typeof(RpcProtocolHookBridge).GetNestedType("Slot`1", BindingFlags.NonPublic).MakeGenericType(typeof(Action));
+            object slot = Activator.CreateInstance(slotType);
+            var mEnsure = slotType.GetMethod("Ensure");
+            var mRestore = slotType.GetMethod("Restore");
+            object ownerA = new object(), ownerB = new object();
+            int bridgeCalls = 0, callsA = 0, callsB = 0;
+            Action fieldA = () => callsA++;
+            Action fieldB = () => callsB++;
+            Func<Action, Action> wrap = orig => () => { bridgeCalls++; orig(); };
+            mEnsure.Invoke(slot, new object[] { ownerA, fieldA, wrap, (Action<Action>)(d => fieldA = d) });
+            mEnsure.Invoke(slot, new object[] { ownerB, fieldB, wrap, (Action<Action>)(d => fieldB = d) });
+            mEnsure.Invoke(slot, new object[] { ownerA, fieldA, wrap, (Action<Action>)(d => fieldA = d) });
+            fieldA();
+            Assert.Equal(1, bridgeCalls);
+            Assert.Equal(1, callsA);
+            mRestore.Invoke(slot, new object[] { ownerA, fieldA, (Action<Action>)(d => fieldA = d) });
+            mRestore.Invoke(slot, new object[] { ownerB, fieldB, (Action<Action>)(d => fieldB = d) });
+            fieldA();
+            fieldB();
+            Assert.Equal(1, bridgeCalls);
+            Assert.Equal(2, callsA);
+            Assert.Equal(1, callsB);
+
+            // R5-L3: MonsterPathController.Version matches release assembly version (not hardcoded 1.0.0)!
+            var ctrl = new MonsterPathController();
+            Assert.Equal("1.0.5", ctrl.Version);
         }
 #endif
     }

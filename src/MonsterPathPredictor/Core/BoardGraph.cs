@@ -414,8 +414,11 @@ namespace MonsterPathPredictor.Core
             {
                 if (!other._nodes.TryGetValue(pair.Key, out var b)) return false;
                 var a = pair.Value;
-                if (a.Disabled != b.Disabled ||
-                    a.X != b.X || a.Y != b.Y || a.Z != b.Z ||
+                if (a.Disabled != b.Disabled) return false;
+                // Disabled placeholders cannot be picked or traversed; compare them strictly by ID
+                // and disabled status so moving an inactive placeholder never resets sandbox/bundles.
+                if (a.Disabled) continue;
+                if (a.X != b.X || a.Y != b.Y || a.Z != b.Z ||
                     a.NeighborIds.Length != b.NeighborIds.Length)
                 {
                     return false;

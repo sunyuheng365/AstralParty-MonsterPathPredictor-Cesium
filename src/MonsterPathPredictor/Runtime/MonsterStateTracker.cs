@@ -338,6 +338,8 @@ namespace MonsterPathPredictor.Runtime
             public bool? AttackerHadMandarinDuck;
             public bool? DefenderHadProblemStudent;
             public bool? DefenderHadMandarinDuck;
+            public IReadOnlyList<LiveBuffEntry> AttackerLiveBossMarkEntries;
+            public IReadOnlyList<LiveBuffEntry> DefenderLiveBossMarkEntries;
             public long ActiveActorAtEvent;
             public long PublishedActorAtEvent;
             public int PublishedTurnSequenceAtEvent;

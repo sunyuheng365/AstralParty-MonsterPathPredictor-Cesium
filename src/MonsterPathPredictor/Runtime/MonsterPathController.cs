@@ -44,7 +44,6 @@ namespace MonsterPathPredictor.Runtime
         private double _nextBoardScanSec;
         private double _nextUnitSyncSec;
         private double _nextWarnSec;
-        private double _selectedMissingSinceSec = -1.0;
         private bool _sessionStarted;
         private bool _boardScanIncomplete;
         private bool _needsUnitSync;
@@ -55,6 +54,15 @@ namespace MonsterPathPredictor.Runtime
         private int _activeBattleSceneHandle = -1;
         private int _popupDataRevision = 1;
         private IReadOnlyList<TrackedPlayer> _cachedEffectivePlayers;
+        private PlanOptions _cachedPlanOptions;
+
+        private static readonly string AssemblyVersionString = ResolveAssemblyVersion();
+
+        private static string ResolveAssemblyVersion()
+        {
+            var v = typeof(MonsterPathController).Assembly.GetName().Version;
+            return v != null ? v.Major + "." + v.Minor + "." + Math.Max(0, v.Build) : "1.0.5";
+        }
 
         private static double MonotonicSeconds()
         {
@@ -62,7 +70,7 @@ namespace MonsterPathPredictor.Runtime
         }
 
         public override string Name => "怪物寻路预测";
-        public override string Version => "1.0.0";
+        public override string Version => AssemblyVersionString;
         public override string Author => "sunyuheng365";
         public override string Description => "点击 PVE 怪物或按热键弹窗选择怪物，以动态虚线预览接下来 X 格的精确寻路规划，并在岔路口展示走向与多分支概率百分比。";
 
@@ -601,6 +609,45 @@ namespace MonsterPathPredictor.Runtime
             _popup.Invalidate();
         }
 
+        private void ApplySuspendedReplacementHeroes(IReadOnlyList<long> suspendedHeroIds)
+        {
+            if (suspendedHeroIds == null || suspendedHeroIds.Count == 0 || _players.Count == 0) return;
+            bool anyUpdated = false;
+            for (int i = 0; i < suspendedHeroIds.Count; i++)
+            {
+                long suspPid = suspendedHeroIds[i];
+                for (int j = 0; j < _players.Count; j++)
+                {
+                    var existing = _players[j];
+                    if (existing != null && existing.PlayerId == suspPid)
+                    {
+                        if (existing.IsAlive && !existing.IsConfirmedAbsent &&
+                            (!existing.IsPresenceQuarantined || existing.IsTargetable || existing.CanBeAttacked))
+                        {
+                            // Suspend targeting, ghost rendering, and sandbox editing while awaiting 1003 replacement,
+                            // without wiping the user's sandbox overrides or undo history.
+                            existing.IsPresenceQuarantined = true;
+                            existing.IsTargetable = false;
+                            existing.CanBeAttacked = false;
+                            anyUpdated = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (anyUpdated)
+            {
+                long prevSelPlayer = _virtualSandbox.SelectedPlayerId;
+                bool prevArmed = _virtualSandbox.BoardPickArmed;
+                _virtualSandbox.Reconcile(_players, _board, _tracker.LocalPlayerId);
+                if (_virtualSandbox.SelectedPlayerId != prevSelPlayer || _virtualSandbox.BoardPickArmed != prevArmed)
+                {
+                    _picker.CancelRightClickOnly();
+                }
+                MarkPlanInputsChanged();
+            }
+        }
+
         private void ApplyConfirmedAbsentHeroes(IReadOnlyList<long> confirmedAbsentHeroIds)
         {
             if (confirmedAbsentHeroIds == null || confirmedAbsentHeroIds.Count == 0 || _players.Count == 0) return;
@@ -712,6 +759,7 @@ namespace MonsterPathPredictor.Runtime
                 _board, battle, camera, _settings,
                 out var nextMonsters, out var nextPlayers,
                 out var confirmedAbsentHeroIds,
+                out var suspendedReplacementHeroIds,
                 out var matchSync, out bool snapshotValid,
                 out bool playersAuthoritative, out bool playerPositionsReady);
             if (matchSync == MatchSyncResult.Switched ||
@@ -719,6 +767,15 @@ namespace MonsterPathPredictor.Runtime
                  (_board != null || _monsters.Count > 0 || _players.Count > 0 || _selectedMonsterId != 0 || _virtualSandbox.HasAnyState)))
             {
                 InvalidateMatchCache();
+                return false;
+            }
+            if (matchSync == MatchSyncResult.Unavailable)
+            {
+                _picker.CancelPendingPointer();
+                _popup.CancelPendingPress();
+                _renderer.HideAll();
+                _popup.SetTemporarilyHidden(true);
+                _needsUnitSync = true;
                 return false;
             }
             _lastSnapshotInvalid = !snapshotValid;
@@ -763,9 +820,11 @@ namespace MonsterPathPredictor.Runtime
                 else if (!_awaitingPostLayoutUnitSync)
                 {
                     // Merge confirmed per-ID updates (e.g. hero death) without wiping temporarily absent heroes,
-                    // AND immediately apply confirmed Disappear events even for missing/conflicting hero rows!
+                    // immediately apply confirmed Disappear events even for partial-only heroes, AND suspend
+                    // heroes explicitly awaiting reconnect replacement!
                     MergePartialPlayerUpdates(nextPlayers);
                     ApplyConfirmedAbsentHeroes(confirmedAbsentHeroIds);
+                    ApplySuspendedReplacementHeroes(suspendedReplacementHeroIds);
                 }
             }
             return true;
@@ -822,7 +881,19 @@ namespace MonsterPathPredictor.Runtime
 
                 // Keep authoritative turn-boundary tracking advancing even while FightWindow / settings popups
                 // or transient camera hiccups temporarily suspend visual overlay rendering (prevents A->B->A miss).
-                HandleMatchSyncResult(_tracker.ObserveTurnBoundary(battle, out _, out _));
+                var turnMatchSync = _tracker.ObserveTurnBoundary(battle, out _, out _);
+                HandleMatchSyncResult(turnMatchSync);
+                if (turnMatchSync == MatchSyncResult.Unavailable)
+                {
+                    // Never allow world input, RMB sandbox placement, or stale forecasts while match identity
+                    // cannot be verified!
+                    _picker.CancelPendingPointer();
+                    _popup.CancelPendingPress();
+                    _renderer.HideAll();
+                    _popup.SetTemporarilyHidden(true);
+                    _needsUnitSync = true;
+                    return;
+                }
 
                 // Combat window or in-battle pause/settings popup: temporarily hide overlay AND popup
                 // without dropping the locked monster so tracking resumes automatically afterwards.
@@ -946,7 +1017,12 @@ namespace MonsterPathPredictor.Runtime
                 _popup.SetTemporarilyHidden(false);
 
                 var layer = _renderer.EnsureLayer();
-                if (layer == null) return;
+                if (layer == null)
+                {
+                    _picker.CancelPendingPointer();
+                    _popup.CancelPendingPress();
+                    return;
+                }
 
                 bool virtualPickArmed = _virtualSandbox.BoardPickArmed && _virtualSandbox.SelectedPlayerId != 0;
                 bool selectionChanged = _picker.ProcessInput(
@@ -1073,7 +1149,6 @@ namespace MonsterPathPredictor.Runtime
             _inSelectionCommit = true;
             long prevSelectedId = _selectedMonsterId;
             int prevSelectedSpawnSeq = _selectedMonsterSpawnSeq;
-            double prevMissingSince = _selectedMissingSinceSec;
             bool stagedSelection = false;
             try
             {
@@ -1110,7 +1185,6 @@ namespace MonsterPathPredictor.Runtime
                     }
                     _selectedMonsterId = candidateMonsterId;
                     _selectedMonsterSpawnSeq = picked.State.SpawnSequence;
-                    _selectedMissingSinceSec = -1.0;
                     stagedSelection = true;
                     MarkPlanInputsChanged();
                 }
@@ -1130,7 +1204,6 @@ namespace MonsterPathPredictor.Runtime
                     }
                     _selectedMonsterId = 0;
                     _selectedMonsterSpawnSeq = 0;
-                    _selectedMissingSinceSec = -1.0;
                     stagedSelection = true;
                     MarkPlanInputsChanged();
                 }
@@ -1168,7 +1241,6 @@ namespace MonsterPathPredictor.Runtime
                 {
                     _selectedMonsterId = prevSelectedId;
                     _selectedMonsterSpawnSeq = prevSelectedSpawnSeq;
-                    _selectedMissingSinceSec = prevMissingSince;
                 }
                 _cachedEffectivePlayers = null;
                 _needsUnitSync = true;
@@ -1217,44 +1289,16 @@ namespace MonsterPathPredictor.Runtime
                     return;
                 }
 
-                // Retain selection while hiding the route overlay if the monster is alive (unrendered),
-                // hidden/quarantined with positive HP, suspended mid-instant-revival (e.g. Warden 1067),
-                // awaiting an authoritative replacement Hero reference, or temporarily hidden by an
-                // identity-conflict duplicate ID (never clearing on 350ms grace!).
-                if (lifecycle == MonsterLifecycleVerdict.Alive ||
-                    lifecycle == MonsterLifecycleVerdict.QuarantinedHidden ||
-                    lifecycle == MonsterLifecycleVerdict.SuspendedReviving ||
-                    lifecycle == MonsterLifecycleVerdict.IdentityConflict ||
-                    lifecycle == MonsterLifecycleVerdict.PendingReplacement)
-                {
-                    _selectedMissingSinceSec = -1.0;
-                    if (_ghostBuf.Count > 0)
-                        _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
-                    else
-                        _renderer.HideAll();
-                    return;
-                }
-
-                // Roster temporarily empty/unavailable: brief grace window before clearing
-                if (_selectedMissingSinceSec < 0.0)
-                {
-                    _selectedMissingSinceSec = nowSec;
-                }
-                else if ((nowSec - _selectedMissingSinceSec) >= 0.35)
-                {
-                    ClearSelectionAndOverlay();
-                    if (_ghostBuf.Count > 0)
-                        _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
-                    return;
-                }
-
+                // Retain selection while hiding the route overlay across ALL non-ConfirmedDead states
+                // (alive unrendered, hidden/quarantined, Warden revival, identity conflict, pending replacement,
+                // or indeterminate partial-roster gap): let confirmed death, authoritative retirement, or an
+                // incarnation change clear the lock rather than an arbitrary timeout!
                 if (_ghostBuf.Count > 0)
                     _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
                 else
                     _renderer.HideAll();
                 return;
             }
-            _selectedMissingSinceSec = -1.0;
 
             // Revision-gated signature cache: skips player cloning & signature building between snapshots,
             // AND skips MonsterPathEngine.Plan completely on unchanged 120ms snapshots!
@@ -1266,12 +1310,20 @@ namespace MonsterPathPredictor.Runtime
                     : _players;
                 _cachedEffectivePlayers = effectivePlayers;
             }
-            var planOpts = new PlanOptions
+            var planOpts = _cachedPlanOptions;
+            if (planOpts == null ||
+                planOpts.MaxSteps != _settings.PreviewSteps ||
+                planOpts.SimulateCombatOnFork != _settings.SimulateCombatOnFork ||
+                planOpts.PostCombatMode != _settings.PostCombatMode)
             {
-                MaxSteps = _settings.PreviewSteps,
-                SimulateCombatOnFork = _settings.SimulateCombatOnFork,
-                PostCombatMode = _settings.PostCombatMode
-            };
+                planOpts = new PlanOptions
+                {
+                    MaxSteps = _settings.PreviewSteps,
+                    SimulateCombatOnFork = _settings.SimulateCombatOnFork,
+                    PostCombatMode = _settings.PostCombatMode
+                };
+                _cachedPlanOptions = planOpts;
+            }
             var activePlan = _planCache.GetOrCompute(
                 _board,
                 selected.State,
@@ -1388,7 +1440,6 @@ namespace MonsterPathPredictor.Runtime
         {
             _selectedMonsterId = 0;
             _selectedMonsterSpawnSeq = 0;
-            _selectedMissingSinceSec = -1.0;
             _planCache.Clear();
             _popupDataRevision++;
             try { _renderer.HideAll(); } catch { }

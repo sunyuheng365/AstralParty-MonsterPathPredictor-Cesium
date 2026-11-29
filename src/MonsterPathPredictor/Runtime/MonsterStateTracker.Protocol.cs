@@ -621,6 +621,44 @@ namespace MonsterPathPredictor.Runtime
             return int.MaxValue;
         }
 
+        private static List<int> BuildEffectiveTileOrder(List<int> observedArrivalOrder, List<int> plannedMoveNodeOrder)
+        {
+            int obsCount = observedArrivalOrder != null ? observedArrivalOrder.Count : 0;
+            int planCount = plannedMoveNodeOrder != null ? plannedMoveNodeOrder.Count : 0;
+            var order = new List<int>(obsCount + planCount);
+            if (obsCount > 0)
+            {
+                for (int i = 0; i < obsCount; i++)
+                {
+                    int landId = observedArrivalOrder[i];
+                    if (FindFirstLandIndex(order, landId) == int.MaxValue)
+                        order.Add(landId);
+                }
+            }
+            if (planCount > 0)
+            {
+                // Place every unobserved planned tile immediately before the earliest later planned tile
+                // that already appears in order (preserving planned order across partial arrival observations!).
+                for (int i = 0; i < planCount; i++)
+                {
+                    int landId = plannedMoveNodeOrder[i];
+                    if (FindFirstLandIndex(order, landId) != int.MaxValue) continue;
+                    int insertIdx = order.Count;
+                    for (int j = i + 1; j < planCount; j++)
+                    {
+                        int laterIdx = FindFirstLandIndex(order, plannedMoveNodeOrder[j]);
+                        if (laterIdx != int.MaxValue)
+                        {
+                            insertIdx = laterIdx;
+                            break;
+                        }
+                    }
+                    order.Insert(insertIdx, landId);
+                }
+            }
+            return order;
+        }
+
         private void OnUnitArrivedAtTile(long playerId, int landId)
         {
             if (!_acceptEvents || playerId <= 0 || landId < 0) return;
@@ -745,14 +783,12 @@ namespace MonsterPathPredictor.Runtime
                 {
                     if (newlyMissing.Count > 1 && (w.ObservedArrivalOrder.Count > 0 || w.PlannedMoveNodeOrder.Count > 0))
                     {
+                        var effectiveOrder = BuildEffectiveTileOrder(w.ObservedArrivalOrder, w.PlannedMoveNodeOrder);
                         newlyMissing.Sort((a, b) =>
                         {
-                            int oa = FindFirstLandIndex(w.ObservedArrivalOrder, a.LandId);
-                            int ob = FindFirstLandIndex(w.ObservedArrivalOrder, b.LandId);
-                            if (oa != ob) return oa.CompareTo(ob);
-                            int pa = FindFirstLandIndex(w.PlannedMoveNodeOrder, a.LandId);
-                            int pb = FindFirstLandIndex(w.PlannedMoveNodeOrder, b.LandId);
-                            if (pa != pb) return pa.CompareTo(pb);
+                            int ea = FindFirstLandIndex(effectiveOrder, a.LandId);
+                            int eb = FindFirstLandIndex(effectiveOrder, b.LandId);
+                            if (ea != eb) return ea.CompareTo(eb);
                             return a.PacketOrder.CompareTo(b.PacketOrder);
                         });
                     }
@@ -1376,12 +1412,12 @@ namespace MonsterPathPredictor.Runtime
             int curDiceSeq = CommittedDiceSequence;
             long curPlaceSeq = LatestPlaceSequence;
             long orderSeq = Interlocked.Increment(ref _bossOrderSeq);
-            bool? atkPs = null, atkMd = null, defPs = null, defMd = null;
+            IReadOnlyList<LiveBuffEntry> atkLiveMarks = null, defLiveMarks = null;
             int atkLand = -1, defLand = -1;
             if (IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen))
             {
-                TryReadLiveBuffContainerBossMarks(snap.AttackerPlayerId, out atkPs, out atkMd);
-                TryReadLiveBuffContainerBossMarks(snap.DefenderPlayerId, out defPs, out defMd);
+                atkLiveMarks = TryReadLiveBuffContainerBossMarkEntries(snap.AttackerPlayerId);
+                defLiveMarks = TryReadLiveBuffContainerBossMarkEntries(snap.DefenderPlayerId);
                 atkLand = TryReadLiveUnitLandId(snap.AttackerPlayerId);
                 defLand = TryReadLiveUnitLandId(snap.DefenderPlayerId);
             }
@@ -1401,10 +1437,8 @@ namespace MonsterPathPredictor.Runtime
                     DefenderId = snap.DefenderPlayerId,
                     AttackerLandId = atkLand,
                     DefenderLandId = defLand,
-                    AttackerHadProblemStudent = atkPs,
-                    AttackerHadMandarinDuck = atkMd,
-                    DefenderHadProblemStudent = defPs,
-                    DefenderHadMandarinDuck = defMd,
+                    AttackerLiveBossMarkEntries = atkLiveMarks,
+                    DefenderLiveBossMarkEntries = defLiveMarks,
                     ActiveActorAtEvent = liveActor,
                     PublishedActorAtEvent = pubTurn.RawActorId,
                     PublishedTurnSequenceAtEvent = pubTurn.TurnSequence,
@@ -1436,12 +1470,12 @@ namespace MonsterPathPredictor.Runtime
                 int curDiceSeq = CommittedDiceSequence;
                 long curPlaceSeq = LatestPlaceSequence;
                 long orderSeq = Interlocked.Increment(ref _bossOrderSeq);
-                bool? atkPs = null, atkMd = null, defPs = null, defMd = null;
+                IReadOnlyList<LiveBuffEntry> atkLiveMarks = null, defLiveMarks = null;
                 int atkLand = -1, defLand = -1;
                 if (IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen))
                 {
-                    TryReadLiveBuffContainerBossMarks(atk, out atkPs, out atkMd);
-                    TryReadLiveBuffContainerBossMarks(def, out defPs, out defMd);
+                    atkLiveMarks = TryReadLiveBuffContainerBossMarkEntries(atk);
+                    defLiveMarks = TryReadLiveBuffContainerBossMarkEntries(def);
                     atkLand = TryReadLiveUnitLandId(atk);
                     defLand = TryReadLiveUnitLandId(def);
                 }
@@ -1461,10 +1495,8 @@ namespace MonsterPathPredictor.Runtime
                         DefenderId = def,
                         AttackerLandId = atkLand,
                         DefenderLandId = defLand,
-                        AttackerHadProblemStudent = atkPs,
-                        AttackerHadMandarinDuck = atkMd,
-                        DefenderHadProblemStudent = defPs,
-                        DefenderHadMandarinDuck = defMd,
+                        AttackerLiveBossMarkEntries = atkLiveMarks,
+                        DefenderLiveBossMarkEntries = defLiveMarks,
                         ActiveActorAtEvent = liveActor,
                         PublishedActorAtEvent = pubTurn.RawActorId,
                         PublishedTurnSequenceAtEvent = pubTurn.TurnSequence,

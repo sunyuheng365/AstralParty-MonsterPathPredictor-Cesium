@@ -119,7 +119,7 @@ namespace MonsterPathPredictor.Core
             for (int i = 0; i < livePlayers.Count; i++)
             {
                 var p = livePlayers[i];
-                if (p == null || !p.IsAlive || p.IsPresenceQuarantined) continue;
+                if (p == null || !p.IsAlive || p.IsPresenceQuarantined || p.IsConfirmedAbsent) continue;
                 if (_overrides.TryGetValue(p.PlayerId, out int virt) && virt != p.LandId)
                 {
                     count++;
@@ -280,7 +280,7 @@ namespace MonsterPathPredictor.Core
                 for (int i = 0; i < livePlayers.Count; i++)
                 {
                     var p = livePlayers[i];
-                    if (p != null && p.PlayerId != 0 && p.IsAlive)
+                    if (p != null && p.PlayerId != 0 && p.IsAlive && !p.IsConfirmedAbsent)
                     {
                         // Preserve overrides & undo history while a living hero is transiently hidden/quarantined
                         // (e.g. during reconnect), while suspending interactive editing & board-picking!
@@ -411,6 +411,7 @@ namespace MonsterPathPredictor.Core
                 int effectiveLand = p.LandId;
                 if (p.IsAlive &&
                     !p.IsPresenceQuarantined &&
+                    !p.IsConfirmedAbsent &&
                     board != null &&
                     _overrides.TryGetValue(p.PlayerId, out int virtLand) &&
                     board.TryGetNode(virtLand, out var node) &&
@@ -456,7 +457,7 @@ namespace MonsterPathPredictor.Core
             for (int i = 0; i < livePlayers.Count; i++)
             {
                 var p = livePlayers[i];
-                if (p == null || !p.IsAlive || p.IsPresenceQuarantined) continue;
+                if (p == null || !p.IsAlive || p.IsPresenceQuarantined || p.IsConfirmedAbsent) continue;
                 if (!_overrides.TryGetValue(p.PlayerId, out int virtLand)) continue;
                 if (virtLand == p.LandId) continue;
                 if (!board.TryGetNode(virtLand, out var node) || node.Disabled) continue;

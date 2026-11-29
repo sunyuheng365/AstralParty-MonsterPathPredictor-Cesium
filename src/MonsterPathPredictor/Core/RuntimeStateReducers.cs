@@ -243,6 +243,17 @@ namespace MonsterPathPredictor.Core
             return unitId > 0 && _disappearedUnitIds.Contains(unitId);
         }
 
+        public int DisappearedCount => _disappearedUnitIds.Count;
+
+        public void CopyDisappearedUnitIdsInto(List<long> target)
+        {
+            if (target == null || _disappearedUnitIds.Count == 0) return;
+            foreach (long id in _disappearedUnitIds)
+            {
+                if (!target.Contains(id)) target.Add(id);
+            }
+        }
+
         public bool IsEffectivelyAbsent(long unitId, bool animatorConfirmedHidden)
         {
             return (unitId > 0 && _disappearedUnitIds.Contains(unitId)) || animatorConfirmedHidden;

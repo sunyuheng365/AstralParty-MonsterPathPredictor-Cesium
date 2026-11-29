@@ -1147,6 +1147,7 @@ namespace MonsterPathPredictor.Runtime
                     {
                         ResolveUnitBossMarksAtDrain(
                             c.AttackerId,
+                            c.AttackerLiveBossMarkEntries,
                             c.AttackerHadProblemStudent,
                             c.AttackerHadMandarinDuck,
                             out c.AttackerHadProblemStudent,
@@ -1156,6 +1157,7 @@ namespace MonsterPathPredictor.Runtime
                     {
                         ResolveUnitBossMarksAtDrain(
                             c.DefenderId,
+                            c.DefenderLiveBossMarkEntries,
                             c.DefenderHadProblemStudent,
                             c.DefenderHadMandarinDuck,
                             out c.DefenderHadProblemStudent,

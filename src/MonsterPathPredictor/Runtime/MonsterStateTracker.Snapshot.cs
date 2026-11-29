@@ -25,6 +25,7 @@ namespace MonsterPathPredictor.Runtime
             out List<LiveMonsterInfo> monsters,
             out List<TrackedPlayer> players,
             out List<long> confirmedAbsentHeroIds,
+            out List<long> suspendedReplacementHeroIds,
             out MatchSyncResult matchSync,
             out bool snapshotValid,
             out bool playersAuthoritative,
@@ -33,6 +34,7 @@ namespace MonsterPathPredictor.Runtime
             monsters = new List<LiveMonsterInfo>();
             players = new List<TrackedPlayer>();
             confirmedAbsentHeroIds = null;
+            suspendedReplacementHeroIds = null;
             snapshotValid = false;
             playersAuthoritative = false;
             playerPositionsReady = false;
@@ -288,6 +290,8 @@ namespace MonsterPathPredictor.Runtime
                     {
                         heroesReadable = false;
                         rosterAuthoritative = false;
+                        if (suspendedReplacementHeroIds == null) suspendedReplacementHeroIds = new List<long>(4);
+                        if (!suspendedReplacementHeroIds.Contains(uid)) suspendedReplacementHeroIds.Add(uid);
                         continue;
                     }
 
@@ -328,14 +332,20 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
 
-            // Publish confirmed hero disappearances separately from readable roster rows so partial or
-            // conflicting frames immediately remove disappeared heroes from targeting, sandbox, and plans!
+            // Publish ALL confirmed disappearances from _presenceLedger (including heroes first seen on a
+            // partial roster frame before _knownPlayerIds absorbed them!) AND any awaiting-replacement heroes
+            // so partial/conflicting frames immediately clear disappeared heroes and suspend replacing heroes!
+            if (_presenceLedger.DisappearedCount > 0)
+            {
+                if (confirmedAbsentHeroIds == null) confirmedAbsentHeroIds = new List<long>(_presenceLedger.DisappearedCount);
+                _presenceLedger.CopyDisappearedUnitIdsInto(confirmedAbsentHeroIds);
+            }
             foreach (long knownPid in _knownPlayerIds)
             {
-                if (_presenceLedger.IsMarkedDisappeared(knownPid))
+                if (_reconnectReconciler.IsAwaitingReplacement(knownPid))
                 {
-                    if (confirmedAbsentHeroIds == null) confirmedAbsentHeroIds = new List<long>(4);
-                    confirmedAbsentHeroIds.Add(knownPid);
+                    if (suspendedReplacementHeroIds == null) suspendedReplacementHeroIds = new List<long>(4);
+                    if (!suspendedReplacementHeroIds.Contains(knownPid)) suspendedReplacementHeroIds.Add(knownPid);
                 }
             }
             for (int i = 0; i < players.Count; i++)

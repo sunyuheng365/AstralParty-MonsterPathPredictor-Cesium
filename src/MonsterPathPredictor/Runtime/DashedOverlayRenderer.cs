@@ -89,6 +89,109 @@ namespace MonsterPathPredictor.Runtime
         private bool _hasCachedPalette;
         private string _palDet, _palMaj, _palMin, _palPost, _palRed, _palBlue;
 
+        // Per-plan formatted string cache (Perf #3): avoids reformatting header, fork percentages,
+        // reason tags, combat badges, step numbers, and endpoint labels on every LateUpdate frame!
+        private PathPlan _cachedLabelPlan;
+        private bool _cachedLabelHasGhosts;
+        private bool _cachedLabelShowDetPct;
+        private bool _cachedLabelShowReason;
+        private bool _cachedLabelShowSteps;
+        private string _cachedHeaderText = string.Empty;
+        private readonly List<string> _cachedForkExitLabels = new List<string>(16);
+        private readonly List<string> _cachedForkReasonLabels = new List<string>(8);
+        private readonly List<string> _cachedCombatLabels = new List<string>(8);
+        private readonly List<string> _cachedTileStepLabels = new List<string>(32);
+        private readonly List<string> _cachedEndpointLabels = new List<string>(8);
+
+        private void EnsurePlanLabelCache(PathPlan plan, bool hasVirtualGhosts, PredictorSettings settings)
+        {
+            if (ReferenceEquals(plan, _cachedLabelPlan) &&
+                hasVirtualGhosts == _cachedLabelHasGhosts &&
+                settings.ShowDeterministicPercent == _cachedLabelShowDetPct &&
+                settings.ShowReasonTag == _cachedLabelShowReason &&
+                settings.ShowStepNumbers == _cachedLabelShowSteps)
+            {
+                return;
+            }
+            _cachedLabelPlan = plan;
+            _cachedLabelHasGhosts = hasVirtualGhosts;
+            _cachedLabelShowDetPct = settings.ShowDeterministicPercent;
+            _cachedLabelShowReason = settings.ShowReasonTag;
+            _cachedLabelShowSteps = settings.ShowStepNumbers;
+
+            _cachedForkExitLabels.Clear();
+            _cachedForkReasonLabels.Clear();
+            _cachedCombatLabels.Clear();
+            _cachedTileStepLabels.Clear();
+            _cachedEndpointLabels.Clear();
+
+            if (plan == null)
+            {
+                _cachedHeaderText = string.Empty;
+                return;
+            }
+
+            string note = plan.HeadlineNote;
+            if (hasVirtualGhosts)
+                note = string.IsNullOrEmpty(note) ? "虚拟站位" : (note + "·虚拟站位");
+            _cachedHeaderText = !string.IsNullOrEmpty(note)
+                ? plan.MonsterName + " (" + note + ")"
+                : plan.MonsterName;
+
+            _forkTagStack.Clear();
+            _forkExitLabelStack.Clear();
+            for (int i = 0; i < plan.Forks.Count; i++)
+            {
+                var fork = plan.Forks[i];
+                _forkTagStack.TryGetValue(fork.ForkLandId, out int visitIndex);
+                for (int e = 0; e < fork.Exits.Count; e++)
+                {
+                    var exit = fork.Exits[e];
+                    if (fork.HasMultipleBranches || settings.ShowDeterministicPercent)
+                    {
+                        long exitKey = ((long)fork.ForkLandId << 32) ^ (uint)exit.NextLandId;
+                        _forkExitLabelStack.TryGetValue(exitKey, out int exitVisit);
+                        _forkExitLabelStack[exitKey] = exitVisit + 1;
+                        _cachedForkExitLabels.Add((visitIndex > 0 || exitVisit > 0)
+                            ? ("第" + fork.StepIndex + "步 " + exit.FormatConditionalPercent())
+                            : exit.FormatConditionalPercent());
+                    }
+                    else
+                    {
+                        _cachedForkExitLabels.Add(null);
+                    }
+                }
+                if (settings.ShowReasonTag && !string.IsNullOrEmpty(fork.SummaryLabel))
+                {
+                    _cachedForkReasonLabels.Add(visitIndex > 0
+                        ? ("第" + fork.StepIndex + "步·" + fork.SummaryLabel)
+                        : fork.SummaryLabel);
+                }
+                else
+                {
+                    _cachedForkReasonLabels.Add(null);
+                }
+                _forkTagStack[fork.ForkLandId] = visitIndex + 1;
+            }
+
+            for (int i = 0; i < plan.Combats.Count; i++)
+                _cachedCombatLabels.Add(CombatBadgeFormatter.FormatEncounterLabel(plan.Combats[i]));
+
+            if (settings.ShowStepNumbers)
+            {
+                for (int i = 0; i < plan.TileSteps.Count; i++)
+                    _cachedTileStepLabels.Add(plan.TileSteps[i].FormatStepBadge());
+            }
+            else
+            {
+                for (int i = 0; i < plan.Endpoints.Count; i++)
+                {
+                    var ep = plan.Endpoints[i];
+                    _cachedEndpointLabels.Add(ep.IsDeadEnd ? ("终点(" + ep.StepIndex + "格)") : (ep.StepIndex + "格"));
+                }
+            }
+        }
+
         private RoutePalette GetPalette(PredictorSettings settings)
         {
             if (!_hasCachedPalette ||
@@ -284,11 +387,18 @@ namespace MonsterPathPredictor.Runtime
             var camForward = TransformService.GetForward(camTr);
             float hOffset = settings.HeightOffset;
 
-            // Use the camera's actual near clip plane consistently in double precision across both
-            // 3D near-plane clipping and unclipped projections so passed endpoints are never rejected
-            // by lower-precision float dot-product drift.
+            // Use the camera's actual [nearClipPlane, farClipPlane] depth interval consistently across
+            // both 3D segment clipping and point projections so geometry behind near or beyond far never renders.
             float nearClipDist = 0.01f;
-            try { if (camera.nearClipPlane > 0f) nearClipDist = Math.Max(0.01f, camera.nearClipPlane); } catch { }
+            float farClipDist = float.PositiveInfinity;
+            try
+            {
+                if (camera.nearClipPlane > 0f && !float.IsNaN(camera.nearClipPlane) && !float.IsInfinity(camera.nearClipPlane))
+                    nearClipDist = Math.Max(0.01f, camera.nearClipPlane);
+                if (camera.farClipPlane > nearClipDist && !float.IsNaN(camera.farClipPlane) && !float.IsInfinity(camera.farClipPlane))
+                    farClipDist = camera.farClipPlane;
+            }
+            catch { }
 
             // Smooth forward-marching dash phase (px)
             float phaseOffset = settings.DashSpeed > 0.01f
@@ -305,7 +415,7 @@ namespace MonsterPathPredictor.Runtime
                     return false;
                 }
                 var world = new Vector3(node.X, node.Y + hOffset, node.Z);
-                if (!TryProjectWorldUnclipped(layer, camera, camPos, camForward, world, out pt, nearClipDist)) return false;
+                if (!TryProjectWorldUnclipped(layer, camera, camPos, camForward, world, out pt, nearClipDist, farClipDist)) return false;
                 _screenCache[landId] = pt;
                 return true;
             }
@@ -318,19 +428,13 @@ namespace MonsterPathPredictor.Runtime
 
             if (hasMonsterPlan)
             {
+                EnsurePlanLabelCache(plan, hasVirtualGhosts, settings);
+
                 // 0. Selected monster header badge FIRST (always Pill #0 so its cached FairyGUI mesh never swaps)
                 Vector3 headerWorld = GetStableHeaderAnchorWorld(selectedMonster);
-                if (TryProjectWorld(layer, camera, camPos, camForward, headerWorld, out var headerPt, nearClipDist))
+                if (TryProjectWorld(layer, camera, camPos, camForward, headerWorld, out var headerPt, nearClipDist, farClipDist))
                 {
-                    string note = plan.HeadlineNote;
-                    if (hasVirtualGhosts)
-                    {
-                        note = string.IsNullOrEmpty(note) ? "虚拟站位" : (note + "·虚拟站位");
-                    }
-                    string headerText = !string.IsNullOrEmpty(note)
-                        ? plan.MonsterName + " (" + note + ")"
-                        : plan.MonsterName;
-                    DrawPillLabel(new Point2(headerPt.X, headerPt.Y - 12f), headerText, Math.Max(13, settings.FontSize - 2), hasVirtualGhosts ? VirtualGhostColor : RingColor, layer.width, layer.height);
+                    DrawPillLabel(new Point2(headerPt.X, headerPt.Y - 12f), _cachedHeaderText, Math.Max(13, settings.FontSize - 2), hasVirtualGhosts ? VirtualGhostColor : RingColor, layer.width, layer.height);
                 }
 
                 // 1. Highlight dot on the selected monster's starting tile
@@ -341,9 +445,8 @@ namespace MonsterPathPredictor.Runtime
             }
 
             // 2. Animated forward-marching dashed lines for all predicted edges:
-            //    first clip 3D segment against camera near plane in double precision, then project
-            //    already-verified endpoints directly (no redundant float depth re-check), clip 2D
-            //    via exact float-rational Liang-Barsky, and preserve exact dash phase in 106-bit double-double.
+            //    first clip 3D segment against camera [near, far] depth range, then project verified
+            //    endpoints directly, clip 2D via fast-accept / exact Liang-Barsky, and preserve dash phase.
             double dashPeriod = (double)settings.DashLength + Math.Max(0.0, settings.GapLength);
 
             if (hasMonsterPlan)
@@ -356,11 +459,11 @@ namespace MonsterPathPredictor.Runtime
 
                 float ax = fromNode.X, ay = fromNode.Y + hOffset, az = fromNode.Z;
                 float bx = toNode.X, by = toNode.Y + hOffset, bz = toNode.Z;
-                if (!DashGeometry.TryClipSegmentToNearPlane(
+                if (!DashGeometry.TryClipSegmentToDepthRange(
                         ax, ay, az, bx, by, bz,
                         camPos.x, camPos.y, camPos.z,
                         camForward.x, camForward.y, camForward.z,
-                        nearClipDist,
+                        nearClipDist, farClipDist,
                         out float cax, out float cay, out float caz,
                         out float cbx, out float cby, out float cbz,
                         out bool clippedNearStart, out bool clippedNearEnd))
@@ -373,7 +476,7 @@ namespace MonsterPathPredictor.Runtime
                 }
                 else
                 {
-                    if (!TryProjectWorldUnclipped(layer, camera, camPos, camForward, new Vector3(cax, cay, caz), out pFrom, nearClipDist, skipDepthCheck: true)) continue;
+                    if (!TryProjectWorldUnclipped(layer, camera, camPos, camForward, new Vector3(cax, cay, caz), out pFrom, nearClipDist, farClipDist, skipDepthCheck: true)) continue;
                     if (!clippedNearStart) _screenCache[edge.FromLandId] = pFrom;
                 }
 
@@ -383,7 +486,7 @@ namespace MonsterPathPredictor.Runtime
                 }
                 else
                 {
-                    if (!TryProjectWorldUnclipped(layer, camera, camPos, camForward, new Vector3(cbx, cby, cbz), out pTo, nearClipDist, skipDepthCheck: true)) continue;
+                    if (!TryProjectWorldUnclipped(layer, camera, camPos, camForward, new Vector3(cbx, cby, cbz), out pTo, nearClipDist, farClipDist, skipDepthCheck: true)) continue;
                     if (!clippedNearEnd) _screenCache[edge.ToLandId] = pTo;
                 }
 
@@ -431,60 +534,59 @@ namespace MonsterPathPredictor.Runtime
             }
 
             // 3. Fork directional arrows & probability percentage badges (de-overlapped across multi-visit forks)
-            _forkTagStack.Clear();
             _forkTagNextTopY.Clear();
-            _forkExitLabelStack.Clear();
             _forkExitNextTopY.Clear();
             const float StackGapPx = 4f;
+            int flatExitIdx = 0;
             for (int i = 0; i < plan.Forks.Count; i++)
             {
                 var fork = plan.Forks[i];
+                int forkExitStartIdx = flatExitIdx;
+                flatExitIdx += fork.Exits.Count;
                 if (!TryProjectTile(fork.ForkLandId, out var forkPt)) continue;
 
                 Color forkAccent = PickForkAccentColor(palette, fork);
                 DrawDot(forkPt, 5.5f, forkAccent);
 
-                _forkTagStack.TryGetValue(fork.ForkLandId, out int visitIndex);
-
                 for (int e = 0; e < fork.Exits.Count; e++)
                 {
                     var exit = fork.Exits[e];
-                    if (!TryProjectTile(exit.NextLandId, out var exitPt)) continue;
+                    // Project exit WITHOUT viewport margin clamping (R5-M6) so an exit offscreen still
+                    // draws its 56% directional arrow and percentage badge whenever those lie onscreen!
+                    if (!TryProjectTileRaw(exit.NextLandId, out var exitPt)) continue;
 
                     Color exitColor = PickForkExitColor(palette, fork, exit);
                     float arrowLen = Math.Max(14f, settings.LineWidth * 3.5f);
                     float arrowHalfW = Math.Max(7f, settings.LineWidth * 1.8f);
-                    if (DashGeometry.TryBuildArrowHead(forkPt, exitPt, arrowLen, arrowHalfW, out var arrow, 0.56f))
+                    if (DashGeometry.TryBuildArrowHead(forkPt, exitPt, arrowLen, arrowHalfW, out var arrow, 0.56f) &&
+                        arrow.P0.X >= -60f && arrow.P0.X <= layer.width + 60f &&
+                        arrow.P0.Y >= -60f && arrow.P0.Y <= layer.height + 60f)
                     {
                         DrawTriangle(arrow, exitColor);
                     }
 
-                    if (fork.HasMultipleBranches || settings.ShowDeterministicPercent)
+                    string pctText = _cachedForkExitLabels[forkExitStartIdx + e];
+                    if (pctText != null)
                     {
                         long exitKey = ((long)fork.ForkLandId << 32) ^ (uint)exit.NextLandId;
-                        _forkExitLabelStack.TryGetValue(exitKey, out int exitVisit);
-                        _forkExitLabelStack[exitKey] = exitVisit + 1;
-
-                        string pctText = (visitIndex > 0 || exitVisit > 0)
-                            ? ("第" + fork.StepIndex + "步 " + exit.FormatConditionalPercent())
-                            : exit.FormatConditionalPercent();
-
                         // Fixed edge base anchor per (ForkLandId, NextLandId), independent of visit-local exit index,
                         // placed with unified viewport-clamped non-overlapping collision avoidance.
                         var baseAnchor = DashGeometry.ComputeEdgeLabelAnchor(forkPt, exitPt, alongRatio: 0.56f, lateralOffset: 0f);
-                        bool hasPriorTop = _forkExitNextTopY.TryGetValue(exitKey, out float prevTopY);
-                        if (DrawStackedPillLabel(baseAnchor, hasPriorTop, prevTopY, StackGapPx, pctText, settings.FontSize, exitColor, layer.width, layer.height, out float nextTopY))
+                        if (baseAnchor.X >= -60f && baseAnchor.X <= layer.width + 60f &&
+                            baseAnchor.Y >= -60f && baseAnchor.Y <= layer.height + 60f)
                         {
-                            _forkExitNextTopY[exitKey] = nextTopY;
+                            bool hasPriorTop = _forkExitNextTopY.TryGetValue(exitKey, out float prevTopY);
+                            if (DrawStackedPillLabel(baseAnchor, hasPriorTop, prevTopY, StackGapPx, pctText, settings.FontSize, exitColor, layer.width, layer.height, out float nextTopY))
+                            {
+                                _forkExitNextTopY[exitKey] = nextTopY;
+                            }
                         }
                     }
                 }
 
-                if (settings.ShowReasonTag && !string.IsNullOrEmpty(fork.SummaryLabel))
+                string reasonText = _cachedForkReasonLabels[i];
+                if (reasonText != null)
                 {
-                    string reasonText = visitIndex > 0
-                        ? ("第" + fork.StepIndex + "步·" + fork.SummaryLabel)
-                        : fork.SummaryLabel;
                     var baseTagPos = new Point2(forkPt.X, forkPt.Y - settings.FontSize - 14f);
                     bool hasPriorTagTop = _forkTagNextTopY.TryGetValue(fork.ForkLandId, out float prevTagTopY);
                     if (DrawStackedPillLabel(baseTagPos, hasPriorTagTop, prevTagTopY, StackGapPx, reasonText, Math.Max(12, settings.FontSize - 3), forkAccent, layer.width, layer.height, out float nextTagTopY))
@@ -492,8 +594,6 @@ namespace MonsterPathPredictor.Runtime
                         _forkTagNextTopY[fork.ForkLandId] = nextTagTopY;
                     }
                 }
-
-                _forkTagStack[fork.ForkLandId] = visitIndex + 1;
             }
 
             // 4. Encounter / combat / steal markers on tiles occupied by living players
@@ -504,8 +604,7 @@ namespace MonsterPathPredictor.Runtime
 
                 Color badgeColor = combat.IsSteal ? palette.MajorBranch : CombatBadgeColor;
                 DrawDot(cPt, 7.5f, badgeColor);
-                string cLabel = CombatBadgeFormatter.FormatEncounterLabel(combat);
-                DrawPillLabel(new Point2(cPt.X, cPt.Y + 20f), cLabel, Math.Max(12, settings.FontSize - 3), badgeColor, layer.width, layer.height);
+                DrawPillLabel(new Point2(cPt.X, cPt.Y + 20f), _cachedCombatLabels[i], Math.Max(12, settings.FontSize - 3), badgeColor, layer.width, layer.height);
             }
 
             // 5. Forward step count badges along the predicted path (0 at monster -> 1, 2, ... -> X格 at endpoint)
@@ -523,14 +622,15 @@ namespace MonsterPathPredictor.Runtime
                         ? RingColor
                         : PickEdgeColor(palette, ts.Probability, ts.IsAfterCombat, ts.HasNonCertainDominantSplit);
 
+                    string stepBadge = _cachedTileStepLabels[i];
                     if (ts.IsEndpoint)
                     {
                         DrawDot(tilePt, 6.5f, stepColor);
-                        DrawPillLabel(tilePt, ts.FormatStepBadge(), endFont, stepColor, layer.width, layer.height, compact: false);
+                        DrawPillLabel(tilePt, stepBadge, endFont, stepColor, layer.width, layer.height, compact: false);
                     }
                     else
                     {
-                        DrawPillLabel(tilePt, ts.FormatStepBadge(), stepFont, stepColor, layer.width, layer.height, compact: true);
+                        DrawPillLabel(tilePt, stepBadge, stepFont, stepColor, layer.width, layer.height, compact: true);
                     }
                 }
             }
@@ -549,9 +649,8 @@ namespace MonsterPathPredictor.Runtime
                     Color epColor = PickEdgeColor(palette, ep.Probability, ep.IsAfterCombat, ep.HasNonCertainDominantSplit);
                     DrawDot(epPt, 6.5f, epColor);
 
-                    string epLabel = ep.IsDeadEnd ? ("终点(" + ep.StepIndex + "格)") : (ep.StepIndex + "格");
                     float yOff = _combatLandSet.Contains(ep.LandId) ? -22f : 16f;
-                    DrawPillLabel(new Point2(epPt.X, epPt.Y + yOff), epLabel, Math.Max(12, settings.FontSize - 4), epColor, layer.width, layer.height);
+                    DrawPillLabel(new Point2(epPt.X, epPt.Y + yOff), _cachedEndpointLabels[i], Math.Max(12, settings.FontSize - 4), epColor, layer.width, layer.height);
                 }
             }
             }
@@ -559,7 +658,7 @@ namespace MonsterPathPredictor.Runtime
             // 6. Virtual player ghost markers & real -> virtual tethers (visible even when no monster is selected)
             if (hasVirtualGhosts)
             {
-                RenderVirtualGhosts(layer, camera, camPos, camForward, board, virtualGhosts, settings, hOffset, nearClipDist, phaseOffset);
+                RenderVirtualGhosts(layer, camera, camPos, camForward, board, virtualGhosts, settings, hOffset, nearClipDist, farClipDist, phaseOffset);
             }
 
             for (int i = _usedLineGraphs; i < _lineGraphPool.Count; i++)
@@ -622,6 +721,7 @@ namespace MonsterPathPredictor.Runtime
             PredictorSettings settings,
             float hOffset,
             float nearClipDist,
+            float farClipDist,
             float phaseOffset)
         {
             const float TetherDashLen = 8f;
@@ -638,7 +738,7 @@ namespace MonsterPathPredictor.Runtime
                 int vid = ghosts[i].VirtualLandId;
                 if (_drawnGhostRingTiles.Add(vid) &&
                     board.TryGetNode(vid, out var vn) &&
-                    TryProjectWorld(layer, camera, camPos, camForward, new Vector3(vn.X, vn.Y + hOffset, vn.Z), out var selPt, nearClipDist))
+                    TryProjectWorld(layer, camera, camPos, camForward, new Vector3(vn.X, vn.Y + hOffset, vn.Z), out var selPt, nearClipDist, farClipDist))
                 {
                     DrawDot(selPt, 11.5f, RingColor);
                     DrawDot(selPt, 5.5f, VirtualInnerDotColor);
@@ -654,17 +754,17 @@ namespace MonsterPathPredictor.Runtime
                 if (ghost.RealLandId >= 0 && ghost.RealLandId != ghost.VirtualLandId &&
                     board.TryGetNode(ghost.RealLandId, out var realNode))
                 {
-                    if (DashGeometry.TryClipSegmentToNearPlane(
+                    if (DashGeometry.TryClipSegmentToDepthRange(
                             realNode.X, realNode.Y + hOffset, realNode.Z,
                             virtNode.X, virtNode.Y + hOffset, virtNode.Z,
                             camPos.x, camPos.y, camPos.z,
                             camForward.x, camForward.y, camForward.z,
-                            nearClipDist,
+                            nearClipDist, farClipDist,
                             out float cax, out float cay, out float caz,
                             out float cbx, out float cby, out float cbz,
                             out bool clippedNearStart, out bool clippedNearEnd) &&
-                        TryProjectWorldUnclipped(layer, camera, camPos, camForward, new Vector3(cax, cay, caz), out var pReal, nearClipDist, skipDepthCheck: true) &&
-                        TryProjectWorldUnclipped(layer, camera, camPos, camForward, new Vector3(cbx, cby, cbz), out var pVirtClip, nearClipDist, skipDepthCheck: true) &&
+                        TryProjectWorldUnclipped(layer, camera, camPos, camForward, new Vector3(cax, cay, caz), out var pReal, nearClipDist, farClipDist, skipDepthCheck: true) &&
+                        TryProjectWorldUnclipped(layer, camera, camPos, camForward, new Vector3(cbx, cby, cbz), out var pVirtClip, nearClipDist, farClipDist, skipDepthCheck: true) &&
                         DashGeometry.TryClipSegmentToRect(
                             pReal, pVirtClip, -40f, -40f, layer.width + 40f, layer.height + 40f,
                             TetherPeriod,
@@ -696,7 +796,7 @@ namespace MonsterPathPredictor.Runtime
 
                 // Virtual position ring & label pill (stacked cleanly above any existing fork/ghost pills on this tile)
                 var virtWorld = new Vector3(virtNode.X, virtNode.Y + hOffset, virtNode.Z);
-                if (!TryProjectWorld(layer, camera, camPos, camForward, virtWorld, out var vPt, nearClipDist))
+                if (!TryProjectWorld(layer, camera, camPos, camForward, virtWorld, out var vPt, nearClipDist, farClipDist))
                     continue;
 
                 Color accent = ghost.IsSelectedForEdit ? RingColor : VirtualGhostColor;
@@ -769,11 +869,17 @@ namespace MonsterPathPredictor.Runtime
             Vector3 world,
             out Point2 pt,
             float minDepth = 0.01f,
+            float maxDepth = float.PositiveInfinity,
             bool skipDepthCheck = false)
         {
             pt = default;
             if (!skipDepthCheck &&
-                DashGeometry.ComputeCameraDepth(world.x, world.y, world.z, camPos.x, camPos.y, camPos.z, camForward.x, camForward.y, camForward.z) < minDepth)
+                !DashGeometry.IsPointInCameraDepthRange(
+                    world.x, world.y, world.z,
+                    camPos.x, camPos.y, camPos.z,
+                    camForward.x, camForward.y, camForward.z,
+                    minDepth, maxDepth,
+                    out _))
             {
                 return false;
             }
@@ -791,9 +897,10 @@ namespace MonsterPathPredictor.Runtime
             Vector3 camForward,
             Vector3 world,
             out Point2 pt,
-            float minDepth = 0.01f)
+            float minDepth = 0.01f,
+            float maxDepth = float.PositiveInfinity)
         {
-            if (!TryProjectWorldUnclipped(layer, camera, camPos, camForward, world, out pt, minDepth)) return false;
+            if (!TryProjectWorldUnclipped(layer, camera, camPos, camForward, world, out pt, minDepth, maxDepth)) return false;
             if (pt.X < -300f || pt.X > layer.width + 300f || pt.Y < -300f || pt.Y > layer.height + 300f)
                 return false;
             return true;
@@ -1388,6 +1495,13 @@ namespace MonsterPathPredictor.Runtime
             _lineGraphPool.Clear();
             _pillPool.Clear();
             ClearStableHeaderCache();
+            _cachedLabelPlan = null;
+            _cachedHeaderText = string.Empty;
+            _cachedForkExitLabels.Clear();
+            _cachedForkReasonLabels.Clear();
+            _cachedCombatLabels.Clear();
+            _cachedTileStepLabels.Clear();
+            _cachedEndpointLabels.Clear();
             _usedLineGraphs = 0;
             _usedPills = 0;
             _hasVisibleWidgets = false;

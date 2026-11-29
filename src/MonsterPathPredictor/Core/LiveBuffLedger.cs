@@ -68,12 +68,12 @@ namespace MonsterPathPredictor.Core
         private bool _hasConfirmedState;
         private bool _hasCompleteInventory;
         private bool _wardenRevealedLatched;
-        private bool _awaitingLiveCatchup;
+        private bool _hasObservedProtocolOps;
 
         public bool HasConfirmedState => _hasConfirmedState;
         public bool HasCompleteInventory => _hasCompleteInventory;
         public bool WardenRevealedLatched => _wardenRevealedLatched;
-        public bool IsAwaitingLiveCatchup => _awaitingLiveCatchup;
+        public bool HasProtocolAuthority => _hasObservedProtocolOps;
         public int Count => _byUniqueId.Count;
 
         public bool WasBuffExplicitlyRemoved(int buffId) => _explicitlyRemovedBuffIds.Contains(buffId);
@@ -86,7 +86,7 @@ namespace MonsterPathPredictor.Core
             _hasConfirmedState = false;
             _hasCompleteInventory = false;
             _wardenRevealedLatched = false;
-            _awaitingLiveCatchup = false;
+            _hasObservedProtocolOps = false;
         }
 
         public void ApplyFullReplace(IReadOnlyList<LiveBuffEntry> entries)
@@ -96,7 +96,7 @@ namespace MonsterPathPredictor.Core
             _explicitlyRemovedBuffIds.Clear();
             _hasConfirmedState = true;
             _hasCompleteInventory = true;
-            _awaitingLiveCatchup = false;
+            _hasObservedProtocolOps = false;
             if (entries == null) return;
             for (int i = 0; i < entries.Count; i++)
             {
@@ -137,23 +137,25 @@ namespace MonsterPathPredictor.Core
             if (op == 0)
             {
                 ApplyFullReplace(entries);
-                _awaitingLiveCatchup = true;
+                _hasObservedProtocolOps = true;
                 return;
             }
             if (entries == null) return;
             _hasConfirmedState = true;
-            _awaitingLiveCatchup = true;
+            _hasObservedProtocolOps = true;
             ApplyIncrementalEntries(op, entries, recordPending: !_hasCompleteInventory);
         }
 
         /// <summary>
         /// Reconciles a live presentation <c>BuffContainer._buffDict</c> read against the protocol-driven
-        /// ledger so a lagging presentation read (e.g. during <c>BuffContainer.UpdateBuff</c>'s VFX await)
-        /// never erases or resurrects a received protocol buff change.
+        /// ledger. Once protocol buff operations have been observed for this incarnation and a complete
+        /// inventory is established, the protocol ledger remains authoritative (immune to both single-step
+        /// VFX lag and ABA presentation catch-up where <c>empty -&gt; add -&gt; remove</c> temporarily matches
+        /// the pre-add empty dictionary before presentation later exposes the intermediate add).
         /// </summary>
         public void ReconcileLiveSnapshot(IReadOnlyList<LiveBuffEntry> liveEntries)
         {
-            if (!_awaitingLiveCatchup)
+            if (!_hasObservedProtocolOps)
             {
                 ApplyFullReplace(liveEntries);
                 return;
@@ -162,72 +164,48 @@ namespace MonsterPathPredictor.Core
             {
                 SeedBaselineIfIncomplete(liveEntries);
             }
-            if (MatchesLiveSnapshot(liveEntries))
-            {
-                _awaitingLiveCatchup = false;
-            }
         }
 
-        public bool MatchesLiveSnapshot(IReadOnlyList<LiveBuffEntry> liveEntries)
+        /// <summary>
+        /// Resolves Problem Student (2101001) and Mandarin Duck (10470101) marks at a combat event sequence
+        /// without mutating this ledger. When this ledger is incomplete and callback-time live buff entries
+        /// are available, replays buffered incremental ops onto a temporary copy seeded with those live entries
+        /// so removed UIDs are excluded while other stacks of the same mark survive.
+        /// </summary>
+        public void ResolveBossMarksWithLiveFallback(
+            IReadOnlyList<LiveBuffEntry> liveEntriesAtCallback,
+            out bool? hasProblemStudent,
+            out bool? hasMandarinDuck)
         {
-            int liveCount = 0;
-            if (liveEntries != null)
+            hasProblemStudent = null;
+            hasMandarinDuck = null;
+            if (_hasConfirmedState && _hasCompleteInventory)
             {
-                for (int i = 0; i < liveEntries.Count; i++)
-                {
-                    if (liveEntries[i].BuffId > 0) liveCount++;
-                }
+                var summary = BuildSummary();
+                hasProblemStudent = summary.HasProblemStudent;
+                hasMandarinDuck = summary.HasMandarinDuck;
+                return;
             }
-            if (liveCount != _byUniqueId.Count) return false;
-            if (liveCount == 0) return true;
-
-            int unmatchedSyntheticCount = 0;
-            for (int i = 0; i < liveEntries.Count; i++)
+            if (liveEntriesAtCallback != null)
             {
-                var e = liveEntries[i];
-                if (e.BuffId <= 0) continue;
-                if (e.UniqueId != 0)
+                var temp = new LiveBuffMap();
+                for (int i = 0; i < _pendingIncrementalOps.Count; i++)
                 {
-                    if (!_byUniqueId.TryGetValue(e.UniqueId, out var cur) ||
-                        cur.BuffId != e.BuffId ||
-                        cur.Progress != e.Progress ||
-                        cur.SourceSkillId != e.SourceSkillId)
-                    {
-                        return false;
-                    }
+                    var opItem = _pendingIncrementalOps[i];
+                    temp.ApplyOperation(opItem.Op, opItem.Entries);
                 }
-                else
-                {
-                    unmatchedSyntheticCount++;
-                }
+                temp.SeedBaselineIfIncomplete(liveEntriesAtCallback);
+                var summary = temp.BuildSummary();
+                hasProblemStudent = summary.HasProblemStudent;
+                hasMandarinDuck = summary.HasMandarinDuck;
+                return;
             }
-            if (unmatchedSyntheticCount == 0) return true;
-
-            // Rare fallback when a live entry has UniqueId == 0: verify exact multiset match for zero-UID entries.
-            var remaining = new List<LiveBuffEntry>(_byUniqueId.Count);
-            foreach (var kv in _byUniqueId)
+            if (_hasConfirmedState)
             {
-                if (kv.Key <= 0) remaining.Add(kv.Value);
+                var summary = BuildSummary();
+                if (summary.HasProblemStudent) hasProblemStudent = true;
+                if (summary.HasMandarinDuck) hasMandarinDuck = true;
             }
-            if (remaining.Count != unmatchedSyntheticCount) return false;
-            for (int i = 0; i < liveEntries.Count; i++)
-            {
-                var e = liveEntries[i];
-                if (e.BuffId <= 0 || e.UniqueId != 0) continue;
-                bool matched = false;
-                for (int r = 0; r < remaining.Count; r++)
-                {
-                    var cur = remaining[r];
-                    if (cur.BuffId == e.BuffId && cur.Progress == e.Progress && cur.SourceSkillId == e.SourceSkillId)
-                    {
-                        remaining.RemoveAt(r);
-                        matched = true;
-                        break;
-                    }
-                }
-                if (!matched) return false;
-            }
-            return remaining.Count == 0;
         }
 
         private void ApplyIncrementalEntries(int op, IReadOnlyList<LiveBuffEntry> entries, bool recordPending)
@@ -253,9 +231,18 @@ namespace MonsterPathPredictor.Core
                 }
                 else if (op == 3)
                 {
-                    // Shipped BuffContainer.ChangeBuff requires ContainsKey(UniqueId) before updating an entry.
-                    if (_hasCompleteInventory && e.UniqueId != 0 && !_byUniqueId.ContainsKey(e.UniqueId))
-                        continue;
+                    // Shipped BuffContainer.ChangeBuff requires _buffDict.ContainsKey(Buff.UniqueId) before assignment.
+                    // Never invent an entry or latch reveal for an unconfirmed key (including UID 0 or before baseline!).
+                    if (_hasCompleteInventory)
+                    {
+                        if (!_byUniqueId.ContainsKey(e.UniqueId)) continue;
+                    }
+                    else
+                    {
+                        // On an incomplete ledger, only update keys already proven present by an earlier insert;
+                        // unresolved updates stay buffered in _pendingIncrementalOps until baseline seeding.
+                        if (e.UniqueId == 0 || !_byUniqueId.ContainsKey(e.UniqueId)) continue;
+                    }
                     if (e.BuffId > 0) _explicitlyRemovedBuffIds.Remove(e.BuffId);
                     PutEntry(e);
                 }

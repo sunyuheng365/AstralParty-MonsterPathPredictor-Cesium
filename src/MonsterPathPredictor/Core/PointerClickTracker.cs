@@ -81,7 +81,15 @@ namespace MonsterPathPredictor.Core
 
             if (!_tracking) return default;
 
-            if (hasPosition && !_dragged)
+            if (!hasPosition)
+            {
+                // Lost pointer sampling continuity while tracking a gesture: cancel cleanly so an
+                // unobserved out-and-back excursion during the gap can never turn into a board click.
+                Reset();
+                return default;
+            }
+
+            if (!_dragged)
             {
                 float dx = position.X - _downPos.X;
                 float dy = position.Y - _downPos.Y;
@@ -93,8 +101,8 @@ namespace MonsterPathPredictor.Core
 
             if (isUpThisFrame)
             {
-                bool isClick = !_dragged && hasPosition;
-                Point2 releasePos = hasPosition ? position : _downPos;
+                bool isClick = !_dragged;
+                Point2 releasePos = position;
                 long capturedDownHit = _downHitMonsterId;
                 Reset();
                 return isClick ? new PointerGestureOutcome(true, releasePos, capturedDownHit) : default;

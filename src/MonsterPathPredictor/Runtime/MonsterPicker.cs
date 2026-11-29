@@ -26,6 +26,12 @@ namespace MonsterPathPredictor.Runtime
         private int _downLayoutGen = -1;
         private long _rightDownPlayerId;
         private int _rightDownLayoutGen;
+        private string _cachedPickerHotkeyStr;
+        private bool _cachedPickerKeyValid;
+        private KeyCode _cachedPickerKey;
+        private string _cachedClearHotkeyStr;
+        private bool _cachedClearKeyValid;
+        private KeyCode _cachedClearKey;
 
         public void CancelPendingPointer()
         {
@@ -77,7 +83,7 @@ namespace MonsterPathPredictor.Runtime
 
             // 1. Toggle monster picker popup hotkey (default F10): cancel any in-flight gestures so
             //    releasing a mouse button after opening/closing the popup never leaks onto the board.
-            if (IsHotkeyDown(settings.PickerHotkey))
+            if (IsCachedHotkeyDown(settings.PickerHotkey, ref _cachedPickerHotkeyStr, ref _cachedPickerKeyValid, ref _cachedPickerKey))
             {
                 CancelPendingPointer();
                 popup?.Toggle();
@@ -87,7 +93,7 @@ namespace MonsterPathPredictor.Runtime
             // 2. Clear hotkey (default Escape): cancel any in-flight pointer gesture so releasing the mouse
             //    cannot immediately re-select a monster, then close popup first if open, otherwise clear selection,
             //    otherwise clear active virtual overrides.
-            if (IsHotkeyDown(settings.ClearHotkey))
+            if (IsCachedHotkeyDown(settings.ClearHotkey, ref _cachedClearHotkeyStr, ref _cachedClearKeyValid, ref _cachedClearKey))
             {
                 CancelPendingPointer();
                 if (popup != null && popup.IsOpen)
@@ -351,6 +357,21 @@ namespace MonsterPathPredictor.Runtime
             return landId;
         }
 
+        private static void ReadCameraDepthRange(Camera camera, out float nearClip, out float farClip)
+        {
+            nearClip = 0.01f;
+            farClip = float.PositiveInfinity;
+            if (camera == null) return;
+            try
+            {
+                if (camera.nearClipPlane > 0f && !float.IsNaN(camera.nearClipPlane) && !float.IsInfinity(camera.nearClipPlane))
+                    nearClip = Math.Max(0.01f, camera.nearClipPlane);
+                if (camera.farClipPlane > nearClip && !float.IsNaN(camera.farClipPlane) && !float.IsInfinity(camera.farClipPlane))
+                    farClip = camera.farClipPlane;
+            }
+            catch { }
+        }
+
         private int HitTestBoardTile(
             GComponent layer,
             Camera camera,
@@ -360,8 +381,7 @@ namespace MonsterPathPredictor.Runtime
             var camTr = UnityObject.GetTransform(camera);
             var camPos = TransformService.GetPosition(camTr);
             var camForward = TransformService.GetForward(camTr);
-            float nearClip = 0.01f;
-            try { if (camera.nearClipPlane > 0f) nearClip = Math.Max(0.01f, camera.nearClipPlane); } catch { }
+            ReadCameraDepthRange(camera, out float nearClip, out float farClip);
 
             _tileProjBuf.Clear();
             foreach (var node in board.ActiveNodes())
@@ -369,11 +389,15 @@ namespace MonsterPathPredictor.Runtime
                 if (node == null || node.Disabled) continue;
                 // Project at physical board tile surface (node.Y) so visual HeightOffset never shifts hit targets.
                 var w = new Vector3(node.X, node.Y, node.Z);
-                double depth = DashGeometry.ComputeCameraDepth(
-                    w.x, w.y, w.z,
-                    camPos.x, camPos.y, camPos.z,
-                    camForward.x, camForward.y, camForward.z);
-                if (depth < nearClip) continue;
+                if (!DashGeometry.IsPointInCameraDepthRange(
+                        w.x, w.y, w.z,
+                        camPos.x, camPos.y, camPos.z,
+                        camForward.x, camForward.y, camForward.z,
+                        nearClip, farClip,
+                        out double depth))
+                {
+                    continue;
+                }
 
                 Vector2 p = layer.WorldToLocal(w, camera);
                 if (float.IsNaN(p.x) || float.IsInfinity(p.x) || float.IsNaN(p.y) || float.IsInfinity(p.y))
@@ -412,13 +436,14 @@ namespace MonsterPathPredictor.Runtime
             return false;
         }
 
-        private static bool IsHotkeyDown(string keyName)
+        private static bool IsCachedHotkeyDown(string keyName, ref string cachedName, ref bool cachedValid, ref KeyCode cachedCode)
         {
-            if (PredictorConfig.TryParseValidKeyCode(keyName, out var code))
+            if (!string.Equals(keyName, cachedName, StringComparison.Ordinal))
             {
-                return InputService.IsKeyDown(code);
+                cachedName = keyName;
+                cachedValid = PredictorConfig.TryParseValidKeyCode(keyName, out cachedCode);
             }
-            return false;
+            return cachedValid && InputService.IsKeyDown(cachedCode);
         }
 
         private static bool IsPointerOverBlockingUi()
@@ -550,6 +575,43 @@ namespace MonsterPathPredictor.Runtime
                 out liveLookupIndeterminate);
         }
 
+        private static void ClipPolygonAgainstPlane(
+            List<Vector3> input,
+            List<Vector3> output,
+            Vector3 camPos,
+            Vector3 planeNormal,
+            float planeDist)
+        {
+            output.Clear();
+            int n = input.Count;
+            if (n < 2) return;
+            for (int i = 0; i < n; i++)
+            {
+                Vector3 a = input[i];
+                Vector3 b = input[(i + 1) % n];
+                if (!DashGeometry.TryClipSegmentToNearPlane(
+                        a.x, a.y, a.z, b.x, b.y, b.z,
+                        camPos.x, camPos.y, camPos.z,
+                        planeNormal.x, planeNormal.y, planeNormal.z,
+                        planeDist,
+                        out float ax, out float ay, out float az,
+                        out float bx, out float by, out float bz,
+                        out _, out _))
+                {
+                    continue;
+                }
+                var ca = new Vector3(ax, ay, az);
+                var cb = new Vector3(bx, by, bz);
+                if (output.Count == 0 || (output[output.Count - 1] - ca).sqrMagnitude > 1e-8f)
+                    output.Add(ca);
+                if ((output[output.Count - 1] - cb).sqrMagnitude > 1e-8f &&
+                    (output[0] - cb).sqrMagnitude > 1e-8f)
+                {
+                    output.Add(cb);
+                }
+            }
+        }
+
         private static bool TryProjectHitBox(
             GComponent layer,
             Camera camera,
@@ -562,69 +624,62 @@ namespace MonsterPathPredictor.Runtime
             hitBox = null;
             if (!bounds.HasCorners) return false;
 
-            // Use the camera's actual near clip plane consistently with DashedOverlayRenderer,
-            // clipping the 4 sprite perimeter edges so sprites completely behind nearClipPlane
-            // can never be clicked while sprites straddling nearClipPlane project their visible portion.
-            float nearClip = 0.01f;
-            try { if (camera.nearClipPlane > 0f) nearClip = Math.Max(0.01f, camera.nearClipPlane); } catch { }
+            // Clip the ordered 4-corner sprite quad against BOTH nearClipPlane and farClipPlane
+            // so sprites behind near or beyond far are unpickable and rotated sprites retain their
+            // exact projected 2D polygon for containment & boundary-distance testing.
+            ReadCameraDepthRange(camera, out float nearClip, out float farClip);
+
+            var polyA = new List<Vector3>(8) { bounds.BL, bounds.BR, bounds.TR, bounds.TL };
+            var polyB = new List<Vector3>(8);
+            ClipPolygonAgainstPlane(polyA, polyB, camPos, camForward, nearClip);
+            if (polyB.Count < 2) return false;
+
+            List<Vector3> clipped3D = polyB;
+            if (!float.IsInfinity(farClip) && farClip > nearClip)
+            {
+                ClipPolygonAgainstPlane(polyB, polyA, camPos, -camForward, -farClip);
+                if (polyA.Count < 2) return false;
+                clipped3D = polyA;
+            }
 
             float minX = float.MaxValue, minY = float.MaxValue;
             float maxX = float.MinValue, maxY = float.MinValue;
-            int valid = 0;
             double depthSum = 0.0;
+            var poly2D = new List<Point2>(clipped3D.Count);
 
-            void AcceptPoint(Vector3 w)
+            for (int i = 0; i < clipped3D.Count; i++)
             {
+                Vector3 w = clipped3D[i];
                 double d = DashGeometry.ComputeCameraDepth(w.x, w.y, w.z, camPos.x, camPos.y, camPos.z, camForward.x, camForward.y, camForward.z);
                 Vector2 p = layer.WorldToLocal(w, camera);
                 if (float.IsNaN(p.x) || float.IsInfinity(p.x) || float.IsNaN(p.y) || float.IsInfinity(p.y))
-                    return;
+                    continue;
                 if (p.x < minX) minX = p.x;
                 if (p.y < minY) minY = p.y;
                 if (p.x > maxX) maxX = p.x;
                 if (p.y > maxY) maxY = p.y;
                 depthSum += Math.Max(nearClip, d);
-                valid++;
+                var pt = new Point2(p.x, p.y);
+                if (poly2D.Count == 0 || poly2D[poly2D.Count - 1].DistanceTo(pt) > 1e-3f)
+                    poly2D.Add(pt);
             }
 
-            Vector3 e0a = bounds.BL, e0b = bounds.BR;
-            Vector3 e1a = bounds.BR, e1b = bounds.TR;
-            Vector3 e2a = bounds.TR, e2b = bounds.TL;
-            Vector3 e3a = bounds.TL, e3b = bounds.BL;
-
-            for (int e = 0; e < 4; e++)
-            {
-                Vector3 a = e == 0 ? e0a : e == 1 ? e1a : e == 2 ? e2a : e3a;
-                Vector3 b = e == 0 ? e0b : e == 1 ? e1b : e == 2 ? e2b : e3b;
-                if (!DashGeometry.TryClipSegmentToNearPlane(
-                        a.x, a.y, a.z, b.x, b.y, b.z,
-                        camPos.x, camPos.y, camPos.z,
-                        camForward.x, camForward.y, camForward.z,
-                        nearClip,
-                        out float ax, out float ay, out float az,
-                        out float bx, out float by, out float bz,
-                        out _, out _))
-                {
-                    continue;
-                }
-                AcceptPoint(new Vector3(ax, ay, az));
-                AcceptPoint(new Vector3(bx, by, bz));
-            }
-
-            if (valid < 2) return false;
+            if (poly2D.Count < 2) return false;
 
             double centerDepth = DashGeometry.ComputeCameraDepth(
                 bounds.CenterWorld.x, bounds.CenterWorld.y, bounds.CenterWorld.z,
                 camPos.x, camPos.y, camPos.z,
                 camForward.x, camForward.y, camForward.z);
-            float effectiveDepth = (float)(centerDepth >= nearClip ? centerDepth : (depthSum / valid));
+            bool centerInRange = centerDepth >= nearClip && (float.IsInfinity(farClip) || centerDepth <= farClip);
+            float effectiveDepth = (float)(centerInRange ? centerDepth : (depthSum / poly2D.Count));
 
-            // Keep the raw projected sprite bounds uninflated so MonsterHitTester directHits only matches
-            // clicks truly inside a monster's sprite; zoomed-out small sprites remain easy to pick via nearMissRadius.
+            // Keep the raw projected sprite bounds and exact clipped polygon uninflated so MonsterHitTester
+            // directHits matches only clicks truly inside the sprite polygon.
             hitBox = new MonsterHitBox
             {
                 MonsterId = monsterId,
                 Rect = new HitRect2D(minX, minY, maxX, maxY),
+                Polygon = poly2D.Count >= 3 ? poly2D.ToArray() : null,
                 CameraDepth = effectiveDepth
             };
             return true;

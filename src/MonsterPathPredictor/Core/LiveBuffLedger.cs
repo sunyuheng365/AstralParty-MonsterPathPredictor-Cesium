@@ -476,6 +476,23 @@ namespace MonsterPathPredictor.Core
         public long MoveEndSeq;
         public long LastConfirmedUnappliedSeq;
         public readonly Dictionary<int, TAttr> RemainingByLandId = new Dictionary<int, TAttr>(4);
+        public readonly List<int> OrderedLandIds = new List<int>(4);
+
+        public void SetTileEffect(int landId, TAttr attr)
+        {
+            if (!RemainingByLandId.ContainsKey(landId))
+            {
+                OrderedLandIds.Add(landId);
+            }
+            RemainingByLandId[landId] = attr;
+        }
+
+        public bool RemoveTile(int landId)
+        {
+            if (!RemainingByLandId.Remove(landId)) return false;
+            OrderedLandIds.Remove(landId);
+            return true;
+        }
     }
 
     public sealed class SkillMoveBundleLedger<TAttr>
@@ -543,7 +560,7 @@ namespace MonsterPathPredictor.Core
             ownerBundle = null;
             if (moverId == 0 || landId < 0 || !_byMover.TryGetValue(moverId, out var b) || b == null) return false;
             if (!b.RemainingByLandId.TryGetValue(landId, out attr)) return false;
-            b.RemainingByLandId.Remove(landId);
+            b.RemoveTile(landId);
             ownerBundle = b;
             if (b.RemainingByLandId.Count == 0) _byMover.Remove(moverId);
             return true;

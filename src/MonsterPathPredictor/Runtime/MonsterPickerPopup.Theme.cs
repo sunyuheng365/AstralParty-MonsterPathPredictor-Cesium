@@ -395,11 +395,6 @@ namespace MonsterPathPredictor.Runtime
             return btn;
         }
 
-        private static GComponent CreateMiniButton(string text, float w, float h, Action onClick, int fontSize = 13)
-        {
-            return CreateGhostButton(text, w, h, onClick, fontSize);
-        }
-
         private static GComponent CreateGhostButton(
             string text,
             float w,

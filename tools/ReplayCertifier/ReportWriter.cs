@@ -414,21 +414,285 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
         }
 
-        private static void WriteTextFlushed(string path, string content)
+        private static void WriteBytesFlushed(string path, byte[] bytes)
         {
             using var fs = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            byte[] bytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(content);
             fs.Write(bytes, 0, bytes.Length);
             fs.Flush(true);
+        }
+
+        private static bool MatchesStagedBytesExact(string path, long expectedLength, string expectedSha256)
+        {
+            if (string.IsNullOrEmpty(path) || expectedLength < 0 || string.IsNullOrEmpty(expectedSha256))
+                return false;
+            try
+            {
+                byte[] actual = File.ReadAllBytes(path);
+                if (actual.Length != expectedLength) return false;
+                string actualSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(actual));
+                return string.Equals(actualSha, expectedSha256, StringComparison.Ordinal);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private sealed class ReportPublishTarget
         {
             public string FinalPath;
             public string Content;
+            public byte[] ContentBytes;
+            public string ContentSha256;
             public string TmpPath;
             public string BakPath;
+            public bool ExistedBeforeCommit;
             public bool ReplacedExisting;
+        }
+
+        private sealed class ReportPairJournalEntry
+        {
+            public string FinalPath { get; set; }
+            public string BakPath { get; set; }
+            public string TmpPath { get; set; }
+            public long ContentLength { get; set; }
+            public string ContentSha256 { get; set; }
+            public bool ExistedBeforeCommit { get; set; }
+        }
+
+        private sealed class ReportPairJournal
+        {
+            public int Version { get; set; }
+            public List<ReportPairJournalEntry> Targets { get; set; }
+        }
+
+        private static string GetReportPairJournalPath(string firstFinalPath)
+        {
+            return string.IsNullOrWhiteSpace(firstFinalPath) ? null : firstFinalPath + ".pair.tx";
+        }
+
+        private static void WriteReportPairJournalAtomically(string journalPath, List<ReportPublishTarget> targets)
+        {
+            var journal = new ReportPairJournal
+            {
+                Version = 1,
+                Targets = targets.Select(t => new ReportPairJournalEntry
+                {
+                    FinalPath = t.FinalPath,
+                    BakPath = t.BakPath,
+                    TmpPath = t.TmpPath,
+                    ContentLength = t.ContentBytes.Length,
+                    ContentSha256 = t.ContentSha256,
+                    ExistedBeforeCommit = t.ExistedBeforeCommit
+                }).ToList()
+            };
+            byte[] jsonBytes = new UTF8Encoding(false).GetBytes(JsonSerializer.Serialize(journal));
+            string tmp = journalPath + ".tmp." + Guid.NewGuid().ToString("N");
+            try
+            {
+                WriteBytesFlushed(tmp, jsonBytes);
+                File.Move(tmp, journalPath, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
+        }
+
+        private static void RollBackSingleTarget(
+            string finalPath,
+            string bakPath,
+            long expectedLength,
+            string expectedSha256,
+            bool replacedExisting)
+        {
+            string rbToken = Guid.NewGuid().ToString("N");
+            string rbBak = finalPath + ".rb.bak." + rbToken;
+            string rb2Bak = finalPath + ".rb2.bak." + rbToken;
+            try
+            {
+                if (replacedExisting && !string.IsNullOrEmpty(bakPath) && File.Exists(bakPath))
+                {
+                    // R10-M8: If an external process deleted an ALREADY-COMMITTED report, preserve that
+                    // external deletion instead of recreating it from backup!
+                    if (!File.Exists(finalPath))
+                    {
+                        Console.Error.WriteLine($"WARN: Report rollback preserved external deletion of {finalPath} (prior backup kept at {bakPath}).");
+                        return;
+                    }
+
+                    // R10-L2: Identify our own output by exact staged byte length + SHA-256 (not decoded string!).
+                    if (!MatchesStagedBytesExact(finalPath, expectedLength, expectedSha256))
+                    {
+                        Console.Error.WriteLine($"WARN: Report rollback preserved external update at {finalPath} (prior backup kept at {bakPath}).");
+                        return;
+                    }
+
+                    try
+                    {
+                        File.Replace(bakPath, finalPath, rbBak, ignoreMetadataErrors: true);
+                    }
+                    catch (Exception rbEx)
+                    {
+                        if (!File.Exists(finalPath) && File.Exists(rbBak))
+                            try { File.Move(rbBak, finalPath, overwrite: false); } catch { }
+                        if (!File.Exists(finalPath) && File.Exists(bakPath))
+                            try { File.Move(bakPath, finalPath, overwrite: false); } catch { }
+                        Console.Error.WriteLine($"WARN: Report rollback replace failed for {finalPath}: {rbEx.Message}");
+                        return;
+                    }
+
+                    if (MatchesStagedBytesExact(rbBak, expectedLength, expectedSha256))
+                    {
+                        try { File.Delete(rbBak); } catch { }
+                    }
+                    else if (File.Exists(rbBak))
+                    {
+                        // Another writer updated FinalPath right before rollback Replace! Restore their file!
+                        try
+                        {
+                            File.Replace(rbBak, finalPath, rb2Bak, ignoreMetadataErrors: true);
+                            if (File.Exists(rb2Bak))
+                            {
+                                Console.Error.WriteLine($"WARN: Restored newer external report at {finalPath} (prior version preserved at {rb2Bak}).");
+                            }
+                        }
+                        catch (Exception restoreEx)
+                        {
+                            if (!File.Exists(finalPath) && File.Exists(rb2Bak))
+                                try { File.Move(rb2Bak, finalPath, overwrite: false); } catch { }
+                            if (!File.Exists(finalPath) && File.Exists(rbBak))
+                                try { File.Move(rbBak, finalPath, overwrite: false); } catch { }
+                            Console.Error.WriteLine($"WARN: Failed to restore external report at {finalPath}: {restoreEx.Message} (copies: {rbBak}, {rb2Bak})");
+                        }
+                    }
+                }
+                else if (!replacedExisting && File.Exists(finalPath))
+                {
+                    // R10-L2: Compare exact staged byte length + SHA-256 before quarantine-move AND before deletion!
+                    if (!MatchesStagedBytesExact(finalPath, expectedLength, expectedSha256))
+                    {
+                        Console.Error.WriteLine($"WARN: Report rollback did not delete externally updated {finalPath}.");
+                        return;
+                    }
+                    File.Move(finalPath, rbBak, overwrite: false);
+                    if (MatchesStagedBytesExact(rbBak, expectedLength, expectedSha256))
+                    {
+                        try { File.Delete(rbBak); } catch { }
+                    }
+                    else if (File.Exists(rbBak))
+                    {
+                        try { File.Move(rbBak, finalPath, overwrite: false); }
+                        catch { Console.Error.WriteLine($"WARN: Preserved external report copy at {rbBak}."); }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"WARN: Report rollback error for {finalPath}: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// R10-M9: Reconciles any interrupted multi-report commit journal left behind by process termination
+        /// between JSON and Markdown publication. Returns true if an interrupted journal was found and reconciled.
+        /// </summary>
+        internal static bool ReconcileReportPairJournalIfPresent(string jsonOut, string mdOut)
+        {
+            var targets = new List<ReportPublishTarget>(2);
+            if (!string.IsNullOrWhiteSpace(jsonOut)) targets.Add(new ReportPublishTarget { FinalPath = Path.GetFullPath(jsonOut) });
+            if (!string.IsNullOrWhiteSpace(mdOut)) targets.Add(new ReportPublishTarget { FinalPath = Path.GetFullPath(mdOut) });
+            if (targets.Count == 0) return false;
+            var mutexes = AcquireSortedReportMutexes(targets);
+            try
+            {
+                return ReconcileInterruptedReportPairTxLocked(targets);
+            }
+            finally
+            {
+                ReleaseReportMutexes(mutexes);
+            }
+        }
+
+        private static bool ReconcileInterruptedReportPairTxLocked(List<ReportPublishTarget> targets)
+        {
+            bool reconciledAny = false;
+            var seenJournals = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int ti = 0; ti < targets.Count; ti++)
+            {
+                string jPath = GetReportPairJournalPath(targets[ti].FinalPath);
+                if (string.IsNullOrEmpty(jPath) || !seenJournals.Add(jPath) || !File.Exists(jPath)) continue;
+
+                ReportPairJournal journal;
+                try
+                {
+                    string raw = File.ReadAllText(jPath, new UTF8Encoding(false));
+                    journal = JsonSerializer.Deserialize<ReportPairJournal>(raw);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"WARN: Failed to read interrupted report pair journal {jPath}: {ex.Message}");
+                    continue;
+                }
+                if (journal == null || journal.Version != 1 || journal.Targets == null || journal.Targets.Count == 0)
+                {
+                    try { File.Delete(jPath); } catch { }
+                    continue;
+                }
+
+                // Check whether ALL targets already hold the crashed transaction's exact staged bytes
+                // (meaning crash happened AFTER all targets committed, right before cleanup!).
+                bool allCommitted = true;
+                for (int i = 0; i < journal.Targets.Count; i++)
+                {
+                    var e = journal.Targets[i];
+                    if (string.IsNullOrEmpty(e?.FinalPath) || !MatchesStagedBytesExact(e.FinalPath, e.ContentLength, e.ContentSha256))
+                    {
+                        allCommitted = false;
+                        break;
+                    }
+                }
+
+                if (allCommitted)
+                {
+                    for (int i = 0; i < journal.Targets.Count; i++)
+                    {
+                        var e = journal.Targets[i];
+                        try { if (!string.IsNullOrEmpty(e?.BakPath) && File.Exists(e.BakPath)) File.Delete(e.BakPath); } catch { }
+                        try { if (!string.IsNullOrEmpty(e?.TmpPath) && File.Exists(e.TmpPath)) File.Delete(e.TmpPath); } catch { }
+                    }
+                    try { File.Delete(jPath); } catch { }
+                    reconciledAny = true;
+                    continue;
+                }
+
+                // Partial commit detected: roll back any already-committed target and clean up interrupted temp files!
+                for (int i = journal.Targets.Count - 1; i >= 0; i--)
+                {
+                    var e = journal.Targets[i];
+                    if (e == null || string.IsNullOrEmpty(e.FinalPath)) continue;
+                    bool hasBak = !string.IsNullOrEmpty(e.BakPath) && File.Exists(e.BakPath);
+                    bool hasTmp = !string.IsNullOrEmpty(e.TmpPath) && File.Exists(e.TmpPath);
+                    if (hasBak && hasTmp && !File.Exists(e.FinalPath))
+                    {
+                        // Interrupted File.Replace (1177) on this exact target: restore prior report from backup.
+                        try { File.Move(e.BakPath, e.FinalPath, overwrite: false); } catch { }
+                    }
+                    else if (hasBak)
+                    {
+                        RollBackSingleTarget(e.FinalPath, e.BakPath, e.ContentLength, e.ContentSha256, replacedExisting: true);
+                    }
+                    else if (!e.ExistedBeforeCommit && File.Exists(e.FinalPath))
+                    {
+                        RollBackSingleTarget(e.FinalPath, null, e.ContentLength, e.ContentSha256, replacedExisting: false);
+                    }
+                    try { if (hasTmp && File.Exists(e.TmpPath)) File.Delete(e.TmpPath); } catch { }
+                }
+                try { File.Delete(jPath); } catch { }
+                reconciledAny = true;
+            }
+            return reconciledAny;
         }
 
         private static List<System.Threading.Mutex> AcquireSortedReportMutexes(List<ReportPublishTarget> targets)
@@ -480,6 +744,7 @@ namespace MonsterPathPredictor.ReplayCertifier
 
         private static void CommitReportsTransactionally(string jsonOut, string jsonContent, string mdOut, string mdContent)
         {
+            var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
             var targets = new List<ReportPublishTarget>(2);
             if (!string.IsNullOrWhiteSpace(jsonOut))
             {
@@ -487,7 +752,16 @@ namespace MonsterPathPredictor.ReplayCertifier
                 string dir = Path.GetDirectoryName(full);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 string token = Guid.NewGuid().ToString("N");
-                targets.Add(new ReportPublishTarget { FinalPath = full, Content = jsonContent, TmpPath = full + ".tmp." + token, BakPath = full + ".bak." + token });
+                byte[] bytes = utf8NoBom.GetBytes(jsonContent);
+                targets.Add(new ReportPublishTarget
+                {
+                    FinalPath = full,
+                    Content = jsonContent,
+                    ContentBytes = bytes,
+                    ContentSha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)),
+                    TmpPath = full + ".tmp." + token,
+                    BakPath = full + ".bak." + token
+                });
             }
             if (!string.IsNullOrWhiteSpace(mdOut))
             {
@@ -495,19 +769,39 @@ namespace MonsterPathPredictor.ReplayCertifier
                 string dir = Path.GetDirectoryName(full);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 string token = Guid.NewGuid().ToString("N");
-                targets.Add(new ReportPublishTarget { FinalPath = full, Content = mdContent, TmpPath = full + ".tmp." + token, BakPath = full + ".bak." + token });
+                byte[] bytes = utf8NoBom.GetBytes(mdContent);
+                targets.Add(new ReportPublishTarget
+                {
+                    FinalPath = full,
+                    Content = mdContent,
+                    ContentBytes = bytes,
+                    ContentSha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)),
+                    TmpPath = full + ".tmp." + token,
+                    BakPath = full + ".bak." + token
+                });
             }
             if (targets.Count == 0) return;
 
-            // R8-M3: Serialize concurrent report writers in canonical path order (no stray lock files in output dir)
-            // and record ReplacedExisting from the ACTUAL publish operation so rollback never deletes a newly appeared report!
+            // R8-M3 + R10-M9: Serialize concurrent report writers in canonical path order, reconcile any
+            // interrupted prior pair transaction journal, and journal multi-report commits before touching targets!
             var mutexes = AcquireSortedReportMutexes(targets);
             int committedCount = 0;
+            string pairJournalPath = targets.Count >= 2 ? GetReportPairJournalPath(targets[0].FinalPath) : null;
+            bool wroteJournal = false;
             try
             {
+                ReconcileInterruptedReportPairTxLocked(targets);
+
                 for (int i = 0; i < targets.Count; i++)
                 {
-                    WriteTextFlushed(targets[i].TmpPath, targets[i].Content);
+                    targets[i].ExistedBeforeCommit = File.Exists(targets[i].FinalPath);
+                    WriteBytesFlushed(targets[i].TmpPath, targets[i].ContentBytes);
+                }
+
+                if (pairJournalPath != null)
+                {
+                    WriteReportPairJournalAtomically(pairJournalPath, targets);
+                    wroteJournal = true;
                 }
 
                 for (int i = 0; i < targets.Count; i++)
@@ -542,104 +836,21 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     try { if (File.Exists(targets[i].BakPath)) File.Delete(targets[i].BakPath); } catch { }
                 }
+                if (wroteJournal)
+                {
+                    try { if (File.Exists(pairJournalPath)) File.Delete(pairJournalPath); } catch { }
+                }
             }
             catch
             {
-                // R9-H10: Verified non-destructive compensation! Before overwriting or deleting a previously
-                // committed report, verify it still contains THIS transaction's exact output and preserve any
-                // displaced content in a rollback backup so a concurrent external writer's report is NEVER lost!
+                // R9-H10 + R10-M8 + R10-L2: Verified non-destructive compensation using exact byte length + SHA-256,
+                // preserving external edits AND external deletions of already-committed reports!
                 for (int i = committedCount - 1; i >= 0; i--)
                 {
                     var item = targets[i];
-                    string rbToken = Guid.NewGuid().ToString("N");
-                    string rbBak = item.FinalPath + ".rb.bak." + rbToken;
-                    string rb2Bak = item.FinalPath + ".rb2.bak." + rbToken;
-                    try
-                    {
-                        if (item.ReplacedExisting && File.Exists(item.BakPath))
-                        {
-                            if (File.Exists(item.FinalPath))
-                            {
-                                if (TryReadTextExact(item.FinalPath, out string curContent) &&
-                                    !string.Equals(curContent, item.Content, StringComparison.Ordinal))
-                                {
-                                    Console.Error.WriteLine($"WARN: Report rollback preserved external update at {item.FinalPath} (prior backup kept at {item.BakPath}).");
-                                    continue;
-                                }
-
-                                try
-                                {
-                                    File.Replace(item.BakPath, item.FinalPath, rbBak, ignoreMetadataErrors: true);
-                                }
-                                catch (Exception rbEx)
-                                {
-                                    if (!File.Exists(item.FinalPath) && File.Exists(rbBak))
-                                        try { File.Move(rbBak, item.FinalPath, overwrite: false); } catch { }
-                                    if (!File.Exists(item.FinalPath) && File.Exists(item.BakPath))
-                                        try { File.Move(item.BakPath, item.FinalPath, overwrite: false); } catch { }
-                                    Console.Error.WriteLine($"WARN: Report rollback replace failed for {item.FinalPath}: {rbEx.Message}");
-                                    continue;
-                                }
-
-                                if (TryReadTextExact(rbBak, out string displaced) &&
-                                    string.Equals(displaced, item.Content, StringComparison.Ordinal))
-                                {
-                                    try { File.Delete(rbBak); } catch { }
-                                }
-                                else if (File.Exists(rbBak))
-                                {
-                                    // Another writer updated FinalPath right before rollback Replace! Restore their file!
-                                    try
-                                    {
-                                        File.Replace(rbBak, item.FinalPath, rb2Bak, ignoreMetadataErrors: true);
-                                        if (File.Exists(rb2Bak))
-                                        {
-                                            Console.Error.WriteLine($"WARN: Restored newer external report at {item.FinalPath} (prior version preserved at {rb2Bak}).");
-                                        }
-                                    }
-                                    catch (Exception restoreEx)
-                                    {
-                                        if (!File.Exists(item.FinalPath) && File.Exists(rb2Bak))
-                                            try { File.Move(rb2Bak, item.FinalPath, overwrite: false); } catch { }
-                                        if (!File.Exists(item.FinalPath) && File.Exists(rbBak))
-                                            try { File.Move(rbBak, item.FinalPath, overwrite: false); } catch { }
-                                        Console.Error.WriteLine($"WARN: Failed to restore external report at {item.FinalPath}: {restoreEx.Message} (copies: {rbBak}, {rb2Bak})");
-                                    }
-                                }
-                            }
-                            else
-                            {
-                                File.Move(item.BakPath, item.FinalPath, overwrite: false);
-                            }
-                        }
-                        else if (!item.ReplacedExisting && File.Exists(item.FinalPath))
-                        {
-                            // Move to private quarantine before deleting so we verify the exact displaced bytes
-                            // belong to THIS transaction (closing read-then-delete TOCTOU races).
-                            if (TryReadTextExact(item.FinalPath, out string curContent) &&
-                                !string.Equals(curContent, item.Content, StringComparison.Ordinal))
-                            {
-                                Console.Error.WriteLine($"WARN: Report rollback did not delete externally updated {item.FinalPath}.");
-                                continue;
-                            }
-                            File.Move(item.FinalPath, rbBak, overwrite: false);
-                            if (TryReadTextExact(rbBak, out string movedContent) &&
-                                string.Equals(movedContent, item.Content, StringComparison.Ordinal))
-                            {
-                                try { File.Delete(rbBak); } catch { }
-                            }
-                            else if (File.Exists(rbBak))
-                            {
-                                try { File.Move(rbBak, item.FinalPath, overwrite: false); }
-                                catch { Console.Error.WriteLine($"WARN: Preserved external report copy at {rbBak}."); }
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Console.Error.WriteLine($"WARN: Report rollback error for {item.FinalPath}: {ex.Message}");
-                    }
+                    RollBackSingleTarget(item.FinalPath, item.BakPath, item.ContentBytes.Length, item.ContentSha256, item.ReplacedExisting);
                 }
+                // Restrict missing-path restoration STRICTLY to the particular replacement known to have failed!
                 if (committedCount < targets.Count)
                 {
                     var failed = targets[committedCount];
@@ -650,6 +861,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     catch { }
                 }
+                if (wroteJournal)
+                {
+                    try { if (File.Exists(pairJournalPath)) File.Delete(pairJournalPath); } catch { }
+                }
                 throw;
             }
             finally
@@ -659,20 +874,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                     try { if (File.Exists(targets[i].TmpPath)) File.Delete(targets[i].TmpPath); } catch { }
                 }
                 ReleaseReportMutexes(mutexes);
-            }
-        }
-
-        private static bool TryReadTextExact(string path, out string content)
-        {
-            content = null;
-            try
-            {
-                content = File.ReadAllText(path, new UTF8Encoding(false));
-                return true;
-            }
-            catch
-            {
-                return false;
             }
         }
 

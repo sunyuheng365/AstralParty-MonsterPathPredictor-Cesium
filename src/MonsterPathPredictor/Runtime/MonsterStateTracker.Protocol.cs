@@ -63,8 +63,10 @@ namespace MonsterPathPredictor.Runtime
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
+                long seq = ++_nextEventSeq;
                 EnqueueProtocolTurnLocked(new ProtocolTurnEvent
                 {
+                    Seq = seq,
                     Kind = 1,
                     ActorId = msg.PlayerId,
                     Round = -1,
@@ -72,6 +74,13 @@ namespace MonsterPathPredictor.Runtime
                     MatchStartTime = matchStartTime,
                     MatchGeneration = matchGen
                 });
+                // R10-H3: Record latest queued action start so a combat receipt arriving before the next poll
+                // binds to the new actor instead of an obsolete actor in CombatCaptureContext!
+                _latestQueuedActionStartActorId = msg.PlayerId;
+                _latestQueuedActionStartSeq = seq;
+                _latestQueuedActionStartRoomId = matchRoomId;
+                _latestQueuedActionStartTime = matchStartTime;
+                _latestQueuedActionStartGen = matchGen;
             }
         }
 
@@ -84,8 +93,10 @@ namespace MonsterPathPredictor.Runtime
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
+                long seq = ++_nextEventSeq;
                 EnqueueProtocolTurnLocked(new ProtocolTurnEvent
                 {
+                    Seq = seq,
                     Kind = 2,
                     ActorId = 0,
                     Round = msg.Round,
@@ -93,6 +104,7 @@ namespace MonsterPathPredictor.Runtime
                     MatchStartTime = matchStartTime,
                     MatchGeneration = matchGen
                 });
+                RecordQueuedRoundAdvanceLocked(msg.Round, seq, matchRoomId, matchStartTime, matchGen);
             }
         }
 
@@ -105,8 +117,10 @@ namespace MonsterPathPredictor.Runtime
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
+                long seq = ++_nextEventSeq;
                 EnqueueProtocolTurnLocked(new ProtocolTurnEvent
                 {
+                    Seq = seq,
                     Kind = 2,
                     ActorId = 0,
                     Round = msg.Round,
@@ -114,6 +128,68 @@ namespace MonsterPathPredictor.Runtime
                     MatchStartTime = matchStartTime,
                     MatchGeneration = matchGen
                 });
+                RecordQueuedRoundAdvanceLocked(msg.Round, seq, matchRoomId, matchStartTime, matchGen);
+            }
+        }
+
+        private static bool MatchesQueuedTurnIdentity(
+            long qRoomId,
+            long qStartTime,
+            int qMatchGen,
+            long matchRoomId,
+            long matchStartTime,
+            int matchGen)
+        {
+            if (qRoomId == 0 && qStartTime == 0)
+                return qMatchGen == matchGen;
+            if (matchRoomId == 0 && matchStartTime == 0)
+                return qMatchGen == matchGen;
+            return qRoomId == matchRoomId && qStartTime == matchStartTime;
+        }
+
+        private void RecordQueuedRoundAdvanceLocked(int round, long seq, long roomId, long startTime, int matchGen)
+        {
+            bool sameMatch = (_latestQueuedRoundRoomId == roomId && _latestQueuedRoundTime == startTime && _latestQueuedRoundGen == matchGen);
+            if (!sameMatch || ReplayBoundaryRules.ShouldAcceptExplicitRoundAdvance(_latestQueuedRound, round))
+            {
+                _latestQueuedRound = round;
+                _latestQueuedRoundSeq = seq;
+                _latestQueuedRoundRoomId = roomId;
+                _latestQueuedRoundTime = startTime;
+                _latestQueuedRoundGen = matchGen;
+                if (_latestQueuedActionStartRoomId == roomId &&
+                    _latestQueuedActionStartTime == startTime &&
+                    _latestQueuedActionStartGen == matchGen)
+                {
+                    _latestQueuedActionStartActorId = 0;
+                    _latestQueuedActionStartSeq = seq;
+                }
+            }
+        }
+
+        private void RecordPresenceOverflowDiscardLocked(long droppedSeq, long roomId, long startTime, int matchGen)
+        {
+            if (droppedSeq <= 0) return;
+            if (IsMatchingEventStamp(roomId, startTime, matchGen))
+            {
+                long prev = Volatile.Read(ref _presenceOverflowDiscardSeq);
+                if (droppedSeq > prev) Volatile.Write(ref _presenceOverflowDiscardSeq, droppedSeq);
+            }
+            var key = (roomId, startTime);
+            if (!_presenceOverflowDiscardSeqByMatch.TryGetValue(key, out long prevMatchSeq) || droppedSeq > prevMatchSeq)
+            {
+                if (_presenceOverflowDiscardSeqByMatch.Count >= 8 && !_presenceOverflowDiscardSeqByMatch.ContainsKey(key))
+                {
+                    // Evict smallest sequence entry if dictionary fills across many rooms
+                    (long, long) evictKey = default;
+                    long minSeq = long.MaxValue;
+                    foreach (var kv in _presenceOverflowDiscardSeqByMatch)
+                    {
+                        if (kv.Value < minSeq) { minSeq = kv.Value; evictKey = kv.Key; }
+                    }
+                    _presenceOverflowDiscardSeqByMatch.Remove(evictKey);
+                }
+                _presenceOverflowDiscardSeqByMatch[key] = droppedSeq;
             }
         }
 
@@ -330,22 +406,25 @@ namespace MonsterPathPredictor.Runtime
                                 }
                                 if (writeIdx < earlierDisSeqs.Count)
                                     earlierDisSeqs.RemoveRange(writeIdx, earlierDisSeqs.Count - writeIdx);
-                                // R9-M9: Cap folded earlier-disappear history per survivor; overflow requires authoritative snapshot!
+                                // R9-M9 + R10-H5: Cap folded earlier-disappear history per survivor; record highest discarded seq!
                                 if (earlierDisSeqs.Count > MaxEarlierDisappearsPerSurvivor)
                                 {
-                                    earlierDisSeqs.RemoveRange(0, earlierDisSeqs.Count - MaxEarlierDisappearsPerSurvivor);
-                                    _presenceOverflowRequiresSnapshot = true;
+                                    int dropCount = earlierDisSeqs.Count - MaxEarlierDisappearsPerSurvivor;
+                                    RecordPresenceOverflowDiscardLocked(earlierDisSeqs[dropCount - 1], meta.MatchRoomId, meta.MatchStartTime, meta.MatchGeneration);
+                                    earlierDisSeqs.RemoveRange(0, dropCount);
                                 }
                             }
                             meta.CompactionEarlierDisappearSeqs = earlierDisSeqs;
                             if (foldedSpawns != null && foldedSpawns.Count > 1)
                             {
                                 foldedSpawns.Sort((a, b) => a.Seq.CompareTo(b.Seq));
-                                // R9-M9: Cap folded superseded-spawn history per survivor to bound retained memory.
+                                // R9-M9 + R10-H5: Cap folded superseded-spawn history per survivor and record highest discarded seq!
                                 if (foldedSpawns.Count > MaxFoldedSpawnsPerSurvivor)
                                 {
-                                    foldedSpawns.RemoveRange(0, foldedSpawns.Count - MaxFoldedSpawnsPerSurvivor);
-                                    _presenceOverflowRequiresSnapshot = true;
+                                    int dropCount = foldedSpawns.Count - MaxFoldedSpawnsPerSurvivor;
+                                    for (int di = 0; di < dropCount; di++)
+                                        RecordPresenceOverflowDiscardLocked(foldedSpawns[di].Seq, foldedSpawns[di].MatchRoomId, foldedSpawns[di].MatchStartTime, foldedSpawns[di].MatchGeneration);
+                                    foldedSpawns.RemoveRange(0, dropCount);
                                 }
                             }
                             meta.CompactionSupersededSpawns = foldedSpawns;
@@ -353,10 +432,10 @@ namespace MonsterPathPredictor.Runtime
                     }
                     _presenceEventQueue.Add(meta);
                 }
-                // R9-M9: Enforce strict retained memory ceiling during prolonged match unavailability.
+                // R9-M9 + R10-H5: Enforce strict retained memory ceiling and record highest discarded sequence per match!
+                // An older snapshot (seq < maxDiscardedSeq) will NOT clear the overflow gate!
                 if (_presenceEventQueue.Count > MaxRetainedPresenceRecords)
                 {
-                    _presenceOverflowRequiresSnapshot = true;
                     int latestSnapshotIdx = -1;
                     for (int i = _presenceEventQueue.Count - 1; i >= 0; i--)
                     {
@@ -370,11 +449,22 @@ namespace MonsterPathPredictor.Runtime
                     if (latestSnapshotIdx >= 0 && latestSnapshotIdx < keepStart)
                     {
                         var snapEv = _presenceEventQueue[latestSnapshotIdx];
+                        for (int di = 0; di <= keepStart; di++)
+                        {
+                            if (di == latestSnapshotIdx) continue;
+                            var dropped = _presenceEventQueue[di];
+                            RecordPresenceOverflowDiscardLocked(dropped.Seq, dropped.MatchRoomId, dropped.MatchStartTime, dropped.MatchGeneration);
+                        }
                         _presenceEventQueue.RemoveRange(0, keepStart + 1);
                         _presenceEventQueue.Insert(0, snapEv);
                     }
                     else
                     {
+                        for (int di = 0; di < keepStart; di++)
+                        {
+                            var dropped = _presenceEventQueue[di];
+                            RecordPresenceOverflowDiscardLocked(dropped.Seq, dropped.MatchRoomId, dropped.MatchStartTime, dropped.MatchGeneration);
+                        }
                         _presenceEventQueue.RemoveRange(0, keepStart);
                     }
                 }
@@ -405,7 +495,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 if (!CanPublishLocked(entryEpoch)) return;
                 ProbeConsumedSkillMoveTilesLocked();
-                EnqueuePresenceEventLocked(
+                long snapSeq = EnqueuePresenceEventLocked(
                     PresenceEventKind.FullSnapshotReset,
                     0,
                     matchRoomId,
@@ -414,6 +504,10 @@ namespace MonsterPathPredictor.Runtime
                     snapshotRound: snapshotRound,
                     snapshotMapIndex: snapshotMapIndex,
                     snapshotBossOrderSeq: snapshotBossOrderSeq);
+                if (snapshotRound >= 0)
+                {
+                    RecordQueuedRoundAdvanceLocked(snapshotRound, snapSeq, matchRoomId, matchStartTime, matchGen);
+                }
                 EnqueueProtocolTurnLocked(new ProtocolTurnEvent
                 {
                     Kind = 3,
@@ -439,6 +533,7 @@ namespace MonsterPathPredictor.Runtime
                 if (!CanPublishLocked(entryEpoch)) return;
                 ProbeConsumedSkillMoveTilesLocked();
                 long seq = ++_nextEventSeq;
+                if (seq > Volatile.Read(ref _latestQueuedMovementSeq)) Volatile.Write(ref _latestQueuedMovementSeq, seq);
                 if (_moveWalkQueue.Count >= MaxQueuedEvents) _moveWalkQueue.Dequeue();
                 _moveWalkQueue.Enqueue(new MoveWalkRecord
                 {
@@ -460,6 +555,7 @@ namespace MonsterPathPredictor.Runtime
             // unstamped 1086 callback stalled across Reset() or match handoff can NEVER mutate transition state!
             int entryEpoch = Volatile.Read(ref _collectionEpoch);
             int entryHandoffEpoch = Volatile.Read(ref _matchHandoffEpoch);
+            if (_testHookAfterMapChangeEpochCapture != null) _testHookAfterMapChangeEpochCapture();
             if (!_acceptEvents || msg == null) return;
             int liveMapIdxBeforeChange = (_capturedMapIndex < 0 && _advertisedMapIndex < 0 && !_pendingMapLayoutTransition)
                 ? TryReadCurrentMapIndex()
@@ -540,6 +636,7 @@ namespace MonsterPathPredictor.Runtime
                 bool duringTransLocked = _pendingMapLayoutTransition;
                 int transVerLocked = Volatile.Read(ref _mapIndexTransitionVersion);
                 long seq = ++_nextEventSeq;
+                if (seq > Volatile.Read(ref _latestQueuedMovementSeq)) Volatile.Write(ref _latestQueuedMovementSeq, seq);
                 if (_relocationQueue.Count >= MaxQueuedEvents) _relocationQueue.Dequeue();
                 _relocationQueue.Enqueue(new UnitRelocationEvent
                 {
@@ -628,6 +725,7 @@ namespace MonsterPathPredictor.Runtime
                     snapshotBossOrderSeq: spawnBossOrderSeq,
                     timestampSec: recvSec);
                 long seq = ++_nextEventSeq;
+                if (seq > Volatile.Read(ref _latestQueuedMovementSeq)) Volatile.Write(ref _latestQueuedMovementSeq, seq);
                 int subIdx = Interlocked.Increment(ref _nextRelocSubIndex);
                 if (_relocationQueue.Count >= MaxQueuedEvents) _relocationQueue.Dequeue();
                 _relocationQueue.Enqueue(new UnitRelocationEvent
@@ -784,7 +882,8 @@ namespace MonsterPathPredictor.Runtime
 
         private void ProbeConsumedSkillMoveTilesLocked()
         {
-            if (_activeSkillMoveWatches.Count == 0) return;
+            // R10-M1: Never reflect or read mutable client ActionLogic._MoveAttrDict / EffectData off main thread.
+            if (_activeSkillMoveWatches.Count == 0 || !IsMainThreadOrUnbound()) return;
             IDictionary<long, HeroSkillMoveEffectS2C> moveAttrDict = null;
             bool moveAttrDictChecked = false;
             for (int wi = 0; wi < _activeSkillMoveWatches.Count; wi++)
@@ -799,10 +898,19 @@ namespace MonsterPathPredictor.Runtime
                         moveAttrDictChecked = true;
                         TryReadActionLogicMoveAttrDict(out moveAttrDict);
                     }
-                    if (moveAttrDict != null &&
-                        (!moveAttrDict.TryGetValue(w.MoverId, out var liveMsg) || !ReferenceEquals(liveMsg, w.RawMsgRef)))
+                    if (moveAttrDict != null)
                     {
-                        removedFromClientDict = true;
+                        try
+                        {
+                            if (!moveAttrDict.TryGetValue(w.MoverId, out var liveMsg) || !ReferenceEquals(liveMsg, w.RawMsgRef))
+                            {
+                                removedFromClientDict = true;
+                            }
+                        }
+                        catch
+                        {
+                            removedFromClientDict = false;
+                        }
                     }
                 }
                 // Collect newly missing tiles; if multiple disappeared between probes, order them by actual
@@ -1239,20 +1347,44 @@ namespace MonsterPathPredictor.Runtime
                     if (hasSteal)
                     {
                         long stealSeq = overrideEventSeq > 0 ? overrideEventSeq : ++_nextEventSeq;
+                        long stealActor = liveActorId;
+                        long stealActionStartSeq = 0;
+                        int stealRound = curRound;
+                        long stealCtxSeq = ctx != null ? ctx.SnapshotEventSeq : 0L;
+                        bool stealNewerRound =
+                            _latestQueuedRoundSeq > stealCtxSeq &&
+                            _latestQueuedRound >= 0 &&
+                            MatchesQueuedTurnIdentity(_latestQueuedRoundRoomId, _latestQueuedRoundTime, _latestQueuedRoundGen, matchRoomId, matchStartTime, matchGen);
+                        if (stealNewerRound) stealRound = _latestQueuedRound;
+                        bool stealNewerAction =
+                            _latestQueuedActionStartSeq > stealCtxSeq &&
+                            MatchesQueuedTurnIdentity(_latestQueuedActionStartRoomId, _latestQueuedActionStartTime, _latestQueuedActionStartGen, matchRoomId, matchStartTime, matchGen);
+                        if (stealNewerAction)
+                        {
+                            stealActor = _latestQueuedActionStartActorId;
+                            stealActionStartSeq = _latestQueuedActionStartActorId > 0 ? _latestQueuedActionStartSeq : 0L;
+                        }
+                        else if (stealNewerRound)
+                        {
+                            stealActor = 0;
+                        }
+                        bool stealTilesCover = ctxMatches && !stealNewerRound && !stealNewerAction &&
+                                               Volatile.Read(ref _latestQueuedMovementSeq) <= stealCtxSeq;
                         if (_thiefStealQueue.Count >= MaxQueuedEvents) _thiefStealQueue.Dequeue();
                         _thiefStealQueue.Enqueue(new ThiefStealRecord
                         {
                             EventSeq = stealSeq,
                             ThiefId = ownerId,
                             VictimId = eff.PlayerId,
-                            LandId = stealOwnerLand,
-                            ActiveActorAtEvent = liveActorId,
+                            LandId = stealTilesCover ? stealOwnerLand : -1,
+                            ActiveActorAtEvent = stealActor,
+                            ActionStartSeqAtEvent = stealActionStartSeq,
                             PublishedActorAtEvent = pubTurn.RawActorId,
                             PublishedTurnSequenceAtEvent = pubTurn.TurnSequence,
                             PublishedRoundAtEvent = pubTurn.AcceptedRound,
                             DiceSeqAtEvent = curDiceSeq,
                             PlaceSeqAtEvent = curPlaceSeq,
-                            Round = curRound,
+                            Round = stealRound,
                             MatchRoomId = matchRoomId,
                             MatchStartTime = matchStartTime,
                             MatchGeneration = matchGen,
@@ -1263,6 +1395,7 @@ namespace MonsterPathPredictor.Runtime
                     if (hasPlace)
                     {
                         long relocSeq = overrideEventSeq > 0 ? overrideEventSeq : ++_nextEventSeq;
+                        if (relocSeq > Volatile.Read(ref _latestQueuedMovementSeq)) Volatile.Write(ref _latestQueuedMovementSeq, relocSeq);
                         long relocOrderSeq = overrideOrderSeq > 0 ? overrideOrderSeq : relocSeq;
                         int relocSub = Interlocked.Increment(ref _nextRelocSubIndex);
                         if (_relocationQueue.Count >= MaxQueuedEvents) _relocationQueue.Dequeue();
@@ -1488,17 +1621,14 @@ namespace MonsterPathPredictor.Runtime
         }
 
         /// <summary>
-        /// Single publication owner for combat receipts (R9-H1, R9-H2, R9-H3, Opt #1):
-        /// validates participants, stamps match first, reads ONLY the immutable main-thread
-        /// <see cref="CombatCaptureContext"/> + published <see cref="TurnStamp"/>, then commits
-        /// epoch validation, match-keyed deduplication, sequence reservation, and queue insertion
-        /// atomically under <see cref="_eventOrderLock"/>.
+        /// Single publication owner for combat receipts (R9-H1, R9-H2, R9-H3, R10-H3, R10-M1, R10-M2, Opt #1):
+        /// validates participants, reads ZERO live client state (no <c>Players.TryGetMatch</c>, no reflection,
+        /// no client dictionary probe), binds match identity + sequenced action/round state + BattleId registration
+        /// + queue insertion atomically under <see cref="_eventOrderLock"/>.
         /// </summary>
         private void PublishCombatEvent(long battleId, long atk, long def, int entryEpoch)
         {
             if (!ReplayBoundaryRules.HasValidCombatParticipant(atk, def)) return;
-            TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
-            int matchGen = Volatile.Read(ref _matchGeneration);
             int layoutGen = Volatile.Read(ref _layoutGeneration);
             var pubTurn = Volatile.Read(ref _publishedTurn);
             var ctx = Volatile.Read(ref _combatCaptureContext);
@@ -1506,35 +1636,79 @@ namespace MonsterPathPredictor.Runtime
             long curPlaceSeq = LatestPlaceSequence;
             long orderSeq = Interlocked.Increment(ref _bossOrderSeq);
 
-            bool ctxMatches = ctx != null &&
-                              ctx.LayoutGeneration == layoutGen &&
-                              ((matchRoomId == 0 && matchStartTime == 0) ||
-                               (ctx.MatchRoomId == matchRoomId && ctx.MatchStartTime == matchStartTime));
-            IReadOnlyList<LiveBuffEntry> atkLiveMarks = null;
-            IReadOnlyList<LiveBuffEntry> defLiveMarks = null;
-            int atkLand = -1;
-            int defLand = -1;
-            if (ctxMatches)
-            {
-                if (atk > 0)
-                {
-                    if (ctx.UnitLandIds.TryGetValue(atk, out int aLand)) atkLand = aLand;
-                    ctx.UnitBossMarks.TryGetValue(atk, out atkLiveMarks);
-                }
-                if (def > 0)
-                {
-                    if (ctx.UnitLandIds.TryGetValue(def, out int dLand)) defLand = dLand;
-                    ctx.UnitBossMarks.TryGetValue(def, out defLiveMarks);
-                }
-            }
-            long liveActor = ctx != null && ctx.ActiveActorId > 0 ? ctx.ActiveActorId : pubTurn.RawActorId;
-            int curRound = ctx != null && ctx.CurrentRound >= 0 ? ctx.CurrentRound : pubTurn.AcceptedRound;
-
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
-                if (!_battleRegistry.TryRegisterFirstReceipt(matchRoomId, matchStartTime, battleId)) return;
-                ProbeConsumedSkillMoveTilesLocked();
+                // R10-M1: Read main-thread published match identity atomically under _eventOrderLock (zero client reads!).
+                long matchRoomId = Volatile.Read(ref _matchRoomId);
+                long matchStartTime = Volatile.Read(ref _matchStartTime);
+                if (matchRoomId == 0 && matchStartTime == 0 && ctx != null && (ctx.MatchRoomId != 0 || ctx.MatchStartTime != 0))
+                {
+                    matchRoomId = ctx.MatchRoomId;
+                    matchStartTime = ctx.MatchStartTime;
+                }
+                int matchGen = Volatile.Read(ref _matchGeneration);
+
+                bool ctxMatches = ctx != null &&
+                                  ctx.LayoutGeneration == layoutGen &&
+                                  ((matchRoomId == 0 && matchStartTime == 0) ||
+                                   (ctx.MatchRoomId == matchRoomId && ctx.MatchStartTime == matchStartTime));
+                long ctxSeq = ctx != null ? ctx.SnapshotEventSeq : 0L;
+
+                // R10-H3: If a queued 1026 ActionStart or 1015/1117 round change arrived AFTER the immutable
+                // CombatCaptureContext was published, bind to that sequenced turn state instead of an obsolete actor!
+                bool hasNewerQueuedRound =
+                    _latestQueuedRoundSeq > ctxSeq &&
+                    _latestQueuedRound >= 0 &&
+                    MatchesQueuedTurnIdentity(_latestQueuedRoundRoomId, _latestQueuedRoundTime, _latestQueuedRoundGen, matchRoomId, matchStartTime, matchGen);
+                bool hasNewerQueuedAction =
+                    _latestQueuedActionStartSeq > ctxSeq &&
+                    MatchesQueuedTurnIdentity(_latestQueuedActionStartRoomId, _latestQueuedActionStartTime, _latestQueuedActionStartGen, matchRoomId, matchStartTime, matchGen);
+
+                long liveActor = ctxMatches && ctx.ActiveActorId > 0 ? ctx.ActiveActorId : pubTurn.RawActorId;
+                long actionStartSeq = 0L;
+                int curRound = ctxMatches && ctx.CurrentRound >= 0 ? ctx.CurrentRound : pubTurn.AcceptedRound;
+                if (hasNewerQueuedRound)
+                {
+                    curRound = _latestQueuedRound;
+                }
+                if (hasNewerQueuedAction)
+                {
+                    liveActor = _latestQueuedActionStartActorId;
+                    actionStartSeq = _latestQueuedActionStartActorId > 0 ? _latestQueuedActionStartSeq : 0L;
+                }
+                else if (hasNewerQueuedRound)
+                {
+                    liveActor = 0;
+                }
+
+                // R10-H3: Use snapshot tile data ONLY when its SnapshotEventSeq covers the receipt (no newer
+                // turn/round switch or queued movement since the snapshot was captured!).
+                bool ctxTilesCoverReceipt = ctxMatches &&
+                                            !hasNewerQueuedRound &&
+                                            !hasNewerQueuedAction &&
+                                            Volatile.Read(ref _latestQueuedMovementSeq) <= ctxSeq;
+                IReadOnlyList<LiveBuffEntry> atkLiveMarks = null;
+                IReadOnlyList<LiveBuffEntry> defLiveMarks = null;
+                int atkLand = -1;
+                int defLand = -1;
+                if (ctxMatches)
+                {
+                    if (atk > 0)
+                    {
+                        if (ctxTilesCoverReceipt && ctx.UnitLandIds.TryGetValue(atk, out int aLand)) atkLand = aLand;
+                        ctx.UnitBossMarks.TryGetValue(atk, out atkLiveMarks);
+                    }
+                    if (def > 0)
+                    {
+                        if (ctxTilesCoverReceipt && ctx.UnitLandIds.TryGetValue(def, out int dLand)) defLand = dLand;
+                        ctx.UnitBossMarks.TryGetValue(def, out defLiveMarks);
+                    }
+                }
+
+                // R10-M1 + R10-M2: Register generation/match-scoped BattleId and enqueue immediately with ZERO
+                // client reflection/dictionary probes in between so no probe exception can swallow a registered fight!
+                if (!_battleRegistry.TryRegisterFirstReceipt(matchRoomId, matchStartTime, matchGen, battleId)) return;
                 long seq = ++_nextEventSeq;
                 if (_combatQueue.Count >= MaxQueuedEvents) _combatQueue.Dequeue();
                 _combatQueue.Enqueue(new CombatRecord
@@ -1549,6 +1723,7 @@ namespace MonsterPathPredictor.Runtime
                     AttackerLiveBossMarkEntries = atkLiveMarks,
                     DefenderLiveBossMarkEntries = defLiveMarks,
                     ActiveActorAtEvent = liveActor,
+                    ActionStartSeqAtEvent = actionStartSeq,
                     PublishedActorAtEvent = pubTurn.RawActorId,
                     PublishedTurnSequenceAtEvent = pubTurn.TurnSequence,
                     PublishedRoundAtEvent = pubTurn.AcceptedRound,

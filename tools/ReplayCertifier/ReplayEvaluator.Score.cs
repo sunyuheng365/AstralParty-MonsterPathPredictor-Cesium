@@ -23,11 +23,11 @@ namespace MonsterPathPredictor.ReplayCertifier
             if (mover == null || pendingMoveEffects == null || !pendingMoveEffects.TryGetValue(mover.Id, out var bundle)) return;
             pendingMoveEffects.Remove(mover.Id);
             if (bundle.Incarnation != mover.Incarnation || bundle.ByTile.Count == 0) return;
-            var sortedTiles = bundle.ByTile.Keys.ToList();
-            sortedTiles.Sort();
-            for (int i = 0; i < sortedTiles.Count; i++)
+            // R10-H9: Flush deferred tile effects in exact packet insertion order (matching live tracker!).
+            var orderedTiles = bundle.OrderedTileIds.Count > 0 ? bundle.OrderedTileIds : bundle.ByTile.Keys.ToList();
+            for (int i = 0; i < orderedTiles.Count; i++)
             {
-                var attrs = bundle.ByTile[sortedTiles[i]];
+                if (!bundle.ByTile.TryGetValue(orderedTiles[i], out var attrs)) continue;
                 for (int j = 0; j < attrs.Count; j++)
                 {
                     ApplyAttr(attrs[j], board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left);
@@ -60,11 +60,11 @@ namespace MonsterPathPredictor.ReplayCertifier
                 UnitSim liveMover = null;
                 if (!players.TryGetValue(mid, out liveMover)) monsters.TryGetValue(mid, out liveMover);
                 if (liveMover != null && liveMover.Incarnation != bundle.Incarnation) continue;
-                var sortedTiles = bundle.ByTile.Keys.ToList();
-                sortedTiles.Sort();
-                for (int tIdx = 0; tIdx < sortedTiles.Count; tIdx++)
+                // R10-H9: Flush deferred tile effects in exact packet insertion order (matching live tracker!).
+                var orderedTiles = bundle.OrderedTileIds.Count > 0 ? bundle.OrderedTileIds : bundle.ByTile.Keys.ToList();
+                for (int tIdx = 0; tIdx < orderedTiles.Count; tIdx++)
                 {
-                    var attrs = bundle.ByTile[sortedTiles[tIdx]];
+                    if (!bundle.ByTile.TryGetValue(orderedTiles[tIdx], out var attrs)) continue;
                     for (int j = 0; j < attrs.Count; j++)
                     {
                         ApplyAttr(attrs[j], board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left);
@@ -94,7 +94,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 return false;
             }
             if (!bundle.ByTile.TryGetValue(tileId, out var attrs)) return false;
-            bundle.ByTile.Remove(tileId);
+            bundle.RemoveTile(tileId);
             if (bundle.ByTile.Count == 0) pendingMoveEffects.Remove(mover.Id);
             foreach (var attr in attrs)
             {

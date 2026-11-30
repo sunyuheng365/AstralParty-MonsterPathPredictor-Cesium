@@ -31,6 +31,7 @@ namespace MonsterPathPredictor.Runtime
             out bool playersAuthoritative,
             out bool playerPositionsReady)
         {
+            RecordMainThread();
             monsters = new List<LiveMonsterInfo>();
             players = new List<TrackedPlayer>();
             confirmedAbsentHeroIds = null;
@@ -51,7 +52,7 @@ namespace MonsterPathPredictor.Runtime
                 matchSync == MatchSyncResult.InitialAcquired ||
                 matchSync == MatchSyncResult.Unavailable ||
                 sampleRejected ||
-                _presenceOverflowRequiresSnapshot ||
+                HasUncoveredPresenceOverflow ||
                 board == null ||
                 battle == null)
             {
@@ -1251,7 +1252,8 @@ namespace MonsterPathPredictor.Runtime
                             combatEvt.PublishedRoundAtEvent,
                             combatEvt.DiceSeqAtEvent,
                             combatEvt.Round,
-                            ref combatEvt.BoundTurnSequence);
+                            ref combatEvt.BoundTurnSequence,
+                            combatEvt.ActionStartSeqAtEvent);
                         combatList[ci] = combatEvt;
 
                         if (turnMatch == EventTurnMatch.Pending)
@@ -1420,7 +1422,8 @@ namespace MonsterPathPredictor.Runtime
                             stealEvt.PublishedRoundAtEvent,
                             stealEvt.DiceSeqAtEvent,
                             stealEvt.Round,
-                            ref stealEvt.BoundTurnSequence);
+                            ref stealEvt.BoundTurnSequence,
+                            stealEvt.ActionStartSeqAtEvent);
                         stealList[si] = stealEvt;
 
                         if (stealMatch == EventTurnMatch.Pending)
@@ -1856,7 +1859,8 @@ namespace MonsterPathPredictor.Runtime
                 acceptedRound,
                 unitLands,
                 bossMarks,
-                heroIds));
+                heroIds,
+                _lastDrainedPresenceSeq));
         }
 
         private void ResolveArrivalLethals(

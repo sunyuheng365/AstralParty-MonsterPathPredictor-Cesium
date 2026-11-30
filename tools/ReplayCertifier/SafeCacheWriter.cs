@@ -31,52 +31,133 @@ namespace MonsterPathPredictor.ReplayCertifier
         internal sealed class CacheRootLockHandle : IDisposable
         {
             public FileStream LockStream { get; }
+            public string ConfiguredRootPath { get; }
             public string CanonicalRootPath { get; }
             internal int UnixRootFd => _unixRootFd;
             private SafeFileHandle _pinnedRootHandle;
+            private readonly uint _winRootVolumeSerial;
+            private readonly uint _winRootFileIndexHigh;
+            private readonly uint _winRootFileIndexLow;
+            private readonly bool _hasWinRootIdentity;
             private int _unixRootFd;
             private readonly ulong _unixRootDev;
             private readonly ulong _unixRootIno;
+            private readonly ulong _unixLockDev;
+            private readonly ulong _unixLockIno;
             private readonly bool _hasUnixRootIdentity;
 
             public CacheRootLockHandle(
                 FileStream lockStream,
                 SafeFileHandle pinnedRootHandle = null,
                 int unixRootFd = -1,
+                string configuredRootPath = null,
                 string canonicalRootPath = null,
+                uint winRootVolumeSerial = 0,
+                uint winRootFileIndexHigh = 0,
+                uint winRootFileIndexLow = 0,
+                bool hasWinRootIdentity = false,
                 ulong unixRootDev = 0,
                 ulong unixRootIno = 0,
+                ulong unixLockDev = 0,
+                ulong unixLockIno = 0,
                 bool hasUnixRootIdentity = false)
             {
                 LockStream = lockStream;
                 _pinnedRootHandle = pinnedRootHandle;
                 _unixRootFd = unixRootFd;
+                ConfiguredRootPath = configuredRootPath;
                 CanonicalRootPath = canonicalRootPath;
+                _winRootVolumeSerial = winRootVolumeSerial;
+                _winRootFileIndexHigh = winRootFileIndexHigh;
+                _winRootFileIndexLow = winRootFileIndexLow;
+                _hasWinRootIdentity = hasWinRootIdentity;
                 _unixRootDev = unixRootDev;
                 _unixRootIno = unixRootIno;
+                _unixLockDev = unixLockDev;
+                _unixLockIno = unixLockIno;
                 _hasUnixRootIdentity = hasUnixRootIdentity;
+            }
+
+            internal bool MatchesWindowsRoot(string baseRoot, uint volumeSerial, uint fileIndexHigh, uint fileIndexLow)
+            {
+                if (!_hasWinRootIdentity || string.IsNullOrEmpty(CanonicalRootPath)) return false;
+                return string.Equals(CanonicalRootPath, baseRoot, StringComparison.OrdinalIgnoreCase) &&
+                       volumeSerial == _winRootVolumeSerial &&
+                       fileIndexHigh == _winRootFileIndexHigh &&
+                       fileIndexLow == _winRootFileIndexLow;
             }
 
             internal bool VerifyPinnedRootUnchanged()
             {
+                if (string.IsNullOrEmpty(CanonicalRootPath)) return false;
+
+                // R10-H8: If the configured cache-root symlink/junction was retargeted from A to B while A still
+                // exists, abort immediately so inventory/publication NEVER lock A while acting on B!
+                if (!string.IsNullOrEmpty(ConfiguredRootPath))
+                {
+                    string currentCanon = ReportWriter.ResolveCanonicalPath(ConfiguredRootPath);
+                    var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                    if (string.IsNullOrEmpty(currentCanon) || !string.Equals(currentCanon, CanonicalRootPath, cmp))
+                        return false;
+                }
+
+                if (OperatingSystem.IsWindows())
+                {
+                    if (!_hasWinRootIdentity || _pinnedRootHandle == null || _pinnedRootHandle.IsInvalid || _pinnedRootHandle.IsClosed)
+                        return false;
+                    using var probeHandle = CreateFileW(
+                        CanonicalRootPath,
+                        FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        IntPtr.Zero,
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                        IntPtr.Zero);
+                    if (probeHandle.IsInvalid) return false;
+                    if (!GetFileInformationByHandle(probeHandle, out var probeInfo) ||
+                        (probeInfo.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+                        (probeInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                    {
+                        return false;
+                    }
+                    string probeFinal = GetFinalWinPath(probeHandle);
+                    return !string.IsNullOrEmpty(probeFinal) &&
+                           MatchesWindowsRoot(probeFinal, probeInfo.VolumeSerialNumber, probeInfo.FileIndexHigh, probeInfo.FileIndexLow);
+                }
+
                 if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
                 {
-                    if (_unixRootFd < 0 || !_hasUnixRootIdentity || string.IsNullOrEmpty(CanonicalRootPath))
+                    if (_unixRootFd < 0 || !_hasUnixRootIdentity)
                         return false;
-                    GetUnixOpenFlags(out int oRdOnly, out _, out _, out _, out int oNoFollow, out int oDirectory, out int oCloExec);
+                    if (!TryGetUnixOpenFlags(out int oRdOnly, out _, out _, out _, out int oNoFollow, out int oDirectory, out int oCloExec, out int atSymlinkNoFollow))
+                        return false;
                     int probeFd = UnixOpen(CanonicalRootPath, oRdOnly | oDirectory | oNoFollow | oCloExec);
                     if (probeFd < 0) return false;
                     try
                     {
-                        return TryGetUnixStat(probeFd, out uint mode, out _, out ulong dev, out ulong ino) &&
-                               (mode & 0xF000u) == 0x4000u &&
-                               dev == _unixRootDev &&
-                               ino == _unixRootIno;
+                        if (!TryGetUnixStat(probeFd, out uint mode, out _, out ulong dev, out ulong ino) ||
+                            (mode & 0xF000u) != 0x4000u ||
+                            dev != _unixRootDev ||
+                            ino != _unixRootIno)
+                        {
+                            return false;
+                        }
                     }
                     finally
                     {
                         try { UnixClose(probeFd); } catch { }
                     }
+                    // R10-M10: Verify the lock filename inside the pinned root FD STILL refers to the locked
+                    // regular file inode with strictly nlink == 1!
+                    if (!TryGetUnixStatAt(_unixRootFd, LockFileName, atSymlinkNoFollow, out uint lockMode, out ulong lockNlink, out ulong lockDev, out ulong lockIno) ||
+                        (lockMode & 0xF000u) != 0x8000u ||
+                        lockNlink != 1 ||
+                        lockDev != _unixLockDev ||
+                        lockIno != _unixLockIno)
+                    {
+                        return false;
+                    }
+                    return true;
                 }
                 return true;
             }
@@ -130,7 +211,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             {
                 long cur = ReadLockGeneration(lockStream);
                 if (cur < 0) return -1;
-                long next = cur + 1;
+                // R10-L5: Roll over long.MaxValue to 1 (strictly positive, never overflowing negative!).
+                long next = cur == long.MaxValue ? 1L : cur + 1;
                 Span<byte> buf = stackalloc byte[16];
                 LockMagic.CopyTo(buf.Slice(0, 8));
                 System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(buf.Slice(8, 8), next);
@@ -149,18 +231,19 @@ namespace MonsterPathPredictor.ReplayCertifier
         public static CacheRootLockHandle AcquireCacheRootLock(string cacheRootDir, int timeoutMs = 15000)
         {
             if (string.IsNullOrWhiteSpace(cacheRootDir)) return null;
-            string canonRoot = ReportWriter.ResolveCanonicalPath(cacheRootDir);
+            string configuredRoot = Path.GetFullPath(cacheRootDir);
+            string canonRoot = ReportWriter.ResolveCanonicalPath(configuredRoot);
             if (string.IsNullOrEmpty(canonRoot)) return null;
             if (File.Exists(canonRoot)) return null;
             Directory.CreateDirectory(canonRoot);
 
             if (OperatingSystem.IsWindows())
             {
-                return AcquireWindowsPinnedRootLock(canonRoot, timeoutMs);
+                return AcquireWindowsPinnedRootLock(configuredRoot, canonRoot, timeoutMs);
             }
             if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
             {
-                return AcquireUnixPinnedRootLock(canonRoot, timeoutMs);
+                return AcquireUnixPinnedRootLock(configuredRoot, canonRoot, timeoutMs);
             }
 
             string lockPath = Path.Combine(canonRoot, LockFileName);
@@ -175,7 +258,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         fs.Dispose();
                         return null;
                     }
-                    return new CacheRootLockHandle(fs);
+                    return new CacheRootLockHandle(fs, configuredRootPath: configuredRoot, canonicalRootPath: canonRoot);
                 }
                 catch (IOException) when (sw.ElapsedMilliseconds < timeoutMs)
                 {
@@ -202,7 +285,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
         }
 
-        private static CacheRootLockHandle AcquireWindowsPinnedRootLock(string canonRoot, int timeoutMs)
+        private static CacheRootLockHandle AcquireWindowsPinnedRootLock(string configuredRoot, string canonRoot, int timeoutMs)
         {
             // R8-H8: Keep the verified non-reparse root directory handle pinned (no FILE_SHARE_DELETE)
             // for the entire lock acquisition and publication lifetime, and open/validate the lock leaf
@@ -289,8 +372,21 @@ namespace MonsterPathPredictor.ReplayCertifier
                             rootHandle.Dispose();
                             return null;
                         }
-                        var result = new CacheRootLockHandle(fs, rootHandle, canonicalRootPath: finalRoot);
+                        var result = new CacheRootLockHandle(
+                            fs,
+                            rootHandle,
+                            configuredRootPath: configuredRoot,
+                            canonicalRootPath: finalRoot,
+                            winRootVolumeSerial: rootInfo.VolumeSerialNumber,
+                            winRootFileIndexHigh: rootInfo.FileIndexHigh,
+                            winRootFileIndexLow: rootInfo.FileIndexLow,
+                            hasWinRootIdentity: true);
                         rootHandle = null; // Ownership transferred to CacheRootLockHandle
+                        if (!result.VerifyPinnedRootUnchanged())
+                        {
+                            result.Dispose();
+                            return null;
+                        }
                         return result;
                     }
                     catch
@@ -309,10 +405,14 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
         }
 
-        private static CacheRootLockHandle AcquireUnixPinnedRootLock(string canonRoot, int timeoutMs)
+        private static CacheRootLockHandle AcquireUnixPinnedRootLock(string configuredRoot, string canonRoot, int timeoutMs)
         {
-            GetUnixOpenFlags(out int oRdOnly, out int oWrOnly, out int oCreat, out int _, out int oNoFollow, out int oDirectory, out int oCloExec);
+            // R10-M7: Explicitly verify supported process architecture before issuing any Unix open/stat flags.
+            if (!TryGetUnixOpenFlags(out int oRdOnly, out _, out int oCreat, out _, out int oNoFollow, out int oDirectory, out int oCloExec, out int atSymlinkNoFollow))
+                return null;
             const int oRdWr = 0x0002;
+            const int LOCK_EX = 2;
+            const int LOCK_NB = 4;
             int rootFd = UnixOpen(canonRoot, oRdOnly | oDirectory | oNoFollow | oCloExec);
             if (rootFd < 0) return null;
 
@@ -327,8 +427,21 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return null;
                 }
 
+                // R10-M10: Serialize on the pinned root directory FD FIRST so mutual exclusion survives even if
+                // an external cleanup task unlinks .certifier-publish.lock!
+                var sw = Stopwatch.StartNew();
+                while (UnixFlock(rootFd, LOCK_EX | LOCK_NB) != 0)
+                {
+                    if (sw.ElapsedMilliseconds >= timeoutMs)
+                    {
+                        UnixClose(rootFd);
+                        return null;
+                    }
+                    Thread.Sleep(15);
+                }
+
                 int openFlags = oRdWr | oCreat | oNoFollow | oCloExec;
-                lockFd = (OperatingSystem.IsMacOS() && RuntimeInformation.OSArchitecture == Architecture.Arm64)
+                lockFd = (OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
                     ? UnixOpenAtCreateMacArm64(rootFd, LockFileName, openFlags, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0x180u)
                     : UnixOpenAtCreate(rootFd, LockFileName, openFlags, 0x180u /* 0600 */);
                 if (lockFd < 0)
@@ -337,19 +450,16 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return null;
                 }
 
-                // R9-M5: Mirror Windows regular-file + single-link checks on the Unix lock leaf via fstat!
-                if (!TryGetUnixStat(lockFd, out uint lockMode, out ulong lockNlink, out _, out _) ||
+                // R9-M5 + R10-M10: Require regular file with STRICTLY nlink == 1 (rejecting unlinked 0 and hard-linked > 1)!
+                if (!TryGetUnixStat(lockFd, out uint lockMode, out ulong lockNlink, out ulong lockDev, out ulong lockIno) ||
                     (lockMode & 0xF000u) != 0x8000u ||
-                    lockNlink > 1)
+                    lockNlink != 1)
                 {
                     UnixClose(lockFd);
                     UnixClose(rootFd);
                     return null;
                 }
 
-                const int LOCK_EX = 2;
-                const int LOCK_NB = 4;
-                var sw = Stopwatch.StartNew();
                 while (UnixFlock(lockFd, LOCK_EX | LOCK_NB) != 0)
                 {
                     if (sw.ElapsedMilliseconds >= timeoutMs)
@@ -359,6 +469,18 @@ namespace MonsterPathPredictor.ReplayCertifier
                         return null;
                     }
                     Thread.Sleep(15);
+                }
+
+                // R10-M10: Verify LockFileName inside rootFd still names the exact locked inode!
+                if (!TryGetUnixStatAt(rootFd, LockFileName, atSymlinkNoFollow, out uint atMode, out ulong atNlink, out ulong atDev, out ulong atIno) ||
+                    (atMode & 0xF000u) != 0x8000u ||
+                    atNlink != 1 ||
+                    atDev != lockDev ||
+                    atIno != lockIno)
+                {
+                    UnixClose(lockFd);
+                    UnixClose(rootFd);
+                    return null;
                 }
 
                 var sfh = new SafeFileHandle((IntPtr)lockFd, ownsHandle: true);
@@ -372,7 +494,23 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 int ownedRootFd = rootFd;
                 rootFd = -1;
-                return new CacheRootLockHandle(fs, null, ownedRootFd, canonRoot, rootDev, rootIno, hasUnixRootIdentity: true);
+                var result = new CacheRootLockHandle(
+                    fs,
+                    null,
+                    ownedRootFd,
+                    configuredRootPath: configuredRoot,
+                    canonicalRootPath: canonRoot,
+                    unixRootDev: rootDev,
+                    unixRootIno: rootIno,
+                    unixLockDev: lockDev,
+                    unixLockIno: lockIno,
+                    hasUnixRootIdentity: true);
+                if (!result.VerifyPinnedRootUnchanged())
+                {
+                    result.Dispose();
+                    return null;
+                }
+                return result;
             }
             catch
             {
@@ -390,19 +528,42 @@ namespace MonsterPathPredictor.ReplayCertifier
         {
             if (string.IsNullOrWhiteSpace(savePath) || bytes == null) return false;
 
+            // R10-H8: When caller supplies a pinned root lock, verify the configured root has NOT been
+            // retargeted and bind publication strictly to pinnedLock.CanonicalRootPath!
+            if (pinnedLock != null)
+            {
+                if (!pinnedLock.VerifyPinnedRootUnchanged())
+                {
+                    Console.Error.WriteLine($"WARN: Aborting cache write because pinned cache root changed: {savePath}");
+                    return false;
+                }
+            }
+
             string baseRoot;
             string[] intermediateDirs;
             string leafName;
 
             if (!string.IsNullOrWhiteSpace(cacheRootDir))
             {
-                if (!Program.IsCacheTargetInsideCacheRoot(savePath, cacheRootDir))
+                string effectiveRoot = (pinnedLock != null && !string.IsNullOrEmpty(pinnedLock.CanonicalRootPath))
+                    ? pinnedLock.CanonicalRootPath
+                    : cacheRootDir;
+                if (!Program.IsCacheTargetInsideCacheRoot(savePath, effectiveRoot))
                 {
                     Console.Error.WriteLine($"WARN: Refusing to write cache file outside cache root: {savePath}");
                     return false;
                 }
 
-                string canonRoot = ReportWriter.ResolveCanonicalPath(cacheRootDir);
+                string canonRoot = ReportWriter.ResolveCanonicalPath(effectiveRoot);
+                if (pinnedLock != null && !string.IsNullOrEmpty(pinnedLock.CanonicalRootPath))
+                {
+                    var cmp = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+                    if (!string.Equals(canonRoot, pinnedLock.CanonicalRootPath, cmp))
+                    {
+                        Console.Error.WriteLine($"WARN: Refusing to write cache file because root diverged from pinned lock: {savePath}");
+                        return false;
+                    }
+                }
                 string canonTarget = ReportWriter.ResolveCanonicalPath(savePath);
                 if (string.IsNullOrEmpty(canonRoot) || string.IsNullOrEmpty(canonTarget) ||
                     string.Equals(canonTarget, canonRoot, StringComparison.Ordinal) ||
@@ -440,7 +601,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             try
             {
                 if (OperatingSystem.IsWindows())
-                    return TryWriteWindowsPinned(baseRoot, intermediateDirs, leafName, bytes);
+                    return TryWriteWindowsPinned(baseRoot, intermediateDirs, leafName, bytes, pinnedLock);
                 if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
                     return TryWriteUnixPinned(baseRoot, intermediateDirs, leafName, bytes, pinnedLock);
 
@@ -555,14 +716,21 @@ namespace MonsterPathPredictor.ReplayCertifier
             return raw.Length > pathRoot.Length ? raw.TrimEnd('\\') : raw;
         }
 
-        private static bool TryWriteWindowsPinned(string baseRoot, string[] intermediateDirs, string leafName, byte[] bytes)
+        private static bool TryWriteWindowsPinned(
+            string baseRoot,
+            string[] intermediateDirs,
+            string leafName,
+            byte[] bytes,
+            CacheRootLockHandle pinnedLock = null)
         {
             var pinnedHandles = new List<SafeFileHandle>(intermediateDirs.Length + 1);
             string tmpPath = null;
             try
             {
-                Directory.CreateDirectory(baseRoot);
-                // R7-M10: Open root WITHOUT following reparse points and verify final handle path matches baseRoot!
+                if (pinnedLock != null && !pinnedLock.VerifyPinnedRootUnchanged()) return false;
+                if (pinnedLock == null) Directory.CreateDirectory(baseRoot);
+                // R7-M10 + R10-H8: Open root WITHOUT following reparse points and verify final handle path AND
+                // exact (VolumeSerialNumber, FileIndexHigh, FileIndexLow) match pinnedLock!
                 var rootHandle = CreateFileW(
                     baseRoot,
                     FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -582,6 +750,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 string curDir = GetFinalWinPath(rootHandle);
                 if (string.IsNullOrEmpty(curDir) || !string.Equals(curDir, baseRoot, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                if (pinnedLock != null && !pinnedLock.MatchesWindowsRoot(curDir, rootInfo.VolumeSerialNumber, rootInfo.FileIndexHigh, rootInfo.FileIndexLow))
                     return false;
 
                 for (int i = 0; i < intermediateDirs.Length; i++)
@@ -635,6 +805,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     fs.Write(bytes, 0, bytes.Length);
                     fs.Flush();
+                }
+
+                // R10-H8: Re-verify configured root alias right before atomic File.Move!
+                if (pinnedLock != null && !pinnedLock.VerifyPinnedRootUnchanged())
+                {
+                    return false;
                 }
 
                 // Move occurs while every directory handle in the chain is kernel-pinned against rename/relink.
@@ -706,21 +882,25 @@ namespace MonsterPathPredictor.ReplayCertifier
         [DllImport("libc", EntryPoint = "fstat$INODE64", SetLastError = true)]
         private static extern int UnixFstatMacX64(int fd, byte[] statBuf);
 
-        private static bool TryGetUnixStat(int fd, out uint mode, out ulong nlink, out ulong dev, out ulong ino)
+        [DllImport("libc", EntryPoint = "fstatat", SetLastError = true)]
+        private static extern int UnixFstatAtDefault(int dirfd, string path, byte[] statBuf, int flags);
+
+        [DllImport("libc", EntryPoint = "__fxstatat", SetLastError = true)]
+        private static extern int UnixFxstatAtLinux(int ver, int dirfd, string path, byte[] statBuf, int flags);
+
+        [DllImport("libc", EntryPoint = "fstatat$INODE64", SetLastError = true)]
+        private static extern int UnixFstatAtMacX64(int dirfd, string path, byte[] statBuf, int flags);
+
+        private static bool TryDecodeUnixStatBuf(byte[] buf, out uint mode, out ulong nlink, out ulong dev, out ulong ino)
         {
             mode = 0;
             nlink = 0;
             dev = 0;
             ino = 0;
-            if (fd < 0) return false;
-            var buf = new byte[256];
-            int rc;
+            var arch = RuntimeInformation.ProcessArchitecture;
             if (OperatingSystem.IsMacOS())
             {
-                rc = RuntimeInformation.OSArchitecture == Architecture.Arm64
-                    ? UnixFstatDefault(fd, buf)
-                    : UnixFstatMacX64(fd, buf);
-                if (rc != 0) return false;
+                if (arch != Architecture.Arm64 && arch != Architecture.X64) return false;
                 dev = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(0, 4));
                 mode = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(4, 2));
                 nlink = System.Buffers.Binary.BinaryPrimitives.ReadUInt16LittleEndian(buf.AsSpan(6, 2));
@@ -729,17 +909,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
             if (OperatingSystem.IsLinux())
             {
-                try
-                {
-                    rc = UnixFstatDefault(fd, buf);
-                }
-                catch (EntryPointNotFoundException)
-                {
-                    int ver = RuntimeInformation.OSArchitecture == Architecture.Arm64 ? 0 : 1;
-                    rc = UnixFxstatLinux(ver, fd, buf);
-                }
-                if (rc != 0) return false;
-                if (RuntimeInformation.OSArchitecture == Architecture.Arm64)
+                if (arch == Architecture.Arm64)
                 {
                     dev = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(0, 8));
                     ino = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(8, 8));
@@ -747,44 +917,137 @@ namespace MonsterPathPredictor.ReplayCertifier
                     nlink = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(20, 4));
                     return true;
                 }
-                // Linux x86_64 struct stat layout
-                dev = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(0, 8));
-                ino = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(8, 8));
-                nlink = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(16, 8));
-                mode = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(24, 4));
-                return true;
+                if (arch == Architecture.X64)
+                {
+                    dev = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(0, 8));
+                    ino = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(8, 8));
+                    nlink = System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(buf.AsSpan(16, 8));
+                    mode = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(buf.AsSpan(24, 4));
+                    return true;
+                }
             }
             return false;
         }
 
-        private static void GetUnixOpenFlags(out int oRdOnly, out int oWrOnly, out int oCreat, out int oExcl, out int oNoFollow, out int oDirectory, out int oCloExec)
+        private static bool TryGetUnixStat(int fd, out uint mode, out ulong nlink, out ulong dev, out ulong ino)
+        {
+            mode = 0;
+            nlink = 0;
+            dev = 0;
+            ino = 0;
+            if (fd < 0) return false;
+            var arch = RuntimeInformation.ProcessArchitecture;
+            var buf = new byte[256];
+            int rc;
+            if (OperatingSystem.IsMacOS())
+            {
+                if (arch == Architecture.Arm64) rc = UnixFstatDefault(fd, buf);
+                else if (arch == Architecture.X64) rc = UnixFstatMacX64(fd, buf);
+                else return false;
+                return rc == 0 && TryDecodeUnixStatBuf(buf, out mode, out nlink, out dev, out ino);
+            }
+            if (OperatingSystem.IsLinux())
+            {
+                if (arch != Architecture.Arm64 && arch != Architecture.X64) return false;
+                try
+                {
+                    rc = UnixFstatDefault(fd, buf);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    int ver = arch == Architecture.Arm64 ? 0 : 1;
+                    rc = UnixFxstatLinux(ver, fd, buf);
+                }
+                return rc == 0 && TryDecodeUnixStatBuf(buf, out mode, out nlink, out dev, out ino);
+            }
+            return false;
+        }
+
+        private static bool TryGetUnixStatAt(int dirfd, string path, int flags, out uint mode, out ulong nlink, out ulong dev, out ulong ino)
+        {
+            mode = 0;
+            nlink = 0;
+            dev = 0;
+            ino = 0;
+            if (dirfd < 0 || string.IsNullOrEmpty(path)) return false;
+            var arch = RuntimeInformation.ProcessArchitecture;
+            var buf = new byte[256];
+            int rc;
+            if (OperatingSystem.IsMacOS())
+            {
+                if (arch == Architecture.Arm64) rc = UnixFstatAtDefault(dirfd, path, buf, flags);
+                else if (arch == Architecture.X64) rc = UnixFstatAtMacX64(dirfd, path, buf, flags);
+                else return false;
+                return rc == 0 && TryDecodeUnixStatBuf(buf, out mode, out nlink, out dev, out ino);
+            }
+            if (OperatingSystem.IsLinux())
+            {
+                if (arch != Architecture.Arm64 && arch != Architecture.X64) return false;
+                try
+                {
+                    rc = UnixFstatAtDefault(dirfd, path, buf, flags);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    int ver = arch == Architecture.Arm64 ? 0 : 1;
+                    rc = UnixFxstatAtLinux(ver, dirfd, path, buf, flags);
+                }
+                return rc == 0 && TryDecodeUnixStatBuf(buf, out mode, out nlink, out dev, out ino);
+            }
+            return false;
+        }
+
+        // R10-M7: Select Unix open/stat flags strictly by ProcessArchitecture (never OSArchitecture!)
+        // and fail closed on untested process ABIs (e.g., 32-bit ARM where O_DIRECTORY/O_NOFOLLOW differ).
+        private static bool TryGetUnixOpenFlags(
+            out int oRdOnly,
+            out int oWrOnly,
+            out int oCreat,
+            out int oExcl,
+            out int oNoFollow,
+            out int oDirectory,
+            out int oCloExec,
+            out int atSymlinkNoFollow)
         {
             oRdOnly = 0x0000;
             oWrOnly = 0x0001;
+            oCreat = oExcl = oNoFollow = oDirectory = oCloExec = atSymlinkNoFollow = 0;
+            var arch = RuntimeInformation.ProcessArchitecture;
             if (OperatingSystem.IsMacOS())
             {
+                if (arch != Architecture.X64 && arch != Architecture.Arm64) return false;
                 oCreat = 0x0200;
                 oExcl = 0x0800;
                 oNoFollow = 0x0100;
                 oDirectory = 0x100000;
                 oCloExec = 0x1000000;
+                atSymlinkNoFollow = 0x0020;
+                return true;
             }
-            else if (RuntimeInformation.OSArchitecture == Architecture.Arm64)
+            if (OperatingSystem.IsLinux())
             {
-                oCreat = 0x0040;
-                oExcl = 0x0080;
-                oDirectory = 0x4000;
-                oNoFollow = 0x8000;
-                oCloExec = 0x80000;
+                if (arch == Architecture.Arm64)
+                {
+                    oCreat = 0x0040;
+                    oExcl = 0x0080;
+                    oDirectory = 0x4000;
+                    oNoFollow = 0x8000;
+                    oCloExec = 0x80000;
+                    atSymlinkNoFollow = 0x0100;
+                    return true;
+                }
+                if (arch == Architecture.X64)
+                {
+                    oCreat = 0x0040;
+                    oExcl = 0x0080;
+                    oDirectory = 0x10000;
+                    oNoFollow = 0x20000;
+                    oCloExec = 0x80000;
+                    atSymlinkNoFollow = 0x0100;
+                    return true;
+                }
             }
-            else
-            {
-                oCreat = 0x0040;
-                oExcl = 0x0080;
-                oDirectory = 0x10000;
-                oNoFollow = 0x20000;
-                oCloExec = 0x80000;
-            }
+            return false;
         }
 
         private static bool TryWriteUnixPinned(
@@ -794,17 +1057,22 @@ namespace MonsterPathPredictor.ReplayCertifier
             byte[] bytes,
             CacheRootLockHandle pinnedLock = null)
         {
-            GetUnixOpenFlags(out int oRdOnly, out int oWrOnly, out int oCreat, out int oExcl, out int oNoFollow, out int oDirectory, out int oCloExec);
+            if (!TryGetUnixOpenFlags(out int oRdOnly, out int oWrOnly, out int oCreat, out int oExcl, out int oNoFollow, out int oDirectory, out int oCloExec, out _))
+                return false;
 
             int curFd;
             bool ownsCurFd;
-            // R9-M5: When caller holds a pinned CacheRootLockHandle for baseRoot, verify the named root has
-            // NOT been rotated AND traverse directly from its pinned root FD rather than reopening by pathname!
-            if (pinnedLock != null &&
-                pinnedLock.UnixRootFd >= 0 &&
-                string.Equals(pinnedLock.CanonicalRootPath, baseRoot, StringComparison.Ordinal))
+            // R9-M5 + R10-H8: When caller holds a pinned CacheRootLockHandle, NEVER fall back to reopening
+            // by pathname — require exact CanonicalRootPath match, valid root/lock invariants, and traverse
+            // strictly from pinnedLock.UnixRootFd!
+            if (pinnedLock != null)
             {
-                if (!pinnedLock.VerifyPinnedRootUnchanged()) return false;
+                if (pinnedLock.UnixRootFd < 0 ||
+                    !string.Equals(pinnedLock.CanonicalRootPath, baseRoot, StringComparison.Ordinal) ||
+                    !pinnedLock.VerifyPinnedRootUnchanged())
+                {
+                    return false;
+                }
                 curFd = pinnedLock.UnixRootFd;
                 ownsCurFd = false;
             }
@@ -839,7 +1107,7 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                 tmpName = leafName + ".tmp." + Guid.NewGuid().ToString("N");
                 int createFlags = oWrOnly | oCreat | oExcl | oNoFollow | oCloExec;
-                int tmpFd = (OperatingSystem.IsMacOS() && RuntimeInformation.OSArchitecture == Architecture.Arm64)
+                int tmpFd = (OperatingSystem.IsMacOS() && RuntimeInformation.ProcessArchitecture == Architecture.Arm64)
                     ? UnixOpenAtCreateMacArm64(curFd, tmpName, createFlags, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 0x1A4u)
                     : UnixOpenAtCreate(curFd, tmpName, createFlags, 0x1A4u /* 0644 */);
                 if (tmpFd < 0)

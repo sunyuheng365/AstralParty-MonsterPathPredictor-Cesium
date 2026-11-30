@@ -570,20 +570,6 @@ namespace MonsterPathPredictor.Runtime
             return bestId;
         }
 
-        private static bool DidFightMarkedTarget(int monsterHeroId, long opponentId, List<TrackedPlayer> players)
-        {
-            if (players == null) return false;
-            for (int i = 0; i < players.Count; i++)
-            {
-                var p = players[i];
-                if (p == null || p.PlayerId != opponentId) continue;
-                if (monsterHeroId == 1018 && p.HasProblemStudentMark) return true;
-                if (monsterHeroId == 1047 && p.HasMandarinDuckMark) return true;
-                break;
-            }
-            return false;
-        }
-
         private bool IsCrimeRestrictedMonster(LiveBuffMap monsterLedger, MonsterMemory mem, int heroId, bool anyPlayerHasTrueCulprit)
         {
             if (heroId == 1067) // 典狱长: restricted to CrimeNum > 0 until 真凶揭露

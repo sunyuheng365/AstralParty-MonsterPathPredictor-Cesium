@@ -2988,10 +2988,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                 File.WriteAllBytes(pathB82, badB);
                 var fiA82 = new FileInfo(pathA82);
                 var fiB82 = new FileInfo(pathB82);
-                var knownBad82 = new Dictionary<string, (long Length, long LastWriteTicks)>(StringComparer.Ordinal)
+                var knownBad82 = new Dictionary<string, (long Length, long LastWriteTicks, string RawSha256)>(StringComparer.Ordinal)
                 {
-                    [ReportWriter.ResolveCanonicalPath(pathA82)] = (fiA82.Length, fiA82.LastWriteTimeUtc.Ticks),
-                    [ReportWriter.ResolveCanonicalPath(pathB82)] = (fiB82.Length, fiB82.LastWriteTimeUtc.Ticks)
+                    [ReportWriter.ResolveCanonicalPath(pathA82)] = (fiA82.Length, fiA82.LastWriteTimeUtc.Ticks, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(badA))),
+                    [ReportWriter.ResolveCanonicalPath(pathB82)] = (fiB82.Length, fiB82.LastWriteTimeUtc.Ticks, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(badB)))
                 };
                 var seenSha82 = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
                 var seenVid82 = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
@@ -3009,7 +3009,401 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
             finally { try { if (Directory.Exists(tmpRoot82)) Directory.Delete(tmpRoot82, true); } catch { } }
 
-            Console.WriteLine("ReplayCertifier self-tests PASSED (82/82).");
+            // Test 83 (R10-H1 — Reproduced Bug #1): Same-turn HP change (10->9) + same-incarnation 1113 room snapshot
+            // BEFORE a retransmitted original 1018 MUST preserve the original spawn fingerprint & pending 1096 effects!
+            {
+                var dec83 = new StubDecoder();
+                var p1_83 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 2, Hp = 10 } };
+                var p2_83 = new StubUnit { Id = 2, Slot = 1, Hero = new StubHero { HeroId = 102, NodeId = 3, Hp = 10 } };
+                var m83Spawn = new StubUnit { Id = 897, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 }, Hp = 10, MaxHp = 10 } };
+                var m83AfterDmg = new StubUnit { Id = 897, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 }, Hp = 9, MaxHp = 10 } };
+                int run83 = dec83.Register(new StubRunning { Room = new StubRoom { MapId = 82016, Round = 1, Players = new List<StubUnit> { p1_83, p2_83 }, Monsters = new List<StubUnit> { m83Spawn } } });
+                int roll83 = dec83.Register(new StubThrowDice { PlayerId = 897 });
+                int dmg83 = dec83.Register(new StubAttr { PlayerId = 897, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 897, Hp = new StubHp { PlayerId = 897, RealHp = 9, RealChangeHp = -1, MaxHp = 10 } } } });
+                int sm83 = dec83.Register(new StubSkillMoveEffect
+                {
+                    PlayerId = 897,
+                    EffectData = new Dictionary<int, StubMoveEffectBucket>
+                    {
+                        [9] = new StubMoveEffectBucket { Effects = new List<StubAttr> { new StubAttr { PlayerId = 897, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, RealHp = 0, RealChangeHp = -10, MaxHp = 10 } } } } } }
+                    }
+                });
+                int snap1113_83 = dec83.Register(new StubSnap { PlayerId = 897, Room = new StubRoom { MapId = 82016, Round = 1, Players = new List<StubUnit> { p1_83, p2_83 }, Monsters = new List<StubUnit> { m83AfterDmg } } });
+                int dup1018_83 = dec83.Register(new StubMonsterRefresh { Monster = m83Spawn });
+                int mv83a = dec83.Register(new StubMove { PlayerId = 897, NodeIds = new[] { 0, 1 }, End = true });
+                int mv83b = dec83.Register(new StubMove { PlayerId = 897, NodeIds = new[] { 1, 3 } });
+                int fin83 = dec83.Register(new StubFinish());
+                var r83 = ReplayEvaluator.EvaluateBytes("r10-h1",
+                    ConcatFrames(MakeFrame(1003, run83), MakeFrame(5022, roll83), MakeFrame(1040, dmg83),
+                        MakeFrame(1096, sm83), MakeFrame(1113, snap1113_83), MakeFrame(1018, dup1018_83),
+                        MakeFrame(5028, mv83a), MakeFrame(5028, mv83b), MakeFrame(1016, fin83)),
+                    dec83, cat49a);
+                if (r83.ReplaysVerified != 1 || r83.Buckets["MidWalkFork"].DetTotal != 1 || r83.Buckets["MidWalkFork"].DetHits != 1)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 83): R10-H1 1113 overwrote original spawn fingerprint (det={r83.Buckets["MidWalkFork"].DetHits}/{r83.Buckets["MidWalkFork"].DetTotal}).");
+                    return 1;
+                }
+            }
+
+            // Test 84 (R10-H9 — Reproduced Bug #6 replay side): 1096 buckets received as tile 3 (HP=0 on P1) then
+            // tile 2 (HP=10 on P1) MUST flush in packet order (3 -> 2), leaving P1 alive so monster chooses tile 2 (1/1)!
+            {
+                var dec84 = new StubDecoder();
+                var p1_84 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 2, Hp = 10 } };
+                var p2_84 = new StubUnit { Id = 2, Slot = 1, Hero = new StubHero { HeroId = 102, NodeId = 3, Hp = 10 } };
+                var m84 = new StubUnit { Id = 898, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 }, Hp = 10, MaxHp = 10 } };
+                int run84 = dec84.Register(new StubRunning { Room = new StubRoom { MapId = 82016, Round = 1, Players = new List<StubUnit> { p1_84, p2_84 }, Monsters = new List<StubUnit> { m84 } } });
+                int roll84 = dec84.Register(new StubThrowDice { PlayerId = 898 });
+                // Kill P2 outright so P1 vs P2 tie is broken ONLY by whether P1 survived the 3->2 flush!
+                // Wait: even sharper — put P1 at tile 2 (dist 1) and P2 at tile 3 (dist 1, with higher slot). Actually on cat49a
+                // (0-1, 1-[2,3,0], 2-1, 3-1): if P1(tile 2) is ALIVE and P2(tile 3) is DEAD -> monster MUST pick 2 deterministically (1/1)!
+                int killP2_84 = dec84.Register(new StubAttr { PlayerId = 2, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 2, Hp = new StubHp { PlayerId = 2, RealHp = 0, RealChangeHp = -10, MaxHp = 10 } } } });
+                var effMap84 = new Dictionary<int, StubMoveEffectBucket>
+                {
+                    [3] = new StubMoveEffectBucket { Effects = new List<StubAttr> { new StubAttr { PlayerId = 898, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, RealHp = 0, RealChangeHp = -10, MaxHp = 10 } } } } } },
+                    [2] = new StubMoveEffectBucket { Effects = new List<StubAttr> { new StubAttr { PlayerId = 898, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, RealHp = 10, RealChangeHp = 10, MaxHp = 10 } } } } } }
+                };
+                int sm84a = dec84.Register(new StubSkillMoveEffect { PlayerId = 898, EffectData = effMap84 });
+                int sm84Flush = dec84.Register(new StubSkillMoveEffect { PlayerId = 898, EffectData = new Dictionary<int, StubMoveEffectBucket> { [9] = new StubMoveEffectBucket() } });
+                int mv84 = dec84.Register(new StubMove { PlayerId = 898, NodeIds = new[] { 0, 1, 2 } });
+                int fin84 = dec84.Register(new StubFinish());
+                var r84 = ReplayEvaluator.EvaluateBytes("r10-h9",
+                    ConcatFrames(MakeFrame(1003, run84), MakeFrame(5022, roll84), MakeFrame(1040, killP2_84),
+                        MakeFrame(1096, sm84a), MakeFrame(1096, sm84Flush), MakeFrame(5028, mv84), MakeFrame(1016, fin84)),
+                    dec84, cat49a);
+                if (r84.ReplaysVerified != 1 || r84.Buckets["MidWalkFork"].DetTotal != 1 || r84.Buckets["MidWalkFork"].DetHits != 1)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 84): R10-H9 deferred flush reversed 3->2 packet order (det={r84.Buckets["MidWalkFork"].DetHits}/{r84.Buckets["MidWalkFork"].DetTotal}).");
+                    return 1;
+                }
+            }
+
+            // Test 85 (R10-M3 + R10-M4):
+            //   85a (R10-M3): External cache file discovered in inventory is retired when deleted so a requested legacy copy publishes!
+            //   85b (R10-M4): Zero-length file retained as placeholder -> filled in place without bumping root mtime -> fast path detects & dedups!
+            //                 Same-length same-mtime overwrite on full scan detected by SHA-256!
+            string tmpRoot85 = Path.Combine(Path.GetTempPath(), "certifier-r85-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(tmpRoot85);
+                var dec85 = new StubDecoder();
+                var m85 = new StubUnit { Id = 899, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 }, Hp = 10, MaxHp = 10 } };
+                int run85A = dec85.Register(new StubRunning { Room = new StubRoom { Id = 8501, StartTime = 1700008501, MapId = 82016, Round = 1, Monsters = new List<StubUnit> { m85 } } });
+                int run85B = dec85.Register(new StubRunning { Room = new StubRoom { Id = 8502, StartTime = 1700008502, MapId = 82016, Round = 1, Monsters = new List<StubUnit> { m85 } } });
+                int run85C = dec85.Register(new StubRunning { Room = new StubRoom { Id = 8503, StartTime = 1700008503, MapId = 82016, Round = 1, Monsters = new List<StubUnit> { m85 } } });
+                int fin85 = dec85.Register(new StubFinish());
+                byte[] b85A = ConcatFrames(MakeFrame(1003, run85A), MakeFrame(1016, fin85));
+                byte[] b85B = ConcatFrames(MakeFrame(1003, run85B), MakeFrame(1016, fin85));
+                byte[] b85C = ConcatFrames(MakeFrame(1003, run85C), MakeFrame(1016, fin85));
+
+                string ext85A = Path.Combine(tmpRoot85, "1000008501");
+                string zero85 = Path.Combine(tmpRoot85, "1000008502");
+                File.WriteAllBytes(ext85A, b85A);
+                File.WriteAllBytes(zero85, Array.Empty<byte>()); // 0-byte placeholder!
+
+                var seenSha85 = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+                var seenVid85 = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+                var lock85 = new object();
+
+                // First publish populates disk inventory (capturing ext85A AND 0-byte zero85 placeholder!)
+                var evalC85 = ReplayEvaluator.EvaluateBytes("1000008503", b85C, dec85, cat49a);
+                bool pubC85 = Program.TryPublishCacheIfUnique(Path.Combine(tmpRoot85, "1000008503"), tmpRoot85, true, b85C, evalC85, seenSha85, seenVid85, lock85, dec85, out bool wfC85);
+                if (!pubC85 || wfC85)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 85): Initial publish C failed (pub={pubC85}, wf={wfC85}).");
+                    return 1;
+                }
+                // R10-M4: Fill 0-byte file in place (root mtime unchanged -> fast path!) -> duplicate B MUST be detected!
+                DateTime rootMtimeBefore = Directory.GetLastWriteTimeUtc(tmpRoot85);
+                File.WriteAllBytes(zero85, b85B);
+                Directory.SetLastWriteTimeUtc(tmpRoot85, rootMtimeBefore);
+                var evalB85 = ReplayEvaluator.EvaluateBytes("1000008509", b85B, dec85, cat49a);
+                bool pubB85Dup = Program.TryPublishCacheIfUnique(Path.Combine(tmpRoot85, "1000008509"), tmpRoot85, true, b85B, evalB85, seenSha85, seenVid85, lock85, dec85, out bool wfB85);
+                if (pubB85Dup || wfB85)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 85b): R10-M4 in-place fill of 0-byte placeholder was missed on fast scan (pub={pubB85Dup}, wf={wfB85}).");
+                    return 1;
+                }
+                // R10-M3: Delete external file A -> publishing A under new name MUST succeed (not permanently suppressed)!
+                File.Delete(ext85A);
+                var evalA85 = ReplayEvaluator.EvaluateBytes("1000008508", b85A, dec85, cat49a);
+                bool pubA85 = Program.TryPublishCacheIfUnique(Path.Combine(tmpRoot85, "1000008508"), tmpRoot85, true, b85A, evalA85, seenSha85, seenVid85, lock85, dec85, out bool wfA85);
+                if (!pubA85 || wfA85)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 85a): R10-M3 deleted external file still suppressed publication (pub={pubA85}, wf={wfA85}).");
+                    return 1;
+                }
+            }
+            finally { try { if (Directory.Exists(tmpRoot85)) Directory.Delete(tmpRoot85, true); } catch { } }
+
+            // Test 86 (R10-M5 + R10-L5 + R10-L6):
+            //   86a (R10-M5): Same-length same-mtime external repair of a known-bad recovery path MUST NOT be skipped!
+            //   86b (R10-L5): MPPLOCK1 + long.MaxValue rolls over to positive generation 1 (never negative!).
+            //   86c (R10-L6): DownloadAndEvaluateFromUrlsAsync counts every actual HTTP GetAsync call (4 across 2 URLs x 2 attempts)!
+            string tmpRoot86 = Path.Combine(Path.GetTempPath(), "certifier-r86-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(tmpRoot86);
+                var dec86 = new StubDecoder();
+                var m86 = new StubUnit { Id = 899, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 }, Hp = 10, MaxHp = 10 } };
+                int run86 = dec86.Register(new StubRunning { Room = new StubRoom { Id = 8601, StartTime = 1700008601, MapId = 82016, Round = 1, Monsters = new List<StubUnit> { m86 } } });
+                int fin86 = dec86.Register(new StubFinish { ReplayId = "1000008601", RoomId = 8601, FinishTime = 1700008611 });
+                byte[] good86 = ConcatFrames(MakeFrame(1003, run86), MakeFrame(1016, fin86));
+                byte[] badSameLen86 = new byte[good86.Length];
+                Array.Fill(badSameLen86, (byte)0xAB);
+
+                string repairedPath86 = Path.Combine(tmpRoot86, "1000008601");
+                File.WriteAllBytes(repairedPath86, good86); // Externally repaired to valid bytes BEFORE publish!
+                var fi86 = new FileInfo(repairedPath86);
+                // Known-bad signature captured earlier with SAME length & mtime, but DIFFERENT badSha!
+                var knownBad86 = new Dictionary<string, (long Length, long LastWriteTicks, string RawSha256)>(StringComparer.Ordinal)
+                {
+                    [ReportWriter.ResolveCanonicalPath(repairedPath86)] = (fi86.Length, fi86.LastWriteTimeUtc.Ticks, Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(badSameLen86)))
+                };
+                var evalGood86 = ReplayEvaluator.EvaluateBytes("1000008602", good86, dec86, cat49a);
+                bool pubDup86 = Program.TryPublishCacheIfUnique(
+                    Path.Combine(tmpRoot86, "1000008602"), tmpRoot86, true, good86, evalGood86,
+                    new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal),
+                    new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal),
+                    new object(), dec86, out bool wf86, knownBad86);
+                if (pubDup86 || wf86 || File.Exists(Path.Combine(tmpRoot86, "1000008602")))
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 86a): R10-M5 skipped externally repaired file despite SHA-256 mismatch (pub={pubDup86}, wf={wf86}).");
+                    return 1;
+                }
+
+                // 86b (R10-L5): long.MaxValue lock generation rollover -> 1!
+                string lockTestPath86 = Path.Combine(tmpRoot86, "rollover.lock");
+                using (var fs86 = new FileStream(lockTestPath86, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+                {
+                    byte[] maxHdr = new byte[16];
+                    System.Text.Encoding.ASCII.GetBytes("MPPLOCK1").CopyTo(maxHdr, 0);
+                    System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(maxHdr.AsSpan(8, 8), long.MaxValue);
+                    fs86.Write(maxHdr, 0, 16);
+                    fs86.Flush();
+                    if (SafeCacheWriter.ReadLockGeneration(fs86) != long.MaxValue)
+                    {
+                        Console.Error.WriteLine("SELF-TEST FAILED (Test 86b): Failed to read long.MaxValue lock generation.");
+                        return 1;
+                    }
+                    long rolled = SafeCacheWriter.IncrementLockGeneration(fs86);
+                    if (rolled != 1L || SafeCacheWriter.ReadLockGeneration(fs86) != 1L)
+                    {
+                        Console.Error.WriteLine($"SELF-TEST FAILED (Test 86b): R10-L5 long.MaxValue rollover produced {rolled} instead of 1.");
+                        return 1;
+                    }
+                }
+
+                // 86c (R10-L6): Actual HTTP request counter fires once per GetAsync call (2 URLs * 2 attempts = 4).
+                int httpCalls86 = 0;
+                using var hc86 = new HttpClient(new StubHttpHandler(_ => new HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError)));
+                _ = Program.DownloadAndEvaluateFromUrlsAsync(
+                    hc86,
+                    new[] { "http://cdn1.local/1", "http://cdn2.local/1" },
+                    _ => new CertificationSummary { ReplaysAttempted = 1, TruncatedOrCorrupt = 1 },
+                    null,
+                    CancellationToken.None,
+                    onHttpAttempt: () => Interlocked.Increment(ref httpCalls86)).GetAwaiter().GetResult();
+                if (httpCalls86 != 4)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 86c): R10-L6 expected 4 HTTP attempts across 2 URLs x 2 retries, got {httpCalls86}.");
+                    return 1;
+                }
+            }
+            finally { try { if (Directory.Exists(tmpRoot86)) Directory.Delete(tmpRoot86, true); } catch { } }
+
+            // Test 87 (R10-M8 + R10-L2 + R10-M9):
+            //   87a (R10-M8): External deletion of already-committed JSON before MD fails MUST NOT be recreated from .bak!
+            //   87b (R10-L2): External UTF-8 BOM encoding-only edit of newly committed JSON before MD fails MUST NOT be deleted!
+            //   87c (R10-M9): Simulated hard process termination right after JSON commit -> ReconcileReportPairJournalIfPresent
+            //                 restores prior JSON so JSON and MD remain from the same run and removes .pair.tx!
+            string tmpRoot87 = Path.Combine(Path.GetTempPath(), "certifier-r87-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(tmpRoot87);
+                var sum87 = new CertificationSummary { ReplaysAttempted = 1, ReplaysVerified = 1 };
+                var thr87 = new GateThresholds();
+
+                // 87a (R10-M8): Existing JSON + MD -> hook deletes committed JSON and locks MD -> rollback MUST keep JSON deleted!
+                string dir87a = Path.Combine(tmpRoot87, "a");
+                Directory.CreateDirectory(dir87a);
+                string json87a = Path.Combine(dir87a, "report.json");
+                string md87a = Path.Combine(dir87a, "report.md");
+                File.WriteAllText(json87a, "{\"old\":1}");
+                File.WriteAllText(md87a, "# old md");
+                using (var mdLock87a = new FileStream(md87a, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    ReportWriter.TestHookAfterFirstReportCommit = firstPath => { File.Delete(firstPath); };
+                    bool threw87a = false;
+                    try { ReportWriter.PrintAndExport(sum87, cat49a, 0.1, thr87, json87a, md87a); }
+                    catch { threw87a = true; }
+                    finally { ReportWriter.TestHookAfterFirstReportCommit = null; }
+                    if (!threw87a || File.Exists(json87a))
+                    {
+                        Console.Error.WriteLine($"SELF-TEST FAILED (Test 87a): R10-M8 rollback recreated externally deleted JSON (threw={threw87a}, exists={File.Exists(json87a)}).");
+                        return 1;
+                    }
+                }
+
+                // 87b (R10-L2): New JSON + locked MD -> hook rewrites JSON with identical text + UTF-8 BOM -> rollback MUST preserve it!
+                string dir87b = Path.Combine(tmpRoot87, "b");
+                Directory.CreateDirectory(dir87b);
+                string json87b = Path.Combine(dir87b, "report.json");
+                string md87b = Path.Combine(dir87b, "report.md");
+                File.WriteAllText(md87b, "# locked md");
+                byte[] bomWritten87b = null;
+                using (var mdLock87b = new FileStream(md87b, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                {
+                    ReportWriter.TestHookAfterFirstReportCommit = firstPath =>
+                    {
+                        string text = File.ReadAllText(firstPath, new System.Text.UTF8Encoding(false));
+                        bomWritten87b = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true).GetPreamble()
+                            .Concat(new System.Text.UTF8Encoding(false).GetBytes(text)).ToArray();
+                        File.WriteAllBytes(firstPath, bomWritten87b);
+                    };
+                    bool threw87b = false;
+                    try { ReportWriter.PrintAndExport(sum87, cat49a, 0.1, thr87, json87b, md87b); }
+                    catch { threw87b = true; }
+                    finally { ReportWriter.TestHookAfterFirstReportCommit = null; }
+                    if (!threw87b || !File.Exists(json87b) || !File.ReadAllBytes(json87b).SequenceEqual(bomWritten87b))
+                    {
+                        Console.Error.WriteLine($"SELF-TEST FAILED (Test 87b): R10-L2 rollback deleted BOM-edited JSON (threw={threw87b}, exists={File.Exists(json87b)}).");
+                        return 1;
+                    }
+                }
+
+                // 87c (R10-M9): Snapshot exact mid-commit state (json + .bak + .pair.tx + old md) right after target 0 commits
+                // to simulate hard process termination, then run ReconcileReportPairJournalIfPresent on the crashed pair!
+                string dir87cLive = Path.Combine(tmpRoot87, "c_live");
+                string dir87cCrash = Path.Combine(tmpRoot87, "c_crash");
+                Directory.CreateDirectory(dir87cLive);
+                Directory.CreateDirectory(dir87cCrash);
+                string jsonLive = Path.Combine(dir87cLive, "report.json");
+                string mdLive = Path.Combine(dir87cLive, "report.md");
+                File.WriteAllText(jsonLive, "{\"run\":1}");
+                File.WriteAllText(mdLive, "# run 1");
+                bool capturedJournal87c = false;
+                ReportWriter.TestHookAfterFirstReportCommit = firstPath =>
+                {
+                    string jSrc = firstPath + ".pair.tx";
+                    if (File.Exists(jSrc))
+                    {
+                        capturedJournal87c = true;
+                        // Copy EVERY file in dir87cLive to dir87cCrash and remap paths in .pair.tx to simulate exact crash dir!
+                        foreach (string f in Directory.GetFiles(dir87cLive))
+                        {
+                            string dest = Path.Combine(dir87cCrash, Path.GetFileName(f));
+                            if (f.EndsWith(".pair.tx", StringComparison.OrdinalIgnoreCase))
+                            {
+                                string rawJ = File.ReadAllText(f, new System.Text.UTF8Encoding(false));
+                                string remapped = rawJ.Replace(dir87cLive.Replace("\\", "\\\\"), dir87cCrash.Replace("\\", "\\\\"));
+                                File.WriteAllText(dest, remapped, new System.Text.UTF8Encoding(false));
+                            }
+                            else
+                            {
+                                File.Copy(f, dest, overwrite: true);
+                            }
+                        }
+                    }
+                };
+                try { ReportWriter.PrintAndExport(sum87, cat49a, 0.1, thr87, jsonLive, mdLive); }
+                finally { ReportWriter.TestHookAfterFirstReportCommit = null; }
+                string crashJson = Path.Combine(dir87cCrash, "report.json");
+                string crashMd = Path.Combine(dir87cCrash, "report.md");
+                if (!capturedJournal87c || File.Exists(jsonLive + ".pair.tx"))
+                {
+                    Console.Error.WriteLine("SELF-TEST FAILED (Test 87c): R10-M9 pair journal was not written during commit or not cleaned after success.");
+                    return 1;
+                }
+                bool reconciled87c = ReportWriter.ReconcileReportPairJournalIfPresent(crashJson, crashMd);
+                if (!reconciled87c || File.ReadAllText(crashJson) != "{\"run\":1}" || File.ReadAllText(crashMd) != "# run 1" || File.Exists(crashJson + ".pair.tx"))
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 87c): R10-M9 crash journal reconciliation failed (reconciled={reconciled87c}, json={File.ReadAllText(crashJson)}).");
+                    return 1;
+                }
+            }
+            finally { try { if (Directory.Exists(tmpRoot87)) Directory.Delete(tmpRoot87, true); } catch { } }
+
+            // Test 88 (R10-H8): Cache-root junction/symlink retargeted from A to B while A still exists ->
+            // VerifyPinnedRootUnchanged() MUST return false AND TryWriteAtomicallyInsideRoot MUST abort leaving B empty!
+            string tmpRoot88 = Path.Combine(Path.GetTempPath(), "certifier-r88-" + Guid.NewGuid().ToString("N"));
+            string link88 = Path.Combine(tmpRoot88, "active_root");
+            try
+            {
+                string dirA88 = Path.Combine(tmpRoot88, "rootA");
+                string dirB88 = Path.Combine(tmpRoot88, "rootB");
+                Directory.CreateDirectory(dirA88);
+                Directory.CreateDirectory(dirB88);
+
+                bool createdAlias88 = false;
+                if (OperatingSystem.IsWindows())
+                {
+                    using var p1 = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = "cmd.exe",
+                        Arguments = $"/c mklink /J \"{link88}\" \"{dirA88}\"",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true
+                    });
+                    p1?.WaitForExit(5000);
+                    createdAlias88 = p1 != null && p1.ExitCode == 0 && Directory.Exists(link88);
+                }
+                else
+                {
+                    Directory.CreateSymbolicLink(link88, dirA88);
+                    createdAlias88 = Directory.Exists(link88);
+                }
+
+                if (createdAlias88)
+                {
+                    using var pinned88 = SafeCacheWriter.AcquireCacheRootLock(link88);
+                    if (pinned88 == null || !pinned88.VerifyPinnedRootUnchanged())
+                    {
+                        Console.Error.WriteLine("SELF-TEST FAILED (Test 88): Failed to acquire pinned cache root lock via alias A.");
+                        return 1;
+                    }
+                    // Retarget alias from rootA -> rootB while rootA still exists!
+                    Directory.Delete(link88);
+                    if (OperatingSystem.IsWindows())
+                    {
+                        using var p2 = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                        {
+                            FileName = "cmd.exe",
+                            Arguments = $"/c mklink /J \"{link88}\" \"{dirB88}\"",
+                            UseShellExecute = false,
+                            CreateNoWindow = true,
+                            RedirectStandardOutput = true,
+                            RedirectStandardError = true
+                        });
+                        p2?.WaitForExit(5000);
+                    }
+                    else
+                    {
+                        Directory.CreateSymbolicLink(link88, dirB88);
+                    }
+
+                    bool stillValid88 = pinned88.VerifyPinnedRootUnchanged();
+                    bool wroteAfterRetarget88 = SafeCacheWriter.TryWriteAtomicallyInsideRoot(
+                        Path.Combine(link88, "1000008801"),
+                        new byte[] { 1, 2, 3, 4 },
+                        link88,
+                        pinned88);
+                    if (stillValid88 || wroteAfterRetarget88 || File.Exists(Path.Combine(dirB88, "1000008801")))
+                    {
+                        Console.Error.WriteLine($"SELF-TEST FAILED (Test 88): R10-H8 retargeted cache root was not rejected (stillValid={stillValid88}, wrote={wroteAfterRetarget88}).");
+                        return 1;
+                    }
+                }
+            }
+            finally
+            {
+                try { if (Directory.Exists(link88)) Directory.Delete(link88); } catch { }
+                try { if (Directory.Exists(tmpRoot88)) Directory.Delete(tmpRoot88, true); } catch { }
+            }
+
+            Console.WriteLine("ReplayCertifier self-tests PASSED (88/88).");
             return 0;
         }
     }

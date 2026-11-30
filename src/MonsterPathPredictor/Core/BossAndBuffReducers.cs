@@ -134,67 +134,54 @@ namespace MonsterPathPredictor.Core
     /// </summary>
     public sealed class CombatBattleRegistry
     {
-        private readonly struct BattleReceiptKey : IEquatable<BattleReceiptKey>
+        private readonly struct BattleReceiptEntry
         {
             public readonly long MatchRoomId;
             public readonly long MatchStartTime;
+            public readonly int MatchGeneration;
             public readonly long BattleId;
 
-            public BattleReceiptKey(long matchRoomId, long matchStartTime, long battleId)
+            public BattleReceiptEntry(long matchRoomId, long matchStartTime, int matchGeneration, long battleId)
             {
                 MatchRoomId = matchRoomId;
                 MatchStartTime = matchStartTime;
+                MatchGeneration = matchGeneration;
                 BattleId = battleId;
             }
 
-            public bool Equals(BattleReceiptKey other) =>
-                MatchRoomId == other.MatchRoomId &&
-                MatchStartTime == other.MatchStartTime &&
-                BattleId == other.BattleId;
-
-            public override bool Equals(object obj) => obj is BattleReceiptKey other && Equals(other);
-
-            public override int GetHashCode()
-            {
-                unchecked
-                {
-                    int hash = MatchRoomId.GetHashCode();
-                    hash = (hash * 397) ^ MatchStartTime.GetHashCode();
-                    hash = (hash * 397) ^ BattleId.GetHashCode();
-                    return hash;
-                }
-            }
+            public bool IsProvisional => MatchRoomId == 0 && MatchStartTime == 0;
         }
 
         private const int MaxEntries = 256;
-        private readonly HashSet<BattleReceiptKey> _seenBattleKeys = new HashSet<BattleReceiptKey>();
-        private readonly Queue<BattleReceiptKey> _fifo = new Queue<BattleReceiptKey>();
+        private readonly List<BattleReceiptEntry> _entries = new List<BattleReceiptEntry>(32);
 
         public void Reset()
         {
-            _seenBattleKeys.Clear();
-            _fifo.Clear();
+            _entries.Clear();
         }
 
         /// <summary>
-        /// Retains only receipts belonging to <c>(matchRoomId, matchStartTime)</c>, pruning outgoing-match
-        /// battle IDs on match handoff so a new room reusing numeric battle IDs never collides while an
-        /// already-received incoming-room battle still deduplicates.
+        /// Retains receipts belonging to <c>(matchRoomId, matchStartTime)</c> (and, on initial match
+        /// acquisition where <paramref name="confirmedMatchSwitch"/> is false, upgrades provisional
+        /// <c>(0, 0)</c> receipts from the active generation to the newly learned match identity).
         /// </summary>
-        public void RetainMatch(long matchRoomId, long matchStartTime)
+        public void RetainMatch(long matchRoomId, long matchStartTime, int newMatchGeneration = 0, bool confirmedMatchSwitch = true)
         {
-            if (_fifo.Count == 0) return;
-            int count = _fifo.Count;
-            _seenBattleKeys.Clear();
-            for (int i = 0; i < count; i++)
+            if (_entries.Count == 0) return;
+            for (int i = _entries.Count - 1; i >= 0; i--)
             {
-                var k = _fifo.Dequeue();
-                if (k.MatchRoomId == matchRoomId && k.MatchStartTime == matchStartTime)
+                var e = _entries[i];
+                if (e.MatchRoomId == matchRoomId && e.MatchStartTime == matchStartTime)
                 {
-                    if (_seenBattleKeys.Add(k))
-                    {
-                        _fifo.Enqueue(k);
-                    }
+                    _entries[i] = new BattleReceiptEntry(matchRoomId, matchStartTime, newMatchGeneration, e.BattleId);
+                }
+                else if (!confirmedMatchSwitch && e.IsProvisional && e.MatchGeneration == newMatchGeneration)
+                {
+                    _entries[i] = new BattleReceiptEntry(matchRoomId, matchStartTime, newMatchGeneration, e.BattleId);
+                }
+                else
+                {
+                    _entries.RemoveAt(i);
                 }
             }
         }
@@ -204,26 +191,48 @@ namespace MonsterPathPredictor.Core
         /// </summary>
         public bool TryRegisterFirstReceipt(long battleId)
         {
-            return TryRegisterFirstReceipt(0L, 0L, battleId);
+            return TryRegisterFirstReceipt(0L, 0L, 0, battleId);
         }
 
         /// <summary>
-        /// Returns <c>true</c> if <c>(matchRoomId, matchStartTime, battleId)</c> is newly observed
-        /// (first receipt) or unkeyed (<c>battleId &lt;= 0</c>); returns <c>false</c> for subsequent
-        /// phase/result updates of an already-bound battle in the same match.
-        /// Callers sharing this registry across threads MUST hold their publication lock.
+        /// Match-scoped overload without explicit generation (backward compatible).
         /// </summary>
         public bool TryRegisterFirstReceipt(long matchRoomId, long matchStartTime, long battleId)
         {
+            return TryRegisterFirstReceipt(matchRoomId, matchStartTime, 0, battleId);
+        }
+
+        /// <summary>
+        /// R10-M2: Generation- and match-scoped deduplication. If phase 1 failed match stamping
+        /// (<c>(0, 0)</c>) and phase 2 succeeds in the same <paramref name="matchGeneration"/>,
+        /// phase 2 deduplicates against phase 1 and upgrades the provisional entry to the concrete match stamp!
+        /// </summary>
+        public bool TryRegisterFirstReceipt(long matchRoomId, long matchStartTime, int matchGeneration, long battleId)
+        {
             if (battleId <= 0) return true;
-            var key = new BattleReceiptKey(matchRoomId, matchStartTime, battleId);
-            if (!_seenBattleKeys.Add(key)) return false;
-            _fifo.Enqueue(key);
-            while (_fifo.Count > MaxEntries)
+            bool incomingProvisional = matchRoomId == 0 && matchStartTime == 0;
+            for (int i = 0; i < _entries.Count; i++)
             {
-                var oldest = _fifo.Dequeue();
-                _seenBattleKeys.Remove(oldest);
+                var e = _entries[i];
+                if (e.BattleId != battleId) continue;
+                bool sameConcreteMatch = !incomingProvisional && !e.IsProvisional &&
+                                         e.MatchRoomId == matchRoomId && e.MatchStartTime == matchStartTime;
+                bool sameGenProvisional = (incomingProvisional || e.IsProvisional) &&
+                                          e.MatchGeneration == matchGeneration;
+                if (sameConcreteMatch || sameGenProvisional)
+                {
+                    if (e.IsProvisional && !incomingProvisional)
+                    {
+                        _entries[i] = new BattleReceiptEntry(matchRoomId, matchStartTime, matchGeneration, battleId);
+                    }
+                    return false;
+                }
             }
+            if (_entries.Count >= MaxEntries)
+            {
+                _entries.RemoveAt(0);
+            }
+            _entries.Add(new BattleReceiptEntry(matchRoomId, matchStartTime, matchGeneration, battleId));
             return true;
         }
     }

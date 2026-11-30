@@ -22,6 +22,24 @@ namespace MonsterPathPredictor.ReplayCertifier
             public int Incarnation;
             public int TurnSeq;
             public Dictionary<int, List<dynamic>> ByTile = new();
+            public List<int> OrderedTileIds = new();
+
+            public void AddTileEffects(int tileId, List<dynamic> attrs)
+            {
+                if (!ByTile.TryGetValue(tileId, out var list))
+                {
+                    ByTile[tileId] = list = new List<dynamic>();
+                    OrderedTileIds.Add(tileId);
+                }
+                list.AddRange(attrs);
+            }
+
+            public bool RemoveTile(int tileId)
+            {
+                if (!ByTile.Remove(tileId)) return false;
+                OrderedTileIds.Remove(tileId);
+                return true;
+            }
         }
 
         private sealed class UnitSim
@@ -262,7 +280,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 bool preserveSameLayoutHops = preserveDisplacementHops && !layoutChanged;
                 if (!preserveSameLayoutEffects) pendingMoveEffects.Clear();
                 var prevPlayerMeta = new Dictionary<long, (int HeroId, int Incarnation, List<(int From, int To)> Hops, int PreBack, int PreLanding)>();
-                var prevMonsterMeta = new Dictionary<long, (int HeroId, int Incarnation, bool WardenRevealed, BossTargetLockState BossLock, List<(int From, int To)> Hops, SkillMoveKind Kind, int Land, int PushDir, int PushFrom)>();
+                var prevMonsterMeta = new Dictionary<long, (int HeroId, int Incarnation, bool WardenRevealed, BossTargetLockState BossLock, List<(int From, int To)> Hops, SkillMoveKind Kind, int Land, int PushDir, int PushFrom, long SpawnHash, int SpawnNodeId, int SpawnBackNodeId, int SpawnHp, int SpawnMaxHp, int[] SpawnFrontNodeIds, int MonsterIndex, int UniqueNum)>();
                 foreach (var kv in players)
                 {
                     var hops = (!layoutChanged && preserveSameLayoutHops && kv.Value.PendingDisplacementHops.Count > 0)
@@ -282,7 +300,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                     int pushDir = !layoutChanged ? kv.Value.PendingSkillMovePushDirId : -1;
                     int pushFrom = !layoutChanged ? kv.Value.PendingSkillMovePushFromId : -1;
                     prevMonsterMeta[kv.Key] = (kv.Value.HeroId, kv.Value.Incarnation, kv.Value.WardenRevealed, kv.Value.BossLock,
-                        hops, kind, land, pushDir, pushFrom);
+                        hops, kind, land, pushDir, pushFrom,
+                        kv.Value.SpawnPayloadHash, kv.Value.SpawnNodeId, kv.Value.SpawnBackNodeId,
+                        kv.Value.SpawnHp, kv.Value.SpawnMaxHp, kv.Value.SpawnFrontNodeIds,
+                        kv.Value.MonsterIndex, kv.Value.UniqueNum);
                 }
                 players.Clear();
                 monsters.Clear();
@@ -327,10 +348,22 @@ namespace MonsterPathPredictor.ReplayCertifier
                             ValidateUnitPlacement(u, "SyncRoom.Monster");
                             if (sameInc)
                             {
-                                // R7-H4 + R8-H2 + R8-H4: Preserve Warden reveal, BossTargetLockState, and same-HeroId
-                                // displacement/skill tags strictly across the SAME incarnation (matching HeroId).
+                                // R7-H4 + R8-H2 + R8-H4 + R10-H1: Preserve Warden reveal, BossTargetLockState,
+                                // original spawn fingerprint/fields, and same-HeroId displacement/skill tags
+                                // strictly across the SAME incarnation (matching HeroId).
                                 if (mm.WardenRevealed) u.WardenRevealed = true;
                                 u.BossLock = mm.BossLock;
+                                if (mm.SpawnHash != 0)
+                                {
+                                    u.SpawnPayloadHash = mm.SpawnHash;
+                                    u.SpawnNodeId = mm.SpawnNodeId;
+                                    u.SpawnBackNodeId = mm.SpawnBackNodeId;
+                                    u.SpawnHp = mm.SpawnHp;
+                                    u.SpawnMaxHp = mm.SpawnMaxHp;
+                                    u.SpawnFrontNodeIds = mm.SpawnFrontNodeIds ?? Array.Empty<int>();
+                                    u.MonsterIndex = mm.MonsterIndex;
+                                    u.UniqueNum = mm.UniqueNum;
+                                }
                                 if (mm.Hops.Count > 0 && u.NodeId == mm.Hops[^1].To)
                                 {
                                     u.PendingDisplacementHops.AddRange(mm.Hops);
@@ -603,7 +636,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                                     if (!HasSelfMoveAwayFromTile(list[i], unit.Id, unit.NodeId))
                                         list.RemoveAt(i);
                                 }
-                                if (list.Count == 0) bundle.ByTile.Remove(unit.NodeId);
+                                if (list.Count == 0) bundle.RemoveTile(unit.NodeId);
                                 if (bundle.ByTile.Count == 0) pendingMoveEffects.Remove(unit.Id);
                             }
                             foreach (var pUnit in players.Values) ReconcileSnapshotTileEffects(pUnit);
@@ -865,9 +898,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             for (int i = 0; i < newTileEntries.Count; i++)
                             {
                                 var (triggerTile, tileList) = newTileEntries[i];
-                                if (!bundle.ByTile.TryGetValue(triggerTile, out var list))
-                                    bundle.ByTile[triggerTile] = list = new List<dynamic>();
-                                list.AddRange(tileList);
+                                bundle.AddTileEffects(triggerTile, tileList);
                             }
                         }
 

@@ -142,8 +142,12 @@ namespace MonsterPathPredictor.Config
                 string path = _cfg.Path;
                 if (string.IsNullOrEmpty(path)) return ConfigReloadStatus.Failed;
 
-                // R9-H9: Reconcile any leftover .mpp.tx crash journal before inspecting disk state.
-                TryReconcileCrashTransactionIfPresent(path);
+                // R9-H9 + R10-H7: Reconcile any leftover .mpp.tx crash journal before inspecting disk state;
+                // fail closed if an existing journal is unreadable or cannot be reconciled!
+                if (TryReconcileCrashTransactionIfPresent(path) == CrashTxReconcileStatus.Failed)
+                {
+                    return ConfigReloadStatus.Failed;
+                }
 
                 if (!File.Exists(path))
                 {
@@ -188,37 +192,45 @@ namespace MonsterPathPredictor.Config
                     return ConfigReloadStatus.Unchanged;
                 }
 
-                if (!TryDeserializeStrictJsonObject(
-                    diskText,
-                    out var diskMap,
-                    out bool hasVerKey,
-                    out bool verValidInt,
-                    out int verValue))
+                // R10-M6: Retry bounded stable read/reload pairs so a mid-save change between strict parse and
+                // _cfg.ReloadIfChanged() converges cleanly; NEVER advance revision or return Reloaded on mismatch!
+                for (int attempt = 0; attempt < 3; attempt++)
                 {
-                    return ConfigReloadStatus.Failed;
-                }
+                    if (attempt > 0)
+                    {
+                        if (!TryReadTextShared(path, out diskText)) return ConfigReloadStatus.Failed;
+                    }
 
-                bool sdkReloaded = _cfg.ReloadIfChanged();
-                long revAfter = _cfg.Revision;
-                if (sdkReloaded || revAfter != _lastSyncedSdkRev)
-                {
-                    _lastSyncedSdkRev = revAfter;
-                    _adapterRev++;
+                    if (!TryDeserializeStrictJsonObject(
+                        diskText,
+                        out var diskMap,
+                        out bool hasVerKey,
+                        out bool verValidInt,
+                        out int verValue))
+                    {
+                        return ConfigReloadStatus.Failed;
+                    }
+
+                    bool sdkReloaded = _cfg.ReloadIfChanged();
+                    long revAfter = _cfg.Revision;
                     if (BusinessMapsEqual(diskMap, _cfg.All))
                     {
+                        if (sdkReloaded || revAfter != _lastSyncedSdkRev)
+                        {
+                            _lastSyncedSdkRev = revAfter;
+                            _adapterRev++;
+                            RecordValidatedSnapshotLocked(diskText, diskMap, hasVerKey, verValidInt, verValue);
+                            return ConfigReloadStatus.Reloaded;
+                        }
+                        if (_lastValidatedText == null)
+                        {
+                            RecordValidatedSnapshotLocked(diskText, diskMap, hasVerKey, verValidInt, verValue);
+                            return ConfigReloadStatus.Unchanged;
+                        }
+                        // Disk comments/formatting changed while business map stayed identical to SDK:
                         RecordValidatedSnapshotLocked(diskText, diskMap, hasVerKey, verValidInt, verValue);
+                        return ConfigReloadStatus.Unchanged;
                     }
-                    else
-                    {
-                        ClearValidatedSnapshotLocked();
-                    }
-                    return ConfigReloadStatus.Reloaded;
-                }
-
-                if (_lastValidatedText == null && BusinessMapsEqual(diskMap, _cfg.All))
-                {
-                    RecordValidatedSnapshotLocked(diskText, diskMap, hasVerKey, verValidInt, verValue);
-                    return ConfigReloadStatus.Unchanged;
                 }
 
                 return ConfigReloadStatus.Failed;
@@ -257,7 +269,11 @@ namespace MonsterPathPredictor.Config
 
                     if (!File.Exists(path))
                     {
-                        TryReconcileCrashTransactionIfPresent(path);
+                        var preRec = TryReconcileCrashTransactionIfPresent(path);
+                        if (preRec == CrashTxReconcileStatus.Failed)
+                        {
+                            return false;
+                        }
                         if (!File.Exists(path))
                         {
                             if (_hasObservedFileOnDisk)
@@ -272,7 +288,8 @@ namespace MonsterPathPredictor.Config
                             }
                             using (createLock)
                             {
-                                TryReconcileCrashTransactionLocked(path);
+                                var lockedRec = TryReconcileCrashTransactionLocked(path);
+                                if (lockedRec == CrashTxReconcileStatus.Failed) return false;
                                 if (File.Exists(path))
                                 {
                                     _hasObservedFileOnDisk = true;
@@ -294,7 +311,13 @@ namespace MonsterPathPredictor.Config
                     }
                     using (replaceLock)
                     {
-                        if (TryReconcileCrashTransactionLocked(path))
+                        var recStatus = TryReconcileCrashTransactionLocked(path);
+                        if (recStatus == CrashTxReconcileStatus.Failed)
+                        {
+                            // R10-H7: Prior crash journal is unreadable/unresolved — fail retryably without overwriting!
+                            return false;
+                        }
+                        if (recStatus == CrashTxReconcileStatus.Recovered)
                         {
                             var st = ReloadIfChangedLocked();
                             if (st == ConfigReloadStatus.Failed) reloadFailed = true;
@@ -521,7 +544,6 @@ namespace MonsterPathPredictor.Config
                 byte[] bytes = Utf8NoBom.GetBytes(writtenJson);
                 string expectedOldHash = ComputeSha256Hex(_lastValidatedText);
                 string writtenHash = ComputeSha256Hex(writtenJson);
-                bool txJournalWritten = false;
                 bool txSettled = false;
 
                 try
@@ -534,34 +556,39 @@ namespace MonsterPathPredictor.Config
                         tmpFs.Flush(true);
                     }
 
-                    txJournalWritten = TryWriteCrashTxJournal(txPath, token, expectedOldHash, writtenHash);
+                    // R10-H7: Require a flushed crash journal BEFORE executing the destructive File.Replace!
+                    if (!TryWriteCrashTxJournal(txPath, token, "primary", expectedOldHash, writtenHash, string.Empty, string.Empty))
+                    {
+                        TryDeleteQuietly(tmpPath);
+                        return false;
+                    }
                     File.Replace(tmpPath, path, bakPath, ignoreMetadataErrors: true);
                 }
                 catch (FileNotFoundException)
                 {
                     TryRecoverAfterReplaceFailure(path, tmpPath, bakPath);
-                    if (txJournalWritten && File.Exists(path)) TryDeleteQuietly(txPath);
+                    if (File.Exists(path) && !File.Exists(bakPath)) TryDeleteQuietly(txPath);
                     reloadFailed = true;
                     return false;
                 }
                 catch (IOException)
                 {
                     TryRecoverAfterReplaceFailure(path, tmpPath, bakPath);
-                    if (txJournalWritten && File.Exists(path)) TryDeleteQuietly(txPath);
+                    if (File.Exists(path) && !File.Exists(bakPath)) TryDeleteQuietly(txPath);
                     reloadFailed = true;
                     return false;
                 }
                 catch (UnauthorizedAccessException)
                 {
                     TryRecoverAfterReplaceFailure(path, tmpPath, bakPath);
-                    if (txJournalWritten && File.Exists(path)) TryDeleteQuietly(txPath);
+                    if (File.Exists(path) && !File.Exists(bakPath)) TryDeleteQuietly(txPath);
                     reloadFailed = true;
                     return false;
                 }
                 catch
                 {
                     TryRecoverAfterReplaceFailure(path, tmpPath, bakPath);
-                    if (txJournalWritten && File.Exists(path)) TryDeleteQuietly(txPath);
+                    if (File.Exists(path) && !File.Exists(bakPath)) TryDeleteQuietly(txPath);
                     return false;
                 }
 
@@ -574,18 +601,20 @@ namespace MonsterPathPredictor.Config
                 if (bakReadOk && string.Equals(evictedText, _lastValidatedText, StringComparison.Ordinal))
                 {
                     TryDeleteQuietly(bakPath);
-                    if (txJournalWritten) TryDeleteQuietly(txPath);
+                    TryDeleteQuietly(txPath);
                     _mergeDefaultDocsOnNextSave = false;
                     SyncSdkAfterWriteLocked(writtenJson, writtenBusiness, out externalReloadedAfterSave);
                     return true;
                 }
 
-                // R8-H7 + R9-H9: Non-destructive rollback with explicit error-1177 recovery on EVERY phase
-                // so a rollback File.Replace failure can NEVER leave `config.json` missing or lose a concurrent edit!
+                // R8-H7 + R9-H9 + R10-H6: Non-destructive rollback recording each phase & backup hash in .mpp.tx
+                // so a crash at ANY point (including after phase 1 displaces E2 into .rb.bak) recovers the newest edit!
+                string evictedHash = bakReadOk ? ComputeSha256Hex(evictedText) : string.Empty;
                 string restoredText = evictedText;
                 bool restoredReadOk = bakReadOk;
                 if (File.Exists(bakPath))
                 {
+                    TryWriteCrashTxJournal(txPath, token, "rb1", expectedOldHash, writtenHash, evictedHash, string.Empty);
                     // Phase 1: restore E1 (`bakPath`) onto `path`, capturing current `path` in `rbPath`.
                     try
                     {
@@ -593,8 +622,7 @@ namespace MonsterPathPredictor.Config
                     }
                     catch
                     {
-                        // Phase 1 error-1177 recovery: if `path` is missing, restore without overwrite!
-                        // Prefer rbPath if it holds a newer external edit (!= writtenJson), else bakPath (E1), else rbPath.
+                        // Phase 1 error-1177 recovery: NEVER restore our failed writtenJson before an external edit!
                         bool rbIsNewerExternal =
                             TryReadTextShared(rbPath, out string rbSnap) &&
                             !string.Equals(rbSnap, writtenJson, StringComparison.Ordinal);
@@ -602,7 +630,7 @@ namespace MonsterPathPredictor.Config
                             path,
                             rbIsNewerExternal ? rbPath : bakPath,
                             rbIsNewerExternal ? bakPath : rbPath);
-                        if (txJournalWritten && File.Exists(path) && !File.Exists(bakPath) && !File.Exists(rbPath))
+                        if (File.Exists(path) && !File.Exists(bakPath) && !File.Exists(rbPath))
                             TryDeleteQuietly(txPath);
                         reloadFailed = true;
                         ClearValidatedSnapshotLocked();
@@ -618,6 +646,8 @@ namespace MonsterPathPredictor.Config
                     }
                     else if (File.Exists(rbPath))
                     {
+                        string rbHash = rbReadOk ? ComputeSha256Hex(displacedDuringRollback) : string.Empty;
+                        TryWriteCrashTxJournal(txPath, token, "rb2", expectedOldHash, writtenHash, evictedHash, rbHash);
                         // Phase 2: a newer external edit E2 arrived after primary replace! Restore E2 (`rbPath`)
                         // onto `path`, preserving whatever is displaced in `rb2Path` with its own 1177 recovery.
                         try
@@ -628,7 +658,8 @@ namespace MonsterPathPredictor.Config
                         {
                             bool rb2IsNewerExternal =
                                 TryReadTextShared(rb2Path, out string rb2Snap) &&
-                                !string.Equals(rb2Snap, evictedText, StringComparison.Ordinal);
+                                !string.Equals(rb2Snap, evictedText, StringComparison.Ordinal) &&
+                                !string.Equals(rb2Snap, writtenJson, StringComparison.Ordinal);
                             TryRestoreMissingPublicPath(
                                 path,
                                 rb2IsNewerExternal ? rb2Path : rbPath,
@@ -648,7 +679,7 @@ namespace MonsterPathPredictor.Config
                         }
                         else
                         {
-                            // A third concurrent edit intervened; leave rb2Path intact for recovery and fail closed.
+                            // A third concurrent edit intervened; leave rb2Path & journal intact for recovery and fail closed.
                             reloadFailed = true;
                             ClearValidatedSnapshotLocked();
                             return false;
@@ -664,7 +695,7 @@ namespace MonsterPathPredictor.Config
                     txSettled = File.Exists(path);
                 }
 
-                if (txJournalWritten && txSettled) TryDeleteQuietly(txPath);
+                if (txSettled) TryDeleteQuietly(txPath);
 
                 if (!restoredReadOk || !TryDeserializeStrictJsonObject(
                     restoredText,
@@ -735,11 +766,32 @@ namespace MonsterPathPredictor.Config
                 }
             }
 
-            private static bool TryWriteCrashTxJournal(string txPath, string token, string expectedOldHash, string writtenHash)
+            private enum CrashTxReconcileStatus
+            {
+                None = 0,
+                Recovered = 1,
+                Failed = 2
+            }
+
+            private static bool TryWriteCrashTxJournal(
+                string txPath,
+                string token,
+                string phase,
+                string expectedOldHash,
+                string writtenHash,
+                string evictedHash,
+                string rbDisplacedHash)
             {
                 try
                 {
-                    string payload = token + "\n" + expectedOldHash + "\n" + writtenHash + "\n";
+                    string payload =
+                        "v2\n" +
+                        (token ?? string.Empty) + "\n" +
+                        (phase ?? string.Empty) + "\n" +
+                        (expectedOldHash ?? string.Empty) + "\n" +
+                        (writtenHash ?? string.Empty) + "\n" +
+                        (evictedHash ?? string.Empty) + "\n" +
+                        (rbDisplacedHash ?? string.Empty) + "\n";
                     byte[] data = Utf8NoBom.GetBytes(payload);
                     using (var fs = new FileStream(txPath, FileMode.Create, FileAccess.Write, FileShare.None))
                     {
@@ -754,40 +806,62 @@ namespace MonsterPathPredictor.Config
                 }
             }
 
-            private static void TryReconcileCrashTransactionIfPresent(string path)
+            private static CrashTxReconcileStatus TryReconcileCrashTransactionIfPresent(string path)
             {
                 string txPath = path + ".mpp.tx";
-                if (!File.Exists(txPath)) return;
-                if (!TryAcquireCrossProcessConfigLock(path, out var lockScope)) return;
+                if (!File.Exists(txPath)) return CrashTxReconcileStatus.None;
+                if (!TryAcquireCrossProcessConfigLock(path, out var lockScope)) return CrashTxReconcileStatus.Failed;
                 using (lockScope)
                 {
-                    TryReconcileCrashTransactionLocked(path);
+                    return TryReconcileCrashTransactionLocked(path);
                 }
             }
 
+            private static bool TryReadHash(string filePath, out string hash)
+            {
+                hash = null;
+                if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return false;
+                if (!TryReadTextShared(filePath, out string txt)) return false;
+                hash = ComputeSha256Hex(txt);
+                return true;
+            }
+
             /// <summary>
-            /// Reconciles a leftover <c>.mpp.tx</c> crash journal from a previous interrupted save while holding
-            /// the cross-process config lock. Returns true if <paramref name="path"/> was restored/modified on disk.
+            /// R9-H9 + R10-H6 + R10-H7: Reconciles a leftover <c>.mpp.tx</c> crash journal from a previous interrupted save
+            /// while holding the cross-process config lock. Reconciles ALL rollback backups by content hash so a newest
+            /// external edit (E2 in <c>.rb.bak</c>, E3 in <c>.rb2.bak</c>, or E1 in <c>.bak</c>) is ALWAYS preferred over
+            /// the plugin's failed <c>writtenHash</c>, and fails closed if the journal is unreadable or cannot settle!
             /// </summary>
-            private static bool TryReconcileCrashTransactionLocked(string path)
+            private static CrashTxReconcileStatus TryReconcileCrashTransactionLocked(string path)
             {
                 string txPath = path + ".mpp.tx";
-                if (!File.Exists(txPath)) return false;
-                if (!TryReadTextShared(txPath, out string txContent)) return false;
+                if (!File.Exists(txPath)) return CrashTxReconcileStatus.None;
+                if (!TryReadTextShared(txPath, out string txContent)) return CrashTxReconcileStatus.Failed;
 
                 string[] lines = txContent.Replace("\r\n", "\n").Split('\n');
-                if (lines.Length < 3)
+                string token, expectedOldHash, writtenHash, evictedHash = string.Empty, rbDisplacedHash = string.Empty;
+                if (lines.Length >= 7 && string.Equals(lines[0].Trim(), "v2", StringComparison.Ordinal))
                 {
-                    TryDeleteQuietly(txPath);
-                    return false;
+                    token = lines[1].Trim();
+                    expectedOldHash = lines[3].Trim();
+                    writtenHash = lines[4].Trim();
+                    evictedHash = lines[5].Trim();
+                    rbDisplacedHash = lines[6].Trim();
                 }
-                string token = lines[0].Trim();
-                string expectedOldHash = lines[1].Trim();
-                string writtenHash = lines[2].Trim();
+                else if (lines.Length >= 3)
+                {
+                    token = lines[0].Trim();
+                    expectedOldHash = lines[1].Trim();
+                    writtenHash = lines[2].Trim();
+                }
+                else
+                {
+                    return CrashTxReconcileStatus.Failed;
+                }
+
                 if (string.IsNullOrEmpty(token) || token.IndexOfAny(new[] { '/', '\\', '.' }) >= 0)
                 {
-                    TryDeleteQuietly(txPath);
-                    return false;
+                    return CrashTxReconcileStatus.Failed;
                 }
 
                 string tmpPath = path + ".mpp." + token + ".tmp";
@@ -796,66 +870,113 @@ namespace MonsterPathPredictor.Config
                 string rb2Path = path + ".mpp." + token + ".rb2.bak";
                 bool modifiedPublic = false;
 
-                // Case 1: Crash left `config.json` missing (e.g. error-1177 window right before process death).
+                bool IsOwnFailedWrite(string h) => !string.IsNullOrEmpty(writtenHash) && string.Equals(h, writtenHash, StringComparison.Ordinal);
+                bool IsKnownPreConflict(string h) => !string.IsNullOrEmpty(expectedOldHash) && string.Equals(h, expectedOldHash, StringComparison.Ordinal);
+                bool IsKnownEvicted(string h) => !string.IsNullOrEmpty(evictedHash) && string.Equals(h, evictedHash, StringComparison.Ordinal);
+
+                // Case 1: Crash left `config.json` missing — pick the highest-priority external edit by content hash!
+                // Priority: (1) newest external edit in rb2/rb/bak (!= writtenHash && != evictedHash && != expectedOldHash),
+                // (2) external edit E1 in rb/bak/rb2 (!= writtenHash && != expectedOldHash),
+                // (3) expectedOldHash, (4) only as last resort, writtenHash/tmpPath!
                 if (!File.Exists(path))
                 {
-                    TryRestoreMissingPublicPath(path, rbPath, bakPath);
-                    if (!File.Exists(path)) TryRestoreMissingPublicPath(path, rb2Path, tmpPath);
-                    if (File.Exists(path))
+                    var candidates = new List<(string FilePath, int Priority, string Hash)>(4);
+                    string[] probeOrder = { rb2Path, rbPath, bakPath, tmpPath };
+                    for (int i = 0; i < probeOrder.Length; i++)
                     {
-                        modifiedPublic = true;
-                        TryDeleteQuietly(tmpPath);
-                        if (!File.Exists(bakPath) && !File.Exists(rbPath) && !File.Exists(rb2Path))
-                        {
-                            TryDeleteQuietly(txPath);
-                        }
+                        string cand = probeOrder[i];
+                        if (!TryReadHash(cand, out string h)) continue;
+                        int prio;
+                        if (!IsOwnFailedWrite(h) && !IsKnownEvicted(h) && !IsKnownPreConflict(h)) prio = 1;
+                        else if (!IsOwnFailedWrite(h) && !IsKnownPreConflict(h)) prio = 2;
+                        else if (!IsOwnFailedWrite(h)) prio = 3;
+                        else prio = 4;
+                        candidates.Add((cand, prio, h));
                     }
-                    return modifiedPublic;
+                    candidates.Sort((a, b) => a.Priority.CompareTo(b.Priority));
+                    for (int i = 0; i < candidates.Count && !File.Exists(path); i++)
+                    {
+                        TryRestoreMissingPublicPath(path, candidates[i].FilePath, null);
+                    }
+                    if (!File.Exists(path)) return CrashTxReconcileStatus.Failed;
+                    modifiedPublic = true;
                 }
 
-                // Case 2: Process crashed right after primary replace displaced an unexpected concurrent edit E1 into bakPath
-                // while `path` still contains our uncommitted `writtenHash`. Roll back E1 safely!
-                if (File.Exists(bakPath) &&
-                    TryReadTextShared(path, out string liveText) &&
-                    TryReadTextShared(bakPath, out string bakText))
+                // Case 2: Public `path` exists — reconcile ALL surviving backups (bak, rb, rb2) by content hash!
+                if (!TryReadHash(path, out string liveHash)) return CrashTxReconcileStatus.Failed;
+
+                // 2a: If our uncommitted writtenHash is still live at `path` while an external backup (!= expectedOldHash, != writtenHash)
+                // exists in rbPath or bakPath, restore that external edit atomically!
+                string preferredExternalBackup = null;
+                if (TryReadHash(rb2Path, out string rb2Hash) && !IsOwnFailedWrite(rb2Hash) && !IsKnownEvicted(rb2Hash) && !IsKnownPreConflict(rb2Hash))
+                    preferredExternalBackup = rb2Path;
+                else if (TryReadHash(rbPath, out string rbHash) && !IsOwnFailedWrite(rbHash) && !IsKnownPreConflict(rbHash))
+                    preferredExternalBackup = rbPath;
+                else if (TryReadHash(bakPath, out string bakHash) && !IsOwnFailedWrite(bakHash) && !IsKnownPreConflict(bakHash))
+                    preferredExternalBackup = bakPath;
+
+                bool liveShouldYieldToPreferred =
+                    preferredExternalBackup != null &&
+                    (IsOwnFailedWrite(liveHash) ||
+                     (string.Equals(preferredExternalBackup, rbPath, StringComparison.Ordinal) &&
+                      (IsKnownEvicted(liveHash) || IsKnownPreConflict(liveHash))) ||
+                     (string.Equals(preferredExternalBackup, rb2Path, StringComparison.Ordinal) &&
+                      (IsKnownEvicted(liveHash) || IsKnownPreConflict(liveHash) ||
+                       (!string.IsNullOrEmpty(rbDisplacedHash) && string.Equals(liveHash, rbDisplacedHash, StringComparison.Ordinal)))));
+
+                if (liveShouldYieldToPreferred)
                 {
-                    string liveHash = ComputeSha256Hex(liveText);
-                    string bakHash = ComputeSha256Hex(bakText);
-                    if (string.Equals(liveHash, writtenHash, StringComparison.Ordinal) &&
-                        !string.Equals(bakHash, expectedOldHash, StringComparison.Ordinal))
+                    string recBak = path + ".mpp." + token + ".rec.rb.bak";
+                    try
                     {
-                        string recRb = path + ".mpp." + token + ".rec.rb.bak";
-                        try
+                        File.Replace(preferredExternalBackup, path, recBak, ignoreMetadataErrors: true);
+                        if (TryReadHash(recBak, out string dispHash) &&
+                            (IsOwnFailedWrite(dispHash) || IsKnownEvicted(dispHash) || IsKnownPreConflict(dispHash)))
                         {
-                            File.Replace(bakPath, path, recRb, ignoreMetadataErrors: true);
-                            if (TryReadTextShared(recRb, out string disp) &&
-                                string.Equals(ComputeSha256Hex(disp), writtenHash, StringComparison.Ordinal))
-                            {
-                                TryDeleteQuietly(recRb);
-                            }
-                            modifiedPublic = true;
+                            TryDeleteQuietly(recBak);
                         }
-                        catch
-                        {
-                            TryRestoreMissingPublicPath(path, recRb, bakPath);
-                            return modifiedPublic;
-                        }
+                        modifiedPublic = true;
+                        if (!TryReadHash(path, out liveHash)) return CrashTxReconcileStatus.Failed;
                     }
-                    else if (string.Equals(bakHash, expectedOldHash, StringComparison.Ordinal))
+                    catch
                     {
-                        // Primary replace had succeeded cleanly before crash; safe to prune bakPath.
-                        TryDeleteQuietly(bakPath);
+                        TryRestoreMissingPublicPath(path, preferredExternalBackup, recBak);
+                        return CrashTxReconcileStatus.Failed;
                     }
-                    // Otherwise a newer external file now occupies `path` (liveHash != writtenHash):
-                    // preserve bakPath on disk as a recovery copy, and settle the old tx journal below.
+                }
+
+                // Prune backups known to be obsolete (matching writtenHash, expectedOldHash, or evictedHash superseded by liveHash)
+                // while retaining any unrecognized external backup copy!
+                void PruneIfObsolete(string bPath)
+                {
+                    if (!TryReadHash(bPath, out string bh)) return;
+                    if (IsOwnFailedWrite(bh) || IsKnownPreConflict(bh) || string.Equals(bh, liveHash, StringComparison.Ordinal))
+                    {
+                        TryDeleteQuietly(bPath);
+                    }
+                    else if (IsKnownEvicted(bh) && !IsOwnFailedWrite(liveHash) && !IsKnownPreConflict(liveHash))
+                    {
+                        // E2/newer edit is confirmed public at `path`; E1 in bakPath is now superseded.
+                        TryDeleteQuietly(bPath);
+                    }
                 }
 
                 TryDeleteQuietly(tmpPath);
-                if (File.Exists(path))
+                PruneIfObsolete(bakPath);
+                PruneIfObsolete(rbPath);
+                PruneIfObsolete(rb2Path);
+
+                // Retire journal ONLY when public `path` exists AND no unreconciled external rollback backup remains!
+                bool hasUnreconciledExternalRb =
+                    (TryReadHash(rbPath, out string remRb) && !IsOwnFailedWrite(remRb) && !string.Equals(remRb, liveHash, StringComparison.Ordinal)) ||
+                    (TryReadHash(rb2Path, out string remRb2) && !IsOwnFailedWrite(remRb2) && !string.Equals(remRb2, liveHash, StringComparison.Ordinal));
+                if (hasUnreconciledExternalRb)
                 {
-                    TryDeleteQuietly(txPath);
+                    return CrashTxReconcileStatus.Failed;
                 }
-                return modifiedPublic;
+
+                TryDeleteQuietly(txPath);
+                return modifiedPublic ? CrashTxReconcileStatus.Recovered : CrashTxReconcileStatus.None;
             }
 
             private static void TryRecoverAfterReplaceFailure(string path, string tmpPath, string bakPath)
@@ -1077,7 +1198,7 @@ namespace MonsterPathPredictor.Config
             if (ReferenceEquals(a, b)) return true;
             if (a == null || b == null) return false;
 
-            // Exact 64-bit integer comparisons (prevents double-cast collision on 2^53 vs 2^53+1).
+            // Exact 64-bit integer & decimal comparisons (prevents double-cast collision on 2^53 vs 2^53+1, R10-L1!).
             bool aIsInt = TryAsExactInt64(a, out long la);
             bool bIsInt = TryAsExactInt64(b, out long lb);
             if (aIsInt && bIsInt) return la == lb;
@@ -1085,12 +1206,16 @@ namespace MonsterPathPredictor.Config
             if (a is ulong ua2 && bIsInt) return lb >= 0 && ua2 == (ulong)lb;
             if (b is ulong ub2 && aIsInt) return la >= 0 && ub2 == (ulong)la;
 
+            if (a is decimal ma && b is decimal mb) return ma == mb;
+            if (a is decimal maInt && bIsInt) return maInt == (decimal)lb;
+            if (b is decimal mbInt && aIsInt) return mbInt == (decimal)la;
+            if (a is decimal maUlong && b is ulong ubDec) return maUlong == (decimal)ubDec;
+            if (b is decimal mbUlong && a is ulong uaDec) return mbUlong == (decimal)uaDec;
+
             if (aIsInt && TryAsFiniteFloating(b, out double fbFromInt))
                 return ExactInt64EqualsFiniteDouble(la, fbFromInt);
             if (bIsInt && TryAsFiniteFloating(a, out double faFromInt))
                 return ExactInt64EqualsFiniteDouble(lb, faFromInt);
-
-            if (a is decimal ma && b is decimal mb) return ma == mb;
 
             if (TryAsFiniteFloating(a, out double da) && TryAsFiniteFloating(b, out double db))
             {

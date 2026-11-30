@@ -238,7 +238,7 @@ namespace MonsterPathPredictor.Runtime
             _popup.StyleMutationRequested -= OnStyleMutationRequested;
             _popup.StyleResetRequested -= OnStyleResetRequested;
             _tracker.Stop();
-            ResetBattleState();
+            ResetBattleState(resetTracker: false);
             _popup.Dispose();
             _renderer.Dispose();
         }
@@ -1544,7 +1544,7 @@ namespace MonsterPathPredictor.Runtime
             _popup.Invalidate();
         }
 
-        private void ResetBattleState()
+        private void ResetBattleState(bool resetTracker = true)
         {
             ClearSelectionAndOverlay();
             _virtualSandbox.NotifyBoardLayoutChanged();
@@ -1570,7 +1570,10 @@ namespace MonsterPathPredictor.Runtime
             _awaitingPostLayoutUnitSync = false;
             _planCache.Clear();
             _activeBattleSceneHandle = -1;
-            _tracker.DisableCollectionAndReset();
+            if (resetTracker)
+            {
+                _tracker.DisableCollectionAndReset();
+            }
         }
     }
 }

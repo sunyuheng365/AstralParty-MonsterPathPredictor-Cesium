@@ -66,6 +66,7 @@ namespace MonsterPathPredictor.Runtime
             if (b.LayoutGeneration != curLayoutGen) return false;
             if (!IsMatchingEventStamp(b.MatchRoomId, b.MatchStartTime, b.MatchGeneration)) return false;
             if (!preValidatedBeforeMoverClosure && _incarnationGate.IsSupersededByClosure(b.MoverId, b.BundleSeq)) return false;
+            if (!preValidatedBeforeMoverClosure && _lastAcceptedActionStartSeq > 0 && b.BundleSeq < _lastAcceptedActionStartSeq) return false;
             if (_lastFullSnapshotResetSeq > 0 && b.BundleSeq <= _lastFullSnapshotResetSeq) return false;
             if (!preValidatedBeforeMoverClosure &&
                 b.MoverSpawnSequence > 0 &&
@@ -130,32 +131,65 @@ namespace MonsterPathPredictor.Runtime
                     continue;
                 }
                 long cutoffSeq = b.LastConfirmedUnappliedSeq > 0 ? b.LastConfirmedUnappliedSeq + 1 : b.BundleSeq;
-                foreach (var kv in b.RemainingByLandId)
+                // R10-H9: Iterate explicit packet insertion order (matching ReplayEvaluator!) rather than Dictionary order.
+                if (b.OrderedLandIds.Count > 0)
                 {
-                    // Consult ONLY the drain's pre-snapshotted consumed stamps (strictly <= seqWatermark)
-                    // so consumption stamps arriving AFTER detachment never cross this drain boundary!
-                    if (TryTakeSnapshottedConsumedStamp(b, kv.Key, flushOrderSeq, out var cStamp))
+                    for (int oi = 0; oi < b.OrderedLandIds.Count; oi++)
                     {
-                        if (IngestSkillMoveBundleAttrs(
-                            b, kv.Value, cutoffSeq, cStamp.OrderSeq, targetBatch,
-                            overrideDuringTransition: cStamp.DuringPendingTransition,
-                            overrideMapTransitionVersion: cStamp.MapTransitionVersion))
+                        int landKey = b.OrderedLandIds[oi];
+                        if (!b.RemainingByLandId.TryGetValue(landKey, out var attrs)) continue;
+                        // Consult ONLY the drain's pre-snapshotted consumed stamps (strictly <= seqWatermark)
+                        // so consumption stamps arriving AFTER detachment never cross this drain boundary!
+                        if (TryTakeSnapshottedConsumedStamp(b, landKey, flushOrderSeq, out var cStamp))
                         {
-                            anyIngested = true;
+                            if (IngestSkillMoveBundleAttrs(
+                                b, attrs, cutoffSeq, cStamp.OrderSeq, targetBatch,
+                                overrideDuringTransition: cStamp.DuringPendingTransition,
+                                overrideMapTransitionVersion: cStamp.MapTransitionVersion))
+                            {
+                                anyIngested = true;
+                            }
+                        }
+                        else
+                        {
+                            if (IngestSkillMoveBundleAttrs(
+                                b, attrs, cutoffSeq, flushOrderSeq, targetBatch,
+                                overrideDuringTransition: entry.DuringPendingTransition,
+                                overrideMapTransitionVersion: entry.MapTransitionVersion))
+                            {
+                                anyIngested = true;
+                            }
                         }
                     }
-                    else
+                }
+                else
+                {
+                    foreach (var kv in b.RemainingByLandId)
                     {
-                        if (IngestSkillMoveBundleAttrs(
-                            b, kv.Value, cutoffSeq, flushOrderSeq, targetBatch,
-                            overrideDuringTransition: entry.DuringPendingTransition,
-                            overrideMapTransitionVersion: entry.MapTransitionVersion))
+                        if (TryTakeSnapshottedConsumedStamp(b, kv.Key, flushOrderSeq, out var cStamp))
                         {
-                            anyIngested = true;
+                            if (IngestSkillMoveBundleAttrs(
+                                b, kv.Value, cutoffSeq, cStamp.OrderSeq, targetBatch,
+                                overrideDuringTransition: cStamp.DuringPendingTransition,
+                                overrideMapTransitionVersion: cStamp.MapTransitionVersion))
+                            {
+                                anyIngested = true;
+                            }
+                        }
+                        else
+                        {
+                            if (IngestSkillMoveBundleAttrs(
+                                b, kv.Value, cutoffSeq, flushOrderSeq, targetBatch,
+                                overrideDuringTransition: entry.DuringPendingTransition,
+                                overrideMapTransitionVersion: entry.MapTransitionVersion))
+                            {
+                                anyIngested = true;
+                            }
                         }
                     }
                 }
                 b.RemainingByLandId.Clear();
+                b.OrderedLandIds.Clear();
                 RemoveSkillMoveWatchForBundle(b);
             }
             return anyIngested;
@@ -231,12 +265,28 @@ namespace MonsterPathPredictor.Runtime
                         b.ObservedInstalledInClient = true;
                         MarkSkillMoveWatchInstalled(b);
                         List<int> triggeredKeys = null;
-                        foreach (int landKey in b.RemainingByLandId.Keys)
+                        if (b.OrderedLandIds.Count > 0)
                         {
-                            if (liveMsg.EffectData == null || !liveMsg.EffectData.ContainsKey(landKey))
+                            for (int oi = 0; oi < b.OrderedLandIds.Count; oi++)
                             {
-                                if (triggeredKeys == null) triggeredKeys = new List<int>(2);
-                                triggeredKeys.Add(landKey);
+                                int landKey = b.OrderedLandIds[oi];
+                                if (!b.RemainingByLandId.ContainsKey(landKey)) continue;
+                                if (liveMsg.EffectData == null || !liveMsg.EffectData.ContainsKey(landKey))
+                                {
+                                    if (triggeredKeys == null) triggeredKeys = new List<int>(2);
+                                    triggeredKeys.Add(landKey);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            foreach (int landKey in b.RemainingByLandId.Keys)
+                            {
+                                if (liveMsg.EffectData == null || !liveMsg.EffectData.ContainsKey(landKey))
+                                {
+                                    if (triggeredKeys == null) triggeredKeys = new List<int>(2);
+                                    triggeredKeys.Add(landKey);
+                                }
                             }
                         }
                         if (triggeredKeys != null)
@@ -266,19 +316,40 @@ namespace MonsterPathPredictor.Runtime
                         if (_skillMoveBundles.TryRemoveBundle(b.MoverId, out var removed))
                         {
                             long fallbackFlushSeq = ReserveNextEventSeq();
-                            foreach (var kv in removed.RemainingByLandId)
+                            if (removed.OrderedLandIds.Count > 0)
                             {
-                                bool hadStamp = TryTakeWatchConsumedStamp(removed, kv.Key, out var cStamp) && cStamp.OrderSeq > 0;
-                                long tileOrderSeq = hadStamp ? cStamp.OrderSeq : fallbackFlushSeq;
-                                if (IngestSkillMoveBundleAttrs(
-                                    removed, kv.Value, cutoffSeq, tileOrderSeq, _deferredBatchBuf,
-                                    overrideDuringTransition: hadStamp ? (bool?)cStamp.DuringPendingTransition : null,
-                                    overrideMapTransitionVersion: hadStamp ? cStamp.MapTransitionVersion : -1))
+                                for (int oi = 0; oi < removed.OrderedLandIds.Count; oi++)
                                 {
-                                    anyIngested = true;
+                                    int landKey = removed.OrderedLandIds[oi];
+                                    if (!removed.RemainingByLandId.TryGetValue(landKey, out var attrs)) continue;
+                                    bool hadStamp = TryTakeWatchConsumedStamp(removed, landKey, out var cStamp) && cStamp.OrderSeq > 0;
+                                    long tileOrderSeq = hadStamp ? cStamp.OrderSeq : fallbackFlushSeq;
+                                    if (IngestSkillMoveBundleAttrs(
+                                        removed, attrs, cutoffSeq, tileOrderSeq, _deferredBatchBuf,
+                                        overrideDuringTransition: hadStamp ? (bool?)cStamp.DuringPendingTransition : null,
+                                        overrideMapTransitionVersion: hadStamp ? cStamp.MapTransitionVersion : -1))
+                                    {
+                                        anyIngested = true;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                foreach (var kv in removed.RemainingByLandId)
+                                {
+                                    bool hadStamp = TryTakeWatchConsumedStamp(removed, kv.Key, out var cStamp) && cStamp.OrderSeq > 0;
+                                    long tileOrderSeq = hadStamp ? cStamp.OrderSeq : fallbackFlushSeq;
+                                    if (IngestSkillMoveBundleAttrs(
+                                        removed, kv.Value, cutoffSeq, tileOrderSeq, _deferredBatchBuf,
+                                        overrideDuringTransition: hadStamp ? (bool?)cStamp.DuringPendingTransition : null,
+                                        overrideMapTransitionVersion: hadStamp ? cStamp.MapTransitionVersion : -1))
+                                    {
+                                        anyIngested = true;
+                                    }
                                 }
                             }
                             removed.RemainingByLandId.Clear();
+                            removed.OrderedLandIds.Clear();
                             RemoveSkillMoveWatchForBundle(removed);
                         }
                     }
@@ -307,19 +378,40 @@ namespace MonsterPathPredictor.Runtime
                         _skillMoveBundles.TryRemoveBundle(b.MoverId, out var flushed))
                     {
                         long fallbackFlushSeq = ReserveNextEventSeq();
-                        foreach (var kv in flushed.RemainingByLandId)
+                        if (flushed.OrderedLandIds.Count > 0)
                         {
-                            bool hadStamp = TryTakeWatchConsumedStamp(flushed, kv.Key, out var cStamp) && cStamp.OrderSeq > 0;
-                            long tileOrderSeq = hadStamp ? cStamp.OrderSeq : fallbackFlushSeq;
-                            if (IngestSkillMoveBundleAttrs(
-                                flushed, kv.Value, flushed.BundleSeq, tileOrderSeq, _deferredBatchBuf,
-                                overrideDuringTransition: hadStamp ? (bool?)cStamp.DuringPendingTransition : null,
-                                overrideMapTransitionVersion: hadStamp ? cStamp.MapTransitionVersion : -1))
+                            for (int oi = 0; oi < flushed.OrderedLandIds.Count; oi++)
                             {
-                                anyIngested = true;
+                                int landKey = flushed.OrderedLandIds[oi];
+                                if (!flushed.RemainingByLandId.TryGetValue(landKey, out var attrs)) continue;
+                                bool hadStamp = TryTakeWatchConsumedStamp(flushed, landKey, out var cStamp) && cStamp.OrderSeq > 0;
+                                long tileOrderSeq = hadStamp ? cStamp.OrderSeq : fallbackFlushSeq;
+                                if (IngestSkillMoveBundleAttrs(
+                                    flushed, attrs, flushed.BundleSeq, tileOrderSeq, _deferredBatchBuf,
+                                    overrideDuringTransition: hadStamp ? (bool?)cStamp.DuringPendingTransition : null,
+                                    overrideMapTransitionVersion: hadStamp ? cStamp.MapTransitionVersion : -1))
+                                {
+                                    anyIngested = true;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            foreach (var kv in flushed.RemainingByLandId)
+                            {
+                                bool hadStamp = TryTakeWatchConsumedStamp(flushed, kv.Key, out var cStamp) && cStamp.OrderSeq > 0;
+                                long tileOrderSeq = hadStamp ? cStamp.OrderSeq : fallbackFlushSeq;
+                                if (IngestSkillMoveBundleAttrs(
+                                    flushed, kv.Value, flushed.BundleSeq, tileOrderSeq, _deferredBatchBuf,
+                                    overrideDuringTransition: hadStamp ? (bool?)cStamp.DuringPendingTransition : null,
+                                    overrideMapTransitionVersion: hadStamp ? cStamp.MapTransitionVersion : -1))
+                                {
+                                    anyIngested = true;
+                                }
                             }
                         }
                         flushed.RemainingByLandId.Clear();
+                        flushed.OrderedLandIds.Clear();
                         RemoveSkillMoveWatchForBundle(flushed);
                     }
                 }

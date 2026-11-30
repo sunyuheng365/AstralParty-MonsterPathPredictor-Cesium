@@ -50,15 +50,15 @@ namespace MonsterPathPredictor.Runtime
 
         public void MarkMapLayoutCaptured(LandManager manager, int capturedTransitionVersion = -1, bool boardReplaced = false)
         {
-            _lastCapturedLandManager = manager;
-            _lastCapturedNodeDict = manager != null ? manager.NodeDict : null;
-            // Only acknowledge a pending 1086 transition on POSITIVE replacement evidence (initial capture,
-            // topology change, or replaced LandManager/NodeDict instance) — never clearing held post-1086
-            // events onto the still-live old board!
-            if (boardReplaced)
+            int liveMapIdx = boardReplaced ? TryReadCurrentMapIndex() : -1;
+            lock (_eventOrderLock)
             {
-                int liveMapIdx = TryReadCurrentMapIndex();
-                lock (_eventOrderLock)
+                _lastCapturedLandManager = manager;
+                _lastCapturedNodeDict = manager != null ? manager.NodeDict : null;
+                // Only acknowledge a pending 1086 transition on POSITIVE replacement evidence (initial capture,
+                // topology change, or replaced LandManager/NodeDict instance) — never clearing held post-1086
+                // events onto the still-live old board!
+                if (boardReplaced)
                 {
                     int currentVer = Volatile.Read(ref _mapIndexTransitionVersion);
                     int ackVer = capturedTransitionVersion >= 0 ? capturedTransitionVersion : currentVer;

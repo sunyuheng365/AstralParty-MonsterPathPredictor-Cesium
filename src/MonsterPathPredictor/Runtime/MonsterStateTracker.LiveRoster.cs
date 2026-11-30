@@ -361,11 +361,6 @@ namespace MonsterPathPredictor.Runtime
             return _currentLayoutLandById.TryGetValue(id, out var expected) && ReferenceEquals(expected, land);
         }
 
-        private bool HasQueuedPresenceEvents()
-        {
-            lock (_eventOrderLock) return _presenceEventQueue.Count > 0;
-        }
-
         private bool HasQueuedRouteMutationEvents(bool rosterUnavailable)
         {
             lock (_eventOrderLock)
@@ -791,22 +786,6 @@ namespace MonsterPathPredictor.Runtime
             return (cur != null && cur.player != null) ? cur.player.Id : 0;
         }
 
-        private static long TryReadCurrentActorId()
-        {
-            try
-            {
-                return TryReadCurrentActorIdCore();
-            }
-            catch { return 0; }
-        }
-
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        private static long TryReadCurrentActorIdCore()
-        {
-            if (!Tools.SimpleSingletonProvider<GameLogicManager>.hasInstance) return 0;
-            return TryReadRawCurPlayerId(Tools.SimpleSingletonProvider<GameLogicManager>.inst.battle);
-        }
-
         private static bool _roundMemberResolved;
         private static MemberInfo _roundMember;
 
@@ -870,17 +849,6 @@ namespace MonsterPathPredictor.Runtime
             return idx >= 0 ? idx : -1;
         }
 
-        private static bool TryIsUnitThief(long unitId)
-        {
-            if (unitId == 0) return false;
-            try
-            {
-                var pd = Players.Get(unitId);
-                return pd != null && IsThiefMonster(pd);
-            }
-            catch { return false; }
-        }
-
         private static bool TryIsUnitHero(long unitId)
         {
             if (unitId == 0) return false;
@@ -939,53 +907,6 @@ namespace MonsterPathPredictor.Runtime
                 dest.Clear();
                 return false;
             }
-        }
-
-        private IReadOnlyList<LiveBuffEntry> TryReadLiveBuffContainerBossMarkEntries(long unitId)
-        {
-            if (unitId == 0) return null;
-            // Direct live BuffContainer._buffDict read only (skip outgoing Hero while awaiting 1003 replacement!).
-            // Preserve concrete UIDs for Problem Student (2101001) and Mandarin Duck (10470101) so partial
-            // ledgers can reconcile removals at exact combat EventSeq while keeping other stacks intact!
-            if (_reconnectReconciler.IsAwaitingReplacement(unitId)) return null;
-            try
-            {
-                var pd = Players.Get(unitId);
-                var bc = pd != null ? pd.buffContainer : null;
-                if (bc == null || BuffContainerDictField == null) return null;
-                object rawDict = BuffContainerDictField.GetValue(bc);
-                List<LiveBuffEntry> entries = null;
-                if (rawDict is Dictionary<long, Buff> typedDict)
-                {
-                    foreach (var kv in typedDict)
-                    {
-                        var b = kv.Value;
-                        if (b == null) continue;
-                        int bid = b.BuffId;
-                        if (bid != 2101001 && bid != 10470101) continue;
-                        long uid = b.UniqueId != 0 ? b.UniqueId : kv.Key;
-                        if (entries == null) entries = new List<LiveBuffEntry>(2);
-                        entries.Add(new LiveBuffEntry(uid, bid, b.Progress, b.Source != null ? b.Source.Id : 0, hasExplicitKey: true));
-                    }
-                    return entries != null ? (IReadOnlyList<LiveBuffEntry>)entries : Array.Empty<LiveBuffEntry>();
-                }
-                if (rawDict is System.Collections.IDictionary dict)
-                {
-                    foreach (System.Collections.DictionaryEntry de in dict)
-                    {
-                        if (!(de.Value is Buff b)) continue;
-                        int bid = b.BuffId;
-                        if (bid != 2101001 && bid != 10470101) continue;
-                        bool hasExplicitKey = b.UniqueId != 0 || de.Key is long;
-                        long uid = b.UniqueId != 0 ? b.UniqueId : (de.Key is long lk ? lk : 0L);
-                        if (entries == null) entries = new List<LiveBuffEntry>(2);
-                        entries.Add(new LiveBuffEntry(uid, bid, b.Progress, b.Source != null ? b.Source.Id : 0, hasExplicitKey: hasExplicitKey));
-                    }
-                    return entries != null ? (IReadOnlyList<LiveBuffEntry>)entries : Array.Empty<LiveBuffEntry>();
-                }
-            }
-            catch { }
-            return null;
         }
 
         private void ResolveUnitBossMarksAtDrain(

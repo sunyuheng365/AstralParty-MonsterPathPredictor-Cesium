@@ -341,6 +341,7 @@ namespace MonsterPathPredictor.Runtime
             public IReadOnlyList<LiveBuffEntry> AttackerLiveBossMarkEntries;
             public IReadOnlyList<LiveBuffEntry> DefenderLiveBossMarkEntries;
             public long ActiveActorAtEvent;
+            public long ActionStartSeqAtEvent;
             public long PublishedActorAtEvent;
             public int PublishedTurnSequenceAtEvent;
             public int PublishedRoundAtEvent;
@@ -360,6 +361,7 @@ namespace MonsterPathPredictor.Runtime
             public long VictimId;
             public int LandId;
             public long ActiveActorAtEvent;
+            public long ActionStartSeqAtEvent;
             public long PublishedActorAtEvent;
             public int PublishedTurnSequenceAtEvent;
             public int PublishedRoundAtEvent;
@@ -389,13 +391,15 @@ namespace MonsterPathPredictor.Runtime
                 0L, 0L, 0, 0L, -1,
                 new Dictionary<long, int>(0),
                 new Dictionary<long, IReadOnlyList<LiveBuffEntry>>(0),
-                new HashSet<long>());
+                new HashSet<long>(),
+                0L);
 
             public readonly long MatchRoomId;
             public readonly long MatchStartTime;
             public readonly int LayoutGeneration;
             public readonly long ActiveActorId;
             public readonly int CurrentRound;
+            public readonly long SnapshotEventSeq;
             public readonly Dictionary<long, int> UnitLandIds;
             public readonly Dictionary<long, IReadOnlyList<LiveBuffEntry>> UnitBossMarks;
             public readonly HashSet<long> HeroUnitIds;
@@ -408,13 +412,15 @@ namespace MonsterPathPredictor.Runtime
                 int currentRound,
                 Dictionary<long, int> unitLandIds,
                 Dictionary<long, IReadOnlyList<LiveBuffEntry>> unitBossMarks,
-                HashSet<long> heroUnitIds)
+                HashSet<long> heroUnitIds,
+                long snapshotEventSeq = 0L)
             {
                 MatchRoomId = matchRoomId;
                 MatchStartTime = matchStartTime;
                 LayoutGeneration = layoutGeneration;
                 ActiveActorId = activeActorId;
                 CurrentRound = currentRound;
+                SnapshotEventSeq = snapshotEventSeq;
                 UnitLandIds = unitLandIds;
                 UnitBossMarks = unitBossMarks;
                 HeroUnitIds = heroUnitIds;
@@ -624,7 +630,25 @@ namespace MonsterPathPredictor.Runtime
         private readonly HashSet<long> _snapRecordedMonsterIdsBuf = new HashSet<long>();
         private readonly List<LiveMonsterInfo> _snapLogicalMonstersBuf = new List<LiveMonsterInfo>(16);
         private CombatCaptureContext _combatCaptureContext = CombatCaptureContext.Empty;
-        private volatile bool _presenceOverflowRequiresSnapshot;
+        // R10-H5: Monotonic highest discarded presence sequence (cleared ONLY by an authoritative snapshot strictly > discardSeq).
+        private long _presenceOverflowDiscardSeq;
+        private readonly Dictionary<(long RoomId, long StartTime), long> _presenceOverflowDiscardSeqByMatch =
+            new Dictionary<(long, long), long>(4);
+        private bool HasUncoveredPresenceOverflow => Volatile.Read(ref _presenceOverflowDiscardSeq) > 0;
+        // R10-H2: Sequenced action-start retirement cutoffs for deferred 1096 bundles.
+        private long _lastAcceptedActionStartSeq;
+        private readonly List<long> _acceptedActionStartSeqsThisDrain = new List<long>(4);
+        // R10-H3: Latest queued 1026/1015/1117 metadata tracked under _eventOrderLock for combat receipt binding.
+        private long _latestQueuedActionStartActorId;
+        private long _latestQueuedActionStartSeq;
+        private long _latestQueuedActionStartRoomId;
+        private long _latestQueuedActionStartTime;
+        private int _latestQueuedActionStartGen;
+        private int _latestQueuedRound = -1;
+        private long _latestQueuedRoundSeq;
+        private long _latestQueuedRoundRoomId;
+        private long _latestQueuedRoundTime;
+        private int _latestQueuedRoundGen;
         private readonly List<long> _replacedUnitIdsBuf = new List<long>(16);
         private readonly List<long> _spawnReplacedUnitIdsBuf = new List<long>(8);
         private readonly HashSet<long> _pendingReplacedUnitIdsForSnapshot = new HashSet<long>();
@@ -801,8 +825,24 @@ namespace MonsterPathPredictor.Runtime
         private int _matchGeneration;
         private int _collectionEpoch;
         private int _matchHandoffEpoch;
+        private long _latestQueuedMovementSeq;
+        private int _mainThreadId;
+        internal System.Action _testHookAfterMapChangeEpochCapture;
         private bool _hooked;
         private volatile bool _acceptEvents;
+
+        private bool IsMainThreadOrUnbound()
+        {
+            int mainId = Volatile.Read(ref _mainThreadId);
+            return mainId == 0 || Environment.CurrentManagedThreadId == mainId;
+        }
+
+        private void RecordMainThread()
+        {
+            int cur = Environment.CurrentManagedThreadId;
+            if (Volatile.Read(ref _mainThreadId) != cur)
+                Volatile.Write(ref _mainThreadId, cur);
+        }
 
         private bool CanPublishLocked(int entryCollectionEpoch)
         {
@@ -1058,7 +1098,23 @@ namespace MonsterPathPredictor.Runtime
                 _protocolTurnQueue.Clear();
                 _presenceEventQueue.Clear();
                 _presenceCompactionThreshold = MaxQueuedEvents;
-                _presenceOverflowRequiresSnapshot = false;
+                Volatile.Write(ref _presenceOverflowDiscardSeq, 0L);
+                _presenceOverflowDiscardSeqByMatch.Clear();
+                _latestQueuedActionStartActorId = 0;
+                _latestQueuedActionStartSeq = 0;
+                _latestQueuedActionStartRoomId = 0;
+                _latestQueuedActionStartTime = 0;
+                _latestQueuedActionStartGen = 0;
+                _latestQueuedRound = -1;
+                _latestQueuedRoundSeq = 0;
+                _latestQueuedRoundRoomId = 0;
+                _latestQueuedRoundTime = 0;
+                _latestQueuedRoundGen = 0;
+                Volatile.Write(ref _latestQueuedMovementSeq, 0L);
+                _lastCapturedLandManager = null;
+                _lastCapturedNodeDict = null;
+                Volatile.Write(ref _matchRoomId, 0L);
+                Volatile.Write(ref _matchStartTime, 0L);
                 _relocationQueue.Clear();
                 _liveAttrQueue.Clear();
                 _moveWalkQueue.Clear();
@@ -1067,6 +1123,8 @@ namespace MonsterPathPredictor.Runtime
                 _thiefStealQueue.Clear();
                 _battleRegistry.Reset();
             }
+            _lastAcceptedActionStartSeq = 0;
+            _acceptedActionStartSeqsThisDrain.Clear();
             _freshSpawnVisibilityExemptIds.Clear();
             _quarantinedHeroIds.Clear();
             _quarantinedMonsterIds.Clear();

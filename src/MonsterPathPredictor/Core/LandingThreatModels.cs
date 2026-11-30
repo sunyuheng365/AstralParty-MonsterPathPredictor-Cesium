@@ -69,6 +69,9 @@ namespace MonsterPathPredictor.Core
         /// that teammate first and then attacks the local player in the same stop unless killed by counterattack.
         /// </summary>
         public bool HasEarlierStackedDefender { get; }
+        public double MinAttackProbabilityAcrossReachableStates { get; }
+        public bool HasEarlierCombatReduction { get; }
+        public string ReductionConditionTeammatesLabel { get; }
         public MonsterDiceMode DiceMode { get; }
         public long NetMoveModifier { get; }
         public IReadOnlyList<LandingThreatDistanceBreakdown> DistanceBreakdowns { get; }
@@ -87,7 +90,10 @@ namespace MonsterPathPredictor.Core
             bool hasEarlierStackedDefender,
             MonsterDiceMode diceMode,
             long netMoveModifier,
-            IReadOnlyList<LandingThreatDistanceBreakdown> distanceBreakdowns)
+            IReadOnlyList<LandingThreatDistanceBreakdown> distanceBreakdowns,
+            double minAttackProbabilityAcrossReachableStates = -1.0,
+            bool hasEarlierCombatReduction = false,
+            string reductionConditionTeammatesLabel = null)
         {
             MonsterId = monsterId;
             MonsterName = monsterName ?? string.Empty;
@@ -98,8 +104,13 @@ namespace MonsterPathPredictor.Core
             AttackProbability = attackProbability;
             LogAttackProbability = logAttackProbability;
             HasPositiveSupport = hasPositiveSupport;
-            IsExactCertain = isExactCertain;
+            IsExactCertain = isExactCertain && !hasEarlierCombatReduction;
             HasEarlierStackedDefender = hasEarlierStackedDefender;
+            HasEarlierCombatReduction = hasEarlierCombatReduction;
+            MinAttackProbabilityAcrossReachableStates = minAttackProbabilityAcrossReachableStates >= 0.0
+                ? minAttackProbabilityAcrossReachableStates
+                : attackProbability;
+            ReductionConditionTeammatesLabel = reductionConditionTeammatesLabel ?? string.Empty;
             DiceMode = diceMode;
             NetMoveModifier = netMoveModifier;
 
@@ -117,8 +128,9 @@ namespace MonsterPathPredictor.Core
     }
 
     /// <summary>
-    /// Immutable conditional follow-up threat that activates if an earlier-acting monster knocks out
-    /// a teammate who would otherwise absorb or divert a later-acting monster.
+    /// Immutable conditional follow-up threat that activates or increases if an earlier-acting monster
+    /// knocks out a reachable subset of teammates who would otherwise absorb or divert a later monster.
+    /// Preserves full multi-distance breakdowns and stacked-defender survival conditions (D2-M3).
     /// </summary>
     public sealed class LandingConditionalThreatEntry
     {
@@ -127,9 +139,12 @@ namespace MonsterPathPredictor.Core
         public int ActionOrderRank { get; }
         public int DistanceSteps { get; }
         public double AttackProbability { get; }
+        public double LogAttackProbability { get; }
         public bool HasPositiveSupport { get; }
         public bool IsExactCertain { get; }
+        public bool HasEarlierStackedDefender { get; }
         public string BlockingTeammatesLabel { get; }
+        public IReadOnlyList<LandingThreatDistanceBreakdown> DistanceBreakdowns { get; }
 
         public LandingConditionalThreatEntry(
             long monsterId,
@@ -139,16 +154,34 @@ namespace MonsterPathPredictor.Core
             double attackProbability,
             bool hasPositiveSupport,
             bool isExactCertain,
-            string blockingTeammatesLabel)
+            string blockingTeammatesLabel,
+            double logAttackProbability = double.NegativeInfinity,
+            bool hasEarlierStackedDefender = false,
+            IReadOnlyList<LandingThreatDistanceBreakdown> distanceBreakdowns = null)
         {
             MonsterId = monsterId;
             MonsterName = monsterName ?? string.Empty;
             ActionOrderRank = actionOrderRank;
             DistanceSteps = distanceSteps;
             AttackProbability = attackProbability;
+            LogAttackProbability = (!double.IsNegativeInfinity(logAttackProbability) || !hasPositiveSupport)
+                ? logAttackProbability
+                : (attackProbability > 0.0 ? Math.Log(attackProbability) : double.NegativeInfinity);
             HasPositiveSupport = hasPositiveSupport;
             IsExactCertain = isExactCertain;
+            HasEarlierStackedDefender = hasEarlierStackedDefender;
             BlockingTeammatesLabel = blockingTeammatesLabel ?? string.Empty;
+
+            if (distanceBreakdowns == null || distanceBreakdowns.Count == 0)
+            {
+                DistanceBreakdowns = Array.Empty<LandingThreatDistanceBreakdown>();
+            }
+            else
+            {
+                var copy = new LandingThreatDistanceBreakdown[distanceBreakdowns.Count];
+                for (int i = 0; i < distanceBreakdowns.Count; i++) copy[i] = distanceBreakdowns[i];
+                DistanceBreakdowns = new ReadOnlyCollection<LandingThreatDistanceBreakdown>(copy);
+            }
         }
     }
 
@@ -164,11 +197,14 @@ namespace MonsterPathPredictor.Core
         public bool HasAnyPositiveSupport { get; }
         public bool IsAnyAttackExactCertain { get; }
         public bool HasEarlierStackedDefender { get; }
+        public bool HasEarlierCombatReduction { get; }
         public bool HasConditionalTeammateKoRisk => ConditionalThreats.Count > 0;
         public bool HasUnresolvedThreats { get; }
         public bool IsConditionalOnCurrentStatus { get; }
         public string QualificationNote { get; }
         public string FormattedCardText { get; }
+        /// <summary>Cached unlimited-entry card text reused by the overlay renderer without reformatting per frame (Structural Opt #3).</summary>
+        public string FullCardText { get; }
 
         public bool IsSafe => !HasAnyPositiveSupport && !HasConditionalTeammateKoRisk && !HasUnresolvedThreats;
 
@@ -209,7 +245,9 @@ namespace MonsterPathPredictor.Core
             bool hasUnresolvedThreats,
             bool isConditionalOnCurrentStatus,
             string qualificationNote,
-            string formattedCardText)
+            string formattedCardText,
+            bool hasEarlierCombatReduction = false,
+            string fullCardText = null)
         {
             CandidateLandId = candidateLandId;
 
@@ -239,10 +277,12 @@ namespace MonsterPathPredictor.Core
             HasAnyPositiveSupport = hasAnyPositiveSupport;
             IsAnyAttackExactCertain = isAnyAttackExactCertain;
             HasEarlierStackedDefender = hasEarlierStackedDefender;
+            HasEarlierCombatReduction = hasEarlierCombatReduction;
             HasUnresolvedThreats = hasUnresolvedThreats;
             IsConditionalOnCurrentStatus = isConditionalOnCurrentStatus;
             QualificationNote = qualificationNote ?? string.Empty;
             FormattedCardText = formattedCardText ?? string.Empty;
+            FullCardText = fullCardText ?? FormattedCardText;
         }
     }
 
@@ -352,14 +392,15 @@ namespace MonsterPathPredictor.Core
                 monsters, players, localPlayerId, candidateLandIds, layoutGen, maxDisplayEntries, threatRosterIncomplete);
             if (ReferenceEquals(_lastBoard, board) && string.Equals(_lastSignature, sig, StringComparison.Ordinal))
             {
-                // Semantic revision bumped for an irrelevant change (e.g. HP 9->8); adopt new revision without replanning!
+                // Complete candidate copy BEFORE mutating any cache field so an exception never publishes a partial key (D2-L1).
+                var adoptedCandidates = CopyCandidates(candidateLandIds);
                 _hasSemanticKey = true;
                 _lastSemanticRevision = semanticRevision;
                 _lastLocalPlayerId = localPlayerId;
                 _lastLayoutGen = layoutGen;
                 _lastMaxDisplayEntries = maxDisplayEntries;
                 _lastThreatRosterIncomplete = threatRosterIncomplete;
-                _lastCandidates = CopyCandidates(candidateLandIds);
+                _lastCandidates = adoptedCandidates;
                 return _cachedResults;
             }
 

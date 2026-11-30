@@ -105,27 +105,17 @@ namespace MonsterPathPredictor.Runtime
                     }
                     catch { }
                 }
-                if (_pendingEventNotSelectUnits.Contains(p.Id) && _eventNotSelectByUnit.TryGetValue(p.Id, out bool pendingEvNs))
+                // D2-H7: Once an ordered protocol 1040 NotSelect update is observed for this unit incarnation,
+                // keep the newest protocol value authoritative until reconnect / full snapshot reset / retirement
+                // so ABA presentation lag (false -> true -> false) can never re-introduce stale combat immunity!
+                if (_eventNotSelectByUnit.TryGetValue(p.Id, out bool evNs))
                 {
-                    if (liveNotSelectReadOk && liveNotSelect == pendingEvNs)
-                    {
-                        _pendingEventNotSelectUnits.Remove(p.Id);
-                        rawNotSelect = liveNotSelect;
-                    }
-                    else
-                    {
-                        rawNotSelect = pendingEvNs;
-                    }
+                    rawNotSelect = evNs;
                     rawNotSelectReadOk = true;
                 }
                 else if (liveNotSelectReadOk)
                 {
                     rawNotSelect = liveNotSelect;
-                    rawNotSelectReadOk = true;
-                }
-                else if (_eventNotSelectByUnit.TryGetValue(p.Id, out bool evNs))
-                {
-                    rawNotSelect = evNs;
                     rawNotSelectReadOk = true;
                 }
                 // Only fall back to frozen Hero.NotSelect when NOT awaiting replacement, with no prior cache, on a fresh snapshot!
@@ -462,20 +452,12 @@ namespace MonsterPathPredictor.Runtime
 
         private int? TryReadCrimeNumLiveFirst(BattlePlayerData pd, long unitId, ConfirmedHeroCache cache, bool awaitingHeroReplacement = false)
         {
+            // D2-H7: Keep ordered 1040 CrimeNum protocol updates authoritative for this incarnation
+            // (cleared on reconnect / full snapshot reset / unit retirement) to prevent ABA presentation lag.
+            if (_eventCrimeByUnit.TryGetValue(unitId, out int evCrime))
+                return evCrime;
             int? liveProp = !awaitingHeroReplacement ? TryReadLiveCrimeProperty(pd) : null;
-            if (_pendingEventCrimeUnits.Contains(unitId) && _eventCrimeByUnit.TryGetValue(unitId, out int pendingEvCrime))
-            {
-                // If live BattleProperty.CrimeNum.property.Value already caught up, clear pending and prefer live property;
-                // during OnCrimeNumChanged's async presentation await, honor the newer 1040 event value!
-                if (liveProp.HasValue && liveProp.Value == pendingEvCrime)
-                {
-                    _pendingEventCrimeUnits.Remove(unitId);
-                    return liveProp.Value;
-                }
-                return pendingEvCrime;
-            }
             if (liveProp.HasValue) return liveProp.Value;
-            if (_eventCrimeByUnit.TryGetValue(unitId, out int evCrime)) return evCrime;
             if (cache != null && cache.HasCrimeNum) return cache.CrimeNum;
             if (!awaitingHeroReplacement && _hasSeenFreshFullSnapshot)
             {

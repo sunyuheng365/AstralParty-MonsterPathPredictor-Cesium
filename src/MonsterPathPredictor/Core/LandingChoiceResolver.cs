@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Text;
 
 namespace MonsterPathPredictor.Core
@@ -27,13 +26,81 @@ namespace MonsterPathPredictor.Core
     }
 
     /// <summary>
-    /// Pure Core resolver that binds post-dice selectable landing terminals strictly to the current
-    /// actor tile (<paramref name="standLandId"/>), remaining steps (<paramref name="canStep"/>),
-    /// and currently enabled first-step arrows (<paramref name="enabledFirstEdges"/>).
-    /// Prevents stale async <c>stopEffects</c> leakage and enforces restricted/tutorial arrow forks.
+    /// Pure Core resolver matching shipped <c>RoadLineManager.FindCurPath</c> &amp; <c>UnitLand.CanSelectedLandId</c>:
+    /// emits terminals strictly at exact remaining step 0, forbids immediate reversals after step 0,
+    /// binds to current origin/budget/enabled first edges, and detects mismatched previous-choice search generations.
     /// </summary>
     public static class LandingChoiceResolver
     {
+        /// <summary>
+        /// Primary synchronous path resolver consuming leaves (<c>RoadLineData.Step == 0</c>) from
+        /// <c>RoadLineManager._SearchPossiblePaths</c>. Detects stale previous-choice generations when
+        /// leaves originate from a different tile or have a different step length than <paramref name="canStep"/>.
+        /// </summary>
+        public static List<int> ResolveFromSearchPaths(
+            BoardGraph board,
+            int standLandId,
+            int canStep,
+            IReadOnlyCollection<int> enabledFirstEdges,
+            IReadOnlyList<IReadOnlyList<int>> searchLeafPaths,
+            out bool mismatchedSearchGeneration)
+        {
+            mismatchedSearchGeneration = false;
+            var result = new List<int>();
+            if (board == null || !board.Contains(standLandId) || canStep <= 0)
+                return result;
+
+            var validFirstEdges = FilterValidFirstEdges(board, standLandId, enabledFirstEdges);
+            if (validFirstEdges.Count == 0)
+                return result;
+
+            if (searchLeafPaths == null || searchLeafPaths.Count == 0)
+            {
+                mismatchedSearchGeneration = true;
+                return result;
+            }
+
+            bool sawAnyWellFormedPath = false;
+            var seen = new HashSet<int>();
+            for (int i = 0; i < searchLeafPaths.Count; i++)
+            {
+                var path = searchLeafPaths[i];
+                if (path == null || path.Count < 2) continue;
+                sawAnyWellFormedPath = true;
+
+                // Any leaf whose origin or step length disagrees with the current actor state proves
+                // RoadLineManager still holds a previous choice's search results (D2-M2).
+                if (path[0] != standLandId || path.Count - 1 != canStep)
+                {
+                    mismatchedSearchGeneration = true;
+                    result.Clear();
+                    return result;
+                }
+
+                if (!validFirstEdges.Contains(path[1])) continue;
+                if (!IsValidNonBacktrackWalk(board, path)) continue;
+
+                int terminal = path[path.Count - 1];
+                if (board.Contains(terminal) && seen.Add(terminal))
+                {
+                    result.Add(terminal);
+                }
+            }
+
+            if (!sawAnyWellFormedPath)
+            {
+                mismatchedSearchGeneration = true;
+                return result;
+            }
+
+            result.Sort();
+            return result;
+        }
+
+        /// <summary>
+        /// Resolves selectable terminals from <c>_SearchTerminals</c> candidates, safely handling
+        /// uninitialized <c>TotalStep == 0</c> effects (D2-H1) and enforcing exact-step non-backtrack parity (D2-M1).
+        /// </summary>
         public static List<int> ResolveCandidates(
             BoardGraph board,
             int standLandId,
@@ -58,26 +125,32 @@ namespace MonsterPathPredictor.Core
                 {
                     var cand = searchTerminals[i];
                     if (!board.Contains(cand.TerminalLandId)) continue;
-                    if (cand.TotalStep <= 0 || cand.TotalStep > canStep) continue;
 
                     bool accepted = false;
                     if (cand.RootToTerminalPaths != null && cand.RootToTerminalPaths.Count > 0)
                     {
-                        for (int pi = 0; pi < cand.RootToTerminalPaths.Count; pi++)
+                        if (cand.TotalStep == canStep || cand.TotalStep == 0)
                         {
-                            var path = cand.RootToTerminalPaths[pi];
-                            if (IsPathConsistentWithChoice(board, path, standLandId, canStep, cand.TerminalLandId, cand.TotalStep, validFirstEdges))
+                            for (int pi = 0; pi < cand.RootToTerminalPaths.Count; pi++)
                             {
-                                accepted = true;
-                                break;
+                                var path = cand.RootToTerminalPaths[pi];
+                                if (IsPathConsistentWithChoice(board, path, standLandId, canStep, cand.TerminalLandId, validFirstEdges))
+                                {
+                                    accepted = true;
+                                    break;
+                                }
                             }
                         }
                     }
                     else
                     {
-                        // Path chains unavailable: accept only if TotalStep matches and the terminal is
-                        // genuinely reachable on the current board through an enabled first edge.
-                        accepted = cand.TotalStep == canStep && graphReachable.Contains(cand.TerminalLandId);
+                        // D2-H1: Newly created/reused StopEffectData retains TotalStep == 0 until async CreateEffect
+                        // runs; validate against exact graph reachability instead of dropping the valid terminal!
+                        if ((cand.TotalStep == canStep || cand.TotalStep == 0) &&
+                            graphReachable.Contains(cand.TerminalLandId))
+                        {
+                            accepted = true;
+                        }
                     }
 
                     if (accepted && seen.Add(cand.TerminalLandId))
@@ -99,6 +172,11 @@ namespace MonsterPathPredictor.Core
             return result;
         }
 
+        /// <summary>
+        /// Exact-step non-backtracking terminal search matching shipped <c>RoadLineManager.FindCurPath</c>:
+        /// advances strictly from <paramref name="enabledFirstEdges"/>, forbids immediate reversals after step 0,
+        /// and emits terminals ONLY when remaining steps reach zero (dead ends before step 0 emit no terminal, D2-M1).
+        /// </summary>
         public static HashSet<int> ComputeGraphReachableTerminals(
             BoardGraph board,
             int standLandId,
@@ -125,18 +203,11 @@ namespace MonsterPathPredictor.Core
                 foreach (var st in current)
                 {
                     var nbs = board.GetValidNeighbors(st.CurLandId);
-                    bool advanced = false;
                     for (int i = 0; i < nbs.Count; i++)
                     {
                         int nb = nbs[i];
                         if (nb == st.PrevLandId) continue;
                         next.Add((nb, st.CurLandId));
-                        advanced = true;
-                    }
-                    if (!advanced)
-                    {
-                        // Dead-end tile with no non-backtrack continuation: player stops here early.
-                        terminals.Add(st.CurLandId);
                     }
                 }
                 current = next;
@@ -166,61 +237,49 @@ namespace MonsterPathPredictor.Core
             return set;
         }
 
+        private static bool IsValidNonBacktrackWalk(BoardGraph board, IReadOnlyList<int> path)
+        {
+            if (path == null || path.Count < 2) return false;
+            for (int i = 0; i < path.Count - 1; i++)
+            {
+                if (!board.IsValidNeighbor(path[i], path[i + 1])) return false;
+                if (i > 0 && path[i + 1] == path[i - 1]) return false;
+            }
+            return true;
+        }
+
         private static bool IsPathConsistentWithChoice(
             BoardGraph board,
             IReadOnlyList<int> path,
             int standLandId,
             int canStep,
             int expectedTerminal,
-            int expectedTotalStep,
             HashSet<int> validFirstEdges)
         {
-            if (path == null || path.Count < 2) return false;
+            if (path == null || path.Count != canStep + 1) return false;
             if (path[0] != standLandId) return false;
             if (!validFirstEdges.Contains(path[1])) return false;
             if (path[path.Count - 1] != expectedTerminal) return false;
-
-            int walkedSteps = path.Count - 1;
-            if (walkedSteps != expectedTotalStep) return false;
-
-            for (int i = 0; i < path.Count - 1; i++)
-            {
-                if (!board.IsValidNeighbor(path[i], path[i + 1])) return false;
-            }
-
-            if (walkedSteps == canStep) return true;
-
-            // Shorter path than canStep is only valid if it stopped at a dead-end tile (no non-backtrack neighbor).
-            int prev = path[path.Count - 2];
-            int last = path[path.Count - 1];
-            var nbs = board.GetValidNeighbors(last);
-            for (int i = 0; i < nbs.Count; i++)
-            {
-                if (nbs[i] != prev) return false;
-            }
-            return true;
+            return IsValidNonBacktrackWalk(board, path);
         }
     }
 
     /// <summary>
     /// Pure Core text-fitting helper for landing-threat cards.
-    /// Shortens ONLY the monster display name when horizontal width is tight so the trailing
-    /// distance and percentage (<c>追击 X 格后攻击，概率：XX.XX%</c>) are NEVER clipped off.
+    /// Shortens ONLY monster display names and wraps long multi-distance breakdown clauses across
+    /// indented continuation lines so EVERY line strictly fits within <c>maxVisualUnits</c> and NO
+    /// trailing distance or percentage token (<c>XX.XX%</c>) is ever clipped off (D1-H8, D2-M6).
     /// </summary>
     public static class LandingCardTextFormatter
     {
         private const string ThreatPrefixMarker = ".会被 ";
         private const string ThreatMiddleMarker = " 追击 ";
 
-        /// <summary>
-        /// Shortens monster names inside threat lines to fit within <paramref name="maxVisualUnits"/>
-        /// (CJK chars count as 2 units, ASCII as 1 unit) while preserving every distance and percentage token.
-        /// </summary>
         public static string FitCardTextPreservingPercentages(string cardText, int maxVisualUnits)
         {
             if (string.IsNullOrEmpty(cardText) || maxVisualUnits <= 0) return cardText ?? string.Empty;
             var lines = cardText.Split('\n');
-            var sb = new StringBuilder(cardText.Length);
+            var sb = new StringBuilder(cardText.Length + 32);
             for (int i = 0; i < lines.Length; i++)
             {
                 if (i > 0) sb.Append('\n');
@@ -234,6 +293,28 @@ namespace MonsterPathPredictor.Core
             if (string.IsNullOrEmpty(line) || maxVisualUnits <= 0) return line ?? string.Empty;
             if (EstimateVisualUnits(line) <= maxVisualUnits) return line;
 
+            // If line has a parenthesized multi-distance detail suffix "（...）", split it onto wrapped
+            // continuation lines FIRST so the headline stays concise and every distance/percentage fits (D2-M6).
+            int detailOpen = line.LastIndexOf('（');
+            if (detailOpen > 0 && line[line.Length - 1] == '）')
+            {
+                string head = line.Substring(0, detailOpen);
+                string detailBody = line.Substring(detailOpen + 1, line.Length - detailOpen - 2);
+                if (detailBody.IndexOf('/') >= 0)
+                {
+                    string fittedHead = FitHeadlinePreservingPercentage(head, maxVisualUnits);
+                    string wrappedDetails = WrapSlashTokens(detailBody, maxVisualUnits, indent: "  ");
+                    return fittedHead + "\n" + wrappedDetails;
+                }
+            }
+
+            return FitHeadlinePreservingPercentage(line, maxVisualUnits);
+        }
+
+        private static string FitHeadlinePreservingPercentage(string line, int maxVisualUnits)
+        {
+            if (EstimateVisualUnits(line) <= maxVisualUnits) return line;
+
             int pIdx = line.IndexOf(ThreatPrefixMarker, StringComparison.Ordinal);
             if (pIdx >= 0)
             {
@@ -245,21 +326,29 @@ namespace MonsterPathPredictor.Core
                     string name = line.Substring(nameStart, midIdx - nameStart);
                     string suffix = line.Substring(midIdx);
                     int fixedUnits = EstimateVisualUnits(prefix) + EstimateVisualUnits(suffix);
-                    int availForName = Math.Max(4, maxVisualUnits - fixedUnits);
-                    string shortName = TruncateByVisualUnits(name, availForName);
-                    string candidate = prefix + shortName + suffix;
+                    if (maxVisualUnits - fixedUnits >= 4)
+                    {
+                        return prefix + TruncateByVisualUnits(name, maxVisualUnits - fixedUnits) + suffix;
+                    }
+
+                    string compactPrefix = prefix.Replace("会被 ", string.Empty);
+                    string compactSuffix = CompactSuffixKeepingPercentage(suffix);
+                    int compactFixed = EstimateVisualUnits(compactPrefix) + EstimateVisualUnits(compactSuffix);
+                    int avail = Math.Max(4, maxVisualUnits - compactFixed);
+                    string candidate = compactPrefix + TruncateByVisualUnits(name, avail) + compactSuffix;
                     if (EstimateVisualUnits(candidate) <= maxVisualUnits) return candidate;
 
-                    // Extreme narrow viewport: compact boilerplate wording while keeping index, short name, distance, and exact percentage!
-                    string compactSuffix = CompactSuffixKeepingPercentage(suffix);
-                    int compactFixed = EstimateVisualUnits(prefix.Replace("会被 ", string.Empty)) + EstimateVisualUnits(compactSuffix);
-                    string compactPrefix = prefix.Replace("会被 ", string.Empty);
-                    int availCompact = Math.Max(4, maxVisualUnits - compactFixed);
-                    return compactPrefix + TruncateByVisualUnits(name, availCompact) + compactSuffix;
+                    // If multi-distance list itself (e.g. "2/3/4/5/6/7格") overflows a very narrow budget,
+                    // split probability onto a second indented line so percentage is NEVER clipped.
+                    int pctIdx = candidate.LastIndexOf(' ');
+                    if (pctIdx > 0 && pctIdx < candidate.Length - 1)
+                    {
+                        return candidate.Substring(0, pctIdx) + "\n  " + candidate.Substring(pctIdx + 1);
+                    }
+                    return candidate;
                 }
             }
 
-            // Conditional threat line ("*若前序队友阵亡，可能被 NAME 追击 ...")
             int condBe = line.IndexOf("可能被 ", StringComparison.Ordinal);
             if (condBe >= 0)
             {
@@ -275,14 +364,63 @@ namespace MonsterPathPredictor.Core
                     {
                         return prefix + TruncateByVisualUnits(name, maxVisualUnits - fixedUnits) + suffix;
                     }
-                    string shortPrefix = "*队友亡→";
+                    string shortPrefix = "*条件→";
                     string compactSuffix = CompactSuffixKeepingPercentage(suffix);
                     int avail = Math.Max(4, maxVisualUnits - EstimateVisualUnits(shortPrefix) - EstimateVisualUnits(compactSuffix));
                     return shortPrefix + TruncateByVisualUnits(name, avail) + compactSuffix;
                 }
             }
 
-            return line;
+            return WrapGeneralLine(line, maxVisualUnits);
+        }
+
+        private static string WrapSlashTokens(string body, int maxVisualUnits, string indent)
+        {
+            var tokens = body.Split('/');
+            var sb = new StringBuilder(body.Length + 16);
+            int indentUnits = EstimateVisualUnits(indent);
+            int curUnits = 0;
+            for (int i = 0; i < tokens.Length; i++)
+            {
+                string tok = tokens[i];
+                int tokUnits = EstimateVisualUnits(tok);
+                if (curUnits == 0)
+                {
+                    sb.Append(indent).Append(tok);
+                    curUnits = indentUnits + tokUnits;
+                }
+                else if (curUnits + 1 + tokUnits <= maxVisualUnits)
+                {
+                    sb.Append('/').Append(tok);
+                    curUnits += 1 + tokUnits;
+                }
+                else
+                {
+                    sb.Append('\n').Append(indent).Append(tok);
+                    curUnits = indentUnits + tokUnits;
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static string WrapGeneralLine(string line, int maxVisualUnits)
+        {
+            if (EstimateVisualUnits(line) <= maxVisualUnits || maxVisualUnits < 6) return line;
+            var sb = new StringBuilder(line.Length + 8);
+            int used = 0;
+            for (int i = 0; i < line.Length; i++)
+            {
+                char ch = line[i];
+                int u = ch > 0x7F ? 2 : 1;
+                if (used > 0 && used + u > maxVisualUnits)
+                {
+                    sb.Append('\n').Append("  ");
+                    used = 2;
+                }
+                sb.Append(ch);
+                used += u;
+            }
+            return sb.ToString();
         }
 
         private static string CompactSuffixKeepingPercentage(string suffix)
@@ -312,7 +450,7 @@ namespace MonsterPathPredictor.Core
             if (EstimateVisualUnits(text) <= maxUnits) return text;
             if (maxUnits <= 2) return text.Substring(0, 1);
 
-            int budget = maxUnits - 2; // reserve 2 visual units for '…'
+            int budget = maxUnits - 2;
             int used = 0;
             int end = 0;
             while (end < text.Length)

@@ -12,18 +12,44 @@ namespace MonsterPathPredictor.Runtime
 {
     /// <summary>
     /// Reads the live local player's active post-dice selectable landing tiles directly from the game's
-    /// <see cref="MoveArrowManager"/> and <see cref="RoadLineManager"/> singletons, binding candidates
-    /// strictly to the current tile, remaining steps, enabled first-step arrows, and synchronously
-    /// computed <c>_SearchTerminals</c> (avoiding stale async <c>stopEffects</c> leakage, D1-H7/D1-M5).
+    /// <see cref="MoveArrowManager"/> and <see cref="RoadLineManager"/> singletons.
+    /// Reads synchronously populated <c>_SearchPossiblePaths</c> (<c>RoadLineData.Step == 0</c>) instead
+    /// of async presentation <c>stopEffects</c> (D2-H1), verifies live <c>CharacterInst</c> object
+    /// identity (D2-M2), and caches the resolved choice per occurrence (Structural Opt #1).
     /// </summary>
     internal static class LandingChoiceReader
     {
         private static readonly FieldInfo RoadRunningCharField =
             typeof(RoadLineManager).GetField("_RunningCharacter", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo RoadSearchTerminalsField =
-            typeof(RoadLineManager).GetField("_SearchTerminals", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo StopPathsDataField =
-            typeof(StopEffectData).GetField("PathsData", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo RoadSearchPossiblePathsField =
+            typeof(RoadLineManager).GetField("_SearchPossiblePaths", BindingFlags.Instance | BindingFlags.NonPublic);
+
+        // Zero-allocation per-occurrence choice cache (Structural Opt #1)
+        private static BoardGraph _cachedBoard;
+        private static Character _cachedChar;
+        private static int _cachedStandId = -1;
+        private static int _cachedCanStep = -1;
+        private static int _cachedFirstEdgesHash;
+        private static int _cachedFirstEdgesCount;
+        private static int _cachedSearchCount;
+        private static RoadLineData _cachedFirstSearchRef;
+        private static RoadLineData _cachedLastSearchRef;
+        private static int[] _cachedResult = Array.Empty<int>();
+        private static readonly List<int> _firstEdgesScratch = new List<int>(8);
+
+        public static void ClearCache()
+        {
+            _cachedBoard = null;
+            _cachedChar = null;
+            _cachedStandId = -1;
+            _cachedCanStep = -1;
+            _cachedFirstEdgesHash = 0;
+            _cachedFirstEdgesCount = 0;
+            _cachedSearchCount = 0;
+            _cachedFirstSearchRef = null;
+            _cachedLastSearchRef = null;
+            _cachedResult = Array.Empty<int>();
+        }
 
         public static bool TryReadSelectableLandingTiles(
             BoardGraph board,
@@ -33,44 +59,56 @@ namespace MonsterPathPredictor.Runtime
         {
             if (outLandIds == null) return false;
             outLandIds.Clear();
-            if (board == null || battle == null || localPlayerId == 0) return false;
+            if (board == null || battle == null || localPlayerId == 0)
+            {
+                ClearCache();
+                return false;
+            }
 
             try
             {
-                if (battle.curPlayerId != localPlayerId) return false;
+                if (battle.curPlayerId != localPlayerId) { ClearCache(); return false; }
 
                 if (SimpleSingletonProvider<GameLogicManager>.hasInstance)
                 {
                     var gm = SimpleSingletonProvider<GameLogicManager>.inst;
                     if (gm != null && gm.account != null && !gm.account.IsSelf(localPlayerId))
+                    {
+                        ClearCache();
                         return false;
+                    }
                 }
 
-                if (!SimpleSingletonProvider<MoveArrowManager>.hasInstance) return false;
+                if (!SimpleSingletonProvider<MoveArrowManager>.hasInstance) { ClearCache(); return false; }
                 var arrowMgr = SimpleSingletonProvider<MoveArrowManager>.inst;
-                if (arrowMgr == null || !arrowMgr.IsSelectDir()) return false;
+                if (arrowMgr == null || !arrowMgr.IsSelectDir()) { ClearCache(); return false; }
 
-                if (!SimpleSingletonProvider<RoadLineManager>.hasInstance) return false;
+                if (!SimpleSingletonProvider<RoadLineManager>.hasInstance) { ClearCache(); return false; }
                 var roadMgr = SimpleSingletonProvider<RoadLineManager>.inst;
-                if (roadMgr == null) return false;
+                if (roadMgr == null) { ClearCache(); return false; }
+
+                var curPd = battle.GetCurrentPlayer();
+                var liveChar = curPd != null ? curPd.CharacterInst : null;
+                if (liveChar == null || !UnityObject.IsAlive(liveChar)) { ClearCache(); return false; }
+                if (liveChar.player == null || liveChar.player.Id != localPlayerId) { ClearCache(); return false; }
 
                 var runningChar = RoadRunningCharField != null
                     ? RoadRunningCharField.GetValue(roadMgr) as Character
                     : null;
-                if (runningChar == null || !UnityObject.IsAlive(runningChar)) return false;
-                if (runningChar.player == null || runningChar.player.Id != localPlayerId) return false;
+                // Verify object identity against current BattlePlayerData.CharacterInst to defeat same-ID replacement races (D2-M2).
+                if (!ReferenceEquals(runningChar, liveChar)) { ClearCache(); return false; }
 
                 int canStep = runningChar.canStep;
-                if (canStep <= 0) return false;
+                if (canStep <= 0) { ClearCache(); return false; }
 
                 int standId = -1;
                 if (runningChar.standLand != null && UnityObject.IsAlive(runningChar.standLand))
                 {
                     standId = runningChar.standLand.Id;
                 }
-                if (!board.Contains(standId)) return false;
+                if (!board.Contains(standId)) { ClearCache(); return false; }
 
-                var enabledFirstEdges = new HashSet<int>();
+                _firstEdgesScratch.Clear();
                 var pool = arrowMgr.ArrowPool;
                 if (pool != null)
                 {
@@ -79,71 +117,99 @@ namespace MonsterPathPredictor.Runtime
                         var arrow = pool[i];
                         if (arrow == null || !UnityObject.IsAlive(arrow)) continue;
                         if (arrow.gameObject == null || !arrow.gameObject.activeInHierarchy) continue;
-                        // Only accept arrows originating from the current standing tile; reject stale/mismatched arrows.
                         if (arrow.StartLandId != standId) continue;
-                        if (board.IsValidNeighbor(standId, arrow.EndLandId))
+                        int endId = arrow.EndLandId;
+                        if (board.IsValidNeighbor(standId, endId) && !_firstEdgesScratch.Contains(endId))
                         {
-                            enabledFirstEdges.Add(arrow.EndLandId);
+                            _firstEdgesScratch.Add(endId);
                         }
                     }
                 }
-                if (enabledFirstEdges.Count == 0) return false;
+                if (_firstEdgesScratch.Count == 0) { ClearCache(); return false; }
+                _firstEdgesScratch.Sort();
 
-                var parsedTerminals = ReadSearchTerminalCandidates(roadMgr);
-                var resolved = LandingChoiceResolver.ResolveCandidates(
+                var searchPaths = RoadSearchPossiblePathsField != null
+                    ? RoadSearchPossiblePathsField.GetValue(roadMgr) as List<RoadLineData>
+                    : null;
+                if (searchPaths == null || searchPaths.Count == 0)
+                {
+                    // Arrows exist before GeneratePath finishes synchronously -> hide hint cleanly until ready (D2-M2).
+                    ClearCache();
+                    return false;
+                }
+
+                int firstEdgesHash = 17;
+                for (int i = 0; i < _firstEdgesScratch.Count; i++)
+                {
+                    firstEdgesHash = unchecked(firstEdgesHash * 31 + _firstEdgesScratch[i]);
+                }
+
+                int searchCount = searchPaths.Count;
+                var firstRef = searchPaths[0];
+                var lastRef = searchPaths[searchCount - 1];
+
+                if (ReferenceEquals(_cachedBoard, board) &&
+                    ReferenceEquals(_cachedChar, runningChar) &&
+                    _cachedStandId == standId &&
+                    _cachedCanStep == canStep &&
+                    _cachedFirstEdgesCount == _firstEdgesScratch.Count &&
+                    _cachedFirstEdgesHash == firstEdgesHash &&
+                    _cachedSearchCount == searchCount &&
+                    ReferenceEquals(_cachedFirstSearchRef, firstRef) &&
+                    ReferenceEquals(_cachedLastSearchRef, lastRef))
+                {
+                    if (_cachedResult.Length == 0) return false;
+                    for (int i = 0; i < _cachedResult.Length; i++) outLandIds.Add(_cachedResult[i]);
+                    return true;
+                }
+
+                var leafPaths = new List<IReadOnlyList<int>>(searchCount);
+                for (int i = 0; i < searchCount; i++)
+                {
+                    var node = searchPaths[i];
+                    if (node == null || node.Step != 0) continue;
+                    var fullPath = ReconstructFullPath(node);
+                    if (fullPath != null && fullPath.Count >= 2)
+                    {
+                        leafPaths.Add(fullPath);
+                    }
+                }
+
+                var resolved = LandingChoiceResolver.ResolveFromSearchPaths(
                     board,
                     standId,
                     canStep,
-                    enabledFirstEdges,
-                    parsedTerminals);
-                if (resolved.Count == 0) return false;
+                    _firstEdgesScratch,
+                    leafPaths,
+                    out bool mismatchedGen);
 
-                for (int i = 0; i < resolved.Count; i++)
+                if (mismatchedGen || resolved.Count == 0)
                 {
-                    outLandIds.Add(resolved[i]);
+                    ClearCache();
+                    return false;
                 }
+
+                var arr = resolved.ToArray();
+                _cachedBoard = board;
+                _cachedChar = runningChar;
+                _cachedStandId = standId;
+                _cachedCanStep = canStep;
+                _cachedFirstEdgesCount = _firstEdgesScratch.Count;
+                _cachedFirstEdgesHash = firstEdgesHash;
+                _cachedSearchCount = searchCount;
+                _cachedFirstSearchRef = firstRef;
+                _cachedLastSearchRef = lastRef;
+                _cachedResult = arr;
+
+                for (int i = 0; i < arr.Length; i++) outLandIds.Add(arr[i]);
                 return true;
             }
             catch
             {
+                ClearCache();
                 outLandIds.Clear();
                 return false;
             }
-        }
-
-        private static List<LandingTerminalCandidate> ReadSearchTerminalCandidates(RoadLineManager roadMgr)
-        {
-            var result = new List<LandingTerminalCandidate>();
-            if (roadMgr == null || RoadSearchTerminalsField == null) return result;
-
-            var searchTerminals = RoadSearchTerminalsField.GetValue(roadMgr) as List<StopEffectData>;
-            if (searchTerminals == null || searchTerminals.Count == 0) return result;
-
-            for (int i = 0; i < searchTerminals.Count; i++)
-            {
-                var sed = searchTerminals[i];
-                if (sed == null) continue;
-
-                List<IReadOnlyList<int>> rootPaths = null;
-                var pathsData = StopPathsDataField != null
-                    ? StopPathsDataField.GetValue(sed) as List<RoadLineData>
-                    : null;
-                if (pathsData != null && pathsData.Count > 0)
-                {
-                    rootPaths = new List<IReadOnlyList<int>>(pathsData.Count);
-                    for (int pi = 0; pi < pathsData.Count; pi++)
-                    {
-                        var fullPath = ReconstructFullPath(pathsData[pi]);
-                        if (fullPath != null && fullPath.Count >= 2)
-                        {
-                            rootPaths.Add(fullPath);
-                        }
-                    }
-                }
-
-                result.Add(new LandingTerminalCandidate(sed.Terminal, sed.TotalStep, rootPaths));
-            }
-            return result;
         }
 
         private static List<int> ReconstructFullPath(RoadLineData leaf)

@@ -64,14 +64,16 @@ namespace MonsterPathPredictor.Tests
                 CurrentLandId = 1, FromLandId = 0, FrontNodeIds = new[] { 2 },
                 BossTargetPlayerId = 4, BossLockInferenceReady = true
             };
+            // D2-H6 (1,200-replay verified 899/899 sequential stacked fights): a surviving boss passing
+            // stacked {P1 marked, P2 unmarked} fights BOTH sequentially and clears its mark tier before
+            // DecideMidWalkStep, so 100% of surviving continuations chase closer P3@4 via exit 4.
             var mixedPlan = MonsterPathEngine.Plan(board, duck, mixedPlayers, new PlanOptions { MaxSteps = 2, SimulateCombatOnFork = false });
             var forkStep1 = mixedPlan.Forks.Where(f => f.ForkLandId == 2 && f.StepIndex == 1).ToList();
             var exitIds = forkStep1.SelectMany(f => f.Exits).Select(e => e.NextLandId).Distinct().OrderBy(x => x).ToArray();
-            Assert.Equal(new[] { 3, 4 }, exitIds);
-            var eTo3 = mixedPlan.Edges.Single(e => e.FromLandId == 2 && e.ToLandId == 3);
+            Assert.Equal(new[] { 4 }, exitIds);
+            Assert.DoesNotContain(mixedPlan.Edges, e => e.FromLandId == 2 && e.ToLandId == 3);
             var eTo4 = mixedPlan.Edges.Single(e => e.FromLandId == 2 && e.ToLandId == 4);
-            Assert.Equal(0.5, eTo3.Probability, 6);
-            Assert.Equal(0.5, eTo4.Probability, 6);
+            Assert.Equal(1.0, eTo4.Probability, 6);
 
             // R1-M4: Unknown expected arrow set must NOT certify RequestCompleted for zero-sentinel checks.
             var tracker = new ArrowLoadTracker();

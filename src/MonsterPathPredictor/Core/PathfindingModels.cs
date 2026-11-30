@@ -340,30 +340,71 @@ namespace MonsterPathPredictor.Core
     }
 
     /// <summary>
-    /// Lightweight first-contact evaluation returned by <see cref="MonsterPathEngine.ComputeFirstContactForLanding"/>.
-    /// Avoids constructing or sorting overlay edges, forks, endpoints, and tile steps.
+    /// Immutable lightweight first-contact evaluation returned by
+    /// <see cref="MonsterPathEngine.ComputeFirstContactForLanding"/>.
+    /// Avoids constructing or sorting overlay edges, forks, endpoints, and tile steps,
+    /// and freezes all returned collections at the public boundary (D2-L4).
     /// </summary>
     public sealed class FirstContactEvaluation
     {
         public static readonly FirstContactEvaluation Empty = new FirstContactEvaluation(
             Array.Empty<FirstContactOutcome>(),
-            Array.Empty<long>(),
+            Array.Empty<IReadOnlyList<long>>(),
             allPathsHitTarget: false,
             hasUnresolvedHorizon: false);
 
         public IReadOnlyList<FirstContactOutcome> TargetHits { get; }
-        public IReadOnlyList<long> BlockingTeammateIds { get; }
+        /// <summary>
+        /// Distinct single-encounter defender groups (ordered in ascending seat-slot order)
+        /// reachable at this monster's first combat tile, including teammates stacked on the
+        /// target tile. Separate fork outcomes remain separate groups so mutually exclusive
+        /// branches are never combined into a single turn (D2-H2, D2-H3).
+        /// </summary>
+        public IReadOnlyList<IReadOnlyList<long>> EncounterDefenderGroups { get; }
         public bool AllPathsHitTarget { get; }
         public bool HasUnresolvedHorizon { get; }
 
         public FirstContactEvaluation(
             IReadOnlyList<FirstContactOutcome> targetHits,
-            IReadOnlyList<long> blockingTeammateIds,
+            IReadOnlyList<IReadOnlyList<long>> encounterDefenderGroups,
             bool allPathsHitTarget,
             bool hasUnresolvedHorizon)
         {
-            TargetHits = targetHits ?? Array.Empty<FirstContactOutcome>();
-            BlockingTeammateIds = blockingTeammateIds ?? Array.Empty<long>();
+            if (targetHits == null || targetHits.Count == 0)
+            {
+                TargetHits = Array.Empty<FirstContactOutcome>();
+            }
+            else
+            {
+                var hitsCopy = new FirstContactOutcome[targetHits.Count];
+                for (int i = 0; i < targetHits.Count; i++) hitsCopy[i] = targetHits[i];
+                TargetHits = new System.Collections.ObjectModel.ReadOnlyCollection<FirstContactOutcome>(hitsCopy);
+            }
+
+            if (encounterDefenderGroups == null || encounterDefenderGroups.Count == 0)
+            {
+                EncounterDefenderGroups = Array.Empty<IReadOnlyList<long>>();
+            }
+            else
+            {
+                var groupsCopy = new IReadOnlyList<long>[encounterDefenderGroups.Count];
+                for (int i = 0; i < encounterDefenderGroups.Count; i++)
+                {
+                    var g = encounterDefenderGroups[i];
+                    if (g == null || g.Count == 0)
+                    {
+                        groupsCopy[i] = Array.Empty<long>();
+                    }
+                    else
+                    {
+                        var inner = new long[g.Count];
+                        for (int j = 0; j < g.Count; j++) inner[j] = g[j];
+                        groupsCopy[i] = new System.Collections.ObjectModel.ReadOnlyCollection<long>(inner);
+                    }
+                }
+                EncounterDefenderGroups = new System.Collections.ObjectModel.ReadOnlyCollection<IReadOnlyList<long>>(groupsCopy);
+            }
+
             AllPathsHitTarget = allPathsHitTarget;
             HasUnresolvedHorizon = hasUnresolvedHorizon;
         }

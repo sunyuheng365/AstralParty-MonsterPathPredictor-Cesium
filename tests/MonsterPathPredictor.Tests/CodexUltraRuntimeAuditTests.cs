@@ -379,11 +379,13 @@ namespace MonsterPathPredictor.Tests
                 BossTargetPlayerId = 1,
                 IsCurrentlyMovingMidTurn = true
             };
+            // D2-H6 (1,200-replay verified 899/899 sequential stacked fights): a surviving boss 1047 passing
+            // stacked {P1 unmarked, P3 marked} fights ALL eligible defenders on tile 3 (including P3) and clears
+            // its lock before leaving tile 3, so 100% of surviving continuations take exit 5 -> 6 (toward P2).
             var plan = MonsterPathEngine.Plan(board, boss, players, new PlanOptions { MaxSteps = 3 });
-            var edge5To3 = plan.Edges.Single(e => e.FromLandId == 5 && e.ToLandId == 3);
+            Assert.DoesNotContain(plan.Edges, e => e.FromLandId == 5 && e.ToLandId == 3);
             var edge5To6 = plan.Edges.Single(e => e.FromLandId == 5 && e.ToLandId == 6);
-            Assert.Equal(0.5, edge5To3.Probability, 6);
-            Assert.Equal(0.5, edge5To6.Probability, 6);
+            Assert.Equal(1.0, edge5To6.Probability, 6);
         }
 
         [Fact]

@@ -1569,6 +1569,7 @@ namespace MonsterPathPredictor.Runtime
             _players.Clear();
             _landingCandidateBuf.Clear();
             _landingThreatCache.Clear();
+            LandingChoiceReader.ClearCache();
             _landingThreatSemanticRevision++;
             _cachedEffectivePlayers = null;
             _lastSnapshotInvalid = false;
@@ -1600,6 +1601,7 @@ namespace MonsterPathPredictor.Runtime
             _players.Clear();
             _landingCandidateBuf.Clear();
             _landingThreatCache.Clear();
+            LandingChoiceReader.ClearCache();
             _landingThreatSemanticRevision++;
             _cachedEffectivePlayers = null;
             _lastSnapshotInvalid = false;

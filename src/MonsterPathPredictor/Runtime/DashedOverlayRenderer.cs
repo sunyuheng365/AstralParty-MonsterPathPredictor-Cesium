@@ -804,8 +804,8 @@ namespace MonsterPathPredictor.Runtime
             for (int i = 0; i < visible.Count; i++)
             {
                 var item = visible[i];
-                // Show all entries on the tile card whenever they fit without clipping or overlap (D1-M8/M9).
-                string cardText = LandingThreatPredictor.FormatCardText(item.Summary, maxDisplayEntries: 0);
+                // Reuse cached unlimited-entry card text (Structural Opt #3) whenever it fits without clipping or overlap (D1-M8/M9).
+                string cardText = !string.IsNullOrEmpty(item.Summary.FullCardText) ? item.Summary.FullCardText : "安全";
                 var card = PrepareLandingCard(cardText, cardFont, item.Accent, item.Summary.IsSafe && !item.Summary.IsConditionalOnCurrentStatus, maxCardW, maxCardH, out bool heightClipped);
                 if (!card.HasContent)
                 {
@@ -878,11 +878,7 @@ namespace MonsterPathPredictor.Runtime
             float viewW,
             float viewH)
         {
-            int badgeFont = Math.Max(10, Math.Min(13, cardFont - 1));
-            float maxBadgeW = Math.Min(150f, viewW - 12f);
-            float maxBadgeH = Math.Min(36f, viewH - 12f);
-
-            var legendSb = new System.Text.StringBuilder(visible.Count * 64);
+            var allLegendLines = new List<string>(visible.Count * 3);
             Color legendAccent = LandingSafeColor;
             LandingThreatSeverity worstSev = LandingThreatSeverity.Safe;
 
@@ -894,74 +890,111 @@ namespace MonsterPathPredictor.Runtime
                     worstSev = item.Summary.Severity;
                     legendAccent = item.Accent;
                 }
-
-                string badgeText = FormatCompactTileBadge(item.Tag, item.Summary);
-                var badge = PrepareLandingCard(badgeText, badgeFont, item.Accent, isSafe: true, maxBadgeW, maxBadgeH, out _);
-                if (badge.HasContent)
+                string detail = !string.IsNullOrEmpty(item.Summary.FullCardText) ? item.Summary.FullCardText : "安全";
+                if (detail.IndexOf('\n') < 0)
                 {
-                    float offset = 14f + badge.Width * 0.5f;
-                    float prefX = (item.TilePt.X + offset + badge.Width * 0.5f <= viewW - 6f)
-                        ? (item.TilePt.X + offset)
-                        : (item.TilePt.X - offset);
-                    var chosen = FindNonOverlappingPillCenter(
-                        new Point2(prefX, item.TilePt.Y - 4f),
-                        badge.Width,
-                        badge.Height,
-                        gapPx: 4f,
-                        viewW,
-                        viewH,
-                        out _);
-                    PlacePill(badge, chosen);
-                    DrawCardLeader(item.TilePt, chosen, badge.Width, badge.Height, item.Accent);
+                    allLegendLines.Add("[" + item.Tag + "] " + detail);
                 }
                 else
+                {
+                    allLegendLines.Add("[" + item.Tag + "] 落点 #" + item.Summary.CandidateLandId);
+                    var split = detail.Split('\n');
+                    for (int si = 0; si < split.Length; si++) allLegendLines.Add(split[si]);
+                }
+            }
+
+            // 1. Reserve side-docked legend space FIRST so compact tile badges never collide with legend text (D2-M6).
+            int legendFont = Math.Max(10, cardFont - 1);
+            float legendMaxH = Math.Max(40f, viewH - 12f);
+            float legendMaxW = Math.Min(460f, Math.Max(120f, viewW - 12f));
+            string fullLegendText = string.Join("\n", allLegendLines);
+
+            var singleLegend = PrepareLandingCard(fullLegendText, legendFont, legendAccent, isSafe: false, legendMaxW, legendMaxH, out bool legendClipped);
+            float cursorRightX = viewW - 8f;
+            if (singleLegend.HasContent && !legendClipped)
+            {
+                float dockX = Math.Max(6f + singleLegend.Width * 0.5f, cursorRightX - singleLegend.Width * 0.5f);
+                float dockY = Math.Min(viewH - 8f - singleLegend.Height * 0.5f, Math.Max(6f + singleLegend.Height * 0.5f, 48f + singleLegend.Height * 0.5f));
+                var legendPos = FindNonOverlappingPillCenter(
+                    new Point2(dockX, dockY), singleLegend.Width, singleLegend.Height, gapPx: 6f, viewW, viewH, out _);
+                PlacePill(singleLegend, legendPos);
+            }
+            else
+            {
+                // Height clipped: release single card and split cleanly across non-overlapping side-by-side columns (D2-M6).
+                _usedPills--;
+                HidePooledPill(singleLegend);
+
+                int estLinesPerCol = Math.Max(4, (int)Math.Floor((legendMaxH - 16f) / 16f));
+                int maxCols = Math.Max(1, Math.Min(4, (int)Math.Floor((viewW - 16f) / 210f)));
+                int linesPerCol = Math.Max(estLinesPerCol, (allLegendLines.Count + maxCols - 1) / maxCols);
+                float colMaxW = Math.Min(360f, Math.Max(120f, (viewW - 12f - (maxCols - 1) * 6f) / maxCols));
+
+                int offset = 0;
+                int colCount = 0;
+                while (offset < allLegendLines.Count && colCount < maxCols)
+                {
+                    int take = Math.Min(linesPerCol, allLegendLines.Count - offset);
+                    string colText = string.Join("\n", allLegendLines.GetRange(offset, take));
+                    var colCard = PrepareLandingCard(colText, Math.Max(9, legendFont - 1), legendAccent, isSafe: false, colMaxW, legendMaxH, out _);
+                    if (!colCard.HasContent)
+                    {
+                        _usedPills--;
+                        HidePooledPill(colCard);
+                        break;
+                    }
+                    float colX = Math.Max(6f + colCard.Width * 0.5f, cursorRightX - colCard.Width * 0.5f);
+                    float colY = Math.Min(viewH - 8f - colCard.Height * 0.5f, Math.Max(6f + colCard.Height * 0.5f, 24f + colCard.Height * 0.5f));
+                    var colPos = FindNonOverlappingPillCenter(
+                        new Point2(colX, colY), colCard.Width, colCard.Height, gapPx: 6f, viewW, viewH, out _);
+                    PlacePill(colCard, colPos);
+                    cursorRightX = colPos.X - colCard.Width * 0.5f - 6f;
+                    offset += take;
+                    colCount++;
+                }
+            }
+
+            // 2. Place compact non-overlapping tile badges preserving all status/stack qualifiers (D2-M6).
+            int badgeFont = Math.Max(10, Math.Min(13, cardFont - 1));
+            float maxBadgeW = Math.Min(160f, viewW - 12f);
+            float maxBadgeH = Math.Min(36f, viewH - 12f);
+            for (int i = 0; i < visible.Count; i++)
+            {
+                var item = visible[i];
+                string badgeText = FormatCompactTileBadge(item.Tag, item.Summary);
+                var badge = PrepareLandingCard(badgeText, badgeFont, item.Accent, isSafe: true, maxBadgeW, maxBadgeH, out _);
+                if (!badge.HasContent)
                 {
                     _usedPills--;
                     HidePooledPill(badge);
+                    continue;
                 }
-
-                if (i > 0) legendSb.Append('\n');
-                string detail = LandingThreatPredictor.FormatCardText(item.Summary, maxDisplayEntries: 0);
-                if (detail.IndexOf('\n') < 0)
-                {
-                    legendSb.Append('[').Append(item.Tag).Append("] ").Append(detail);
-                }
-                else
-                {
-                    legendSb.Append('[').Append(item.Tag).Append("] 落点 #").Append(item.Summary.CandidateLandId).Append('\n').Append(detail);
-                }
+                float sideOff = 14f + badge.Width * 0.5f;
+                float prefX = (item.TilePt.X - sideOff - badge.Width * 0.5f >= 6f)
+                    ? (item.TilePt.X - sideOff)
+                    : (item.TilePt.X + sideOff);
+                var chosen = FindNonOverlappingPillCenter(
+                    new Point2(prefX, item.TilePt.Y - 4f), badge.Width, badge.Height, gapPx: 4f, viewW, viewH, out _);
+                PlacePill(badge, chosen);
+                DrawCardLeader(item.TilePt, chosen, badge.Width, badge.Height, item.Accent);
             }
-
-            float legendMaxW = Math.Min(480f, viewW - 12f);
-            float legendMaxH = Math.Max(40f, viewH - 12f);
-            var legendCard = PrepareLandingCard(legendSb.ToString(), Math.Max(10, cardFont - 1), legendAccent, isSafe: false, legendMaxW, legendMaxH, out _);
-            if (!legendCard.HasContent)
-            {
-                _usedPills--;
-                HidePooledPill(legendCard);
-                return;
-            }
-
-            float dockX = Math.Max(6f + legendCard.Width * 0.5f, viewW - 8f - legendCard.Width * 0.5f);
-            float dockY = Math.Min(viewH - 8f - legendCard.Height * 0.5f, Math.Max(6f + legendCard.Height * 0.5f, 80f + legendCard.Height * 0.5f));
-            var legendPos = FindNonOverlappingPillCenter(
-                new Point2(dockX, dockY),
-                legendCard.Width,
-                legendCard.Height,
-                gapPx: 6f,
-                viewW,
-                viewH,
-                out _);
-            PlacePill(legendCard, legendPos);
         }
 
         private static string FormatCompactTileBadge(int tag, LandingTileThreatSummary summary)
         {
-            if (summary == null || summary.IsSafe)
-                return "[" + tag + "] 安全";
+            if (summary == null) return "[" + tag + "] 安全";
+            bool hasQualifier = summary.IsConditionalOnCurrentStatus ||
+                summary.HasEarlierStackedDefender ||
+                summary.HasEarlierCombatReduction ||
+                summary.HasConditionalTeammateKoRisk ||
+                summary.HasUnresolvedThreats;
+            string star = hasQualifier ? "*" : string.Empty;
+
+            if (summary.IsSafe)
+                return "[" + tag + "] 安全" + star;
             if (summary.HasAnyPositiveSupport)
                 return "[" + tag + "] " + LandingThreatPredictor.FormatProbabilityPercent2(
-                    summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.IsAnyAttackExactCertain);
+                    summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.IsAnyAttackExactCertain) + star;
             if (summary.HasConditionalTeammateKoRisk)
                 return "[" + tag + "] *条件风险";
             return "[" + tag + "] 待确认";

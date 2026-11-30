@@ -477,6 +477,7 @@ namespace MonsterPathPredictor.Runtime
 
             var logicalMonsters = _snapLogicalMonstersBuf;
             logicalMonsters.Clear();
+            bool hasUnresolvedSkippedMonsters = quarantinedHiddenIds.Count > 0;
             for (int i = 0; i < _rosterEntriesBuf.Count; i++)
             {
                 var entry = _rosterEntriesBuf[i];
@@ -502,6 +503,7 @@ namespace MonsterPathPredictor.Runtime
                 // same-ID 1018 respawn so the outgoing corpse can NEVER retire or initialize its replacement!
                 if (_reconnectReconciler.IsAwaitingPendingSpawnReplacement(mid))
                 {
+                    hasUnresolvedSkippedMonsters = true;
                     continue;
                 }
                 bool isCurrentlySuspendedWarden = _memories.TryGetValue(mid, out var existingWardenMem) && existingWardenMem.IsZeroHpSuspended;
@@ -519,6 +521,7 @@ namespace MonsterPathPredictor.Runtime
                     // Do not retire a monster awaiting a 1003 replacement on lagging pre-1003 zero HP!
                     if (_reconnectReconciler.IsAwaitingReplacement(mid))
                     {
+                        hasUnresolvedSkippedMonsters = true;
                         continue;
                     }
                     int dyingHeroId = SafeHeroId(pd);
@@ -569,8 +572,10 @@ namespace MonsterPathPredictor.Runtime
                 if (EvaluateMonsterPresence(mid, pd, board, animVis, allowRecordQuarantine: true) != UnitPresenceStatus.Present)
                 {
                     // Unknown late-enable / post-reconnect hidden unit (possible pre-absorbed model):
-                    // quarantine out of rank placeholders without blacklisting it in _retiredMonsterSec.
+                    // quarantine out of rank placeholders without blacklisting it in _retiredMonsterSec,
+                    // while surfacing uncertainty to landing threat evaluation (D2-H5).
                     quarantinedHiddenIds.Add(mid);
+                    hasUnresolvedSkippedMonsters = true;
                     continue;
                 }
 
@@ -1797,11 +1802,14 @@ namespace MonsterPathPredictor.Runtime
             // visual animator is temporarily unrenderable, D1-H2), and keep picker/overlay list strictly renderable.
             MonsterActionOrder.SortAndAssign(logicalMonsters, m => m.State);
             _latestLogicalThreatMonsters.Clear();
+            var exportedOnBoardThreatIds = new HashSet<long>();
             bool threatRosterIncomplete = !rosterAuthoritative ||
                 conflictingUnitIds.Count > 0 ||
                 !playersAuthoritative ||
                 !playerPositionsReady ||
-                HasUncoveredPresenceOverflow;
+                HasUncoveredPresenceOverflow ||
+                hasUnresolvedSkippedMonsters ||
+                _reconnectReconciler.HasAnyAwaitingReplacement;
             for (int i = 0; i < logicalMonsters.Count; i++)
             {
                 var lm = logicalMonsters[i];
@@ -1810,6 +1818,7 @@ namespace MonsterPathPredictor.Runtime
                     if (lm.State.CurrentLandId >= 0)
                     {
                         _latestLogicalThreatMonsters.Add(lm.State);
+                        exportedOnBoardThreatIds.Add(lm.State.MonsterId);
                     }
                     else if (lm.State.InitiatesMovementCombat &&
                              lm.State.IsNormalAggressive &&
@@ -1823,6 +1832,38 @@ namespace MonsterPathPredictor.Runtime
                 if (lm.CharacterRef != null && lm.State.CurrentLandId >= 0)
                 {
                     monsters.Add(lm);
+                }
+            }
+            // D2-H5: Reconcile newly announced 1018 spawns and fresh spawn IDs that have not yet appeared in
+            // Players.All() (or are awaiting same-ID replacement) before declaring the threat roster complete.
+            if (!threatRosterIncomplete)
+            {
+                foreach (var kv in _lastExplicitSpawnByUnit)
+                {
+                    long sid = kv.Key;
+                    var fp = kv.Value;
+                    if (fp.Retired || _presenceLedger.IsMarkedDisappeared(sid) || explicitDeadMonsterIds.Contains(sid))
+                        continue;
+                    if (fp.HasHp && fp.Hp <= 0) continue;
+                    if (MonsterDiceModel.IsNonMovementCombatHero(fp.HeroId)) continue;
+                    if (!exportedOnBoardThreatIds.Contains(sid))
+                    {
+                        threatRosterIncomplete = true;
+                        break;
+                    }
+                }
+            }
+            if (!threatRosterIncomplete && _freshSpawnedMonsterIds.Count > 0)
+            {
+                foreach (long fid in _freshSpawnedMonsterIds)
+                {
+                    if (!_presenceLedger.IsMarkedDisappeared(fid) &&
+                        !explicitDeadMonsterIds.Contains(fid) &&
+                        !exportedOnBoardThreatIds.Contains(fid))
+                    {
+                        threatRosterIncomplete = true;
+                        break;
+                    }
                 }
             }
             _latestThreatRosterIncomplete = threatRosterIncomplete;

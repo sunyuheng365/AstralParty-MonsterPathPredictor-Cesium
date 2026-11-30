@@ -170,6 +170,7 @@ namespace MonsterPathPredictor.Core
               .Append(displayName.Length).Append(':').Append(displayName).Append(':')
               .Append(m.IsNormalAggressive ? '1' : '0')
               .Append(m.IsThief ? '1' : '0')
+              .Append(CanMonsterInitiateMovementCombat(m) ? '1' : '0')
               .Append(m.ChasesProblemStudent ? '1' : '0')
               .Append(m.ChasesMandarinDuckMark ? '1' : '0').Append(':')
               .Append(m.CurrentLandId).Append(':')
@@ -246,6 +247,7 @@ namespace MonsterPathPredictor.Core
             var trackablePlayers = FilterTrackablePlayers(board, players);
             var activePlayers = FilterEffectivePlayers(monster, trackablePlayers);
             var shortestPathCache = new Dictionary<int, ShortestPathField>();
+            bool canInitiateCombat = CanMonsterInitiateMovementCombat(monster);
             Dictionary<int, List<TrackedPlayer>> combatPlayersByLand;
             Dictionary<int, List<TrackedPlayer>> stealPlayersByLand;
             if (monster.IsThief)
@@ -253,14 +255,19 @@ namespace MonsterPathPredictor.Core
                 combatPlayersByLand = EmptyPlayersByLand;
                 stealPlayersByLand = BuildPlayersByLand(activePlayers, combatEligibleOnly: false);
             }
-            else
+            else if (canInitiateCombat)
             {
                 var combatEligiblePlayers = FilterEffectivePlayers(monster, presentLivingPlayers);
                 combatPlayersByLand = BuildPlayersByLand(combatEligiblePlayers, combatEligibleOnly: true);
-                if (monster.IsNormalAggressive && monster.IsTaunted && monster.TauntTargetPlayerId != 0 && monster.RequiresCrimeTarget)
+                if (monster.IsTaunted && monster.TauntTargetPlayerId != 0 && monster.RequiresCrimeTarget)
                 {
                     AddTauntTargetToCombatMapIfEligible(combatPlayersByLand, presentLivingPlayers, monster.TauntTargetPlayerId);
                 }
+                stealPlayersByLand = EmptyPlayersByLand;
+            }
+            else
+            {
+                combatPlayersByLand = EmptyPlayersByLand;
                 stealPlayersByLand = EmptyPlayersByLand;
             }
 
@@ -324,39 +331,28 @@ namespace MonsterPathPredictor.Core
                     bool postCombatNow = state.HasEncounteredPlayer;
                     int clearedMarkLandId = state.ClearedMarkLandId;
                     bool bossTargetClearedNow = state.BossTargetCleared;
-                    bool splitMixedMarkedCombat = false;
-                    double markedCombatShare = 0.0;
-                    int clearedMarkLandIfMarked = clearedMarkLandId;
                     bool encounteredOnThisTile = false;
 
                     // When stepping onto a tile occupied by living player(s) during the walk (step > 0):
-                    // - Aggressive monster initiates combat only against CanBeAttacked players (excludes stealth buff 1270202).
+                    // - Combat-initiating aggressive monster fights ALL eligible defenders sequentially in
+                    //   ascending seat-slot order (1,200-replay verified 899/899). Any surviving continuation
+                    //   past a tile containing a priority-marked defender therefore fought that defender and
+                    //   cleared its boss lock (D2-H6).
                     // - Thief steals coins from living player(s) with Gold != 0, interrupting movement on a fork
                     //   so leaving that fork switches to Red > Blue.
                     if (step > 0 && !postCombatNow)
                     {
-                        if (monster.IsNormalAggressive && combatPlayersByLand.TryGetValue(state.LandId, out var targetsHere))
+                        if (canInitiateCombat && combatPlayersByLand.TryGetValue(state.LandId, out var targetsHere))
                         {
                             encounteredOnThisTile = true;
                             postCombatNow = true;
-                            // Replay-verified on 82015 (1795593160172877 R10 F4138): fighting a player whose mark
-                            // ALREADY expired does NOT clear BossTargetId in multi-step lookahead; only fighting
-                            // a target currently carrying the priority mark clears bossTargetClearedNow.
-                            // When a marked player and an unmarked player are stacked on the same tile, retain BOTH
-                            // clear/keep outcomes proportionally instead of letting a marked bystander always clear it.
                             if (monster.ChasesProblemStudent || monster.ChasesMandarinDuckMark)
                             {
                                 int markedCount = CountPriorityMarked(monster, targetsHere);
-                                if (markedCount == targetsHere.Count && markedCount > 0)
+                                if (markedCount > 0)
                                 {
                                     bossTargetClearedNow = true;
                                     if (monster.ChasesProblemStudent) clearedMarkLandId = state.LandId;
-                                }
-                                else if (markedCount > 0 && markedCount < targetsHere.Count && !bossTargetClearedNow)
-                                {
-                                    splitMixedMarkedCombat = true;
-                                    markedCombatShare = (double)markedCount / targetsHere.Count;
-                                    if (monster.ChasesProblemStudent) clearedMarkLandIfMarked = state.LandId;
                                 }
                             }
                             RecordCombat(combatMap, state.LandId, step, arrivalProb, targetsHere, isSteal: false);
@@ -387,40 +383,12 @@ namespace MonsterPathPredictor.Core
                         }
                     }
 
-                    int subBranchCount = splitMixedMarkedCombat ? 2 : 1;
-                    for (int sb = 0; sb < subBranchCount; sb++)
                     {
-                        double subProb;
-                        double subLogProb;
-                        int subClearedMarkLandId;
-                        bool subBossTargetCleared;
-                        if (splitMixedMarkedCombat)
-                        {
-                            if (sb == 0)
-                            {
-                                subProb = arrivalProb * markedCombatShare;
-                                subLogProb = arrivalLogProb + Math.Log(markedCombatShare);
-                                subClearedMarkLandId = clearedMarkLandIfMarked;
-                                subBossTargetCleared = true;
-                            }
-                            else
-                            {
-                                double unmarkedShare = 1.0 - markedCombatShare;
-                                subProb = arrivalProb * unmarkedShare;
-                                subLogProb = arrivalLogProb + Math.Log(unmarkedShare);
-                                subClearedMarkLandId = clearedMarkLandId;
-                                subBossTargetCleared = bossTargetClearedNow;
-                            }
-                        }
-                        else
-                        {
-                            subProb = arrivalProb;
-                            subLogProb = arrivalLogProb;
-                            subClearedMarkLandId = clearedMarkLandId;
-                            subBossTargetCleared = bossTargetClearedNow;
-                        }
+                        double subProb = arrivalProb;
+                        double subLogProb = arrivalLogProb;
+                        int subClearedMarkLandId = clearedMarkLandId;
+                        bool subBossTargetCleared = bossTargetClearedNow;
                         if (double.IsNegativeInfinity(subLogProb)) continue;
-                        if (sb > 0) stepActiveStateCount++;
 
                         StepOutcome outcome = step == 0
                             ? DecideFirstStep(board, monster, players, trackablePlayers, activePlayers, turnBossTargetId, freshMarkedAtTurnStart, subBossTargetCleared, shortestPathCache, options.PostCombatMode)
@@ -567,7 +535,7 @@ namespace MonsterPathPredictor.Core
                 bool afterCombat = finalState.Key.HasEncounteredPlayer;
                 if (maxSteps > 0 && !afterCombat)
                 {
-                    if (monster.IsNormalAggressive && combatPlayersByLand.TryGetValue(finalState.Key.LandId, out var endTargets))
+                    if (canInitiateCombat && combatPlayersByLand.TryGetValue(finalState.Key.LandId, out var endTargets))
                     {
                         RecordCombat(combatMap, finalState.Key.LandId, maxSteps, finalProb, endTargets, isSteal: false);
                         afterCombat = true;
@@ -2125,10 +2093,26 @@ namespace MonsterPathPredictor.Core
         }
 
         /// <summary>
+        /// Single shared movement-combat predicate used by BOTH <see cref="Plan"/> and
+        /// <see cref="ComputeFirstContactForLanding"/> so route previews and landing cards
+        /// always agree on passive / non-combat units (D2-M5).
+        /// </summary>
+        public static bool CanMonsterInitiateMovementCombat(MonsterState monster)
+        {
+            if (monster == null) return false;
+            return monster.InitiatesMovementCombat &&
+                   MonsterDiceModel.CanInitiateMovementCombat(
+                       monster.HeroId,
+                       monster.IsNormalAggressive,
+                       monster.IsThief,
+                       monster.DiceMode);
+        }
+
+        /// <summary>
         /// Lightweight first-contact evaluator for post-dice landing threat analysis.
         /// Shares all first-step, skill-displacement, taunt, crime, and boss-routing rules with <see cref="Plan"/>
         /// while avoiding overlay edge/fork/tile-step construction, preserving log-space positive support and
-        /// exact certainty, and supporting arbitrary 64-bit step horizons without an artificial 60-step cap.
+        /// exact certainty, returning per-tile defender groups in seat order, and supporting arbitrary 64-bit step horizons.
         /// </summary>
         public static FirstContactEvaluation ComputeFirstContactForLanding(
             BoardGraph board,
@@ -2137,13 +2121,13 @@ namespace MonsterPathPredictor.Core
             long targetPlayerId,
             int targetLandId,
             long maxSteps,
-            bool collectBlockingTeammates = true)
+            bool collectEncounterGroups = true)
         {
             if (board == null || monster == null || players == null || targetPlayerId == 0 || maxSteps <= 0L)
                 return FirstContactEvaluation.Empty;
             if (!board.Contains(monster.CurrentLandId) || !board.Contains(targetLandId))
                 return FirstContactEvaluation.Empty;
-            if (!monster.IsNormalAggressive || monster.IsThief || !monster.InitiatesMovementCombat)
+            if (!CanMonsterInitiateMovementCombat(monster))
                 return FirstContactEvaluation.Empty;
             if (monster.HasLaunchedFightThisTurn || monster.JustFoughtOnCurrentFork)
                 return FirstContactEvaluation.Empty;
@@ -2188,7 +2172,7 @@ namespace MonsterPathPredictor.Core
                 }
             }
 
-            if (targetPlayer == null && !collectBlockingTeammates)
+            if (targetPlayer == null && !collectEncounterGroups)
                 return FirstContactEvaluation.Empty;
 
             var shortestPathCache = new Dictionary<int, ShortestPathField>();
@@ -2209,7 +2193,7 @@ namespace MonsterPathPredictor.Core
             int workStepCap = (int)Math.Min(maxSteps, capLong);
 
             var targetHitsByStep = new Dictionary<int, (double Prob, double LogProb)>();
-            HashSet<long> blockingTeammates = null;
+            HashSet<int> encounteredCombatLandIds = null;
             bool anyNonTargetOutcome = false;
             var currentLayer = new Dictionary<(int LandId, int FromLandId), (double Prob, double LogProb)>
             {
@@ -2232,6 +2216,11 @@ namespace MonsterPathPredictor.Core
 
                     if (step > 0 && combatPlayersByLand.TryGetValue(st.LandId, out var targetsHere))
                     {
+                        if (collectEncounterGroups)
+                        {
+                            if (encounteredCombatLandIds == null) encounteredCombatLandIds = new HashSet<int>();
+                            encounteredCombatLandIds.Add(st.LandId);
+                        }
                         bool hitTarget = st.LandId == targetLandId && targetPlayer != null;
                         if (hitTarget)
                         {
@@ -2249,15 +2238,6 @@ namespace MonsterPathPredictor.Core
                         else
                         {
                             anyNonTargetOutcome = true;
-                            if (collectBlockingTeammates)
-                            {
-                                if (blockingTeammates == null) blockingTeammates = new HashSet<long>();
-                                for (int ti = 0; ti < targetsHere.Count; ti++)
-                                {
-                                    long pid = targetsHere[ti].PlayerId;
-                                    if (pid != targetPlayerId) blockingTeammates.Add(pid);
-                                }
-                            }
                         }
                         continue;
                     }
@@ -2269,7 +2249,7 @@ namespace MonsterPathPredictor.Core
                         continue;
                     }
 
-                    if (!collectBlockingTeammates)
+                    if (!collectEncounterGroups)
                     {
                         int dTarget = targetDistField.GetDistance(st.LandId);
                         if (dTarget == int.MaxValue || (long)dTarget > remainingSteps)
@@ -2334,10 +2314,13 @@ namespace MonsterPathPredictor.Core
             }
 
             bool hasUnresolvedHorizon = false;
-            if (remainingAtCap != null && remainingAtCap.Count > 0 && targetPlayer != null)
+            if (remainingAtCap != null && remainingAtCap.Count > 0 && (targetPlayer != null || collectEncounterGroups))
             {
                 long remainingBudget = maxSteps - workStepCap;
-                hasUnresolvedHorizon = CanReachTargetFromActiveWalkStates(
+                if (collectEncounterGroups && encounteredCombatLandIds == null)
+                    encounteredCombatLandIds = new HashSet<int>();
+
+                hasUnresolvedHorizon = ExplorePostCapReachability(
                     board,
                     monster,
                     players,
@@ -2345,6 +2328,9 @@ namespace MonsterPathPredictor.Core
                     activePlayers,
                     combatPlayersByLand,
                     targetLandId,
+                    targetPlayer != null,
+                    collectEncounterGroups,
+                    encounteredCombatLandIds,
                     remainingBudget,
                     remainingAtCap,
                     turnBossTargetId,
@@ -2383,22 +2369,35 @@ namespace MonsterPathPredictor.Core
                 }
             }
 
-            long[] blockerArray;
-            if (blockingTeammates == null || blockingTeammates.Count == 0)
+            IReadOnlyList<long>[] encounterGroups;
+            if (encounteredCombatLandIds == null || encounteredCombatLandIds.Count == 0)
             {
-                blockerArray = Array.Empty<long>();
+                encounterGroups = Array.Empty<IReadOnlyList<long>>();
             }
             else
             {
-                blockerArray = new long[blockingTeammates.Count];
-                blockingTeammates.CopyTo(blockerArray);
-                Array.Sort(blockerArray);
+                var sortedLandIds = new List<int>(encounteredCombatLandIds);
+                sortedLandIds.Sort();
+                encounterGroups = new IReadOnlyList<long>[sortedLandIds.Count];
+                for (int gi = 0; gi < sortedLandIds.Count; gi++)
+                {
+                    var tileDefs = combatPlayersByLand[sortedLandIds[gi]];
+                    var ordered = new List<TrackedPlayer>(tileDefs);
+                    ordered.Sort((a, b) =>
+                    {
+                        int sc = a.Slot.CompareTo(b.Slot);
+                        return sc != 0 ? sc : a.PlayerId.CompareTo(b.PlayerId);
+                    });
+                    var ids = new long[ordered.Count];
+                    for (int j = 0; j < ordered.Count; j++) ids[j] = ordered[j].PlayerId;
+                    encounterGroups[gi] = ids;
+                }
             }
 
-            return new FirstContactEvaluation(hits, blockerArray, allPathsHitTarget, hasUnresolvedHorizon);
+            return new FirstContactEvaluation(hits, encounterGroups, allPathsHitTarget, hasUnresolvedHorizon);
         }
 
-        private static bool CanReachTargetFromActiveWalkStates(
+        private static bool ExplorePostCapReachability(
             BoardGraph board,
             MonsterState monster,
             IReadOnlyList<TrackedPlayer> players,
@@ -2406,6 +2405,9 @@ namespace MonsterPathPredictor.Core
             List<TrackedPlayer> activePlayers,
             Dictionary<int, List<TrackedPlayer>> combatPlayersByLand,
             int targetLandId,
+            bool targetEligible,
+            bool collectEncounterGroups,
+            HashSet<int> encounteredCombatLandIds,
             long remainingBudget,
             List<(int LandId, int FromLandId)> startStates,
             long turnBossTargetId,
@@ -2420,12 +2422,16 @@ namespace MonsterPathPredictor.Core
             for (int i = 0; i < startStates.Count; i++)
             {
                 var s = startStates[i];
-                int d = targetField.GetDistance(s.LandId);
-                if (d == int.MaxValue || (long)d > remainingBudget) continue;
+                if (!collectEncounterGroups)
+                {
+                    int d = targetField.GetDistance(s.LandId);
+                    if (d == int.MaxValue || (long)d > remainingBudget) continue;
+                }
                 if (visited.Add(s)) queue.Enqueue((s.LandId, s.FromLandId, 0));
             }
 
             const int MaxClosureStates = 8192;
+            bool unresolvedTarget = false;
             while (queue.Count > 0 && visited.Count <= MaxClosureStates)
             {
                 var cur = queue.Dequeue();
@@ -2453,16 +2459,30 @@ namespace MonsterPathPredictor.Core
                     var tr = outcome.Transitions[i];
                     if (double.IsNegativeInfinity(tr.LogProb)) continue;
                     int nextLand = tr.NextLandId;
-                    if (nextLand == targetLandId) return true;
-                    if (combatPlayersByLand.ContainsKey(nextLand)) continue; // absorbed before target
+                    if (combatPlayersByLand.TryGetValue(nextLand, out _))
+                    {
+                        if (collectEncounterGroups && encounteredCombatLandIds != null)
+                        {
+                            encounteredCombatLandIds.Add(nextLand);
+                        }
+                        if (targetEligible && nextLand == targetLandId)
+                        {
+                            unresolvedTarget = true;
+                            if (!collectEncounterGroups) return true;
+                        }
+                        continue; // absorbed at first combat tile
+                    }
                     int nextDepth = cur.Depth + 1;
-                    int d = targetField.GetDistance(nextLand);
-                    if (d == int.MaxValue || (long)nextDepth + d > remainingBudget) continue;
+                    if (!collectEncounterGroups)
+                    {
+                        int d = targetField.GetDistance(nextLand);
+                        if (d == int.MaxValue || (long)nextDepth + d > remainingBudget) continue;
+                    }
                     var nk = (nextLand, cur.LandId);
                     if (visited.Add(nk)) queue.Enqueue((nextLand, cur.LandId, nextDepth));
                 }
             }
-            return visited.Count > MaxClosureStates;
+            return unresolvedTarget || visited.Count > MaxClosureStates;
         }
 
         private static bool TryMulChecked(long a, long b, out long prod)

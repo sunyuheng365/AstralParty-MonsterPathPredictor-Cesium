@@ -178,11 +178,17 @@ namespace MonsterPathPredictor.Core
             if (a == null || b == null) return false;
             bool aAlive = !a.HasHp || a.Hp > 0;
             bool bAlive = !b.HasHp || b.Hp > 0;
-            if (a.HeroId != b.HeroId ||
+            string nameA = !string.IsNullOrEmpty(a.DisplayName) ? a.DisplayName : (a.Name ?? string.Empty);
+            string nameB = !string.IsNullOrEmpty(b.DisplayName) ? b.DisplayName : (b.Name ?? string.Empty);
+            if (!string.Equals(nameA, nameB, StringComparison.Ordinal) ||
+                a.HeroId != b.HeroId ||
                 aAlive != bAlive ||
                 a.IsNormalAggressive != b.IsNormalAggressive ||
                 a.IsThief != b.IsThief ||
                 a.InitiatesMovementCombat != b.InitiatesMovementCombat ||
+                a.ActionOrderRank != b.ActionOrderRank ||
+                a.ActionWeight != b.ActionWeight ||
+                a.SpawnSequence != b.SpawnSequence ||
                 a.IsCurrentlyActing != b.IsCurrentlyActing ||
                 a.HasActedThisRound != b.HasActedThisRound ||
                 a.CurrentLandId != b.CurrentLandId ||
@@ -220,11 +226,7 @@ namespace MonsterPathPredictor.Core
             int rankB = b.EvalState.ActionOrderRank > 0 ? b.EvalState.ActionOrderRank : int.MaxValue;
             int cmp = rankA.CompareTo(rankB);
             if (cmp != 0) return cmp;
-            int seqA = a.EvalState.SpawnSequence > 0 ? a.EvalState.SpawnSequence : int.MaxValue;
-            int seqB = b.EvalState.SpawnSequence > 0 ? b.EvalState.SpawnSequence : int.MaxValue;
-            cmp = seqA.CompareTo(seqB);
-            if (cmp != 0) return cmp;
-            return a.EvalState.MonsterId.CompareTo(b.EvalState.MonsterId);
+            return MonsterActionOrder.CompareBaseRoundPriority(a.EvalState, b.EvalState);
         }
 
         private static MonsterState CloneForUpcomingTurn(MonsterState src, string displayName)
@@ -287,21 +289,11 @@ namespace MonsterPathPredictor.Core
             bool unresolvedRoster)
         {
             var origSelf = players[localPlayerIdx];
-            bool hasCrimeRestrictedMonster = false;
-            for (int i = 0; i < eligibleMonsters.Count; i++)
-            {
-                if (eligibleMonsters[i].EvalState.RequiresCrimeTarget)
-                {
-                    hasCrimeRestrictedMonster = true;
-                    break;
-                }
-            }
-
-            string qualificationNote = BuildStatusQualificationNote(origSelf, eligibleMonsters.Count > 0, hasCrimeRestrictedMonster);
-            bool isConditionalStatus = !string.IsNullOrEmpty(qualificationNote);
-
             if (!origSelf.CanBeAttacked || eligibleMonsters.Count == 0)
             {
+                string stealthNote = (!origSelf.CanBeAttacked && eligibleMonsters.Count > 0)
+                    ? "按当前隐匿/免战状态估算"
+                    : string.Empty;
                 var emptySummary = new LandingTileThreatSummary(
                     candidateLandId,
                     Array.Empty<LandingMonsterThreatEntry>(),
@@ -311,90 +303,217 @@ namespace MonsterPathPredictor.Core
                     isAnyAttackExactCertain: false,
                     hasEarlierStackedDefender: false,
                     hasUnresolvedThreats: unresolvedRoster,
-                    isConditionalOnCurrentStatus: isConditionalStatus,
-                    qualificationNote: qualificationNote,
+                    isConditionalOnCurrentStatus: !string.IsNullOrEmpty(stealthNote),
+                    qualificationNote: stealthNote,
                     formattedCardText: string.Empty);
                 return WithFormattedCard(emptySummary, maxDisplayEntries);
             }
 
             var hypotheticalPlayers = new List<TrackedPlayer>(players.Count);
+            var trackedTeammates = new List<TrackedPlayer>(4);
+            var teammateBitById = new Dictionary<long, int>(4);
             for (int i = 0; i < players.Count; i++)
             {
-                hypotheticalPlayers.Add(i == localPlayerIdx
+                var p = i == localPlayerIdx
                     ? ClonePlayerAtLand(origSelf, candidateLandId, isAliveOverride: true)
-                    : players[i]);
+                    : players[i];
+                hypotheticalPlayers.Add(p);
+                if (i != localPlayerIdx && p != null && p.IsAlive && !p.IsConfirmedAbsent &&
+                    !p.IsPresenceQuarantined && board.Contains(p.LandId) && trackedTeammates.Count < 10)
+                {
+                    trackedTeammates.Add(p);
+                }
             }
+            trackedTeammates.Sort((a, b) =>
+            {
+                int sc = a.Slot.CompareTo(b.Slot);
+                return sc != 0 ? sc : a.PlayerId.CompareTo(b.PlayerId);
+            });
+            for (int ti = 0; ti < trackedTeammates.Count; ti++)
+            {
+                teammateBitById[trackedTeammates[ti].PlayerId] = ti;
+            }
+
+            ulong fullAliveMask = trackedTeammates.Count == 0 ? 0UL : ((1UL << trackedTeammates.Count) - 1UL);
+            // Track reachable survivor-bitmask -> whether an attack on localPlayer is already 100% certain along every path reaching this mask.
+            var reachableMasks = new Dictionary<ulong, bool> { [fullAliveMask] = false };
+            var playersByMaskCache = new Dictionary<ulong, List<TrackedPlayer>> { [fullAliveMask] = hypotheticalPlayers };
 
             var entries = new List<LandingMonsterThreatEntry>();
             var conditionalThreats = new List<LandingConditionalThreatEntry>();
-            var earlierThreatenedTeammates = new List<long>(4);
-            var earlierThreatenedSet = new HashSet<long>();
-
             double anyAttackProb = 0.0;
             bool hasAnyPositiveSupport = false;
-            bool isAnyAttackExactCertain = false;
             bool anyEarlierStackedDefender = false;
+            bool anyEarlierCombatReduction = false;
             bool hasUnresolved = unresolvedRoster;
 
             for (int mi = 0; mi < eligibleMonsters.Count; mi++)
             {
                 var item = eligibleMonsters[mi];
-                var eval = MonsterPathEngine.ComputeFirstContactForLanding(
-                    board,
-                    item.EvalState,
-                    hypotheticalPlayers,
-                    localPlayerId,
-                    candidateLandId,
-                    item.Distribution.MaxSteps,
-                    collectBlockingTeammates: true);
+                var orderedMasks = new List<ulong>(reachableMasks.Keys);
+                orderedMasks.Sort((a, b) => b.CompareTo(a)); // Evaluate fullAliveMask first
 
-                if (eval.HasUnresolvedHorizon) hasUnresolved = true;
+                var nextReachable = new Dictionary<ulong, bool>(orderedMasks.Count * 2);
+                LandingMonsterThreatEntry baselineEntry = null;
+                LandingMonsterThreatEntry bestHigherEntry = null;
+                ulong bestHigherMask = fullAliveMask;
+                bool hasReduction = false;
+                double minProbAcrossMasks = 1.0;
+                ulong reductionMask = fullAliveMask;
 
-                double baselineMonsterProb = 0.0;
-                bool baselinePositive = false;
-                var grouped = BuildGroupedEntry(item, eval);
-                if (grouped != null)
+                for (int mki = 0; mki < orderedMasks.Count; mki++)
                 {
-                    entries.Add(grouped);
-                    baselineMonsterProb = grouped.AttackProbability;
-                    baselinePositive = grouped.HasPositiveSupport;
-                    if (grouped.HasPositiveSupport) hasAnyPositiveSupport = true;
-                    if (grouped.IsExactCertain) isAnyAttackExactCertain = true;
-                    if (grouped.HasEarlierStackedDefender) anyEarlierStackedDefender = true;
-                    // Numerically stable accumulation preserving ultra-small probabilities like 2.77e-17 (D1-M7).
-                    double p = Math.Max(0.0, Math.Min(1.0, grouped.AttackProbability));
+                    ulong mask = orderedMasks[mki];
+                    bool priorGuaranteed = reachableMasks[mask];
+                    if (!playersByMaskCache.TryGetValue(mask, out var maskPlayers))
+                    {
+                        maskPlayers = BuildPlayersForSurvivorMask(hypotheticalPlayers, trackedTeammates, mask);
+                        playersByMaskCache[mask] = maskPlayers;
+                    }
+
+                    var eval = MonsterPathEngine.ComputeFirstContactForLanding(
+                        board,
+                        item.EvalState,
+                        maskPlayers,
+                        localPlayerId,
+                        candidateLandId,
+                        item.Distribution.MaxSteps,
+                        collectEncounterGroups: true);
+
+                    if (eval.HasUnresolvedHorizon)
+                    {
+                        hasUnresolved = true;
+                    }
+
+                    var grouped = BuildGroupedEntry(item, eval);
+                    bool hitGuaranteedHere = grouped != null && grouped.IsExactCertain;
+                    bool nextGuaranteedBase = priorGuaranteed || hitGuaranteedHere;
+                    MergeReachableMask(nextReachable, mask, nextGuaranteedBase);
+
+                    if (mask == fullAliveMask)
+                    {
+                        baselineEntry = grouped;
+                        minProbAcrossMasks = grouped != null ? grouped.AttackProbability : 0.0;
+                    }
+                    else
+                    {
+                        if (IsStrictlyHigherOutcome(grouped, baselineEntry))
+                        {
+                            if (bestHigherEntry == null || IsStrictlyHigherOutcome(grouped, bestHigherEntry))
+                            {
+                                bestHigherEntry = grouped;
+                                bestHigherMask = mask;
+                            }
+                        }
+                        if (IsStrictlyLowerOutcome(grouped, baselineEntry))
+                        {
+                            double pHere = grouped != null ? grouped.AttackProbability : 0.0;
+                            if (!hasReduction || pHere < minProbAcrossMasks)
+                            {
+                                minProbAcrossMasks = pHere;
+                                reductionMask = mask;
+                            }
+                            hasReduction = true;
+                        }
+                    }
+
+                    // Advance reachable survivor masks strictly along single-encounter defender groups (D2-H2/H3):
+                    // separate fork outcomes remain separate groups; stacked defenders on one tile can yield any non-empty KO subset.
+                    for (int gi = 0; gi < eval.EncounterDefenderGroups.Count; gi++)
+                    {
+                        var group = eval.EncounterDefenderGroups[gi];
+                        var groupBits = new List<int>(group.Count);
+                        for (int di = 0; di < group.Count; di++)
+                        {
+                            if (teammateBitById.TryGetValue(group[di], out int bitIdx) && ((mask & (1UL << bitIdx)) != 0UL))
+                            {
+                                groupBits.Add(bitIdx);
+                            }
+                        }
+                        if (groupBits.Count == 0) continue;
+                        int subsetCount = 1 << Math.Min(groupBits.Count, 10);
+                        for (int sub = 1; sub < subsetCount; sub++)
+                        {
+                            ulong koBits = 0UL;
+                            for (int bi = 0; bi < groupBits.Count && bi < 10; bi++)
+                            {
+                                if ((sub & (1 << bi)) != 0) koBits |= (1UL << groupBits[bi]);
+                            }
+                            ulong nextMask = mask & ~koBits;
+                            MergeReachableMask(nextReachable, nextMask, nextGuaranteedBase);
+                        }
+                    }
+                }
+
+                reachableMasks = nextReachable;
+
+                if (baselineEntry != null)
+                {
+                    if (hasReduction)
+                    {
+                        anyEarlierCombatReduction = true;
+                        string redWho = FormatKnockedOutTeammatesLabel(trackedTeammates, fullAliveMask, reductionMask);
+                        baselineEntry = new LandingMonsterThreatEntry(
+                            baselineEntry.MonsterId,
+                            baselineEntry.MonsterName,
+                            baselineEntry.ActionOrderRank,
+                            baselineEntry.DistanceSteps,
+                            baselineEntry.PathProbability,
+                            baselineEntry.RollReachProbability,
+                            baselineEntry.AttackProbability,
+                            baselineEntry.LogAttackProbability,
+                            baselineEntry.HasPositiveSupport,
+                            isExactCertain: false,
+                            baselineEntry.HasEarlierStackedDefender,
+                            baselineEntry.DiceMode,
+                            baselineEntry.NetMoveModifier,
+                            baselineEntry.DistanceBreakdowns,
+                            minAttackProbabilityAcrossReachableStates: minProbAcrossMasks,
+                            hasEarlierCombatReduction: true,
+                            reductionConditionTeammatesLabel: redWho);
+                    }
+                    entries.Add(baselineEntry);
+                    if (baselineEntry.HasPositiveSupport) hasAnyPositiveSupport = true;
+                    if (baselineEntry.HasEarlierStackedDefender) anyEarlierStackedDefender = true;
+                    double p = Math.Max(0.0, Math.Min(1.0, baselineEntry.AttackProbability));
                     anyAttackProb += (1.0 - anyAttackProb) * p;
                 }
 
-                // D1-H9: If any earlier-acting monster could fight a teammate, check whether knocking out
-                // any subset of those teammates unlocks or increases this later monster's attack on localPlayer.
-                if (earlierThreatenedTeammates.Count > 0)
+                if (bestHigherEntry != null)
                 {
-                    var cond = TryFindWorstConditionalTeammateKoThreat(
-                        board,
-                        item,
-                        hypotheticalPlayers,
-                        localPlayerId,
-                        candidateLandId,
-                        earlierThreatenedTeammates,
-                        baselineMonsterProb,
-                        baselinePositive,
-                        ref hasUnresolved);
-                    if (cond != null)
-                    {
-                        conditionalThreats.Add(cond);
-                    }
+                    string koWho = FormatKnockedOutTeammatesLabel(trackedTeammates, fullAliveMask, bestHigherMask);
+                    conditionalThreats.Add(new LandingConditionalThreatEntry(
+                        bestHigherEntry.MonsterId,
+                        bestHigherEntry.MonsterName,
+                        bestHigherEntry.ActionOrderRank,
+                        bestHigherEntry.DistanceSteps,
+                        bestHigherEntry.AttackProbability,
+                        bestHigherEntry.HasPositiveSupport,
+                        bestHigherEntry.IsExactCertain,
+                        koWho,
+                        bestHigherEntry.LogAttackProbability,
+                        bestHigherEntry.HasEarlierStackedDefender,
+                        bestHigherEntry.DistanceBreakdowns));
                 }
+            }
 
-                for (int bi = 0; bi < eval.BlockingTeammateIds.Count; bi++)
+            // Unconditional certainty holds ONLY when EVERY reachable earlier-combat history guarantees an attack (D2-H4).
+            bool isAnyAttackExactCertain = entries.Count > 0 && !hasUnresolved && reachableMasks.Count > 0;
+            if (isAnyAttackExactCertain)
+            {
+                foreach (var kv in reachableMasks)
                 {
-                    long tid = eval.BlockingTeammateIds[bi];
-                    if (tid != 0 && tid != localPlayerId && earlierThreatenedSet.Add(tid))
+                    if (!kv.Value)
                     {
-                        earlierThreatenedTeammates.Add(tid);
+                        isAnyAttackExactCertain = false;
+                        break;
                     }
                 }
             }
+
+            string qualificationNote = BuildExactCrimeQualificationNote(
+                board, eligibleMonsters, hypotheticalPlayers, localPlayerIdx, localPlayerId, candidateLandId, origSelf, entries);
+            bool isConditionalStatus = !string.IsNullOrEmpty(qualificationNote);
 
             entries.Sort(CompareThreatEntries);
             conditionalThreats.Sort(CompareConditionalEntries);
@@ -413,21 +532,71 @@ namespace MonsterPathPredictor.Core
                 hasUnresolved,
                 isConditionalStatus,
                 qualificationNote,
-                formattedCardText: string.Empty);
+                formattedCardText: string.Empty,
+                hasEarlierCombatReduction: anyEarlierCombatReduction);
 
             return WithFormattedCard(rawSummary, maxDisplayEntries);
         }
 
-        private static string BuildStatusQualificationNote(
+        private static string BuildExactCrimeQualificationNote(
+            BoardGraph board,
+            List<EligibleMonsterEval> eligibleMonsters,
+            List<TrackedPlayer> hypotheticalPlayers,
+            int localPlayerIdx,
+            long localPlayerId,
+            int candidateLandId,
             TrackedPlayer origSelf,
-            bool hasUpcomingMonsters,
-            bool hasCrimeRestrictedMonster)
+            List<LandingMonsterThreatEntry> baselineEntries)
         {
-            if (!hasUpcomingMonsters || origSelf == null) return string.Empty;
-            if (!origSelf.CanBeAttacked)
-                return "按当前隐匿/免战状态估算";
-            if (hasCrimeRestrictedMonster && origSelf.CrimeNum <= 0)
-                return "按当前0罪证状态估算（回合末若增罪证将变危）";
+            if (origSelf == null || origSelf.CrimeNum > 0 || eligibleMonsters.Count == 0)
+                return string.Empty;
+
+            // D2-L2: Only surface a zero-crime caveat when at least one RequiresCrimeTarget monster
+            // actually poses strictly higher risk if localPlayer acquires CrimeNum > 0!
+            List<TrackedPlayer> crimeOnePlayers = null;
+            for (int i = 0; i < eligibleMonsters.Count; i++)
+            {
+                var item = eligibleMonsters[i];
+                if (!item.EvalState.RequiresCrimeTarget) continue;
+
+                LandingMonsterThreatEntry baseForMonster = null;
+                for (int ei = 0; ei < baselineEntries.Count; ei++)
+                {
+                    if (baselineEntries[ei].MonsterId == item.EvalState.MonsterId)
+                    {
+                        baseForMonster = baselineEntries[ei];
+                        break;
+                    }
+                }
+                if (baseForMonster != null && baseForMonster.IsExactCertain) continue;
+
+                if (crimeOnePlayers == null)
+                {
+                    crimeOnePlayers = new List<TrackedPlayer>(hypotheticalPlayers.Count);
+                    for (int pi = 0; pi < hypotheticalPlayers.Count; pi++)
+                    {
+                        if (pi == localPlayerIdx)
+                        {
+                            var cp = ClonePlayerAtLand(origSelf, candidateLandId, isAliveOverride: true);
+                            cp.CrimeNum = 1;
+                            crimeOnePlayers.Add(cp);
+                        }
+                        else
+                        {
+                            crimeOnePlayers.Add(hypotheticalPlayers[pi]);
+                        }
+                    }
+                }
+
+                var evalCrime = MonsterPathEngine.ComputeFirstContactForLanding(
+                    board, item.EvalState, crimeOnePlayers, localPlayerId, candidateLandId, item.Distribution.MaxSteps, collectEncounterGroups: false);
+                var groupedCrime = BuildGroupedEntry(item, evalCrime);
+                if (IsStrictlyHigherOutcome(groupedCrime, baseForMonster))
+                {
+                    return "按当前0罪证估算（若获得罪证将变危）";
+                }
+            }
+
             return string.Empty;
         }
 
@@ -517,110 +686,84 @@ namespace MonsterPathPredictor.Core
                 breakdowns);
         }
 
-        private static LandingConditionalThreatEntry TryFindWorstConditionalTeammateKoThreat(
-            BoardGraph board,
-            EligibleMonsterEval item,
-            List<TrackedPlayer> basePlayers,
-            long localPlayerId,
-            int candidateLandId,
-            List<long> earlierThreatenedTeammates,
-            double baselineProb,
-            bool baselinePositive,
-            ref bool hasUnresolved)
+        private static void MergeReachableMask(Dictionary<ulong, bool> dict, ulong mask, bool guaranteed)
         {
-            int n = earlierThreatenedTeammates.Count;
-            // In 4-player matches n <= 3 (max 7 non-empty subsets); if synthetic test has >3, test full-KO set.
-            int maskCount = n <= 3 ? ((1 << n) - 1) : 1;
-
-            LandingMonsterThreatEntry bestEntry = null;
-            int bestMask = 0;
-
-            for (int mi = 1; mi <= maskCount; mi++)
-            {
-                int mask = n <= 3 ? mi : -1;
-                var koPlayers = new List<TrackedPlayer>(basePlayers.Count);
-                for (int pi = 0; pi < basePlayers.Count; pi++)
-                {
-                    var p = basePlayers[pi];
-                    bool knockedOut = false;
-                    if (p != null && p.PlayerId != localPlayerId)
-                    {
-                        if (mask < 0)
-                        {
-                            knockedOut = earlierThreatenedTeammates.Contains(p.PlayerId);
-                        }
-                        else
-                        {
-                            for (int bi = 0; bi < n; bi++)
-                            {
-                                if ((mask & (1 << bi)) != 0 && earlierThreatenedTeammates[bi] == p.PlayerId)
-                                {
-                                    knockedOut = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    koPlayers.Add(knockedOut ? ClonePlayerAtLand(p, p.LandId, isAliveOverride: false) : p);
-                }
-
-                var eval = MonsterPathEngine.ComputeFirstContactForLanding(
-                    board,
-                    item.EvalState,
-                    koPlayers,
-                    localPlayerId,
-                    candidateLandId,
-                    item.Distribution.MaxSteps,
-                    collectBlockingTeammates: false);
-                if (eval.HasUnresolvedHorizon) hasUnresolved = true;
-
-                var grouped = BuildGroupedEntry(item, eval);
-                if (grouped == null || !grouped.HasPositiveSupport) continue;
-
-                bool meaningfullyHigher = !baselinePositive ||
-                    (grouped.IsExactCertain && baselineProb < 1.0) ||
-                    (grouped.AttackProbability > baselineProb + 1e-12);
-                if (!meaningfullyHigher) continue;
-
-                if (bestEntry == null ||
-                    grouped.AttackProbability > bestEntry.AttackProbability ||
-                    (grouped.AttackProbability == bestEntry.AttackProbability && grouped.DistanceSteps < bestEntry.DistanceSteps))
-                {
-                    bestEntry = grouped;
-                    bestMask = mask;
-                }
-            }
-
-            if (bestEntry == null) return null;
-
-            var koLabels = new List<string>(n);
-            for (int bi = 0; bi < n; bi++)
-            {
-                if (bestMask >= 0 && (bestMask & (1 << bi)) == 0) continue;
-                long tid = earlierThreatenedTeammates[bi];
-                koLabels.Add(ResolvePlayerSeatLabel(basePlayers, tid));
-            }
-            koLabels.Sort(StringComparer.Ordinal);
-
-            return new LandingConditionalThreatEntry(
-                bestEntry.MonsterId,
-                bestEntry.MonsterName,
-                bestEntry.ActionOrderRank,
-                bestEntry.DistanceSteps,
-                bestEntry.AttackProbability,
-                bestEntry.HasPositiveSupport,
-                bestEntry.IsExactCertain,
-                string.Join("/", koLabels));
+            if (dict.TryGetValue(mask, out bool prev))
+                dict[mask] = prev && guaranteed;
+            else
+                dict[mask] = guaranteed;
         }
 
-        private static string ResolvePlayerSeatLabel(List<TrackedPlayer> players, long playerId)
+        private static List<TrackedPlayer> BuildPlayersForSurvivorMask(
+            List<TrackedPlayer> basePlayers,
+            List<TrackedPlayer> trackedTeammates,
+            ulong aliveMask)
         {
-            for (int i = 0; i < players.Count; i++)
+            var deadIds = new HashSet<long>();
+            for (int ti = 0; ti < trackedTeammates.Count; ti++)
             {
-                var p = players[i];
-                if (p != null && p.PlayerId == playerId) return p.SeatTag;
+                if ((aliveMask & (1UL << ti)) == 0UL)
+                {
+                    deadIds.Add(trackedTeammates[ti].PlayerId);
+                }
             }
-            return "队友";
+            if (deadIds.Count == 0) return basePlayers;
+
+            var list = new List<TrackedPlayer>(basePlayers.Count);
+            for (int i = 0; i < basePlayers.Count; i++)
+            {
+                var p = basePlayers[i];
+                if (p != null && deadIds.Contains(p.PlayerId))
+                    list.Add(ClonePlayerAtLand(p, p.LandId, isAliveOverride: false));
+                else
+                    list.Add(p);
+            }
+            return list;
+        }
+
+        private static string FormatKnockedOutTeammatesLabel(
+            List<TrackedPlayer> trackedTeammates,
+            ulong fullAliveMask,
+            ulong survivorMask)
+        {
+            ulong koMask = fullAliveMask & ~survivorMask;
+            if (koMask == 0UL) return "前序队友";
+            var labels = new List<string>(trackedTeammates.Count);
+            for (int ti = 0; ti < trackedTeammates.Count; ti++)
+            {
+                if ((koMask & (1UL << ti)) != 0UL) labels.Add(trackedTeammates[ti].SeatTag);
+            }
+            return labels.Count > 0 ? string.Join("/", labels) : "前序队友";
+        }
+
+        /// <summary>
+        /// Exact outcome comparison preserving support, certainty, and log-space probabilities
+        /// without fixed linear epsilon thresholds (D2-L3).
+        /// </summary>
+        private static int CompareOutcomeStrength(LandingMonsterThreatEntry a, LandingMonsterThreatEntry b)
+        {
+            bool aPos = a != null && a.HasPositiveSupport;
+            bool bPos = b != null && b.HasPositiveSupport;
+            if (aPos != bPos) return aPos ? 1 : -1;
+            if (!aPos) return 0;
+
+            if (a.IsExactCertain != b.IsExactCertain) return a.IsExactCertain ? 1 : -1;
+
+            // Compare linear probabilities first when distinguishable, then exact log-space probabilities
+            // (preserving tiny positive differences and underflowed log ordering, D2-L3).
+            int cmp = a.AttackProbability.CompareTo(b.AttackProbability);
+            if (cmp != 0) return cmp;
+            return a.LogAttackProbability.CompareTo(b.LogAttackProbability);
+        }
+
+        private static bool IsStrictlyHigherOutcome(LandingMonsterThreatEntry candidate, LandingMonsterThreatEntry reference)
+        {
+            return CompareOutcomeStrength(candidate, reference) > 0;
+        }
+
+        private static bool IsStrictlyLowerOutcome(LandingMonsterThreatEntry candidate, LandingMonsterThreatEntry reference)
+        {
+            return CompareOutcomeStrength(candidate, reference) < 0;
         }
 
         private static TrackedPlayer ClonePlayerAtLand(TrackedPlayer p, int landId, bool isAliveOverride)
@@ -662,7 +805,11 @@ namespace MonsterPathPredictor.Core
 
         private static int CompareConditionalEntries(LandingConditionalThreatEntry a, LandingConditionalThreatEntry b)
         {
-            int cmp = b.AttackProbability.CompareTo(a.AttackProbability);
+            int cmp = b.IsExactCertain.CompareTo(a.IsExactCertain);
+            if (cmp != 0) return cmp;
+            cmp = b.AttackProbability.CompareTo(a.AttackProbability);
+            if (cmp != 0) return cmp;
+            cmp = b.LogAttackProbability.CompareTo(a.LogAttackProbability);
             if (cmp != 0) return cmp;
             cmp = a.DistanceSteps.CompareTo(b.DistanceSteps);
             if (cmp != 0) return cmp;
@@ -690,19 +837,19 @@ namespace MonsterPathPredictor.Core
             return rounded.ToString("0.00", CultureInfo.InvariantCulture) + "%";
         }
 
-        public static string FormatThreatLine(int index1Based, LandingMonsterThreatEntry entry)
+        private static void AppendDistanceSpec(
+            int primaryDistance,
+            IReadOnlyList<LandingThreatDistanceBreakdown> breakdowns,
+            out string distanceText,
+            out string breakdownText)
         {
-            if (entry == null) return string.Empty;
-            string name = !string.IsNullOrEmpty(entry.MonsterName) ? entry.MonsterName : ("怪物#" + entry.MonsterId);
-            string probText = FormatProbabilityPercent2(entry.AttackProbability, entry.HasPositiveSupport, entry.IsExactCertain);
-
-            if (entry.DistanceBreakdowns != null && entry.DistanceBreakdowns.Count > 1)
+            if (breakdowns != null && breakdowns.Count > 1)
             {
                 var distSb = new StringBuilder(16);
                 var detailSb = new StringBuilder(32);
-                for (int i = 0; i < entry.DistanceBreakdowns.Count; i++)
+                for (int i = 0; i < breakdowns.Count; i++)
                 {
-                    var bd = entry.DistanceBreakdowns[i];
+                    var bd = breakdowns[i];
                     if (i > 0)
                     {
                         distSb.Append('/');
@@ -713,16 +860,38 @@ namespace MonsterPathPredictor.Core
                             .Append("格")
                             .Append(FormatProbabilityPercent2(bd.AttackProbability, bd.HasPositiveSupport, bd.IsExactCertain));
                 }
-                return index1Based.ToString(CultureInfo.InvariantCulture) +
-                       ".会被 " + name + " 追击 " + distSb +
-                       " 格后攻击，概率：" + probText +
-                       "（" + detailSb + "）";
+                distanceText = distSb.ToString();
+                breakdownText = "（" + detailSb + "）";
+                return;
             }
+            distanceText = primaryDistance.ToString(CultureInfo.InvariantCulture);
+            breakdownText = string.Empty;
+        }
 
-            return index1Based.ToString(CultureInfo.InvariantCulture) +
-                   ".会被 " + name + " 追击 " +
-                   entry.DistanceSteps.ToString(CultureInfo.InvariantCulture) +
-                   " 格后攻击，概率：" + probText;
+        public static string FormatThreatLine(int index1Based, LandingMonsterThreatEntry entry)
+        {
+            if (entry == null) return string.Empty;
+            string name = !string.IsNullOrEmpty(entry.MonsterName) ? entry.MonsterName : ("怪物#" + entry.MonsterId);
+            bool baseExact = entry.IsExactCertain || (entry.HasEarlierCombatReduction && entry.AttackProbability >= 1.0);
+            string probText = FormatProbabilityPercent2(entry.AttackProbability, entry.HasPositiveSupport, baseExact);
+            AppendDistanceSpec(entry.DistanceSteps, entry.DistanceBreakdowns, out string distText, out string breakdownText);
+
+            string line = index1Based.ToString(CultureInfo.InvariantCulture) +
+                          ".会被 " + name + " 追击 " + distText +
+                          " 格后攻击，概率：" + probText + breakdownText;
+
+            if (entry.HasEarlierCombatReduction)
+            {
+                string who = !string.IsNullOrEmpty(entry.ReductionConditionTeammatesLabel)
+                    ? entry.ReductionConditionTeammatesLabel
+                    : "前序队友";
+                string minText = FormatProbabilityPercent2(
+                    entry.MinAttackProbabilityAcrossReachableStates,
+                    hasPositiveSupport: entry.MinAttackProbabilityAcrossReachableStates > 0.0,
+                    isExactCertain: false);
+                line += "（若" + who + "阵亡降至" + minText + "）";
+            }
+            return line;
         }
 
         public static string FormatConditionalThreatLine(LandingConditionalThreatEntry cond)
@@ -730,10 +899,13 @@ namespace MonsterPathPredictor.Core
             if (cond == null) return string.Empty;
             string name = !string.IsNullOrEmpty(cond.MonsterName) ? cond.MonsterName : ("怪物#" + cond.MonsterId);
             string koWho = !string.IsNullOrEmpty(cond.BlockingTeammatesLabel) ? cond.BlockingTeammatesLabel : "前序队友";
-            return "*若" + koWho + "阵亡，可能被 " + name + " 追击 " +
-                   cond.DistanceSteps.ToString(CultureInfo.InvariantCulture) +
+            AppendDistanceSpec(cond.DistanceSteps, cond.DistanceBreakdowns, out string distText, out string breakdownText);
+            string stackNote = cond.HasEarlierStackedDefender ? "（需怪物未被同格前序队友反杀）" : string.Empty;
+
+            return "*若" + koWho + "阵亡，可能被 " + name + " 追击 " + distText +
                    " 格后攻击，概率：" +
-                   FormatProbabilityPercent2(cond.AttackProbability, cond.HasPositiveSupport, cond.IsExactCertain);
+                   FormatProbabilityPercent2(cond.AttackProbability, cond.HasPositiveSupport, cond.IsExactCertain) +
+                   breakdownText + stackNote;
         }
 
         public static List<string> GetAllThreatLines(LandingTileThreatSummary summary)
@@ -859,11 +1031,27 @@ namespace MonsterPathPredictor.Core
                 sb.Append("\n综合受击概率：")
                   .Append(FormatProbabilityPercent2(summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.IsAnyAttackExactCertain));
             }
+            if (summary.HasEarlierStackedDefender)
+            {
+                sb.Append("\n*同格含前序队友（按前序队友未反杀怪物计）");
+            }
+            if (summary.HasUnresolvedThreats)
+            {
+                sb.Append("\n*存在未就绪或超程怪物，结果待确认");
+            }
+            if (summary.IsConditionalOnCurrentStatus && !string.IsNullOrEmpty(summary.QualificationNote))
+            {
+                sb.Append("\n*").Append(summary.QualificationNote);
+            }
             return sb.ToString();
         }
 
         private static LandingTileThreatSummary WithFormattedCard(LandingTileThreatSummary s, int maxDisplayEntries)
         {
+            string formatted = FormatCardText(s, maxDisplayEntries);
+            string full = (maxDisplayEntries <= 0 || s.Entries.Count <= maxDisplayEntries)
+                ? formatted
+                : FormatCardText(s, maxDisplayEntries: 0);
             return new LandingTileThreatSummary(
                 s.CandidateLandId,
                 s.Entries,
@@ -875,7 +1063,9 @@ namespace MonsterPathPredictor.Core
                 s.HasUnresolvedThreats,
                 s.IsConditionalOnCurrentStatus,
                 s.QualificationNote,
-                FormatCardText(s, maxDisplayEntries));
+                formatted,
+                s.HasEarlierCombatReduction,
+                full);
         }
 
         /// <summary>
@@ -953,7 +1143,7 @@ namespace MonsterPathPredictor.Core
                       .Append(m.ChasesProblemStudent ? '1' : '0')
                       .Append(m.ChasesMandarinDuckMark ? '1' : '0').Append(':')
                       .Append(m.BossTargetPlayerId).Append(':')
-                      .Append(m.ActionOrderRank).Append(':').Append(m.SpawnSequence).Append(':')
+                      .Append(m.ActionOrderRank).Append(':').Append(m.ActionWeight).Append(':').Append(m.SpawnSequence).Append(':')
                       .Append(m.CurrentLandId).Append(':').Append(m.FromLandId).Append(':')
                       .Append((int)m.SkillMoveKind).Append(':').Append(m.SkillMovePushDirectionLandId).Append(':').Append(m.SkillMovePushFromLandId).Append(':')
                       .Append((int)m.DiceMode).Append(':').Append(m.ExtraAddMovePoint).Append(':').Append(m.ExtraMinusMovePoint).Append(':');

@@ -557,6 +557,41 @@ namespace MonsterPathPredictor.Tests
             var cachedMap = GetField<Dictionary<long, (bool HasAdd, int Add, bool HasMinus, int Minus)>>(tracker, "_cachedLiveAddMoveByUnit");
             Assert.False(cachedMap.ContainsKey(901));
         }
+
+        [Fact]
+        public void Production_D2_H7_NotSelect_And_CrimeNum_ProtocolAuthority_DefeatsAbaLag()
+        {
+            var tracker = new MonsterStateTracker();
+            var nsMap = GetField<Dictionary<long, bool>>(tracker, "_eventNotSelectByUnit");
+            var crimeMap = GetField<Dictionary<long, int>>(tracker, "_eventCrimeByUnit");
+
+            // Protocol observed false -> true -> false; live property first shows original false, then lagging true!
+            nsMap[501] = false;
+            crimeMap[501] = 2;
+
+            var prop = (global::Core.Unit.BattleProperty)RuntimeHelpers.GetUninitializedObject(typeof(global::Core.Unit.BattleProperty));
+            var nsRx = new Tools.ReadOnlyReactiveProperty<bool>(false);
+            SetField(prop, "NotSelect", nsRx);
+            var rp = (GameLogic.RoomPlayer)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.RoomPlayer));
+            rp.Property = prop;
+            var pd = (GameLogic.BattlePlayerData)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.BattlePlayerData));
+            pd.player = rp;
+
+            // Verify TryReadCrimeNumLiveFirst keeps protocol 2 authoritative until incarnation reset
+            var tryCrime = typeof(MonsterStateTracker).GetMethod("TryReadCrimeNumLiveFirst", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(tryCrime);
+            int? c1 = (int?)tryCrime.Invoke(tracker, new object[] { pd, 501L, null, false });
+            Assert.Equal(2, c1);
+
+            // Delayed live NotSelect flips to intermediate true -> protocol false MUST remain authoritative!
+            nsRx.SetValue(true);
+            Assert.False(nsMap[501]);
+
+            // Incarnation retirement clears both protocol overrides
+            Invoke(tracker, "ClearUnitIncarnationState", 501L, false, -1L);
+            Assert.False(nsMap.ContainsKey(501));
+            Assert.False(crimeMap.ContainsKey(501));
+        }
     }
 }
 #endif

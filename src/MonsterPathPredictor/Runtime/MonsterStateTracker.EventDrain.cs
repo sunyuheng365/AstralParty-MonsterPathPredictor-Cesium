@@ -67,12 +67,8 @@ namespace MonsterPathPredictor.Runtime
                 if (dr.OwnerId <= 0 || dr.DiceSeq <= _lastConsumedDiceSeq) continue;
                 if (dr.EventSeq > 0 && _incarnationGate.IsSupersededByClosure(dr.OwnerId, dr.EventSeq)) continue;
                 if (_lastFullSnapshotResetSeq > 0 && dr.EventSeq > 0 && dr.EventSeq <= _lastFullSnapshotResetSeq) continue;
-                // D3-H8: A boss throwing dice proves it is awake.
-                if (_sleepingBossUnitIds.Remove(dr.OwnerId) ||
-                    (_memories.TryGetValue(dr.OwnerId, out var diceMem) && diceMem.LastHeroId == 1004))
-                {
-                    _awakeBossUnitIds.Add(dr.OwnerId);
-                }
+                // D4-H6: Record boss wake in unified receipt-sequence domain so drain order cannot invert Sleep vs Dice!
+                if (dr.EventSeq > 0) RecordBossUnitPhase(dr.OwnerId, isAwake: true, dr.EventSeq);
                 if (!_pendingDiceByOwner.TryGetValue(dr.OwnerId, out var seqs))
                 {
                     seqs = new List<DiceRollRecord>(4);
@@ -547,6 +543,19 @@ namespace MonsterPathPredictor.Runtime
                     {
                         continue;
                     }
+                    // D4-H2: Enforce the exact same inferred-reconnect Hero-identity boundary on Disappear
+                    // so a pre-reconnect outgoing Disappear can NEVER close the replacement unit!
+                    if (_lastExplicitFullSnapshotResetSeq > 0 && pe.Seq <= _lastExplicitFullSnapshotResetSeq)
+                    {
+                        continue;
+                    }
+                    if (_lastFullSnapshotResetWasInferred && _lastFullSnapshotResetSeq > 0 && pe.Seq <= _lastFullSnapshotResetSeq)
+                    {
+                        if (!IsDemonstrablyForInferredReplacement(pe.UnitId, pe.HasObservedHeroRefAtReceipt, pe.ObservedHeroRefAtReceipt))
+                        {
+                            continue;
+                        }
+                    }
                     // Close the disappearing incarnation IMMEDIATELY at its actual Disappear sequence BEFORE any
                     // later Spawn so a same-batch Spawn -> Buff is NEVER discarded!
                     long disCutoff = pe.ClosureSeq > 0 ? pe.ClosureSeq : pe.Seq;
@@ -671,6 +680,16 @@ namespace MonsterPathPredictor.Runtime
                                 _freshSpawnVisibilityExemptIds.Add(pe.UnitId);
                             }
                         }
+                        else if ((IsRetiredSpawnFingerprint(pe.UnitId) || _retiredMonsterSec.ContainsKey(pe.UnitId)) &&
+                                 (!_lastExplicitSpawnByUnit.TryGetValue(pe.UnitId, out var retDupFp) || !retDupFp.HasBoundHeroRef))
+                        {
+                            // D4-M2: Identical-payload 1018 arriving after an unbound retirement may be a genuine
+                            // replacement whose new Hero hasn't projected yet — save its spawn cutoff until live Hero resolves it!
+                            if (!_ambiguousDuplicateSpawnByUnit.TryGetValue(pe.UnitId, out var prevAmbig) || pe.Seq > prevAmbig.Seq)
+                            {
+                                _ambiguousDuplicateSpawnByUnit[pe.UnitId] = pe;
+                            }
+                        }
                         return;
             }
 
@@ -712,21 +731,15 @@ namespace MonsterPathPredictor.Runtime
             _retiredMonsterSec.Remove(pe.UnitId);
             _retiredZeroHpWardenIds.Remove(pe.UnitId);
             _firstSightingWardenReviveUntilSec.Remove(pe.UnitId);
+            _ambiguousDuplicateSpawnByUnit.Remove(pe.UnitId);
             _quarantinedMonsterIds.Remove(pe.UnitId);
+            _quarantinedMonsterMetaByUnit.Remove(pe.UnitId);
             _retiredLethalMonsterByUnit.Remove(pe.UnitId);
             if (pe.SpawnHeroId == 1004)
             {
-                // D3-H8: Pirate King 1004 spawns dormant unless PveBossActive is already true.
-                if (_hasSnapshotPveBossActive && _snapshotPveBossActive)
-                {
-                    _awakeBossUnitIds.Add(pe.UnitId);
-                    _sleepingBossUnitIds.Remove(pe.UnitId);
-                }
-                else
-                {
-                    _sleepingBossUnitIds.Add(pe.UnitId);
-                    _awakeBossUnitIds.Remove(pe.UnitId);
-                }
+                // D3-H8 / D4-H6: Pirate King 1004 spawns dormant unless PveBossActive is already true at this seq.
+                bool awakeAtSpawn = _hasPveBossGlobalPhase && _pveBossGlobalAwake;
+                RecordBossUnitPhase(pe.UnitId, awakeAtSpawn, pe.Seq);
             }
             if (!pe.HasSpawnHp || pe.SpawnHp > 0)
             {
@@ -1186,14 +1199,10 @@ namespace MonsterPathPredictor.Runtime
                     if (!_lastWalkSeqByUnit.TryGetValue(mv.UnitId, out long prevWalkSeq) || mv.Seq > prevWalkSeq)
                         _lastWalkSeqByUnit[mv.UnitId] = mv.Seq;
                     _observedWalkSinceSnapshotIds.Add(mv.UnitId);
-                    if (mv.UnitId > 0)
+                    if (mv.UnitId > 0 && mv.Seq > 0)
                     {
-                        // D3-H8: A boss walking proves it is awake.
-                        if (_sleepingBossUnitIds.Remove(mv.UnitId) ||
-                            (_memories.TryGetValue(mv.UnitId, out var walkMem) && walkMem.LastHeroId == 1004))
-                        {
-                            _awakeBossUnitIds.Add(mv.UnitId);
-                        }
+                        // D4-H6: Record boss walk wake in unified receipt-sequence domain.
+                        RecordBossUnitPhase(mv.UnitId, isAwake: true, mv.Seq);
                     }
                     _appliedStateRevision++;
                     if (mv.IsMoveEnd &&
@@ -1334,7 +1343,13 @@ namespace MonsterPathPredictor.Runtime
                 for (int bi = 0; bi < _drainBuffOverflowsBuf.Count; bi++)
                 {
                     var bo = _drainBuffOverflowsBuf[bi];
-                    if (!IsMatchingEventStamp(bo.MatchRoomId, bo.MatchStartTime, bo.MatchGen)) continue;
+                    if (!IsMatchingEventStamp(bo.MatchRoomId, bo.MatchStartTime, bo.MatchGen))
+                    {
+                        // D4-M1: Park incoming-match buff overflow invalidations instead of discarding!
+                        if (IsIncomingOtherMatchStamp(bo.MatchRoomId, bo.MatchStartTime))
+                            ParkOtherMatchRecord(_parkedOtherMatchBuffOverflows, bo);
+                        continue;
+                    }
                     if (bo.UnitId <= 0) continue;
                     if (_incarnationGate.IsSupersededByClosure(bo.UnitId, bo.Seq)) continue;
                     if (_lastExplicitFullSnapshotResetSeq > 0 && bo.Seq <= _lastExplicitFullSnapshotResetSeq) continue;
@@ -1385,12 +1400,8 @@ namespace MonsterPathPredictor.Runtime
                     if (_lastFullSnapshotResetSeq > 0 && c.EventSeq <= _lastFullSnapshotResetSeq) continue;
                     if (c.AttackerId != 0 && !_incarnationGate.IsSupersededByClosure(c.AttackerId, c.EventSeq))
                     {
-                        // D3-H8: Initiating an attack (AttackerId only — never DefenderId!) proves Boss 1004 is awake.
-                        if (_sleepingBossUnitIds.Remove(c.AttackerId) ||
-                            (_memories.TryGetValue(c.AttackerId, out var atkMem) && atkMem.LastHeroId == 1004))
-                        {
-                            _awakeBossUnitIds.Add(c.AttackerId);
-                        }
+                        // D4-H6: Initiating an attack (AttackerId only — never DefenderId!) proves wake at c.EventSeq.
+                        if (c.EventSeq > 0) RecordBossUnitPhase(c.AttackerId, isAwake: true, c.EventSeq);
                         ResolveUnitBossMarksAtDrain(
                             c.AttackerId,
                             c.AttackerLiveBossMarkEntries,
@@ -1520,6 +1531,10 @@ namespace MonsterPathPredictor.Runtime
                         _unitBuffLedgers[uid] = map;
                     }
                     map.ApplyOperation(la.BuffOp, la.BuffEntries);
+                    if (la.BuffOp == 0 && (!_lastFullBuffOpSeqByUnit.TryGetValue(uid, out long prevFullSeq) || la.Seq > prevFullSeq))
+                    {
+                        _lastFullBuffOpSeqByUnit[uid] = la.Seq;
+                    }
                     if (map.HasCompleteInventory &&
                         _buffOverflowPendingReseedByUnit.TryGetValue(uid, out long overflowSeq) &&
                         la.Seq > overflowSeq)
@@ -1551,25 +1566,12 @@ namespace MonsterPathPredictor.Runtime
             // Caller MUST hold _eventOrderLock.
             foreach (var bucket in _overflowAttrBuckets.Values)
             {
-                if (bucket.HasHp)
+                if (bucket.HpOps != null && bucket.HpOps.Count > 0)
                 {
-                    _drainAttrsBuf.Add(new LiveAttrEvent
+                    for (int hi = 0; hi < bucket.HpOps.Count; hi++)
                     {
-                        Seq = bucket.HpSeq,
-                        OrderSeq = bucket.HpOrderSeq,
-                        BaselineCutoffSeq = bucket.HpBaselineCutoffSeq,
-                        FromDeferredEffect = bucket.HpFromDeferred,
-                        UnitId = bucket.UnitId,
-                        HasHp = true,
-                        RealHp = bucket.RealHp,
-                        RealChangeHp = bucket.RealChangeHp,
-                        MaxHp = bucket.MaxHp,
-                        ObservedHeroRefAtReceipt = bucket.HpHeroRef,
-                        HasObservedHeroRefAtReceipt = bucket.HasHpHeroRef,
-                        MatchRoomId = bucket.MatchRoomId,
-                        MatchStartTime = bucket.MatchStartTime,
-                        MatchGeneration = bucket.MatchGeneration
-                    });
+                        _drainAttrsBuf.Add(bucket.HpOps[hi]);
+                    }
                 }
                 if (bucket.HasGold)
                 {
@@ -1660,6 +1662,65 @@ namespace MonsterPathPredictor.Runtime
             _overflowAttrBuckets.Clear();
         }
 
+        private void RecordBossUnitPhase(long unitId, bool isAwake, long seq)
+        {
+            if (unitId <= 0 || seq <= 0) return;
+            if (_bossPhaseByUnit.TryGetValue(unitId, out var prev) && seq < prev.Seq) return;
+            _bossPhaseByUnit[unitId] = (isAwake, seq);
+        }
+
+        private void RecordBossGlobalPhase(bool isAwake, long seq)
+        {
+            if (seq <= 0) return;
+            if (!_hasPveBossGlobalPhase || seq >= _pveBossGlobalPhaseSeq)
+            {
+                _hasPveBossGlobalPhase = true;
+                _pveBossGlobalAwake = isAwake;
+                _pveBossGlobalPhaseSeq = seq;
+            }
+            if (_bossPhaseByUnit.Count > 0)
+            {
+                var keys = new List<long>(_bossPhaseByUnit.Keys);
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    long uid = keys[i];
+                    if (_bossPhaseByUnit[uid].Seq <= seq)
+                    {
+                        _bossPhaseByUnit[uid] = (isAwake, seq);
+                    }
+                }
+            }
+            foreach (var kv in _memories)
+            {
+                if (kv.Value != null && kv.Value.LastHeroId == 1004)
+                {
+                    RecordBossUnitPhase(kv.Key, isAwake, seq);
+                }
+            }
+        }
+
+        private bool IsBossKnownSleeping(long unitId)
+        {
+            if (_bossPhaseByUnit.TryGetValue(unitId, out var uPhase))
+            {
+                if (_hasPveBossGlobalPhase && _pveBossGlobalPhaseSeq > uPhase.Seq)
+                    return !_pveBossGlobalAwake;
+                return !uPhase.IsAwake;
+            }
+            return _hasPveBossGlobalPhase && !_pveBossGlobalAwake;
+        }
+
+        private bool IsBossKnownAwake(long unitId)
+        {
+            if (_bossPhaseByUnit.TryGetValue(unitId, out var uPhase))
+            {
+                if (_hasPveBossGlobalPhase && _pveBossGlobalPhaseSeq > uPhase.Seq)
+                    return _pveBossGlobalAwake;
+                return uPhase.IsAwake;
+            }
+            return _hasPveBossGlobalPhase && _pveBossGlobalAwake;
+        }
+
         private void ApplyDrainedBossPhaseEvents()
         {
             if (_drainBossPhaseBuf.Count > 1)
@@ -1678,32 +1739,13 @@ namespace MonsterPathPredictor.Runtime
                 if (_lastExplicitFullSnapshotResetSeq > 0 && bp.Seq <= _lastExplicitFullSnapshotResetSeq) continue;
                 if (bp.IsMapWideWake)
                 {
-                    _hasSnapshotPveBossActive = true;
-                    _snapshotPveBossActive = true;
-                    foreach (long sid in _sleepingBossUnitIds) _awakeBossUnitIds.Add(sid);
-                    _sleepingBossUnitIds.Clear();
-                    foreach (var kv in _memories)
-                    {
-                        if (kv.Value != null && kv.Value.LastHeroId == 1004)
-                        {
-                            _awakeBossUnitIds.Add(kv.Key);
-                        }
-                    }
+                    RecordBossGlobalPhase(isAwake: true, bp.Seq);
                     _appliedStateRevision++;
                 }
                 else if (bp.UnitId > 0)
                 {
                     if (_incarnationGate.IsSupersededByClosure(bp.UnitId, bp.Seq)) continue;
-                    if (bp.IsSleep)
-                    {
-                        _sleepingBossUnitIds.Add(bp.UnitId);
-                        _awakeBossUnitIds.Remove(bp.UnitId);
-                    }
-                    else
-                    {
-                        _awakeBossUnitIds.Add(bp.UnitId);
-                        _sleepingBossUnitIds.Remove(bp.UnitId);
-                    }
+                    RecordBossUnitPhase(bp.UnitId, isAwake: !bp.IsSleep, bp.Seq);
                     _appliedStateRevision++;
                 }
             }

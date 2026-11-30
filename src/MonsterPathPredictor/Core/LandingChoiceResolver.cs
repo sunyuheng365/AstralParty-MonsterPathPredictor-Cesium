@@ -78,8 +78,17 @@ namespace MonsterPathPredictor.Core
                     return result;
                 }
 
-                if (!validFirstEdges.Contains(path[1])) continue;
                 if (!IsValidNonBacktrackWalk(board, path)) continue;
+                // D4-M5: RoadLineManager.GetPossiblePaths searches the exact same selectable first-edge set
+                // that MoveArrowManager.CreateArrow builds arrows for. A valid non-backtrack leaf starting on
+                // an edge outside enabledFirstEdges proves either _arrowPool is still partially constructed or
+                // _SearchPossiblePaths still belongs to a prior choice generation.
+                if (!validFirstEdges.Contains(path[1]))
+                {
+                    mismatchedSearchGeneration = true;
+                    result.Clear();
+                    return result;
+                }
 
                 coveredFirstEdges.Add(path[1]);
                 int terminal = path[path.Count - 1];
@@ -130,7 +139,8 @@ namespace MonsterPathPredictor.Core
             var cur = leaf;
             while (cur != null)
             {
-                if (!visited.Add(cur) || segments.Count >= maxChainSegments)
+                // D4-L2: Apply work cap to visited nodes on every iteration (including empty-path segments).
+                if (visited.Count >= maxChainSegments || !visited.Add(cur))
                 {
                     chainInvalid = true;
                     return null;
@@ -509,8 +519,24 @@ namespace MonsterPathPredictor.Core
             if (EstimateVisualUnits(line) <= maxVisualUnits || maxVisualUnits < 6) return line;
             var sb = new StringBuilder(line.Length + 8);
             int used = 0;
-            for (int i = 0; i < line.Length; i++)
+            int i = 0;
+            while (i < line.Length)
             {
+                // D4-L1: Keep numeric percentage tokens (e.g. 100.00%, >99.99%, <0.01%, 0.00%) atomic when wrapping!
+                if (TryReadAtomicPercentToken(line, i, out int tokLen))
+                {
+                    string tok = line.Substring(i, tokLen);
+                    int tokUnits = EstimateVisualUnits(tok);
+                    if (used > 0 && used + tokUnits > maxVisualUnits)
+                    {
+                        sb.Append('\n').Append("  ");
+                        used = 2;
+                    }
+                    sb.Append(tok);
+                    used += tokUnits;
+                    i += tokLen;
+                    continue;
+                }
                 char ch = line[i];
                 int u = ch > 0x7F ? 2 : 1;
                 if (used > 0 && used + u > maxVisualUnits)
@@ -520,8 +546,34 @@ namespace MonsterPathPredictor.Core
                 }
                 sb.Append(ch);
                 used += u;
+                i++;
             }
             return sb.ToString();
+        }
+
+        private static bool TryReadAtomicPercentToken(string s, int start, out int length)
+        {
+            length = 0;
+            if (string.IsNullOrEmpty(s) || start < 0 || start >= s.Length) return false;
+            int p = start;
+            if (s[p] == '<' || s[p] == '>') p++;
+            int digitStart = p;
+            while (p < s.Length && s[p] >= '0' && s[p] <= '9') p++;
+            if (p == digitStart) return false;
+            if (p < s.Length && s[p] == '.')
+            {
+                p++;
+                int fracStart = p;
+                while (p < s.Length && s[p] >= '0' && s[p] <= '9') p++;
+                if (p == fracStart) return false;
+            }
+            if (p < s.Length && s[p] == '%')
+            {
+                p++;
+                length = p - start;
+                return true;
+            }
+            return false;
         }
 
         private static string CompactSuffixKeepingPercentage(string suffix)
@@ -563,6 +615,86 @@ namespace MonsterPathPredictor.Core
             }
             if (end <= 0) end = 1;
             return text.Substring(0, end) + "…";
+        }
+    }
+
+    /// <summary>
+    /// Tracks positive choice-generation identity (<c>_actionSn</c> vs <c>RoadLineManager._SearchPossiblePaths</c>
+    /// object identity and <c>DestroyRoad</c> teardown state) so a partially constructed arrow pool or missed
+    /// closed frame can never validate a stale prior choice's search results (D3-M1 / D4-M5).
+    /// </summary>
+    public sealed class LandingChoiceGenerationGuard
+    {
+        private object _closedFirstRef;
+        private object _closedLastRef;
+        private long _lastConfirmedActionSn;
+        private object _lastConfirmedFirstRef;
+        private object _lastConfirmedLastRef;
+
+        public void Reset()
+        {
+            _closedFirstRef = null;
+            _closedLastRef = null;
+            _lastConfirmedActionSn = 0;
+            _lastConfirmedFirstRef = null;
+            _lastConfirmedLastRef = null;
+        }
+
+        public void RecordClosed(object firstSearchRef, object lastSearchRef)
+        {
+            if (firstSearchRef != null)
+            {
+                _closedFirstRef = firstSearchRef;
+                _closedLastRef = lastSearchRef;
+            }
+        }
+
+        public bool IsSearchFreshForChoice(
+            long actionSn,
+            bool hasConsistentActionSn,
+            object firstSearchRef,
+            object lastSearchRef,
+            bool isDestroyedPriorGeneration)
+        {
+            if (firstSearchRef == null || isDestroyedPriorGeneration)
+                return false;
+
+            if (_closedFirstRef != null &&
+                ReferenceEquals(firstSearchRef, _closedFirstRef) &&
+                ReferenceEquals(lastSearchRef, _closedLastRef))
+            {
+                return false;
+            }
+
+            // D4-M5: Even when the closed frame was missed, a new _actionSn paired with the previous
+            // choice's _SearchPossiblePaths references proves GeneratePath() has not yet run for this choice.
+            if (hasConsistentActionSn &&
+                actionSn > 0 &&
+                _lastConfirmedActionSn > 0 &&
+                actionSn != _lastConfirmedActionSn &&
+                ReferenceEquals(firstSearchRef, _lastConfirmedFirstRef) &&
+                ReferenceEquals(lastSearchRef, _lastConfirmedLastRef))
+            {
+                return false;
+            }
+
+            return true;
+        }
+
+        public void CommitVerifiedChoice(
+            long actionSn,
+            bool hasConsistentActionSn,
+            object firstSearchRef,
+            object lastSearchRef)
+        {
+            _closedFirstRef = null;
+            _closedLastRef = null;
+            if (hasConsistentActionSn && actionSn > 0 && firstSearchRef != null)
+            {
+                _lastConfirmedActionSn = actionSn;
+                _lastConfirmedFirstRef = firstSearchRef;
+                _lastConfirmedLastRef = lastSearchRef;
+            }
         }
     }
 }

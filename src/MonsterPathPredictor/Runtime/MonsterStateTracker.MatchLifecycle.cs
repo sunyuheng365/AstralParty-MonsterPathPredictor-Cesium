@@ -65,10 +65,23 @@ namespace MonsterPathPredictor.Runtime
             _activeActorLastSeenLandId = -1;
             _activeActorLastSeenFromVisual = false;
             _activeActorSteppedThisTurn = false;
-            if (isReplaySnapshotSeek && snapshotRound >= 0 && snapshotRound < _roundTracker.LastObservedRound)
+            if (isReplaySnapshotSeek)
             {
-                // D3-L3: Backward 1113 replay seek rebuilds room directly at an earlier round.
+                // D3-L3 / D4-M6: Any interactive replay seek (backward, forward, or within the same round)
+                // rebuilds the room directly from a snapshot; reset round/acted state and clear stale queued
+                // turn/round tokens so monotonic polling does not clamp the sought round back!
                 _roundTracker.ResetForReplaySeek(snapshotRound);
+                lock (_eventOrderLock)
+                {
+                    _latestQueuedRound = snapshotRound >= 0 ? snapshotRound : -1;
+                    _latestQueuedRoundSeq = resetSeq;
+                    _latestQueuedRoundRoomId = _matchRoomId;
+                    _latestQueuedRoundTime = _matchStartTime;
+                    _latestQueuedRoundGen = Volatile.Read(ref _matchGeneration);
+                    _latestQueuedActionStartActorId = 0;
+                }
+                _pendingDiceByOwner.Clear();
+                _pendingReseedRoundTracker = true;
             }
             else if (snapshotRound >= 0 && snapshotRound > _roundTracker.LastObservedRound)
             {
@@ -91,8 +104,11 @@ namespace MonsterPathPredictor.Runtime
             _freshSpawnVisibilityExemptIds.Clear();
             _quarantinedHeroIds.Clear();
             _quarantinedMonsterIds.Clear();
+            _quarantinedMonsterMetaByUnit.Clear();
             _firstSightingWardenReviveUntilSec.Clear();
             _buffOverflowPendingReseedByUnit.Clear();
+            _lastFullBuffOpSeqByUnit.Clear();
+            _ambiguousDuplicateSpawnByUnit.Clear();
             _expectedFullSnapshotMonsters.Clear();
             if (snapshotMonsters != null)
             {
@@ -100,20 +116,31 @@ namespace MonsterPathPredictor.Runtime
                 for (int smi = 0; smi < snapshotMonsters.Count; smi++)
                 {
                     var sm = snapshotMonsters[smi];
-                    if (sm.UnitId > 0) _expectedFullSnapshotMonsters[sm.UnitId] = sm;
+                    if (sm.UnitId > 0)
+                    {
+                        _expectedFullSnapshotMonsters[sm.UnitId] = sm;
+                        // D4-H3: Supersede pre-snapshot retirement markers for IDs explicitly listed alive!
+                        if (!sm.HasHp || sm.Hp > 0)
+                        {
+                            _retiredMonsterSec.Remove(sm.UnitId);
+                            _retiredZeroHpWardenIds.Remove(sm.UnitId);
+                            _retiredLethalMonsterByUnit.Remove(sm.UnitId);
+                        }
+                    }
                 }
             }
-            else if (!isInferredReconnect)
+            else
             {
+                // D4-M3: Never leave _hasExpectedFullSnapshotMonsters=true with an empty map on inferred reconnect!
                 _hasExpectedFullSnapshotMonsters = false;
             }
-            // D3-H8: Seed Pirate King 1004 sleep/wake activity phase from verified full-snapshot PveBossActive.
-            _sleepingBossUnitIds.Clear();
-            _awakeBossUnitIds.Clear();
+            // D3-H8 / D4-H6: Seed unified Pirate King 1004 receipt-sequence phase from verified full-snapshot PveBossActive.
+            _bossPhaseByUnit.Clear();
             if (hasSnapshotPveBossActive)
             {
-                _hasSnapshotPveBossActive = true;
-                _snapshotPveBossActive = snapshotPveBossActive;
+                _hasPveBossGlobalPhase = true;
+                _pveBossGlobalAwake = snapshotPveBossActive;
+                _pveBossGlobalPhaseSeq = resetSeq;
                 if (snapshotMonsters != null)
                 {
                     for (int smi = 0; smi < snapshotMonsters.Count; smi++)
@@ -121,16 +148,16 @@ namespace MonsterPathPredictor.Runtime
                         var sm = snapshotMonsters[smi];
                         if (sm.UnitId > 0 && sm.HeroId == 1004)
                         {
-                            if (snapshotPveBossActive) _awakeBossUnitIds.Add(sm.UnitId);
-                            else _sleepingBossUnitIds.Add(sm.UnitId);
+                            _bossPhaseByUnit[sm.UnitId] = (snapshotPveBossActive, resetSeq);
                         }
                     }
                 }
             }
             else if (!isInferredReconnect)
             {
-                _hasSnapshotPveBossActive = false;
-                _snapshotPveBossActive = false;
+                _hasPveBossGlobalPhase = false;
+                _pveBossGlobalAwake = false;
+                _pveBossGlobalPhaseSeq = 0;
             }
             _lastExplicitSpawnByUnit.Clear();
             _retiredSpawnFingerprintsByUnit.Clear();
@@ -184,31 +211,42 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
 
-            foreach (var m in _memories.Values)
+            if (isReplaySnapshotSeek)
             {
-                m.HasBeenObservedVisible = false;
-                m.VisibleHeroRef = null;
-                m.VisibleCharacterRef = null;
-                m.VisibleSnapshotGen = -1;
-                // Mark existing monsters to rebaseline position + refreshed protocol fronts together on the
-                // replacement roster while preserving persistent identity (SpawnSequence, NameOrdinal, NameBucket)!
-                m.AwaitingFreshSnapshotBaseline = true;
-                m.PendingActionEndSeed = true;
-                m.PendingBossLockSeed = true;
-                m.LastAppliedFacingEventSeq = 0;
-                m.ExplicitFrontNodeIds = null;
-                m.ExplicitFrontLandId = -1;
-                m.ExplicitFrontFromLandId = -1;
-                m.ExplicitFrontFromUpdateLand = false;
-                m.ArrivedByNormalWalk = false;
-                m.HasPendingExpectedFrom = false;
-                m.PendingExpectedCoversAll = false;
-                m.PendingExpectedIsPursuit = false;
-                m.PendingExpectedVisualFromLandId = -1;
-                m.FacingOccurrenceEpoch++;
-                m.ArrowLoad.Reset();
-                m.ZeroHpSuspendedSinceSec = -1.0;
-                m.SawZeroLiveHpDuringSuspension = false;
+                // D4-M6: Seeking in a replay can jump backward or across turns in the same round; clear
+                // future-round monster memories, retirements, and reconciler bindings so the rebuilt room reseeds cleanly.
+                _memories.Clear();
+                _retiredMonsterSec.Clear();
+                _reconnectReconciler.Reset();
+            }
+            else
+            {
+                foreach (var m in _memories.Values)
+                {
+                    m.HasBeenObservedVisible = false;
+                    m.VisibleHeroRef = null;
+                    m.VisibleCharacterRef = null;
+                    m.VisibleSnapshotGen = -1;
+                    // Mark existing monsters to rebaseline position + refreshed protocol fronts together on the
+                    // replacement roster while preserving persistent identity (SpawnSequence, NameOrdinal, NameBucket)!
+                    m.AwaitingFreshSnapshotBaseline = true;
+                    m.PendingActionEndSeed = true;
+                    m.PendingBossLockSeed = true;
+                    m.LastAppliedFacingEventSeq = 0;
+                    m.ExplicitFrontNodeIds = null;
+                    m.ExplicitFrontLandId = -1;
+                    m.ExplicitFrontFromLandId = -1;
+                    m.ExplicitFrontFromUpdateLand = false;
+                    m.ArrivedByNormalWalk = false;
+                    m.HasPendingExpectedFrom = false;
+                    m.PendingExpectedCoversAll = false;
+                    m.PendingExpectedIsPursuit = false;
+                    m.PendingExpectedVisualFromLandId = -1;
+                    m.FacingOccurrenceEpoch++;
+                    m.ArrowLoad.Reset();
+                    m.ZeroHpSuspendedSinceSec = -1.0;
+                    m.SawZeroLiveHpDuringSuspension = false;
+                }
             }
             // Rebaseline hero cached attributes & fallbacks so pre-reconnect values never override the replacement roster.
             foreach (var hc in _confirmedHeroFields.Values)
@@ -463,6 +501,66 @@ namespace MonsterPathPredictor.Runtime
             return ObserveTurnBoundary(battle, out _, out _);
         }
 
+        internal bool ObserveReplaySessionState(
+            bool isReplay,
+            int generation,
+            int playbackStartFrame,
+            object currentPlayerRef,
+            object curRoomInfoRef,
+            int liveRoomRound,
+            bool? livePveBossActive = null)
+        {
+            if (!isReplay)
+            {
+                _hasObservedReplaySession = false;
+                _lastReplaySessionGeneration = 0;
+                _lastReplayPlaybackStartFrame = -1;
+                _lastReplayCurrentPlayerRef = null;
+                _lastReplayCurRoomInfoRef = null;
+                return false;
+            }
+
+            if (!_hasObservedReplaySession)
+            {
+                _hasObservedReplaySession = true;
+                _lastReplaySessionGeneration = generation;
+                _lastReplayPlaybackStartFrame = playbackStartFrame;
+                _lastReplayCurrentPlayerRef = currentPlayerRef != null ? new WeakReference(currentPlayerRef) : null;
+                _lastReplayCurRoomInfoRef = curRoomInfoRef != null ? new WeakReference(curRoomInfoRef) : null;
+                return false;
+            }
+
+            bool genChanged = generation != _lastReplaySessionGeneration;
+            bool startFrameChanged = playbackStartFrame != _lastReplayPlaybackStartFrame;
+            object prevPlayer = _lastReplayCurrentPlayerRef != null ? _lastReplayCurrentPlayerRef.Target : null;
+            bool playerChanged = currentPlayerRef != null && !ReferenceEquals(currentPlayerRef, prevPlayer);
+            object prevRoom = _lastReplayCurRoomInfoRef != null ? _lastReplayCurRoomInfoRef.Target : null;
+            bool roomChanged = curRoomInfoRef != null && !ReferenceEquals(curRoomInfoRef, prevRoom);
+
+            _lastReplaySessionGeneration = generation;
+            _lastReplayPlaybackStartFrame = playbackStartFrame;
+            _lastReplayCurrentPlayerRef = currentPlayerRef != null ? new WeakReference(currentPlayerRef) : null;
+            _lastReplayCurRoomInfoRef = curRoomInfoRef != null ? new WeakReference(curRoomInfoRef) : null;
+
+            if (!genChanged && !startFrameChanged && !playerChanged && !roomChanged)
+            {
+                return false;
+            }
+
+            // D4-M6: ReplayLogic.JumpToTurnAsync rebuilds the room directly without firing wrapped 1113 RPC.
+            // Reset all occurrence-scoped state and round/acted state for backward, forward, or intra-round seeks!
+            long seekSeq = CurrentPublishedEventSeq();
+            ResetOccurrenceScopedStateOnFullSnapshot(
+                seekSeq,
+                snapshotRound: liveRoomRound,
+                isInferredReconnect: false,
+                isReplaySnapshotSeek: true,
+                hasSnapshotPveBossActive: livePveBossActive.HasValue,
+                snapshotPveBossActive: livePveBossActive.GetValueOrDefault());
+            PublishTurnStampIfChanged();
+            return true;
+        }
+
         public MatchSyncResult ObserveTurnBoundary(BattleLogic battle, out bool sampleRejected, out int sampledRound)
         {
             RecordMainThread();
@@ -476,6 +574,24 @@ namespace MonsterPathPredictor.Runtime
             if (matchSync == MatchSyncResult.Unavailable)
             {
                 return matchSync;
+            }
+
+            // D4-M6: Detect interactive replay seeks (including seeks within one round) BEFORE draining or clamping!
+            if (TryReadReplaySessionState(
+                out bool isReplay,
+                out int replayGen,
+                out int replayStartFrame,
+                out object replayPlayerRef,
+                out object replayRoomRef))
+            {
+                ObserveReplaySessionState(
+                    isReplay,
+                    replayGen,
+                    replayStartFrame,
+                    replayPlayerRef,
+                    replayRoomRef,
+                    TryReadCurrentRound(),
+                    TryReadLivePveBossActive());
             }
 
             // Detect unannounced reconnects BEFORE draining queues so same-frame post-reconnect Disappear/Place survive!
@@ -716,10 +832,11 @@ namespace MonsterPathPredictor.Runtime
             _observedHpBaselineByUnit.Remove(unitId);
             _confirmedLethalHeroByUnit.Remove(unitId);
             _buffOverflowPendingReseedByUnit.Remove(unitId);
+            _lastFullBuffOpSeqByUnit.Remove(unitId);
             _inferredAmbiguousReseedUnits.Remove(unitId);
             _firstSightingWardenReviveUntilSec.Remove(unitId);
-            _sleepingBossUnitIds.Remove(unitId);
-            _awakeBossUnitIds.Remove(unitId);
+            _quarantinedMonsterMetaByUnit.Remove(unitId);
+            _bossPhaseByUnit.Remove(unitId);
             _expectedFullSnapshotMonsters.Remove(unitId);
             _freshSpawnedMonsterIds.Remove(unitId);
             if (preserveRetiredSpawnFingerprint)
@@ -860,15 +977,23 @@ namespace MonsterPathPredictor.Runtime
             _freshSpawnVisibilityExemptIds.Clear();
             _quarantinedHeroIds.Clear();
             _quarantinedMonsterIds.Clear();
+            _quarantinedMonsterMetaByUnit.Clear();
             _retiredZeroHpWardenIds.Clear();
             _firstSightingWardenReviveUntilSec.Clear();
             _buffOverflowPendingReseedByUnit.Clear();
+            _lastFullBuffOpSeqByUnit.Clear();
+            _ambiguousDuplicateSpawnByUnit.Clear();
             _expectedFullSnapshotMonsters.Clear();
             _hasExpectedFullSnapshotMonsters = false;
-            _sleepingBossUnitIds.Clear();
-            _awakeBossUnitIds.Clear();
-            _hasSnapshotPveBossActive = false;
-            _snapshotPveBossActive = false;
+            _bossPhaseByUnit.Clear();
+            _hasPveBossGlobalPhase = false;
+            _pveBossGlobalAwake = false;
+            _pveBossGlobalPhaseSeq = 0;
+            _hasObservedReplaySession = false;
+            _lastReplaySessionGeneration = 0;
+            _lastReplayPlaybackStartFrame = -1;
+            _lastReplayCurrentPlayerRef = null;
+            _lastReplayCurRoomInfoRef = null;
             _drainBuffOverflowsBuf.Clear();
             _drainBossPhaseBuf.Clear();
             _unitBuffLedgers.Clear();
@@ -1137,8 +1262,41 @@ namespace MonsterPathPredictor.Runtime
                     for (int oi = 0; oi < keptOverflow.Count; oi++)
                     {
                         var ob = keptOverflow[oi];
+                        if (ob.HpOps != null)
+                        {
+                            for (int hi = 0; hi < ob.HpOps.Count; hi++)
+                            {
+                                var h = ob.HpOps[hi];
+                                h.MatchGeneration = newMatchGen;
+                                ob.HpOps[hi] = h;
+                            }
+                        }
                         _overflowAttrBuckets[(ob.UnitId, ob.MatchRoomId, ob.MatchStartTime, ob.MatchGeneration)] = ob;
                     }
+                }
+                if (_parkedOtherMatchBuffOverflows.Count > 0)
+                {
+                    // D4-M1: Adopt incoming-room buff overflow invalidations into _overflowAttrBuckets for the new match!
+                    for (int bi = 0; bi < _parkedOtherMatchBuffOverflows.Count; bi++)
+                    {
+                        var bo = _parkedOtherMatchBuffOverflows[bi];
+                        if (!IsIncomingMatchRecord(bo.MatchRoomId, bo.MatchStartTime, bo.MatchGen)) continue;
+                        var bKey = (bo.UnitId, bo.MatchRoomId, bo.MatchStartTime, newMatchGen);
+                        _overflowAttrBuckets.TryGetValue(bKey, out var bucket);
+                        bucket.UnitId = bo.UnitId;
+                        bucket.MatchRoomId = bo.MatchRoomId;
+                        bucket.MatchStartTime = bo.MatchStartTime;
+                        bucket.MatchGeneration = newMatchGen;
+                        if (!bucket.HasBuffOverflow || bo.Seq >= bucket.BuffOverflowSeq)
+                        {
+                            bucket.HasBuffOverflow = true;
+                            bucket.BuffOverflowSeq = bo.Seq;
+                            bucket.BuffOverflowHeroRef = bo.HeroRef;
+                            bucket.HasBuffOverflowHeroRef = bo.HasHeroRef;
+                        }
+                        _overflowAttrBuckets[bKey] = bucket;
+                    }
+                    _parkedOtherMatchBuffOverflows.Clear();
                 }
                 var combinedBossPhases = new List<BossPhaseEvent>(_parkedOtherMatchBossPhases.Count + _bossPhaseQueue.Count);
                 for (int i = 0; i < _parkedOtherMatchBossPhases.Count; i++) combinedBossPhases.Add(_parkedOtherMatchBossPhases[i]);

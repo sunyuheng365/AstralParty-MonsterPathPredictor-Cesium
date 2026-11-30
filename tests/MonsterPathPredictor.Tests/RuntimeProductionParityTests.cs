@@ -831,22 +831,20 @@ namespace MonsterPathPredictor.Tests
             Invoke(tracker, "OnFullRoomSnapshotNotify", room);
             Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
 
-            var sleeping = GetField<HashSet<long>>(tracker, "_sleepingBossUnitIds");
-            var awake = GetField<HashSet<long>>(tracker, "_awakeBossUnitIds");
-            Assert.Contains(804L, sleeping);
-            Assert.DoesNotContain(804L, awake);
+            Assert.True((bool)Invoke(tracker, "IsBossKnownSleeping", 804L));
+            Assert.False((bool)Invoke(tracker, "IsBossKnownAwake", 804L));
 
             // MapEventS2C 32009 ("恐怖追击") wakes Pirate King 1004!
             Invoke(tracker, "OnMapEventNotify", new MapEventS2C { EventId = 32009 });
             Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
-            Assert.DoesNotContain(804L, sleeping);
-            Assert.Contains(804L, awake);
+            Assert.False((bool)Invoke(tracker, "IsBossKnownSleeping", 804L));
+            Assert.True((bool)Invoke(tracker, "IsBossKnownAwake", 804L));
 
             // Explicit BossSleepS2C puts boss back to sleep
             Invoke(tracker, "OnBossSleepNotify", new BossSleepS2C { PlayerId = 804 });
             Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
-            Assert.Contains(804L, sleeping);
-            Assert.DoesNotContain(804L, awake);
+            Assert.True((bool)Invoke(tracker, "IsBossKnownSleeping", 804L));
+            Assert.False((bool)Invoke(tracker, "IsBossKnownAwake", 804L));
         }
 
         [Fact]
@@ -927,6 +925,402 @@ namespace MonsterPathPredictor.Tests
             Assert.NotNull(eqMethod);
             Assert.False((bool)eqMethod.Invoke(null, new object[] { new[] { 1, 34 }, new List<int> { 2, 3 } }));
             Assert.True((bool)eqMethod.Invoke(null, new object[] { new[] { 1, 34 }, new List<int> { 1, 34 } }));
+        }
+
+        [Fact]
+        public void Production_D4_H1_HpOverflow_PreservesZeroClampBetweenRelativeDeltas()
+        {
+            // Exact Codex D4-H1 reproduction:
+            // Starting at 5/10 HP, apply delta -8 then +2, then push both into overflow with 260 unrelated records.
+            // Final HP MUST be 2 HP (clamped at 0 after -8, then +2), NOT 0 HP!
+            var tracker = CreateActiveTracker();
+            var hpMap = GetField<Dictionary<long, int>>(tracker, "_eventHpByUnit");
+            var maxHpMap = GetField<Dictionary<long, int>>(tracker, "_eventMaxHpByUnit");
+            hpMap[501] = 5;
+            maxHpMap[501] = 10;
+
+            var dmg = new UpdateHeroAttrS2C();
+            dmg.EffectDatas.Add(new HeroAttrEffect { PlayerId = 501, Hp = new HeroHpChangeS2C { PlayerId = 501, RealChangeHp = -8, RealHp = 0, MaxHp = 10 } });
+            Invoke(tracker, "OnHeroAttrUpdated", dmg);
+
+            var heal = new UpdateHeroAttrS2C();
+            heal.EffectDatas.Add(new HeroAttrEffect { PlayerId = 501, Hp = new HeroHpChangeS2C { PlayerId = 501, RealChangeHp = 2, RealHp = 0, MaxHp = 10 } });
+            Invoke(tracker, "OnHeroAttrUpdated", heal);
+
+            for (int i = 0; i < 260; i++)
+            {
+                var flood = new UpdateHeroAttrS2C();
+                flood.EffectDatas.Add(new HeroAttrEffect { PlayerId = 900 + (i % 8), Gold = new HeroGoldChangeS2C { CurrGold = i + 1 } });
+                Invoke(tracker, "OnHeroAttrUpdated", flood);
+            }
+
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(hpMap.TryGetValue(501, out int finalHp));
+            Assert.Equal(2, finalHp);
+        }
+
+        [Fact]
+        public void Production_D4_H2_PreReconnectDisappear_DoesNotCloseReplacement()
+        {
+            // Exact Codex D4-H2 reproduction:
+            // Queue Disappear for unit 501, establish an inferred reconnect boundary at that receipt's sequence
+            // with a fresh replacement Hero ref, then drain -> IsMarkedDisappeared(501) MUST be false!
+            var tracker = CreateActiveTracker();
+            var outgoingHero = new object();
+            var replacementHero = new object();
+            var observedHeroRefs = GetField<Dictionary<long, WeakReference>>(tracker, "_inferredReplacementHeroRefByUnit");
+
+            // Queue Disappear via 1040 UpdateHeroAttrS2C
+            var disMsg = new UpdateHeroAttrS2C();
+            disMsg.EffectDatas.Add(new HeroAttrEffect { PlayerId = 501, Disappear = new HeroDisappearS2C { PlayerId = 501 } });
+            Invoke(tracker, "OnHeroAttrUpdated", disMsg);
+            long boundarySeq = (long)Invoke(tracker, "CurrentPublishedEventSeq");
+
+            // Simulate inferred reconnect establishing boundary at boundarySeq with replacementHero
+            observedHeroRefs[501] = new WeakReference(replacementHero);
+            Invoke(tracker, "ResetOccurrenceScopedStateOnFullSnapshot",
+                boundarySeq, -1, 0L, -1, true, false, false, false, null);
+
+            // Force-bind queued Disappear's receipt hero to outgoingHero (simulating live observation at receipt)
+            var pq = GetField<System.Collections.IList>(tracker, "_presenceEventQueue");
+            Assert.True(pq.Count > 0);
+            object boxed = pq[pq.Count - 1];
+            var fRef = boxed.GetType().GetField("ObservedHeroRefAtReceipt");
+            var fHas = boxed.GetType().GetField("HasObservedHeroRefAtReceipt");
+            fRef.SetValue(boxed, new WeakReference(outgoingHero));
+            fHas.SetValue(boxed, true);
+            pq[pq.Count - 1] = boxed;
+
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var ledger = GetField<UnitPresenceLedger>(tracker, "_presenceLedger");
+            Assert.False(ledger.IsMarkedDisappeared(501));
+        }
+
+        [Fact]
+        public void Production_D4_H3_FullSnapshotAliveAttacker_SupersedesPreSnapshotRetirement()
+        {
+            // Exact Codex D4-H3 reproduction:
+            // Retire ID 501, then deliver a full snapshot listing 501 as a 9-HP aggressive 1005.
+            // _retiredMonsterSec MUST be cleared for 501 so the projection gap stays incomplete (never Safe)!
+            var tracker = CreateActiveTracker();
+            var retired = GetField<Dictionary<long, double>>(tracker, "_retiredMonsterSec");
+            retired[501] = 100.0;
+
+            var room = new Room { Id = 777, StartTime = 888, Round = 3, State = Room.Types.State.Running };
+            room.Monsters.Add(new Player
+            {
+                Id = 501,
+                Hero = new Hero { HeroId = 1005, Hp = 9, MaxHp = 10, NodeId = 4, MonsterType = Hero.Types.MonsterType.PveMonster }
+            });
+            Invoke(tracker, "OnFullRoomSnapshotNotify", room);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+
+            Assert.False(retired.ContainsKey(501));
+            var expectedDict = (System.Collections.IDictionary)typeof(MonsterStateTracker)
+                .GetField("_expectedFullSnapshotMonsters", AnyInstance).GetValue(tracker);
+            Assert.True(expectedDict.Contains(501L));
+        }
+
+        [Fact]
+        public void Production_D4_H4_IncompatibleDestination1096_PreservesNewerAddMove_AndInvalidatesOlderWithFallbackPurge()
+        {
+            // Part A (Exact Codex D4-H4 reproduction):
+            // Hold a 1096 AddMove +3 for tile 10, apply a LATER authoritative 1040 AddMove +7,
+            // then acknowledge a destination board WITHOUT tile 10 -> +7 MUST be preserved!
+            var tracker = CreateActiveTracker();
+            SetField(tracker, "_capturedMapIndex", 0);
+            SetField(tracker, "_lastCapturedLandManager", new object());
+            Invoke(tracker, "OnMapIndexChangedNotify", new MapIndexChangeS2C { MapId = 82012, NewIndex = 1 });
+
+            var skillMsg = new HeroSkillMoveEffectS2C { PlayerId = 601 };
+            var tp = new HeroSkillMoveEffect();
+            var u = new UpdateHeroAttrS2C();
+            u.EffectDatas.Add(new HeroAttrEffect { PlayerId = 601, AddMove = new HeroAddMoveChangeS2C { PlayerId = 601, CurrAddMove = 3, CurrDecMove = 0 } });
+            tp.Effects.Add(u);
+            skillMsg.EffectData[10] = tp;
+            Invoke(tracker, "OnSkillMoveEffectsNotify", skillMsg);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+
+            // Later authoritative 1040 AddMove +7
+            var newer = new UpdateHeroAttrS2C();
+            newer.EffectDatas.Add(new HeroAttrEffect { PlayerId = 601, AddMove = new HeroAddMoveChangeS2C { PlayerId = 601, CurrAddMove = 7, CurrDecMove = 0 } });
+            Invoke(tracker, "OnHeroAttrUpdated", newer);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+
+            var addMoveMap = GetField<Dictionary<long, (int Add, int Minus)>>(tracker, "_eventAddMoveByUnit");
+            Assert.Equal((7, 0), addMoveMap[601]);
+
+            // Acknowledge destination board WITHOUT tile 10 (incompatible 1096)
+            var destBoard = new BoardGraph(new[] { new LandNodeSnapshot(1, new[] { 2 }), new LandNodeSnapshot(2, new[] { 1 }) });
+            int ver = GetField<int>(tracker, "_mapIndexTransitionVersion");
+            tracker.MarkMapLayoutCaptured(null, capturedTransitionVersion: ver, boardReplaced: true);
+            tracker.NotifyBoardTopologyChanged(destBoard, newBoardScanMaxSeq: 0L, capturedTransitionVersion: ver);
+
+            Assert.True(addMoveMap.TryGetValue(601, out var preserved));
+            Assert.Equal((7, 0), preserved);
+
+            // Part B: When an OLDER AddMove +5 predates the incompatible 1096, invalidation MUST purge BOTH
+            // _eventAddMoveByUnit AND _cachedLiveAddMoveByUnit and mark _inferredAmbiguousReseedUnits!
+            var tracker2 = CreateActiveTracker();
+            SetField(tracker2, "_capturedMapIndex", 0);
+            SetField(tracker2, "_lastCapturedLandManager", new object());
+            var older = new UpdateHeroAttrS2C();
+            older.EffectDatas.Add(new HeroAttrEffect { PlayerId = 602, AddMove = new HeroAddMoveChangeS2C { PlayerId = 602, CurrAddMove = 5, CurrDecMove = 0 } });
+            Invoke(tracker2, "OnHeroAttrUpdated", older);
+            Invoke(tracker2, "DrainLiveAttrAndRelocationQueues");
+            GetField<Dictionary<long, (bool HasAdd, int Add, bool HasMinus, int Minus)>>(tracker2, "_cachedLiveAddMoveByUnit")[602] = (true, 5, false, 0);
+
+            Invoke(tracker2, "OnMapIndexChangedNotify", new MapIndexChangeS2C { MapId = 82012, NewIndex = 1 });
+            var skillMsg2 = new HeroSkillMoveEffectS2C { PlayerId = 602 };
+            var tp2 = new HeroSkillMoveEffect();
+            var u2 = new UpdateHeroAttrS2C();
+            u2.EffectDatas.Add(new HeroAttrEffect { PlayerId = 602, AddMove = new HeroAddMoveChangeS2C { PlayerId = 602, CurrAddMove = 3, CurrDecMove = 0 } });
+            tp2.Effects.Add(u2);
+            skillMsg2.EffectData[10] = tp2;
+            Invoke(tracker2, "OnSkillMoveEffectsNotify", skillMsg2);
+            Invoke(tracker2, "DrainLiveAttrAndRelocationQueues");
+
+            int ver2 = GetField<int>(tracker2, "_mapIndexTransitionVersion");
+            tracker2.MarkMapLayoutCaptured(null, capturedTransitionVersion: ver2, boardReplaced: true);
+            tracker2.NotifyBoardTopologyChanged(destBoard, newBoardScanMaxSeq: 0L, capturedTransitionVersion: ver2);
+
+            Assert.False(GetField<Dictionary<long, (int Add, int Minus)>>(tracker2, "_eventAddMoveByUnit").ContainsKey(602));
+            Assert.False(GetField<Dictionary<long, (bool HasAdd, int Add, bool HasMinus, int Minus)>>(tracker2, "_cachedLiveAddMoveByUnit").ContainsKey(602));
+            Assert.Contains(602L, GetField<HashSet<long>>(tracker2, "_inferredAmbiguousReseedUnits"));
+        }
+
+        [Fact]
+        public void Production_D4_H5_DeferredLethalFirstSightingWarden_EntersRevivalWindowInsteadOfRetiring()
+        {
+            // Exact Codex D4-H5 reproduction:
+            // Unrevealed phase-one 1067 (Warden, MaxHp=60 < 100) with NO memory, MaxHp from event cache,
+            // deferred lethal arrival -> EvaluateZeroHpWardenRevive(..., allowFirstSighting: true) MUST open
+            // the bounded revival window instead of retiring as permanently dead!
+            var tracker = CreateActiveTracker();
+            GetField<Dictionary<long, int>>(tracker, "_eventMaxHpByUnit")[867] = 60;
+            var firstSighting = GetField<Dictionary<long, double>>(tracker, "_firstSightingWardenReviveUntilSec");
+
+            var evalMethod = typeof(MonsterStateTracker).GetMethod("EvaluateZeroHpWardenRevive", AnyInstance);
+            Assert.NotNull(evalMethod);
+            bool keepSuspended = (bool)evalMethod.Invoke(tracker, new object[] { 867L, null, 1067, 0, 10.0, true, true, false });
+            Assert.True(keepSuspended);
+            Assert.True(firstSighting.ContainsKey(867L));
+
+            // After 2.5s timeout -> expires cleanly and retires!
+            bool keepExpired = (bool)evalMethod.Invoke(tracker, new object[] { 867L, null, 1067, 0, 12.5, true, true, false });
+            Assert.False(keepExpired);
+
+            // Control: Phase-two Warden (MaxHp=150 >= 100) is NOT an instant-revive candidate!
+            GetField<Dictionary<long, int>>(tracker, "_eventMaxHpByUnit")[868] = 150;
+            Assert.False((bool)evalMethod.Invoke(tracker, new object[] { 868L, null, 1067, 0, 10.0, true, true, false }));
+        }
+
+        [Fact]
+        public void Production_D4_H6_Boss1004_DiceThenBossSleep_SingleDrain_RespectsReceiptSequenceOrder()
+        {
+            // Exact Codex D4-H6 reproduction:
+            // Die roll for 804 followed by BossSleepS2C(804) before ONE drain MUST end SLEEPING (not awake)!
+            // And the reverse order (BossSleepS2C then newer ThrowDice) before ONE drain MUST end AWAKE!
+            var tracker = CreateActiveTracker();
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 804 });
+            Invoke(tracker, "OnBossSleepNotify", new BossSleepS2C { PlayerId = 804 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "DrainDiceQueue");
+
+            Assert.True((bool)Invoke(tracker, "IsBossKnownSleeping", 804L));
+            Assert.False((bool)Invoke(tracker, "IsBossKnownAwake", 804L));
+
+            // Reverse order in a single drain: BossSleepS2C followed by newer ThrowDice -> AWAKE!
+            var tracker2 = CreateActiveTracker();
+            Invoke(tracker2, "OnBossSleepNotify", new BossSleepS2C { PlayerId = 805 });
+            Invoke(tracker2, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 805 });
+            Invoke(tracker2, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker2, "DrainDiceQueue");
+
+            Assert.False((bool)Invoke(tracker2, "IsBossKnownSleeping", 805L));
+            Assert.True((bool)Invoke(tracker2, "IsBossKnownAwake", 805L));
+        }
+
+        [Fact]
+        public void Production_D4_M1_IncomingRoomBuffOverflow_ParkedAndAdoptedOnMatchSwitch()
+        {
+            // Exact Codex D4-M1 reproduction:
+            // Room A active (100, 1000). A room-B (200, 2000) buff record overflows during Room A,
+            // Room A drains, then ResetForNewMatch switches to Room B -> Room B MUST adopt the buff reseed marker!
+            var tracker = CreateActiveTracker(roomId: 100, startTime: 1000);
+            var attrLock = GetField<object>(tracker, "_eventOrderLock");
+            var buckets = (System.Collections.IDictionary)typeof(MonsterStateTracker)
+                .GetField("_overflowAttrBuckets", AnyInstance).GetValue(tracker);
+            var bucketType = buckets.GetType().GetGenericArguments()[1];
+            object roomBBucket = Activator.CreateInstance(bucketType);
+            bucketType.GetField("UnitId").SetValue(roomBBucket, 502L);
+            bucketType.GetField("MatchRoomId").SetValue(roomBBucket, 200L);
+            bucketType.GetField("MatchStartTime").SetValue(roomBBucket, 2000L);
+            bucketType.GetField("MatchGeneration").SetValue(roomBBucket, 0);
+            bucketType.GetField("HasBuffOverflow").SetValue(roomBBucket, true);
+            bucketType.GetField("BuffOverflowSeq").SetValue(roomBBucket, 42L);
+            lock (attrLock)
+            {
+                buckets[(502L, 200L, 2000L, 0)] = roomBBucket;
+            }
+
+            // Drain while Room A is active -> Room B buff overflow must be PARKED, not discarded!
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var pendingReseed = GetField<Dictionary<long, long>>(tracker, "_buffOverflowPendingReseedByUnit");
+            Assert.False(pendingReseed.ContainsKey(502L));
+
+            // Switch to Room B and drain -> pending reseed MUST now be active for unit 502 in Room B!
+            Invoke(tracker, "ResetForNewMatch", 200L, 2000L, true);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(pendingReseed.TryGetValue(502L, out long seq));
+            Assert.Equal(42L, seq);
+        }
+
+        [Fact]
+        public void Production_D4_M2_IdenticalPayloadRespawnAfterUnboundRetirement_RecordedAsAmbiguousAndResolved()
+        {
+            // Exact Codex D4-M2 reproduction:
+            // Unbound 1018 spawn -> retire -> late -10 AddMove -> identical-payload 1018 respawn:
+            // Tracker MUST retain the ambiguous spawn record instead of discarding it, so live projection
+            // against a fresh Hero clears the pre-spawn -10 AddMove and opens the spawn cutoff!
+            var tracker = CreateActiveTracker();
+            var spawn1 = new MonsterRefreshS2C
+            {
+                Monster = new Player
+                {
+                    Id = 501,
+                    Hero = new Hero { HeroId = 1005, Hp = 10, MaxHp = 10, NodeId = 3, MonsterType = Hero.Types.MonsterType.PveMonster }
+                }
+            };
+            Invoke(tracker, "OnMonsterRefreshNotify", spawn1);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+
+            // Retire unit 501 while unbound, then receive late pre-spawn -10 AddMove
+            var dis = new UpdateHeroAttrS2C();
+            dis.EffectDatas.Add(new HeroAttrEffect { PlayerId = 501, Disappear = new HeroDisappearS2C { PlayerId = 501 } });
+            Invoke(tracker, "OnHeroAttrUpdated", dis);
+            var lateAdd = new UpdateHeroAttrS2C();
+            lateAdd.EffectDatas.Add(new HeroAttrEffect { PlayerId = 501, AddMove = new HeroAddMoveChangeS2C { PlayerId = 501, CurrAddMove = 0, CurrDecMove = 10 } });
+            Invoke(tracker, "OnHeroAttrUpdated", lateAdd);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+
+            // Identical-payload 1018 arrives before the new Hero projects on board
+            var spawn2 = new MonsterRefreshS2C
+            {
+                Monster = new Player
+                {
+                    Id = 501,
+                    Hero = new Hero { HeroId = 1005, Hp = 10, MaxHp = 10, NodeId = 3, MonsterType = Hero.Types.MonsterType.PveMonster }
+                }
+            };
+            Invoke(tracker, "OnMonsterRefreshNotify", spawn2);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+
+            var ambDict = (System.Collections.IDictionary)typeof(MonsterStateTracker)
+                .GetField("_ambiguousDuplicateSpawnByUnit", AnyInstance).GetValue(tracker);
+            Assert.True(ambDict.Contains(501L));
+        }
+
+        [Fact]
+        public void Production_D4_M3_InferredReconnect_ClearsExpectedMembershipKnownFlag()
+        {
+            // Exact Codex D4-M3 Part 2 reproduction:
+            // Full snapshot sets _hasExpectedFullSnapshotMonsters=true; subsequent inferred reconnect (snapshotMonsters==null)
+            // MUST set _hasExpectedFullSnapshotMonsters=false so unknown membership never mimics an empty authoritative set!
+            var tracker = CreateActiveTracker();
+            var room = new Room { Id = 777, StartTime = 888, Round = 2, State = Room.Types.State.Running };
+            room.Monsters.Add(new Player
+            {
+                Id = 501,
+                Hero = new Hero { HeroId = 1005, Hp = 10, MaxHp = 10, NodeId = 3, MonsterType = Hero.Types.MonsterType.PveMonster }
+            });
+            Invoke(tracker, "OnFullRoomSnapshotNotify", room);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(GetField<bool>(tracker, "_hasExpectedFullSnapshotMonsters"));
+
+            // Inferred reconnect without snapshotMonsters
+            Invoke(tracker, "ResetOccurrenceScopedStateOnFullSnapshot",
+                (long)Invoke(tracker, "CurrentPublishedEventSeq"), -1, 0L, -1, true, false, false, false, null);
+            Assert.False(GetField<bool>(tracker, "_hasExpectedFullSnapshotMonsters"));
+        }
+
+        [Fact]
+        public void Production_D4_M6_ReplaySessionGenerationChange_ResetsBackwardAndSameRoundSeek_WhileLiveStaysMonotonic()
+        {
+            // Exact Codex D4-M6 reproduction:
+            // ReplayLogic.JumpToTurnAsync bypasses 1113 and changes ReplaySession.Generation / PlaybackStartFrameIndex / curRoomInfo.
+            var tracker = CreateActiveTracker();
+            var roundTracker = GetField<ActionRoundTracker>(tracker, "_roundTracker");
+            roundTracker.ObserveExplicitRoundChange(7);
+            roundTracker.MarkActedThisRound(901);
+
+            var roomRef1 = new object();
+            var playerRef1 = new object();
+            // First observation seeds baseline
+            Assert.False(tracker.ObserveReplaySessionState(true, generation: 1, playbackStartFrame: 0, playerRef1, roomRef1, liveRoomRound: 7));
+            Assert.Equal(7, roundTracker.LastObservedRound);
+
+            // Backward seek Round 7 -> Round 3 via ReplaySession.Generation bump!
+            var roomRef2 = new object();
+            var playerRef2 = new object();
+            Assert.True(tracker.ObserveReplaySessionState(true, generation: 2, playbackStartFrame: 45, playerRef2, roomRef2, liveRoomRound: 3));
+            Assert.Equal(3, roundTracker.LastObservedRound);
+            Assert.False(roundTracker.HasActedThisRound(901));
+
+            // Intra-round seek (within Round 3 itself): generation 2 -> 3 resets acted state cleanly!
+            roundTracker.MarkActedThisRound(902);
+            Assert.True(roundTracker.HasActedThisRound(902));
+            Assert.True(tracker.ObserveReplaySessionState(true, generation: 3, playbackStartFrame: 20, new object(), new object(), liveRoomRound: 3));
+            Assert.Equal(3, roundTracker.LastObservedRound);
+            Assert.False(roundTracker.HasActedThisRound(902));
+
+            // Live match (isReplay == false) does NOT reset monotonic round!
+            roundTracker.ObserveExplicitRoundChange(8);
+            Assert.False(tracker.ObserveReplaySessionState(false, 0, -1, null, null, liveRoomRound: 2));
+            Assert.Equal(8, roundTracker.LastObservedRound);
+        }
+
+        [Fact]
+        public void Production_D4_H7_M8_CompactBadgeShowsZeroFloorRange_And_300x188LeavesNonOverlappingBadgeRoom()
+        {
+            // Part A (D4-H7): Stacked-defender-only tile badge MUST display 0.00%~100.00%* (never >99.99%*).
+            var board = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1 }),
+                new LandNodeSnapshot(1, new[] { 0, 2 }),
+                new LandNodeSnapshot(2, new[] { 1 })
+            });
+            var players = new List<TrackedPlayer>
+            {
+                new TrackedPlayer { PlayerId = 1, Slot = 0, Name = "P1", LandId = 1, IsAlive = true, IsTargetable = true, CanBeAttacked = true },
+                new TrackedPlayer { PlayerId = 2, Slot = 1, Name = "P2", LandId = 2, IsAlive = true, IsTargetable = true, CanBeAttacked = true }
+            };
+            var m = new MonsterState
+            {
+                MonsterId = 10, Name = "闹钟猫头鹰", DisplayName = "闹钟猫头鹰", HeroId = 1005,
+                Hp = 8, MaxHp = 8, HasHp = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true,
+                CurrentLandId = 0, ActionOrderRank = 1
+            };
+            var summary = LandingThreatPredictor.EvaluateCandidate(board, new[] { m }, players, localPlayerId: 2, candidateLandId: 1);
+            string badge = DashedOverlayRenderer.FormatCompactTileBadge(1, summary);
+            Assert.Equal("[1] 0.00%~100.00%*", badge);
+
+            // Part B (D4-M8): On a 300x188 viewport, reserved legend width MUST leave non-overlapping space for a 52x22 badge!
+            float maxLegendW = DashedOverlayRenderer.ComputeDenseLegendMaxWidth(300f);
+            Assert.True(maxLegendW <= 220f, "Expected reserved badge strip on 300px viewport, got maxLegendW=" + maxLegendW);
+
+            var renderer = new DashedOverlayRenderer();
+            var placedRects = GetField<List<UnityEngine.Rect>>(renderer, "_placedPillRects");
+            float legendLeft = 300f - 8f - maxLegendW;
+            placedRects.Add(new UnityEngine.Rect(legendLeft, 6f, maxLegendW, 176f));
+
+            var findMethod = typeof(DashedOverlayRenderer).GetMethod("FindNonOverlappingPillCenter", AnyInstance);
+            Assert.NotNull(findMethod);
+            var args = new object[] { new Point2(36f, 94f), 52f, 22f, 4f, 300f, 188f, false };
+            findMethod.Invoke(renderer, args);
+            bool badgeOverlapped = (bool)args[6];
+            Assert.False(badgeOverlapped);
         }
     }
 }

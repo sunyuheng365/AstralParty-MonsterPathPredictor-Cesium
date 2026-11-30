@@ -171,6 +171,7 @@ namespace MonsterPathPredictor.Core
               .Append(m.IsNormalAggressive ? '1' : '0')
               .Append(m.IsThief ? '1' : '0')
               .Append(CanMonsterInitiateMovementCombat(m) ? '1' : '0')
+              .Append(m.IsDormantSleeping ? '1' : '0')
               .Append(m.ChasesProblemStudent ? '1' : '0')
               .Append(m.ChasesMandarinDuckMark ? '1' : '0').Append(':')
               .Append(m.CurrentLandId).Append(':')
@@ -240,6 +241,13 @@ namespace MonsterPathPredictor.Core
             if (!board.Contains(monster.CurrentLandId))
             {
                 plan.HeadlineNote = "怪物地块无效";
+                return plan;
+            }
+
+            // D4-M7: Confirmed dormant sleeping boss (e.g. 海盗王嘎呜) cannot move or initiate movement combat.
+            if (monster.IsDormantSleeping)
+            {
+                plan.HeadlineNote = "休眠中（不会移动）";
                 return plan;
             }
 

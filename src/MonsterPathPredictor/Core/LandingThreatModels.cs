@@ -77,6 +77,9 @@ namespace MonsterPathPredictor.Core
         public bool MinAcrossReachableIsExactCertain { get; }
         public bool HasEarlierCombatReduction { get; }
         public string ReductionConditionTeammatesLabel { get; }
+        /// <summary>True when this monster has unresolved combat-critical fields (e.g. unknown sleep/wake phase for 1004 or unreadable AddMove, D4-H8).</summary>
+        public bool HasUnresolvedCombatState { get; }
+        public string UnresolvedStateNote { get; }
         public MonsterDiceMode DiceMode { get; }
         public long NetMoveModifier { get; }
         public IReadOnlyList<LandingThreatDistanceBreakdown> DistanceBreakdowns { get; }
@@ -102,7 +105,9 @@ namespace MonsterPathPredictor.Core
             bool baselineIsExactCertain = false,
             double minAttackLogProbabilityAcrossReachableStates = double.NegativeInfinity,
             bool minAcrossReachableHasPositiveSupport = false,
-            bool minAcrossReachableIsExactCertain = false)
+            bool minAcrossReachableIsExactCertain = false,
+            bool hasUnresolvedCombatState = false,
+            string unresolvedStateNote = null)
         {
             MonsterId = monsterId;
             MonsterName = monsterName ?? string.Empty;
@@ -113,22 +118,25 @@ namespace MonsterPathPredictor.Core
             AttackProbability = attackProbability;
             LogAttackProbability = logAttackProbability;
             HasPositiveSupport = hasPositiveSupport;
-            BaselineIsExactCertain = (baselineIsExactCertain || isExactCertain) && !hasEarlierStackedDefender;
-            IsExactCertain = isExactCertain && !hasEarlierCombatReduction && !hasEarlierStackedDefender;
+            HasUnresolvedCombatState = hasUnresolvedCombatState;
+            UnresolvedStateNote = unresolvedStateNote ?? string.Empty;
+            BaselineIsExactCertain = baselineIsExactCertain || isExactCertain;
+            IsExactCertain = isExactCertain && !hasEarlierCombatReduction && !hasEarlierStackedDefender && !hasUnresolvedCombatState;
             HasEarlierStackedDefender = hasEarlierStackedDefender;
             HasEarlierCombatReduction = hasEarlierCombatReduction;
+            bool hasImplicitZeroFloor = hasEarlierStackedDefender || hasUnresolvedCombatState;
             MinAttackProbabilityAcrossReachableStates = minAttackProbabilityAcrossReachableStates >= 0.0
-                ? minAttackProbabilityAcrossReachableStates
-                : attackProbability;
+                ? (hasImplicitZeroFloor ? 0.0 : minAttackProbabilityAcrossReachableStates)
+                : (hasImplicitZeroFloor ? 0.0 : attackProbability);
             MinAttackLogProbabilityAcrossReachableStates = minAttackProbabilityAcrossReachableStates >= 0.0
-                ? minAttackLogProbabilityAcrossReachableStates
-                : logAttackProbability;
+                ? (hasImplicitZeroFloor ? double.NegativeInfinity : minAttackLogProbabilityAcrossReachableStates)
+                : (hasImplicitZeroFloor ? double.NegativeInfinity : logAttackProbability);
             MinAcrossReachableHasPositiveSupport = minAttackProbabilityAcrossReachableStates >= 0.0
-                ? minAcrossReachableHasPositiveSupport
-                : hasPositiveSupport;
+                ? (!hasImplicitZeroFloor && minAcrossReachableHasPositiveSupport)
+                : (!hasImplicitZeroFloor && hasPositiveSupport);
             MinAcrossReachableIsExactCertain = minAttackProbabilityAcrossReachableStates >= 0.0
-                ? minAcrossReachableIsExactCertain
-                : IsExactCertain;
+                ? (!hasImplicitZeroFloor && minAcrossReachableIsExactCertain)
+                : (!hasImplicitZeroFloor && IsExactCertain);
             ReductionConditionTeammatesLabel = reductionConditionTeammatesLabel ?? string.Empty;
             DiceMode = diceMode;
             NetMoveModifier = netMoveModifier;
@@ -238,11 +246,12 @@ namespace MonsterPathPredictor.Core
                 if (HasAnyPositiveSupport)
                 {
                     if (IsAnyAttackExactCertain) return LandingThreatSeverity.High;
-                    // D3-H7: When earlier-combat or stacked-defender survival can eliminate the attack,
-                    // reflect the conditional/upper-bound nature consistently with card & badge.
-                    double effProb = (HasEarlierCombatReduction && MinAnyAttackProbability <= 0.0)
-                        ? AnyAttackProbability * 0.75
-                        : AnyAttackProbability;
+                    // D3-H7 / D4-H7 / D4-H8: When earlier-combat KO, stacked-defender counter-kill, or
+                    // unresolved attacker state can eliminate the hit (MinAnyAttackProbability == 0),
+                    // reflect the conditional/upper-bound nature consistently across card, badge, and severity.
+                    bool canDropToZero = MinAnyAttackProbability <= 0.0 && !MinAnyAttackHasPositiveSupport &&
+                                         (HasEarlierCombatReduction || HasEarlierStackedDefender || HasUnresolvedThreats);
+                    double effProb = canDropToZero ? AnyAttackProbability * 0.75 : AnyAttackProbability;
                     if (effProb >= 0.80) return LandingThreatSeverity.High;
                     if (effProb >= 0.40) return LandingThreatSeverity.Medium;
                     return LandingThreatSeverity.Low;

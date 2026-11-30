@@ -176,6 +176,8 @@ namespace MonsterPathPredictor.Runtime
             public bool SnapshotPveBossActive;
             public bool IsReplaySnapshotSeek;
             public List<SnapshotMonsterExpectation> SnapshotMonsters;
+            public WeakReference ObservedHeroRefAtReceipt;
+            public bool HasObservedHeroRefAtReceipt;
             public double TimestampSec;
             public List<long> CompactionEarlierDisappearSeqs;
             public List<QueuedPresenceEvent> CompactionSupersededSpawns;
@@ -513,16 +515,8 @@ namespace MonsterPathPredictor.Runtime
             public long MatchStartTime;
             public int MatchGeneration;
 
-            public bool HasHp;
-            public long HpSeq;
-            public long HpOrderSeq;
-            public long HpBaselineCutoffSeq;
-            public bool HpFromDeferred;
-            public int RealHp;
-            public int RealChangeHp;
-            public int MaxHp;
-            public WeakReference HpHeroRef;
-            public bool HasHpHeroRef;
+            // D4-H1: Preserve ordered HP operations so zero-clamps between relative deltas (e.g. 5 - 8 + 2 = 2) are never lost.
+            public List<LiveAttrEvent> HpOps;
 
             public bool HasGold;
             public long GoldSeq;
@@ -672,6 +666,8 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<ProtocolTurnEvent> _parkedOtherMatchTurns = new List<ProtocolTurnEvent>(8);
         private readonly List<UnitRelocationEvent> _parkedOtherMatchRelocs = new List<UnitRelocationEvent>(8);
         private readonly List<LiveAttrEvent> _parkedOtherMatchAttrs = new List<LiveAttrEvent>(8);
+        private readonly List<(long UnitId, long Seq, long MatchRoomId, long MatchStartTime, int MatchGen, WeakReference HeroRef, bool HasHeroRef)> _parkedOtherMatchBuffOverflows =
+            new List<(long, long, long, long, int, WeakReference, bool)>(4);
         private readonly List<BossPhaseEvent> _parkedOtherMatchBossPhases = new List<BossPhaseEvent>(4);
         private readonly List<MoveWalkRecord> _parkedOtherMatchWalks = new List<MoveWalkRecord>(8);
         private readonly List<SkillMoveQueueRecord> _parkedOtherMatchSkillMoves = new List<SkillMoveQueueRecord>(8);
@@ -829,16 +825,21 @@ namespace MonsterPathPredictor.Runtime
         private readonly HashSet<long> _freshSpawnVisibilityExemptIds = new HashSet<long>();
         private readonly HashSet<long> _quarantinedHeroIds = new HashSet<long>();
         private readonly HashSet<long> _quarantinedMonsterIds = new HashSet<long>();
+        private readonly Dictionary<long, (int HeroId, int MonsterType)> _quarantinedMonsterMetaByUnit =
+            new Dictionary<long, (int, int)>(8);
         private readonly HashSet<long> _retiredZeroHpWardenIds = new HashSet<long>();
         private readonly Dictionary<long, double> _firstSightingWardenReviveUntilSec = new Dictionary<long, double>(4);
         private readonly Dictionary<long, long> _buffOverflowPendingReseedByUnit = new Dictionary<long, long>(8);
+        private readonly Dictionary<long, long> _lastFullBuffOpSeqByUnit = new Dictionary<long, long>(8);
+        private readonly Dictionary<long, QueuedPresenceEvent> _ambiguousDuplicateSpawnByUnit = new Dictionary<long, QueuedPresenceEvent>(4);
         private readonly Dictionary<long, SnapshotMonsterExpectation> _expectedFullSnapshotMonsters = new Dictionary<long, SnapshotMonsterExpectation>(16);
         private bool _hasExpectedFullSnapshotMonsters;
         private readonly List<SkillMoveQueueRecord> _heldTransitionSkillMoves = new List<SkillMoveQueueRecord>(4);
-        private readonly HashSet<long> _sleepingBossUnitIds = new HashSet<long>();
-        private readonly HashSet<long> _awakeBossUnitIds = new HashSet<long>();
-        private bool _hasSnapshotPveBossActive;
-        private bool _snapshotPveBossActive;
+        // D4-H6: Unified receipt-sequence domain for Pirate King 1004 sleep/wake across snapshot, 1043, 1055, dice, move, and combat.
+        private readonly Dictionary<long, (bool IsAwake, long Seq)> _bossPhaseByUnit = new Dictionary<long, (bool, long)>(4);
+        private bool _hasPveBossGlobalPhase;
+        private bool _pveBossGlobalAwake;
+        private long _pveBossGlobalPhaseSeq;
         private const double WardenReviveGraceSec = 2.0;
         private long _nextEventSeq;
         private long _lastFullSnapshotResetSeq;
@@ -941,6 +942,11 @@ namespace MonsterPathPredictor.Runtime
         private int _matchGeneration;
         private int _collectionEpoch;
         private int _matchHandoffEpoch;
+        private bool _hasObservedReplaySession;
+        private int _lastReplaySessionGeneration;
+        private int _lastReplayPlaybackStartFrame;
+        private WeakReference _lastReplayCurrentPlayerRef;
+        private WeakReference _lastReplayCurRoomInfoRef;
         private long _latestQueuedMovementSeq;
         private int _mainThreadId;
         internal System.Action _testHookAfterMapChangeEpochCapture;
@@ -1166,6 +1172,11 @@ namespace MonsterPathPredictor.Runtime
             _lastFullSnapshotResetSeq = 0;
             _lastExplicitFullSnapshotResetSeq = 0;
             _lastFullSnapshotResetWasInferred = false;
+            _hasObservedReplaySession = false;
+            _lastReplaySessionGeneration = 0;
+            _lastReplayPlaybackStartFrame = -1;
+            _lastReplayCurrentPlayerRef = null;
+            _lastReplayCurRoomInfoRef = null;
             _inferredReplacementHeroRefByUnit.Clear();
             _inferredAmbiguousReseedUnits.Clear();
             _appliedStateRevision = 0;
@@ -1203,6 +1214,7 @@ namespace MonsterPathPredictor.Runtime
             _parkedOtherMatchTurns.Clear();
             _parkedOtherMatchRelocs.Clear();
             _parkedOtherMatchAttrs.Clear();
+            _parkedOtherMatchBuffOverflows.Clear();
             _parkedOtherMatchBossPhases.Clear();
             _parkedOtherMatchWalks.Clear();
             _parkedOtherMatchSkillMoves.Clear();
@@ -1258,15 +1270,18 @@ namespace MonsterPathPredictor.Runtime
             _freshSpawnVisibilityExemptIds.Clear();
             _quarantinedHeroIds.Clear();
             _quarantinedMonsterIds.Clear();
+            _quarantinedMonsterMetaByUnit.Clear();
             _retiredZeroHpWardenIds.Clear();
             _firstSightingWardenReviveUntilSec.Clear();
             _buffOverflowPendingReseedByUnit.Clear();
+            _lastFullBuffOpSeqByUnit.Clear();
+            _ambiguousDuplicateSpawnByUnit.Clear();
             _expectedFullSnapshotMonsters.Clear();
             _hasExpectedFullSnapshotMonsters = false;
-            _sleepingBossUnitIds.Clear();
-            _awakeBossUnitIds.Clear();
-            _hasSnapshotPveBossActive = false;
-            _snapshotPveBossActive = false;
+            _bossPhaseByUnit.Clear();
+            _hasPveBossGlobalPhase = false;
+            _pveBossGlobalAwake = false;
+            _pveBossGlobalPhaseSeq = 0;
             _drainBuffOverflowsBuf.Clear();
             _drainBossPhaseBuf.Clear();
             _pendingPursuitByMonster.Clear();

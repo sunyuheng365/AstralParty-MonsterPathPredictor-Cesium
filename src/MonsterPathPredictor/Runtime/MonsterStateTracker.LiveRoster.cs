@@ -853,6 +853,73 @@ namespace MonsterPathPredictor.Runtime
         private static MemberInfo _pveBossActiveMember;
         private static MemberInfo _roomProtoMember;
 
+        private static bool _replaySessionMembersResolved;
+        private static PropertyInfo _replayGenerationProp;
+        private static FieldInfo _replayGenerationField;
+
+        private static bool TryReadReplaySessionState(
+            out bool isReplay,
+            out int generation,
+            out int playbackStartFrame,
+            out object currentPlayerRef,
+            out object curRoomInfoRef)
+        {
+            isReplay = false;
+            generation = 0;
+            playbackStartFrame = -1;
+            currentPlayerRef = null;
+            curRoomInfoRef = null;
+            try
+            {
+                return TryReadReplaySessionStateCore(
+                    out isReplay, out generation, out playbackStartFrame, out currentPlayerRef, out curRoomInfoRef);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static bool TryReadReplaySessionStateCore(
+            out bool isReplay,
+            out int generation,
+            out int playbackStartFrame,
+            out object currentPlayerRef,
+            out object curRoomInfoRef)
+        {
+            isReplay = false;
+            generation = 0;
+            playbackStartFrame = -1;
+            currentPlayerRef = null;
+            curRoomInfoRef = null;
+            if (!Tools.SimpleSingletonProvider<GameLogicManager>.hasInstance) return false;
+            var gm = Tools.SimpleSingletonProvider<GameLogicManager>.inst;
+            if (gm == null) return false;
+            var session = gm.replay != null ? gm.replay.Session : null;
+            if (session == null || !session.IsReplay)
+            {
+                return true;
+            }
+            isReplay = true;
+            if (!_replaySessionMembersResolved)
+            {
+                _replaySessionMembersResolved = true;
+                var st = session.GetType();
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                _replayGenerationProp = st.GetProperty("Generation", flags);
+                _replayGenerationField = st.GetField("_generation", flags);
+            }
+            if (_replayGenerationProp != null && _replayGenerationProp.GetValue(session) is int gProp)
+                generation = gProp;
+            else if (_replayGenerationField != null && _replayGenerationField.GetValue(session) is int gField)
+                generation = gField;
+            playbackStartFrame = session.PlaybackStartFrameIndex;
+            currentPlayerRef = session.CurrentPlayer;
+            curRoomInfoRef = gm.room != null ? (object)gm.room.curRoomInfo : null;
+            return true;
+        }
+
         private static bool? TryReadLivePveBossActive()
         {
             try
@@ -1231,19 +1298,50 @@ namespace MonsterPathPredictor.Runtime
             return false;
         }
 
-        private bool EvaluateZeroHpWardenRevive(long monsterId, BattlePlayerData pd, int reportedHeroId, int reportedMaxHp, double nowSec, bool allowStartTimer)
+        private bool EvaluateZeroHpWardenRevive(
+            long monsterId,
+            BattlePlayerData pd,
+            int reportedHeroId,
+            int reportedMaxHp,
+            double nowSec,
+            bool allowStartTimer,
+            bool allowFirstSighting = false,
+            bool anyPlayerHasTrueCulprit = false)
         {
             if (monsterId <= 0) return false;
             bool hasMem = _memories.TryGetValue(monsterId, out var mem);
             if (hasMem && mem.LastHeroId > 0 && reportedHeroId > 0 && mem.LastHeroId != reportedHeroId) return false;
 
             int effHeroId = reportedHeroId > 0 ? reportedHeroId : (hasMem ? mem.LastHeroId : 0);
-            int effMaxHp = reportedMaxHp > 0 ? reportedMaxHp : (hasMem ? mem.LastMaxHp : 0);
-            bool wardenRevealed = hasMem && mem.WardenRevealedLatched;
+            int effMaxHp = reportedMaxHp > 0
+                ? reportedMaxHp
+                : (hasMem && mem.LastMaxHp > 0
+                    ? mem.LastMaxHp
+                    : (_eventMaxHpByUnit.TryGetValue(monsterId, out int evMax) ? evMax : 0));
+            bool wardenRevealed = anyPlayerHasTrueCulprit || (hasMem && mem.WardenRevealedLatched);
             if (!wardenRevealed && effHeroId == 1067 && IsWardenTrueCulpritRevealed(pd, monsterId))
             {
                 wardenRevealed = true;
                 if (hasMem) mem.WardenRevealedLatched = true;
+            }
+            if (!hasMem && allowFirstSighting)
+            {
+                // D3-M2 / D4-H5: Unified bounded first-sighting Phase-1 Warden revival window across
+                // BOTH ordinary zero-HP samples and deferred lethal arrival effects!
+                if (!_retiredZeroHpWardenIds.Contains(monsterId) &&
+                    !_presenceLedger.IsMarkedDisappeared(monsterId) &&
+                    MonsterClassifier.IsInstantReviveCandidate(effHeroId, effMaxHp, wardenRevealed))
+                {
+                    if (!_firstSightingWardenReviveUntilSec.TryGetValue(monsterId, out double untilSec))
+                    {
+                        if (!allowStartTimer) return false;
+                        untilSec = nowSec + WardenReviveGraceSec;
+                        _firstSightingWardenReviveUntilSec[monsterId] = untilSec;
+                    }
+                    if (nowSec < untilSec) return true;
+                    _firstSightingWardenReviveUntilSec.Remove(monsterId);
+                }
+                return false;
             }
             bool within = MonsterClassifier.IsWithinWardenReviveWindow(
                 hasActiveMemory: hasMem,

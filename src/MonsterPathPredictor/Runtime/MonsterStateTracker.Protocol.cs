@@ -239,6 +239,10 @@ namespace MonsterPathPredictor.Runtime
             long payloadHash = kind == PresenceEventKind.Spawn
                 ? ComputeSpawnPayloadHash(spawnHeroId, spawnNodeId, spawnBackId, spawnHp, hasSpawnHp, spawnMaxHp, spawnMonsterIndex, spawnUniqueNum, spawnFrontIds)
                 : 0L;
+            WeakReference receiptHeroRef = null;
+            bool hasReceiptHeroRef = kind == PresenceEventKind.Disappear &&
+                                     unitId > 0 &&
+                                     TryCaptureObservedHeroRefOnMainThread(unitId, out receiptHeroRef);
             _presenceEventQueue.Add(new QueuedPresenceEvent
             {
                 Seq = pSeq,
@@ -267,6 +271,8 @@ namespace MonsterPathPredictor.Runtime
                 SnapshotPveBossActive = snapshotPveBossActive,
                 IsReplaySnapshotSeek = isReplaySnapshotSeek,
                 SnapshotMonsters = snapshotMonsters,
+                ObservedHeroRefAtReceipt = receiptHeroRef,
+                HasObservedHeroRefAtReceipt = hasReceiptHeroRef,
                 TimestampSec = timestampSec
             });
             if (_presenceEventQueue.Count > _presenceCompactionThreshold)
@@ -1736,44 +1742,36 @@ namespace MonsterPathPredictor.Runtime
 
             if (dropped.HasHp)
             {
-                if (!bucket.HasHp || dOrder >= bucket.HpOrderSeq)
+                // D4-H1: Preserve ordered HP operations so zero-clamps between relative deltas
+                // (e.g. 5 -> -8 -> +2 = 2) replay identically through LiveHpFormula.TryResolveEventHp!
+                if (bucket.HpOps == null) bucket.HpOps = new List<LiveAttrEvent>(4);
+                var hpOnly = new LiveAttrEvent
                 {
-                    int mergedMaxHp = dropped.MaxHp > 0 ? dropped.MaxHp : bucket.MaxHp;
-                    if (dropped.RealHp > 0)
-                    {
-                        bucket.RealHp = dropped.RealHp;
-                        bucket.RealChangeHp = dropped.RealChangeHp;
-                        bucket.HpBaselineCutoffSeq = dCutoff;
-                    }
-                    else if (bucket.HasHp && bucket.RealHp > 0)
-                    {
-                        int nextHp = Math.Max(0, bucket.RealHp + dropped.RealChangeHp);
-                        bucket.RealHp = nextHp;
-                        bucket.RealChangeHp = nextHp == 0 ? Math.Min(-1, dropped.RealChangeHp) : dropped.RealChangeHp;
-                        if (dCutoff < bucket.HpBaselineCutoffSeq || bucket.HpBaselineCutoffSeq <= 0)
-                            bucket.HpBaselineCutoffSeq = dCutoff;
-                    }
-                    else if (bucket.HasHp)
-                    {
-                        bucket.RealHp = dropped.RealHp;
-                        bucket.RealChangeHp = unchecked(bucket.RealChangeHp + dropped.RealChangeHp);
-                        if (bucket.HpBaselineCutoffSeq <= 0 || dCutoff < bucket.HpBaselineCutoffSeq)
-                            bucket.HpBaselineCutoffSeq = dCutoff;
-                    }
-                    else
-                    {
-                        bucket.RealHp = dropped.RealHp;
-                        bucket.RealChangeHp = dropped.RealChangeHp;
-                        bucket.HpBaselineCutoffSeq = dCutoff;
-                    }
-                    bucket.HasHp = true;
-                    bucket.HpSeq = dropped.Seq;
-                    bucket.HpOrderSeq = dOrder;
-                    bucket.HpFromDeferred = dropped.FromDeferredEffect;
-                    bucket.MaxHp = mergedMaxHp;
-                    bucket.HpHeroRef = dropped.ObservedHeroRefAtReceipt;
-                    bucket.HasHpHeroRef = dropped.HasObservedHeroRefAtReceipt;
+                    Seq = dropped.Seq,
+                    OrderSeq = dOrder,
+                    BaselineCutoffSeq = dCutoff,
+                    FromDeferredEffect = dropped.FromDeferredEffect,
+                    UnitId = dropped.UnitId,
+                    HasHp = true,
+                    RealHp = dropped.RealHp,
+                    RealChangeHp = dropped.RealChangeHp,
+                    MaxHp = dropped.MaxHp,
+                    ObservedHeroRefAtReceipt = dropped.ObservedHeroRefAtReceipt,
+                    HasObservedHeroRefAtReceipt = dropped.HasObservedHeroRefAtReceipt,
+                    MatchRoomId = dropped.MatchRoomId,
+                    MatchStartTime = dropped.MatchStartTime,
+                    MatchGeneration = dropped.MatchGeneration
+                };
+                if (dropped.RealHp > 0 && dropped.MaxHp > 0 &&
+                    (bucket.HpOps.Count == 0 || dOrder >= bucket.HpOps[bucket.HpOps.Count - 1].OrderSeq))
+                {
+                    bucket.HpOps.Clear();
                 }
+                else if (bucket.HpOps.Count >= MaxQueuedEvents)
+                {
+                    bucket.HpOps.RemoveAt(0);
+                }
+                bucket.HpOps.Add(hpOnly);
             }
             if (dropped.HasGold && (!bucket.HasGold || dOrder >= bucket.GoldOrderSeq))
             {

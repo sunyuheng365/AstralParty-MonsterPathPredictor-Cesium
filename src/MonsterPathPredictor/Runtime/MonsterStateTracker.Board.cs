@@ -742,6 +742,9 @@ namespace MonsterPathPredictor.Runtime
 
         private void InvalidateUpdateHeroAttrList(List<UpdateHeroAttrS2C> attrs, long eventSeq)
         {
+            // D4-H4: Make incompatible-destination 1096 invalidation strictly field-, target-, and order-aware:
+            // preserve any demonstrably newer protocol scalar (orderSeq > eventSeq); where no newer value exists,
+            // clear both protocol override and live fallback cache and mark uncertainty until reseed!
             if (attrs == null) return;
             for (int i = 0; i < attrs.Count; i++)
             {
@@ -755,31 +758,50 @@ namespace MonsterPathPredictor.Runtime
                     if (eff.AddMove != null)
                     {
                         long t = eff.AddMove.PlayerId > 0 ? eff.AddMove.PlayerId : uid;
-                        if (t > 0) _eventAddMoveByUnit.Remove(t);
+                        if (t > 0 && (!_eventAddMoveOrderSeqByUnit.TryGetValue(t, out long ord) || ord <= eventSeq))
+                        {
+                            _eventAddMoveByUnit.Remove(t);
+                            _eventAddMoveOrderSeqByUnit.Remove(t);
+                            _cachedLiveAddMoveByUnit.Remove(t);
+                            _inferredAmbiguousReseedUnits.Add(t);
+                        }
                     }
-                    if (eff.NotSelect != null && uid > 0)
+                    if (eff.NotSelect != null && uid > 0 &&
+                        (!_eventNotSelectOrderSeqByUnit.TryGetValue(uid, out long nsOrd) || nsOrd <= eventSeq))
                     {
                         _eventNotSelectByUnit.Remove(uid);
+                        _eventNotSelectOrderSeqByUnit.Remove(uid);
                         _pendingEventNotSelectUnits.Remove(uid);
+                        if (_confirmedHeroFields.TryGetValue(uid, out var hc)) hc.HasRawNotSelect = false;
+                        _inferredAmbiguousReseedUnits.Add(uid);
                     }
-                    if (eff.CrimeNum != null && uid > 0)
+                    if (eff.CrimeNum != null && uid > 0 &&
+                        (!_eventCrimeOrderSeqByUnit.TryGetValue(uid, out long crOrd) || crOrd <= eventSeq))
                     {
                         _eventCrimeByUnit.Remove(uid);
+                        _eventCrimeOrderSeqByUnit.Remove(uid);
                         _pendingEventCrimeUnits.Remove(uid);
+                        if (_confirmedHeroFields.TryGetValue(uid, out var hc)) hc.HasCrimeNum = false;
+                        _inferredAmbiguousReseedUnits.Add(uid);
                     }
-                    if (eff.Gold != null && uid > 0)
+                    if (eff.Gold != null && uid > 0 &&
+                        (!_eventGoldOrderSeqByUnit.TryGetValue(uid, out long gOrd) || gOrd <= eventSeq))
                     {
                         _eventGoldByUnit.Remove(uid);
+                        _eventGoldOrderSeqByUnit.Remove(uid);
                         _pendingEventGoldUnits.Remove(uid);
+                        if (_confirmedHeroFields.TryGetValue(uid, out var hc)) hc.HasGold = false;
                     }
-                    if (eff.Hp != null && uid > 0)
+                    if (eff.Hp != null && uid > 0 &&
+                        (!_eventHpOrderSeqByUnit.TryGetValue(uid, out long hpOrd) || hpOrd <= eventSeq))
                     {
                         _eventHpByUnit.Remove(uid);
+                        _eventHpOrderSeqByUnit.Remove(uid);
                     }
                     if (eff.Buff != null)
                     {
                         long t = eff.Buff.PlayerId > 0 ? eff.Buff.PlayerId : uid;
-                        if (t > 0)
+                        if (t > 0 && (!_lastFullBuffOpSeqByUnit.TryGetValue(t, out long fullSeq) || fullSeq <= eventSeq))
                         {
                             if (_unitBuffLedgers.TryGetValue(t, out var ledger)) ledger.ClearAll();
                             _buffOverflowPendingReseedByUnit[t] = eventSeq;

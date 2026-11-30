@@ -23,12 +23,27 @@ namespace MonsterPathPredictor.Runtime
             typeof(RoadLineManager).GetField("_RunningCharacter", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo RoadSearchPossiblePathsField =
             typeof(RoadLineManager).GetField("_SearchPossiblePaths", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo RoadLinesField =
+            typeof(RoadLineManager).GetField("roadLines", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo RoadStopEffectsField =
+            typeof(RoadLineManager).GetField("stopEffects", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo RoadTempStopEffectsField =
+            typeof(RoadLineManager).GetField("_TempStopEffects", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo RoadSearchTerminalsField =
+            typeof(RoadLineManager).GetField("_SearchTerminals", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo EventListenerBridgeField =
+            typeof(FairyGUI.EventListener).GetField("_bridge", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo EventBridgeCallback1Field =
+            typeof(FairyGUI.EventBridge).GetField("_callback1", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static FieldInfo _cachedArrowActionSnField;
+        private static Type _cachedArrowClosureType;
 
         // Zero-allocation per-occurrence choice cache with exact sorted-edge equality (D3-L1, Structural Opt #1)
         private static BoardGraph _cachedBoard;
         private static Character _cachedChar;
         private static int _cachedStandId = -1;
         private static int _cachedCanStep = -1;
+        private static long _cachedActionSn;
         private static int[] _cachedFirstEdges = Array.Empty<int>();
         private static int _cachedSearchCount;
         private static RoadLineData _cachedFirstSearchRef;
@@ -36,24 +51,28 @@ namespace MonsterPathPredictor.Runtime
         private static int[] _cachedResult = Array.Empty<int>();
         private static readonly List<int> _firstEdgesScratch = new List<int>(8);
 
-        // Stale-occurrence guard (D3-M1): tracks the last search-list objects observed when selection was closed
-        // so a new choice's arrows never read an unregenerated previous choice's _SearchPossiblePaths!
-        private static RoadLineData _staleClosedFirstSearchRef;
-        private static RoadLineData _staleClosedLastSearchRef;
+        // Positive choice-generation guard (D3-M1 / D4-M5): binds _actionSn to _SearchPossiblePaths refs
+        // and detects DestroyRoad() torn-down generations even when a closed frame was missed.
+        private static readonly LandingChoiceGenerationGuard _generationGuard = new LandingChoiceGenerationGuard();
 
         public static void ClearCache()
+        {
+            ClearResolvedCacheOnly();
+            _generationGuard.Reset();
+        }
+
+        private static void ClearResolvedCacheOnly()
         {
             _cachedBoard = null;
             _cachedChar = null;
             _cachedStandId = -1;
             _cachedCanStep = -1;
+            _cachedActionSn = 0;
             _cachedFirstEdges = Array.Empty<int>();
             _cachedSearchCount = 0;
             _cachedFirstSearchRef = null;
             _cachedLastSearchRef = null;
             _cachedResult = Array.Empty<int>();
-            _staleClosedFirstSearchRef = null;
-            _staleClosedLastSearchRef = null;
         }
 
         private static void RecordClosedSelectionSearch(RoadLineManager roadMgr)
@@ -64,11 +83,67 @@ namespace MonsterPathPredictor.Runtime
                 var sp = RoadSearchPossiblePathsField.GetValue(roadMgr) as List<RoadLineData>;
                 if (sp != null && sp.Count > 0)
                 {
-                    _staleClosedFirstSearchRef = sp[0];
-                    _staleClosedLastSearchRef = sp[sp.Count - 1];
+                    _generationGuard.RecordClosed(sp[0], sp[sp.Count - 1]);
                 }
             }
             catch { }
+        }
+
+        private static bool TryReadArrowActionSn(MoveArrow arrow, out long actionSn)
+        {
+            actionSn = 0;
+            if (arrow == null) return false;
+            try
+            {
+                var btn = arrow.Arrow;
+                if (btn == null || btn.onClick == null || EventListenerBridgeField == null || EventBridgeCallback1Field == null)
+                    return false;
+                var bridge = EventListenerBridgeField.GetValue(btn.onClick);
+                if (bridge == null) return false;
+                var cb = EventBridgeCallback1Field.GetValue(bridge) as Delegate;
+                var target = cb != null ? cb.Target : null;
+                if (target == null) return false;
+                var t = target.GetType();
+                if (!ReferenceEquals(t, _cachedArrowClosureType))
+                {
+                    _cachedArrowClosureType = t;
+                    _cachedArrowActionSnField = t.GetField("_actionSn", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                }
+                if (_cachedArrowActionSnField != null && _cachedArrowActionSnField.GetValue(target) is long sn && sn > 0)
+                {
+                    actionSn = sn;
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool IsDestroyedPriorGeneration(RoadLineManager roadMgr)
+        {
+            if (roadMgr == null) return false;
+            try
+            {
+                var roadLines = RoadLinesField?.GetValue(roadMgr) as System.Collections.ICollection;
+                var stopEffects = RoadStopEffectsField?.GetValue(roadMgr) as System.Collections.ICollection;
+                var tempStopEffects = RoadTempStopEffectsField?.GetValue(roadMgr) as System.Collections.IList;
+                var searchTerminals = RoadSearchTerminalsField?.GetValue(roadMgr) as System.Collections.IList;
+                // DestroyRoad() clears roadLines & stopEffects while leaving _TempStopEffects == _SearchTerminals
+                // from the finished prior GeneratePath(). A new GeneratePath() replaces _SearchTerminals synchronously
+                // and rebuilds _TempStopEffects before restoring roadLines/stopEffects, so exact reference identity
+                // with empty roadLines & stopEffects proves GeneratePath() has NOT yet started for a new choice (D4-M5).
+                if (roadLines != null && roadLines.Count == 0 &&
+                    stopEffects != null && stopEffects.Count == 0 &&
+                    tempStopEffects != null && searchTerminals != null &&
+                    searchTerminals.Count > 0 &&
+                    tempStopEffects.Count == searchTerminals.Count &&
+                    ReferenceEquals(tempStopEffects[0], searchTerminals[0]))
+                {
+                    return true;
+                }
+            }
+            catch { }
+            return false;
         }
 
         private static bool SameSortedEdges(int[] cached, List<int> live)
@@ -97,54 +172,64 @@ namespace MonsterPathPredictor.Runtime
 
             try
             {
-                if (battle.curPlayerId != localPlayerId) { ClearCache(); return false; }
+                if (battle.curPlayerId != localPlayerId)
+                {
+                    if (SimpleSingletonProvider<RoadLineManager>.hasInstance)
+                        RecordClosedSelectionSearch(SimpleSingletonProvider<RoadLineManager>.inst);
+                    ClearResolvedCacheOnly();
+                    return false;
+                }
 
                 if (SimpleSingletonProvider<GameLogicManager>.hasInstance)
                 {
                     var gm = SimpleSingletonProvider<GameLogicManager>.inst;
                     if (gm != null && gm.account != null && !gm.account.IsSelf(localPlayerId))
                     {
-                        ClearCache();
+                        ClearResolvedCacheOnly();
                         return false;
                     }
                 }
 
-                if (!SimpleSingletonProvider<MoveArrowManager>.hasInstance) { ClearCache(); return false; }
+                if (!SimpleSingletonProvider<MoveArrowManager>.hasInstance) { ClearResolvedCacheOnly(); return false; }
                 var arrowMgr = SimpleSingletonProvider<MoveArrowManager>.inst;
                 if (arrowMgr == null || !arrowMgr.IsSelectDir())
                 {
                     if (SimpleSingletonProvider<RoadLineManager>.hasInstance)
                         RecordClosedSelectionSearch(SimpleSingletonProvider<RoadLineManager>.inst);
-                    _cachedResult = Array.Empty<int>();
+                    ClearResolvedCacheOnly();
                     return false;
                 }
 
-                if (!SimpleSingletonProvider<RoadLineManager>.hasInstance) { ClearCache(); return false; }
+                if (!SimpleSingletonProvider<RoadLineManager>.hasInstance) { ClearResolvedCacheOnly(); return false; }
                 var roadMgr = SimpleSingletonProvider<RoadLineManager>.inst;
-                if (roadMgr == null) { ClearCache(); return false; }
+                if (roadMgr == null) { ClearResolvedCacheOnly(); return false; }
 
                 var curPd = battle.GetCurrentPlayer();
                 var liveChar = curPd != null ? curPd.CharacterInst : null;
-                if (liveChar == null || !UnityObject.IsAlive(liveChar)) { ClearCache(); return false; }
-                if (liveChar.player == null || liveChar.player.Id != localPlayerId) { ClearCache(); return false; }
+                if (liveChar == null || !UnityObject.IsAlive(liveChar)) { ClearResolvedCacheOnly(); return false; }
+                if (liveChar.player == null || liveChar.player.Id != localPlayerId) { ClearResolvedCacheOnly(); return false; }
 
                 var runningChar = RoadRunningCharField != null
                     ? RoadRunningCharField.GetValue(roadMgr) as Character
                     : null;
                 // Verify object identity against current BattlePlayerData.CharacterInst to defeat same-ID replacement races (D2-M2).
-                if (!ReferenceEquals(runningChar, liveChar)) { ClearCache(); return false; }
+                if (!ReferenceEquals(runningChar, liveChar)) { ClearResolvedCacheOnly(); return false; }
 
                 int canStep = runningChar.canStep;
-                if (canStep <= 0) { ClearCache(); return false; }
+                if (canStep <= 0) { ClearResolvedCacheOnly(); return false; }
 
+                var standLand = runningChar.standLand;
                 int standId = -1;
-                if (runningChar.standLand != null && UnityObject.IsAlive(runningChar.standLand))
+                if (standLand != null && UnityObject.IsAlive(standLand))
                 {
-                    standId = runningChar.standLand.Id;
+                    standId = standLand.Id;
                 }
-                if (!board.Contains(standId)) { ClearCache(); return false; }
+                if (!board.Contains(standId)) { ClearResolvedCacheOnly(); return false; }
 
                 _firstEdgesScratch.Clear();
+                long arrowActionSn = 0;
+                bool hasConsistentActionSn = true;
+                bool sawAnyActionSn = false;
                 var pool = arrowMgr.ArrowPool;
                 if (pool != null)
                 {
@@ -158,10 +243,51 @@ namespace MonsterPathPredictor.Runtime
                         if (board.IsValidNeighbor(standId, endId) && !_firstEdgesScratch.Contains(endId))
                         {
                             _firstEdgesScratch.Add(endId);
+                            if (TryReadArrowActionSn(arrow, out long sn))
+                            {
+                                if (!sawAnyActionSn)
+                                {
+                                    sawAnyActionSn = true;
+                                    arrowActionSn = sn;
+                                }
+                                else if (arrowActionSn != sn)
+                                {
+                                    hasConsistentActionSn = false;
+                                }
+                            }
+                            else
+                            {
+                                hasConsistentActionSn = false;
+                            }
                         }
                     }
                 }
-                if (_firstEdgesScratch.Count == 0) { ClearCache(); return false; }
+                // D4-M5: CreateArrow only builds arrows for multi-branch choices (landIds.Count >= 2) and awaits
+                // each arrow sequentially; fewer than 2 active arrows or mixed _actionSn proves partial construction.
+                if (_firstEdgesScratch.Count < 2 || (sawAnyActionSn && !hasConsistentActionSn))
+                {
+                    ClearResolvedCacheOnly();
+                    return false;
+                }
+                // Also verify every normal selectable exit from UnitLand.CanSelectedLandId(fromLandId) is already present
+                // (ForceDir=true builds CanSelectedLandId(-1), which is always a superset of CanSelectedLandId(fromLandId)).
+                try
+                {
+                    var expectedNormal = standLand.CanSelectedLandId(runningChar.fromLandId);
+                    if (expectedNormal != null)
+                    {
+                        for (int ei = 0; ei < expectedNormal.Count; ei++)
+                        {
+                            int reqEnd = expectedNormal[ei];
+                            if (board.IsValidNeighbor(standId, reqEnd) && !_firstEdgesScratch.Contains(reqEnd))
+                            {
+                                ClearResolvedCacheOnly();
+                                return false;
+                            }
+                        }
+                    }
+                }
+                catch { }
                 _firstEdgesScratch.Sort();
 
                 var searchPaths = RoadSearchPossiblePathsField != null
@@ -170,7 +296,7 @@ namespace MonsterPathPredictor.Runtime
                 if (searchPaths == null || searchPaths.Count == 0)
                 {
                     // Arrows exist before GeneratePath finishes synchronously -> hide hint cleanly until ready (D2-M2).
-                    ClearCache();
+                    ClearResolvedCacheOnly();
                     return false;
                 }
 
@@ -178,21 +304,25 @@ namespace MonsterPathPredictor.Runtime
                 var firstRef = searchPaths[0];
                 var lastRef = searchPaths[searchCount - 1];
 
-                // D3-M1: DestroyRoad() leaves the previous choice's RoadLineData objects intact while DealMove
-                // awaits arrow creation before GeneratePath(). Hide hints while the search objects match a closed choice!
-                if (_staleClosedFirstSearchRef != null &&
-                    ReferenceEquals(firstRef, _staleClosedFirstSearchRef) &&
-                    ReferenceEquals(lastRef, _staleClosedLastSearchRef))
+                // D3-M1 / D4-M5: Require positive choice-generation freshness (neither closed, nor torn down by
+                // DestroyRoad(), nor bound to a prior _actionSn even when closed frames were missed).
+                bool hasBoundActionSn = sawAnyActionSn && hasConsistentActionSn && arrowActionSn > 0;
+                if (!_generationGuard.IsSearchFreshForChoice(
+                    arrowActionSn,
+                    hasBoundActionSn,
+                    firstRef,
+                    lastRef,
+                    IsDestroyedPriorGeneration(roadMgr)))
                 {
+                    ClearResolvedCacheOnly();
                     return false;
                 }
-                _staleClosedFirstSearchRef = null;
-                _staleClosedLastSearchRef = null;
 
                 if (ReferenceEquals(_cachedBoard, board) &&
                     ReferenceEquals(_cachedChar, runningChar) &&
                     _cachedStandId == standId &&
                     _cachedCanStep == canStep &&
+                    _cachedActionSn == (hasBoundActionSn ? arrowActionSn : 0) &&
                     SameSortedEdges(_cachedFirstEdges, _firstEdgesScratch) &&
                     _cachedSearchCount == searchCount &&
                     ReferenceEquals(_cachedFirstSearchRef, firstRef) &&
@@ -211,7 +341,7 @@ namespace MonsterPathPredictor.Runtime
                     var fullPath = ReconstructFullPath(node, out bool chainInvalid);
                     if (chainInvalid)
                     {
-                        ClearCache();
+                        ClearResolvedCacheOnly();
                         return false;
                     }
                     if (fullPath != null && fullPath.Count >= 2)
@@ -230,15 +360,17 @@ namespace MonsterPathPredictor.Runtime
 
                 if (mismatchedGen || resolved.Count == 0)
                 {
-                    ClearCache();
+                    ClearResolvedCacheOnly();
                     return false;
                 }
 
+                _generationGuard.CommitVerifiedChoice(arrowActionSn, hasBoundActionSn, firstRef, lastRef);
                 var arr = resolved.ToArray();
                 _cachedBoard = board;
                 _cachedChar = runningChar;
                 _cachedStandId = standId;
                 _cachedCanStep = canStep;
+                _cachedActionSn = hasBoundActionSn ? arrowActionSn : 0;
                 _cachedFirstEdges = _firstEdgesScratch.ToArray();
                 _cachedSearchCount = searchCount;
                 _cachedFirstSearchRef = firstRef;
@@ -250,7 +382,7 @@ namespace MonsterPathPredictor.Runtime
             }
             catch
             {
-                ClearCache();
+                ClearResolvedCacheOnly();
                 outLandIds.Clear();
                 return false;
             }

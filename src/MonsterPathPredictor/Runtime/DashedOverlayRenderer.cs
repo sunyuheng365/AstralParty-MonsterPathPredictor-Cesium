@@ -110,6 +110,12 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<string> _cachedCombatLabels = new List<string>(8);
         private readonly List<string> _cachedTileStepLabels = new List<string>(32);
         private readonly List<string> _cachedEndpointLabels = new List<string>(8);
+        // Cached measured dense-legend pages (D3-M7 / Structural Opt #3): avoids per-frame binary-search slicing.
+        private string _cachedDenseLegendKey;
+        private int _cachedDenseLegendFont;
+        private int _cachedDenseLegendViewW;
+        private int _cachedDenseLegendViewH;
+        private readonly List<List<string>> _cachedDenseLegendPages = new List<List<string>>(4);
 
         private void EnsurePlanLabelCache(PathPlan plan, bool hasVirtualGhosts, PredictorSettings settings)
         {
@@ -921,36 +927,128 @@ namespace MonsterPathPredictor.Runtime
             }
             else
             {
-                // Height clipped: release single card and split cleanly across non-overlapping side-by-side columns (D2-M6).
+                // Height clipped: release single card and slice STRICTLY by measured height & width across
+                // non-overlapping pages; cache measured pages by (content, font, viewport) so steady-state
+                // frames allocate nothing and ZERO lines or columns are ever silently dropped (D3-M7).
                 _usedPills--;
                 HidePooledPill(singleLegend);
 
-                int estLinesPerCol = Math.Max(4, (int)Math.Floor((legendMaxH - 16f) / 16f));
-                int maxCols = Math.Max(1, Math.Min(4, (int)Math.Floor((viewW - 16f) / 210f)));
-                int linesPerCol = Math.Max(estLinesPerCol, (allLegendLines.Count + maxCols - 1) / maxCols);
-                float colMaxW = Math.Min(360f, Math.Max(120f, (viewW - 12f - (maxCols - 1) * 6f) / maxCols));
+                int colFont = Math.Max(9, legendFont - 1);
+                int maxCols = Math.Max(1, Math.Min(4, (int)Math.Floor((viewW - 16f) / 180f)));
+                float colMaxW = Math.Min(360f, Math.Max(110f, (viewW - 12f - (maxCols - 1) * 6f) / maxCols));
+                int viewWInt = (int)Math.Round(viewW);
+                int viewHInt = (int)Math.Round(viewH);
 
-                int offset = 0;
-                int colCount = 0;
-                while (offset < allLegendLines.Count && colCount < maxCols)
+                if (!string.Equals(_cachedDenseLegendKey, fullLegendText, StringComparison.Ordinal) ||
+                    _cachedDenseLegendFont != colFont ||
+                    _cachedDenseLegendViewW != viewWInt ||
+                    _cachedDenseLegendViewH != viewHInt ||
+                    _cachedDenseLegendPages.Count == 0)
                 {
-                    int take = Math.Min(linesPerCol, allLegendLines.Count - offset);
-                    string colText = string.Join("\n", allLegendLines.GetRange(offset, take));
-                    var colCard = PrepareLandingCard(colText, Math.Max(9, legendFont - 1), legendAccent, isSafe: false, colMaxW, legendMaxH, out _);
+                    _cachedDenseLegendPages.Clear();
+                    int wrapUnits = Math.Max(22, (int)Math.Floor(colMaxW / Math.Max(6f, colFont * 0.65f)));
+                    var wrappedLines = new List<string>(visible.Count * 4);
+                    for (int vi = 0; vi < visible.Count; vi++)
+                    {
+                        var item = visible[vi];
+                        string rawText = !string.IsNullOrEmpty(item.Summary.FullCardText) ? item.Summary.FullCardText : "安全";
+                        string formatted = LandingCardTextFormatter.FitCardTextPreservingPercentages(rawText, wrapUnits);
+                        if (string.IsNullOrEmpty(formatted)) formatted = "安全";
+                        if (formatted.IndexOf('\n') < 0)
+                        {
+                            wrappedLines.Add("[" + item.Tag + "] " + formatted);
+                        }
+                        else
+                        {
+                            wrappedLines.Add("[" + item.Tag + "] 落点 #" + item.Summary.CandidateLandId);
+                            var split = formatted.Split('\n');
+                            for (int si = 0; si < split.Length; si++) wrappedLines.Add(split[si]);
+                        }
+                    }
+
+                    float sliceMaxH = Math.Max(24f, legendMaxH - 18f);
+                    var slices = new List<(string Text, float Width)>(4);
+                    int cursor = 0;
+                    while (cursor < wrappedLines.Count)
+                    {
+                        int lo = 1;
+                        int hi = wrappedLines.Count - cursor;
+                        int bestTake = 1;
+                        float bestWidth = colMaxW;
+                        while (lo <= hi)
+                        {
+                            int mid = lo + ((hi - lo) >> 1);
+                            string trialText = string.Join("\n", wrappedLines.GetRange(cursor, mid));
+                            var probe = PrepareLandingCard(trialText, colFont, legendAccent, isSafe: false, colMaxW, sliceMaxH, out bool probeClipped);
+                            bool fits = probe.HasContent && !probeClipped;
+                            float probeW = probe.Width;
+                            _usedPills--;
+                            HidePooledPill(probe);
+                            if (fits)
+                            {
+                                bestTake = mid;
+                                bestWidth = probeW;
+                                lo = mid + 1;
+                            }
+                            else
+                            {
+                                hi = mid - 1;
+                            }
+                        }
+                        slices.Add((string.Join("\n", wrappedLines.GetRange(cursor, bestTake)), bestWidth));
+                        cursor += bestTake;
+                    }
+
+                    // Pack slices into non-overlapping pages strictly within available viewport width so NO slice is ever dropped.
+                    float availW = Math.Max(colMaxW, viewW - 16f);
+                    List<string> currentPage = null;
+                    float usedW = 0f;
+                    for (int si = 0; si < slices.Count; si++)
+                    {
+                        float sw = Math.Min(colMaxW, Math.Max(40f, slices[si].Width));
+                        if (currentPage == null ||
+                            currentPage.Count >= maxCols ||
+                            (currentPage.Count > 0 && usedW + 6f + sw > availW))
+                        {
+                            currentPage = new List<string>(maxCols);
+                            _cachedDenseLegendPages.Add(currentPage);
+                            usedW = 0f;
+                        }
+                        currentPage.Add(slices[si].Text);
+                        usedW += (currentPage.Count > 1 ? 6f : 0f) + sw;
+                    }
+                    _cachedDenseLegendKey = fullLegendText;
+                    _cachedDenseLegendFont = colFont;
+                    _cachedDenseLegendViewW = viewWInt;
+                    _cachedDenseLegendViewH = viewHInt;
+                }
+
+                int totalPages = Math.Max(1, _cachedDenseLegendPages.Count);
+                int activePage = totalPages <= 1
+                    ? 0
+                    : (int)((System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency / 4.0) % totalPages);
+                var pageCols = _cachedDenseLegendPages[activePage];
+
+                for (int si = 0; si < pageCols.Count; si++)
+                {
+                    string colText = pageCols[si];
+                    if (totalPages > 1 && si == pageCols.Count - 1)
+                    {
+                        colText += "\n[第 " + (activePage + 1) + "/" + totalPages + " 页 · 自动轮播]";
+                    }
+                    var colCard = PrepareLandingCard(colText, colFont, legendAccent, isSafe: false, colMaxW, legendMaxH, out _);
                     if (!colCard.HasContent)
                     {
                         _usedPills--;
                         HidePooledPill(colCard);
-                        break;
+                        continue;
                     }
                     float colX = Math.Max(6f + colCard.Width * 0.5f, cursorRightX - colCard.Width * 0.5f);
-                    float colY = Math.Min(viewH - 8f - colCard.Height * 0.5f, Math.Max(6f + colCard.Height * 0.5f, 24f + colCard.Height * 0.5f));
+                    float colY = Math.Min(viewH - 8f - colCard.Height * 0.5f, Math.Max(6f + colCard.Height * 0.5f, 20f + colCard.Height * 0.5f));
                     var colPos = FindNonOverlappingPillCenter(
                         new Point2(colX, colY), colCard.Width, colCard.Height, gapPx: 6f, viewW, viewH, out _);
                     PlacePill(colCard, colPos);
                     cursorRightX = colPos.X - colCard.Width * 0.5f - 6f;
-                    offset += take;
-                    colCount++;
                 }
             }
 
@@ -993,8 +1091,18 @@ namespace MonsterPathPredictor.Runtime
             if (summary.IsSafe)
                 return "[" + tag + "] 安全" + star;
             if (summary.HasAnyPositiveSupport)
+            {
+                if (summary.HasEarlierCombatReduction && summary.MinAnyAttackProbability < summary.AnyAttackProbability)
+                {
+                    string minStr = LandingThreatPredictor.FormatProbabilityPercent2(
+                        summary.MinAnyAttackProbability, summary.MinAnyAttackHasPositiveSupport, isExactCertain: false);
+                    string maxStr = LandingThreatPredictor.FormatProbabilityPercent2(
+                        summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.BaselineAnyAttackIsExactCertain);
+                    return "[" + tag + "] " + minStr + "~" + maxStr + "*";
+                }
                 return "[" + tag + "] " + LandingThreatPredictor.FormatProbabilityPercent2(
                     summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.IsAnyAttackExactCertain) + star;
+            }
             if (summary.HasConditionalTeammateKoRisk)
                 return "[" + tag + "] *条件风险";
             return "[" + tag + "] 待确认";
@@ -1946,6 +2054,8 @@ namespace MonsterPathPredictor.Runtime
             _cachedCombatLabels.Clear();
             _cachedTileStepLabels.Clear();
             _cachedEndpointLabels.Clear();
+            _cachedDenseLegendKey = null;
+            _cachedDenseLegendPages.Clear();
             _usedLineGraphs = 0;
             _usedPills = 0;
             _hasVisibleWidgets = false;

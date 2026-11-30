@@ -549,6 +549,8 @@ namespace MonsterPathPredictor.Core
         public long MatchRoomId;
         public long MatchStartTime;
         public int MatchGeneration;
+        public bool DuringPendingTransition;
+        public int MapTransitionVersion;
         public object RawMsgRef;
         public bool ObservedInstalledInClient;
         public bool MoveEndRpcReceived;

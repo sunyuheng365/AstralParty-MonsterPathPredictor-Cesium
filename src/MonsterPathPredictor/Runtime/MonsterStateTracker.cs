@@ -139,6 +139,15 @@ namespace MonsterPathPredictor.Runtime
             public double TimestampSec;
         }
 
+        private struct SnapshotMonsterExpectation
+        {
+            public long UnitId;
+            public int HeroId;
+            public int MonsterType;
+            public int Hp;
+            public bool HasHp;
+        }
+
         private struct QueuedPresenceEvent
         {
             public long Seq;
@@ -163,6 +172,10 @@ namespace MonsterPathPredictor.Runtime
             public int SnapshotRound;
             public int SnapshotMapIndex;
             public long SnapshotBossOrderSeq;
+            public bool HasSnapshotPveBossActive;
+            public bool SnapshotPveBossActive;
+            public bool IsReplaySnapshotSeek;
+            public List<SnapshotMonsterExpectation> SnapshotMonsters;
             public double TimestampSec;
             public List<long> CompactionEarlierDisappearSeqs;
             public List<QueuedPresenceEvent> CompactionSupersededSpawns;
@@ -486,6 +499,77 @@ namespace MonsterPathPredictor.Runtime
             public bool HasBuff;
             public int BuffOp;
             public List<LiveBuffEntry> BuffEntries;
+            public WeakReference ObservedHeroRefAtReceipt;
+            public bool HasObservedHeroRefAtReceipt;
+            public long MatchRoomId;
+            public long MatchStartTime;
+            public int MatchGeneration;
+        }
+
+        private struct OverflowAttrBucket
+        {
+            public long UnitId;
+            public long MatchRoomId;
+            public long MatchStartTime;
+            public int MatchGeneration;
+
+            public bool HasHp;
+            public long HpSeq;
+            public long HpOrderSeq;
+            public long HpBaselineCutoffSeq;
+            public bool HpFromDeferred;
+            public int RealHp;
+            public int RealChangeHp;
+            public int MaxHp;
+            public WeakReference HpHeroRef;
+            public bool HasHpHeroRef;
+
+            public bool HasGold;
+            public long GoldSeq;
+            public long GoldOrderSeq;
+            public bool GoldFromDeferred;
+            public int CurrGold;
+            public int ChangeGold;
+            public WeakReference GoldHeroRef;
+            public bool HasGoldHeroRef;
+
+            public bool HasCrimeNum;
+            public long CrimeSeq;
+            public long CrimeOrderSeq;
+            public bool CrimeFromDeferred;
+            public int CrimeNum;
+            public WeakReference CrimeHeroRef;
+            public bool HasCrimeHeroRef;
+
+            public bool HasNotSelect;
+            public long NotSelectSeq;
+            public long NotSelectOrderSeq;
+            public bool NotSelectFromDeferred;
+            public bool NotSelect;
+            public WeakReference NotSelectHeroRef;
+            public bool HasNotSelectHeroRef;
+
+            public bool HasAddMove;
+            public long AddMoveSeq;
+            public long AddMoveOrderSeq;
+            public bool AddMoveFromDeferred;
+            public int CurrAddMove;
+            public int CurrDecMove;
+            public WeakReference AddMoveHeroRef;
+            public bool HasAddMoveHeroRef;
+
+            public bool HasBuffOverflow;
+            public long BuffOverflowSeq;
+            public WeakReference BuffOverflowHeroRef;
+            public bool HasBuffOverflowHeroRef;
+        }
+
+        private struct BossPhaseEvent
+        {
+            public long Seq;
+            public long UnitId;
+            public bool IsSleep;
+            public bool IsMapWideWake;
             public long MatchRoomId;
             public long MatchStartTime;
             public int MatchGeneration;
@@ -575,6 +659,10 @@ namespace MonsterPathPredictor.Runtime
         private int _presenceCompactionThreshold = MaxQueuedEvents;
         private readonly Queue<UnitRelocationEvent> _relocationQueue = new Queue<UnitRelocationEvent>(16);
         private readonly Queue<LiveAttrEvent> _liveAttrQueue = new Queue<LiveAttrEvent>(16);
+        // D3-H1: Lossless per-(unit, match) scalar coalescing + buff-overflow invalidation when _liveAttrQueue overflows.
+        private readonly Dictionary<(long UnitId, long MatchRoomId, long MatchStartTime, int MatchGen), OverflowAttrBucket> _overflowAttrBuckets =
+            new Dictionary<(long, long, long, int), OverflowAttrBucket>(16);
+        private readonly Queue<BossPhaseEvent> _bossPhaseQueue = new Queue<BossPhaseEvent>(8);
         private readonly Queue<MoveWalkRecord> _moveWalkQueue = new Queue<MoveWalkRecord>(16);
         private readonly Queue<SkillMoveQueueRecord> _skillMoveQueue = new Queue<SkillMoveQueueRecord>(16);
         private readonly Queue<CombatRecord> _combatQueue = new Queue<CombatRecord>(16);
@@ -584,6 +672,7 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<ProtocolTurnEvent> _parkedOtherMatchTurns = new List<ProtocolTurnEvent>(8);
         private readonly List<UnitRelocationEvent> _parkedOtherMatchRelocs = new List<UnitRelocationEvent>(8);
         private readonly List<LiveAttrEvent> _parkedOtherMatchAttrs = new List<LiveAttrEvent>(8);
+        private readonly List<BossPhaseEvent> _parkedOtherMatchBossPhases = new List<BossPhaseEvent>(4);
         private readonly List<MoveWalkRecord> _parkedOtherMatchWalks = new List<MoveWalkRecord>(8);
         private readonly List<SkillMoveQueueRecord> _parkedOtherMatchSkillMoves = new List<SkillMoveQueueRecord>(8);
         private readonly List<CombatRecord> _parkedOtherMatchCombats = new List<CombatRecord>(8);
@@ -597,6 +686,9 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<MoveWalkRecord> _drainWalksBuf = new List<MoveWalkRecord>(8);
         private readonly List<UnitRelocationEvent> _drainRelocsBuf = new List<UnitRelocationEvent>(8);
         private readonly List<LiveAttrEvent> _drainAttrsBuf = new List<LiveAttrEvent>(8);
+        private readonly List<(long UnitId, long Seq, long MatchRoomId, long MatchStartTime, int MatchGen, WeakReference HeroRef, bool HasHeroRef)> _drainBuffOverflowsBuf =
+            new List<(long, long, long, long, int, WeakReference, bool)>(8);
+        private readonly List<BossPhaseEvent> _drainBossPhaseBuf = new List<BossPhaseEvent>(8);
         private readonly List<SkillMoveQueueRecord> _drainSkillMovesBuf = new List<SkillMoveQueueRecord>(8);
         private readonly List<CombatRecord> _drainCombatsBuf = new List<CombatRecord>(8);
         private readonly List<CombatRecord> _drainCombatsForMarksBuf = new List<CombatRecord>(8);
@@ -738,9 +830,22 @@ namespace MonsterPathPredictor.Runtime
         private readonly HashSet<long> _quarantinedHeroIds = new HashSet<long>();
         private readonly HashSet<long> _quarantinedMonsterIds = new HashSet<long>();
         private readonly HashSet<long> _retiredZeroHpWardenIds = new HashSet<long>();
+        private readonly Dictionary<long, double> _firstSightingWardenReviveUntilSec = new Dictionary<long, double>(4);
+        private readonly Dictionary<long, long> _buffOverflowPendingReseedByUnit = new Dictionary<long, long>(8);
+        private readonly Dictionary<long, SnapshotMonsterExpectation> _expectedFullSnapshotMonsters = new Dictionary<long, SnapshotMonsterExpectation>(16);
+        private bool _hasExpectedFullSnapshotMonsters;
+        private readonly List<SkillMoveQueueRecord> _heldTransitionSkillMoves = new List<SkillMoveQueueRecord>(4);
+        private readonly HashSet<long> _sleepingBossUnitIds = new HashSet<long>();
+        private readonly HashSet<long> _awakeBossUnitIds = new HashSet<long>();
+        private bool _hasSnapshotPveBossActive;
+        private bool _snapshotPveBossActive;
         private const double WardenReviveGraceSec = 2.0;
         private long _nextEventSeq;
         private long _lastFullSnapshotResetSeq;
+        private long _lastExplicitFullSnapshotResetSeq;
+        private bool _lastFullSnapshotResetWasInferred;
+        private readonly Dictionary<long, WeakReference> _inferredReplacementHeroRefByUnit = new Dictionary<long, WeakReference>(16);
+        private readonly HashSet<long> _inferredAmbiguousReseedUnits = new HashSet<long>();
         private long _appliedStateRevision;
         private int _lastAbsenceStepFrame = -1;
         private int _rosterSnapshotGeneration = 1;
@@ -932,7 +1037,10 @@ namespace MonsterPathPredictor.Runtime
             _rpcHooks.MapIndexChanged += OnMapIndexChangedNotify;
             _rpcHooks.MonsterRefreshed += OnMonsterRefreshNotify;
             _rpcHooks.SkillMoveEffectsQueued += OnSkillMoveEffectsNotify;
+            _rpcHooks.BossSleepReceived += OnBossSleepNotify;
+            _rpcHooks.MapEventReceived += OnMapEventNotify;
             _rpcHooks.FullRoomSnapshotReceived += OnFullRoomSnapshotNotify;
+            _rpcHooks.ReplaySnapshotReceived += OnReplaySnapshotNotify;
             _rpcHooks.EnsureHooked();
             GameEvents.StartAutoHook();
         }
@@ -963,7 +1071,10 @@ namespace MonsterPathPredictor.Runtime
             _rpcHooks.MapIndexChanged -= OnMapIndexChangedNotify;
             _rpcHooks.MonsterRefreshed -= OnMonsterRefreshNotify;
             _rpcHooks.SkillMoveEffectsQueued -= OnSkillMoveEffectsNotify;
+            _rpcHooks.BossSleepReceived -= OnBossSleepNotify;
+            _rpcHooks.MapEventReceived -= OnMapEventNotify;
             _rpcHooks.FullRoomSnapshotReceived -= OnFullRoomSnapshotNotify;
+            _rpcHooks.ReplaySnapshotReceived -= OnReplaySnapshotNotify;
             _rpcHooks.Unhook();
             Reset();
         }
@@ -1053,6 +1164,10 @@ namespace MonsterPathPredictor.Runtime
             _reconnectReconciler.Reset();
             _incarnationGate.Reset();
             _lastFullSnapshotResetSeq = 0;
+            _lastExplicitFullSnapshotResetSeq = 0;
+            _lastFullSnapshotResetWasInferred = false;
+            _inferredReplacementHeroRefByUnit.Clear();
+            _inferredAmbiguousReseedUnits.Clear();
             _appliedStateRevision = 0;
             _lastAbsenceStepFrame = -1;
             _pendingReplacedUnitIdsForSnapshot.Clear();
@@ -1083,10 +1198,12 @@ namespace MonsterPathPredictor.Runtime
             _retiredSpawnFingerprintsByUnit.Clear();
             _heldTransitionRelocations.Clear();
             _heldTransitionPlaces.Clear();
+            _heldTransitionSkillMoves.Clear();
             _parkedOtherMatchPresence.Clear();
             _parkedOtherMatchTurns.Clear();
             _parkedOtherMatchRelocs.Clear();
             _parkedOtherMatchAttrs.Clear();
+            _parkedOtherMatchBossPhases.Clear();
             _parkedOtherMatchWalks.Clear();
             _parkedOtherMatchSkillMoves.Clear();
             _parkedOtherMatchCombats.Clear();
@@ -1128,6 +1245,8 @@ namespace MonsterPathPredictor.Runtime
                 Volatile.Write(ref _matchStartTime, 0L);
                 _relocationQueue.Clear();
                 _liveAttrQueue.Clear();
+                _overflowAttrBuckets.Clear();
+                _bossPhaseQueue.Clear();
                 _moveWalkQueue.Clear();
                 _skillMoveQueue.Clear();
                 _combatQueue.Clear();
@@ -1140,6 +1259,16 @@ namespace MonsterPathPredictor.Runtime
             _quarantinedHeroIds.Clear();
             _quarantinedMonsterIds.Clear();
             _retiredZeroHpWardenIds.Clear();
+            _firstSightingWardenReviveUntilSec.Clear();
+            _buffOverflowPendingReseedByUnit.Clear();
+            _expectedFullSnapshotMonsters.Clear();
+            _hasExpectedFullSnapshotMonsters = false;
+            _sleepingBossUnitIds.Clear();
+            _awakeBossUnitIds.Clear();
+            _hasSnapshotPveBossActive = false;
+            _snapshotPveBossActive = false;
+            _drainBuffOverflowsBuf.Clear();
+            _drainBossPhaseBuf.Clear();
             _pendingPursuitByMonster.Clear();
             _unitBuffLedgers.Clear();
             _skillMoveBundles.Clear();

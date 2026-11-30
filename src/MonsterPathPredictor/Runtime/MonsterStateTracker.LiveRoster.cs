@@ -849,6 +849,84 @@ namespace MonsterPathPredictor.Runtime
             return idx >= 0 ? idx : -1;
         }
 
+        private static bool _pveBossActiveMemberResolved;
+        private static MemberInfo _pveBossActiveMember;
+        private static MemberInfo _roomProtoMember;
+
+        private static bool? TryReadLivePveBossActive()
+        {
+            try
+            {
+                return TryReadLivePveBossActiveCore();
+            }
+            catch { return null; }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static bool? TryReadLivePveBossActiveCore()
+        {
+            if (!Tools.SimpleSingletonProvider<GameLogicManager>.hasInstance) return null;
+            var room = Tools.SimpleSingletonProvider<GameLogicManager>.inst.room;
+            var info = room != null ? room.curRoomInfo : null;
+            if (info == null) return null;
+
+            if (!_pveBossActiveMemberResolved)
+            {
+                _pveBossActiveMemberResolved = true;
+                var t = info.GetType();
+                const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+                _pveBossActiveMember = (MemberInfo)t.GetProperty("PveBossActive", flags)
+                    ?? (MemberInfo)t.GetProperty("pveBossActive", flags)
+                    ?? (MemberInfo)t.GetField("PveBossActive", flags)
+                    ?? t.GetField("pveBossActive", flags);
+                if (_pveBossActiveMember == null)
+                {
+                    var fields = t.GetFields(flags);
+                    for (int i = 0; i < fields.Length; i++)
+                    {
+                        if (fields[i].FieldType == typeof(party.model.Room))
+                        {
+                            _roomProtoMember = fields[i];
+                            break;
+                        }
+                    }
+                    if (_roomProtoMember == null)
+                    {
+                        var props = t.GetProperties(flags);
+                        for (int i = 0; i < props.Length; i++)
+                        {
+                            if (props[i].PropertyType == typeof(party.model.Room) && props[i].GetIndexParameters().Length == 0)
+                            {
+                                _roomProtoMember = props[i];
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (_pveBossActiveMember != null)
+            {
+                object raw = _pveBossActiveMember is PropertyInfo pi
+                    ? pi.GetValue(info)
+                    : ((FieldInfo)_pveBossActiveMember).GetValue(info);
+                if (raw is bool bv) return bv;
+                if (raw != null)
+                {
+                    var valProp = raw.GetType().GetProperty("Value");
+                    if (valProp != null && valProp.GetValue(raw) is bool rv) return rv;
+                }
+            }
+            if (_roomProtoMember != null)
+            {
+                object rawRoom = _roomProtoMember is PropertyInfo pi
+                    ? pi.GetValue(info)
+                    : ((FieldInfo)_roomProtoMember).GetValue(info);
+                if (rawRoom is party.model.Room protoRoom) return protoRoom.PveBossActive;
+            }
+            return null;
+        }
+
         private static bool TryIsUnitHero(long unitId)
         {
             if (unitId == 0) return false;

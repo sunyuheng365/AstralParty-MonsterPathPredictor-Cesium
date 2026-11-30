@@ -69,7 +69,12 @@ namespace MonsterPathPredictor.Core
         /// that teammate first and then attacks the local player in the same stop unless killed by counterattack.
         /// </summary>
         public bool HasEarlierStackedDefender { get; }
+        /// <summary>True when the all-teammates-alive baseline hit itself is mathematically 100% (independent of earlier-combat reductions, D3-L2).</summary>
+        public bool BaselineIsExactCertain { get; }
         public double MinAttackProbabilityAcrossReachableStates { get; }
+        public double MinAttackLogProbabilityAcrossReachableStates { get; }
+        public bool MinAcrossReachableHasPositiveSupport { get; }
+        public bool MinAcrossReachableIsExactCertain { get; }
         public bool HasEarlierCombatReduction { get; }
         public string ReductionConditionTeammatesLabel { get; }
         public MonsterDiceMode DiceMode { get; }
@@ -93,7 +98,11 @@ namespace MonsterPathPredictor.Core
             IReadOnlyList<LandingThreatDistanceBreakdown> distanceBreakdowns,
             double minAttackProbabilityAcrossReachableStates = -1.0,
             bool hasEarlierCombatReduction = false,
-            string reductionConditionTeammatesLabel = null)
+            string reductionConditionTeammatesLabel = null,
+            bool baselineIsExactCertain = false,
+            double minAttackLogProbabilityAcrossReachableStates = double.NegativeInfinity,
+            bool minAcrossReachableHasPositiveSupport = false,
+            bool minAcrossReachableIsExactCertain = false)
         {
             MonsterId = monsterId;
             MonsterName = monsterName ?? string.Empty;
@@ -104,12 +113,22 @@ namespace MonsterPathPredictor.Core
             AttackProbability = attackProbability;
             LogAttackProbability = logAttackProbability;
             HasPositiveSupport = hasPositiveSupport;
-            IsExactCertain = isExactCertain && !hasEarlierCombatReduction;
+            BaselineIsExactCertain = (baselineIsExactCertain || isExactCertain) && !hasEarlierStackedDefender;
+            IsExactCertain = isExactCertain && !hasEarlierCombatReduction && !hasEarlierStackedDefender;
             HasEarlierStackedDefender = hasEarlierStackedDefender;
             HasEarlierCombatReduction = hasEarlierCombatReduction;
             MinAttackProbabilityAcrossReachableStates = minAttackProbabilityAcrossReachableStates >= 0.0
                 ? minAttackProbabilityAcrossReachableStates
                 : attackProbability;
+            MinAttackLogProbabilityAcrossReachableStates = minAttackProbabilityAcrossReachableStates >= 0.0
+                ? minAttackLogProbabilityAcrossReachableStates
+                : logAttackProbability;
+            MinAcrossReachableHasPositiveSupport = minAttackProbabilityAcrossReachableStates >= 0.0
+                ? minAcrossReachableHasPositiveSupport
+                : hasPositiveSupport;
+            MinAcrossReachableIsExactCertain = minAttackProbabilityAcrossReachableStates >= 0.0
+                ? minAcrossReachableIsExactCertain
+                : IsExactCertain;
             ReductionConditionTeammatesLabel = reductionConditionTeammatesLabel ?? string.Empty;
             DiceMode = diceMode;
             NetMoveModifier = netMoveModifier;
@@ -194,6 +213,10 @@ namespace MonsterPathPredictor.Core
         public IReadOnlyList<LandingMonsterThreatEntry> Entries { get; }
         public IReadOnlyList<LandingConditionalThreatEntry> ConditionalThreats { get; }
         public double AnyAttackProbability { get; }
+        /// <summary>Minimum combined attack probability across all reachable earlier-combat survivor histories (D3-H7).</summary>
+        public double MinAnyAttackProbability { get; }
+        public bool MinAnyAttackHasPositiveSupport { get; }
+        public bool BaselineAnyAttackIsExactCertain { get; }
         public bool HasAnyPositiveSupport { get; }
         public bool IsAnyAttackExactCertain { get; }
         public bool HasEarlierStackedDefender { get; }
@@ -214,8 +237,14 @@ namespace MonsterPathPredictor.Core
             {
                 if (HasAnyPositiveSupport)
                 {
-                    if (IsAnyAttackExactCertain || AnyAttackProbability >= 0.80) return LandingThreatSeverity.High;
-                    if (AnyAttackProbability >= 0.40) return LandingThreatSeverity.Medium;
+                    if (IsAnyAttackExactCertain) return LandingThreatSeverity.High;
+                    // D3-H7: When earlier-combat or stacked-defender survival can eliminate the attack,
+                    // reflect the conditional/upper-bound nature consistently with card & badge.
+                    double effProb = (HasEarlierCombatReduction && MinAnyAttackProbability <= 0.0)
+                        ? AnyAttackProbability * 0.75
+                        : AnyAttackProbability;
+                    if (effProb >= 0.80) return LandingThreatSeverity.High;
+                    if (effProb >= 0.40) return LandingThreatSeverity.Medium;
                     return LandingThreatSeverity.Low;
                 }
                 if (HasConditionalTeammateKoRisk)
@@ -247,7 +276,10 @@ namespace MonsterPathPredictor.Core
             string qualificationNote,
             string formattedCardText,
             bool hasEarlierCombatReduction = false,
-            string fullCardText = null)
+            string fullCardText = null,
+            double minAnyAttackProbability = -1.0,
+            bool minAnyAttackHasPositiveSupport = false,
+            bool baselineAnyAttackIsExactCertain = false)
         {
             CandidateLandId = candidateLandId;
 
@@ -274,8 +306,11 @@ namespace MonsterPathPredictor.Core
             }
 
             AnyAttackProbability = anyAttackProbability;
+            MinAnyAttackProbability = minAnyAttackProbability >= 0.0 ? minAnyAttackProbability : anyAttackProbability;
+            MinAnyAttackHasPositiveSupport = minAnyAttackProbability >= 0.0 ? minAnyAttackHasPositiveSupport : hasAnyPositiveSupport;
+            BaselineAnyAttackIsExactCertain = baselineAnyAttackIsExactCertain || isAnyAttackExactCertain;
             HasAnyPositiveSupport = hasAnyPositiveSupport;
-            IsAnyAttackExactCertain = isAnyAttackExactCertain;
+            IsAnyAttackExactCertain = isAnyAttackExactCertain && !hasEarlierStackedDefender && !hasEarlierCombatReduction;
             HasEarlierStackedDefender = hasEarlierStackedDefender;
             HasEarlierCombatReduction = hasEarlierCombatReduction;
             HasUnresolvedThreats = hasUnresolvedThreats;

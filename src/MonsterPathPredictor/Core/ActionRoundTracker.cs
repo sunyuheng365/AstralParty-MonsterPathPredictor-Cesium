@@ -90,6 +90,33 @@ namespace MonsterPathPredictor.Core
             _lastConsumedDiceEpoch = currentDiceEpoch;
         }
 
+        /// <summary>
+        /// Resets round and acted-monster state when an explicit <c>1113 ReplaySnapshotS2C</c> seeks
+        /// backward to an earlier round, while advancing <see cref="TurnSequence"/> monotonically so
+        /// stale pre-seek turn tokens cannot match the rebuilt replay state (D3-L3).
+        /// </summary>
+        public void ResetForReplaySeek(int targetRound)
+        {
+            _inferredActedSawServerTrue.Clear();
+            _serverActedMonsterIdsThisRound.Clear();
+            _provisionalInferredActedSawServerTrue.Clear();
+            _serverActionEndHistory.Clear();
+            _lastActedTurnSeqByMonster.Clear();
+            _provisionalLastActedTurnSeqByMonster.Clear();
+            _activeActorId = 0;
+            _activeActorStartedRound = -1;
+            _lastObservedRound = targetRound >= 0 ? targetRound : -1;
+            _pendingNullRoundReset = false;
+            _staleActorRoundPending = false;
+            _activeActorProvisionalNextRound = false;
+            _hasProvisionalNextRound = false;
+            _provisionalNextRoundNumber = -1;
+            _activeActorSawServerActionEndTrue = false;
+            _activeActorIncarnationRetired = false;
+            _actorAwaitingFirstDice = false;
+            _turnSequence++;
+        }
+
         public bool HasActedThisRound(long monsterId)
         {
             if (monsterId == 0 || monsterId == EffectiveActiveActorId) return false;

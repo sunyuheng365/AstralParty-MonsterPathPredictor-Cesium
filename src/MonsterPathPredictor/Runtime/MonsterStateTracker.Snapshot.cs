@@ -531,7 +531,30 @@ namespace MonsterPathPredictor.Runtime
                         // Keep memory, SpawnSequence, NameOrdinal, WardenRevealedLatched, round acted state,
                         // pending Place/Combat/Steal, and selection lock intact during the ~100ms passive-7809
                         // revive window while hiding the monster from rendering & clicking!
+                        hasUnresolvedSkippedMonsters = true;
                         continue;
+                    }
+                    // D3-M2: A first sighting of a zero-HP Phase-1 Warden (1067, maxHp < 100, unrevealed)
+                    // with no prior memory still enters a bounded revival uncertainty window before retirement.
+                    if (!_memories.ContainsKey(mid) &&
+                        !_retiredZeroHpWardenIds.Contains(mid) &&
+                        !_presenceLedger.IsMarkedDisappeared(mid) &&
+                        MonsterClassifier.IsInstantReviveCandidate(
+                            dyingHeroId,
+                            dyingMaxHp,
+                            wardenRevealed: anyPlayerHasTrueCulprit || IsWardenTrueCulpritRevealed(pd, mid)))
+                    {
+                        if (!_firstSightingWardenReviveUntilSec.TryGetValue(mid, out double untilSec))
+                        {
+                            untilSec = snapNowSec + WardenReviveGraceSec;
+                            _firstSightingWardenReviveUntilSec[mid] = untilSec;
+                        }
+                        if (snapNowSec < untilSec)
+                        {
+                            hasUnresolvedSkippedMonsters = true;
+                            continue;
+                        }
+                        _firstSightingWardenReviveUntilSec.Remove(mid);
                     }
                     if (dyingHeroId == 1067 || (_memories.TryGetValue(mid, out var expiredMem) && expiredMem.LastHeroId == 1067))
                     {
@@ -562,6 +585,7 @@ namespace MonsterPathPredictor.Runtime
                 // Confirmed fresh positive HP: clear any Warden zero-HP suspension timer & zero-HP retirement marker
                 // BEFORE applying visibility/quarantine filters so a quarantined revival never retains an expired timer!
                 _retiredZeroHpWardenIds.Remove(mid);
+                _firstSightingWardenReviveUntilSec.Remove(mid);
                 if (isCurrentlySuspendedWarden)
                 {
                     existingWardenMem.ZeroHpSuspendedSinceSec = -1.0;
@@ -1551,11 +1575,77 @@ namespace MonsterPathPredictor.Runtime
                 if (isCurrentlyActing) _roundTracker.ClearActedThisRound(mid);
                 bool hasActedThisRound = !isCurrentlyActing && _roundTracker.HasActedThisRound(mid);
 
-                ReadExtraMovePointsLiveFirst(pd, mid, out int extraAddMove, out int extraMinusMove);
+                ReadExtraMovePointsLiveFirst(pd, mid, out int extraAddMove, out int extraMinusMove, out bool movePointsKnown);
                 var monsterBuffSummary = monsterBuffLedger != null ? monsterBuffLedger.BuildSummary() : default;
                 var diceMode = MonsterDiceModel.ResolveDiceMode(heroId, monsterBuffSummary);
-                bool initiatesMovementCombat = MonsterDiceModel.CanInitiateMovementCombat(
+                bool isDormantSleeping = false;
+                bool boss1004PhaseUnknown = false;
+                if (heroId == 1004)
+                {
+                    // D3-H8: Resolve Pirate King 1004 dormant/awake phase from verified snapshot PveBossActive,
+                    // 1043 BossSleepS2C, 1055 MapEventS2C (32004/32009), and observed dice/move/attack actions.
+                    if (_awakeBossUnitIds.Contains(mid))
+                    {
+                        isDormantSleeping = false;
+                    }
+                    else if (_sleepingBossUnitIds.Contains(mid))
+                    {
+                        if (TryReadLivePveBossActive() == true)
+                        {
+                            _sleepingBossUnitIds.Remove(mid);
+                            _awakeBossUnitIds.Add(mid);
+                            isDormantSleeping = false;
+                        }
+                        else
+                        {
+                            isDormantSleeping = true;
+                        }
+                    }
+                    else if (TryReadLivePveBossActive() == true)
+                    {
+                        _awakeBossUnitIds.Add(mid);
+                        isDormantSleeping = false;
+                    }
+                    else if (_hasSnapshotPveBossActive)
+                    {
+                        if (_snapshotPveBossActive)
+                        {
+                            _awakeBossUnitIds.Add(mid);
+                            isDormantSleeping = false;
+                        }
+                        else
+                        {
+                            _sleepingBossUnitIds.Add(mid);
+                            isDormantSleeping = true;
+                        }
+                    }
+                    else
+                    {
+                        // Late-enable / unseeded phase: keep visible as an uncertain threat rather than falsely Safe.
+                        boss1004PhaseUnknown = true;
+                    }
+                }
+                bool initiatesMovementCombat = !isDormantSleeping && MonsterDiceModel.CanInitiateMovementCombat(
                     heroId, isNormalAggressive, isThief, diceMode);
+                bool hasCompleteMonsterBuffs = monsterBuffLedger != null && monsterBuffLedger.HasCompleteInventory;
+                if (movePointsKnown && hasCompleteMonsterBuffs)
+                {
+                    _inferredAmbiguousReseedUnits.Remove(mid);
+                }
+                bool unknown1032Unlock = heroId == 1032 && !monsterBuffSummary.HasUnlock1032Buff && !hasCompleteMonsterBuffs;
+                bool unknown1068CrimeUnlock = heroId == 1068 && requiresCrimeTarget && !hasCompleteMonsterBuffs;
+                bool unknownWardenReveal = heroId == 1067 && requiresCrimeTarget && !hasCompleteMonsterBuffs;
+                bool unknownMovePoints = !movePointsKnown &&
+                                         !isDormantSleeping &&
+                                         initiatesMovementCombat &&
+                                         diceMode == MonsterDiceMode.StandardUniform1To10;
+                bool hasUnresolvedCombatState = _buffOverflowPendingReseedByUnit.ContainsKey(mid) ||
+                                                _inferredAmbiguousReseedUnits.Contains(mid) ||
+                                                unknown1032Unlock ||
+                                                unknown1068CrimeUnlock ||
+                                                unknownWardenReveal ||
+                                                boss1004PhaseUnknown ||
+                                                unknownMovePoints;
 
                 var state = new MonsterState
                 {
@@ -1569,6 +1659,8 @@ namespace MonsterPathPredictor.Runtime
                     IsNormalAggressive = isNormalAggressive,
                     IsThief = isThief,
                     InitiatesMovementCombat = initiatesMovementCombat,
+                    IsDormantSleeping = isDormantSleeping,
+                    HasUnresolvedCombatState = hasUnresolvedCombatState,
                     ActionWeight = actionWeight,
                     SpawnSequence = mem.SpawnSequence,
                     NameOrdinal = mem.NameOrdinal,
@@ -1834,8 +1926,74 @@ namespace MonsterPathPredictor.Runtime
                     monsters.Add(lm);
                 }
             }
-            // D2-H5: Reconcile newly announced 1018 spawns and fresh spawn IDs that have not yet appeared in
-            // Players.All() (or are awaiting same-ID replacement) before declaring the threat roster complete.
+            // D2-H5 / D3-H4 / D3-M2 / D3-M3: Reconcile player reseed flags, first-sighting Warden revival windows,
+            // expected 1003 snapshot monsters, newly announced 1018 spawns, fresh spawn markers, and persistent
+            // hidden-monster quarantines before declaring the threat roster complete.
+            if (!threatRosterIncomplete)
+            {
+                for (int pi = 0; pi < players.Count; pi++)
+                {
+                    long pid = players[pi].PlayerId;
+                    if (_buffOverflowPendingReseedByUnit.ContainsKey(pid) || _inferredAmbiguousReseedUnits.Contains(pid))
+                    {
+                        threatRosterIncomplete = true;
+                        break;
+                    }
+                }
+            }
+            if (_firstSightingWardenReviveUntilSec.Count > 0)
+            {
+                List<long> expiredFirstSighting = null;
+                foreach (var kv in _firstSightingWardenReviveUntilSec)
+                {
+                    long wid = kv.Key;
+                    if (nowSec >= kv.Value ||
+                        exportedOnBoardThreatIds.Contains(wid) ||
+                        _presenceLedger.IsMarkedDisappeared(wid) ||
+                        explicitDeadMonsterIds.Contains(wid) ||
+                        _retiredZeroHpWardenIds.Contains(wid))
+                    {
+                        if (expiredFirstSighting == null) expiredFirstSighting = new List<long>(2);
+                        expiredFirstSighting.Add(wid);
+                    }
+                    else
+                    {
+                        threatRosterIncomplete = true;
+                    }
+                }
+                if (expiredFirstSighting != null)
+                {
+                    for (int ei = 0; ei < expiredFirstSighting.Count; ei++)
+                    {
+                        _firstSightingWardenReviveUntilSec.Remove(expiredFirstSighting[ei]);
+                    }
+                }
+            }
+            if (!threatRosterIncomplete && _expectedFullSnapshotMonsters.Count > 0)
+            {
+                foreach (var kv in _expectedFullSnapshotMonsters)
+                {
+                    long eid = kv.Key;
+                    var exp = kv.Value;
+                    if (_presenceLedger.IsMarkedDisappeared(eid) ||
+                        explicitDeadMonsterIds.Contains(eid) ||
+                        _retiredMonsterSec.ContainsKey(eid) ||
+                        _retiredZeroHpWardenIds.Contains(eid) ||
+                        _retiredLethalMonsterByUnit.ContainsKey(eid))
+                    {
+                        continue;
+                    }
+                    if (exp.HasHp && exp.Hp <= 0) continue;
+                    if (MonsterDiceModel.IsNonMovementCombatHero(exp.HeroId)) continue;
+                    if (MonsterClassifier.TryClassifyAggressive(exp.MonsterType) == false) continue;
+                    if (exp.HeroId == 1004 && _sleepingBossUnitIds.Contains(eid)) continue;
+                    if (!exportedOnBoardThreatIds.Contains(eid))
+                    {
+                        threatRosterIncomplete = true;
+                        break;
+                    }
+                }
+            }
             if (!threatRosterIncomplete)
             {
                 foreach (var kv in _lastExplicitSpawnByUnit)
@@ -1846,6 +2004,7 @@ namespace MonsterPathPredictor.Runtime
                         continue;
                     if (fp.HasHp && fp.Hp <= 0) continue;
                     if (MonsterDiceModel.IsNonMovementCombatHero(fp.HeroId)) continue;
+                    if (fp.HeroId == 1004 && _sleepingBossUnitIds.Contains(sid)) continue;
                     if (!exportedOnBoardThreatIds.Contains(sid))
                     {
                         threatRosterIncomplete = true;
@@ -1853,16 +2012,87 @@ namespace MonsterPathPredictor.Runtime
                     }
                 }
             }
-            if (!threatRosterIncomplete && _freshSpawnedMonsterIds.Count > 0)
+            if (_freshSpawnedMonsterIds.Count > 0)
             {
+                List<long> resolvedFresh = null;
                 foreach (long fid in _freshSpawnedMonsterIds)
                 {
-                    if (!_presenceLedger.IsMarkedDisappeared(fid) &&
-                        !explicitDeadMonsterIds.Contains(fid) &&
-                        !exportedOnBoardThreatIds.Contains(fid))
+                    if (exportedOnBoardThreatIds.Contains(fid) ||
+                        _presenceLedger.IsMarkedDisappeared(fid) ||
+                        explicitDeadMonsterIds.Contains(fid) ||
+                        _retiredMonsterSec.ContainsKey(fid) ||
+                        _retiredZeroHpWardenIds.Contains(fid) ||
+                        _retiredLethalMonsterByUnit.ContainsKey(fid))
                     {
-                        threatRosterIncomplete = true;
-                        break;
+                        if (resolvedFresh == null) resolvedFresh = new List<long>(2);
+                        resolvedFresh.Add(fid);
+                        continue;
+                    }
+                    if (_lastExplicitSpawnByUnit.TryGetValue(fid, out var freshFp))
+                    {
+                        if (freshFp.Retired ||
+                            (freshFp.HasHp && freshFp.Hp <= 0) ||
+                            MonsterDiceModel.IsNonMovementCombatHero(freshFp.HeroId) ||
+                            (freshFp.HeroId == 1004 && _sleepingBossUnitIds.Contains(fid)))
+                        {
+                            continue;
+                        }
+                    }
+                    else if (_memories.TryGetValue(fid, out var freshMem))
+                    {
+                        if ((freshMem.LastHasHp && freshMem.LastHp <= 0) ||
+                            !freshMem.LastIsNormalAggressive ||
+                            freshMem.LastIsThief ||
+                            MonsterDiceModel.IsNonMovementCombatHero(freshMem.LastHeroId) ||
+                            (freshMem.LastHeroId == 1004 && _sleepingBossUnitIds.Contains(fid)))
+                        {
+                            continue;
+                        }
+                    }
+                    threatRosterIncomplete = true;
+                }
+                if (resolvedFresh != null)
+                {
+                    for (int ri = 0; ri < resolvedFresh.Count; ri++)
+                    {
+                        _freshSpawnedMonsterIds.Remove(resolvedFresh[ri]);
+                    }
+                }
+            }
+            if (_quarantinedMonsterIds.Count > 0)
+            {
+                List<long> resolvedQuarantined = null;
+                foreach (long qid in _quarantinedMonsterIds)
+                {
+                    if (exportedOnBoardThreatIds.Contains(qid) ||
+                        _presenceLedger.IsMarkedDisappeared(qid) ||
+                        explicitDeadMonsterIds.Contains(qid) ||
+                        _retiredMonsterSec.ContainsKey(qid) ||
+                        _retiredZeroHpWardenIds.Contains(qid) ||
+                        _retiredLethalMonsterByUnit.ContainsKey(qid) ||
+                        (_hasExpectedFullSnapshotMonsters &&
+                         !_expectedFullSnapshotMonsters.ContainsKey(qid) &&
+                         !_lastExplicitSpawnByUnit.ContainsKey(qid)))
+                    {
+                        if (resolvedQuarantined == null) resolvedQuarantined = new List<long>(2);
+                        resolvedQuarantined.Add(qid);
+                        continue;
+                    }
+                    if (_memories.TryGetValue(qid, out var qMem) &&
+                        (!qMem.LastIsNormalAggressive ||
+                         qMem.LastIsThief ||
+                         MonsterDiceModel.IsNonMovementCombatHero(qMem.LastHeroId) ||
+                         (qMem.LastHeroId == 1004 && _sleepingBossUnitIds.Contains(qid))))
+                    {
+                        continue;
+                    }
+                    threatRosterIncomplete = true;
+                }
+                if (resolvedQuarantined != null)
+                {
+                    for (int qi = 0; qi < resolvedQuarantined.Count; qi++)
+                    {
+                        _quarantinedMonsterIds.Remove(resolvedQuarantined[qi]);
                     }
                 }
             }

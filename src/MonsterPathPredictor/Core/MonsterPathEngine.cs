@@ -2100,6 +2100,7 @@ namespace MonsterPathPredictor.Core
         public static bool CanMonsterInitiateMovementCombat(MonsterState monster)
         {
             if (monster == null) return false;
+            if (monster.IsDormantSleeping) return false;
             return monster.InitiatesMovementCombat &&
                    MonsterDiceModel.CanInitiateMovementCombat(
                        monster.HeroId,
@@ -2358,13 +2359,16 @@ namespace MonsterPathPredictor.Core
                 var orderedSteps = new List<int>(targetHitsByStep.Keys);
                 orderedSteps.Sort();
                 hits = new FirstContactOutcome[orderedSteps.Count];
-                bool soleCertainStep = allPathsHitTarget && orderedSteps.Count == 1;
+                bool soleCertainStep = allPathsHitTarget && orderedSteps.Count == 1 && !hasEarlierStackedDefender;
                 for (int i = 0; i < orderedSteps.Count; i++)
                 {
                     int s = orderedSteps[i];
                     var val = targetHitsByStep[s];
-                    double prob = soleCertainStep ? 1.0 : Math.Max(0.0, Math.Min(1.0, val.Prob));
-                    double logProb = soleCertainStep ? 0.0 : val.LogProb;
+                    bool pathCertain = allPathsHitTarget && orderedSteps.Count == 1;
+                    double prob = pathCertain ? 1.0 : Math.Max(0.0, Math.Min(1.0, val.Prob));
+                    double logProb = pathCertain ? 0.0 : val.LogProb;
+                    // D3-H7: An earlier-seat stacked defender's counterattack can kill the monster before
+                    // reaching targetPlayer, so IsCertain is strictly false whenever hasEarlierStackedDefender is true.
                     hits[i] = new FirstContactOutcome(s, prob, logProb, soleCertainStep, hasEarlierStackedDefender);
                 }
             }

@@ -150,6 +150,7 @@ namespace MonsterPathPredictor.Runtime
                         _unitBuffLedgers[p.Id] = ledger;
                     }
                     ledger.ReconcileLiveSnapshot(_liveBuffScratchBuf);
+                    _buffOverflowPendingReseedByUnit.Remove(p.Id);
                     var summary = ledger.BuildSummary();
                     anyBuffSourceRead = summary.HasConfirmedData;
                     hasProblemStudent = summary.HasProblemStudent;
@@ -162,6 +163,7 @@ namespace MonsterPathPredictor.Runtime
                 else
                 {
                     if (!awaitingHeroReplacement && _hasSeenFreshFullSnapshot &&
+                        !_buffOverflowPendingReseedByUnit.ContainsKey(p.Id) &&
                         (!_unitBuffLedgers.TryGetValue(p.Id, out var seedLedger) || !seedLedger.HasCompleteInventory))
                     {
                         try
@@ -318,6 +320,10 @@ namespace MonsterPathPredictor.Runtime
                 }
                 int rawCrimeBaseline = crimeOpt ?? (cache.HasCrimeNum ? cache.CrimeNum : 0);
                 int crimeNum = MonsterProjectionRules.ResolveEffectiveCrimeNum(rawCrimeBaseline, crimeFromBuff);
+                if (!awaitingHeroReplacement && liveNotSelectReadOk && anyBuffSourceRead && crimeOpt.HasValue)
+                {
+                    _inferredAmbiguousReseedUnits.Remove(p.Id);
+                }
 
                 return new TrackedPlayer
                 {
@@ -500,7 +506,12 @@ namespace MonsterPathPredictor.Runtime
             catch { }
         }
 
-        private void ReadExtraMovePointsLiveFirst(BattlePlayerData pd, long unitId, out int addMove, out int minusMove)
+        private void ReadExtraMovePointsLiveFirst(
+            BattlePlayerData pd,
+            long unitId,
+            out int addMove,
+            out int minusMove,
+            out bool movePointsKnown)
         {
             // Once an ordered protocol 1040 AddMove update is observed for this unit incarnation, keep the
             // newest protocol pair authoritative until reconnect / full snapshot reset / unit retirement.
@@ -510,13 +521,14 @@ namespace MonsterPathPredictor.Runtime
             {
                 addMove = protocolPair.Add;
                 minusMove = protocolPair.Minus;
+                movePointsKnown = true;
                 return;
             }
 
             TryReadLiveExtraMoveProperties(pd, out bool hasLiveAdd, out int liveAdd, out bool hasLiveMinus, out int liveMinus);
             _cachedLiveAddMoveByUnit.TryGetValue(unitId, out var cached);
 
-            // Track component validity independently so a partially readable pair never zeroes a cached component (D1-M4).
+            // Track component validity independently so a partially readable pair never zeroes a cached component (D1-M4, D3-H6).
             bool finalHasAdd = hasLiveAdd || cached.HasAdd;
             int finalAdd = hasLiveAdd ? liveAdd : (cached.HasAdd ? cached.Add : 0);
             bool finalHasMinus = hasLiveMinus || cached.HasMinus;
@@ -529,6 +541,7 @@ namespace MonsterPathPredictor.Runtime
 
             addMove = finalAdd;
             minusMove = finalMinus;
+            movePointsKnown = finalHasAdd && finalHasMinus;
         }
 
         private static bool _bossTargetPropResolved;
@@ -647,9 +660,11 @@ namespace MonsterPathPredictor.Runtime
                     _unitBuffLedgers[monsterId] = ledger;
                 }
                 ledger.ReconcileLiveSnapshot(_liveBuffScratchBuf);
+                _buffOverflowPendingReseedByUnit.Remove(monsterId);
                 return true;
             }
             if (!awaitingReplacement && _hasSeenFreshFullSnapshot &&
+                !_buffOverflowPendingReseedByUnit.ContainsKey(monsterId) &&
                 (!_unitBuffLedgers.TryGetValue(monsterId, out ledger) || !ledger.HasCompleteInventory))
             {
                 try

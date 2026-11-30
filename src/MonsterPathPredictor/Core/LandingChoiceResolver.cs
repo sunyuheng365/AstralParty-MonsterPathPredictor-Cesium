@@ -62,6 +62,7 @@ namespace MonsterPathPredictor.Core
 
             bool sawAnyWellFormedPath = false;
             var seen = new HashSet<int>();
+            var coveredFirstEdges = new HashSet<int>();
             for (int i = 0; i < searchLeafPaths.Count; i++)
             {
                 var path = searchLeafPaths[i];
@@ -80,6 +81,7 @@ namespace MonsterPathPredictor.Core
                 if (!validFirstEdges.Contains(path[1])) continue;
                 if (!IsValidNonBacktrackWalk(board, path)) continue;
 
+                coveredFirstEdges.Add(path[1]);
                 int terminal = path[path.Count - 1];
                 if (board.Contains(terminal) && seen.Add(terminal))
                 {
@@ -93,8 +95,74 @@ namespace MonsterPathPredictor.Core
                 return result;
             }
 
+            // D3-M1: If an enabled arrow's first edge CAN complete exact canStep steps on the board yet has
+            // ZERO matching leaves in _SearchPossiblePaths, RoadLineManager still holds a prior choice's search!
+            foreach (int firstEdge in validFirstEdges)
+            {
+                if (coveredFirstEdges.Contains(firstEdge)) continue;
+                if (ComputeGraphReachableTerminals(board, standLandId, canStep, new[] { firstEdge }).Count > 0)
+                {
+                    mismatchedSearchGeneration = true;
+                    result.Clear();
+                    return result;
+                }
+            }
+
             result.Sort();
             return result;
+        }
+
+        /// <summary>
+        /// Reconstructs a full tile path from a linked <c>PreLines</c>-style segment chain with true
+        /// reference-cycle detection and an explicit work cap (never silently truncating at 64 segments, D3-L4).
+        /// </summary>
+        public static List<int> ReconstructPathChain<TNode>(
+            TNode leaf,
+            Func<TNode, IReadOnlyList<int>> getPath,
+            Func<TNode, TNode> getParent,
+            out bool chainInvalid,
+            int maxChainSegments = 4096) where TNode : class
+        {
+            chainInvalid = false;
+            if (leaf == null || getPath == null || getParent == null) return null;
+            var segments = new List<IReadOnlyList<int>>(4);
+            var visited = new HashSet<TNode>(ReferenceEqualityComparer<TNode>.Instance);
+            var cur = leaf;
+            while (cur != null)
+            {
+                if (!visited.Add(cur) || segments.Count >= maxChainSegments)
+                {
+                    chainInvalid = true;
+                    return null;
+                }
+                var path = getPath(cur);
+                if (path != null && path.Count > 0)
+                {
+                    segments.Add(path);
+                }
+                cur = getParent(cur);
+            }
+            if (segments.Count == 0) return null;
+
+            var merged = new List<int>(16);
+            for (int si = segments.Count - 1; si >= 0; si--)
+            {
+                var seg = segments[si];
+                for (int ni = 0; ni < seg.Count; ni++)
+                {
+                    int nodeId = seg[ni];
+                    if (merged.Count > 0 && merged[merged.Count - 1] == nodeId) continue;
+                    merged.Add(nodeId);
+                }
+            }
+            return merged;
+        }
+
+        private sealed class ReferenceEqualityComparer<T> : IEqualityComparer<T> where T : class
+        {
+            public static readonly ReferenceEqualityComparer<T> Instance = new ReferenceEqualityComparer<T>();
+            public bool Equals(T x, T y) => ReferenceEquals(x, y);
+            public int GetHashCode(T obj) => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj);
         }
 
         /// <summary>
@@ -293,82 +361,115 @@ namespace MonsterPathPredictor.Core
             if (string.IsNullOrEmpty(line) || maxVisualUnits <= 0) return line ?? string.Empty;
             if (EstimateVisualUnits(line) <= maxVisualUnits) return line;
 
-            // If line has a parenthesized multi-distance detail suffix "（...）", split it onto wrapped
-            // continuation lines FIRST so the headline stays concise and every distance/percentage fits (D2-M6).
-            int detailOpen = line.LastIndexOf('（');
-            if (detailOpen > 0 && line[line.Length - 1] == '）')
+            // D3-M6: Extract ALL trailing parenthesized clauses (e.g., distance breakdown "（2格.../3格...）",
+            // reduction note "（若P2阵亡降至...）", and stacked-defender qualifier "（需怪物未被同格前序队友反杀）")
+            // independently so EVERY clause wraps cleanly within maxVisualUnits without erasing named conditions!
+            string core = line;
+            var trailingClauses = new List<string>(3);
+            while (core.Length > 2 && core[core.Length - 1] == '）')
             {
-                string head = line.Substring(0, detailOpen);
-                string detailBody = line.Substring(detailOpen + 1, line.Length - detailOpen - 2);
-                if (detailBody.IndexOf('/') >= 0)
+                int open = core.LastIndexOf('（');
+                if (open <= 0) break;
+                string body = core.Substring(open + 1, core.Length - open - 2);
+                trailingClauses.Add(body);
+                core = core.Substring(0, open);
+            }
+            trailingClauses.Reverse();
+
+            var outLines = new List<string>(4);
+            AppendWrappedCore(outLines, core, maxVisualUnits);
+
+            for (int ci = 0; ci < trailingClauses.Count; ci++)
+            {
+                string body = trailingClauses[ci];
+                if (body.IndexOf('/') >= 0)
                 {
-                    string fittedHead = FitHeadlinePreservingPercentage(head, maxVisualUnits);
-                    string wrappedDetails = WrapSlashTokens(detailBody, maxVisualUnits, indent: "  ");
-                    return fittedHead + "\n" + wrappedDetails;
+                    string wrapped = WrapSlashTokens(body, maxVisualUnits, indent: "  ");
+                    var split = wrapped.Split('\n');
+                    for (int si = 0; si < split.Length; si++) outLines.Add(EnsureMaxWidth(split[si], maxVisualUnits));
+                }
+                else
+                {
+                    string wrapped = WrapGeneralLine("  （" + body + "）", maxVisualUnits);
+                    var split = wrapped.Split('\n');
+                    for (int si = 0; si < split.Length; si++) outLines.Add(EnsureMaxWidth(split[si], maxVisualUnits));
                 }
             }
 
-            return FitHeadlinePreservingPercentage(line, maxVisualUnits);
+            return string.Join("\n", outLines);
+        }
+
+        private static void AppendWrappedCore(List<string> outLines, string core, int maxVisualUnits)
+        {
+            if (EstimateVisualUnits(core) <= maxVisualUnits)
+            {
+                outLines.Add(core);
+                return;
+            }
+
+            // Preserve named conditional prefix ("*若P2/P3阵亡，可能被 NAME ...") on its own line rather than erasing names!
+            int condComma = core.IndexOf("，可能被 ", StringComparison.Ordinal);
+            if (core.StartsWith("*若", StringComparison.Ordinal) && condComma > 2)
+            {
+                string condHeader = core.Substring(0, condComma) + "：";
+                string body = "  被 " + core.Substring(condComma + "，可能被 ".Length);
+                foreach (string h in WrapGeneralLine(condHeader, maxVisualUnits).Split('\n'))
+                    outLines.Add(EnsureMaxWidth(h, maxVisualUnits));
+                string fittedBody = FitHeadlinePreservingPercentage(body, maxVisualUnits);
+                foreach (string b in fittedBody.Split('\n'))
+                    outLines.Add(EnsureMaxWidth(b, maxVisualUnits));
+                return;
+            }
+
+            string fitted = FitHeadlinePreservingPercentage(core, maxVisualUnits);
+            foreach (string ln in fitted.Split('\n'))
+                outLines.Add(EnsureMaxWidth(ln, maxVisualUnits));
+        }
+
+        private static string EnsureMaxWidth(string line, int maxVisualUnits)
+        {
+            if (EstimateVisualUnits(line) <= maxVisualUnits) return line;
+            return WrapGeneralLine(line, maxVisualUnits);
         }
 
         private static string FitHeadlinePreservingPercentage(string line, int maxVisualUnits)
         {
             if (EstimateVisualUnits(line) <= maxVisualUnits) return line;
 
-            int pIdx = line.IndexOf(ThreatPrefixMarker, StringComparison.Ordinal);
-            if (pIdx >= 0)
+            string[] markers = { ThreatPrefixMarker, "  被 ", "可能被 " };
+            for (int mi = 0; mi < markers.Length; mi++)
             {
-                int nameStart = pIdx + ThreatPrefixMarker.Length;
+                string marker = markers[mi];
+                int pIdx = line.IndexOf(marker, StringComparison.Ordinal);
+                if (pIdx < 0) continue;
+                int nameStart = pIdx + marker.Length;
                 int midIdx = line.IndexOf(ThreatMiddleMarker, nameStart, StringComparison.Ordinal);
-                if (midIdx > nameStart)
+                if (midIdx <= nameStart) continue;
+
+                string prefix = line.Substring(0, nameStart);
+                string name = line.Substring(nameStart, midIdx - nameStart);
+                string suffix = line.Substring(midIdx);
+                int fixedUnits = EstimateVisualUnits(prefix) + EstimateVisualUnits(suffix);
+                if (maxVisualUnits - fixedUnits >= 4)
                 {
-                    string prefix = line.Substring(0, nameStart);
-                    string name = line.Substring(nameStart, midIdx - nameStart);
-                    string suffix = line.Substring(midIdx);
-                    int fixedUnits = EstimateVisualUnits(prefix) + EstimateVisualUnits(suffix);
-                    if (maxVisualUnits - fixedUnits >= 4)
-                    {
-                        return prefix + TruncateByVisualUnits(name, maxVisualUnits - fixedUnits) + suffix;
-                    }
-
-                    string compactPrefix = prefix.Replace("会被 ", string.Empty);
-                    string compactSuffix = CompactSuffixKeepingPercentage(suffix);
-                    int compactFixed = EstimateVisualUnits(compactPrefix) + EstimateVisualUnits(compactSuffix);
-                    int avail = Math.Max(4, maxVisualUnits - compactFixed);
-                    string candidate = compactPrefix + TruncateByVisualUnits(name, avail) + compactSuffix;
-                    if (EstimateVisualUnits(candidate) <= maxVisualUnits) return candidate;
-
-                    // If multi-distance list itself (e.g. "2/3/4/5/6/7格") overflows a very narrow budget,
-                    // split probability onto a second indented line so percentage is NEVER clipped.
-                    int pctIdx = candidate.LastIndexOf(' ');
-                    if (pctIdx > 0 && pctIdx < candidate.Length - 1)
-                    {
-                        return candidate.Substring(0, pctIdx) + "\n  " + candidate.Substring(pctIdx + 1);
-                    }
-                    return candidate;
+                    return prefix + TruncateByVisualUnits(name, maxVisualUnits - fixedUnits) + suffix;
                 }
-            }
 
-            int condBe = line.IndexOf("可能被 ", StringComparison.Ordinal);
-            if (condBe >= 0)
-            {
-                int nameStart = condBe + "可能被 ".Length;
-                int midIdx = line.IndexOf(ThreatMiddleMarker, nameStart, StringComparison.Ordinal);
-                if (midIdx > nameStart)
+                string compactPrefix = prefix.Replace("会被 ", string.Empty);
+                string compactSuffix = CompactSuffixKeepingPercentage(suffix);
+                int compactFixed = EstimateVisualUnits(compactPrefix) + EstimateVisualUnits(compactSuffix);
+                int avail = Math.Max(4, maxVisualUnits - compactFixed);
+                string candidate = compactPrefix + TruncateByVisualUnits(name, avail) + compactSuffix;
+                if (EstimateVisualUnits(candidate) <= maxVisualUnits) return candidate;
+
+                int pctIdx = candidate.LastIndexOf(' ');
+                if (pctIdx > 0 && pctIdx < candidate.Length - 1)
                 {
-                    string prefix = line.Substring(0, nameStart);
-                    string name = line.Substring(nameStart, midIdx - nameStart);
-                    string suffix = line.Substring(midIdx);
-                    int fixedUnits = EstimateVisualUnits(prefix) + EstimateVisualUnits(suffix);
-                    if (maxVisualUnits - fixedUnits >= 4)
-                    {
-                        return prefix + TruncateByVisualUnits(name, maxVisualUnits - fixedUnits) + suffix;
-                    }
-                    string shortPrefix = "*条件→";
-                    string compactSuffix = CompactSuffixKeepingPercentage(suffix);
-                    int avail = Math.Max(4, maxVisualUnits - EstimateVisualUnits(shortPrefix) - EstimateVisualUnits(compactSuffix));
-                    return shortPrefix + TruncateByVisualUnits(name, avail) + compactSuffix;
+                    string headPart = WrapGeneralLine(candidate.Substring(0, pctIdx), maxVisualUnits);
+                    string pctPart = "  " + candidate.Substring(pctIdx + 1);
+                    return headPart + "\n" + pctPart;
                 }
+                return WrapGeneralLine(candidate, maxVisualUnits);
             }
 
             return WrapGeneralLine(line, maxVisualUnits);

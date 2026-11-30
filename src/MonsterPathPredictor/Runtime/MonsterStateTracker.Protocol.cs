@@ -228,7 +228,11 @@ namespace MonsterPathPredictor.Runtime
             int snapshotRound = -1,
             int snapshotMapIndex = -1,
             long snapshotBossOrderSeq = 0,
-            double timestampSec = 0.0)
+            double timestampSec = 0.0,
+            bool hasSnapshotPveBossActive = false,
+            bool snapshotPveBossActive = false,
+            bool isReplaySnapshotSeek = false,
+            List<SnapshotMonsterExpectation> snapshotMonsters = null)
         {
             // Caller MUST already hold _eventOrderLock!
             long pSeq = overrideSeq > 0 ? overrideSeq : ++_nextEventSeq;
@@ -259,6 +263,10 @@ namespace MonsterPathPredictor.Runtime
                 SnapshotRound = snapshotRound,
                 SnapshotMapIndex = snapshotMapIndex,
                 SnapshotBossOrderSeq = snapshotBossOrderSeq,
+                HasSnapshotPveBossActive = hasSnapshotPveBossActive,
+                SnapshotPveBossActive = snapshotPveBossActive,
+                IsReplaySnapshotSeek = isReplaySnapshotSeek,
+                SnapshotMonsters = snapshotMonsters,
                 TimestampSec = timestampSec
             });
             if (_presenceEventQueue.Count > _presenceCompactionThreshold)
@@ -476,6 +484,16 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnFullRoomSnapshotNotify(party.model.Room room)
         {
+            OnFullRoomSnapshotNotifyCore(room, isReplaySnapshotSeek: false);
+        }
+
+        private void OnReplaySnapshotNotify(party.model.Room room)
+        {
+            OnFullRoomSnapshotNotifyCore(room, isReplaySnapshotSeek: true);
+        }
+
+        private void OnFullRoomSnapshotNotifyCore(party.model.Room room, bool isReplaySnapshotSeek)
+        {
             int entryEpoch = Volatile.Read(ref _collectionEpoch);
             if (!_acceptEvents || room == null) return;
             long matchRoomId = room.Id;
@@ -487,10 +505,29 @@ namespace MonsterPathPredictor.Runtime
             int matchGen = Volatile.Read(ref _matchGeneration);
             int snapshotRound = room.Round >= 0 ? room.Round : Volatile.Read(ref _combatCaptureContext).CurrentRound;
             // Capture receipt-order domain for snapshot boss assignments alongside OnFightResolved/OnBattleUpdate!
-            // Carry room.MapIndex inside the match-stamped snapshot record so an incoming other-room packet
-            // NEVER overwrites the active room's captured map index before match acceptance!
+            // Carry room.MapIndex, room.PveBossActive, and room.Monsters membership inside the match-stamped
+            // snapshot record so an incoming other-room packet NEVER mutates active state before match acceptance (D3-H4, D3-H8).
             long snapshotBossOrderSeq = Interlocked.Increment(ref _bossOrderSeq);
             int snapshotMapIndex = room.MapIndex;
+            bool snapshotPveBossActive = room.PveBossActive;
+            var snapshotMonsters = new List<SnapshotMonsterExpectation>(room.Monsters != null ? room.Monsters.Count : 0);
+            if (room.Monsters != null)
+            {
+                for (int i = 0; i < room.Monsters.Count; i++)
+                {
+                    var m = room.Monsters[i];
+                    if (m == null || m.Id <= 0) continue;
+                    var hero = m.Hero;
+                    snapshotMonsters.Add(new SnapshotMonsterExpectation
+                    {
+                        UnitId = m.Id,
+                        HeroId = hero != null ? hero.HeroId : 0,
+                        MonsterType = hero != null ? (int)hero.MonsterType : 0,
+                        Hp = hero != null ? hero.Hp : 0,
+                        HasHp = hero != null
+                    });
+                }
+            }
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
@@ -503,16 +540,90 @@ namespace MonsterPathPredictor.Runtime
                     matchGen,
                     snapshotRound: snapshotRound,
                     snapshotMapIndex: snapshotMapIndex,
-                    snapshotBossOrderSeq: snapshotBossOrderSeq);
+                    snapshotBossOrderSeq: snapshotBossOrderSeq,
+                    hasSnapshotPveBossActive: true,
+                    snapshotPveBossActive: snapshotPveBossActive,
+                    isReplaySnapshotSeek: isReplaySnapshotSeek,
+                    snapshotMonsters: snapshotMonsters);
                 if (snapshotRound >= 0)
                 {
-                    RecordQueuedRoundAdvanceLocked(snapshotRound, snapSeq, matchRoomId, matchStartTime, matchGen);
+                    if (isReplaySnapshotSeek)
+                    {
+                        // D3-L3: An explicit 1113 replay seek can jump backward to an earlier round.
+                        _latestQueuedRound = snapshotRound;
+                        _latestQueuedRoundSeq = snapSeq;
+                        _latestQueuedRoundRoomId = matchRoomId;
+                        _latestQueuedRoundTime = matchStartTime;
+                        _latestQueuedRoundGen = matchGen;
+                        if (_latestQueuedActionStartRoomId == matchRoomId &&
+                            _latestQueuedActionStartTime == matchStartTime &&
+                            _latestQueuedActionStartGen == matchGen)
+                        {
+                            _latestQueuedActionStartActorId = 0;
+                            _latestQueuedActionStartSeq = snapSeq;
+                        }
+                    }
+                    else
+                    {
+                        RecordQueuedRoundAdvanceLocked(snapshotRound, snapSeq, matchRoomId, matchStartTime, matchGen);
+                    }
                 }
                 EnqueueProtocolTurnLocked(new ProtocolTurnEvent
                 {
                     Kind = 3,
                     ActorId = 0,
                     Round = snapshotRound,
+                    MatchRoomId = matchRoomId,
+                    MatchStartTime = matchStartTime,
+                    MatchGeneration = matchGen
+                });
+            }
+        }
+
+        private void OnBossSleepNotify(BossSleepS2C msg)
+        {
+            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            if (!_acceptEvents || msg == null || msg.PlayerId <= 0) return;
+            TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
+            int matchGen = Volatile.Read(ref _matchGeneration);
+            lock (_eventOrderLock)
+            {
+                if (!CanPublishLocked(entryEpoch)) return;
+                long seq = ++_nextEventSeq;
+                if (_bossPhaseQueue.Count >= MaxQueuedEvents) _bossPhaseQueue.Dequeue();
+                _bossPhaseQueue.Enqueue(new BossPhaseEvent
+                {
+                    Seq = seq,
+                    UnitId = msg.PlayerId,
+                    IsSleep = true,
+                    IsMapWideWake = false,
+                    MatchRoomId = matchRoomId,
+                    MatchStartTime = matchStartTime,
+                    MatchGeneration = matchGen
+                });
+            }
+        }
+
+        private void OnMapEventNotify(MapEventS2C msg)
+        {
+            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            if (!_acceptEvents || msg == null) return;
+            // Verified across 1,200 real replays (25 Pirate King 1004 matches, 200/200 turns):
+            // Map events 32004 and 32009 ("恐怖追击") wake Pirate King 1004 from dormant sleep.
+            if (msg.EventId != 32004 && msg.EventId != 32009) return;
+            TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
+            int matchGen = Volatile.Read(ref _matchGeneration);
+            lock (_eventOrderLock)
+            {
+                if (!CanPublishLocked(entryEpoch)) return;
+                long seq = ++_nextEventSeq;
+                if (_bossPhaseQueue.Count >= MaxQueuedEvents) _bossPhaseQueue.Dequeue();
+                _bossPhaseQueue.Enqueue(new BossPhaseEvent
+                {
+                    Seq = seq,
+                    UnitId = 0,
+                    IsSleep = false,
+                    IsMapWideWake = true,
                     MatchRoomId = matchRoomId,
                     MatchStartTime = matchStartTime,
                     MatchGeneration = matchGen
@@ -1511,7 +1622,22 @@ namespace MonsterPathPredictor.Runtime
                 rec.BuffOp = (int)eff.Buff.Op;
                 if (eff.Buff.PlayerId > 0) rec.UnitId = eff.Buff.PlayerId;
                 var entries = new List<LiveBuffEntry>(4);
-                if (eff.Buff.Buff != null)
+                if (rec.BuffOp == 0)
+                {
+                    // D3-M4: Shipped BuffLogic.<OnBuffChanged> reads ONLY eff.Buff.Buffs for Full (Op == 0),
+                    // even when the map is empty and/or singular eff.Buff.Buff is also populated.
+                    if (eff.Buff.Buffs != null)
+                    {
+                        foreach (var kv in eff.Buff.Buffs)
+                        {
+                            var b = kv.Value;
+                            if (b == null) continue;
+                            long uid = b.UniqueId != 0 ? b.UniqueId : kv.Key;
+                            entries.Add(new LiveBuffEntry(uid, b.BuffId, b.Progress, b.Source != null ? b.Source.Id : 0, hasExplicitKey: true));
+                        }
+                    }
+                }
+                else if (eff.Buff.Buff != null)
                 {
                     var b = eff.Buff.Buff;
                     entries.Add(new LiveBuffEntry(b.UniqueId, b.BuffId, b.Progress, b.Source != null ? b.Source.Id : 0, hasExplicitKey: true));
@@ -1576,6 +1702,131 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        private bool TryCaptureObservedHeroRefOnMainThread(long unitId, out WeakReference heroRef)
+        {
+            heroRef = null;
+            if (unitId <= 0 || !IsMainThreadOrUnbound()) return false;
+            try
+            {
+                var pd = Players.Get(unitId);
+                var hero = pd != null && pd.player != null ? pd.player.Hero : null;
+                if (hero != null)
+                {
+                    heroRef = new WeakReference(hero);
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private void CoalesceOverflowLiveAttrLocked(LiveAttrEvent dropped)
+        {
+            // Caller MUST hold _eventOrderLock. Preserves the newest scalar value per field + match stamp
+            // and flags any evicted buff delta for explicit inventory invalidation/reseed (D3-H1).
+            if (dropped.UnitId <= 0) return;
+            var key = (dropped.UnitId, dropped.MatchRoomId, dropped.MatchStartTime, dropped.MatchGeneration);
+            _overflowAttrBuckets.TryGetValue(key, out var bucket);
+            bucket.UnitId = dropped.UnitId;
+            bucket.MatchRoomId = dropped.MatchRoomId;
+            bucket.MatchStartTime = dropped.MatchStartTime;
+            bucket.MatchGeneration = dropped.MatchGeneration;
+            long dOrder = dropped.OrderSeq > 0 ? dropped.OrderSeq : dropped.Seq;
+            long dCutoff = dropped.BaselineCutoffSeq > 0 ? dropped.BaselineCutoffSeq : dropped.Seq;
+
+            if (dropped.HasHp)
+            {
+                if (!bucket.HasHp || dOrder >= bucket.HpOrderSeq)
+                {
+                    int mergedMaxHp = dropped.MaxHp > 0 ? dropped.MaxHp : bucket.MaxHp;
+                    if (dropped.RealHp > 0)
+                    {
+                        bucket.RealHp = dropped.RealHp;
+                        bucket.RealChangeHp = dropped.RealChangeHp;
+                        bucket.HpBaselineCutoffSeq = dCutoff;
+                    }
+                    else if (bucket.HasHp && bucket.RealHp > 0)
+                    {
+                        int nextHp = Math.Max(0, bucket.RealHp + dropped.RealChangeHp);
+                        bucket.RealHp = nextHp;
+                        bucket.RealChangeHp = nextHp == 0 ? Math.Min(-1, dropped.RealChangeHp) : dropped.RealChangeHp;
+                        if (dCutoff < bucket.HpBaselineCutoffSeq || bucket.HpBaselineCutoffSeq <= 0)
+                            bucket.HpBaselineCutoffSeq = dCutoff;
+                    }
+                    else if (bucket.HasHp)
+                    {
+                        bucket.RealHp = dropped.RealHp;
+                        bucket.RealChangeHp = unchecked(bucket.RealChangeHp + dropped.RealChangeHp);
+                        if (bucket.HpBaselineCutoffSeq <= 0 || dCutoff < bucket.HpBaselineCutoffSeq)
+                            bucket.HpBaselineCutoffSeq = dCutoff;
+                    }
+                    else
+                    {
+                        bucket.RealHp = dropped.RealHp;
+                        bucket.RealChangeHp = dropped.RealChangeHp;
+                        bucket.HpBaselineCutoffSeq = dCutoff;
+                    }
+                    bucket.HasHp = true;
+                    bucket.HpSeq = dropped.Seq;
+                    bucket.HpOrderSeq = dOrder;
+                    bucket.HpFromDeferred = dropped.FromDeferredEffect;
+                    bucket.MaxHp = mergedMaxHp;
+                    bucket.HpHeroRef = dropped.ObservedHeroRefAtReceipt;
+                    bucket.HasHpHeroRef = dropped.HasObservedHeroRefAtReceipt;
+                }
+            }
+            if (dropped.HasGold && (!bucket.HasGold || dOrder >= bucket.GoldOrderSeq))
+            {
+                bucket.HasGold = true;
+                bucket.GoldSeq = dropped.Seq;
+                bucket.GoldOrderSeq = dOrder;
+                bucket.GoldFromDeferred = dropped.FromDeferredEffect;
+                bucket.CurrGold = dropped.CurrGold;
+                bucket.ChangeGold = dropped.ChangeGold;
+                bucket.GoldHeroRef = dropped.ObservedHeroRefAtReceipt;
+                bucket.HasGoldHeroRef = dropped.HasObservedHeroRefAtReceipt;
+            }
+            if (dropped.HasCrimeNum && (!bucket.HasCrimeNum || dOrder >= bucket.CrimeOrderSeq))
+            {
+                bucket.HasCrimeNum = true;
+                bucket.CrimeSeq = dropped.Seq;
+                bucket.CrimeOrderSeq = dOrder;
+                bucket.CrimeFromDeferred = dropped.FromDeferredEffect;
+                bucket.CrimeNum = dropped.CrimeNum;
+                bucket.CrimeHeroRef = dropped.ObservedHeroRefAtReceipt;
+                bucket.HasCrimeHeroRef = dropped.HasObservedHeroRefAtReceipt;
+            }
+            if (dropped.HasNotSelect && (!bucket.HasNotSelect || dOrder >= bucket.NotSelectOrderSeq))
+            {
+                bucket.HasNotSelect = true;
+                bucket.NotSelectSeq = dropped.Seq;
+                bucket.NotSelectOrderSeq = dOrder;
+                bucket.NotSelectFromDeferred = dropped.FromDeferredEffect;
+                bucket.NotSelect = dropped.NotSelect;
+                bucket.NotSelectHeroRef = dropped.ObservedHeroRefAtReceipt;
+                bucket.HasNotSelectHeroRef = dropped.HasObservedHeroRefAtReceipt;
+            }
+            if (dropped.HasAddMove && (!bucket.HasAddMove || dOrder >= bucket.AddMoveOrderSeq))
+            {
+                bucket.HasAddMove = true;
+                bucket.AddMoveSeq = dropped.Seq;
+                bucket.AddMoveOrderSeq = dOrder;
+                bucket.AddMoveFromDeferred = dropped.FromDeferredEffect;
+                bucket.CurrAddMove = dropped.CurrAddMove;
+                bucket.CurrDecMove = dropped.CurrDecMove;
+                bucket.AddMoveHeroRef = dropped.ObservedHeroRefAtReceipt;
+                bucket.HasAddMoveHeroRef = dropped.HasObservedHeroRefAtReceipt;
+            }
+            if (dropped.HasBuff && (!bucket.HasBuffOverflow || dropped.Seq >= bucket.BuffOverflowSeq))
+            {
+                bucket.HasBuffOverflow = true;
+                bucket.BuffOverflowSeq = dropped.Seq;
+                bucket.BuffOverflowHeroRef = dropped.ObservedHeroRefAtReceipt;
+                bucket.HasBuffOverflowHeroRef = dropped.HasObservedHeroRefAtReceipt;
+            }
+            _overflowAttrBuckets[key] = bucket;
+        }
+
         private void EnqueueLiveAttrDeltasLocked(
             HeroAttrEffect eff,
             long matchRoomId,
@@ -1595,7 +1846,15 @@ namespace MonsterPathPredictor.Runtime
                 rec.OrderSeq = overrideOrderSeq > 0 ? overrideOrderSeq : applySeq;
                 rec.BaselineCutoffSeq = overrideBaselineCutoffSeq > 0 ? overrideBaselineCutoffSeq : rec.Seq;
                 rec.FromDeferredEffect = fromDeferredEffect;
-                if (_liveAttrQueue.Count >= MaxQueuedEvents) _liveAttrQueue.Dequeue();
+                if (TryCaptureObservedHeroRefOnMainThread(rec.UnitId, out var heroRef))
+                {
+                    rec.ObservedHeroRefAtReceipt = heroRef;
+                    rec.HasObservedHeroRefAtReceipt = true;
+                }
+                if (_liveAttrQueue.Count >= MaxQueuedEvents)
+                {
+                    CoalesceOverflowLiveAttrLocked(_liveAttrQueue.Dequeue());
+                }
                 _liveAttrQueue.Enqueue(rec);
             }
 

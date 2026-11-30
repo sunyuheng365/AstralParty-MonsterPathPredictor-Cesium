@@ -152,6 +152,16 @@ namespace MonsterPathPredictor.Core
         /// False for verified passive/pass-through monsters (e.g. 1014 指挥平台, 1040 糖果皮纳塔, 1070 大盗).
         /// </summary>
         public bool InitiatesMovementCombat { get; set; } = true;
+        /// <summary>
+        /// True when a phase-dependent boss (e.g. 1004 海盗王嘎呜) is confirmed dormant/asleep
+        /// via <c>BossSleepS2C</c> and cannot move or initiate movement combat until awakened (D3-H8).
+        /// </summary>
+        public bool IsDormantSleeping { get; set; }
+        /// <summary>
+        /// True when combat-critical fields (e.g. incomplete buff inventory for 1032/1068, unknown sleep/wake
+        /// phase for 1004, or first unreadable AddMove modifiers) prevent ruling out an attack (D3-H6).
+        /// </summary>
+        public bool HasUnresolvedCombatState { get; set; }
     }
 
     public sealed class TrackedPlayer

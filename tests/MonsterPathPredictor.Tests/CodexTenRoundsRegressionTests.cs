@@ -1061,7 +1061,7 @@ namespace MonsterPathPredictor.Tests
             // R3-M3: Same-match 1003(MapIndex=1) + boardReplaced updates captured=1; canceled ver-1 scan records captured=1!
             var trM3 = NewTracker();
             t.GetMethod("ResetOccurrenceScopedStateOnFullSnapshot", BindingFlags.Instance | BindingFlags.NonPublic)
-                .Invoke(trM3, new object[] { 10L, 1, 1L, 1 });
+                .Invoke(trM3, new object[] { 10L, 1, 1L, 1, false, false, false, false, null });
             trM3.MarkMapLayoutCaptured(null, capturedTransitionVersion: -1, boardReplaced: true);
             Assert.Equal(1, (int)fCapturedIdx.GetValue(trM3));
         }

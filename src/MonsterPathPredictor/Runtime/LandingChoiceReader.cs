@@ -24,18 +24,22 @@ namespace MonsterPathPredictor.Runtime
         private static readonly FieldInfo RoadSearchPossiblePathsField =
             typeof(RoadLineManager).GetField("_SearchPossiblePaths", BindingFlags.Instance | BindingFlags.NonPublic);
 
-        // Zero-allocation per-occurrence choice cache (Structural Opt #1)
+        // Zero-allocation per-occurrence choice cache with exact sorted-edge equality (D3-L1, Structural Opt #1)
         private static BoardGraph _cachedBoard;
         private static Character _cachedChar;
         private static int _cachedStandId = -1;
         private static int _cachedCanStep = -1;
-        private static int _cachedFirstEdgesHash;
-        private static int _cachedFirstEdgesCount;
+        private static int[] _cachedFirstEdges = Array.Empty<int>();
         private static int _cachedSearchCount;
         private static RoadLineData _cachedFirstSearchRef;
         private static RoadLineData _cachedLastSearchRef;
         private static int[] _cachedResult = Array.Empty<int>();
         private static readonly List<int> _firstEdgesScratch = new List<int>(8);
+
+        // Stale-occurrence guard (D3-M1): tracks the last search-list objects observed when selection was closed
+        // so a new choice's arrows never read an unregenerated previous choice's _SearchPossiblePaths!
+        private static RoadLineData _staleClosedFirstSearchRef;
+        private static RoadLineData _staleClosedLastSearchRef;
 
         public static void ClearCache()
         {
@@ -43,12 +47,38 @@ namespace MonsterPathPredictor.Runtime
             _cachedChar = null;
             _cachedStandId = -1;
             _cachedCanStep = -1;
-            _cachedFirstEdgesHash = 0;
-            _cachedFirstEdgesCount = 0;
+            _cachedFirstEdges = Array.Empty<int>();
             _cachedSearchCount = 0;
             _cachedFirstSearchRef = null;
             _cachedLastSearchRef = null;
             _cachedResult = Array.Empty<int>();
+            _staleClosedFirstSearchRef = null;
+            _staleClosedLastSearchRef = null;
+        }
+
+        private static void RecordClosedSelectionSearch(RoadLineManager roadMgr)
+        {
+            if (roadMgr == null || RoadSearchPossiblePathsField == null) return;
+            try
+            {
+                var sp = RoadSearchPossiblePathsField.GetValue(roadMgr) as List<RoadLineData>;
+                if (sp != null && sp.Count > 0)
+                {
+                    _staleClosedFirstSearchRef = sp[0];
+                    _staleClosedLastSearchRef = sp[sp.Count - 1];
+                }
+            }
+            catch { }
+        }
+
+        private static bool SameSortedEdges(int[] cached, List<int> live)
+        {
+            if (cached == null || live == null || cached.Length != live.Count) return false;
+            for (int i = 0; i < cached.Length; i++)
+            {
+                if (cached[i] != live[i]) return false;
+            }
+            return true;
         }
 
         public static bool TryReadSelectableLandingTiles(
@@ -81,7 +111,13 @@ namespace MonsterPathPredictor.Runtime
 
                 if (!SimpleSingletonProvider<MoveArrowManager>.hasInstance) { ClearCache(); return false; }
                 var arrowMgr = SimpleSingletonProvider<MoveArrowManager>.inst;
-                if (arrowMgr == null || !arrowMgr.IsSelectDir()) { ClearCache(); return false; }
+                if (arrowMgr == null || !arrowMgr.IsSelectDir())
+                {
+                    if (SimpleSingletonProvider<RoadLineManager>.hasInstance)
+                        RecordClosedSelectionSearch(SimpleSingletonProvider<RoadLineManager>.inst);
+                    _cachedResult = Array.Empty<int>();
+                    return false;
+                }
 
                 if (!SimpleSingletonProvider<RoadLineManager>.hasInstance) { ClearCache(); return false; }
                 var roadMgr = SimpleSingletonProvider<RoadLineManager>.inst;
@@ -138,22 +174,26 @@ namespace MonsterPathPredictor.Runtime
                     return false;
                 }
 
-                int firstEdgesHash = 17;
-                for (int i = 0; i < _firstEdgesScratch.Count; i++)
-                {
-                    firstEdgesHash = unchecked(firstEdgesHash * 31 + _firstEdgesScratch[i]);
-                }
-
                 int searchCount = searchPaths.Count;
                 var firstRef = searchPaths[0];
                 var lastRef = searchPaths[searchCount - 1];
+
+                // D3-M1: DestroyRoad() leaves the previous choice's RoadLineData objects intact while DealMove
+                // awaits arrow creation before GeneratePath(). Hide hints while the search objects match a closed choice!
+                if (_staleClosedFirstSearchRef != null &&
+                    ReferenceEquals(firstRef, _staleClosedFirstSearchRef) &&
+                    ReferenceEquals(lastRef, _staleClosedLastSearchRef))
+                {
+                    return false;
+                }
+                _staleClosedFirstSearchRef = null;
+                _staleClosedLastSearchRef = null;
 
                 if (ReferenceEquals(_cachedBoard, board) &&
                     ReferenceEquals(_cachedChar, runningChar) &&
                     _cachedStandId == standId &&
                     _cachedCanStep == canStep &&
-                    _cachedFirstEdgesCount == _firstEdgesScratch.Count &&
-                    _cachedFirstEdgesHash == firstEdgesHash &&
+                    SameSortedEdges(_cachedFirstEdges, _firstEdgesScratch) &&
                     _cachedSearchCount == searchCount &&
                     ReferenceEquals(_cachedFirstSearchRef, firstRef) &&
                     ReferenceEquals(_cachedLastSearchRef, lastRef))
@@ -168,7 +208,12 @@ namespace MonsterPathPredictor.Runtime
                 {
                     var node = searchPaths[i];
                     if (node == null || node.Step != 0) continue;
-                    var fullPath = ReconstructFullPath(node);
+                    var fullPath = ReconstructFullPath(node, out bool chainInvalid);
+                    if (chainInvalid)
+                    {
+                        ClearCache();
+                        return false;
+                    }
                     if (fullPath != null && fullPath.Count >= 2)
                     {
                         leafPaths.Add(fullPath);
@@ -194,8 +239,7 @@ namespace MonsterPathPredictor.Runtime
                 _cachedChar = runningChar;
                 _cachedStandId = standId;
                 _cachedCanStep = canStep;
-                _cachedFirstEdgesCount = _firstEdgesScratch.Count;
-                _cachedFirstEdgesHash = firstEdgesHash;
+                _cachedFirstEdges = _firstEdgesScratch.ToArray();
                 _cachedSearchCount = searchCount;
                 _cachedFirstSearchRef = firstRef;
                 _cachedLastSearchRef = lastRef;
@@ -212,34 +256,13 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
-        private static List<int> ReconstructFullPath(RoadLineData leaf)
+        private static List<int> ReconstructFullPath(RoadLineData leaf, out bool chainInvalid)
         {
-            if (leaf == null) return null;
-            var segments = new List<List<int>>(4);
-            var cur = leaf;
-            int guard = 0;
-            while (cur != null && guard++ < 64)
-            {
-                if (cur.Path != null && cur.Path.Count > 0)
-                {
-                    segments.Add(cur.Path);
-                }
-                cur = cur.PreLines;
-            }
-            if (segments.Count == 0) return null;
-
-            var merged = new List<int>(16);
-            for (int si = segments.Count - 1; si >= 0; si--)
-            {
-                var seg = segments[si];
-                for (int ni = 0; ni < seg.Count; ni++)
-                {
-                    int nodeId = seg[ni];
-                    if (merged.Count > 0 && merged[merged.Count - 1] == nodeId) continue;
-                    merged.Add(nodeId);
-                }
-            }
-            return merged;
+            return LandingChoiceResolver.ReconstructPathChain(
+                leaf,
+                node => node.Path,
+                node => node.PreLines,
+                out chainInvalid);
         }
     }
 }

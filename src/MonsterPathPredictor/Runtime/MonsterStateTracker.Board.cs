@@ -346,7 +346,33 @@ namespace MonsterPathPredictor.Runtime
             _observedWalkSinceSnapshotIds.Clear();
             _lastWalkSeqByUnit.Clear();
             _lastWalkEventSecByUnit.Clear();
-            _skillMoveBundles.Clear();
+            // D3-H5: Carry destination-map 1096 bundles across their matching, acknowledged 1086 transition
+            // instead of unconditionally discarding them on board adoption; invalidate affected fields if
+            // an acknowledged destination bundle cannot be validated on the new board.
+            if (canBindMigrationPair && newBoard != null && _skillMoveBundles.Count > 0)
+            {
+                _skillMoveBundles.RemoveWhere(b =>
+                {
+                    if (b == null) return true;
+                    if (b.DuringPendingTransition &&
+                        b.MapTransitionVersion == targetTransVer &&
+                        !IsCanceledMapTransitionVersion(b.MapTransitionVersion))
+                    {
+                        if (AreLandIdsCompatibleWithBoard(b.OrderedLandIds, newBoard))
+                        {
+                            b.LayoutGeneration = newLayoutGen;
+                            b.DuringPendingTransition = false;
+                            return false;
+                        }
+                        InvalidateSkillMoveBundleEffects(b);
+                    }
+                    return true;
+                });
+            }
+            else
+            {
+                _skillMoveBundles.Clear();
+            }
             foreach (var hc in _confirmedHeroFields.Values)
             {
                 hc.LandId = -1;
@@ -422,6 +448,47 @@ namespace MonsterPathPredictor.Runtime
                     }
                     _heldTransitionPlaces.Clear();
                     _heldTransitionPlaces.AddRange(keepPlaces);
+                }
+            }
+            if (_heldTransitionSkillMoves.Count > 0)
+            {
+                if (newBoard == null)
+                {
+                    _heldTransitionSkillMoves.Clear();
+                }
+                else
+                {
+                    var keepSkillMoves = new List<SkillMoveQueueRecord>(_heldTransitionSkillMoves.Count);
+                    lock (_eventOrderLock)
+                    {
+                        for (int i = 0; i < _heldTransitionSkillMoves.Count; i++)
+                        {
+                            var hs = _heldTransitionSkillMoves[i];
+                            if (hs.MapTransitionVersion > targetTransVer)
+                            {
+                                keepSkillMoves.Add(hs);
+                                continue;
+                            }
+                            if (hs.MapTransitionVersion == targetTransVer &&
+                                hs.MapTransitionVersion > _prevAckedTransitionVersion &&
+                                !IsCanceledMapTransitionVersion(targetTransVer))
+                            {
+                                if (IsSkillMoveRecordCompatibleWithBoard(hs, newBoard))
+                                {
+                                    hs.LayoutGeneration = newLayoutGen;
+                                    hs.DuringPendingTransition = false;
+                                    if (_skillMoveQueue.Count >= MaxQueuedEvents) _skillMoveQueue.Dequeue();
+                                    _skillMoveQueue.Enqueue(hs);
+                                }
+                                else
+                                {
+                                    InvalidateSkillMoveEntries(hs.EntriesByLand, hs.EventSeq);
+                                }
+                            }
+                        }
+                    }
+                    _heldTransitionSkillMoves.Clear();
+                    _heldTransitionSkillMoves.AddRange(keepSkillMoves);
                 }
             }
 
@@ -629,6 +696,96 @@ namespace MonsterPathPredictor.Runtime
             lock (_eventOrderLock)
             {
                 return _canceledMapTransitionVersions.Contains(version);
+            }
+        }
+
+        private static bool AreLandIdsCompatibleWithBoard(IReadOnlyList<int> landIds, BoardGraph board)
+        {
+            if (board == null) return false;
+            if (landIds == null || landIds.Count == 0) return true;
+            for (int i = 0; i < landIds.Count; i++)
+            {
+                if (landIds[i] < 0 || !board.Contains(landIds[i])) return false;
+            }
+            return true;
+        }
+
+        private static bool IsSkillMoveRecordCompatibleWithBoard(SkillMoveQueueRecord sm, BoardGraph board)
+        {
+            if (board == null) return false;
+            if (sm.EntriesByLand == null || sm.EntriesByLand.Count == 0) return sm.HasNonEmptyEffectMap;
+            for (int i = 0; i < sm.EntriesByLand.Count; i++)
+            {
+                int lid = sm.EntriesByLand[i].LandId;
+                if (lid < 0 || !board.Contains(lid)) return false;
+            }
+            return true;
+        }
+
+        private void InvalidateSkillMoveBundleEffects(SkillMoveBundle<List<UpdateHeroAttrS2C>> bundle)
+        {
+            if (bundle == null || bundle.RemainingByLandId.Count == 0) return;
+            foreach (var kv in bundle.RemainingByLandId)
+            {
+                InvalidateUpdateHeroAttrList(kv.Value, bundle.BundleSeq);
+            }
+        }
+
+        private void InvalidateSkillMoveEntries(List<(int LandId, List<UpdateHeroAttrS2C> Attrs)> entries, long eventSeq)
+        {
+            if (entries == null) return;
+            for (int i = 0; i < entries.Count; i++)
+            {
+                InvalidateUpdateHeroAttrList(entries[i].Attrs, eventSeq);
+            }
+        }
+
+        private void InvalidateUpdateHeroAttrList(List<UpdateHeroAttrS2C> attrs, long eventSeq)
+        {
+            if (attrs == null) return;
+            for (int i = 0; i < attrs.Count; i++)
+            {
+                var msg = attrs[i];
+                if (msg == null || msg.EffectDatas == null) continue;
+                for (int j = 0; j < msg.EffectDatas.Count; j++)
+                {
+                    var eff = msg.EffectDatas[j];
+                    if (eff == null) continue;
+                    long uid = eff.PlayerId;
+                    if (eff.AddMove != null)
+                    {
+                        long t = eff.AddMove.PlayerId > 0 ? eff.AddMove.PlayerId : uid;
+                        if (t > 0) _eventAddMoveByUnit.Remove(t);
+                    }
+                    if (eff.NotSelect != null && uid > 0)
+                    {
+                        _eventNotSelectByUnit.Remove(uid);
+                        _pendingEventNotSelectUnits.Remove(uid);
+                    }
+                    if (eff.CrimeNum != null && uid > 0)
+                    {
+                        _eventCrimeByUnit.Remove(uid);
+                        _pendingEventCrimeUnits.Remove(uid);
+                    }
+                    if (eff.Gold != null && uid > 0)
+                    {
+                        _eventGoldByUnit.Remove(uid);
+                        _pendingEventGoldUnits.Remove(uid);
+                    }
+                    if (eff.Hp != null && uid > 0)
+                    {
+                        _eventHpByUnit.Remove(uid);
+                    }
+                    if (eff.Buff != null)
+                    {
+                        long t = eff.Buff.PlayerId > 0 ? eff.Buff.PlayerId : uid;
+                        if (t > 0)
+                        {
+                            if (_unitBuffLedgers.TryGetValue(t, out var ledger)) ledger.ClearAll();
+                            _buffOverflowPendingReseedByUnit[t] = eventSeq;
+                        }
+                    }
+                }
             }
         }
 

@@ -21,10 +21,22 @@ namespace MonsterPathPredictor.Runtime
             long resetSeq,
             int snapshotRound = -1,
             long snapshotBossOrderSeq = 0,
-            int snapshotMapIndex = -1)
+            int snapshotMapIndex = -1,
+            bool isInferredReconnect = false,
+            bool isReplaySnapshotSeek = false,
+            bool hasSnapshotPveBossActive = false,
+            bool snapshotPveBossActive = false,
+            List<SnapshotMonsterExpectation> snapshotMonsters = null)
         {
             _rosterSnapshotGeneration++;
             if (resetSeq > _lastFullSnapshotResetSeq) _lastFullSnapshotResetSeq = resetSeq;
+            _lastFullSnapshotResetWasInferred = isInferredReconnect;
+            if (!isInferredReconnect)
+            {
+                if (resetSeq > _lastExplicitFullSnapshotResetSeq) _lastExplicitFullSnapshotResetSeq = resetSeq;
+                _inferredReplacementHeroRefByUnit.Clear();
+                _inferredAmbiguousReseedUnits.Clear();
+            }
             lock (_eventOrderLock)
             {
                 // R10-H5: Only an authoritative snapshot whose sequence strictly exceeds the highest
@@ -53,7 +65,12 @@ namespace MonsterPathPredictor.Runtime
             _activeActorLastSeenLandId = -1;
             _activeActorLastSeenFromVisual = false;
             _activeActorSteppedThisTurn = false;
-            if (snapshotRound >= 0 && snapshotRound > _roundTracker.LastObservedRound)
+            if (isReplaySnapshotSeek && snapshotRound >= 0 && snapshotRound < _roundTracker.LastObservedRound)
+            {
+                // D3-L3: Backward 1113 replay seek rebuilds room directly at an earlier round.
+                _roundTracker.ResetForReplaySeek(snapshotRound);
+            }
+            else if (snapshotRound >= 0 && snapshotRound > _roundTracker.LastObservedRound)
             {
                 _roundTracker.ObserveExplicitRoundChange(snapshotRound);
             }
@@ -68,9 +85,53 @@ namespace MonsterPathPredictor.Runtime
             _incarnationGate.ReopenAllClosedBeforeSnapshot(resetSeq);
             _observedVisibleHeroes.Clear();
             _observedVisibleMonsters.Clear();
+            // D3-H4: Clear pre-snapshot fresh spawn markers so an unprojected pre-snapshot 1018 omitted from
+            // the full snapshot cannot pin LatestThreatRosterIncomplete=true forever.
+            _freshSpawnedMonsterIds.Clear();
             _freshSpawnVisibilityExemptIds.Clear();
             _quarantinedHeroIds.Clear();
             _quarantinedMonsterIds.Clear();
+            _firstSightingWardenReviveUntilSec.Clear();
+            _buffOverflowPendingReseedByUnit.Clear();
+            _expectedFullSnapshotMonsters.Clear();
+            if (snapshotMonsters != null)
+            {
+                _hasExpectedFullSnapshotMonsters = true;
+                for (int smi = 0; smi < snapshotMonsters.Count; smi++)
+                {
+                    var sm = snapshotMonsters[smi];
+                    if (sm.UnitId > 0) _expectedFullSnapshotMonsters[sm.UnitId] = sm;
+                }
+            }
+            else if (!isInferredReconnect)
+            {
+                _hasExpectedFullSnapshotMonsters = false;
+            }
+            // D3-H8: Seed Pirate King 1004 sleep/wake activity phase from verified full-snapshot PveBossActive.
+            _sleepingBossUnitIds.Clear();
+            _awakeBossUnitIds.Clear();
+            if (hasSnapshotPveBossActive)
+            {
+                _hasSnapshotPveBossActive = true;
+                _snapshotPveBossActive = snapshotPveBossActive;
+                if (snapshotMonsters != null)
+                {
+                    for (int smi = 0; smi < snapshotMonsters.Count; smi++)
+                    {
+                        var sm = snapshotMonsters[smi];
+                        if (sm.UnitId > 0 && sm.HeroId == 1004)
+                        {
+                            if (snapshotPveBossActive) _awakeBossUnitIds.Add(sm.UnitId);
+                            else _sleepingBossUnitIds.Add(sm.UnitId);
+                        }
+                    }
+                }
+            }
+            else if (!isInferredReconnect)
+            {
+                _hasSnapshotPveBossActive = false;
+                _snapshotPveBossActive = false;
+            }
             _lastExplicitSpawnByUnit.Clear();
             _retiredSpawnFingerprintsByUnit.Clear();
             _observedHpBaselineByUnit.Clear();
@@ -299,10 +360,23 @@ namespace MonsterPathPredictor.Runtime
             if (!_reconnectReconciler.HasUnannouncedReplacement(_reconcileBuf)) return;
 
             // Establish the inferred reconnect boundary BEFORE draining same-frame post-reconnect events!
+            // D3-H2: Capture the published sequence boundary and replacement Hero references so pre-reconnect
+            // outgoing attributes cannot replay onto replacements while demonstrably post-replacement updates survive.
             _reconnectReconciler.Reconcile(_reconcileBuf, _replacedUnitIdsBuf, _spawnReplacedUnitIdsBuf, out bool triggerReset, out bool shouldReseed);
             if (triggerReset)
             {
-                ResetOccurrenceScopedStateOnFullSnapshot(0);
+                long inferredBoundarySeq = CurrentPublishedEventSeq();
+                _inferredReplacementHeroRefByUnit.Clear();
+                _inferredAmbiguousReseedUnits.Clear();
+                for (int i = 0; i < _reconcileBuf.Count; i++)
+                {
+                    var item = _reconcileBuf[i];
+                    if (item.UnitId > 0 && item.HeroRef != null)
+                    {
+                        _inferredReplacementHeroRefByUnit[item.UnitId] = new WeakReference(item.HeroRef);
+                    }
+                }
+                ResetOccurrenceScopedStateOnFullSnapshot(inferredBoundarySeq, isInferredReconnect: true);
             }
             if (shouldReseed) _pendingReseedRoundTracker = true;
             for (int i = 0; i < _replacedUnitIdsBuf.Count; i++)
@@ -641,6 +715,13 @@ namespace MonsterPathPredictor.Runtime
             _observedVisibleMonsters.Remove(unitId);
             _observedHpBaselineByUnit.Remove(unitId);
             _confirmedLethalHeroByUnit.Remove(unitId);
+            _buffOverflowPendingReseedByUnit.Remove(unitId);
+            _inferredAmbiguousReseedUnits.Remove(unitId);
+            _firstSightingWardenReviveUntilSec.Remove(unitId);
+            _sleepingBossUnitIds.Remove(unitId);
+            _awakeBossUnitIds.Remove(unitId);
+            _expectedFullSnapshotMonsters.Remove(unitId);
+            _freshSpawnedMonsterIds.Remove(unitId);
             if (preserveRetiredSpawnFingerprint)
             {
                 if (_lastExplicitSpawnByUnit.TryGetValue(unitId, out var retiredFp))
@@ -718,6 +799,10 @@ namespace MonsterPathPredictor.Runtime
             _reconnectReconciler.Reset();
             _incarnationGate.Reset();
             _lastFullSnapshotResetSeq = 0;
+            _lastExplicitFullSnapshotResetSeq = 0;
+            _lastFullSnapshotResetWasInferred = false;
+            _inferredReplacementHeroRefByUnit.Clear();
+            _inferredAmbiguousReseedUnits.Clear();
             _lastAcceptedActionStartSeq = 0;
             _acceptedActionStartSeqsThisDrain.Clear();
             _dirtySeenAllIds.Clear();
@@ -771,10 +856,21 @@ namespace MonsterPathPredictor.Runtime
             _retiredSpawnFingerprintsByUnit.Clear();
             _heldTransitionRelocations.Clear();
             _heldTransitionPlaces.Clear();
+            _heldTransitionSkillMoves.Clear();
             _freshSpawnVisibilityExemptIds.Clear();
             _quarantinedHeroIds.Clear();
             _quarantinedMonsterIds.Clear();
             _retiredZeroHpWardenIds.Clear();
+            _firstSightingWardenReviveUntilSec.Clear();
+            _buffOverflowPendingReseedByUnit.Clear();
+            _expectedFullSnapshotMonsters.Clear();
+            _hasExpectedFullSnapshotMonsters = false;
+            _sleepingBossUnitIds.Clear();
+            _awakeBossUnitIds.Clear();
+            _hasSnapshotPveBossActive = false;
+            _snapshotPveBossActive = false;
+            _drainBuffOverflowsBuf.Clear();
+            _drainBossPhaseBuf.Clear();
             _unitBuffLedgers.Clear();
             _skillMoveBundles.Clear();
             _eventHpByUnit.Clear();
@@ -1018,8 +1114,44 @@ namespace MonsterPathPredictor.Runtime
                     if (IsIncomingMatchRecord(la.MatchRoomId, la.MatchStartTime, la.MatchGeneration))
                     {
                         la.MatchGeneration = newMatchGen;
-                        if (_liveAttrQueue.Count >= MaxQueuedEvents) _liveAttrQueue.Dequeue();
+                        if (_liveAttrQueue.Count >= MaxQueuedEvents)
+                        {
+                            CoalesceOverflowLiveAttrLocked(_liveAttrQueue.Dequeue());
+                        }
                         _liveAttrQueue.Enqueue(la);
+                    }
+                }
+                if (_overflowAttrBuckets.Count > 0)
+                {
+                    var keptOverflow = new List<OverflowAttrBucket>(_overflowAttrBuckets.Count);
+                    foreach (var ob in _overflowAttrBuckets.Values)
+                    {
+                        if (IsIncomingMatchRecord(ob.MatchRoomId, ob.MatchStartTime, ob.MatchGeneration))
+                        {
+                            var copy = ob;
+                            copy.MatchGeneration = newMatchGen;
+                            keptOverflow.Add(copy);
+                        }
+                    }
+                    _overflowAttrBuckets.Clear();
+                    for (int oi = 0; oi < keptOverflow.Count; oi++)
+                    {
+                        var ob = keptOverflow[oi];
+                        _overflowAttrBuckets[(ob.UnitId, ob.MatchRoomId, ob.MatchStartTime, ob.MatchGeneration)] = ob;
+                    }
+                }
+                var combinedBossPhases = new List<BossPhaseEvent>(_parkedOtherMatchBossPhases.Count + _bossPhaseQueue.Count);
+                for (int i = 0; i < _parkedOtherMatchBossPhases.Count; i++) combinedBossPhases.Add(_parkedOtherMatchBossPhases[i]);
+                _parkedOtherMatchBossPhases.Clear();
+                while (_bossPhaseQueue.Count > 0) combinedBossPhases.Add(_bossPhaseQueue.Dequeue());
+                for (int i = 0; i < combinedBossPhases.Count; i++)
+                {
+                    var bp = combinedBossPhases[i];
+                    if (IsIncomingMatchRecord(bp.MatchRoomId, bp.MatchStartTime, bp.MatchGeneration))
+                    {
+                        bp.MatchGeneration = newMatchGen;
+                        if (_bossPhaseQueue.Count >= MaxQueuedEvents) _bossPhaseQueue.Dequeue();
+                        _bossPhaseQueue.Enqueue(bp);
                     }
                 }
 

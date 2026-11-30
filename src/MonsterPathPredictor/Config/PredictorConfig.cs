@@ -1496,6 +1496,11 @@ namespace MonsterPathPredictor.Config
                 "岔路口只有唯一確定方向時是否也顯示 100%（多分支時始終顯示百分比）",
                 "Also show 100% at deterministic forks (multi-branch forks always show percentages)"));
 
+            RegisterDefault(cfg, "showLandingThreatHints", true, ConfigDoc.Of(
+                "己方掷完骰子选择落点时，在每个可选落点旁自动显示会被怪物追击攻击的概率提示",
+                "己方擲完骰子選擇落點時，在每個可選落點旁自動顯示會被怪物追擊攻擊的機率提示",
+                "Automatically display per-tile monster attack probability hints next to each selectable landing tile after rolling dice"));
+
             RegisterDefault(cfg, "simulateCombatOnFork", true, ConfigDoc.Of(
                 "路径经过站有存活玩家的岔路口时，离开该岔路口按战后续走（红蓝箭头）推演",
                 "路徑經過站有存活玩家的岔路口時，離開該岔路口按戰後續走（紅藍箭頭）推演",

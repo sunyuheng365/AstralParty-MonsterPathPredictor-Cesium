@@ -1362,6 +1362,11 @@ namespace MonsterPathPredictor.Runtime
                     _eventNotSelectOrderSeqByUnit[uid] = orderSeq;
                     _pendingEventNotSelectUnits.Add(uid);
                 }
+                if (la.HasAddMove && (!_eventAddMoveOrderSeqByUnit.TryGetValue(uid, out long lastAddMoveOrder) || orderSeq >= lastAddMoveOrder))
+                {
+                    _eventAddMoveByUnit[uid] = (la.CurrAddMove, la.CurrDecMove);
+                    _eventAddMoveOrderSeqByUnit[uid] = orderSeq;
+                }
                 if (la.HasBuff)
                 {
                     if (!_unitBuffLedgers.TryGetValue(uid, out var map))

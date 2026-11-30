@@ -56,6 +56,8 @@ namespace MonsterPathPredictor.Runtime
                 board == null ||
                 battle == null)
             {
+                _latestLogicalThreatMonsters.Clear();
+                _latestThreatRosterIncomplete = true;
                 return;
             }
 
@@ -67,6 +69,8 @@ namespace MonsterPathPredictor.Runtime
             }
             catch
             {
+                _latestLogicalThreatMonsters.Clear();
+                _latestThreatRosterIncomplete = true;
                 ResetAbsenceCountersOnIndeterminateRoster();
                 _syncDirtyTracker.RecordUnavailableSnapshot(
                     curLayoutGen,
@@ -78,6 +82,8 @@ namespace MonsterPathPredictor.Runtime
             }
             if (allUnits == null || allUnits.Count == 0)
             {
+                _latestLogicalThreatMonsters.Clear();
+                _latestThreatRosterIncomplete = true;
                 ResetAbsenceCountersOnIndeterminateRoster();
                 _syncDirtyTracker.RecordUnavailableSnapshot(
                     curLayoutGen,
@@ -1540,6 +1546,12 @@ namespace MonsterPathPredictor.Runtime
                 if (isCurrentlyActing) _roundTracker.ClearActedThisRound(mid);
                 bool hasActedThisRound = !isCurrentlyActing && _roundTracker.HasActedThisRound(mid);
 
+                ReadExtraMovePointsLiveFirst(pd, mid, out int extraAddMove, out int extraMinusMove);
+                var monsterBuffSummary = monsterBuffLedger != null ? monsterBuffLedger.BuildSummary() : default;
+                var diceMode = MonsterDiceModel.ResolveDiceMode(heroId, monsterBuffSummary);
+                bool initiatesMovementCombat = MonsterDiceModel.CanInitiateMovementCombat(
+                    heroId, isNormalAggressive, isThief, diceMode);
+
                 var state = new MonsterState
                 {
                     MonsterId = mid,
@@ -1551,6 +1563,7 @@ namespace MonsterPathPredictor.Runtime
                     HasHp = hasHp,
                     IsNormalAggressive = isNormalAggressive,
                     IsThief = isThief,
+                    InitiatesMovementCombat = initiatesMovementCombat,
                     ActionWeight = actionWeight,
                     SpawnSequence = mem.SpawnSequence,
                     NameOrdinal = mem.NameOrdinal,
@@ -1577,7 +1590,10 @@ namespace MonsterPathPredictor.Runtime
                     BossTargetClearedThisTurn = bossTargetClearedThisTurn,
                     SkillMoveKind = (onBoard && mem.SkillMoveLandId == landId) ? mem.SkillMoveKind : SkillMoveKind.None,
                     SkillMovePushDirectionLandId = (onBoard && mem.SkillMoveLandId == landId) ? mem.SkillMovePushDirId : -1,
-                    SkillMovePushFromLandId = (onBoard && mem.SkillMoveLandId == landId) ? mem.SkillMovePushFromId : -1
+                    SkillMovePushFromLandId = (onBoard && mem.SkillMoveLandId == landId) ? mem.SkillMovePushFromId : -1,
+                    ExtraAddMovePoint = extraAddMove,
+                    ExtraMinusMovePoint = extraMinusMove,
+                    DiceMode = diceMode
                 };
 
                 Vector3 feetPos = Vector3.zero;
@@ -1747,6 +1763,8 @@ namespace MonsterPathPredictor.Runtime
                 }
                 var m = kv.Value;
                 bool isActing = (curActorId == mid);
+                var phBuff = _unitBuffLedgers.TryGetValue(mid, out var phLedger) ? phLedger.BuildSummary() : default;
+                var phDice = MonsterDiceModel.ResolveDiceMode(m.LastHeroId, phBuff);
                 logicalMonsters.Add(new LiveMonsterInfo
                 {
                     State = new MonsterState
@@ -1760,6 +1778,8 @@ namespace MonsterPathPredictor.Runtime
                         HasHp = m.LastHasHp,
                         IsNormalAggressive = m.LastIsNormalAggressive,
                         IsThief = m.LastIsThief,
+                        InitiatesMovementCombat = MonsterDiceModel.CanInitiateMovementCombat(m.LastHeroId, m.LastIsNormalAggressive, m.LastIsThief, phDice),
+                        DiceMode = phDice,
                         ActionWeight = m.LastActionWeight,
                         SpawnSequence = m.SpawnSequence,
                         NameOrdinal = m.NameOrdinal,
@@ -1773,16 +1793,39 @@ namespace MonsterPathPredictor.Runtime
             }
 
             // Compute action ranks & persistent display names across the FULL logical living monster roster,
-            // then expose only rendered on-board monsters so a momentary model hiccup never flips ranks or suffixes.
+            // export ALL confirmed living monsters on valid tiles to LatestLogicalThreatMonsters (even if their
+            // visual animator is temporarily unrenderable, D1-H2), and keep picker/overlay list strictly renderable.
             MonsterActionOrder.SortAndAssign(logicalMonsters, m => m.State);
+            _latestLogicalThreatMonsters.Clear();
+            bool threatRosterIncomplete = !rosterAuthoritative ||
+                conflictingUnitIds.Count > 0 ||
+                !playersAuthoritative ||
+                !playerPositionsReady ||
+                HasUncoveredPresenceOverflow;
             for (int i = 0; i < logicalMonsters.Count; i++)
             {
                 var lm = logicalMonsters[i];
+                if (lm.State != null)
+                {
+                    if (lm.State.CurrentLandId >= 0)
+                    {
+                        _latestLogicalThreatMonsters.Add(lm.State);
+                    }
+                    else if (lm.State.InitiatesMovementCombat &&
+                             lm.State.IsNormalAggressive &&
+                             !lm.State.IsThief &&
+                             (!lm.State.HasHp || lm.State.Hp > 0) &&
+                             !lm.State.HasActedThisRound)
+                    {
+                        threatRosterIncomplete = true;
+                    }
+                }
                 if (lm.CharacterRef != null && lm.State.CurrentLandId >= 0)
                 {
                     monsters.Add(lm);
                 }
             }
+            _latestThreatRosterIncomplete = threatRosterIncomplete;
 
             RecordRosterObservations(curLayoutGen, preProjectionRevision, conflictingUnitIds.Count > 0, curActorId, acceptedRound, turnSeq);
             PublishCombatCaptureContext(players, logicalMonsters, curLayoutGen, curActorId, acceptedRound);

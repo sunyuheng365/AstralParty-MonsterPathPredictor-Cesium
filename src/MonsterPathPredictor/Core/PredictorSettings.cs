@@ -22,6 +22,7 @@ namespace MonsterPathPredictor.Core
         public bool ShowReasonTag { get; set; } = true;
         public bool ShowStepNumbers { get; set; } = true;
         public bool ShowDeterministicPercent { get; set; } = false;
+        public bool ShowLandingThreatHints { get; set; } = true;
         public bool SimulateCombatOnFork { get; set; } = true;
         public PostCombatMode PostCombatMode { get; set; } = PostCombatMode.ContinueByGuide;
         public bool AllowNonAggressiveMonsters { get; set; } = true;
@@ -70,6 +71,7 @@ namespace MonsterPathPredictor.Core
             ShowReasonTag = true;
             ShowStepNumbers = true;
             ShowDeterministicPercent = false;
+            ShowLandingThreatHints = true;
             PostCombatMode = PostCombatMode.ContinueByGuide;
             DeterministicColorHex = StyleColor.DefaultDeterministicHex;
             MajorBranchColorHex = StyleColor.DefaultMajorBranchHex;
@@ -92,6 +94,7 @@ namespace MonsterPathPredictor.Core
                    ShowReasonTag == other.ShowReasonTag &&
                    ShowStepNumbers == other.ShowStepNumbers &&
                    ShowDeterministicPercent == other.ShowDeterministicPercent &&
+                   ShowLandingThreatHints == other.ShowLandingThreatHints &&
                    PostCombatMode == other.PostCombatMode &&
                    string.Equals(DeterministicColorHex, other.DeterministicColorHex, StringComparison.Ordinal) &&
                    string.Equals(MajorBranchColorHex, other.MajorBranchColorHex, StringComparison.Ordinal) &&
@@ -136,6 +139,7 @@ namespace MonsterPathPredictor.Core
                 ShowReasonTag = ShowReasonTag,
                 ShowStepNumbers = ShowStepNumbers,
                 ShowDeterministicPercent = ShowDeterministicPercent,
+                ShowLandingThreatHints = ShowLandingThreatHints,
                 SimulateCombatOnFork = SimulateCombatOnFork,
                 PostCombatMode = PostCombatMode,
                 AllowNonAggressiveMonsters = AllowNonAggressiveMonsters,

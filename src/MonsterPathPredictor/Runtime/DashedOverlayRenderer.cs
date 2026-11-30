@@ -21,6 +21,12 @@ namespace MonsterPathPredictor.Runtime
         private static readonly Color VirtualTetherColor = new Color(0.82f, 0.42f, 1.00f, 0.72f);      // Real -> Virtual dashed tether
         private static readonly Color VirtualInnerDotColor = new Color(0.98f, 0.92f, 1.00f, 0.98f);    // Inner ghost core
         private static readonly Color BadgeBg = new Color(0.05f, 0.07f, 0.10f, 0.84f);                 // Dark pill
+        private static readonly Color LandingCardBg = new Color(0.04f, 0.06f, 0.10f, 0.90f);           // High-contrast callout card
+        private static readonly Color LandingSafeColor = new Color(0.32f, 0.92f, 0.56f, 0.98f);        // Safe landing tile
+        private static readonly Color LandingLowColor = new Color(1.00f, 0.86f, 0.30f, 0.98f);         // <40% threat
+        private static readonly Color LandingMediumColor = new Color(1.00f, 0.56f, 0.24f, 0.98f);      // 40%-80% threat
+        private static readonly Color LandingHighColor = new Color(1.00f, 0.34f, 0.32f, 0.98f);        // >=80% threat
+        private static readonly Color LandingUncertainColor = new Color(0.86f, 0.72f, 1.00f, 0.98f);   // Incomplete/unresolved state
 
         private readonly struct RoutePalette
         {
@@ -53,8 +59,10 @@ namespace MonsterPathPredictor.Runtime
             public int LastFontSize;
             public Color LastColor;
             public bool LastCompact;
+            public bool LastMultilineCard;
             public float LastMaxWidth;
             public float LastMaxHeight;
+            public bool LastHeightClipped;
             public float Width;
             public float Height;
             public float LastX;
@@ -362,12 +370,14 @@ namespace MonsterPathPredictor.Runtime
             LiveMonsterInfo selectedMonster,
             PathPlan plan,
             PredictorSettings settings,
-            IReadOnlyList<VirtualPlayerGhost> virtualGhosts = null)
+            IReadOnlyList<VirtualPlayerGhost> virtualGhosts = null,
+            IReadOnlyList<LandingTileThreatSummary> landingThreats = null)
         {
             var layer = EnsureLayer();
             bool hasMonsterPlan = selectedMonster != null && plan != null;
             bool hasVirtualGhosts = virtualGhosts != null && virtualGhosts.Count > 0;
-            if (layer == null || camera == null || board == null || settings == null || (!hasMonsterPlan && !hasVirtualGhosts))
+            bool hasLandingThreats = landingThreats != null && landingThreats.Count > 0;
+            if (layer == null || camera == null || board == null || settings == null || (!hasMonsterPlan && !hasVirtualGhosts && !hasLandingThreats))
             {
                 HideAll();
                 return;
@@ -666,6 +676,12 @@ namespace MonsterPathPredictor.Runtime
                 RenderVirtualGhosts(layer, camera, camPos, camForward, board, virtualGhosts, settings, hOffset, nearClipDist, farClipDist, phaseOffset);
             }
 
+            // 7. Post-dice selectable landing-tile monster threat hints (visible even when no monster is selected)
+            if (hasLandingThreats)
+            {
+                RenderLandingThreatHints(layer, camera, camPos, camForward, board, landingThreats, settings, hOffset, nearClipDist, farClipDist);
+            }
+
             for (int i = _usedLineGraphs; i < _lineGraphPool.Count; i++)
             {
                 try
@@ -714,6 +730,394 @@ namespace MonsterPathPredictor.Runtime
             }
 
             return new Vector3(x, basePos.y + measuredHeight + 0.18f, z);
+        }
+
+        private static Color GetLandingThreatColor(LandingThreatSeverity severity)
+        {
+            switch (severity)
+            {
+                case LandingThreatSeverity.High: return LandingHighColor;
+                case LandingThreatSeverity.Medium: return LandingMediumColor;
+                case LandingThreatSeverity.Low: return LandingLowColor;
+                case LandingThreatSeverity.Uncertain: return LandingUncertainColor;
+                default: return LandingSafeColor;
+            }
+        }
+
+        private void DrawLeaderSegment(Point2 a, Point2 b, float width, Color color)
+        {
+            float dx = b.X - a.X;
+            float dy = b.Y - a.Y;
+            float len = (float)Math.Sqrt(dx * dx + dy * dy);
+            if (len < 2f || float.IsNaN(len) || float.IsInfinity(len)) return;
+            float halfW = Math.Max(0.75f, width * 0.5f);
+            float nx = -dy / len * halfW;
+            float ny = dx / len * halfW;
+            var quad = new DashQuad(
+                new Point2(a.X + nx, a.Y + ny),
+                new Point2(b.X + nx, b.Y + ny),
+                new Point2(b.X - nx, b.Y - ny),
+                new Point2(a.X - nx, a.Y - ny));
+            DrawQuad(quad, color);
+        }
+
+        private void RenderLandingThreatHints(
+            GComponent layer,
+            Camera camera,
+            Vector3 camPos,
+            Vector3 camForward,
+            BoardGraph board,
+            IReadOnlyList<LandingTileThreatSummary> landingThreats,
+            PredictorSettings settings,
+            float hOffset,
+            float nearClipDist,
+            float farClipDist)
+        {
+            float viewW = layer.width;
+            float viewH = layer.height;
+            float maxCardW = Math.Min(440f, viewW - 12f);
+            float maxCardH = Math.Min(320f, viewH - 12f);
+            if (maxCardW < 36f || maxCardH < 18f) return;
+
+            var visible = new List<(LandingTileThreatSummary Summary, Point2 TilePt, Color Accent, int Tag)>(landingThreats.Count);
+            for (int i = 0; i < landingThreats.Count; i++)
+            {
+                var summary = landingThreats[i];
+                if (summary == null || !board.TryGetNode(summary.CandidateLandId, out var node)) continue;
+                var world = new Vector3(node.X, node.Y + hOffset, node.Z);
+                if (!TryProjectWorld(layer, camera, camPos, camForward, world, out var tilePt, nearClipDist, farClipDist))
+                    continue;
+                if (!IsAnchorNearViewport(tilePt, viewW, viewH)) continue;
+
+                Color accent = GetLandingThreatColor(summary.Severity);
+                DrawDot(tilePt, summary.IsSafe ? 5.0f : 6.0f, accent);
+                visible.Add((summary, tilePt, accent, visible.Count + 1));
+            }
+            if (visible.Count == 0) return;
+
+            int cardFont = Math.Max(11, Math.Min(16, settings.FontSize - 2));
+            int startUsedPills = _usedPills;
+            int startPlacedRects = _placedPillRects.Count;
+            int startUsedLines = _usedLineGraphs;
+            bool needCompactLegendFallback = false;
+
+            for (int i = 0; i < visible.Count; i++)
+            {
+                var item = visible[i];
+                // Show all entries on the tile card whenever they fit without clipping or overlap (D1-M8/M9).
+                string cardText = LandingThreatPredictor.FormatCardText(item.Summary, maxDisplayEntries: 0);
+                var card = PrepareLandingCard(cardText, cardFont, item.Accent, item.Summary.IsSafe && !item.Summary.IsConditionalOnCurrentStatus, maxCardW, maxCardH, out bool heightClipped);
+                if (!card.HasContent)
+                {
+                    _usedPills--;
+                    HidePooledPill(card);
+                    continue;
+                }
+
+                float sideOffset = 20f + card.Width * 0.5f;
+                float prefX = (item.TilePt.X + sideOffset + card.Width * 0.5f <= viewW - 6f)
+                    ? (item.TilePt.X + sideOffset)
+                    : (item.TilePt.X - sideOffset);
+                float prefY = item.TilePt.Y - 6f;
+
+                var chosen = FindNonOverlappingPillCenter(
+                    new Point2(prefX, prefY),
+                    card.Width,
+                    card.Height,
+                    gapPx: 6f,
+                    viewW,
+                    viewH,
+                    out bool overlapped);
+
+                if (overlapped || heightClipped)
+                {
+                    needCompactLegendFallback = true;
+                    break;
+                }
+
+                PlacePill(card, chosen);
+                DrawCardLeader(item.TilePt, chosen, card.Width, card.Height, item.Accent);
+            }
+
+            if (!needCompactLegendFallback) return;
+
+            // Roll back overlapping/clipped full cards and render non-overlapping compact tile badges
+            // paired with a consolidated side-docked full legend so ZERO cards cover one another (D1-M9/M8).
+            for (int pi = startUsedPills; pi < _usedPills; pi++)
+            {
+                HidePooledPill(_pillPool[pi]);
+            }
+            _usedPills = startUsedPills;
+            if (_placedPillRects.Count > startPlacedRects)
+            {
+                _placedPillRects.RemoveRange(startPlacedRects, _placedPillRects.Count - startPlacedRects);
+            }
+            for (int li = startUsedLines; li < _usedLineGraphs; li++)
+            {
+                if (_lineGraphPool[li] != null) _lineGraphPool[li].visible = false;
+            }
+            _usedLineGraphs = startUsedLines;
+
+            RenderCompactLandingBadgesAndLegend(visible, cardFont, viewW, viewH);
+        }
+
+        private void DrawCardLeader(Point2 tilePt, Point2 chosen, float cardW, float cardH, Color accent)
+        {
+            float left = chosen.X - cardW * 0.5f;
+            float right = chosen.X + cardW * 0.5f;
+            float top = chosen.Y - cardH * 0.5f;
+            float bottom = chosen.Y + cardH * 0.5f;
+            float nearX = Math.Max(left, Math.Min(right, tilePt.X));
+            float nearY = Math.Max(top, Math.Min(bottom, tilePt.Y));
+            DrawLeaderSegment(tilePt, new Point2(nearX, nearY), 1.8f, new Color(accent.r, accent.g, accent.b, 0.72f));
+        }
+
+        private void RenderCompactLandingBadgesAndLegend(
+            List<(LandingTileThreatSummary Summary, Point2 TilePt, Color Accent, int Tag)> visible,
+            int cardFont,
+            float viewW,
+            float viewH)
+        {
+            int badgeFont = Math.Max(10, Math.Min(13, cardFont - 1));
+            float maxBadgeW = Math.Min(150f, viewW - 12f);
+            float maxBadgeH = Math.Min(36f, viewH - 12f);
+
+            var legendSb = new System.Text.StringBuilder(visible.Count * 64);
+            Color legendAccent = LandingSafeColor;
+            LandingThreatSeverity worstSev = LandingThreatSeverity.Safe;
+
+            for (int i = 0; i < visible.Count; i++)
+            {
+                var item = visible[i];
+                if (item.Summary.Severity > worstSev)
+                {
+                    worstSev = item.Summary.Severity;
+                    legendAccent = item.Accent;
+                }
+
+                string badgeText = FormatCompactTileBadge(item.Tag, item.Summary);
+                var badge = PrepareLandingCard(badgeText, badgeFont, item.Accent, isSafe: true, maxBadgeW, maxBadgeH, out _);
+                if (badge.HasContent)
+                {
+                    float offset = 14f + badge.Width * 0.5f;
+                    float prefX = (item.TilePt.X + offset + badge.Width * 0.5f <= viewW - 6f)
+                        ? (item.TilePt.X + offset)
+                        : (item.TilePt.X - offset);
+                    var chosen = FindNonOverlappingPillCenter(
+                        new Point2(prefX, item.TilePt.Y - 4f),
+                        badge.Width,
+                        badge.Height,
+                        gapPx: 4f,
+                        viewW,
+                        viewH,
+                        out _);
+                    PlacePill(badge, chosen);
+                    DrawCardLeader(item.TilePt, chosen, badge.Width, badge.Height, item.Accent);
+                }
+                else
+                {
+                    _usedPills--;
+                    HidePooledPill(badge);
+                }
+
+                if (i > 0) legendSb.Append('\n');
+                string detail = LandingThreatPredictor.FormatCardText(item.Summary, maxDisplayEntries: 0);
+                if (detail.IndexOf('\n') < 0)
+                {
+                    legendSb.Append('[').Append(item.Tag).Append("] ").Append(detail);
+                }
+                else
+                {
+                    legendSb.Append('[').Append(item.Tag).Append("] 落点 #").Append(item.Summary.CandidateLandId).Append('\n').Append(detail);
+                }
+            }
+
+            float legendMaxW = Math.Min(480f, viewW - 12f);
+            float legendMaxH = Math.Max(40f, viewH - 12f);
+            var legendCard = PrepareLandingCard(legendSb.ToString(), Math.Max(10, cardFont - 1), legendAccent, isSafe: false, legendMaxW, legendMaxH, out _);
+            if (!legendCard.HasContent)
+            {
+                _usedPills--;
+                HidePooledPill(legendCard);
+                return;
+            }
+
+            float dockX = Math.Max(6f + legendCard.Width * 0.5f, viewW - 8f - legendCard.Width * 0.5f);
+            float dockY = Math.Min(viewH - 8f - legendCard.Height * 0.5f, Math.Max(6f + legendCard.Height * 0.5f, 80f + legendCard.Height * 0.5f));
+            var legendPos = FindNonOverlappingPillCenter(
+                new Point2(dockX, dockY),
+                legendCard.Width,
+                legendCard.Height,
+                gapPx: 6f,
+                viewW,
+                viewH,
+                out _);
+            PlacePill(legendCard, legendPos);
+        }
+
+        private static string FormatCompactTileBadge(int tag, LandingTileThreatSummary summary)
+        {
+            if (summary == null || summary.IsSafe)
+                return "[" + tag + "] 安全";
+            if (summary.HasAnyPositiveSupport)
+                return "[" + tag + "] " + LandingThreatPredictor.FormatProbabilityPercent2(
+                    summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.IsAnyAttackExactCertain);
+            if (summary.HasConditionalTeammateKoRisk)
+                return "[" + tag + "] *条件风险";
+            return "[" + tag + "] 待确认";
+        }
+
+        private PooledPill PrepareLandingCard(
+            string text,
+            int fontSize,
+            Color accentColor,
+            bool isSafe,
+            float maxCardW,
+            float maxCardH,
+            out bool heightClipped)
+        {
+            var pill = AcquirePill();
+            text = text ?? string.Empty;
+            heightClipped = pill.LastHeightClipped;
+
+            bool contentChanged = !pill.HasContent ||
+                !pill.LastMultilineCard ||
+                pill.LastCompact != isSafe ||
+                pill.LastFontSize != fontSize ||
+                Math.Abs(pill.LastMaxWidth - maxCardW) >= 1f ||
+                Math.Abs(pill.LastMaxHeight - maxCardH) >= 1f ||
+                !string.Equals(pill.LastText, text, StringComparison.Ordinal) ||
+                !ColorsEqual(pill.LastColor, accentColor);
+
+            if (contentChanged)
+            {
+                float padX = isSafe ? 8f : 10f;
+                float padY = isSafe ? 3f : 6f;
+                bool measureOk = false;
+                float w = 0f;
+                float h = 0f;
+                float tw = 0f;
+                float th = 0f;
+                heightClipped = false;
+                string renderedText = text;
+
+                try
+                {
+                    if (pill.Root.container != null) pill.Root.container.clipRect = null;
+                    int minFont = Math.Min(9, fontSize);
+                    for (int effFont = fontSize; effFont >= minFont; effFont--)
+                    {
+                        pill.Text.textFormat = new TextFormat
+                        {
+                            size = effFont,
+                            bold = true,
+                            color = accentColor,
+                            align = isSafe ? AlignType.Center : AlignType.Left,
+                            lineSpacing = 3,
+                            outline = 1.5f,
+                            outlineColor = new Color(0f, 0f, 0f, 0.95f)
+                        };
+                        pill.Text.autoSize = AutoSizeType.Both;
+                        pill.Text.singleLine = isSafe && renderedText.IndexOf('\n') < 0;
+                        pill.Text.text = renderedText;
+
+                        tw = pill.Text.width;
+                        th = pill.Text.height;
+                        if (!PopupPagination.IsValidMeasuredWidth(tw) || !PopupPagination.IsValidMeasuredWidth(th))
+                        {
+                            measureOk = false;
+                            break;
+                        }
+                        measureOk = true;
+                        float wantW = (float)Math.Ceiling(Math.Max(32f, tw + padX * 2f));
+                        float wantH = (float)Math.Ceiling(Math.Max(20f, th + padY * 2f));
+
+                        if (wantW <= maxCardW && wantH <= maxCardH)
+                        {
+                            w = wantW;
+                            h = wantH;
+                            heightClipped = false;
+                            break;
+                        }
+
+                        if (effFont == minFont)
+                        {
+                            // At minimum font size, shorten ONLY monster names so trailing distance & percentage
+                            // (e.g. "追击 3 格后攻击，概率：80.00%") are NEVER clipped off the right edge (D1-H8).
+                            if (wantW > maxCardW && !isSafe)
+                            {
+                                float availTextW = Math.Max(24f, maxCardW - padX * 2f);
+                                int budgetUnits = Math.Max(14, (int)Math.Floor(availTextW / Math.Max(4.2f, effFont * 0.56f)));
+                                string fitted = LandingCardTextFormatter.FitCardTextPreservingPercentages(renderedText, budgetUnits);
+                                if (!string.Equals(fitted, renderedText, StringComparison.Ordinal))
+                                {
+                                    renderedText = fitted;
+                                    pill.Text.text = renderedText;
+                                    float ftw = pill.Text.width;
+                                    float fth = pill.Text.height;
+                                    if (PopupPagination.IsValidMeasuredWidth(ftw) && PopupPagination.IsValidMeasuredWidth(fth))
+                                    {
+                                        tw = ftw;
+                                        th = fth;
+                                        wantW = (float)Math.Ceiling(Math.Max(32f, tw + padX * 2f));
+                                        wantH = (float)Math.Ceiling(Math.Max(20f, th + padY * 2f));
+                                    }
+                                }
+                            }
+
+                            // Guarantee a final non-zero measured layout on the last iteration (D1-H8).
+                            w = Math.Min(wantW, maxCardW);
+                            h = Math.Min(wantH, maxCardH);
+                            heightClipped = wantH > maxCardH;
+                            if (wantW > maxCardW || wantH > maxCardH)
+                            {
+                                if (pill.Root.container != null) pill.Root.container.clipRect = new Rect(0f, 0f, w, h);
+                            }
+                            break;
+                        }
+                    }
+                }
+                catch
+                {
+                    measureOk = false;
+                    try { pill.Text.text = string.Empty; } catch { }
+                }
+
+                if (measureOk && w > 0f && h > 0f)
+                {
+                    pill.Root.SetSize(w, h);
+                    pill.Bg.SetSize(w, h);
+                    float r = Math.Min(6f, Math.Min(w, h) * 0.5f);
+                    var borderCol = new Color(accentColor.r, accentColor.g, accentColor.b, 0.75f);
+                    pill.Bg.shape.DrawRoundRect(1.5f, borderCol, LandingCardBg, r, r, r, r);
+                    float tx = isSafe ? (float)Math.Round((w - tw) * 0.5f) : padX;
+                    float ty = (float)Math.Round(Math.Max(padY, (h - th) * 0.5f));
+                    pill.Text.SetXY(tx, ty);
+                }
+                else
+                {
+                    measureOk = false;
+                    heightClipped = false;
+                    try { pill.Text.text = string.Empty; } catch { }
+                    try { pill.Root.visible = false; } catch { }
+                    w = 0f;
+                    h = 0f;
+                }
+
+                pill.Width = w;
+                pill.Height = h;
+                pill.LastText = text;
+                pill.LastFontSize = fontSize;
+                pill.LastColor = accentColor;
+                pill.LastCompact = isSafe;
+                pill.LastMultilineCard = true;
+                pill.LastMaxWidth = maxCardW;
+                pill.LastMaxHeight = maxCardH;
+                pill.LastHeightClipped = heightClipped;
+                pill.HasContent = measureOk;
+            }
+
+            return pill;
         }
 
         private void RenderVirtualGhosts(
@@ -970,6 +1374,7 @@ namespace MonsterPathPredictor.Runtime
             text = text ?? string.Empty;
 
             bool contentChanged = !pill.HasContent ||
+                pill.LastMultilineCard ||
                 pill.LastFontSize != fontSize ||
                 pill.LastCompact != compact ||
                 Math.Abs(pill.LastMaxWidth - maxPillWidth) >= 1f ||
@@ -1134,6 +1539,7 @@ namespace MonsterPathPredictor.Runtime
                 pill.LastFontSize = fontSize;
                 pill.LastColor = textColor;
                 pill.LastCompact = compact;
+                pill.LastMultilineCard = false;
                 pill.LastMaxWidth = maxPillWidth;
                 pill.LastMaxHeight = maxPillHeight;
                 // Only cache as final when text measurement succeeded so transient font errors retry next frame.

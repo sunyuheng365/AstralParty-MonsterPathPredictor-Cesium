@@ -33,6 +33,12 @@ namespace MonsterPathPredictor.Core
     public readonly struct LiveBuffSummary
     {
         public bool HasConfirmedData { get; }
+        /// <summary>
+        /// True only when the underlying buff ledger holds a complete buff inventory snapshot
+        /// (op 0 full replace or live snapshot baseline), false when only incremental ops (op 1/2/3)
+        /// have been observed without a full baseline.
+        /// </summary>
+        public bool HasCompleteInventory { get; }
         public bool HasProblemStudent { get; }
         public bool HasMandarinDuck { get; }
         public bool IsTrueCulprit { get; }
@@ -41,7 +47,15 @@ namespace MonsterPathPredictor.Core
         public int CrimeBuffProgress { get; }
         public bool HasTaunt { get; }
         public int TauntSourceSkillId { get; }
+        public bool HasFixed4Buff { get; }
+        public bool HasFixed3Buff { get; }
+        public bool HasImmovable1031Buff { get; }
+        public bool HasImmovable1032Buff { get; }
+        public bool HasUnlock1032Buff { get; }
 
+        /// <summary>
+        /// Preserved 9-argument constructor for binary compatibility with precompiled consumers.
+        /// </summary>
         public LiveBuffSummary(
             bool hasConfirmedData,
             bool hasProblemStudent,
@@ -52,8 +66,44 @@ namespace MonsterPathPredictor.Core
             int crimeBuffProgress,
             bool hasTaunt,
             int tauntSourceSkillId)
+            : this(
+                hasConfirmedData,
+                hasProblemStudent,
+                hasMandarinDuck,
+                isTrueCulprit,
+                hasUnchallengeableStealth,
+                hasWardenReveal,
+                crimeBuffProgress,
+                hasTaunt,
+                tauntSourceSkillId,
+                hasFixed4Buff: false,
+                hasFixed3Buff: false,
+                hasImmovable1031Buff: false,
+                hasImmovable1032Buff: false,
+                hasUnlock1032Buff: false,
+                hasCompleteInventory: hasConfirmedData)
+        {
+        }
+
+        public LiveBuffSummary(
+            bool hasConfirmedData,
+            bool hasProblemStudent,
+            bool hasMandarinDuck,
+            bool isTrueCulprit,
+            bool hasUnchallengeableStealth,
+            bool hasWardenReveal,
+            int crimeBuffProgress,
+            bool hasTaunt,
+            int tauntSourceSkillId,
+            bool hasFixed4Buff,
+            bool hasFixed3Buff = false,
+            bool hasImmovable1031Buff = false,
+            bool hasImmovable1032Buff = false,
+            bool hasUnlock1032Buff = false,
+            bool hasCompleteInventory = false)
         {
             HasConfirmedData = hasConfirmedData;
+            HasCompleteInventory = hasConfirmedData && hasCompleteInventory;
             HasProblemStudent = hasProblemStudent;
             HasMandarinDuck = hasMandarinDuck;
             IsTrueCulprit = isTrueCulprit;
@@ -62,6 +112,11 @@ namespace MonsterPathPredictor.Core
             CrimeBuffProgress = crimeBuffProgress;
             HasTaunt = hasTaunt;
             TauntSourceSkillId = tauntSourceSkillId;
+            HasFixed4Buff = hasFixed4Buff;
+            HasFixed3Buff = hasFixed3Buff;
+            HasImmovable1031Buff = hasImmovable1031Buff;
+            HasImmovable1032Buff = hasImmovable1032Buff;
+            HasUnlock1032Buff = hasUnlock1032Buff;
         }
     }
 
@@ -345,6 +400,11 @@ namespace MonsterPathPredictor.Core
             int crimeProg = 0;
             bool taunt = false;
             int tauntSkill = 0;
+            bool fixed4 = false;
+            bool fixed3 = false;
+            bool imm1031 = false;
+            bool imm1032 = false;
+            bool unlock1032 = false;
 
             foreach (var kv in _byUniqueId)
             {
@@ -366,10 +426,29 @@ namespace MonsterPathPredictor.Core
                         taunt = true;
                         if (b.SourceSkillId > 0) tauntSkill = b.SourceSkillId;
                         break;
+                    case MonsterDiceModel.BuffIdFixed4_1040:
+                        fixed4 = true;
+                        break;
+                    case MonsterDiceModel.BuffIdFixed3_1014A:
+                    case MonsterDiceModel.BuffIdFixed3_1014B:
+                    case MonsterDiceModel.BuffIdFixed3_1014C:
+                    case MonsterDiceModel.BuffIdFixed3_1008:
+                        fixed3 = true;
+                        break;
+                    case MonsterDiceModel.BuffIdImmovable_1031:
+                        imm1031 = true;
+                        break;
+                    case MonsterDiceModel.BuffIdImmovable_1032:
+                        imm1032 = true;
+                        break;
+                    case MonsterDiceModel.BuffIdUnlock_1032:
+                        unlock1032 = true;
+                        break;
                 }
             }
             if (wardenRev) _wardenRevealedLatched = true;
-            return new LiveBuffSummary(true, ps, md, tc, stealth, wardenRev, crimeProg, taunt, tauntSkill);
+            return new LiveBuffSummary(true, ps, md, tc, stealth, wardenRev, crimeProg, taunt, tauntSkill,
+                fixed4, fixed3, imm1031, imm1032, unlock1032, hasCompleteInventory: _hasCompleteInventory);
         }
     }
 

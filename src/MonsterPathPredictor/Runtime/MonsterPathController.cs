@@ -31,7 +31,10 @@ namespace MonsterPathPredictor.Runtime
         private readonly VirtualPlayerSandbox _virtualSandbox = new VirtualPlayerSandbox();
         private readonly StylePendingPatch _pendingStylePatch = new StylePendingPatch();
         private readonly PlanSignatureCache _planCache = new PlanSignatureCache();
+        private readonly LandingThreatCache _landingThreatCache = new LandingThreatCache();
         private readonly List<VirtualPlayerGhost> _ghostBuf = new List<VirtualPlayerGhost>(4);
+        private readonly List<int> _landingCandidateBuf = new List<int>(8);
+        private long _landingThreatSemanticRevision = 1;
 
         private PredictorSettings _settings = new PredictorSettings();
         private BoardGraph _board;
@@ -245,8 +248,16 @@ namespace MonsterPathPredictor.Runtime
 
         private void MarkPlanInputsChanged(bool forceReplan = false)
         {
-            if (forceReplan) _planCache.InvalidateForceReplan();
-            else _planCache.MarkInputsMaybeChanged();
+            _landingThreatSemanticRevision++;
+            if (forceReplan)
+            {
+                _planCache.InvalidateForceReplan();
+                _landingThreatCache.Clear();
+            }
+            else
+            {
+                _planCache.MarkInputsMaybeChanged();
+            }
             _cachedEffectivePlayers = null;
             _popupDataRevision++;
         }
@@ -1171,7 +1182,7 @@ namespace MonsterPathPredictor.Runtime
                     _popup.Refresh(_monsters, _players, _board, _virtualSandbox, _tracker.LocalPlayerId, _selectedMonsterId, _settings, _tracker.MatchGeneration, _popupDataRevision, _selectedMonsterSpawnSeq);
                 }
 
-                RenderActiveOverlay(camera, nowSec);
+                RenderActiveOverlay(camera, battle, nowSec);
             }
             catch (Exception ex)
             {
@@ -1292,7 +1303,7 @@ namespace MonsterPathPredictor.Runtime
                     _popup.Refresh(_monsters, _players, _board, _virtualSandbox, _tracker.LocalPlayerId, _selectedMonsterId, _settings, _tracker.MatchGeneration, _popupDataRevision, _selectedMonsterSpawnSeq);
                 }
 
-                RenderActiveOverlay(camera, nowSec);
+                RenderActiveOverlay(camera, battle, nowSec);
 
                 if (willClosePopup)
                 {
@@ -1326,15 +1337,42 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
-        private void RenderActiveOverlay(Camera camera, double nowSec)
+        private IReadOnlyList<LandingTileThreatSummary> ComputeActiveLandingThreats(BattleLogic battle)
+        {
+            if (!_settings.ShowLandingThreatHints || _board == null || battle == null || _tracker.LocalPlayerId == 0)
+            {
+                _landingThreatCache.Clear();
+                return null;
+            }
+            if (!LandingChoiceReader.TryReadSelectableLandingTiles(_board, battle, _tracker.LocalPlayerId, _landingCandidateBuf))
+            {
+                _landingThreatCache.Clear();
+                return null;
+            }
+            bool incomplete = _tracker.LatestThreatRosterIncomplete || _lastSnapshotInvalid || _awaitingPostLayoutUnitSync;
+            return _landingThreatCache.GetOrComputeWithRevision(
+                _board,
+                _tracker.LatestLogicalThreatMonsters,
+                _players,
+                _tracker.LocalPlayerId,
+                _landingCandidateBuf,
+                _virtualSandbox.LayoutGeneration,
+                _landingThreatSemanticRevision,
+                LandingThreatPredictor.DefaultMaxDisplayEntries,
+                incomplete);
+        }
+
+        private void RenderActiveOverlay(Camera camera, BattleLogic battle, double nowSec)
         {
             _virtualSandbox.BuildGhostsInto(_players, _board, _tracker.LocalPlayerId, _ghostBuf);
+            var landingThreats = ComputeActiveLandingThreats(battle);
+            bool hasPassiveOverlay = _ghostBuf.Count > 0 || (landingThreats != null && landingThreats.Count > 0);
 
             if (_selectedMonsterId == 0)
             {
                 _planCache.Clear();
-                if (_ghostBuf.Count > 0)
-                    _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
+                if (hasPassiveOverlay)
+                    _renderer.Render(camera, _board, null, null, _settings, _ghostBuf, landingThreats);
                 else
                     _renderer.HideAll();
                 return;
@@ -1345,8 +1383,8 @@ namespace MonsterPathPredictor.Runtime
             {
                 // Original incarnation closed and the same MonsterId respawned between frames -> clear stale lock!
                 ClearSelectionAndOverlay();
-                if (_ghostBuf.Count > 0)
-                    _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
+                if (hasPassiveOverlay)
+                    _renderer.Render(camera, _board, null, null, _settings, _ghostBuf, landingThreats);
                 return;
             }
             if (selected == null)
@@ -1355,8 +1393,8 @@ namespace MonsterPathPredictor.Runtime
                 if (lifecycle == MonsterLifecycleVerdict.ConfirmedDead)
                 {
                     ClearSelectionAndOverlay();
-                    if (_ghostBuf.Count > 0)
-                        _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
+                    if (hasPassiveOverlay)
+                        _renderer.Render(camera, _board, null, null, _settings, _ghostBuf, landingThreats);
                     return;
                 }
 
@@ -1364,8 +1402,8 @@ namespace MonsterPathPredictor.Runtime
                 // (alive unrendered, hidden/quarantined, Warden revival, identity conflict, pending replacement,
                 // or indeterminate partial-roster gap): let confirmed death, authoritative retirement, or an
                 // incarnation change clear the lock rather than an arbitrary timeout!
-                if (_ghostBuf.Count > 0)
-                    _renderer.Render(camera, _board, null, null, _settings, _ghostBuf);
+                if (hasPassiveOverlay)
+                    _renderer.Render(camera, _board, null, null, _settings, _ghostBuf, landingThreats);
                 else
                     _renderer.HideAll();
                 return;
@@ -1408,7 +1446,7 @@ namespace MonsterPathPredictor.Runtime
                 selected.VisualBounds = SpriteBoundsReader.Capture(selected.CharacterRef, selected.FeetWorldPos, camera);
             }
 
-            _renderer.Render(camera, _board, selected, activePlan, _settings, _ghostBuf);
+            _renderer.Render(camera, _board, selected, activePlan, _settings, _ghostBuf, landingThreats);
         }
 
         private LiveMonsterInfo FindMonster(long monsterId)
@@ -1529,6 +1567,9 @@ namespace MonsterPathPredictor.Runtime
             _activeBattleSceneHandle = -1;
             _monsters.Clear();
             _players.Clear();
+            _landingCandidateBuf.Clear();
+            _landingThreatCache.Clear();
+            _landingThreatSemanticRevision++;
             _cachedEffectivePlayers = null;
             _lastSnapshotInvalid = false;
             _nextBoardScanSec = 0.0;
@@ -1557,6 +1598,9 @@ namespace MonsterPathPredictor.Runtime
             _sessionStarted = false;
             _monsters.Clear();
             _players.Clear();
+            _landingCandidateBuf.Clear();
+            _landingThreatCache.Clear();
+            _landingThreatSemanticRevision++;
             _cachedEffectivePlayers = null;
             _lastSnapshotInvalid = false;
             _nextBoardScanSec = 0.0;

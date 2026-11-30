@@ -341,6 +341,14 @@ namespace MonsterPathPredictor.Runtime
                         }
                         break;
                     }
+                    case PopupPagination.StyleRowKind.LandingThreatToggle:
+                    {
+                        bool desired = !settings.ShowLandingThreatHints;
+                        int ltFont = (contentW < 96f || item.Height < 14f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, item.Height - 2f))) : 11;
+                        string ltLabel = contentW < 96f ? "威胁" : (contentW < 160f ? "落点威胁" : "落点受击概率提示");
+                        AddToggleChip(ltLabel, settings.ShowLandingThreatHints, 0f, y, contentW, item.Height, ltFont, () => StyleMutationRequested?.Invoke(s => s.ShowLandingThreatHints = desired));
+                        break;
+                    }
                     case PopupPagination.StyleRowKind.ColorHeader:
                     {
                         bool showSwatch = contentW >= 68f;

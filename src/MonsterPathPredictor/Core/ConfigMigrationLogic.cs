@@ -13,7 +13,7 @@ namespace MonsterPathPredictor.Core
         {
             "configVersion", "enabled", "previewSteps", "dashLength", "gapLength", "dashSpeed",
             "lineWidth", "heightOffset", "fontSize", "clickRadius", "clearOnEmptyClick",
-            "showReasonTag", "showStepNumbers", "showDeterministicPercent", "simulateCombatOnFork",
+            "showReasonTag", "showStepNumbers", "showDeterministicPercent", "showLandingThreatHints", "simulateCombatOnFork",
             "postCombatMode", "allowNonAggressiveMonsters", "pickerHotkey", "closePickerOnSelect",
             "clearHotkey", "excludedPlayerBuffIds"
         };
@@ -453,6 +453,7 @@ namespace MonsterPathPredictor.Core
             if (before.ShowReasonTag != after.ShowReasonTag) _values["showReasonTag"] = after.ShowReasonTag;
             if (before.ShowStepNumbers != after.ShowStepNumbers) _values["showStepNumbers"] = after.ShowStepNumbers;
             if (before.ShowDeterministicPercent != after.ShowDeterministicPercent) _values["showDeterministicPercent"] = after.ShowDeterministicPercent;
+            if (before.ShowLandingThreatHints != after.ShowLandingThreatHints) _values["showLandingThreatHints"] = after.ShowLandingThreatHints;
             if (before.PostCombatMode != after.PostCombatMode) _values["postCombatMode"] = PredictorSettings.FormatPostCombatMode(after.PostCombatMode);
             if (!string.Equals(before.DeterministicColorHex, after.DeterministicColorHex, StringComparison.Ordinal)) _values["deterministicColor"] = after.DeterministicColorHex;
             if (!string.Equals(before.MajorBranchColorHex, after.MajorBranchColorHex, StringComparison.Ordinal)) _values["majorBranchColor"] = after.MajorBranchColorHex;
@@ -463,7 +464,7 @@ namespace MonsterPathPredictor.Core
         }
 
         /// <summary>
-        /// Records the exact 16 route-style keys reset by <see cref="PredictorSettings.ResetStyleToDefaults"/>
+        /// Records the exact 17 route-style keys reset by <see cref="PredictorSettings.ResetStyleToDefaults"/>
         /// (deliberately excluding <c>previewSteps</c> so a failed style reset never overwrites an external depth edit).
         /// </summary>
         public void RecordAllStyleKeys(PredictorSettings settings)
@@ -479,6 +480,7 @@ namespace MonsterPathPredictor.Core
             _values["showReasonTag"] = settings.ShowReasonTag;
             _values["showStepNumbers"] = settings.ShowStepNumbers;
             _values["showDeterministicPercent"] = settings.ShowDeterministicPercent;
+            _values["showLandingThreatHints"] = settings.ShowLandingThreatHints;
             _values["postCombatMode"] = PredictorSettings.FormatPostCombatMode(settings.PostCombatMode);
             _values["deterministicColor"] = settings.DeterministicColorHex;
             _values["majorBranchColor"] = settings.MajorBranchColorHex;
@@ -505,6 +507,7 @@ namespace MonsterPathPredictor.Core
                     case "showReasonTag": target.ShowReasonTag = (bool)kv.Value; break;
                     case "showStepNumbers": target.ShowStepNumbers = (bool)kv.Value; break;
                     case "showDeterministicPercent": target.ShowDeterministicPercent = (bool)kv.Value; break;
+                    case "showLandingThreatHints": target.ShowLandingThreatHints = (bool)kv.Value; break;
                     case "postCombatMode": target.PostCombatMode = PredictorSettings.ParsePostCombatMode((string)kv.Value); break;
                     case "deterministicColor": target.DeterministicColorHex = (string)kv.Value; break;
                     case "majorBranchColor": target.MajorBranchColorHex = (string)kv.Value; break;
@@ -932,6 +935,7 @@ namespace MonsterPathPredictor.Core
                 ShowReasonTag = store.GetBool("showReasonTag", true),
                 ShowStepNumbers = store.GetBool("showStepNumbers", true),
                 ShowDeterministicPercent = store.GetBool("showDeterministicPercent", false),
+                ShowLandingThreatHints = store.GetBool("showLandingThreatHints", true),
                 SimulateCombatOnFork = store.GetBool("simulateCombatOnFork", true),
                 PostCombatMode = PredictorSettings.ParsePostCombatMode(store.GetString("postCombatMode", "continue")),
                 AllowNonAggressiveMonsters = store.GetBool("allowNonAggressiveMonsters", true),

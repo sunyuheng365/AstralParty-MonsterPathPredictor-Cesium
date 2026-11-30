@@ -480,6 +480,9 @@ namespace MonsterPathPredictor.Runtime
             public int CrimeNum;
             public bool HasNotSelect;
             public bool NotSelect;
+            public bool HasAddMove;
+            public int CurrAddMove;
+            public int CurrDecMove;
             public bool HasBuff;
             public int BuffOp;
             public List<LiveBuffEntry> BuffEntries;
@@ -694,10 +697,18 @@ namespace MonsterPathPredictor.Runtime
         private readonly Dictionary<long, int> _eventGoldByUnit = new Dictionary<long, int>();
         private readonly Dictionary<long, int> _eventCrimeByUnit = new Dictionary<long, int>();
         private readonly Dictionary<long, bool> _eventNotSelectByUnit = new Dictionary<long, bool>();
+        private readonly Dictionary<long, (int Add, int Minus)> _eventAddMoveByUnit = new Dictionary<long, (int, int)>();
+        private readonly Dictionary<long, (bool HasAdd, int Add, bool HasMinus, int Minus)> _cachedLiveAddMoveByUnit =
+            new Dictionary<long, (bool, int, bool, int)>();
+        private readonly List<MonsterState> _latestLogicalThreatMonsters = new List<MonsterState>(16);
+        private bool _latestThreatRosterIncomplete;
+        public IReadOnlyList<MonsterState> LatestLogicalThreatMonsters => _latestLogicalThreatMonsters;
+        public bool LatestThreatRosterIncomplete => _latestThreatRosterIncomplete;
         private readonly Dictionary<long, long> _eventHpOrderSeqByUnit = new Dictionary<long, long>();
         private readonly Dictionary<long, long> _eventGoldOrderSeqByUnit = new Dictionary<long, long>();
         private readonly Dictionary<long, long> _eventCrimeOrderSeqByUnit = new Dictionary<long, long>();
         private readonly Dictionary<long, long> _eventNotSelectOrderSeqByUnit = new Dictionary<long, long>();
+        private readonly Dictionary<long, long> _eventAddMoveOrderSeqByUnit = new Dictionary<long, long>();
         private readonly HashSet<long> _pendingEventGoldUnits = new HashSet<long>();
         private readonly HashSet<long> _pendingEventCrimeUnits = new HashSet<long>();
         private readonly HashSet<long> _pendingEventNotSelectUnits = new HashSet<long>();
@@ -1137,10 +1148,15 @@ namespace MonsterPathPredictor.Runtime
             _eventGoldByUnit.Clear();
             _eventCrimeByUnit.Clear();
             _eventNotSelectByUnit.Clear();
+            _eventAddMoveByUnit.Clear();
+            _cachedLiveAddMoveByUnit.Clear();
+            _latestLogicalThreatMonsters.Clear();
+            _latestThreatRosterIncomplete = false;
             _eventHpOrderSeqByUnit.Clear();
             _eventGoldOrderSeqByUnit.Clear();
             _eventCrimeOrderSeqByUnit.Clear();
             _eventNotSelectOrderSeqByUnit.Clear();
+            _eventAddMoveOrderSeqByUnit.Clear();
             _pendingEventGoldUnits.Clear();
             _pendingEventCrimeUnits.Clear();
             _pendingEventNotSelectUnits.Clear();

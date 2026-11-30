@@ -140,6 +140,18 @@ namespace MonsterPathPredictor.Core
         public SkillMoveKind SkillMoveKind { get; set; } = SkillMoveKind.None;
         public int SkillMovePushDirectionLandId { get; set; } = -1;
         public int SkillMovePushFromLandId { get; set; } = -1;
+
+        /// <summary>Additive movement-step bonus from speed buffs (BattleProperty.ExtraAddMovePoint / 1040 AddMove).</summary>
+        public int ExtraAddMovePoint { get; set; }
+        /// <summary>Subtractive movement-step penalty from slow debuffs (BattleProperty.ExtraMinusMovePoint / 1040 AddMove).</summary>
+        public int ExtraMinusMovePoint { get; set; }
+        /// <summary>Verified dice/step rule for this monster's movement roll.</summary>
+        public MonsterDiceMode DiceMode { get; set; } = MonsterDiceMode.StandardUniform1To10;
+        /// <summary>
+        /// Explicit combat-initiation capability independent of broad MonsterType and movement capability.
+        /// False for verified passive/pass-through monsters (e.g. 1014 指挥平台, 1040 糖果皮纳塔, 1070 大盗).
+        /// </summary>
+        public bool InitiatesMovementCombat { get; set; } = true;
     }
 
     public sealed class TrackedPlayer
@@ -289,7 +301,72 @@ namespace MonsterPathPredictor.Core
         public double Probability { get; set; }
         public string TargetLabel { get; set; } = string.Empty;
         public bool IsSteal { get; set; }
+        public List<long> TargetPlayerIds { get; } = new List<long>();
         public Dictionary<int, double> StepProbabilities { get; } = new Dictionary<int, double>();
+    }
+
+    /// <summary>
+    /// Immutable first-contact arrival record for a single `(distanceSteps, targetPlayerId)` hit
+    /// produced by <see cref="MonsterPathEngine.ComputeFirstContactForLanding"/>.
+    /// </summary>
+    public readonly struct FirstContactOutcome
+    {
+        public int DistanceSteps { get; }
+        public double PathProbability { get; }
+        public double LogPathProbability { get; }
+        public bool IsCertain { get; }
+        /// <summary>
+        /// True when another living combat-eligible player with a lower seat slot shares the target tile.
+        /// Empirically verified on 1,200 replays (899/899 = 100.00%): monsters fight ALL stacked defenders
+        /// sequentially in ascending seat-slot order unless killed by an earlier defender's counterattack.
+        /// </summary>
+        public bool HasEarlierStackedDefender { get; }
+
+        public bool HasPositiveSupport => PathProbability > 0.0 || !double.IsNegativeInfinity(LogPathProbability);
+
+        public FirstContactOutcome(
+            int distanceSteps,
+            double pathProbability,
+            double logPathProbability,
+            bool isCertain,
+            bool hasEarlierStackedDefender)
+        {
+            DistanceSteps = distanceSteps;
+            PathProbability = pathProbability;
+            LogPathProbability = logPathProbability;
+            IsCertain = isCertain;
+            HasEarlierStackedDefender = hasEarlierStackedDefender;
+        }
+    }
+
+    /// <summary>
+    /// Lightweight first-contact evaluation returned by <see cref="MonsterPathEngine.ComputeFirstContactForLanding"/>.
+    /// Avoids constructing or sorting overlay edges, forks, endpoints, and tile steps.
+    /// </summary>
+    public sealed class FirstContactEvaluation
+    {
+        public static readonly FirstContactEvaluation Empty = new FirstContactEvaluation(
+            Array.Empty<FirstContactOutcome>(),
+            Array.Empty<long>(),
+            allPathsHitTarget: false,
+            hasUnresolvedHorizon: false);
+
+        public IReadOnlyList<FirstContactOutcome> TargetHits { get; }
+        public IReadOnlyList<long> BlockingTeammateIds { get; }
+        public bool AllPathsHitTarget { get; }
+        public bool HasUnresolvedHorizon { get; }
+
+        public FirstContactEvaluation(
+            IReadOnlyList<FirstContactOutcome> targetHits,
+            IReadOnlyList<long> blockingTeammateIds,
+            bool allPathsHitTarget,
+            bool hasUnresolvedHorizon)
+        {
+            TargetHits = targetHits ?? Array.Empty<FirstContactOutcome>();
+            BlockingTeammateIds = blockingTeammateIds ?? Array.Empty<long>();
+            AllPathsHitTarget = allPathsHitTarget;
+            HasUnresolvedHorizon = hasUnresolvedHorizon;
+        }
     }
 
     public sealed class PredictedEndpoint

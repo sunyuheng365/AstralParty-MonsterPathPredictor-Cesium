@@ -479,6 +479,84 @@ namespace MonsterPathPredictor.Tests
             Assert.True(finalW18 <= 18.01f);
             Assert.NotEqual("怪物移动路径很长标签", fitText18);
         }
+
+        [Fact]
+        public void Production_AddMove_EventExtraction_LiveFirstCatchUp_AndIncarnationReset()
+        {
+            var tracker = new MonsterStateTracker();
+
+            // 1. Verify TryExtractLiveAttrEvent preserves signed AddMove modifiers (D1-M3)
+            var eff = new HeroAttrEffect
+            {
+                PlayerId = 901,
+                AddMove = new HeroAddMoveChangeS2C
+                {
+                    PlayerId = 901,
+                    CurrAddMove = -3,
+                    CurrDecMove = 2
+                }
+            };
+            var tryBuild = typeof(MonsterStateTracker).GetMethod("TryExtractLiveAttrEvent", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.NotNull(tryBuild);
+            object[] buildArgs = { eff, 1L, 2L, 1, null };
+            bool built = (bool)tryBuild.Invoke(null, buildArgs);
+            Assert.True(built);
+            object rec = buildArgs[4];
+            Assert.True((bool)rec.GetType().GetField("HasAddMove").GetValue(rec));
+            Assert.Equal(-3, (int)rec.GetType().GetField("CurrAddMove").GetValue(rec));
+            Assert.Equal(2, (int)rec.GetType().GetField("CurrDecMove").GetValue(rec));
+
+            // 2. Verify partially readable live BattleProperty never zeroes a cached component (D1-M4)
+            var prop = (global::Core.Unit.BattleProperty)RuntimeHelpers.GetUninitializedObject(typeof(global::Core.Unit.BattleProperty));
+            var addRx = new Tools.ReadOnlyReactiveProperty<int>(3);
+            var decRx = new Tools.ReadOnlyReactiveProperty<int>(4);
+            SetField(prop, "ExtraAddMovePoint", addRx);
+            SetField(prop, "ExtraMinusMovePoint", decRx);
+            var rp = (GameLogic.RoomPlayer)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.RoomPlayer));
+            rp.Property = prop;
+            var pd = (GameLogic.BattlePlayerData)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.BattlePlayerData));
+            pd.player = rp;
+
+            var readMethod = typeof(MonsterStateTracker).GetMethod("ReadExtraMovePointsLiveFirst", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(readMethod);
+
+            object[] argsFull = { pd, 901L, 0, 0 };
+            readMethod.Invoke(tracker, argsFull);
+            Assert.Equal(3, (int)argsFull[2]);
+            Assert.Equal(4, (int)argsFull[3]);
+
+            // ExtraMinusMovePoint temporarily unreadable (null): retains cached 4 instead of returning (3, 0)!
+            SetField(prop, "ExtraMinusMovePoint", null);
+            object[] argsPartial = { pd, 901L, 0, 0 };
+            readMethod.Invoke(tracker, argsPartial);
+            Assert.Equal(3, (int)argsPartial[2]);
+            Assert.Equal(4, (int)argsPartial[3]);
+
+            // 3. Verify ABA-immune protocol authority (0 -> +3 -> 0 while live still shows 0, then delayed +3 arrives, D1-M4)
+            SetField(prop, "ExtraMinusMovePoint", decRx);
+            addRx.SetValue(0);
+            decRx.SetValue(0);
+            var evMap = GetField<Dictionary<long, (int Add, int Minus)>>(tracker, "_eventAddMoveByUnit");
+            evMap[901] = (0, 0);
+
+            object[] argsAba1 = { pd, 901L, 0, 0 };
+            readMethod.Invoke(tracker, argsAba1);
+            Assert.Equal(0, (int)argsAba1[2]);
+            Assert.Equal(0, (int)argsAba1[3]);
+
+            addRx.SetValue(3);
+            decRx.SetValue(0);
+            object[] argsAba2 = { pd, 901L, 0, 0 };
+            readMethod.Invoke(tracker, argsAba2);
+            Assert.Equal(0, (int)argsAba2[2]);
+            Assert.Equal(0, (int)argsAba2[3]);
+
+            // 4. Incarnation retirement clears BOTH event and cached live AddMove state cleanly
+            Invoke(tracker, "ClearUnitIncarnationState", 901L, false, -1L);
+            Assert.False(evMap.ContainsKey(901));
+            var cachedMap = GetField<Dictionary<long, (bool HasAdd, int Add, bool HasMinus, int Minus)>>(tracker, "_cachedLiveAddMoveByUnit");
+            Assert.False(cachedMap.ContainsKey(901));
+        }
     }
 }
 #endif

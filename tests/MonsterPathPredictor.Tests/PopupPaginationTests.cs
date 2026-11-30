@@ -54,6 +54,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Contains(PopupPagination.StyleRowKind.FontSize, reached);
             Assert.Contains(PopupPagination.StyleRowKind.HeightOffset, reached);
             Assert.Contains(PopupPagination.StyleRowKind.Toggles, reached);
+            Assert.Contains(PopupPagination.StyleRowKind.LandingThreatToggle, reached);
             Assert.Contains(PopupPagination.StyleRowKind.ColorHeader, reached);
             Assert.Contains(PopupPagination.StyleRowKind.ColorRolesRow1, reached);
             Assert.Contains(PopupPagination.StyleRowKind.ColorRolesRow2, reached);

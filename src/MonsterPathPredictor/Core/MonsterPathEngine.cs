@@ -242,6 +242,7 @@ namespace MonsterPathPredictor.Core
                 return plan;
             }
 
+            var presentLivingPlayers = FilterPresentLivingPlayers(board, players);
             var trackablePlayers = FilterTrackablePlayers(board, players);
             var activePlayers = FilterEffectivePlayers(monster, trackablePlayers);
             var shortestPathCache = new Dictionary<int, ShortestPathField>();
@@ -254,10 +255,11 @@ namespace MonsterPathPredictor.Core
             }
             else
             {
-                combatPlayersByLand = BuildPlayersByLand(activePlayers, combatEligibleOnly: true);
+                var combatEligiblePlayers = FilterEffectivePlayers(monster, presentLivingPlayers);
+                combatPlayersByLand = BuildPlayersByLand(combatEligiblePlayers, combatEligibleOnly: true);
                 if (monster.IsNormalAggressive && monster.IsTaunted && monster.TauntTargetPlayerId != 0 && monster.RequiresCrimeTarget)
                 {
-                    AddTauntTargetToCombatMapIfEligible(combatPlayersByLand, trackablePlayers, monster.TauntTargetPlayerId);
+                    AddTauntTargetToCombatMapIfEligible(combatPlayersByLand, presentLivingPlayers, monster.TauntTargetPlayerId);
                 }
                 stealPlayersByLand = EmptyPlayersByLand;
             }
@@ -1667,6 +1669,11 @@ namespace MonsterPathPredictor.Core
                     TargetLabel = string.Join("/", seats),
                     IsSteal = isSteal
                 };
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    long pid = targets[i].PlayerId;
+                    if (!c.TargetPlayerIds.Contains(pid)) c.TargetPlayerIds.Add(pid);
+                }
                 c.StepProbabilities[stepIndex] = Math.Min(1.0, probability);
                 combatMap[landId] = c;
             }
@@ -1676,6 +1683,11 @@ namespace MonsterPathPredictor.Core
                 c.StepProbabilities.TryGetValue(stepIndex, out double prevStepProb);
                 c.StepProbabilities[stepIndex] = Math.Min(1.0, prevStepProb + probability);
                 if (stepIndex < c.StepIndex) c.StepIndex = stepIndex;
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    long pid = targets[i].PlayerId;
+                    if (!c.TargetPlayerIds.Contains(pid)) c.TargetPlayerIds.Add(pid);
+                }
             }
         }
 
@@ -1949,6 +1961,20 @@ namespace MonsterPathPredictor.Core
         private static readonly Dictionary<int, List<TrackedPlayer>> EmptyPlayersByLand =
             new Dictionary<int, List<TrackedPlayer>>();
 
+        private static List<TrackedPlayer> FilterPresentLivingPlayers(BoardGraph board, IReadOnlyList<TrackedPlayer> players)
+        {
+            var result = new List<TrackedPlayer>();
+            if (players == null) return result;
+            for (int i = 0; i < players.Count; i++)
+            {
+                var p = players[i];
+                if (p == null || !p.IsAlive || p.IsConfirmedAbsent || p.IsPresenceQuarantined) continue;
+                if (!board.Contains(p.LandId)) continue;
+                result.Add(p);
+            }
+            return result;
+        }
+
         private static List<TrackedPlayer> FilterTrackablePlayers(BoardGraph board, IReadOnlyList<TrackedPlayer> players)
         {
             var result = new List<TrackedPlayer>();
@@ -2096,6 +2122,347 @@ namespace MonsterPathPredictor.Core
                 b = t;
             }
             return a == 0 ? 1 : a;
+        }
+
+        /// <summary>
+        /// Lightweight first-contact evaluator for post-dice landing threat analysis.
+        /// Shares all first-step, skill-displacement, taunt, crime, and boss-routing rules with <see cref="Plan"/>
+        /// while avoiding overlay edge/fork/tile-step construction, preserving log-space positive support and
+        /// exact certainty, and supporting arbitrary 64-bit step horizons without an artificial 60-step cap.
+        /// </summary>
+        public static FirstContactEvaluation ComputeFirstContactForLanding(
+            BoardGraph board,
+            MonsterState monster,
+            IReadOnlyList<TrackedPlayer> players,
+            long targetPlayerId,
+            int targetLandId,
+            long maxSteps,
+            bool collectBlockingTeammates = true)
+        {
+            if (board == null || monster == null || players == null || targetPlayerId == 0 || maxSteps <= 0L)
+                return FirstContactEvaluation.Empty;
+            if (!board.Contains(monster.CurrentLandId) || !board.Contains(targetLandId))
+                return FirstContactEvaluation.Empty;
+            if (!monster.IsNormalAggressive || monster.IsThief || !monster.InitiatesMovementCombat)
+                return FirstContactEvaluation.Empty;
+            if (monster.HasLaunchedFightThisTurn || monster.JustFoughtOnCurrentFork)
+                return FirstContactEvaluation.Empty;
+
+            var presentLivingPlayers = FilterPresentLivingPlayers(board, players);
+            var trackablePlayers = FilterTrackablePlayers(board, players);
+            var activePlayers = FilterEffectivePlayers(monster, trackablePlayers);
+            var combatEligiblePlayers = FilterEffectivePlayers(monster, presentLivingPlayers);
+            var combatPlayersByLand = BuildPlayersByLand(combatEligiblePlayers, combatEligibleOnly: true);
+            if (monster.IsTaunted && monster.TauntTargetPlayerId != 0 && monster.RequiresCrimeTarget)
+            {
+                AddTauntTargetToCombatMapIfEligible(combatPlayersByLand, presentLivingPlayers, monster.TauntTargetPlayerId);
+            }
+            if (combatPlayersByLand.Count == 0)
+                return FirstContactEvaluation.Empty;
+
+            TrackedPlayer targetPlayer = null;
+            bool hasEarlierStackedDefender = false;
+            if (combatPlayersByLand.TryGetValue(targetLandId, out var targetTileList))
+            {
+                for (int i = 0; i < targetTileList.Count; i++)
+                {
+                    if (targetTileList[i].PlayerId == targetPlayerId)
+                    {
+                        targetPlayer = targetTileList[i];
+                        break;
+                    }
+                }
+                if (targetPlayer != null)
+                {
+                    for (int i = 0; i < targetTileList.Count; i++)
+                    {
+                        var other = targetTileList[i];
+                        if (other.PlayerId == targetPlayerId) continue;
+                        if (other.Slot < targetPlayer.Slot ||
+                            (other.Slot == targetPlayer.Slot && other.PlayerId < targetPlayer.PlayerId))
+                        {
+                            hasEarlierStackedDefender = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (targetPlayer == null && !collectBlockingTeammates)
+                return FirstContactEvaluation.Empty;
+
+            var shortestPathCache = new Dictionary<int, ShortestPathField>();
+            var targetDistField = board.ComputeShortestPathsTo(targetLandId);
+            shortestPathCache[targetLandId] = targetDistField;
+
+            long turnBossTargetId = ResolveTurnBossTargetId(board, monster, activePlayers, shortestPathCache, out bool freshMarkedAtTurnStart);
+            bool initialBossTargetCleared = monster.BossTargetClearedThisTurn;
+            var stopOptions = new PlanOptions
+            {
+                MaxSteps = 60,
+                MinBranchProbability = 0.0,
+                SimulateCombatOnFork = true,
+                PostCombatMode = PostCombatMode.StopAtFirstCombat
+            };
+
+            long capLong = Math.Max(256L, Math.Min(4096L, (long)board.Count * 8L + 64L));
+            int workStepCap = (int)Math.Min(maxSteps, capLong);
+
+            var targetHitsByStep = new Dictionary<int, (double Prob, double LogProb)>();
+            HashSet<long> blockingTeammates = null;
+            bool anyNonTargetOutcome = false;
+            var currentLayer = new Dictionary<(int LandId, int FromLandId), (double Prob, double LogProb)>
+            {
+                [(monster.CurrentLandId, monster.FromLandId)] = (1.0, 0.0)
+            };
+            List<(int LandId, int FromLandId)> remainingAtCap = null;
+
+            for (int step = 0; step <= workStepCap && currentLayer.Count > 0; step++)
+            {
+                var nextLayer = step < workStepCap
+                    ? new Dictionary<(int LandId, int FromLandId), (double Prob, double LogProb)>()
+                    : null;
+
+                foreach (var entry in currentLayer)
+                {
+                    var st = entry.Key;
+                    double arrivalProb = entry.Value.Prob;
+                    double arrivalLogProb = entry.Value.LogProb;
+                    if (double.IsNegativeInfinity(arrivalLogProb)) continue;
+
+                    if (step > 0 && combatPlayersByLand.TryGetValue(st.LandId, out var targetsHere))
+                    {
+                        bool hitTarget = st.LandId == targetLandId && targetPlayer != null;
+                        if (hitTarget)
+                        {
+                            if (targetHitsByStep.TryGetValue(step, out var prevHit))
+                            {
+                                targetHitsByStep[step] = (
+                                    Math.Min(1.0, prevHit.Prob + arrivalProb),
+                                    BoardGraph.LogAddExp(prevHit.LogProb, arrivalLogProb));
+                            }
+                            else
+                            {
+                                targetHitsByStep[step] = (Math.Min(1.0, arrivalProb), arrivalLogProb);
+                            }
+                        }
+                        else
+                        {
+                            anyNonTargetOutcome = true;
+                            if (collectBlockingTeammates)
+                            {
+                                if (blockingTeammates == null) blockingTeammates = new HashSet<long>();
+                                for (int ti = 0; ti < targetsHere.Count; ti++)
+                                {
+                                    long pid = targetsHere[ti].PlayerId;
+                                    if (pid != targetPlayerId) blockingTeammates.Add(pid);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    long remainingSteps = maxSteps - step;
+                    if (remainingSteps <= 0L)
+                    {
+                        anyNonTargetOutcome = true;
+                        continue;
+                    }
+
+                    if (!collectBlockingTeammates)
+                    {
+                        int dTarget = targetDistField.GetDistance(st.LandId);
+                        if (dTarget == int.MaxValue || (long)dTarget > remainingSteps)
+                        {
+                            anyNonTargetOutcome = true;
+                            continue;
+                        }
+                    }
+
+                    if (step == workStepCap)
+                    {
+                        if (remainingAtCap == null) remainingAtCap = new List<(int, int)>();
+                        remainingAtCap.Add(st);
+                        continue;
+                    }
+
+                    StepOutcome outcome = step == 0
+                        ? DecideFirstStep(board, monster, players, trackablePlayers, activePlayers, turnBossTargetId, freshMarkedAtTurnStart, initialBossTargetCleared, shortestPathCache, PostCombatMode.StopAtFirstCombat)
+                        : DecideMidWalkStep(
+                            board,
+                            monster,
+                            st.LandId,
+                            st.FromLandId,
+                            players,
+                            trackablePlayers,
+                            activePlayers,
+                            combatHappenedOnThisTile: false,
+                            isAfterCombat: false,
+                            clearedMarkLandId: -1,
+                            turnBossTargetId,
+                            initialBossTargetCleared,
+                            shortestPathCache,
+                            stopOptions);
+
+                    if (outcome.Transitions == null || outcome.Transitions.Count == 0)
+                    {
+                        anyNonTargetOutcome = true;
+                        continue;
+                    }
+
+                    for (int i = 0; i < outcome.Transitions.Count; i++)
+                    {
+                        var tr = outcome.Transitions[i];
+                        double branchLogProb = arrivalLogProb + tr.LogProb;
+                        if (double.IsNegativeInfinity(branchLogProb)) continue;
+                        double branchProb = arrivalProb * tr.Prob;
+                        var nextKey = (tr.NextLandId, st.LandId);
+                        if (nextLayer.TryGetValue(nextKey, out var existing))
+                        {
+                            nextLayer[nextKey] = (
+                                existing.Prob + branchProb,
+                                BoardGraph.LogAddExp(existing.LogProb, branchLogProb));
+                        }
+                        else
+                        {
+                            nextLayer[nextKey] = (branchProb, branchLogProb);
+                        }
+                    }
+                }
+
+                currentLayer = nextLayer ?? new Dictionary<(int, int), (double, double)>();
+            }
+
+            bool hasUnresolvedHorizon = false;
+            if (remainingAtCap != null && remainingAtCap.Count > 0 && targetPlayer != null)
+            {
+                long remainingBudget = maxSteps - workStepCap;
+                hasUnresolvedHorizon = CanReachTargetFromActiveWalkStates(
+                    board,
+                    monster,
+                    players,
+                    trackablePlayers,
+                    activePlayers,
+                    combatPlayersByLand,
+                    targetLandId,
+                    remainingBudget,
+                    remainingAtCap,
+                    turnBossTargetId,
+                    initialBossTargetCleared,
+                    shortestPathCache,
+                    stopOptions);
+                if (!hasUnresolvedHorizon)
+                {
+                    anyNonTargetOutcome = true;
+                }
+            }
+            else if (remainingAtCap != null && remainingAtCap.Count > 0)
+            {
+                anyNonTargetOutcome = true;
+            }
+
+            bool allPathsHitTarget = targetHitsByStep.Count > 0 && !anyNonTargetOutcome && !hasUnresolvedHorizon;
+            FirstContactOutcome[] hits;
+            if (targetHitsByStep.Count == 0)
+            {
+                hits = Array.Empty<FirstContactOutcome>();
+            }
+            else
+            {
+                var orderedSteps = new List<int>(targetHitsByStep.Keys);
+                orderedSteps.Sort();
+                hits = new FirstContactOutcome[orderedSteps.Count];
+                bool soleCertainStep = allPathsHitTarget && orderedSteps.Count == 1;
+                for (int i = 0; i < orderedSteps.Count; i++)
+                {
+                    int s = orderedSteps[i];
+                    var val = targetHitsByStep[s];
+                    double prob = soleCertainStep ? 1.0 : Math.Max(0.0, Math.Min(1.0, val.Prob));
+                    double logProb = soleCertainStep ? 0.0 : val.LogProb;
+                    hits[i] = new FirstContactOutcome(s, prob, logProb, soleCertainStep, hasEarlierStackedDefender);
+                }
+            }
+
+            long[] blockerArray;
+            if (blockingTeammates == null || blockingTeammates.Count == 0)
+            {
+                blockerArray = Array.Empty<long>();
+            }
+            else
+            {
+                blockerArray = new long[blockingTeammates.Count];
+                blockingTeammates.CopyTo(blockerArray);
+                Array.Sort(blockerArray);
+            }
+
+            return new FirstContactEvaluation(hits, blockerArray, allPathsHitTarget, hasUnresolvedHorizon);
+        }
+
+        private static bool CanReachTargetFromActiveWalkStates(
+            BoardGraph board,
+            MonsterState monster,
+            IReadOnlyList<TrackedPlayer> players,
+            List<TrackedPlayer> trackablePlayers,
+            List<TrackedPlayer> activePlayers,
+            Dictionary<int, List<TrackedPlayer>> combatPlayersByLand,
+            int targetLandId,
+            long remainingBudget,
+            List<(int LandId, int FromLandId)> startStates,
+            long turnBossTargetId,
+            bool bossTargetCleared,
+            Dictionary<int, ShortestPathField> shortestPathCache,
+            PlanOptions stopOptions)
+        {
+            if (remainingBudget <= 0L || startStates == null || startStates.Count == 0) return false;
+            var targetField = shortestPathCache[targetLandId];
+            var visited = new HashSet<(int LandId, int FromLandId)>();
+            var queue = new Queue<(int LandId, int FromLandId, int Depth)>();
+            for (int i = 0; i < startStates.Count; i++)
+            {
+                var s = startStates[i];
+                int d = targetField.GetDistance(s.LandId);
+                if (d == int.MaxValue || (long)d > remainingBudget) continue;
+                if (visited.Add(s)) queue.Enqueue((s.LandId, s.FromLandId, 0));
+            }
+
+            const int MaxClosureStates = 8192;
+            while (queue.Count > 0 && visited.Count <= MaxClosureStates)
+            {
+                var cur = queue.Dequeue();
+                if ((long)cur.Depth >= remainingBudget) continue;
+
+                var outcome = DecideMidWalkStep(
+                    board,
+                    monster,
+                    cur.LandId,
+                    cur.FromLandId,
+                    players,
+                    trackablePlayers,
+                    activePlayers,
+                    combatHappenedOnThisTile: false,
+                    isAfterCombat: false,
+                    clearedMarkLandId: -1,
+                    turnBossTargetId,
+                    bossTargetCleared,
+                    shortestPathCache,
+                    stopOptions);
+                if (outcome.Transitions == null) continue;
+
+                for (int i = 0; i < outcome.Transitions.Count; i++)
+                {
+                    var tr = outcome.Transitions[i];
+                    if (double.IsNegativeInfinity(tr.LogProb)) continue;
+                    int nextLand = tr.NextLandId;
+                    if (nextLand == targetLandId) return true;
+                    if (combatPlayersByLand.ContainsKey(nextLand)) continue; // absorbed before target
+                    int nextDepth = cur.Depth + 1;
+                    int d = targetField.GetDistance(nextLand);
+                    if (d == int.MaxValue || (long)nextDepth + d > remainingBudget) continue;
+                    var nk = (nextLand, cur.LandId);
+                    if (visited.Add(nk)) queue.Enqueue((nextLand, cur.LandId, nextDepth));
+                }
+            }
+            return visited.Count > MaxClosureStates;
         }
 
         private static bool TryMulChecked(long a, long b, out long prod)

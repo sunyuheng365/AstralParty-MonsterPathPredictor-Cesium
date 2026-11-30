@@ -367,6 +367,7 @@ namespace MonsterPathPredictor.Core
             FontSize,
             HeightOffset,
             Toggles,
+            LandingThreatToggle,
             ColorHeader,
             ColorRolesRow1,
             ColorRolesRow2,
@@ -428,6 +429,7 @@ namespace MonsterPathPredictor.Core
             {
                 items.Add(new StyleRowItem(StyleRowKind.Toggles, rowH, start, Math.Min(toggleCols, 4 - start)));
             }
+            items.Add(new StyleRowItem(StyleRowKind.LandingThreatToggle, rowH));
 
             items.Add(new StyleRowItem(StyleRowKind.ColorHeader, headerH));
 

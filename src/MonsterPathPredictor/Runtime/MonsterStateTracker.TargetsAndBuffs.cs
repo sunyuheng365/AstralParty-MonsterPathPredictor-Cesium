@@ -337,7 +337,9 @@ namespace MonsterPathPredictor.Runtime
                     LandId = landId,
                     IsAlive = !dead,
                     IsTargetable = !effectiveNotSelect && !quarantined && !confirmedAbsent,
-                    CanBeAttacked = !hasUnchallengeableStealth && !quarantined && !confirmedAbsent,
+                    // User-configured excludedPlayerBuffIds only excludes pursuit (IsTargetable),
+                    // whereas genuine raw NotSelect and unchallengeable stealth exclude combat contact (D1-H3).
+                    CanBeAttacked = !rawNotSelect && !hasUnchallengeableStealth && !quarantined && !confirmedAbsent,
                     Gold = gold,
                     CrimeNum = crimeNum,
                     HasProblemStudentMark = hasProblemStudent,
@@ -484,6 +486,67 @@ namespace MonsterPathPredictor.Runtime
                 catch { }
             }
             return null;
+        }
+
+        private static void TryReadLiveExtraMoveProperties(
+            BattlePlayerData pd,
+            out bool hasAdd,
+            out int addMove,
+            out bool hasMinus,
+            out int minusMove)
+        {
+            hasAdd = false;
+            addMove = 0;
+            hasMinus = false;
+            minusMove = 0;
+            if (pd == null) return;
+            try
+            {
+                var prop = pd.Property;
+                if (prop == null) return;
+                if (prop.ExtraAddMovePoint != null)
+                {
+                    addMove = prop.ExtraAddMovePoint.Value;
+                    hasAdd = true;
+                }
+                if (prop.ExtraMinusMovePoint != null)
+                {
+                    minusMove = prop.ExtraMinusMovePoint.Value;
+                    hasMinus = true;
+                }
+            }
+            catch { }
+        }
+
+        private void ReadExtraMovePointsLiveFirst(BattlePlayerData pd, long unitId, out int addMove, out int minusMove)
+        {
+            // Once an ordered protocol 1040 AddMove update is observed for this unit incarnation, keep the
+            // newest protocol pair authoritative until reconnect / full snapshot reset / unit retirement.
+            // This prevents ABA lag where 0 -> +3 -> 0 clears a pending flag on the pre-update 0 and then
+            // reads the delayed live +3 (D1-M4).
+            if (_eventAddMoveByUnit.TryGetValue(unitId, out var protocolPair))
+            {
+                addMove = protocolPair.Add;
+                minusMove = protocolPair.Minus;
+                return;
+            }
+
+            TryReadLiveExtraMoveProperties(pd, out bool hasLiveAdd, out int liveAdd, out bool hasLiveMinus, out int liveMinus);
+            _cachedLiveAddMoveByUnit.TryGetValue(unitId, out var cached);
+
+            // Track component validity independently so a partially readable pair never zeroes a cached component (D1-M4).
+            bool finalHasAdd = hasLiveAdd || cached.HasAdd;
+            int finalAdd = hasLiveAdd ? liveAdd : (cached.HasAdd ? cached.Add : 0);
+            bool finalHasMinus = hasLiveMinus || cached.HasMinus;
+            int finalMinus = hasLiveMinus ? liveMinus : (cached.HasMinus ? cached.Minus : 0);
+
+            if (hasLiveAdd || hasLiveMinus)
+            {
+                _cachedLiveAddMoveByUnit[unitId] = (finalHasAdd, finalAdd, finalHasMinus, finalMinus);
+            }
+
+            addMove = finalAdd;
+            minusMove = finalMinus;
         }
 
         private static bool _bossTargetPropResolved;

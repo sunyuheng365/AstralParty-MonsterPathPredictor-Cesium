@@ -1496,6 +1496,15 @@ namespace MonsterPathPredictor.Runtime
                 rec.NotSelect = eff.NotSelect.NotSelect;
                 any = true;
             }
+            if (eff.AddMove != null)
+            {
+                rec.HasAddMove = true;
+                // Preserve signed modifiers without per-component clamping (D1-M3).
+                rec.CurrAddMove = eff.AddMove.CurrAddMove;
+                rec.CurrDecMove = eff.AddMove.CurrDecMove;
+                if (eff.AddMove.PlayerId > 0) rec.UnitId = eff.AddMove.PlayerId;
+                any = true;
+            }
             if (eff.Buff != null)
             {
                 rec.HasBuff = true;

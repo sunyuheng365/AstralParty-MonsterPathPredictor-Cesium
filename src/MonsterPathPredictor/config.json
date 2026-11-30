@@ -13,6 +13,7 @@
   "showReasonTag": true,
   "showStepNumbers": true,
   "showDeterministicPercent": false,
+  "showLandingThreatHints": true,
   "simulateCombatOnFork": true,
   "postCombatMode": "continue",
   "allowNonAggressiveMonsters": true,
@@ -78,6 +79,10 @@
     "showDeterministicPercent": {
       "zh-Hans": "岔路口只有唯一确定方向时是否也显示 100%（多分支时始终显示百分比）",
       "en": "Also show 100% at deterministic forks (multi-branch forks always show percentages)"
+    },
+    "showLandingThreatHints": {
+      "zh-Hans": "己方掷完骰子选择落点时，在每个可选落点旁自动显示会被怪物追击攻击的概率提示",
+      "en": "Automatically display per-tile monster attack probability hints next to each selectable landing tile after rolling dice"
     },
     "simulateCombatOnFork": {
       "zh-Hans": "路径经过站有存活玩家的岔路口时，离开该岔路口按战后续走（红蓝箭头）推演",

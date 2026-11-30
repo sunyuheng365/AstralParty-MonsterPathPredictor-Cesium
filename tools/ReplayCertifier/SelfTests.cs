@@ -3224,52 +3224,49 @@ namespace MonsterPathPredictor.ReplayCertifier
                 var sum87 = new CertificationSummary { ReplaysAttempted = 1, ReplaysVerified = 1 };
                 var thr87 = new GateThresholds();
 
-                // 87a (R10-M8): Existing JSON + MD -> hook deletes committed JSON and locks MD -> rollback MUST keep JSON deleted!
+                // 87a (R10-M8): Existing JSON -> hook deletes committed JSON and blocks MD with a directory -> rollback MUST keep JSON deleted!
                 string dir87a = Path.Combine(tmpRoot87, "a");
                 Directory.CreateDirectory(dir87a);
                 string json87a = Path.Combine(dir87a, "report.json");
                 string md87a = Path.Combine(dir87a, "report.md");
                 File.WriteAllText(json87a, "{\"old\":1}");
-                File.WriteAllText(md87a, "# old md");
-                using (var mdLock87a = new FileStream(md87a, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                ReportWriter.TestHookAfterFirstReportCommit = firstPath =>
                 {
-                    ReportWriter.TestHookAfterFirstReportCommit = firstPath => { File.Delete(firstPath); };
-                    bool threw87a = false;
-                    try { ReportWriter.PrintAndExport(sum87, cat49a, 0.1, thr87, json87a, md87a); }
-                    catch { threw87a = true; }
-                    finally { ReportWriter.TestHookAfterFirstReportCommit = null; }
-                    if (!threw87a || File.Exists(json87a))
-                    {
-                        Console.Error.WriteLine($"SELF-TEST FAILED (Test 87a): R10-M8 rollback recreated externally deleted JSON (threw={threw87a}, exists={File.Exists(json87a)}).");
-                        return 1;
-                    }
+                    File.Delete(firstPath);
+                    Directory.CreateDirectory(md87a); // Portable cross-OS failure for MD commit!
+                };
+                bool threw87a = false;
+                try { ReportWriter.PrintAndExport(sum87, cat49a, 0.1, thr87, json87a, md87a); }
+                catch { threw87a = true; }
+                finally { ReportWriter.TestHookAfterFirstReportCommit = null; }
+                if (!threw87a || File.Exists(json87a))
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 87a): R10-M8 rollback recreated externally deleted JSON (threw={threw87a}, exists={File.Exists(json87a)}).");
+                    return 1;
                 }
 
-                // 87b (R10-L2): New JSON + locked MD -> hook rewrites JSON with identical text + UTF-8 BOM -> rollback MUST preserve it!
+                // 87b (R10-L2): New JSON -> hook rewrites JSON with identical text + UTF-8 BOM and blocks MD with a directory -> rollback MUST preserve it!
                 string dir87b = Path.Combine(tmpRoot87, "b");
                 Directory.CreateDirectory(dir87b);
                 string json87b = Path.Combine(dir87b, "report.json");
                 string md87b = Path.Combine(dir87b, "report.md");
-                File.WriteAllText(md87b, "# locked md");
                 byte[] bomWritten87b = null;
-                using (var mdLock87b = new FileStream(md87b, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                ReportWriter.TestHookAfterFirstReportCommit = firstPath =>
                 {
-                    ReportWriter.TestHookAfterFirstReportCommit = firstPath =>
-                    {
-                        string text = File.ReadAllText(firstPath, new System.Text.UTF8Encoding(false));
-                        bomWritten87b = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true).GetPreamble()
-                            .Concat(new System.Text.UTF8Encoding(false).GetBytes(text)).ToArray();
-                        File.WriteAllBytes(firstPath, bomWritten87b);
-                    };
-                    bool threw87b = false;
-                    try { ReportWriter.PrintAndExport(sum87, cat49a, 0.1, thr87, json87b, md87b); }
-                    catch { threw87b = true; }
-                    finally { ReportWriter.TestHookAfterFirstReportCommit = null; }
-                    if (!threw87b || !File.Exists(json87b) || !File.ReadAllBytes(json87b).SequenceEqual(bomWritten87b))
-                    {
-                        Console.Error.WriteLine($"SELF-TEST FAILED (Test 87b): R10-L2 rollback deleted BOM-edited JSON (threw={threw87b}, exists={File.Exists(json87b)}).");
-                        return 1;
-                    }
+                    string text = File.ReadAllText(firstPath, new System.Text.UTF8Encoding(false));
+                    bomWritten87b = new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: true).GetPreamble()
+                        .Concat(new System.Text.UTF8Encoding(false).GetBytes(text)).ToArray();
+                    File.WriteAllBytes(firstPath, bomWritten87b);
+                    Directory.CreateDirectory(md87b); // Portable cross-OS failure for MD commit!
+                };
+                bool threw87b = false;
+                try { ReportWriter.PrintAndExport(sum87, cat49a, 0.1, thr87, json87b, md87b); }
+                catch { threw87b = true; }
+                finally { ReportWriter.TestHookAfterFirstReportCommit = null; }
+                if (!threw87b || !File.Exists(json87b) || !File.ReadAllBytes(json87b).SequenceEqual(bomWritten87b))
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 87b): R10-L2 rollback deleted BOM-edited JSON (threw={threw87b}, exists={File.Exists(json87b)}).");
+                    return 1;
                 }
 
                 // 87c (R10-M9): Snapshot exact mid-commit state (json + .bak + .pair.tx + old md) right after target 0 commits
@@ -3365,7 +3362,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                         return 1;
                     }
                     // Retarget alias from rootA -> rootB while rootA still exists!
-                    Directory.Delete(link88);
+                    if (OperatingSystem.IsWindows()) Directory.Delete(link88);
+                    else File.Delete(link88);
                     if (OperatingSystem.IsWindows())
                     {
                         using var p2 = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
@@ -3399,7 +3397,12 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
             finally
             {
-                try { if (Directory.Exists(link88)) Directory.Delete(link88); } catch { }
+                try
+                {
+                    if (OperatingSystem.IsWindows()) { if (Directory.Exists(link88)) Directory.Delete(link88); }
+                    else { if (File.Exists(link88) || Directory.Exists(link88)) File.Delete(link88); }
+                }
+                catch { }
                 try { if (Directory.Exists(tmpRoot88)) Directory.Delete(tmpRoot88, true); } catch { }
             }
 

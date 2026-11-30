@@ -24,6 +24,7 @@ namespace MonsterPathPredictor.Runtime
             int snapshotMapIndex = -1)
         {
             _rosterSnapshotGeneration++;
+            _presenceOverflowRequiresSnapshot = false;
             if (resetSeq > _lastFullSnapshotResetSeq) _lastFullSnapshotResetSeq = resetSeq;
             if (snapshotMapIndex >= 0)
             {
@@ -547,6 +548,31 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
 
+            // Keep immutable combat capture snapshot's active actor & round fresh on main thread between 120ms syncs.
+            var existingCtx = Volatile.Read(ref _combatCaptureContext);
+            int curLayout = Volatile.Read(ref _layoutGeneration);
+            long liveActorForCtx = curActorId > 0 ? curActorId : _roundTracker.ActiveActorId;
+            int liveRoundForCtx = curRound >= 0 ? curRound : _roundTracker.LastObservedRound;
+            if (existingCtx.ActiveActorId != liveActorForCtx ||
+                existingCtx.CurrentRound != liveRoundForCtx ||
+                existingCtx.LayoutGeneration != curLayout ||
+                existingCtx.MatchRoomId != _matchRoomId ||
+                existingCtx.MatchStartTime != _matchStartTime)
+            {
+                bool keepMaps = existingCtx.LayoutGeneration == curLayout &&
+                                existingCtx.MatchRoomId == _matchRoomId &&
+                                existingCtx.MatchStartTime == _matchStartTime;
+                Volatile.Write(ref _combatCaptureContext, new CombatCaptureContext(
+                    _matchRoomId,
+                    _matchStartTime,
+                    curLayout,
+                    liveActorForCtx,
+                    liveRoundForCtx,
+                    keepMaps ? existingCtx.UnitLandIds : new Dictionary<long, int>(0),
+                    keepMaps ? existingCtx.UnitBossMarks : new Dictionary<long, IReadOnlyList<LiveBuffEntry>>(0),
+                    keepMaps ? existingCtx.HeroUnitIds : new HashSet<long>()));
+            }
+
             return matchSync;
         }
 
@@ -727,7 +753,6 @@ namespace MonsterPathPredictor.Runtime
             _quarantinedHeroIds.Clear();
             _quarantinedMonsterIds.Clear();
             _retiredZeroHpWardenIds.Clear();
-            _battleRegistry.Reset();
             _unitBuffLedgers.Clear();
             _skillMoveBundles.Clear();
             _eventHpByUnit.Clear();
@@ -754,6 +779,12 @@ namespace MonsterPathPredictor.Runtime
             _lastWalkEventSecByUnit.Clear();
             _freshSpawnedMonsterIds.Clear();
             _hasSeenFreshFullSnapshot = false;
+            _rosterEntriesBuf.Clear();
+            _reconcileBuf.Clear();
+            _snapLogicalMonstersBuf.Clear();
+            _snapNameLookupBuf.Clear();
+            _liveBuffScratchBuf.Clear();
+            Volatile.Write(ref _combatCaptureContext, CombatCaptureContext.Empty);
             _pendingMapLayoutTransition = false;
             _ackedMapIndexTransitionVersion = Volatile.Read(ref _mapIndexTransitionVersion);
             _prevAckedTransitionVersion = _ackedMapIndexTransitionVersion;
@@ -826,6 +857,13 @@ namespace MonsterPathPredictor.Runtime
             // through presence-first drains!
             lock (_eventOrderLock)
             {
+                if (confirmedMatchSwitch)
+                {
+                    // R9-H1: Reject unstamped 1086 / minimap callbacks captured before match handoff.
+                    _matchHandoffEpoch++;
+                }
+                _presenceOverflowRequiresSnapshot = false;
+                _battleRegistry.RetainMatch(newRoomId, newStartTime);
                 for (int i = _activeSkillMoveWatches.Count - 1; i >= 0; i--)
                 {
                     var w = _activeSkillMoveWatches[i];
@@ -967,7 +1005,7 @@ namespace MonsterPathPredictor.Runtime
                         cq.PublishedActorAtEvent = 0;
                         cq.PublishedTurnSequenceAtEvent = 0;
                         cq.PublishedRoundAtEvent = -1;
-                        if (cq.BattleId > 0) _battleRegistry.TryRegisterFirstReceipt(cq.BattleId);
+                        if (cq.BattleId > 0) _battleRegistry.TryRegisterFirstReceipt(cq.MatchRoomId, cq.MatchStartTime, cq.BattleId);
                         if (_combatQueue.Count >= MaxQueuedEvents) _combatQueue.Dequeue();
                         _combatQueue.Enqueue(cq);
                     }

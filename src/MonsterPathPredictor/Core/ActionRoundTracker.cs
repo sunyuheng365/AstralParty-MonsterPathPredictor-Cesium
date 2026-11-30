@@ -298,17 +298,10 @@ namespace MonsterPathPredictor.Core
 
         public TurnBoundaryResult ObserveExplicitRoundChange(int newRound)
         {
-            if (newRound < 0)
+            if (!ReplayBoundaryRules.ShouldAcceptExplicitRoundAdvance(_lastObservedRound, newRound))
             {
-                return new TurnBoundaryResult(false, false, false);
-            }
-            if (_lastObservedRound >= 0 && newRound < _lastObservedRound)
-            {
-                return new TurnBoundaryResult(false, false, false, sampleRejected: true);
-            }
-            if (_lastObservedRound >= 0 && newRound == _lastObservedRound)
-            {
-                return new TurnBoundaryResult(false, false, false);
+                bool rejected = _lastObservedRound >= 0 && newRound >= 0 && newRound < _lastObservedRound;
+                return new TurnBoundaryResult(false, false, false, sampleRejected: rejected);
             }
 
             bool roundChanged = _lastObservedRound >= 0 && newRound > _lastObservedRound;

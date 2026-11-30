@@ -706,6 +706,7 @@ namespace MonsterPathPredictor.Runtime
             _contentHostTab = -1;
             _cachedMonsterRows.Clear();
             _nextMonsterRowsBuf.Clear();
+            _visibleMonstersBuf.Clear();
             _cachedVirtualBanner = null;
             _cachedVirtualBannerSig = string.Empty;
             _monsterPageIndex = 0;

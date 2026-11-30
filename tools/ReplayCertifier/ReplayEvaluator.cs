@@ -20,6 +20,7 @@ namespace MonsterPathPredictor.ReplayCertifier
         private sealed class PendingMoveEffectBundle
         {
             public int Incarnation;
+            public int TurnSeq;
             public Dictionary<int, List<dynamic>> ByTile = new();
         }
 
@@ -30,6 +31,14 @@ namespace MonsterPathPredictor.ReplayCertifier
             public int HeroId;
             public bool IsMonster;
             public int MonsterType; // 1=Thief, 2=Boss, 10=PveBoss, 11=PveMonster, 12=PveElite, 30=PveAlly
+            public int MonsterIndex;
+            public int UniqueNum;
+            public long SpawnPayloadHash;
+            public int SpawnNodeId = -1;
+            public int SpawnBackNodeId = -1;
+            public int SpawnHp;
+            public int SpawnMaxHp;
+            public int[] SpawnFrontNodeIds = Array.Empty<int>();
             public int NodeId;
             public int BackNodeId;
             public int[] FrontNodeIds = Array.Empty<int>();
@@ -138,8 +147,10 @@ namespace MonsterPathPredictor.ReplayCertifier
             int GetActorTile(long actorId)
             {
                 if (actorId == 0) return -1;
-                if (monsters.TryGetValue(actorId, out var m)) return m.NodeId;
-                if (players.TryGetValue(actorId, out var p)) return p.NodeId;
+                if (monsters.TryGetValue(actorId, out var m))
+                    return ReplayBoundaryRules.IsUnitOnCurrentLayout(m.LayoutGeneration, curLayoutGen) ? m.NodeId : -1;
+                if (players.TryGetValue(actorId, out var p))
+                    return ReplayBoundaryRules.IsUnitOnCurrentLayout(p.LayoutGeneration, curLayoutGen) ? p.NodeId : -1;
                 return -1;
             }
 
@@ -461,14 +472,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 else if (cmd == 1015 || cmd == 1117)
                 {
-                    // R8-C1: Consume RoundStartS2C (1015) and GameRoundChangeS2C (1117) just like live
-                    // ActionRoundTracker.ObserveExplicitRoundChange so a stale prior-round actor is invalidated!
+                    // R8-C1 + R9-M1: Share monotonic round-acceptance rule with live ActionRoundTracker
+                    // so older/equal round notifications NEVER invalidate an active actor!
                     dynamic rMsg = decoder.TryDecode(
                         cmd == 1015 ? "party.protocol.RoundStartS2C" : "party.protocol.GameRoundChangeS2C",
                         bytes, fOff, fLen);
                     if (rMsg == null) { decodeFailed = true; break; }
                     int nextRound = (int)rMsg.Round;
-                    if (nextRound >= 0 && nextRound != curRound)
+                    if (ReplayBoundaryRules.ShouldAcceptExplicitRoundAdvance(curRound, nextRound))
                     {
                         curRound = nextRound;
                         curTurnActorValid = false;
@@ -478,7 +489,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 else if (cmd == 1026)
                 {
-                    // R7-C2 + R8-H1: Consume ActionStartNotifyS2C and coalesce the first owned 5022 roll!
+                    // R7-C2 + R8-H1 + R9-H5: Open a new turn, retire prior-turn unreached 1096 bundles immediately,
+                    // and preserve only bundles installed AFTER this 1026 through the coalesced first owned 5022!
                     dynamic act = decoder.TryDecode("party.protocol.ActionStartNotifyS2C", bytes, fOff, fLen);
                     if (act == null) { decodeFailed = true; break; }
                     long actActor = (long)act.PlayerId;
@@ -489,6 +501,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     if (actActor != 0)
                     {
+                        pendingMoveEffects.Clear();
                         turnSeq++;
                         curTurnActor = actActor;
                         curTurnActorValid = true;
@@ -498,7 +511,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         ClearTileScopedTurnFlags();
                         if (monsters.TryGetValue(actActor, out var ma))
                         {
-                            turnStartLandId = ma.LayoutGeneration == curLayoutGen ? ma.NodeId : -1;
+                            turnStartLandId = ReplayBoundaryRules.IsUnitOnCurrentLayout(ma.LayoutGeneration, curLayoutGen) ? ma.NodeId : -1;
                             startedOnFork = turnStartLandId >= 0 && board.IsFork(turnStartLandId);
                             // Do NOT copy stale ma.IsLaunchFight from a previous turn's 1113 snapshot (verified on
                             // real replays 1788704535197898 F3731 & 1795625797815687 F2067: server keeps IsLaunchFight=true
@@ -641,20 +654,41 @@ namespace MonsterPathPredictor.ReplayCertifier
                     {
                         long mid = (long)mr.Monster.Id;
                         bool hadPrev = monsters.TryGetValue(mid, out var prevMonster);
-                        int inc = nextIncarnation++;
-                        UnitSim u = BuildUnit(mr.Monster, true, curLayoutGen, inc);
-                        ValidateUnitPlacement(u, "1018.MonsterRefresh");
-                        u.BossLock.SeedFromFreshSnapshot(u.BossTargetId, ++snapshotGen, turnSeq, ++eventOrderSeq);
-                        u.BossTargetId = u.BossLock.ActiveBossTargetId;
-                        monsters[u.Id] = u;
-                        registeredRoomIds.Add(u.Id);
-                        seenMonsters.Add(u.Id);
-                        spawnedAtTile[u.Id] = u.NodeId;
-                        // R8-H4: Always retire any pending 1096 effects bound to a previous incarnation of this ID!
-                        pendingMoveEffects.Remove(u.Id);
-                        if (curTurnActorValid && u.Id == curTurnActor)
+                        // R9-H6: Classify duplicate 1018 payloads BEFORE allocating a new incarnation or mutating state!
+                        UnitSim candidate = BuildUnit(mr.Monster, true, curLayoutGen, hadPrev && prevMonster != null ? prevMonster.Incarnation : 0);
+                        ValidateUnitPlacement(candidate, "1018.MonsterRefresh");
+                        bool isDuplicateLiveSpawn =
+                            hadPrev &&
+                            prevMonster != null &&
+                            prevMonster.Hp > 0 &&
+                            !prevMonster.IsConfirmedAbsent &&
+                            ReplayBoundaryRules.IsUnitOnCurrentLayout(prevMonster.LayoutGeneration, curLayoutGen) &&
+                            IsDuplicateSpawnPayload(prevMonster, candidate);
+                        if (isDuplicateLiveSpawn)
                         {
-                            bool isTrueReplacement = !hadPrev || prevMonster.Hp <= 0 || prevMonster.IsConfirmedAbsent || prevMonster.HeroId != u.HeroId;
+                            // Confirmed idempotent duplicate delivery: preserve incarnation, BossLock, and pending 1096 effects!
+                            registeredRoomIds.Add(prevMonster.Id);
+                            seenMonsters.Add(prevMonster.Id);
+                            continue;
+                        }
+
+                        candidate.Incarnation = nextIncarnation++;
+                        candidate.BossLock.SeedFromFreshSnapshot(candidate.BossTargetId, ++snapshotGen, turnSeq, ++eventOrderSeq);
+                        candidate.BossTargetId = candidate.BossLock.ActiveBossTargetId;
+                        monsters[candidate.Id] = candidate;
+                        registeredRoomIds.Add(candidate.Id);
+                        seenMonsters.Add(candidate.Id);
+                        spawnedAtTile[candidate.Id] = candidate.NodeId;
+                        // R8-H4: Retire any pending 1096 effects bound to a previous incarnation of this ID!
+                        pendingMoveEffects.Remove(candidate.Id);
+                        if (curTurnActorValid && candidate.Id == curTurnActor)
+                        {
+                            bool isTrueReplacement = ReplayBoundaryRules.IsReplacementSpawn(
+                                hadPrev && prevMonster != null,
+                                prevMonster != null ? prevMonster.Hp : 0,
+                                prevMonster != null && prevMonster.IsConfirmedAbsent,
+                                prevMonster != null ? prevMonster.HeroId : 0,
+                                candidate.HeroId);
                             ClearTileScopedTurnFlags();
                             if (isTrueReplacement)
                             {
@@ -684,13 +718,30 @@ namespace MonsterPathPredictor.ReplayCertifier
                     bool forceDir = false;
                     try { forceDir = (bool)td.ForceDir; } catch { }
 
-                    // R8-H1: Coalesce the first owned 5022 following 1026 ActionStart without wiping
-                    // pre-dice turnStartLandId, boss clear, combat flags, or pending 1096 effects!
+                    // R8-H1 + R9-H5: Coalesce the first owned 5022 following 1026 ActionStart without wiping
+                    // pre-dice turnStartLandId, boss clear, combat flags, or same-turn pending 1096 effects!
                     bool coalesceFirstOwnedRoll = curTurnActorValid && curTurnActor == actorId && actorAwaitingFirstDice;
                     if (coalesceFirstOwnedRoll)
                     {
                         actorAwaitingFirstDice = false;
                         curTurnForceDir = forceDir;
+                        if (pendingMoveEffects.Count > 0)
+                        {
+                            List<long> staleBundleIds = null;
+                            foreach (var kvb in pendingMoveEffects)
+                            {
+                                if (kvb.Value.TurnSeq != turnSeq)
+                                {
+                                    staleBundleIds ??= new List<long>();
+                                    staleBundleIds.Add(kvb.Key);
+                                }
+                            }
+                            if (staleBundleIds != null)
+                            {
+                                for (int sbi = 0; sbi < staleBundleIds.Count; sbi++)
+                                    pendingMoveEffects.Remove(staleBundleIds[sbi]);
+                            }
+                        }
                         if (monsters.TryGetValue(actorId, out var maExisting) &&
                             maExisting.BossLock.LastEvaluatedTurnSequence != turnSeq)
                         {
@@ -804,8 +855,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                         {
                             if (!pendingMoveEffects.TryGetValue(moverId, out var bundle) || bundle.Incarnation != moverUnit.Incarnation)
                             {
-                                bundle = new PendingMoveEffectBundle { Incarnation = moverUnit.Incarnation };
+                                bundle = new PendingMoveEffectBundle { Incarnation = moverUnit.Incarnation, TurnSeq = turnSeq };
                                 pendingMoveEffects[moverId] = bundle;
+                            }
+                            else
+                            {
+                                bundle.TurnSeq = turnSeq;
                             }
                             for (int i = 0; i < newTileEntries.Count; i++)
                             {
@@ -822,9 +877,11 @@ namespace MonsterPathPredictor.ReplayCertifier
                             if (immLeft) ClearTileScopedTurnFlags();
                         }
 
-                        if (moverUnit != null)
+                        // R9-H7: Require current-layout placement before tile-triggered immediate 1096 consumption!
+                        // Keep bundles pending when moverUnit still holds an outgoing-layout NodeId after 1086.
+                        if (moverUnit != null && ReplayBoundaryRules.IsUnitOnCurrentLayout(moverUnit.LayoutGeneration, curLayoutGen))
                         {
-                            while (true)
+                            while (ReplayBoundaryRules.IsUnitOnCurrentLayout(moverUnit.LayoutGeneration, curLayoutGen))
                             {
                                 int beforeNode = moverUnit.NodeId;
                                 bool consumed = ConsumePendingMoveEffects(moverUnit, moverUnit.NodeId, board, pendingMoveEffects, players, monsters, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool chainedLeft);
@@ -876,15 +933,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (b == null) { decodeFailed = true; continue; }
                     if (b.Battle != null)
                     {
-                        // R8-M1: Deduplicate repeated battle phases by BattleId (via shared CombatBattleRegistry),
-                        // capture opponent marks strictly on first receipt, and distinguish attacker (launchedFightTurn)
-                        // from defender (tile-scoped foughtOnTile only, preserving taunt override)!
+                        // R8-M1 + R9-M2: Validate at least one participant BEFORE registering BattleId
+                        // (matching live OnBattleUpdate) so an empty first phase never consumes the BattleId!
+                        long atk = b.Battle.Attacker != null ? (long)b.Battle.Attacker.PlayerId : 0;
+                        long def = b.Battle.Defender != null ? (long)b.Battle.Defender.PlayerId : 0;
                         long battleId = 0;
                         try { battleId = (long)b.Battle.BattleId; } catch { }
-                        if (battleRegistry.TryRegisterFirstReceipt(battleId))
+                        if (ReplayBoundaryRules.HasValidCombatParticipant(atk, def) &&
+                            battleRegistry.TryRegisterFirstReceipt(battleId))
                         {
-                            long atk = b.Battle.Attacker != null ? (long)b.Battle.Attacker.PlayerId : 0;
-                            long def = b.Battle.Defender != null ? (long)b.Battle.Defender.PlayerId : 0;
                             if (curTurnActorValid && (atk == curTurnActor || def == curTurnActor))
                             {
                                 if (atk == curTurnActor) launchedFightTurn = true;

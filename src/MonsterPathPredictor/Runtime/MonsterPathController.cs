@@ -1570,8 +1570,7 @@ namespace MonsterPathPredictor.Runtime
             _awaitingPostLayoutUnitSync = false;
             _planCache.Clear();
             _activeBattleSceneHandle = -1;
-            _tracker.SetEventCollectionEnabled(false);
-            _tracker.Reset();
+            _tracker.DisableCollectionAndReset();
         }
     }
 }

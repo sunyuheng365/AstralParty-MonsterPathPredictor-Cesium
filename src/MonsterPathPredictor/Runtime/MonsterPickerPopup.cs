@@ -287,7 +287,13 @@ namespace MonsterPathPredictor.Runtime
         {
             _isOpen = false;
             _temporarilyHidden = false;
-            CancelStageClicksForActiveTouches();
+            // R9-M8: Clear reference-bearing scratch list unconditionally BEFORE any Unity/FairyGUI call
+            // so even an early teardown or headless test never leaves LiveMonsterInfo.CharacterRef retained!
+            _visibleMonstersBuf.Clear();
+            if (_activePopupTouchIds.Count > 0)
+            {
+                try { CancelStageClicksForActiveTouches(); } catch { }
+            }
             _activePopupTouchIds.Clear();
             _mouseOriginatedTouchIds.Clear();
             _clearPressCapturesByTouchId.Clear();
@@ -473,6 +479,7 @@ namespace MonsterPathPredictor.Runtime
             }
             else if (_activeTab == PickerPopupTab.VirtualMove)
             {
+                _visibleMonstersBuf.Clear();
                 GetOrComputeVirtualTabLayout(
                     players, board, sandbox, stageHeight, contentW,
                     out layout, out virtualRows, out virtualPages, out virtualRowGap, out virtualNeighborCols, out virtualNeighbors);
@@ -482,6 +489,7 @@ namespace MonsterPathPredictor.Runtime
             }
             else
             {
+                _visibleMonstersBuf.Clear();
                 GetOrComputeStyleTabLayout(
                     stageHeight, contentW, _styleSaveFailed,
                     out layout, out styleRows, out stylePages, out styleRowGap);

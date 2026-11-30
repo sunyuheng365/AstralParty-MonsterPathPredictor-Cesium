@@ -291,17 +291,42 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
             int initMaxHp = 0;
             try { initMaxHp = (int)h.MaxHp; } catch { }
+            int initMonsterIndex = 0;
+            int initUniqueNum = 0;
+            if (isMonster)
+            {
+                try { initMonsterIndex = (int)h.MonsterIndex; } catch { }
+                try { initUniqueNum = (int)h.UniqueNum; } catch { }
+            }
+            int initHeroId = (int)h.HeroId;
+            int initNodeId = (int)h.NodeId;
+            int initBackNodeId = (int)h.BackNodeId;
+            int[] initFrontIds = ToIntArray((IEnumerable)h.FrontNodeIds);
+            int initHp = (int)h.Hp;
+            bool initHasHp = initHp > 0 || initMaxHp > 0;
             var u = new UnitSim
             {
                 Id = (long)unitObj.Id,
                 Slot = slot,
-                HeroId = (int)h.HeroId,
+                HeroId = initHeroId,
                 IsMonster = isMonster,
                 MonsterType = isMonster ? Convert.ToInt32(h.MonsterType) : 0,
-                NodeId = (int)h.NodeId,
-                BackNodeId = (int)h.BackNodeId,
-                FrontNodeIds = ToIntArray((IEnumerable)h.FrontNodeIds),
-                Hp = (int)h.Hp,
+                MonsterIndex = initMonsterIndex,
+                UniqueNum = initUniqueNum,
+                SpawnPayloadHash = isMonster
+                    ? ReplayBoundaryRules.ComputeSpawnPayloadHash(
+                        initHeroId, initNodeId, initBackNodeId, initHp, initHasHp, initMaxHp,
+                        initMonsterIndex, initUniqueNum, initFrontIds)
+                    : 0L,
+                SpawnNodeId = initNodeId,
+                SpawnBackNodeId = initBackNodeId,
+                SpawnHp = initHp,
+                SpawnMaxHp = initMaxHp,
+                SpawnFrontNodeIds = initFrontIds,
+                NodeId = initNodeId,
+                BackNodeId = initBackNodeId,
+                FrontNodeIds = initFrontIds,
+                Hp = initHp,
                 MaxHp = initMaxHp,
                 Gold = (int)h.Gold,
                 CrimeNum = (int)h.CrimeNum,
@@ -337,6 +362,30 @@ namespace MonsterPathPredictor.ReplayCertifier
                 u.SyncBuffSummary();
             }
             return u;
+        }
+
+        private static bool IsDuplicateSpawnPayload(UnitSim prev, UnitSim incoming)
+        {
+            if (prev == null || incoming == null) return false;
+            if (prev.SpawnPayloadHash == 0 || prev.SpawnPayloadHash != incoming.SpawnPayloadHash) return false;
+            if (prev.HeroId != incoming.HeroId ||
+                prev.SpawnNodeId != incoming.SpawnNodeId ||
+                prev.SpawnBackNodeId != incoming.SpawnBackNodeId ||
+                prev.SpawnHp != incoming.SpawnHp ||
+                prev.SpawnMaxHp != incoming.SpawnMaxHp ||
+                prev.MonsterIndex != incoming.MonsterIndex ||
+                prev.UniqueNum != incoming.UniqueNum)
+            {
+                return false;
+            }
+            int al = prev.SpawnFrontNodeIds != null ? prev.SpawnFrontNodeIds.Length : 0;
+            int bl = incoming.SpawnFrontNodeIds != null ? incoming.SpawnFrontNodeIds.Length : 0;
+            if (al != bl) return false;
+            for (int i = 0; i < al; i++)
+            {
+                if (prev.SpawnFrontNodeIds[i] != incoming.SpawnFrontNodeIds[i]) return false;
+            }
+            return true;
         }
 
         private static bool HasEmptyCausePlaceEffect(dynamic attr)

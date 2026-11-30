@@ -130,36 +130,189 @@ namespace MonsterPathPredictor.Core
 
     /// <summary>
     /// Deduplicates combat records across <c>BattleUpdate (1007)</c> and delayed <c>FightResolved</c>
-    /// polls by <c>BattleId</c>, binding actor/turn/tile/marks strictly on first receipt.
+    /// polls by match identity and <c>BattleId</c>, binding actor/turn/tile/marks strictly on first receipt.
     /// </summary>
     public sealed class CombatBattleRegistry
     {
+        private readonly struct BattleReceiptKey : IEquatable<BattleReceiptKey>
+        {
+            public readonly long MatchRoomId;
+            public readonly long MatchStartTime;
+            public readonly long BattleId;
+
+            public BattleReceiptKey(long matchRoomId, long matchStartTime, long battleId)
+            {
+                MatchRoomId = matchRoomId;
+                MatchStartTime = matchStartTime;
+                BattleId = battleId;
+            }
+
+            public bool Equals(BattleReceiptKey other) =>
+                MatchRoomId == other.MatchRoomId &&
+                MatchStartTime == other.MatchStartTime &&
+                BattleId == other.BattleId;
+
+            public override bool Equals(object obj) => obj is BattleReceiptKey other && Equals(other);
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int hash = MatchRoomId.GetHashCode();
+                    hash = (hash * 397) ^ MatchStartTime.GetHashCode();
+                    hash = (hash * 397) ^ BattleId.GetHashCode();
+                    return hash;
+                }
+            }
+        }
+
         private const int MaxEntries = 256;
-        private readonly HashSet<long> _seenBattleIds = new HashSet<long>();
-        private readonly Queue<long> _fifo = new Queue<long>();
+        private readonly HashSet<BattleReceiptKey> _seenBattleKeys = new HashSet<BattleReceiptKey>();
+        private readonly Queue<BattleReceiptKey> _fifo = new Queue<BattleReceiptKey>();
 
         public void Reset()
         {
-            _seenBattleIds.Clear();
+            _seenBattleKeys.Clear();
             _fifo.Clear();
         }
 
         /// <summary>
-        /// Returns <c>true</c> if this <paramref name="battleId"/> is newly observed (first receipt)
-        /// or unkeyed (<c>battleId &lt;= 0</c>); returns <c>false</c> for subsequent phase/result updates
-        /// of an already-bound battle so late deliveries cannot hijack a later actor's turn.
+        /// Retains only receipts belonging to <c>(matchRoomId, matchStartTime)</c>, pruning outgoing-match
+        /// battle IDs on match handoff so a new room reusing numeric battle IDs never collides while an
+        /// already-received incoming-room battle still deduplicates.
+        /// </summary>
+        public void RetainMatch(long matchRoomId, long matchStartTime)
+        {
+            if (_fifo.Count == 0) return;
+            int count = _fifo.Count;
+            _seenBattleKeys.Clear();
+            for (int i = 0; i < count; i++)
+            {
+                var k = _fifo.Dequeue();
+                if (k.MatchRoomId == matchRoomId && k.MatchStartTime == matchStartTime)
+                {
+                    if (_seenBattleKeys.Add(k))
+                    {
+                        _fifo.Enqueue(k);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Single-match convenience overload (used by offline ReplayCertifier).
         /// </summary>
         public bool TryRegisterFirstReceipt(long battleId)
         {
+            return TryRegisterFirstReceipt(0L, 0L, battleId);
+        }
+
+        /// <summary>
+        /// Returns <c>true</c> if <c>(matchRoomId, matchStartTime, battleId)</c> is newly observed
+        /// (first receipt) or unkeyed (<c>battleId &lt;= 0</c>); returns <c>false</c> for subsequent
+        /// phase/result updates of an already-bound battle in the same match.
+        /// Callers sharing this registry across threads MUST hold their publication lock.
+        /// </summary>
+        public bool TryRegisterFirstReceipt(long matchRoomId, long matchStartTime, long battleId)
+        {
             if (battleId <= 0) return true;
-            if (!_seenBattleIds.Add(battleId)) return false;
-            _fifo.Enqueue(battleId);
+            var key = new BattleReceiptKey(matchRoomId, matchStartTime, battleId);
+            if (!_seenBattleKeys.Add(key)) return false;
+            _fifo.Enqueue(key);
             while (_fifo.Count > MaxEntries)
             {
-                long oldest = _fifo.Dequeue();
-                _seenBattleIds.Remove(oldest);
+                var oldest = _fifo.Dequeue();
+                _seenBattleKeys.Remove(oldest);
             }
             return true;
+        }
+    }
+
+    /// <summary>
+    /// Shared pure boundary predicates used identically by live ingestion (<c>MonsterStateTracker</c> /
+    /// <c>ActionRoundTracker</c>) and offline certification (<c>ReplayEvaluator</c>).
+    /// </summary>
+    public static class ReplayBoundaryRules
+    {
+        /// <summary>
+        /// Returns true when an explicit round notification advances monotonically over the last observed round.
+        /// Older rounds (<c>nextRound &lt; currentRound</c>) are rejected so stale packets never invalidate active actors.
+        /// </summary>
+        public static bool ShouldAcceptExplicitRoundAdvance(int currentRound, int nextRound)
+        {
+            if (nextRound < 0) return false;
+            if (currentRound >= 0 && nextRound <= currentRound) return false;
+            return true;
+        }
+
+        /// <summary>
+        /// Returns true when a combat packet carries at least one valid participant ID.
+        /// </summary>
+        public static bool HasValidCombatParticipant(long attackerId, long defenderId)
+        {
+            return attackerId > 0 || defenderId > 0;
+        }
+
+        /// <summary>
+        /// Returns true when a unit's last confirmed placement belongs to the active board layout generation.
+        /// </summary>
+        public static bool IsUnitOnCurrentLayout(int unitLayoutGeneration, int currentLayoutGeneration)
+        {
+            return currentLayoutGeneration > 0 && unitLayoutGeneration == currentLayoutGeneration;
+        }
+
+        /// <summary>
+        /// Returns true when a <c>1018 MonsterRefresh</c> payload represents a new monster incarnation
+        /// rather than a mid-turn live refresh of the same monster.
+        /// </summary>
+        public static bool IsReplacementSpawn(
+            bool hadPrevious,
+            int previousHp,
+            bool previousConfirmedAbsent,
+            int previousHeroId,
+            int newHeroId)
+        {
+            return !hadPrevious ||
+                   previousHp <= 0 ||
+                   previousConfirmedAbsent ||
+                   previousHeroId != newHeroId;
+        }
+
+        /// <summary>
+        /// Computes a deterministic 64-bit non-zero FNV-1a fingerprint over the protocol-visible
+        /// <c>1018 MonsterRefresh</c> fields so duplicate refresh broadcasts can be identified identically
+        /// in live ingestion and offline replay certification.
+        /// </summary>
+        public static long ComputeSpawnPayloadHash(
+            int heroId,
+            int nodeId,
+            int backId,
+            int hp,
+            bool hasHp,
+            int maxHp,
+            int monsterIndex,
+            int uniqueNum,
+            IReadOnlyList<int> frontIds)
+        {
+            unchecked
+            {
+                ulong h = 14695981039346656037UL;
+                h = (h ^ (uint)heroId) * 1099511628211UL;
+                h = (h ^ (uint)(nodeId + 17)) * 1099511628211UL;
+                h = (h ^ (uint)(backId + 31)) * 1099511628211UL;
+                h = (h ^ (uint)(hasHp ? (hp + 7) : -1)) * 1099511628211UL;
+                h = (h ^ (uint)maxHp) * 1099511628211UL;
+                h = (h ^ (uint)(monsterIndex + 41)) * 1099511628211UL;
+                h = (h ^ (uint)(uniqueNum + 67)) * 1099511628211UL;
+                int len = frontIds != null ? frontIds.Count : 0;
+                h = (h ^ (uint)len) * 1099511628211UL;
+                for (int i = 0; i < len; i++)
+                {
+                    h = (h ^ (uint)(frontIds[i] + 53)) * 1099511628211UL;
+                }
+                long signed = (long)h;
+                return signed == 0 ? 1L : signed;
+            }
         }
     }
 }

@@ -763,10 +763,10 @@ namespace MonsterPathPredictor.Runtime
                         }
                     }
                 }
+                if (_latestLogicalLandByUnit.TryGetValue(unitId, out var fallbackLog) && fallbackLog.LayoutGen == curLayoutGen && fallbackLog.LandId >= 0)
+                    return fallbackLog.LandId;
             }
             catch { }
-            if (_latestLogicalLandByUnit.TryGetValue(unitId, out var fallbackLog) && fallbackLog.LayoutGen == curLayoutGen && fallbackLog.LandId >= 0)
-                return fallbackLog.LandId;
             return -1;
         }
 

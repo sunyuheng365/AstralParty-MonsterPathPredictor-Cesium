@@ -2618,25 +2618,398 @@ namespace MonsterPathPredictor.ReplayCertifier
                 return 1;
             }
 
-            // Test 75 (R8-H8): Unexpected pre-existing file at .certifier-publish.lock MUST be rejected without modification/truncation!
+            // Test 75 (R8-H8 + R9-L2): Lock file validation MUST accept empty & valid 16-byte MPPLOCK1 ONLY,
+            // and reject arbitrary 8-byte, malformed 16-byte, and longer sentinel files without modification!
             string tmpRoot75 = Path.Combine(Path.GetTempPath(), "certifier-r75-" + Guid.NewGuid().ToString("N"));
             try
             {
                 Directory.CreateDirectory(tmpRoot75);
                 string lockPath75 = Path.Combine(tmpRoot75, ".certifier-publish.lock");
+                // 75a: Longer sentinel rejected untouched
                 string sentinel75 = "DO_NOT_TRUNCATE_UNRELATED_USER_FILE_CONTENT";
                 File.WriteAllText(lockPath75, sentinel75);
-                var rejectedLock75 = SafeCacheWriter.AcquireCacheRootLock(tmpRoot75, timeoutMs: 200);
-                if (rejectedLock75 != null || File.ReadAllText(lockPath75) != sentinel75)
+                var rejLong = SafeCacheWriter.AcquireCacheRootLock(tmpRoot75, timeoutMs: 200);
+                if (rejLong != null || File.ReadAllText(lockPath75) != sentinel75)
                 {
-                    rejectedLock75?.Dispose();
-                    Console.Error.WriteLine("SELF-TEST FAILED (Test 75): R8-H8 AcquireCacheRootLock accepted or damaged unexpected lock file.");
+                    rejLong?.Dispose();
+                    Console.Error.WriteLine("SELF-TEST FAILED (Test 75a): AcquireCacheRootLock accepted or damaged long sentinel.");
                     return 1;
+                }
+                // 75b (R9-L2): Arbitrary 8-byte file MUST be rejected untouched (no legacy 8-byte bypass!)
+                byte[] eightBytes = System.Text.Encoding.ASCII.GetBytes("12345678");
+                File.WriteAllBytes(lockPath75, eightBytes);
+                var rej8 = SafeCacheWriter.AcquireCacheRootLock(tmpRoot75, timeoutMs: 200);
+                if (rej8 != null || !File.ReadAllBytes(lockPath75).SequenceEqual(eightBytes))
+                {
+                    rej8?.Dispose();
+                    Console.Error.WriteLine("SELF-TEST FAILED (Test 75b): R9-L2 arbitrary 8-byte lock file was not rejected untouched.");
+                    return 1;
+                }
+                // 75c (R9-L2): Malformed 16-byte file (wrong magic) MUST be rejected untouched
+                byte[] bad16 = System.Text.Encoding.ASCII.GetBytes("NOTMAGIC12345678");
+                File.WriteAllBytes(lockPath75, bad16);
+                var rej16 = SafeCacheWriter.AcquireCacheRootLock(tmpRoot75, timeoutMs: 200);
+                if (rej16 != null || !File.ReadAllBytes(lockPath75).SequenceEqual(bad16))
+                {
+                    rej16?.Dispose();
+                    Console.Error.WriteLine("SELF-TEST FAILED (Test 75c): R9-L2 malformed 16-byte lock file was not rejected untouched.");
+                    return 1;
+                }
+                // 75d: Empty 0-byte file IS accepted and upgraded to valid 16-byte MPPLOCK1 on increment!
+                File.WriteAllBytes(lockPath75, Array.Empty<byte>());
+                using (var okEmpty = SafeCacheWriter.AcquireCacheRootLock(tmpRoot75, timeoutMs: 500))
+                {
+                    if (okEmpty == null || SafeCacheWriter.IncrementLockGeneration(okEmpty.LockStream) != 1)
+                    {
+                        Console.Error.WriteLine("SELF-TEST FAILED (Test 75d): Empty lock file was not accepted/upgraded.");
+                        return 1;
+                    }
+                }
+                using (var okMagic = SafeCacheWriter.AcquireCacheRootLock(tmpRoot75, timeoutMs: 500))
+                {
+                    if (okMagic == null || SafeCacheWriter.ReadLockGeneration(okMagic.LockStream) != 1)
+                    {
+                        Console.Error.WriteLine("SELF-TEST FAILED (Test 75e): Valid 16-byte MPPLOCK1 lock file was not accepted.");
+                        return 1;
+                    }
                 }
             }
             finally { try { if (Directory.Exists(tmpRoot75)) Directory.Delete(tmpRoot75, true); } catch { } }
 
-            Console.WriteLine("ReplayCertifier self-tests PASSED (75/75).");
+            // Test 76 (R9-H5): 1026 ActionStart MUST retire prior-turn unreached 1096 bundles BEFORE coalesced 5022,
+            // while preserving fresh 1096 bundles installed AFTER 1026!
+            {
+                var dec76 = new StubDecoder();
+                var p1_76 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 2, Hp = 10 } };
+                var p2_76 = new StubUnit { Id = 2, Slot = 1, Hero = new StubHero { HeroId = 102, NodeId = 3, Hp = 10 } };
+                var m76 = new StubUnit { Id = 891, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 } } };
+                int run76 = dec76.Register(new StubRunning { Room = new StubRoom { MapId = 82016, Round = 1, Players = new List<StubUnit> { p1_76, p2_76 }, Monsters = new List<StubUnit> { m76 } } });
+                int rollP1_76 = dec76.Register(new StubThrowDice { PlayerId = 1 });
+                // Unreached prior-turn 1096 on tile 9 would kill P1 if falsely flushed on M's Move.End!
+                int staleSm76 = dec76.Register(new StubSkillMoveEffect
+                {
+                    PlayerId = 891,
+                    EffectData = new Dictionary<int, StubMoveEffectBucket>
+                    {
+                        [9] = new StubMoveEffectBucket { Effects = new List<StubAttr> { new StubAttr { PlayerId = 891, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, RealHp = 0, RealChangeHp = -10, MaxHp = 10 } } } } } }
+                    }
+                });
+                int actM76 = dec76.Register(new StubActionStart { PlayerId = 891 });
+                int rollM76 = dec76.Register(new StubThrowDice { PlayerId = 891 });
+                // Fresh same-turn 1096 installed AFTER 1026 on tile 1 kills P2 on arrival at 1!
+                int freshSm76 = dec76.Register(new StubSkillMoveEffect
+                {
+                    PlayerId = 891,
+                    EffectData = new Dictionary<int, StubMoveEffectBucket>
+                    {
+                        [1] = new StubMoveEffectBucket { Effects = new List<StubAttr> { new StubAttr { PlayerId = 891, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 2, Hp = new StubHp { PlayerId = 2, RealHp = 0, RealChangeHp = -10, MaxHp = 10 } } } } } }
+                    }
+                });
+                int mvM76Part1 = dec76.Register(new StubMove { PlayerId = 891, NodeIds = new[] { 0, 1 }, End = true });
+                int mvM76Part2 = dec76.Register(new StubMove { PlayerId = 891, NodeIds = new[] { 1, 2 } });
+                int fin76 = dec76.Register(new StubFinish());
+                // With staleSm76 retired by 1026, P1 stays alive at 2 and P2 dies at 1 via freshSm76 -> M chooses 2 deterministically (1/1 MidWalkFork)!
+                var r76 = ReplayEvaluator.EvaluateBytes("r9-h5",
+                    ConcatFrames(MakeFrame(1003, run76), MakeFrame(5022, rollP1_76), MakeFrame(1096, staleSm76),
+                        MakeFrame(1026, actM76), MakeFrame(1096, freshSm76), MakeFrame(5022, rollM76),
+                        MakeFrame(5028, mvM76Part1), MakeFrame(5028, mvM76Part2), MakeFrame(1016, fin76)),
+                    dec76, cat49a);
+                if (r76.ReplaysVerified != 1 || r76.Buckets["MidWalkFork"].DetTotal != 1 || r76.Buckets["MidWalkFork"].DetHits != 1)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 76): R9-H5 1026 prior-turn 1096 retirement failed (det={r76.Buckets["MidWalkFork"].DetHits}/{r76.Buckets["MidWalkFork"].DetTotal}).");
+                    return 1;
+                }
+            }
+
+            // Test 77 (R9-H6): Identical duplicate 1018 between deferred 1096 and Move.End MUST preserve incarnation & bundle!
+            {
+                var dec77 = new StubDecoder();
+                var p1_77 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 2, Hp = 10 } };
+                var p2_77 = new StubUnit { Id = 2, Slot = 1, Hero = new StubHero { HeroId = 102, NodeId = 3, Hp = 10 } };
+                var m77 = new StubUnit { Id = 892, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 }, Hp = 10, MaxHp = 10 } };
+                int run77 = dec77.Register(new StubRunning { Room = new StubRoom { MapId = 82016, Round = 1, Players = new List<StubUnit> { p1_77, p2_77 }, Monsters = new List<StubUnit> { m77 } } });
+                int roll77 = dec77.Register(new StubThrowDice { PlayerId = 892 });
+                // Deferred 1096 kills P1 on tile 9 (flushed by Move.End on Part1 -> P2 at 3 becomes sole target -> 1->3 scores 1/1!)
+                int sm77 = dec77.Register(new StubSkillMoveEffect
+                {
+                    PlayerId = 892,
+                    EffectData = new Dictionary<int, StubMoveEffectBucket>
+                    {
+                        [9] = new StubMoveEffectBucket { Effects = new List<StubAttr> { new StubAttr { PlayerId = 892, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, RealHp = 0, RealChangeHp = -10, MaxHp = 10 } } } } } }
+                    }
+                });
+                int dup1018_77 = dec77.Register(new StubMonsterRefresh { Monster = m77 });
+                int mv77a = dec77.Register(new StubMove { PlayerId = 892, NodeIds = new[] { 0, 1 }, End = true });
+                int mv77b = dec77.Register(new StubMove { PlayerId = 892, NodeIds = new[] { 1, 3 } });
+                int fin77 = dec77.Register(new StubFinish());
+                var r77 = ReplayEvaluator.EvaluateBytes("r9-h6",
+                    ConcatFrames(MakeFrame(1003, run77), MakeFrame(5022, roll77), MakeFrame(1096, sm77),
+                        MakeFrame(1018, dup1018_77), MakeFrame(5028, mv77a), MakeFrame(5028, mv77b), MakeFrame(1016, fin77)),
+                    dec77, cat49a);
+                if (r77.ReplaysVerified != 1 || r77.Buckets["MidWalkFork"].DetTotal != 1 || r77.Buckets["MidWalkFork"].DetHits != 1)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 77): R9-H6 duplicate 1018 dropped deferred 1096 bundle (det={r77.Buckets["MidWalkFork"].DetHits}/{r77.Buckets["MidWalkFork"].DetTotal}).");
+                    return 1;
+                }
+            }
+
+            // Test 78 (R9-H7): After 1086 layout change, incoming 1096 matching mover's stale outgoing-layout NodeId
+            // MUST NOT trigger immediately; after mover is placed on a different tile on layout 1, walk scores 1/1!
+            {
+                var cat78 = new BoardCatalog();
+                string json78 = "{\"maps\":[{\"id\":82016,\"name\":\"Test78\",\"layouts\":{" +
+                    "\"0\":{\"nodes\":[{\"id\":0,\"neighbors\":[1]},{\"id\":1,\"neighbors\":[2,3,0]},{\"id\":2,\"neighbors\":[1]},{\"id\":3,\"neighbors\":[1,4]},{\"id\":4,\"neighbors\":[3]}]}," +
+                    "\"1\":{\"nodes\":[{\"id\":0,\"neighbors\":[1]},{\"id\":1,\"neighbors\":[2,3,0]},{\"id\":2,\"neighbors\":[1]},{\"id\":3,\"neighbors\":[1,4]},{\"id\":4,\"neighbors\":[3]}]}" +
+                    "}}]}";
+                string tmpMap78 = Path.Combine(Path.GetTempPath(), "certifier-map78-" + Guid.NewGuid().ToString("N") + ".json");
+                try { File.WriteAllText(tmpMap78, json78); cat78.LoadJsonFile(tmpMap78); }
+                finally { try { if (File.Exists(tmpMap78)) File.Delete(tmpMap78); } catch { } }
+                var dec78 = new StubDecoder();
+                // On layout 0, M starts at NodeId=2! After 1086 to layout 1, P1 is placed at 2 (dist 1) and P2 at 4 (dist 2).
+                // Incoming 1096 has a lethal trap on tile 2 killing P1! Because M's NodeId=2 is from layout 0, 1096 MUST NOT
+                // immediately fire (if it did, P1 would die and M would predict 3 -> 0/1!). M is placed at 0 on layout 1 and walks 0->1->2 (1/1)!
+                var p1_78 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 2, Hp = 10 } };
+                var p2_78 = new StubUnit { Id = 2, Slot = 1, Hero = new StubHero { HeroId = 102, NodeId = 4, Hp = 10 } };
+                var m78 = new StubUnit { Id = 893, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 2, BackNodeId = 1, FrontNodeIds = new[] { 1 }, Hp = 10, MaxHp = 10 } };
+                int run78 = dec78.Register(new StubRunning { Room = new StubRoom { MapId = 82016, MapIndex = 0, Round = 1, Players = new List<StubUnit> { p1_78, p2_78 }, Monsters = new List<StubUnit> { m78 } } });
+                int sw78 = dec78.Register(new StubMapIndexChange { MapId = 82016, NewIndex = 1 });
+                int placeP1_78 = dec78.Register(new StubAttr { PlayerId = 1, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Place = new StubPlace { Place = new StubPlaceInner { NodeId = 2, BackNodeId = -1 } } } } });
+                int placeP2_78 = dec78.Register(new StubAttr { PlayerId = 2, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 2, Place = new StubPlace { Place = new StubPlaceInner { NodeId = 4, BackNodeId = -1 } } } } });
+                int sm78 = dec78.Register(new StubSkillMoveEffect
+                {
+                    PlayerId = 893,
+                    EffectData = new Dictionary<int, StubMoveEffectBucket>
+                    {
+                        [2] = new StubMoveEffectBucket { Effects = new List<StubAttr> { new StubAttr { PlayerId = 893, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, RealHp = 0, RealChangeHp = -10, MaxHp = 10 } } } } } }
+                    }
+                });
+                int placeM78 = dec78.Register(new StubAttr { PlayerId = 893, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 893, Place = new StubPlace { Place = new StubPlaceInner { NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 } } } } } });
+                int roll78 = dec78.Register(new StubThrowDice { PlayerId = 893 });
+                int mv78 = dec78.Register(new StubMove { PlayerId = 893, NodeIds = new[] { 0, 1, 2 } });
+                int fin78 = dec78.Register(new StubFinish());
+                var r78 = ReplayEvaluator.EvaluateBytes("r9-h7",
+                    ConcatFrames(MakeFrame(1003, run78), MakeFrame(1086, sw78), MakeFrame(1040, placeP1_78), MakeFrame(1040, placeP2_78), MakeFrame(1096, sm78),
+                        MakeFrame(1040, placeM78), MakeFrame(5022, roll78), MakeFrame(5028, mv78), MakeFrame(1016, fin78)),
+                    dec78, cat78);
+                if (r78.ReplaysVerified != 1 || r78.Buckets["MidWalkFork"].DetTotal != 1 || r78.Buckets["MidWalkFork"].DetHits != 1 || r78.IllegalMoveEdges != 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 78): R9-H7 stale-layout 1096 triggered prematurely (det={r78.Buckets["MidWalkFork"].DetHits}/{r78.Buckets["MidWalkFork"].DetTotal}, illegal={r78.IllegalMoveEdges}).");
+                    return 1;
+                }
+            }
+
+            // Test 79 (R9-M1 + R9-M2):
+            //   79a (R9-M1): Older 1117 (round 3) & 1015 (round 2) during round 4 MUST NOT invalidate active actor (1/1, 0 unresolved)!
+            //   79b (R9-M2): Participant-free 1007 phase (atk=0, def=0) MUST NOT consume BattleId; populated second phase scores PostCombatFork!
+            {
+                var dec79a = new StubDecoder();
+                var p1_79 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 2, Hp = 10 } };
+                var m79a = new StubUnit { Id = 894, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 } } };
+                int run79a = dec79a.Register(new StubRunning { Room = new StubRoom { MapId = 82016, Round = 4, Players = new List<StubUnit> { p1_79 }, Monsters = new List<StubUnit> { m79a } } });
+                int roll79a = dec79a.Register(new StubThrowDice { PlayerId = 894 });
+                int old1117 = dec79a.Register(new StubRoundNotify { Round = 3 });
+                int old1015 = dec79a.Register(new StubRoundNotify { Round = 2 });
+                int mv79a = dec79a.Register(new StubMove { PlayerId = 894, NodeIds = new[] { 0, 1, 2 } });
+                int fin79a = dec79a.Register(new StubFinish());
+                var r79a = ReplayEvaluator.EvaluateBytes("r9-m1",
+                    ConcatFrames(MakeFrame(1003, run79a), MakeFrame(5022, roll79a), MakeFrame(1117, old1117), MakeFrame(1015, old1015), MakeFrame(5028, mv79a), MakeFrame(1016, fin79a)),
+                    dec79a, cat49a);
+                if (r79a.ReplaysVerified != 1 || r79a.UnresolvedActorForks != 0 || r79a.Buckets["MidWalkFork"].DetHits != 1)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 79a): R9-M1 older 1117/1015 invalidated actor (unresolved={r79a.UnresolvedActorForks}, hits={r79a.Buckets["MidWalkFork"].DetHits}).");
+                    return 1;
+                }
+
+                var dec79b = new StubDecoder();
+                // P1 at fork 1 (triggers combat), P2 at Blue(3) so MidWalkFork would chase 3 while PostCombatFork chooses Red(2)!
+                var p1_79b = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 1, Hp = 10 } };
+                var p2_79b = new StubUnit { Id = 2, Slot = 1, Hero = new StubHero { HeroId = 102, NodeId = 3, Hp = 10 } };
+                var m79b = new StubUnit { Id = 895, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 } } };
+                int run79b = dec79b.Register(new StubRunning { Room = new StubRoom { MapId = 82016, Round = 1, Players = new List<StubUnit> { p1_79b, p2_79b }, Monsters = new List<StubUnit> { m79b } } });
+                int roll79b = dec79b.Register(new StubThrowDice { PlayerId = 895 });
+                int mv79b1 = dec79b.Register(new StubMove { PlayerId = 895, NodeIds = new[] { 0, 1 } });
+                int emptyBtl79 = dec79b.Register(new StubBattle { Battle = new StubBattleInner { BattleId = 5555 } });
+                int realBtl79 = dec79b.Register(new StubBattle { Battle = new StubBattleInner { BattleId = 5555, Attacker = new StubBattleUnit { PlayerId = 895 }, Defender = new StubBattleUnit { PlayerId = 1 } } });
+                int mv79b2 = dec79b.Register(new StubMove { PlayerId = 895, NodeIds = new[] { 1, 2 } }); // Red(2) = PostCombatFork!
+                int fin79b = dec79b.Register(new StubFinish());
+                var r79b = ReplayEvaluator.EvaluateBytes("r9-m2",
+                    ConcatFrames(MakeFrame(1003, run79b), MakeFrame(5022, roll79b), MakeFrame(5028, mv79b1),
+                        MakeFrame(1007, emptyBtl79), MakeFrame(1007, realBtl79), MakeFrame(5028, mv79b2), MakeFrame(1016, fin79b)),
+                    dec79b, cat49a);
+                if (r79b.ReplaysVerified != 1 || r79b.Buckets["PostCombatFork"].DetHits != 1 || r79b.Buckets["MidWalkFork"].Total != 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 79b): R9-M2 empty 1007 consumed BattleId (postCombat={r79b.Buckets["PostCombatFork"].DetHits}, midWalk={r79b.Buckets["MidWalkFork"].Total}).");
+                    return 1;
+                }
+            }
+
+            // Test 80 (R9-H10): Report rollback MUST preserve an external writer's update to JSON when Markdown publish fails!
+            string tmpDir80 = Path.Combine(Path.GetTempPath(), "certifier-r80-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(tmpDir80);
+                string json80 = Path.Combine(tmpDir80, "report.json");
+                string md80 = Path.Combine(tmpDir80, "report.md");
+                // Block MD destination ONLY after JSON commits, and also overwrite JSON with an external writer's payload!
+                string extUpdate80 = "{\"externalWriter\":\"must-not-be-erased-by-rollback\"}";
+                var sum80 = new CertificationSummary { ReplaysAttempted = 10, ReplaysVerified = 10 };
+                PopulatePassingBaseline(sum80);
+
+                // Case 80a: JSON freshly created -> external writer updates JSON -> MD fails -> rollback MUST NOT delete JSON!
+                ReportWriter.TestHookAfterFirstReportCommit = committedJsonPath =>
+                {
+                    File.WriteAllText(committedJsonPath, extUpdate80);
+                    Directory.CreateDirectory(md80); // Cause MD publish to fail!
+                };
+                bool threw80a = false;
+                try { ReportWriter.PrintAndExport(sum80, cat49a, 0.1, t, json80, md80); }
+                catch { threw80a = true; }
+                finally { ReportWriter.TestHookAfterFirstReportCommit = null; }
+                if (!threw80a || !File.Exists(json80) || File.ReadAllText(json80) != extUpdate80)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 80a): R9-H10 rollback deleted external JSON update (threw={threw80a}, exists={File.Exists(json80)}).");
+                    return 1;
+                }
+
+                // Case 80b: JSON already existed -> external writer updates JSON after primary replace -> MD fails -> rollback MUST preserve external update!
+                Directory.Delete(md80);
+                File.WriteAllText(json80, "{\"prior\":\"v1\"}");
+                string extUpdate80b = "{\"externalWriter\":\"v3-must-survive\"}";
+                ReportWriter.TestHookAfterFirstReportCommit = committedJsonPath =>
+                {
+                    File.WriteAllText(committedJsonPath, extUpdate80b);
+                    Directory.CreateDirectory(md80);
+                };
+                bool threw80b = false;
+                try { ReportWriter.PrintAndExport(sum80, cat49a, 0.1, t, json80, md80); }
+                catch { threw80b = true; }
+                finally { ReportWriter.TestHookAfterFirstReportCommit = null; }
+                if (!threw80b || !File.Exists(json80) || File.ReadAllText(json80) != extUpdate80b)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 80b): R9-H10 rollback overwrote external JSON update (threw={threw80b}, content={(File.Exists(json80) ? File.ReadAllText(json80) : "<missing>")}).");
+                    return 1;
+                }
+            }
+            finally
+            {
+                ReportWriter.TestHookAfterFirstReportCommit = null;
+                try { if (Directory.Exists(tmpDir80)) Directory.Delete(tmpDir80, true); } catch { }
+            }
+
+            // Test 81 (R9-M6): Flat-cache per-path inventory MUST detect in-place overwrite (even with unchanged root mtime)
+            // AND retire deleted disk-only identities so subsequent unique publishes are NOT suppressed!
+            string tmpRoot81 = Path.Combine(Path.GetTempPath(), "certifier-r81-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(tmpRoot81);
+                var dec81 = new StubDecoder();
+                // Legacy replays (empty 1016.ReplayId, distinct RoomId+StartTime+FinishTime) are valid at any replay filename
+                // and carry distinct RawSha256, CanonicalStreamSha256, and LegacyMatchIdentity keys!
+                int run81A = dec81.Register(new StubRunning { Room = new StubRoom { Id = 8101, StartTime = 1700008101, MapId = 82016, Round = 1 } });
+                int fin81A = dec81.Register(new StubFinish { ReplayId = "", RoomId = 8101, FinishTime = 1700008109 });
+                int run81B = dec81.Register(new StubRunning { Room = new StubRoom { Id = 8102, StartTime = 1700008102, MapId = 82016, Round = 1 } });
+                int fin81B = dec81.Register(new StubFinish { ReplayId = "", RoomId = 8102, FinishTime = 1700008110 });
+                int run81C = dec81.Register(new StubRunning { Room = new StubRoom { Id = 8103, StartTime = 1700008103, MapId = 82016, Round = 1 } });
+                int fin81C = dec81.Register(new StubFinish { ReplayId = "1000008103", RoomId = 8103, FinishTime = 1700008111 });
+                byte[] bytes81A = ConcatFrames(MakeFrame(1003, run81A), MakeFrame(1016, fin81A));
+                byte[] bytes81B = ConcatFrames(MakeFrame(1003, run81B), MakeFrame(1016, fin81B));
+                byte[] bytes81C = ConcatFrames(MakeFrame(1003, run81C), MakeFrame(1016, fin81C));
+
+                string extPath81 = Path.Combine(tmpRoot81, "1000008101");
+                File.WriteAllBytes(extPath81, bytes81A);
+                var seenSha81 = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+                var seenVid81 = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+                var lock81 = new object();
+
+                // Initial publish of C populates invState with extPath81 -> A.
+                var evalC81 = ReplayEvaluator.EvaluateBytes("1000008103", bytes81C, dec81, cat49a);
+                bool pubC = Program.TryPublishCacheIfUnique(Path.Combine(tmpRoot81, "1000008103"), tmpRoot81, true, bytes81C, evalC81, seenSha81, seenVid81, lock81, dec81, out bool wfC);
+                if (!pubC || wfC)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 81 setup): Initial publish of C failed (pub={pubC}, wf={wfC}).");
+                    return 1;
+                }
+
+                // 81a: External writer overwrites extPath81 IN PLACE with bytes81B while keeping root mtime unchanged!
+                DateTime origRootMtime = Directory.GetLastWriteTimeUtc(tmpRoot81);
+                File.WriteAllBytes(extPath81, bytes81B);
+                File.SetLastWriteTimeUtc(extPath81, DateTime.UtcNow.AddSeconds(5));
+                Directory.SetLastWriteTimeUtc(tmpRoot81, origRootMtime);
+                var evalB81 = ReplayEvaluator.EvaluateBytes("1000008102", bytes81B, dec81, cat49a);
+                // Must detect B on disk via per-path re-stat and deduplicate!
+                bool pubBDup = Program.TryPublishCacheIfUnique(Path.Combine(tmpRoot81, "1000008102"), tmpRoot81, true, bytes81B, evalB81, seenSha81, seenVid81, lock81, dec81, out bool wfB);
+                if (pubBDup || wfB)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 81a): R9-M6 in-place flat overwrite was not detected (pubBDup={pubBDup}, wfB={wfB}).");
+                    return 1;
+                }
+
+                // 81b: Replaced identity A was retired when extPath81 was overwritten with B -> publishing A succeeds!
+                var evalA81 = ReplayEvaluator.EvaluateBytes("1000008109", bytes81A, dec81, cat49a);
+                bool pubAAfterReplace = Program.TryPublishCacheIfUnique(Path.Combine(tmpRoot81, "1000008109"), tmpRoot81, true, bytes81A, evalA81, seenSha81, seenVid81, lock81, dec81, out bool wfA);
+                if (!pubAAfterReplace || wfA)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 81b): R9-M6 replaced disk identity A was not retired (pubA={pubAAfterReplace}, wfA={wfA}).");
+                    return 1;
+                }
+
+                // 81c: External writer DELETES extPath81 (which held B) -> B's disk identity MUST be retired so publishing B succeeds!
+                File.Delete(extPath81);
+                bool pubBAfterDel = Program.TryPublishCacheIfUnique(Path.Combine(tmpRoot81, "1000008102"), tmpRoot81, true, bytes81B, evalB81, seenSha81, seenVid81, lock81, dec81, out bool wfBDel);
+                if (!pubBAfterDel || wfBDel)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 81c): R9-M6 deleted disk identity B was not retired (pubB={pubBAfterDel}, wfB={wfBDel}).");
+                    return 1;
+                }
+            }
+            finally { try { if (Directory.Exists(tmpRoot81)) Directory.Delete(tmpRoot81, true); } catch { } }
+
+            // Test 82 (R9-M7): Two known-bad recovery destinations (valid framing + VerifiedReplayId, illegal move edge)
+            // MUST NOT suppress each other's repair when the first recovery runs its disk inventory scan!
+            string tmpRoot82 = Path.Combine(Path.GetTempPath(), "certifier-r82-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(tmpRoot82);
+                var dec82 = new StubDecoder();
+                var m82Bad = new StubUnit { Id = 896, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 0 } };
+                int run82A = dec82.Register(new StubRunning { Room = new StubRoom { Id = 8201, StartTime = 1700008201, MapId = 82016, Round = 1, Monsters = new List<StubUnit> { m82Bad } } });
+                int run82B = dec82.Register(new StubRunning { Room = new StubRoom { Id = 8202, StartTime = 1700008202, MapId = 82016, Round = 1, Monsters = new List<StubUnit> { m82Bad } } });
+                int badMv82 = dec82.Register(new StubMove { PlayerId = 896, NodeIds = new[] { 0, 99 } }); // illegal edge, valid framing!
+                int fin82A = dec82.Register(new StubFinish { ReplayId = "1000008201", RoomId = 8201, FinishTime = 1700008211 });
+                int fin82B = dec82.Register(new StubFinish { ReplayId = "1000008202", RoomId = 8202, FinishTime = 1700008212 });
+                byte[] badA = ConcatFrames(MakeFrame(1003, run82A), MakeFrame(5028, badMv82), MakeFrame(1016, fin82A));
+                byte[] badB = ConcatFrames(MakeFrame(1003, run82B), MakeFrame(5028, badMv82), MakeFrame(1016, fin82B));
+                byte[] goodA = ConcatFrames(MakeFrame(1003, run82A), MakeFrame(1016, fin82A));
+                byte[] goodB = ConcatFrames(MakeFrame(1003, run82B), MakeFrame(1016, fin82B));
+
+                string pathA82 = Path.Combine(tmpRoot82, "1000008201");
+                string pathB82 = Path.Combine(tmpRoot82, "1000008202");
+                File.WriteAllBytes(pathA82, badA);
+                File.WriteAllBytes(pathB82, badB);
+                var fiA82 = new FileInfo(pathA82);
+                var fiB82 = new FileInfo(pathB82);
+                var knownBad82 = new Dictionary<string, (long Length, long LastWriteTicks)>(StringComparer.Ordinal)
+                {
+                    [ReportWriter.ResolveCanonicalPath(pathA82)] = (fiA82.Length, fiA82.LastWriteTimeUtc.Ticks),
+                    [ReportWriter.ResolveCanonicalPath(pathB82)] = (fiB82.Length, fiB82.LastWriteTimeUtc.Ticks)
+                };
+                var seenSha82 = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+                var seenVid82 = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+                var lock82 = new object();
+
+                var evalGoodA = ReplayEvaluator.EvaluateBytes("1000008201", goodA, dec82, cat49a);
+                var evalGoodB = ReplayEvaluator.EvaluateBytes("1000008202", goodB, dec82, cat49a);
+                bool pubA82 = Program.TryPublishCacheIfUnique(pathA82, tmpRoot82, true, goodA, evalGoodA, seenSha82, seenVid82, lock82, dec82, out bool wfA82, knownBad82);
+                bool pubB82 = Program.TryPublishCacheIfUnique(pathB82, tmpRoot82, true, goodB, evalGoodB, seenSha82, seenVid82, lock82, dec82, out bool wfB82, knownBad82);
+                if (!pubA82 || wfA82 || !pubB82 || wfB82 || !File.ReadAllBytes(pathB82).SequenceEqual(goodB))
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 82): R9-M7 first recovery suppressed second recovery (pubA={pubA82}, pubB={pubB82}, wfB={wfB82}).");
+                    return 1;
+                }
+            }
+            finally { try { if (Directory.Exists(tmpRoot82)) Directory.Delete(tmpRoot82, true); } catch { } }
+
+            Console.WriteLine("ReplayCertifier self-tests PASSED (82/82).");
             return 0;
         }
     }

@@ -37,13 +37,23 @@ namespace MonsterPathPredictor.Runtime
 
         private void DrainDiceQueue()
         {
+            long presenceWatermark = _lastDrainedPresenceSeq;
             List<DiceRollRecord> batch = null;
             lock (_diceQueueLock)
             {
                 if (_diceQueue.Count == 0) return;
-                batch = new List<DiceRollRecord>(_diceQueue.Count);
-                while (_diceQueue.Count > 0) batch.Add(_diceQueue.Dequeue());
+                // R9-H4: Detach ONLY dice rolls up to presenceWatermark (leaving newer rolls queued
+                // for the next drain so a replacement spawn + roll arriving after presence drain NEVER
+                // evaluates against an outgoing closed incarnation!).
+                while (_diceQueue.Count > 0)
+                {
+                    var peek = _diceQueue.Peek();
+                    if (peek.EventSeq > 0 && peek.EventSeq > presenceWatermark) break;
+                    if (batch == null) batch = new List<DiceRollRecord>(_diceQueue.Count);
+                    batch.Add(_diceQueue.Dequeue());
+                }
             }
+            if (batch == null || batch.Count == 0) return;
 
             for (int i = 0; i < batch.Count; i++)
             {
@@ -780,7 +790,7 @@ namespace MonsterPathPredictor.Runtime
                 if (rel.IsSpawn &&
                     (!_lastExplicitSpawnByUnit.TryGetValue(rel.UnitId, out var activeSpawnFp) ||
                      activeSpawnFp.Retired ||
-                     activeSpawnFp.Seq != rel.SpawnPayloadHash))
+                     activeSpawnFp.Seq != rel.SpawnPresenceSeq))
                 {
                     continue;
                 }

@@ -476,6 +476,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
         }
 
+        internal static Action<string> TestHookAfterFirstReportCommit { get; set; }
+
         private static void CommitReportsTransactionally(string jsonOut, string jsonContent, string mdOut, string mdContent)
         {
             var targets = new List<ReportPublishTarget>(2);
@@ -530,6 +532,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                         }
                     }
                     committedCount = i + 1;
+                    if (committedCount == 1)
+                    {
+                        TestHookAfterFirstReportCommit?.Invoke(item.FinalPath);
+                    }
                 }
 
                 for (int i = 0; i < targets.Count; i++)
@@ -539,24 +545,100 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
             catch
             {
+                // R9-H10: Verified non-destructive compensation! Before overwriting or deleting a previously
+                // committed report, verify it still contains THIS transaction's exact output and preserve any
+                // displaced content in a rollback backup so a concurrent external writer's report is NEVER lost!
                 for (int i = committedCount - 1; i >= 0; i--)
                 {
                     var item = targets[i];
+                    string rbToken = Guid.NewGuid().ToString("N");
+                    string rbBak = item.FinalPath + ".rb.bak." + rbToken;
+                    string rb2Bak = item.FinalPath + ".rb2.bak." + rbToken;
                     try
                     {
                         if (item.ReplacedExisting && File.Exists(item.BakPath))
                         {
                             if (File.Exists(item.FinalPath))
-                                File.Replace(item.BakPath, item.FinalPath, null, ignoreMetadataErrors: true);
+                            {
+                                if (TryReadTextExact(item.FinalPath, out string curContent) &&
+                                    !string.Equals(curContent, item.Content, StringComparison.Ordinal))
+                                {
+                                    Console.Error.WriteLine($"WARN: Report rollback preserved external update at {item.FinalPath} (prior backup kept at {item.BakPath}).");
+                                    continue;
+                                }
+
+                                try
+                                {
+                                    File.Replace(item.BakPath, item.FinalPath, rbBak, ignoreMetadataErrors: true);
+                                }
+                                catch (Exception rbEx)
+                                {
+                                    if (!File.Exists(item.FinalPath) && File.Exists(rbBak))
+                                        try { File.Move(rbBak, item.FinalPath, overwrite: false); } catch { }
+                                    if (!File.Exists(item.FinalPath) && File.Exists(item.BakPath))
+                                        try { File.Move(item.BakPath, item.FinalPath, overwrite: false); } catch { }
+                                    Console.Error.WriteLine($"WARN: Report rollback replace failed for {item.FinalPath}: {rbEx.Message}");
+                                    continue;
+                                }
+
+                                if (TryReadTextExact(rbBak, out string displaced) &&
+                                    string.Equals(displaced, item.Content, StringComparison.Ordinal))
+                                {
+                                    try { File.Delete(rbBak); } catch { }
+                                }
+                                else if (File.Exists(rbBak))
+                                {
+                                    // Another writer updated FinalPath right before rollback Replace! Restore their file!
+                                    try
+                                    {
+                                        File.Replace(rbBak, item.FinalPath, rb2Bak, ignoreMetadataErrors: true);
+                                        if (File.Exists(rb2Bak))
+                                        {
+                                            Console.Error.WriteLine($"WARN: Restored newer external report at {item.FinalPath} (prior version preserved at {rb2Bak}).");
+                                        }
+                                    }
+                                    catch (Exception restoreEx)
+                                    {
+                                        if (!File.Exists(item.FinalPath) && File.Exists(rb2Bak))
+                                            try { File.Move(rb2Bak, item.FinalPath, overwrite: false); } catch { }
+                                        if (!File.Exists(item.FinalPath) && File.Exists(rbBak))
+                                            try { File.Move(rbBak, item.FinalPath, overwrite: false); } catch { }
+                                        Console.Error.WriteLine($"WARN: Failed to restore external report at {item.FinalPath}: {restoreEx.Message} (copies: {rbBak}, {rb2Bak})");
+                                    }
+                                }
+                            }
                             else
-                                File.Move(item.BakPath, item.FinalPath);
+                            {
+                                File.Move(item.BakPath, item.FinalPath, overwrite: false);
+                            }
                         }
                         else if (!item.ReplacedExisting && File.Exists(item.FinalPath))
                         {
-                            File.Delete(item.FinalPath);
+                            // Move to private quarantine before deleting so we verify the exact displaced bytes
+                            // belong to THIS transaction (closing read-then-delete TOCTOU races).
+                            if (TryReadTextExact(item.FinalPath, out string curContent) &&
+                                !string.Equals(curContent, item.Content, StringComparison.Ordinal))
+                            {
+                                Console.Error.WriteLine($"WARN: Report rollback did not delete externally updated {item.FinalPath}.");
+                                continue;
+                            }
+                            File.Move(item.FinalPath, rbBak, overwrite: false);
+                            if (TryReadTextExact(rbBak, out string movedContent) &&
+                                string.Equals(movedContent, item.Content, StringComparison.Ordinal))
+                            {
+                                try { File.Delete(rbBak); } catch { }
+                            }
+                            else if (File.Exists(rbBak))
+                            {
+                                try { File.Move(rbBak, item.FinalPath, overwrite: false); }
+                                catch { Console.Error.WriteLine($"WARN: Preserved external report copy at {rbBak}."); }
+                            }
                         }
                     }
-                    catch { }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"WARN: Report rollback error for {item.FinalPath}: {ex.Message}");
+                    }
                 }
                 if (committedCount < targets.Count)
                 {
@@ -564,7 +646,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     try
                     {
                         if (!File.Exists(failed.FinalPath) && File.Exists(failed.BakPath))
-                            File.Move(failed.BakPath, failed.FinalPath);
+                            File.Move(failed.BakPath, failed.FinalPath, overwrite: false);
                     }
                     catch { }
                 }
@@ -577,6 +659,20 @@ namespace MonsterPathPredictor.ReplayCertifier
                     try { if (File.Exists(targets[i].TmpPath)) File.Delete(targets[i].TmpPath); } catch { }
                 }
                 ReleaseReportMutexes(mutexes);
+            }
+        }
+
+        private static bool TryReadTextExact(string path, out string content)
+        {
+            content = null;
+            try
+            {
+                content = File.ReadAllText(path, new UTF8Encoding(false));
+                return true;
+            }
+            catch
+            {
+                return false;
             }
         }
 

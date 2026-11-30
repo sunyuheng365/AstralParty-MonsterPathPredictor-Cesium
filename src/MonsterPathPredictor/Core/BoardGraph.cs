@@ -115,12 +115,14 @@ namespace MonsterPathPredictor.Core
         private readonly Dictionary<int, int[]> _validNeighbors = new Dictionary<int, int[]>();
         private readonly Dictionary<int, List<int>> _reverseAdjacency = new Dictionary<int, List<int>>();
         private readonly ConcurrentDictionary<int, ShortestPathField> _shortestPathCache = new ConcurrentDictionary<int, ShortestPathField>();
+        private readonly object _shortestPathCacheGate = new object();
         private readonly int _activeNodeCount;
         private readonly int _activeDirectedEdgeCount;
 
         public int Count => _nodes.Count;
         public int ActiveNodeCount => _activeNodeCount;
         public int ActiveDirectedEdgeCount => _activeDirectedEdgeCount;
+        internal int CachedShortestPathTargetCount => _shortestPathCache.Count;
 
         /// <summary>
         /// Shared board admission check: requires at least 2 active non-negative nodes and at least 1 active edge.
@@ -460,9 +462,16 @@ namespace MonsterPathPredictor.Core
             }
 
             var built = new ShortestPathField(targetLandId, distances, exactCounts, exactIntCounts, logCounts);
-            if (_shortestPathCache.Count < MaxCachedShortestPathTargets)
+            lock (_shortestPathCacheGate)
             {
-                _shortestPathCache.TryAdd(targetLandId, built);
+                if (_shortestPathCache.TryGetValue(targetLandId, out var existing))
+                {
+                    return existing;
+                }
+                if (_shortestPathCache.Count < MaxCachedShortestPathTargets)
+                {
+                    _shortestPathCache.TryAdd(targetLandId, built);
+                }
             }
             return built;
         }

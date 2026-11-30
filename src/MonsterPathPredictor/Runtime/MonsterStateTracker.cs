@@ -373,7 +373,53 @@ namespace MonsterPathPredictor.Runtime
         }
 
         private const int MaxQueuedEvents = 256;
+        private const int MaxRetainedPresenceRecords = 2048;
+        private const int MaxFoldedSpawnsPerSurvivor = 16;
+        private const int MaxEarlierDisappearsPerSurvivor = 32;
         private const double RetiredMonsterGraceSec = 30.0;
+
+        /// <summary>
+        /// Immutable main-thread snapshot published via <see cref="Volatile.Write{T}(ref T, T)"/> so
+        /// protocol callbacks never traverse Unity scene objects, <c>Players.All()</c>, <c>BuffContainer._buffDict</c>,
+        /// or mutable tracker dictionaries off the main thread.
+        /// </summary>
+        private sealed class CombatCaptureContext
+        {
+            public static readonly CombatCaptureContext Empty = new CombatCaptureContext(
+                0L, 0L, 0, 0L, -1,
+                new Dictionary<long, int>(0),
+                new Dictionary<long, IReadOnlyList<LiveBuffEntry>>(0),
+                new HashSet<long>());
+
+            public readonly long MatchRoomId;
+            public readonly long MatchStartTime;
+            public readonly int LayoutGeneration;
+            public readonly long ActiveActorId;
+            public readonly int CurrentRound;
+            public readonly Dictionary<long, int> UnitLandIds;
+            public readonly Dictionary<long, IReadOnlyList<LiveBuffEntry>> UnitBossMarks;
+            public readonly HashSet<long> HeroUnitIds;
+
+            public CombatCaptureContext(
+                long matchRoomId,
+                long matchStartTime,
+                int layoutGeneration,
+                long activeActorId,
+                int currentRound,
+                Dictionary<long, int> unitLandIds,
+                Dictionary<long, IReadOnlyList<LiveBuffEntry>> unitBossMarks,
+                HashSet<long> heroUnitIds)
+            {
+                MatchRoomId = matchRoomId;
+                MatchStartTime = matchStartTime;
+                LayoutGeneration = layoutGeneration;
+                ActiveActorId = activeActorId;
+                CurrentRound = currentRound;
+                UnitLandIds = unitLandIds;
+                UnitBossMarks = unitBossMarks;
+                HeroUnitIds = heroUnitIds;
+            }
+        }
 
         private struct ProtocolTurnEvent
         {
@@ -399,7 +445,7 @@ namespace MonsterPathPredictor.Runtime
             public bool IsPursuit;
             public bool IsExitPursuit;
             public bool IsSpawn;
-            public long SpawnPayloadHash;
+            public long SpawnPresenceSeq;
             public bool DuringPendingTransition;
             public bool NeedsLayoutValidation;
             public double TimestampSec;
@@ -560,6 +606,25 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<ActiveSkillMoveWatch> _activeSkillMoveWatches = new List<ActiveSkillMoveWatch>(4);
         private readonly List<(BattlePlayerData Pd, long UnitId, CharacterType CharType)> _rosterEntriesBuf =
             new List<(BattlePlayerData, long, CharacterType)>(24);
+        // Reusable main-thread snapshot scratch collections (Opt #3: zero per-120ms-sync dict/set churn).
+        private readonly Dictionary<long, int> _snapPlayerPositionsBuf = new Dictionary<long, int>(8);
+        private readonly Dictionary<int, long> _snapHeroIdToPlayerIdBuf = new Dictionary<int, long>(8);
+        private readonly HashSet<long> _snapSeenPlayerIdsBuf = new HashSet<long>();
+        private readonly HashSet<long> _snapPresentUnitIdsBuf = new HashSet<long>();
+        private readonly HashSet<long> _snapRosterAliveIdsBuf = new HashSet<long>();
+        private readonly HashSet<long> _snapExplicitDeadMonsterIdsBuf = new HashSet<long>();
+        private readonly HashSet<long> _snapAllSeenUnitIdsBuf = new HashSet<long>();
+        private readonly HashSet<long> _snapConflictingUnitIdsBuf = new HashSet<long>();
+        private readonly HashSet<long> _snapReseededActionEndBuf = new HashSet<long>();
+        private readonly HashSet<long> _snapArrivalSuspendedWardenIdsBuf = new HashSet<long>();
+        private readonly Dictionary<long, (string Name, bool IsProvisional)> _snapNameLookupBuf =
+            new Dictionary<long, (string, bool)>(16);
+        private readonly HashSet<long> _snapQuarantinedHiddenIdsBuf = new HashSet<long>();
+        private readonly HashSet<long> _snapRecordedHeroIdsBuf = new HashSet<long>();
+        private readonly HashSet<long> _snapRecordedMonsterIdsBuf = new HashSet<long>();
+        private readonly List<LiveMonsterInfo> _snapLogicalMonstersBuf = new List<LiveMonsterInfo>(16);
+        private CombatCaptureContext _combatCaptureContext = CombatCaptureContext.Empty;
+        private volatile bool _presenceOverflowRequiresSnapshot;
         private readonly List<long> _replacedUnitIdsBuf = new List<long>(16);
         private readonly List<long> _spawnReplacedUnitIdsBuf = new List<long>(8);
         private readonly HashSet<long> _pendingReplacedUnitIdsForSnapshot = new HashSet<long>();
@@ -734,8 +799,22 @@ namespace MonsterPathPredictor.Runtime
         private long _lastExitedMatchRoomId;
         private long _lastExitedMatchStartTime;
         private int _matchGeneration;
+        private int _collectionEpoch;
+        private int _matchHandoffEpoch;
         private bool _hooked;
         private volatile bool _acceptEvents;
+
+        private bool CanPublishLocked(int entryCollectionEpoch)
+        {
+            return _acceptEvents && entryCollectionEpoch == _collectionEpoch;
+        }
+
+        private bool CanPublishUnstampedLocked(int entryCollectionEpoch, int entryHandoffEpoch)
+        {
+            return _acceptEvents &&
+                   entryCollectionEpoch == _collectionEpoch &&
+                   entryHandoffEpoch == _matchHandoffEpoch;
+        }
 
         private static double MonotonicSeconds()
         {
@@ -809,7 +888,12 @@ namespace MonsterPathPredictor.Runtime
 
         public void Stop()
         {
-            _acceptEvents = false;
+            lock (_eventOrderLock)
+            {
+                _acceptEvents = false;
+                _collectionEpoch++;
+                _matchHandoffEpoch++;
+            }
             if (!_hooked) return;
             _hooked = false;
             if (ReferenceEquals(_activeInstance, this)) _activeInstance = null;
@@ -835,12 +919,39 @@ namespace MonsterPathPredictor.Runtime
 
         public void SetEventCollectionEnabled(bool enabled)
         {
-            if (_acceptEvents == enabled) return;
-            _acceptEvents = enabled;
-            if (!enabled)
+            bool shouldReset = false;
+            lock (_eventOrderLock)
             {
+                if (_acceptEvents == enabled) return;
+                _acceptEvents = enabled;
+                if (!enabled)
+                {
+                    _collectionEpoch++;
+                    _matchHandoffEpoch++;
+                    shouldReset = true;
+                }
+            }
+            if (shouldReset)
+            {
+                UnhookMinimapMove();
                 Reset();
             }
+        }
+
+        /// <summary>
+        /// Single teardown owner for confirmed battle exit: closes event ingestion, advances collection/handoff
+        /// epochs under <see cref="_eventOrderLock"/>, detaches the minimap move signal, and resets tracker state once.
+        /// </summary>
+        public void DisableCollectionAndReset()
+        {
+            lock (_eventOrderLock)
+            {
+                _acceptEvents = false;
+                _collectionEpoch++;
+                _matchHandoffEpoch++;
+            }
+            UnhookMinimapMove();
+            Reset();
         }
 
         public long LocalPlayerId => _localPlayerId;
@@ -912,16 +1023,6 @@ namespace MonsterPathPredictor.Runtime
             _ackedTransitionSourceLayoutGen = -1;
             _ackedTransitionTargetLayoutGen = -1;
             _consumedMigrationTransitionVersion = 0;
-            lock (_eventOrderLock)
-            {
-                _advertisedMapIndex = -1;
-                _capturedMapIndex = -1;
-                _pendingTargetMapIndex = -1;
-                _pendingMapTransitionTargetByVersion.Clear();
-                _mapTransitionTargetHistoryByVersion.Clear();
-                _canceledMapTransitionVersions.Clear();
-                _activeSkillMoveWatches.Clear();
-            }
             _nextRelocSubIndex = 0;
             _pendingLogicalRelocByUnit.Clear();
             _observedWalkSinceSnapshotIds.Clear();
@@ -944,22 +1045,33 @@ namespace MonsterPathPredictor.Runtime
             _parkedOtherMatchSkills.Clear();
             lock (_eventOrderLock)
             {
+                _collectionEpoch++;
+                _matchHandoffEpoch++;
+                _advertisedMapIndex = -1;
+                _capturedMapIndex = -1;
+                _pendingTargetMapIndex = -1;
+                _pendingMapLayoutTransition = false;
+                _pendingMapTransitionTargetByVersion.Clear();
+                _mapTransitionTargetHistoryByVersion.Clear();
+                _canceledMapTransitionVersions.Clear();
+                _activeSkillMoveWatches.Clear();
                 _protocolTurnQueue.Clear();
                 _presenceEventQueue.Clear();
                 _presenceCompactionThreshold = MaxQueuedEvents;
+                _presenceOverflowRequiresSnapshot = false;
                 _relocationQueue.Clear();
                 _liveAttrQueue.Clear();
                 _moveWalkQueue.Clear();
                 _skillMoveQueue.Clear();
                 _combatQueue.Clear();
                 _thiefStealQueue.Clear();
+                _battleRegistry.Reset();
             }
             _freshSpawnVisibilityExemptIds.Clear();
             _quarantinedHeroIds.Clear();
             _quarantinedMonsterIds.Clear();
             _retiredZeroHpWardenIds.Clear();
             _pendingPursuitByMonster.Clear();
-            _battleRegistry.Reset();
             _unitBuffLedgers.Clear();
             _skillMoveBundles.Clear();
             _eventHpByUnit.Clear();
@@ -986,7 +1098,26 @@ namespace MonsterPathPredictor.Runtime
             _lastWalkEventSecByUnit.Clear();
             _freshSpawnedMonsterIds.Clear();
             _hasSeenFreshFullSnapshot = false;
-            _pendingMapLayoutTransition = false;
+            // R9-M8: Clear reference-bearing scratch buffers while preserving list capacity.
+            _rosterEntriesBuf.Clear();
+            _reconcileBuf.Clear();
+            _snapLogicalMonstersBuf.Clear();
+            _snapNameLookupBuf.Clear();
+            _snapPlayerPositionsBuf.Clear();
+            _snapHeroIdToPlayerIdBuf.Clear();
+            _snapSeenPlayerIdsBuf.Clear();
+            _snapPresentUnitIdsBuf.Clear();
+            _snapRosterAliveIdsBuf.Clear();
+            _snapExplicitDeadMonsterIdsBuf.Clear();
+            _snapAllSeenUnitIdsBuf.Clear();
+            _snapConflictingUnitIdsBuf.Clear();
+            _snapReseededActionEndBuf.Clear();
+            _snapArrivalSuspendedWardenIdsBuf.Clear();
+            _snapQuarantinedHiddenIdsBuf.Clear();
+            _snapRecordedHeroIdsBuf.Clear();
+            _snapRecordedMonsterIdsBuf.Clear();
+            _liveBuffScratchBuf.Clear();
+            Volatile.Write(ref _combatCaptureContext, CombatCaptureContext.Empty);
             _ackedMapIndexTransitionVersion = Volatile.Read(ref _mapIndexTransitionVersion);
             _prevAckedTransitionVersion = _ackedMapIndexTransitionVersion;
             _lastCapturedLandManager = null;

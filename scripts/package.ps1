@@ -56,7 +56,11 @@ try {
     $fixedZipTime = [DateTimeOffset]::new(2026, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
     $archive = [System.IO.Compression.ZipFile]::Open($tmpZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
     try {
-        $orderedFiles = @(Get-ChildItem -LiteralPath $stageModDir -File | Sort-Object { $_.Name })
+        $orderedFiles = [System.IO.FileInfo[]]@(Get-ChildItem -LiteralPath $stageModDir -File)
+        [Array]::Sort($orderedFiles, [Comparison[System.IO.FileInfo]]{
+            param($a, $b)
+            [System.StringComparer]::Ordinal.Compare($a.Name, $b.Name)
+        })
         foreach ($file in $orderedFiles) {
             $entryName = "$modId/$($file.Name)"
             $entry = $archive.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::Optimal)

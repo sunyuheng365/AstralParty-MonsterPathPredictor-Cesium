@@ -460,6 +460,54 @@ namespace MonsterPathPredictor.Tests
             Assert.False(s1.PlanInputsEqual(s3));
         }
 
+        [Fact]
+        public void R9_CoreFixes_MatchKeyedBattleRegistry_BoundaryRules_And_StrictShortestPathCacheCap()
+        {
+            // R9-H2: CombatBattleRegistry isolates BattleIds by (MatchRoomId, MatchStartTime) and RetainMatch prunes outgoing matches.
+            var reg = new CombatBattleRegistry();
+            Assert.True(reg.TryRegisterFirstReceipt(100L, 1000L, 42L));
+            Assert.False(reg.TryRegisterFirstReceipt(100L, 1000L, 42L)); // duplicate in same match
+            Assert.True(reg.TryRegisterFirstReceipt(200L, 2000L, 42L));  // same BattleId in new match allowed!
+            reg.RetainMatch(200L, 2000L);
+            Assert.False(reg.TryRegisterFirstReceipt(200L, 2000L, 42L)); // incoming match retained
+            Assert.True(reg.TryRegisterFirstReceipt(100L, 1000L, 42L));  // outgoing match pruned
+
+            // R9-M1, R9-M2, R9-H6, R9-H7: Shared ReplayBoundaryRules predicates.
+            Assert.False(ReplayBoundaryRules.ShouldAcceptExplicitRoundAdvance(4, 3));
+            Assert.False(ReplayBoundaryRules.ShouldAcceptExplicitRoundAdvance(4, 4));
+            Assert.False(ReplayBoundaryRules.ShouldAcceptExplicitRoundAdvance(4, -1));
+            Assert.True(ReplayBoundaryRules.ShouldAcceptExplicitRoundAdvance(4, 5));
+            Assert.True(ReplayBoundaryRules.ShouldAcceptExplicitRoundAdvance(-1, 1));
+            Assert.False(ReplayBoundaryRules.HasValidCombatParticipant(0, 0));
+            Assert.True(ReplayBoundaryRules.HasValidCombatParticipant(100, 0));
+            Assert.True(ReplayBoundaryRules.HasValidCombatParticipant(0, 200));
+            Assert.False(ReplayBoundaryRules.IsUnitOnCurrentLayout(1, 2));
+            Assert.False(ReplayBoundaryRules.IsUnitOnCurrentLayout(0, 0));
+            Assert.True(ReplayBoundaryRules.IsUnitOnCurrentLayout(2, 2));
+            long h1 = ReplayBoundaryRules.ComputeSpawnPayloadHash(1018, 5, 4, 10, true, 10, 1, 7, new[] { 6 });
+            long h2 = ReplayBoundaryRules.ComputeSpawnPayloadHash(1018, 5, 4, 10, true, 10, 1, 7, new[] { 6 });
+            long h3 = ReplayBoundaryRules.ComputeSpawnPayloadHash(1018, 5, 4, 10, true, 10, 1, 8, new[] { 6 });
+            Assert.NotEqual(0L, h1);
+            Assert.Equal(h1, h2);
+            Assert.NotEqual(h1, h3);
+
+            // R9-L1: BoardGraph._shortestPathCache strictly enforces the 256-target cap under heavy concurrency!
+            var bigNodes = new List<LandNodeSnapshot>(300);
+            for (int i = 0; i < 300; i++)
+            {
+                int next = (i + 1) % 300;
+                int prev = (i + 299) % 300;
+                bigNodes.Add(new LandNodeSnapshot(i, new[] { next, prev }));
+            }
+            var bigBoard = new BoardGraph(bigNodes);
+            System.Threading.Tasks.Parallel.For(0, 300, target =>
+            {
+                var field = bigBoard.ComputeShortestPathsTo(target);
+                Assert.Equal(0, field.GetDistance(target));
+            });
+            Assert.Equal(256, bigBoard.CachedShortestPathTargetCount);
+        }
+
 #if HAS_GAME_REFS
         [Fact]
         public void R1_TrackerFixes_Canceled1086_Repeated1086_And_RetiredDuplicateSpawn()
@@ -1054,7 +1102,8 @@ namespace MonsterPathPredictor.Tests
             mDrainEv.Invoke(tr, null);
             Assert.Equal(9, ((Dictionary<long, int>)fEventHp.GetValue(tr))[1L]);
             var reg = (CombatBattleRegistry)fBattleReg.GetValue(tr);
-            Assert.False(reg.TryRegisterFirstReceipt(543L)); // Already registered on match adoption -> no duplicate!
+            Assert.False(reg.TryRegisterFirstReceipt(200L, 2000L, 543L)); // Already registered on match adoption -> no duplicate!
+            Assert.True(reg.TryRegisterFirstReceipt(300L, 3000L, 543L));  // Isolated by match identity -> different room allowed!
             var pendingCombats = (System.Collections.IDictionary)fPendingCombat.GetValue(tr);
             Assert.True(pendingCombats.Contains(701L));
             Assert.Single((System.Collections.IEnumerable)pendingCombats[701L]);
@@ -1519,6 +1568,250 @@ namespace MonsterPathPredictor.Tests
             }
             finally
             {
+                MonsterPathPredictor.Config.PredictorConfig.TestHookAfterPrimaryReplaceBeforeRollback = null;
+                CesiumLoader.SDK.Configuration.ModConfig.ClearCache();
+                MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
+                try { System.IO.Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void R9_RuntimeFixes_EpochStalled1086_DiceWatermark_CombatSnapshotAndDedup_MemoryCap_And_Teardown()
+        {
+            var t = typeof(MonsterStateTracker);
+            var fOrderLock = t.GetField("_eventOrderLock", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fAccept = t.GetField("_acceptEvents", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fPendingTrans = t.GetField("_pendingMapLayoutTransition", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fPendingTarget = t.GetField("_pendingTargetMapIndex", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fCapturedLm = t.GetField("_lastCapturedLandManager", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fPresenceQueue = t.GetField("_presenceEventQueue", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fOverflow = t.GetField("_presenceOverflowRequiresSnapshot", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fCombatQueue = t.GetField("_combatQueue", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fPendingDice = t.GetField("_pendingDiceByOwner", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fDiceQueue = t.GetField("_diceQueue", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fRosterBuf = t.GetField("_rosterEntriesBuf", BindingFlags.Instance | BindingFlags.NonPublic);
+            var fReconcileBuf = t.GetField("_reconcileBuf", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mMapChange = t.GetMethod("OnMapIndexChangedNotify", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mDice = t.GetMethod("OnThrowDiceNotify", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mSpawn = t.GetMethod("OnMonsterRefreshNotify", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mAttr = t.GetMethod("OnHeroAttrUpdated", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mBattle = t.GetMethod("OnBattleUpdate", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mDrainAttr = t.GetMethod("DrainLiveAttrAndRelocationQueues", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mDrainDice = t.GetMethod("DrainDiceQueue", BindingFlags.Instance | BindingFlags.NonPublic);
+            var mResetMatch = t.GetMethod("ResetForNewMatch", BindingFlags.Instance | BindingFlags.NonPublic);
+
+            // R9-H1 (Part A): Hold _eventOrderLock while a 1086 callback enters, then DisableCollectionAndReset() ->
+            // releasing the callback MUST NOT restore _pendingMapLayoutTransition or _pendingTargetMapIndex!
+            var trH1 = new MonsterStateTracker();
+            fAccept.SetValue(trH1, true);
+            fCapturedLm.SetValue(trH1, new object());
+            object orderLock = fOrderLock.GetValue(trH1);
+            using (var started = new System.Threading.ManualResetEventSlim(false))
+            {
+                System.Threading.Thread stalled1086;
+                lock (orderLock)
+                {
+                    stalled1086 = new System.Threading.Thread(() =>
+                    {
+                        started.Set();
+                        mMapChange.Invoke(trH1, new object[] { new MapIndexChangeS2C { MapId = 82017, NewIndex = 2 } });
+                    });
+                    stalled1086.Start();
+                    Assert.True(started.Wait(2000));
+                    System.Threading.Thread.Sleep(40); // Let callback read entryEpoch and block on _eventOrderLock!
+                    trH1.DisableCollectionAndReset();
+                }
+                Assert.True(stalled1086.Join(2000));
+            }
+            Assert.False((bool)fAccept.GetValue(trH1));
+            Assert.False((bool)fPendingTrans.GetValue(trH1));
+            Assert.Equal(-1, (int)fPendingTarget.GetValue(trH1));
+
+            // R9-H1 (Part B): Stalled unstamped 1086 across match handoff MUST also be rejected!
+            var trH1b = new MonsterStateTracker();
+            fAccept.SetValue(trH1b, true);
+            fCapturedLm.SetValue(trH1b, new object());
+            t.GetField("_matchRoomId", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(trH1b, 100L);
+            t.GetField("_matchStartTime", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(trH1b, 1000L);
+            object orderLockB = fOrderLock.GetValue(trH1b);
+            using (var startedB = new System.Threading.ManualResetEventSlim(false))
+            {
+                System.Threading.Thread stalledHandoff1086;
+                lock (orderLockB)
+                {
+                    stalledHandoff1086 = new System.Threading.Thread(() =>
+                    {
+                        startedB.Set();
+                        mMapChange.Invoke(trH1b, new object[] { new MapIndexChangeS2C { MapId = 82017, NewIndex = 3 } });
+                    });
+                    stalledHandoff1086.Start();
+                    Assert.True(startedB.Wait(2000));
+                    System.Threading.Thread.Sleep(40);
+                    mResetMatch.Invoke(trH1b, new object[] { 200L, 2000L, true });
+                }
+                Assert.True(stalledHandoff1086.Join(2000));
+            }
+            Assert.False((bool)fPendingTrans.GetValue(trH1b));
+            Assert.Equal(-1, (int)fPendingTarget.GetValue(trH1b));
+
+            // R9-H2 + R9-H3: Empty combat phase does NOT consume BattleId; real phase captures immutable context;
+            // duplicate BattleId is rejected atomically under _eventOrderLock.
+            var trH2 = new MonsterStateTracker();
+            fAccept.SetValue(trH2, true);
+            t.GetField("_layoutGeneration", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(trH2, 1);
+            var ctxType = t.GetNestedType("CombatCaptureContext", BindingFlags.NonPublic);
+            var ctxCtor = ctxType.GetConstructors()[0];
+            var marks = new Dictionary<long, IReadOnlyList<LiveBuffEntry>> { [1L] = new[] { new LiveBuffEntry(77, 2101001, 1, 0, true) } };
+            var lands = new Dictionary<long, int> { [701L] = 4, [1L] = 4 };
+            object immCtx = ctxCtor.Invoke(new object[] { 0L, 0L, 1, 701L, 3, lands, marks, new HashSet<long> { 1L } });
+            t.GetField("_combatCaptureContext", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(trH2, immCtx);
+            mBattle.Invoke(trH2, new object[] { new party.model.Battle { BattleId = 8801 } }); // no participants -> ignored!
+            Assert.Empty((System.Collections.IEnumerable)fCombatQueue.GetValue(trH2));
+            mBattle.Invoke(trH2, new object[] { new party.model.Battle { BattleId = 8801, Attacker = new party.model.BattleRole { PlayerId = 701 }, Defender = new party.model.BattleRole { PlayerId = 1 } } });
+            mBattle.Invoke(trH2, new object[] { new party.model.Battle { BattleId = 8801, Attacker = new party.model.BattleRole { PlayerId = 701 }, Defender = new party.model.BattleRole { PlayerId = 1 } } }); // dup
+            Assert.Single((System.Collections.IEnumerable)fCombatQueue.GetValue(trH2));
+
+            // R9-H4: Replacement spawn + ThrowDice arriving AFTER presence drain MUST NOT be discarded by DrainDiceQueue!
+            var trH4 = new MonsterStateTracker();
+            fAccept.SetValue(trH4, true);
+            t.GetField("_layoutGeneration", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(trH4, 1);
+            var dis = new UpdateHeroAttrS2C { PlayerId = 701 };
+            dis.EffectDatas.Add(new HeroAttrEffect { PlayerId = 701, Disappear = new HeroDisappearS2C { PlayerId = 701 } });
+            mAttr.Invoke(trH4, new object[] { dis });
+            mDrainAttr.Invoke(trH4, null); // closes incarnation 1 at seqWatermark!
+            // Now replacement 1018 + 5022 roll arrive BEFORE next presence drain:
+            mSpawn.Invoke(trH4, new object[] { new MonsterRefreshS2C { Monster = new party.model.Player { Id = 701, Hero = new party.model.Hero { HeroId = 1001, NodeId = 2, Hp = 10, MaxHp = 10 } } } });
+            mDice.Invoke(trH4, new object[] { new ThrowDiceS2C { PlayerId = 701 } });
+            mDrainDice.Invoke(trH4, null); // MUST leave roll queued because EventSeq > _lastDrainedPresenceSeq!
+            Assert.Single((System.Collections.IEnumerable)fDiceQueue.GetValue(trH4));
+            Assert.False(((System.Collections.IDictionary)fPendingDice.GetValue(trH4)).Contains(701L));
+            // Next drain processes replacement spawn FIRST, then delivers the roll cleanly!
+            mDrainAttr.Invoke(trH4, null);
+            mDrainDice.Invoke(trH4, null);
+            Assert.Empty((System.Collections.IEnumerable)fDiceQueue.GetValue(trH4));
+            Assert.True(((System.Collections.IDictionary)fPendingDice.GetValue(trH4)).Contains(701L));
+
+            // R9-M8 + Opt #4: DisableCollectionAndReset advances MatchGeneration ONCE and clears reference-bearing buffers!
+            int genBefore = trH4.MatchGeneration;
+            ((System.Collections.IList)fReconcileBuf.GetValue(trH4)).Add((701L, new object()));
+            trH4.DisableCollectionAndReset();
+            Assert.Equal(genBefore + 1, trH4.MatchGeneration);
+            Assert.Empty((System.Collections.IEnumerable)fRosterBuf.GetValue(trH4));
+            Assert.Empty((System.Collections.IEnumerable)fReconcileBuf.GetValue(trH4));
+            var popup = new MonsterPickerPopup();
+            var fVisBuf = typeof(MonsterPickerPopup).GetField("_visibleMonstersBuf", BindingFlags.Instance | BindingFlags.NonPublic);
+            ((System.Collections.IList)fVisBuf.GetValue(popup)).Add(new LiveMonsterInfo { State = new MonsterState { MonsterId = 701 } });
+            popup.Hide();
+            Assert.Empty((System.Collections.IEnumerable)fVisBuf.GetValue(popup));
+
+            // R9-M9: Presence queue memory ceiling bounds retained entries at <= 2048 and flags snapshot required!
+            var trM9 = new MonsterStateTracker();
+            fAccept.SetValue(trM9, true);
+            for (int i = 1; i <= 2500; i++)
+            {
+                var u = new UpdateHeroAttrS2C { PlayerId = 50000 + i };
+                u.EffectDatas.Add(new HeroAttrEffect { PlayerId = 50000 + i, Disappear = new HeroDisappearS2C { PlayerId = 50000 + i } });
+                mAttr.Invoke(trM9, new object[] { u });
+            }
+            Assert.True(((System.Collections.ICollection)fPresenceQueue.GetValue(trM9)).Count <= 2048);
+            Assert.True((bool)fOverflow.GetValue(trM9));
+        }
+
+        [Fact]
+        public void R9_ConfigFixes_NumericEquality_MandatoryLock_FileLockFallback_And_Rollback1177Recovery()
+        {
+            // R9-M4: Exact 64-bit long comparison, nonfinite rejection, bounded finite float precision.
+            Assert.False(MonsterPathPredictor.Config.PredictorConfig.JsonValuesEqual(9007199254740992L, 9007199254740993L));
+            Assert.False(MonsterPathPredictor.Config.PredictorConfig.JsonValuesEqual(float.PositiveInfinity, 1e300d));
+            Assert.False(MonsterPathPredictor.Config.PredictorConfig.JsonValuesEqual(double.NaN, double.NaN));
+            Assert.False(MonsterPathPredictor.Config.PredictorConfig.JsonValuesEqual(float.NaN, float.NaN));
+            Assert.False(MonsterPathPredictor.Config.PredictorConfig.JsonValuesEqual(16777216.0f, 16777217L));
+            Assert.True(MonsterPathPredictor.Config.PredictorConfig.JsonValuesEqual(0.18f, 0.18d));
+            Assert.True(MonsterPathPredictor.Config.PredictorConfig.JsonValuesEqual(12.0f, 12L));
+
+            string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "mpp_r9_cfg_" + System.Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(tempDir);
+            int savedTimeout = MonsterPathPredictor.Config.PredictorConfig.TestConfigLockTimeoutMs;
+            try
+            {
+                string cfgPath = System.IO.Path.Combine(tempDir, "config.json");
+                string modId = "TestMppR9_" + System.Guid.NewGuid().ToString("N");
+                MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
+                MonsterPathPredictor.Config.PredictorConfig.TestConfigLockTimeoutMs = 60;
+
+                var cfg = CesiumLoader.SDK.Configuration.ModConfig.ForModId(modId, tempDir);
+                MonsterPathPredictor.Config.PredictorConfig.Load(cfg, isInitial: true, out bool initOk);
+                Assert.True(initOk);
+
+                var getAdapter = typeof(MonsterPathPredictor.Config.PredictorConfig).GetMethod("GetAdapter", BindingFlags.Static | BindingFlags.NonPublic);
+                var adapter = (IConfigStore)getAdapter.Invoke(null, new object[] { cfg });
+                string beforeLockText = System.IO.File.ReadAllText(cfgPath);
+
+                // R9-H8 (Part A): Named mutex held by another thread MUST abort save retryably (NOT run unprotected!).
+                var adapterType = adapter.GetType();
+                string mutexName = (string)adapterType.GetMethod("ComputeConfigMutexName", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { cfgPath });
+                using (var acquiredEvt = new System.Threading.ManualResetEventSlim(false))
+                using (var releaseEvt = new System.Threading.ManualResetEventSlim(false))
+                {
+                    var holder = new System.Threading.Thread(() =>
+                    {
+                        using (var m = new System.Threading.Mutex(false, mutexName))
+                        {
+                            m.WaitOne();
+                            acquiredEvt.Set();
+                            releaseEvt.Wait(3000);
+                            m.ReleaseMutex();
+                        }
+                    });
+                    holder.Start();
+                    Assert.True(acquiredEvt.Wait(2000));
+                    long rev1 = adapter.StoreRevision;
+                    adapter.Set("fontSize", 26);
+                    bool savedWhileLocked = adapter.TrySaveIfRevisionMatches(rev1, onlyIfDirty: false, out bool c1, out bool rf1, out _);
+                    Assert.False(savedWhileLocked);
+                    Assert.False(c1);
+                    Assert.False(rf1);
+                    Assert.Equal(beforeLockText, System.IO.File.ReadAllText(cfgPath));
+                    releaseEvt.Set();
+                    Assert.True(holder.Join(2000));
+                }
+
+                // R9-H8 (Part B): Tested file-lock fallback aborts when lock file is held and succeeds once released!
+                MonsterPathPredictor.Config.PredictorConfig.TestForceFileLockFallback = true;
+                using (var heldLockFs = new System.IO.FileStream(cfgPath + ".mpp.lock", System.IO.FileMode.OpenOrCreate, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None))
+                {
+                    long rev2 = adapter.StoreRevision;
+                    bool savedUnderFileLock = adapter.TrySaveIfRevisionMatches(rev2, onlyIfDirty: false, out _, out _, out _);
+                    Assert.False(savedUnderFileLock);
+                    Assert.Equal(beforeLockText, System.IO.File.ReadAllText(cfgPath));
+                }
+                long rev3 = adapter.StoreRevision;
+                Assert.True(adapter.TrySaveIfRevisionMatches(rev3, onlyIfDirty: false, out _, out _, out _));
+                MonsterPathPredictor.Config.PredictorConfig.TestForceFileLockFallback = false;
+
+                // R9-H9: Simulated Windows error-1177 failure during rollback MUST restore config.json (never leave it missing!).
+                string e1Json = "{\"configVersion\":3,\"pickerHotkey\":\"F10\",\"clearHotkey\":\"Escape\",\"fontSize\":21,\"lineWidth\":4.5}";
+                long revBeforeConflict = adapter.StoreRevision;
+                adapter.Set("lineWidth", 7.0f);
+                System.IO.File.WriteAllText(cfgPath, e1Json);
+                MonsterPathPredictor.Config.PredictorConfig.TestHookRollbackReplaceOverride = (src, dst, bak) =>
+                {
+                    // Simulate ReplaceFileW error 1177: destination moved to backup, leaving dst missing, then failure!
+                    if (System.IO.File.Exists(dst)) System.IO.File.Move(dst, bak);
+                    throw new System.IO.IOException("Simulated Windows ReplaceFileW error 1177");
+                };
+                bool saved1177 = adapter.TrySaveIfRevisionMatches(revBeforeConflict, onlyIfDirty: false, out _, out bool rf1177, out _);
+                MonsterPathPredictor.Config.PredictorConfig.TestHookRollbackReplaceOverride = null;
+                Assert.False(saved1177);
+                Assert.True(rf1177);
+                Assert.True(System.IO.File.Exists(cfgPath)); // Public config.json MUST NOT be left missing!
+                Assert.Equal(e1Json, System.IO.File.ReadAllText(cfgPath)); // E1 restored intact!
+            }
+            finally
+            {
+                MonsterPathPredictor.Config.PredictorConfig.TestConfigLockTimeoutMs = savedTimeout;
+                MonsterPathPredictor.Config.PredictorConfig.TestForceFileLockFallback = false;
+                MonsterPathPredictor.Config.PredictorConfig.TestHookRollbackReplaceOverride = null;
                 MonsterPathPredictor.Config.PredictorConfig.TestHookAfterPrimaryReplaceBeforeRollback = null;
                 CesiumLoader.SDK.Configuration.ModConfig.ClearCache();
                 MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();

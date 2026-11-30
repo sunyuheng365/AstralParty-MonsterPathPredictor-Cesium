@@ -550,9 +550,17 @@ namespace MonsterPathPredictor.Runtime
 
                 if (disabled)
                 {
+                    if (pair.Key < 0) continue;
                     // Disabled placeholder tiles do not require neighbor metadata; record membership only.
                     presentNodeIds.Add(pair.Key);
                     nodes.Add(new LandNodeSnapshot(pair.Key, Array.Empty<int>(), true, pos.x, pos.y, pos.z));
+                    continue;
+                }
+
+                if (pair.Key < 0)
+                {
+                    // R9-M10: Reject negative active tile IDs so live admission matches BoardGraph filtering.
+                    complete = false;
                     continue;
                 }
 
@@ -583,8 +591,7 @@ namespace MonsterPathPredictor.Runtime
 
             // Validate active-graph closure and reject degenerate graphs with no active-to-active edges:
             // require every active node's non-sentinel neighbor (>= 0) to exist in presentNodeIds,
-            // and count ONLY distinct active-to-active edges toward activeEdgeCount.
-            int activeEdgeCount = 0;
+            // and verify the constructed BoardGraph itself passes IsCompletePlayableBoard() before publishing!
             if (complete && activeNodeIds.Count >= 2)
             {
                 for (int i = 0; i < nodes.Count; i++)
@@ -595,27 +602,24 @@ namespace MonsterPathPredictor.Runtime
                     for (int j = 0; j < nbs.Length; j++)
                     {
                         int nid = nbs[j];
-                        if (nid >= 0)
+                        if (nid >= 0 && !presentNodeIds.Contains(nid))
                         {
-                            if (!presentNodeIds.Contains(nid))
-                            {
-                                complete = false;
-                                break;
-                            }
-                            if (nid != node.Id && activeNodeIds.Contains(nid)) activeEdgeCount++;
+                            complete = false;
+                            break;
                         }
                     }
                     if (!complete) break;
                 }
             }
 
-            isComplete = complete && activeNodeIds.Count >= 2 && activeEdgeCount > 0;
+            var graph = new BoardGraph(nodes);
+            isComplete = complete && graph.IsCompletePlayableBoard();
             if (isComplete)
             {
                 _currentLayoutLandById.Clear();
                 foreach (var kv in liveLandObjs) _currentLayoutLandById[kv.Key] = kv.Value;
             }
-            return new BoardGraph(nodes);
+            return graph;
         }
 
 

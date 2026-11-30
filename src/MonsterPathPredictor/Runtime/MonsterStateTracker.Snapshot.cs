@@ -51,6 +51,7 @@ namespace MonsterPathPredictor.Runtime
                 matchSync == MatchSyncResult.InitialAcquired ||
                 matchSync == MatchSyncResult.Unavailable ||
                 sampleRejected ||
+                _presenceOverflowRequiresSnapshot ||
                 board == null ||
                 battle == null)
             {
@@ -98,18 +99,19 @@ namespace MonsterPathPredictor.Runtime
             bool allowAbsenceIncrementThisSample = (curUnityFrame != _lastAbsenceStepFrame);
             _lastAbsenceStepFrame = curUnityFrame;
 
-            var playerPositions = new Dictionary<long, int>();
-            var heroIdToPlayerId = new Dictionary<int, long>();
-            var seenPlayerIds = new HashSet<long>();
-            var presentUnitIds = new HashSet<long>();
-            var rosterAliveIds = new HashSet<long>();
-            var explicitDeadMonsterIds = new HashSet<long>();
+            // Opt #3: Reuse main-thread scratch collections across 120ms syncs (cleared on teardown).
+            var playerPositions = _snapPlayerPositionsBuf; playerPositions.Clear();
+            var heroIdToPlayerId = _snapHeroIdToPlayerIdBuf; heroIdToPlayerId.Clear();
+            var seenPlayerIds = _snapSeenPlayerIdsBuf; seenPlayerIds.Clear();
+            var presentUnitIds = _snapPresentUnitIdsBuf; presentUnitIds.Clear();
+            var rosterAliveIds = _snapRosterAliveIdsBuf; rosterAliveIds.Clear();
+            var explicitDeadMonsterIds = _snapExplicitDeadMonsterIdsBuf; explicitDeadMonsterIds.Clear();
             bool anyPlayerHasTrueCulprit = false;
             bool rosterAuthoritative = true;
             bool heroesReadable = true;
             bool allLivingHeroPositionsConfirmed = true;
-            var allSeenUnitIds = new HashSet<long>();
-            var conflictingUnitIds = new HashSet<long>();
+            var allSeenUnitIds = _snapAllSeenUnitIdsBuf; allSeenUnitIds.Clear();
+            var conflictingUnitIds = _snapConflictingUnitIdsBuf; conflictingUnitIds.Clear();
 
             // FIRST pass: shared roster-identity scan BEFORE reconnect comparison so duplicate/conflicting IDs
             // NEVER trigger a full-room reconnect reset, and cache guarded (Pd, UnitId, CharType) entries once!
@@ -190,7 +192,7 @@ namespace MonsterPathPredictor.Runtime
 
             bool doReseedRoundTracker = shouldReseedRoundTracker || _pendingReseedRoundTracker;
             _pendingReseedRoundTracker = false;
-            var reseededActionEndThisSample = new HashSet<long>();
+            var reseededActionEndThisSample = _snapReseededActionEndBuf; reseededActionEndThisSample.Clear();
             if (doReseedRoundTracker)
             {
                 _hasSeenFreshFullSnapshot = true;
@@ -221,7 +223,7 @@ namespace MonsterPathPredictor.Runtime
             // (or visual arrival / StopMove fallback) BEFORE projecting ANY hero or monster so cross-unit Disappear
             // or lethal HP never publishes a ghost or double-subtracts!
             double snapNowSec = MonotonicSeconds();
-            var arrivalSuspendedWardenIds = new HashSet<long>();
+            var arrivalSuspendedWardenIds = _snapArrivalSuspendedWardenIdsBuf; arrivalSuspendedWardenIds.Clear();
             if (_skillMoveBundles.Count > 0)
             {
                 SyncDeferredSkillMoveBundlesWithClient(curLayoutGen);
@@ -466,7 +468,8 @@ namespace MonsterPathPredictor.Runtime
                 out var batchSpawnSeq,
                 out var batchNameOrd);
 
-            var logicalMonsters = new List<LiveMonsterInfo>();
+            var logicalMonsters = _snapLogicalMonstersBuf;
+            logicalMonsters.Clear();
             for (int i = 0; i < _rosterEntriesBuf.Count; i++)
             {
                 var entry = _rosterEntriesBuf[i];
@@ -1779,8 +1782,81 @@ namespace MonsterPathPredictor.Runtime
             }
 
             RecordRosterObservations(curLayoutGen, preProjectionRevision, conflictingUnitIds.Count > 0, curActorId, acceptedRound, turnSeq);
+            PublishCombatCaptureContext(players, logicalMonsters, curLayoutGen, curActorId, acceptedRound);
             _snapshotArrowReadsByMonster.Clear();
             RecordUnappliedBundleWatermarks(hpBaselineObservedSeq);
+            // R9-M8: Release reference-bearing roster/reconcile/logical scratch entries immediately after sync
+            // while retaining underlying list capacity for the next 120ms tick.
+            _rosterEntriesBuf.Clear();
+            _reconcileBuf.Clear();
+            _snapLogicalMonstersBuf.Clear();
+            _snapNameLookupBuf.Clear();
+        }
+
+        private void PublishCombatCaptureContext(
+            List<TrackedPlayer> players,
+            List<LiveMonsterInfo> logicalMonsters,
+            int curLayoutGen,
+            long curActorId,
+            int acceptedRound)
+        {
+            var unitLands = new Dictionary<long, int>(players.Count + logicalMonsters.Count + 4);
+            var heroIds = new HashSet<long>();
+            for (int i = 0; i < players.Count; i++)
+            {
+                var p = players[i];
+                if (p == null || p.PlayerId <= 0) continue;
+                heroIds.Add(p.PlayerId);
+                if (p.LandId >= 0) unitLands[p.PlayerId] = p.LandId;
+            }
+            for (int i = 0; i < logicalMonsters.Count; i++)
+            {
+                var lm = logicalMonsters[i];
+                if (lm == null || lm.State == null || lm.State.MonsterId <= 0) continue;
+                if (lm.State.CurrentLandId >= 0) unitLands[lm.State.MonsterId] = lm.State.CurrentLandId;
+            }
+            foreach (var kv in _latestLogicalLandByUnit)
+            {
+                if (kv.Value.LayoutGen == curLayoutGen && kv.Value.LandId >= 0 && !unitLands.ContainsKey(kv.Key))
+                {
+                    unitLands[kv.Key] = kv.Value.LandId;
+                }
+            }
+
+            var bossMarks = new Dictionary<long, IReadOnlyList<LiveBuffEntry>>(players.Count + 2);
+            for (int i = 0; i < _rosterEntriesBuf.Count; i++)
+            {
+                var entry = _rosterEntriesBuf[i];
+                if (entry.UnitId <= 0 || _reconnectReconciler.IsAwaitingReplacement(entry.UnitId)) continue;
+                if (entry.CharType == CharacterType.Hero) heroIds.Add(entry.UnitId);
+                if (TryReadDirectLiveBuffEntriesInto(entry.Pd, _liveBuffScratchBuf))
+                {
+                    List<LiveBuffEntry> marks = null;
+                    for (int bi = 0; bi < _liveBuffScratchBuf.Count; bi++)
+                    {
+                        var be = _liveBuffScratchBuf[bi];
+                        if (be.BuffId == 2101001 || be.BuffId == 10470101)
+                        {
+                            if (marks == null) marks = new List<LiveBuffEntry>(2);
+                            marks.Add(be);
+                        }
+                    }
+                    bossMarks[entry.UnitId] = marks != null
+                        ? (IReadOnlyList<LiveBuffEntry>)marks
+                        : Array.Empty<LiveBuffEntry>();
+                }
+            }
+            _liveBuffScratchBuf.Clear();
+
+            Volatile.Write(ref _combatCaptureContext, new CombatCaptureContext(
+                _matchRoomId,
+                _matchStartTime,
+                curLayoutGen,
+                curActorId > 0 ? curActorId : _roundTracker.ActiveActorId,
+                acceptedRound,
+                unitLands,
+                bossMarks,
+                heroIds));
         }
 
         private void ResolveArrivalLethals(
@@ -1910,8 +1986,10 @@ namespace MonsterPathPredictor.Runtime
             // Single name lookup per living monster: carry (Name, IsProvisional, SpawnSeq, NameOrd) into the main loop
             // and apply simultaneous provisional->authoritative / hero-replacement rebinds in strict SpawnSequence order.
             List<long> newlyDiscoveredIds = null;
-            snapshotNameLookup = new Dictionary<long, (string Name, bool IsProvisional)>(16);
-            quarantinedHiddenIds = new HashSet<long>();
+            snapshotNameLookup = _snapNameLookupBuf;
+            snapshotNameLookup.Clear();
+            quarantinedHiddenIds = _snapQuarantinedHiddenIdsBuf;
+            quarantinedHiddenIds.Clear();
             List<(long Id, int SpawnSeq, string Name)> pendingRebinds = null;
             for (int i = 0; i < _rosterEntriesBuf.Count; i++)
             {
@@ -2006,8 +2084,8 @@ namespace MonsterPathPredictor.Runtime
             // Capture raw per-roster-ID observations keyed to preProjectionRevision + accepted turn state so
             // arrival effects OR stationary actor/round transitions trigger an immediate follow-up sync!
             _syncDirtyTracker.BeginSnapshot(curLayoutGen, preProjectionRevision, hasConflictingIds, curActorId, acceptedRound, turnSeq);
-            var recordedHeroIds = new HashSet<long>();
-            var recordedMonsterIds = new HashSet<long>();
+            var recordedHeroIds = _snapRecordedHeroIdsBuf; recordedHeroIds.Clear();
+            var recordedMonsterIds = _snapRecordedMonsterIdsBuf; recordedMonsterIds.Clear();
             for (int i = 0; i < _rosterEntriesBuf.Count; i++)
             {
                 try

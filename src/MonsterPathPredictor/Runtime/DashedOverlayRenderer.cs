@@ -124,6 +124,7 @@ namespace MonsterPathPredictor.Runtime
         private int _cachedDenseCardFont;
         private int _cachedDenseViewW;
         private int _cachedDenseViewH;
+        private float _cachedDenseLegendMaxW;
         private bool _cachedDenseIsSingleCard;
         private string _cachedDenseSingleText;
         private int _cachedDenseSingleFont;
@@ -134,6 +135,16 @@ namespace MonsterPathPredictor.Runtime
         private float _cachedDenseColMaxW;
         private float _cachedDenseLegendMaxH;
         private readonly List<List<string>> _cachedDenseLegendPages = new List<List<string>>(4);
+        // Hot-path Opt #1: Cache steady-state dense-fallback decision so frames with identical quantized anchors,
+        // occupied rect count, summaries, font, and viewport jump straight to dense rendering without full-card rollback!
+        private bool _cachedLayoutFellBackToDense;
+        private int _cachedLayoutOccupiedCount;
+        private int _cachedLayoutOccupiedHash;
+        private int _cachedLayoutFont;
+        private int _cachedLayoutViewW;
+        private int _cachedLayoutViewH;
+        private readonly List<(int AnchorX, int AnchorY, LandingTileThreatSummary Summary)> _cachedLayoutAnchors =
+            new List<(int, int, LandingTileThreatSummary)>(16);
 
         private void EnsurePlanLabelCache(PathPlan plan, bool hasVirtualGhosts, PredictorSettings settings)
         {
@@ -822,9 +833,20 @@ namespace MonsterPathPredictor.Runtime
             if (visible.Count == 0) return;
 
             int cardFont = Math.Max(11, Math.Min(16, settings.FontSize - 2));
+            int viewWInt = (int)Math.Floor(viewW);
+            int viewHInt = (int)Math.Floor(viewH);
             int startUsedPills = _usedPills;
             int startPlacedRects = _placedPillRects.Count;
             int startUsedLines = _usedLineGraphs;
+            int occupiedHash = ComputePlacedRectsHash(startPlacedRects);
+
+            // Hot-path Opt #1: Skip speculative full-card layout & rollback when steady-state dense inputs are unchanged!
+            if (MatchesCachedDenseFallback(visible, cardFont, viewWInt, viewHInt, startPlacedRects, occupiedHash))
+            {
+                RenderCompactLandingBadgesAndLegend(visible, cardFont, viewWInt, viewHInt);
+                return;
+            }
+
             bool needCompactLegendFallback = false;
 
             for (int i = 0; i < visible.Count; i++)
@@ -865,7 +887,13 @@ namespace MonsterPathPredictor.Runtime
                 DrawCardLeader(item.TilePt, chosen, card.Width, card.Height, item.Accent);
             }
 
-            if (!needCompactLegendFallback) return;
+            if (!needCompactLegendFallback)
+            {
+                _cachedLayoutFellBackToDense = false;
+                return;
+            }
+
+            RecordCachedDenseFallback(visible, cardFont, viewWInt, viewHInt, startPlacedRects, occupiedHash);
 
             // Roll back overlapping/clipped full cards and render non-overlapping compact tile badges
             // paired with a consolidated side-docked full legend so ZERO cards cover one another (D1-M9/M8).
@@ -884,7 +912,7 @@ namespace MonsterPathPredictor.Runtime
             }
             _usedLineGraphs = startUsedLines;
 
-            RenderCompactLandingBadgesAndLegend(visible, cardFont, viewW, viewH);
+            RenderCompactLandingBadgesAndLegend(visible, cardFont, viewWInt, viewHInt);
         }
 
         private void DrawCardLeader(Point2 tilePt, Point2 chosen, float cardW, float cardH, Color accent)
@@ -898,9 +926,81 @@ namespace MonsterPathPredictor.Runtime
             DrawLeaderSegment(tilePt, new Point2(nearX, nearY), 1.8f, new Color(accent.r, accent.g, accent.b, 0.72f));
         }
 
+        private int ComputePlacedRectsHash(int count)
+        {
+            unchecked
+            {
+                int h = 17;
+                for (int i = 0; i < count; i++)
+                {
+                    var r = _placedPillRects[i];
+                    h = h * 31 + (int)Math.Round(r.x);
+                    h = h * 31 + (int)Math.Round(r.y);
+                    h = h * 31 + (int)Math.Round(r.width);
+                    h = h * 31 + (int)Math.Round(r.height);
+                }
+                return h;
+            }
+        }
+
+        private bool MatchesCachedDenseFallback(
+            List<(LandingTileThreatSummary Summary, Point2 TilePt, Color Accent, int Tag)> visible,
+            int cardFont,
+            int viewWInt,
+            int viewHInt,
+            int occupiedCount,
+            int occupiedHash)
+        {
+            if (!_cachedLayoutFellBackToDense ||
+                _cachedLayoutFont != cardFont ||
+                _cachedLayoutViewW != viewWInt ||
+                _cachedLayoutViewH != viewHInt ||
+                _cachedLayoutOccupiedCount != occupiedCount ||
+                _cachedLayoutOccupiedHash != occupiedHash ||
+                _cachedLayoutAnchors.Count != visible.Count)
+            {
+                return false;
+            }
+            for (int i = 0; i < visible.Count; i++)
+            {
+                var item = visible[i];
+                var prev = _cachedLayoutAnchors[i];
+                if (!ReferenceEquals(item.Summary, prev.Summary) ||
+                    (int)Math.Round(item.TilePt.X) != prev.AnchorX ||
+                    (int)Math.Round(item.TilePt.Y) != prev.AnchorY)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private void RecordCachedDenseFallback(
+            List<(LandingTileThreatSummary Summary, Point2 TilePt, Color Accent, int Tag)> visible,
+            int cardFont,
+            int viewWInt,
+            int viewHInt,
+            int occupiedCount,
+            int occupiedHash)
+        {
+            _cachedLayoutFellBackToDense = true;
+            _cachedLayoutFont = cardFont;
+            _cachedLayoutViewW = viewWInt;
+            _cachedLayoutViewH = viewHInt;
+            _cachedLayoutOccupiedCount = occupiedCount;
+            _cachedLayoutOccupiedHash = occupiedHash;
+            _cachedLayoutAnchors.Clear();
+            for (int i = 0; i < visible.Count; i++)
+            {
+                var item = visible[i];
+                _cachedLayoutAnchors.Add(((int)Math.Round(item.TilePt.X), (int)Math.Round(item.TilePt.Y), item.Summary));
+            }
+        }
+
         private void ClearDenseLegendCache()
         {
             _hasCachedDensePlan = false;
+            _cachedDenseLegendMaxW = 0f;
             _cachedDenseSummaries.Clear();
             _cachedDenseSummaryTexts.Clear();
             _cachedDenseSummaryLandIds.Clear();
@@ -908,29 +1008,35 @@ namespace MonsterPathPredictor.Runtime
             _cachedDenseBadgeTexts.Clear();
             _cachedDenseSingleText = null;
             _cachedDenseLegendPages.Clear();
+            _cachedLayoutFellBackToDense = false;
+            _cachedLayoutAnchors.Clear();
         }
 
         internal static float ComputeDenseLegendMaxWidth(float viewW)
         {
-            // Reserve a non-overlapping strip for compact tile badges when viewport width allows (D4-M8).
-            if (viewW >= 220f)
+            // D5-L1 / D5-M6: Quantize width consistently with floor and ALWAYS clamp strictly inside drawable space!
+            float qW = (float)Math.Floor(Math.Max(0f, viewW));
+            float drawableW = Math.Max(0f, qW - 12f);
+            if (qW >= 220f)
             {
-                float badgeStrip = Math.Min(96f, Math.Max(60f, viewW * 0.28f));
-                return Math.Min(460f, Math.Max(110f, viewW - 12f - badgeStrip));
+                float badgeStrip = Math.Min(96f, Math.Max(60f, qW * 0.28f));
+                return Math.Min(460f, Math.Min(drawableW, Math.Max(32f, drawableW - badgeStrip)));
             }
-            return Math.Max(80f, viewW - 12f);
+            return drawableW;
         }
 
         private bool MatchesDenseLegendCache(
             List<(LandingTileThreatSummary Summary, Point2 TilePt, Color Accent, int Tag)> visible,
             int cardFont,
             int viewWInt,
-            int viewHInt)
+            int viewHInt,
+            float legendMaxW)
         {
             if (!_hasCachedDensePlan ||
                 _cachedDenseCardFont != cardFont ||
                 _cachedDenseViewW != viewWInt ||
                 _cachedDenseViewH != viewHInt ||
+                Math.Abs(_cachedDenseLegendMaxW - legendMaxW) >= 0.5f ||
                 _cachedDenseSummaries.Count != visible.Count)
             {
                 return false;
@@ -955,9 +1061,12 @@ namespace MonsterPathPredictor.Runtime
             float viewW,
             float viewH)
         {
-            int viewWInt = (int)Math.Round(viewW);
-            int viewHInt = (int)Math.Round(viewH);
-            if (MatchesDenseLegendCache(visible, cardFont, viewWInt, viewHInt))
+            // D5-L1: Quantize viewport dimensions BEFORE both sizing and cache comparison so breakpoints match 100%!
+            int viewWInt = (int)Math.Floor(Math.Max(0f, viewW));
+            int viewHInt = (int)Math.Floor(Math.Max(0f, viewH));
+            float legendMaxW = ComputeDenseLegendMaxWidth(viewWInt);
+            float legendMaxH = Math.Max(0f, viewHInt - 12f);
+            if (MatchesDenseLegendCache(visible, cardFont, viewWInt, viewHInt, legendMaxW))
                 return;
 
             ClearDenseLegendCache();
@@ -994,20 +1103,27 @@ namespace MonsterPathPredictor.Runtime
             }
 
             int legendFont = Math.Max(10, cardFont - 1);
-            float legendMaxH = Math.Max(40f, viewH - 12f);
-            float legendMaxW = ComputeDenseLegendMaxWidth(viewW);
             string fullLegendText = string.Join("\n", allLegendLines);
+
+            _cachedDenseCardFont = cardFont;
+            _cachedDenseViewW = viewWInt;
+            _cachedDenseViewH = viewHInt;
+            _cachedDenseLegendMaxW = legendMaxW;
+            _cachedDenseLegendAccent = legendAccent;
+            _cachedDenseLegendMaxH = legendMaxH;
+
+            if (legendMaxW < 32f || legendMaxH < 20f)
+            {
+                // Viewport is too small for any legend card; stably cache empty plan (no per-frame rebuild, D5-M6).
+                _cachedDenseIsSingleCard = false;
+                _hasCachedDensePlan = true;
+                return;
+            }
 
             var singleProbe = PrepareLandingCard(fullLegendText, legendFont, legendAccent, isSafe: false, legendMaxW, legendMaxH, out bool singleClipped);
             bool singleFits = singleProbe.HasContent && !singleClipped;
             _usedPills--;
             HidePooledPill(singleProbe);
-
-            _cachedDenseCardFont = cardFont;
-            _cachedDenseViewW = viewWInt;
-            _cachedDenseViewH = viewHInt;
-            _cachedDenseLegendAccent = legendAccent;
-            _cachedDenseLegendMaxH = legendMaxH;
 
             if (singleFits)
             {
@@ -1023,7 +1139,8 @@ namespace MonsterPathPredictor.Runtime
             _cachedDenseIsSingleCard = false;
             int colFont = Math.Max(9, legendFont - 1);
             int maxCols = Math.Max(1, Math.Min(4, (int)Math.Floor((legendMaxW + 6f) / 180f)));
-            float colMaxW = Math.Min(360f, Math.Max(100f, (legendMaxW - (maxCols - 1) * 6f) / maxCols));
+            // D5-M6: Clamp column width strictly within legendMaxW (never forcing 100px on an 80px viewport!).
+            float colMaxW = Math.Min(360f, Math.Min(legendMaxW, Math.Max(32f, (legendMaxW - (maxCols - 1) * 6f) / maxCols)));
             _cachedDenseColFont = colFont;
             _cachedDenseColMaxW = colMaxW;
 
@@ -1113,7 +1230,24 @@ namespace MonsterPathPredictor.Runtime
                         splitAttempts = 0;
                         continue;
                     }
-                    bestTake = 1;
+                    // D5-M6: Even 1 detail line + compact footer clipped — never commit an unfit detail slice!
+                    // Fall back stably to compact badge-summary lines cached once (zero per-frame rebuild thrash).
+                    slices.Clear();
+                    string compactLegend = string.Join("\n", _cachedDenseBadgeTexts);
+                    var compactProbe = PrepareLandingCard(compactLegend, colFont, legendAccent, isSafe: false, legendMaxW, legendMaxH, out bool compactClipped);
+                    bool compactFits = compactProbe.HasContent && !compactClipped;
+                    _usedPills--;
+                    HidePooledPill(compactProbe);
+                    if (compactFits)
+                    {
+                        _cachedDenseIsSingleCard = true;
+                        _cachedDenseSingleText = compactLegend;
+                        _cachedDenseSingleFont = colFont;
+                        _cachedDenseSingleMaxW = legendMaxW;
+                        _cachedDenseSingleMaxH = legendMaxH;
+                    }
+                    _hasCachedDensePlan = true;
+                    return;
                 }
 
                 splitAttempts = 0;
@@ -1219,11 +1353,9 @@ namespace MonsterPathPredictor.Runtime
                         out bool colClipped);
                     if (!colCard.HasContent || colClipped)
                     {
-                        // Never silently ignore final column clipping: invalidate cache so next rebuild re-measures,
-                        // and hide the clipped pill if the viewport cannot fit even a minimal single line (D4-M8).
+                        // D5-M6: Hide any unrenderable/clipped column cleanly without thrashing the cache every frame!
                         _usedPills--;
                         HidePooledPill(colCard);
-                        if (colClipped) _hasCachedDensePlan = false;
                         continue;
                     }
                     float colX = Math.Max(6f + colCard.Width * 0.5f, cursorRightX - colCard.Width * 0.5f);
@@ -2056,6 +2188,14 @@ namespace MonsterPathPredictor.Runtime
                 return new Point2(
                     Math.Max(minX, Math.Min(maxX, cx)),
                     Math.Max(minY, Math.Min(maxY, cy)));
+            }
+
+            // D5-M6: Check drawable viewport containment INDEPENDENTLY of existing placed rects so an oversized
+            // pill (e.g. 100px wide on an 80px viewport) is NEVER reported as fitting without overlap!
+            if (w > viewW - Pad * 2f + 0.01f || h > viewH - Pad * 2f + 0.01f)
+            {
+                hasOverlap = true;
+                return ClampCenter(prefCenter.X, prefCenter.Y);
             }
 
             float OverlapScore(Point2 c)

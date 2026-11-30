@@ -645,7 +645,9 @@ namespace MonsterPathPredictor.Core
                     {
                         saveOk = false;
                         if (isInitial) _pendingMigrationSave = true;
-                        var safe = fallbackOnError != null ? fallbackOnError.Clone() : ReadSettingsOnly(store, normalizeHotkeyOrNull);
+                        // D5-M1: Never adopt unvalidated SDK values after strict JSON validation failed!
+                        // Use previously validated fallback settings or safe defaults while preserving the file & warning.
+                        var safe = fallbackOnError != null ? fallbackOnError.Clone() : new PredictorSettings();
                         safe.ClampInPlace();
                         return safe;
                     }

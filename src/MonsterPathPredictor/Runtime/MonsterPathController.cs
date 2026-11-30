@@ -108,6 +108,7 @@ namespace MonsterPathPredictor.Runtime
             _popup.VirtualBoardPickToggled += OnVirtualBoardPickToggled;
             _popup.StyleMutationRequested += OnStyleMutationRequested;
             _popup.StyleResetRequested += OnStyleResetRequested;
+            _popup.TouchEntryToggleRequested += OnPopupTouchEntryToggleRequested;
 
             UpdateEvents.LateUpdate += DrawAndTrack;
             Context?.RegisterCleanup(Stop);
@@ -240,19 +241,33 @@ namespace MonsterPathPredictor.Runtime
             _popup.VirtualBoardPickToggled -= OnVirtualBoardPickToggled;
             _popup.StyleMutationRequested -= OnStyleMutationRequested;
             _popup.StyleResetRequested -= OnStyleResetRequested;
+            _popup.TouchEntryToggleRequested -= OnPopupTouchEntryToggleRequested;
             _tracker.Stop();
             ResetBattleState(resetTracker: false);
             _popup.Dispose();
             _renderer.Dispose();
         }
 
-        private void MarkPlanInputsChanged(bool forceReplan = false)
+        private void OnPopupTouchEntryToggleRequested()
         {
-            _landingThreatSemanticRevision++;
+            // D5-M2: Route touch-only picker entry through the exact same gesture-cancellation & popup toggle path as F10.
+            _picker.CancelPendingPointer();
+            _popup.Toggle();
+        }
+
+        private void MarkPlanInputsChanged(bool forceReplan = false, bool affectsLandingThreats = true)
+        {
+            if (affectsLandingThreats)
+            {
+                _landingThreatSemanticRevision++;
+            }
             if (forceReplan)
             {
                 _planCache.InvalidateForceReplan();
-                _landingThreatCache.Clear();
+                if (affectsLandingThreats)
+                {
+                    _landingThreatCache.Clear();
+                }
             }
             else
             {
@@ -457,7 +472,7 @@ namespace MonsterPathPredictor.Runtime
 
             if (_virtualSandbox.SetVirtualLand(playerId, targetLandId, liveLand, liveBoard))
             {
-                MarkPlanInputsChanged();
+                MarkPlanInputsChanged(affectsLandingThreats: false);
                 _popup.Invalidate();
             }
         }
@@ -475,7 +490,7 @@ namespace MonsterPathPredictor.Runtime
             }
             if (_virtualSandbox.SetVirtualLand(playerId, targetLandId, liveLand, board))
             {
-                MarkPlanInputsChanged();
+                MarkPlanInputsChanged(affectsLandingThreats: false);
                 _popup.Invalidate();
             }
         }
@@ -498,7 +513,7 @@ namespace MonsterPathPredictor.Runtime
             }
             if (_virtualSandbox.Undo(playerId, liveLand, liveBoard))
             {
-                MarkPlanInputsChanged();
+                MarkPlanInputsChanged(affectsLandingThreats: false);
                 _popup.Invalidate();
             }
         }
@@ -520,7 +535,7 @@ namespace MonsterPathPredictor.Runtime
             }
             if (_virtualSandbox.ResetPlayer(playerId))
             {
-                MarkPlanInputsChanged();
+                MarkPlanInputsChanged(affectsLandingThreats: false);
                 _popup.Invalidate();
             }
         }
@@ -534,7 +549,7 @@ namespace MonsterPathPredictor.Runtime
             if (expectedLayoutGen != _virtualSandbox.LayoutGeneration) return;
             if (_virtualSandbox.ResetAll(disarmBoardPick: false))
             {
-                MarkPlanInputsChanged();
+                MarkPlanInputsChanged(affectsLandingThreats: false);
                 _popup.Invalidate();
             }
         }
@@ -923,11 +938,13 @@ namespace MonsterPathPredictor.Runtime
                         _sessionStarted = true;
                         _tracker.SetEventCollectionEnabled(true);
                         HandleMatchSyncResult(_tracker.ObserveTurnBoundary(battle, out _, out _));
+                        if (_tracker.ConsumePlaybackTransitionReset()) InvalidateMatchCache();
                     }
                     _picker.CancelPendingPointer();
                     _popup.CancelPendingPress();
                     _renderer.HideAll();
                     _popup.SetTemporarilyHidden(true);
+                    _popup.SyncTouchEntryButton(false);
                     _needsUnitSync = true;
                     return;
                 }
@@ -944,6 +961,7 @@ namespace MonsterPathPredictor.Runtime
                 // or transient camera hiccups temporarily suspend visual overlay rendering (prevents A->B->A miss).
                 var turnMatchSync = _tracker.ObserveTurnBoundary(battle, out _, out _);
                 HandleMatchSyncResult(turnMatchSync);
+                if (_tracker.ConsumePlaybackTransitionReset()) InvalidateMatchCache();
                 if (turnMatchSync == MatchSyncResult.Unavailable)
                 {
                     // Never allow world input, RMB sandbox placement, or stale forecasts while match identity
@@ -1097,6 +1115,7 @@ namespace MonsterPathPredictor.Runtime
                 }
 
                 _popup.SetTemporarilyHidden(false);
+                _popup.SyncTouchEntryButton(true);
 
                 var layer = _renderer.EnsureLayer();
                 if (layer == null)
@@ -1593,6 +1612,7 @@ namespace MonsterPathPredictor.Runtime
             _virtualSandbox.ResetAll(disarmBoardPick: true);
             _picker.CancelPendingPointer();
             _popup.CancelPendingPress();
+            try { _popup.SyncTouchEntryButton(false); } catch { }
             try { _popup.Hide(); } catch { }
             _board = null;
             _boardScanIncomplete = false;

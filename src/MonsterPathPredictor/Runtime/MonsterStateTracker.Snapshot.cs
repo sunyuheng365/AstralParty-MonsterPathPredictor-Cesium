@@ -501,6 +501,9 @@ namespace MonsterPathPredictor.Runtime
                 {
                     continue;
                 }
+                // D5-H1: Resolve any pending identical-payload respawn against positive live Hero evidence
+                // BEFORE the disappeared, dead, and quarantine gates so a genuine replacement reopens cleanly!
+                TryResolvePendingAmbiguousSpawn(mid, pd, snapNowSec);
                 // Strict order: (1) explicit Disappear, (2) confirmed HP death (with non-destructive instant-revive
                 // suspension strictly for Library 82016 Phase-1 Warden 1067 passive 7809), (3) presence/quarantine.
                 if (_presenceLedger.IsMarkedDisappeared(mid))
@@ -519,7 +522,9 @@ namespace MonsterPathPredictor.Runtime
                     hasUnresolvedSkippedMonsters = true;
                     continue;
                 }
-                bool isCurrentlySuspendedWarden = _memories.TryGetValue(mid, out var existingWardenMem) && existingWardenMem.IsZeroHpSuspended;
+                bool isFirstSightingSuspendedWarden = _firstSightingWardenReviveUntilSec.ContainsKey(mid);
+                bool isCurrentlySuspendedWarden = (_memories.TryGetValue(mid, out var existingWardenMem) && existingWardenMem.IsZeroHpSuspended) ||
+                                                  isFirstSightingSuspendedWarden;
                 if (!TryCheckRosterMonsterAlive(pd, out bool isAlive))
                 {
                     rosterAuthoritative = false;
@@ -527,9 +532,14 @@ namespace MonsterPathPredictor.Runtime
                 }
                 if (!isAlive || (isCurrentlySuspendedWarden && !HasFreshPositiveHpForRevival(pd, mid, existingWardenMem)))
                 {
-                    if (!isAlive && isCurrentlySuspendedWarden && existingWardenMem != null)
+                    if (!isAlive && isCurrentlySuspendedWarden)
                     {
-                        existingWardenMem.SawZeroLiveHpDuringSuspension = true;
+                        if (existingWardenMem != null) existingWardenMem.SawZeroLiveHpDuringSuspension = true;
+                        if (_firstSightingWardenReviveUntilSec.TryGetValue(mid, out var fsUpd))
+                        {
+                            fsUpd.SawZeroLiveHpDuringSuspension = true;
+                            _firstSightingWardenReviveUntilSec[mid] = fsUpd;
+                        }
                     }
                     // Do not retire a monster awaiting a 1003 replacement on lagging pre-1003 zero HP!
                     if (_reconnectReconciler.IsAwaitingReplacement(mid))
@@ -599,25 +609,6 @@ namespace MonsterPathPredictor.Runtime
 
                 rosterAliveIds.Add(mid);
                 _quarantinedMonsterMetaByUnit.Remove(mid);
-                // D4-M2: If an identical-payload 1018 arrived after unbound retirement, apply its saved
-                // pre-spawn cutoff now that a fresh living Hero object has projected!
-                if (_ambiguousDuplicateSpawnByUnit.TryGetValue(mid, out var ambigDupSpawn))
-                {
-                    _ambiguousDuplicateSpawnByUnit.Remove(mid);
-                    object liveDupHero = null;
-                    try { liveDupHero = pd.player != null ? pd.player.Hero : null; } catch { }
-                    bool isKnownRetiredHero = liveDupHero != null &&
-                                              _retiredSpawnFingerprintsByUnit.TryGetValue(mid, out var retList) &&
-                                              IsMatchingArchivedHeroRef(retList, liveDupHero);
-                    if (!isKnownRetiredHero)
-                    {
-                        long priorClose = Math.Max(0L, ambigDupSpawn.Seq - 1L);
-                        _incarnationGate.RecordIncarnationClosed(mid, priorClose);
-                        ClearUnitIncarnationState(mid, preserveRetiredSpawnFingerprint: false, retirementCutoffSeq: priorClose);
-                        _incarnationGate.RecordIncarnationOpened(mid, ambigDupSpawn.Seq, true, priorClose);
-                        _lastExplicitSpawnByUnit[mid] = CreateFingerprintFromSpawnEvent(ambigDupSpawn, snapNowSec);
-                    }
-                }
                 _retiredMonsterSec.Remove(mid);
 
                 int rawHeroId = SafeHeroId(pd);
@@ -1603,16 +1594,10 @@ namespace MonsterPathPredictor.Runtime
                     }
                     else if (IsBossKnownSleeping(mid))
                     {
-                        if (TryReadLivePveBossActive() == true)
-                        {
-                            long liveWakeSeq = Math.Max(CurrentPublishedEventSeq(), _pveBossGlobalPhaseSeq + 1);
-                            RecordBossUnitPhase(mid, isAwake: true, liveWakeSeq);
-                            isDormantSleeping = false;
-                        }
-                        else
-                        {
-                            isDormantSleeping = true;
-                        }
+                        // D5-H5: Shipped BossSleepS2C leaves Room.PveBossActive=true untouched!
+                        // Never let the stale room flag overwrite a known sleep; only newer wake events
+                        // (ThrowDice, Move, attacker Combat, MapEvent 32004/32009, or authoritative full snapshot) wake 1004.
+                        isDormantSleeping = true;
                     }
                     else if (TryReadLivePveBossActive() == true)
                     {
@@ -1647,6 +1632,7 @@ namespace MonsterPathPredictor.Runtime
                                                 unknownWardenReveal ||
                                                 boss1004PhaseUnknown ||
                                                 unknownMovePoints;
+                mem.LastHasUnresolvedCombatState = hasUnresolvedCombatState;
 
                 var state = new MonsterState
                 {
@@ -1863,6 +1849,12 @@ namespace MonsterPathPredictor.Runtime
                 bool isActing = (curActorId == mid);
                 var phBuff = _unitBuffLedgers.TryGetValue(mid, out var phLedger) ? phLedger.BuildSummary() : default;
                 var phDice = MonsterDiceModel.ResolveDiceMode(m.LastHeroId, phBuff);
+                bool phHasCompleteBuffs = phLedger != null && phLedger.HasCompleteInventory;
+                bool phUnknown1032Unlock = m.LastHeroId == 1032 && !phBuff.HasUnlock1032Buff && !phHasCompleteBuffs;
+                bool phUnresolved = m.LastHasUnresolvedCombatState ||
+                                    phUnknown1032Unlock ||
+                                    _buffOverflowPendingReseedByUnit.ContainsKey(mid) ||
+                                    _inferredAmbiguousReseedUnits.Contains(mid);
                 logicalMonsters.Add(new LiveMonsterInfo
                 {
                     State = new MonsterState
@@ -1877,6 +1869,7 @@ namespace MonsterPathPredictor.Runtime
                         IsNormalAggressive = m.LastIsNormalAggressive,
                         IsThief = m.LastIsThief,
                         InitiatesMovementCombat = MonsterDiceModel.CanInitiateMovementCombat(m.LastHeroId, m.LastIsNormalAggressive, m.LastIsThief, phDice),
+                        HasUnresolvedCombatState = phUnresolved,
                         DiceMode = phDice,
                         ActionWeight = m.LastActionWeight,
                         SpawnSequence = m.SpawnSequence,
@@ -1950,7 +1943,7 @@ namespace MonsterPathPredictor.Runtime
                 foreach (var kv in _firstSightingWardenReviveUntilSec)
                 {
                     long wid = kv.Key;
-                    if (nowSec >= kv.Value ||
+                    if (nowSec >= kv.Value.UntilSec ||
                         exportedOnBoardThreatIds.Contains(wid) ||
                         _presenceLedger.IsMarkedDisappeared(wid) ||
                         explicitDeadMonsterIds.Contains(wid) ||
@@ -2007,8 +2000,25 @@ namespace MonsterPathPredictor.Runtime
                         continue;
                     if (fp.HasHp && fp.Hp <= 0) continue;
                     if (MonsterDiceModel.IsNonMovementCombatHero(fp.HeroId)) continue;
+                    if (MonsterClassifier.TryClassifyAggressive(fp.MonsterType) == false) continue;
                     if (fp.HeroId == 1004 && IsBossKnownSleeping(sid)) continue;
                     if (!exportedOnBoardThreatIds.Contains(sid))
+                    {
+                        threatRosterIncomplete = true;
+                        break;
+                    }
+                }
+            }
+            if (!threatRosterIncomplete && _ambiguousDuplicateSpawnByUnit.Count > 0)
+            {
+                foreach (var kv in _ambiguousDuplicateSpawnByUnit)
+                {
+                    var amb = kv.Value;
+                    if (amb.HasSpawnHp && amb.SpawnHp <= 0) continue;
+                    if (MonsterDiceModel.IsNonMovementCombatHero(amb.SpawnHeroId)) continue;
+                    if (MonsterClassifier.TryClassifyAggressive(amb.SpawnMonsterType) == false) continue;
+                    if (amb.SpawnHeroId == 1004 && IsBossKnownSleeping(kv.Key)) continue;
+                    if (!exportedOnBoardThreatIds.Contains(kv.Key))
                     {
                         threatRosterIncomplete = true;
                         break;
@@ -2036,6 +2046,7 @@ namespace MonsterPathPredictor.Runtime
                         if (freshFp.Retired ||
                             (freshFp.HasHp && freshFp.Hp <= 0) ||
                             MonsterDiceModel.IsNonMovementCombatHero(freshFp.HeroId) ||
+                            MonsterClassifier.TryClassifyAggressive(freshFp.MonsterType) == false ||
                             (freshFp.HeroId == 1004 && IsBossKnownSleeping(fid)))
                         {
                             continue;
@@ -2279,12 +2290,14 @@ namespace MonsterPathPredictor.Runtime
                 int dyingHeroId = lethalPd != null ? SafeHeroId(lethalPd) : (_memories.TryGetValue(lethalId, out var lm) ? lm.LastHeroId : 0);
                 int dyingMaxHp = 0;
                 if (lethalPd != null) SafeHp(lethalPd, out _, out dyingMaxHp, out _, out _);
-                // D4-H5: Share the unified first-sighting Phase-1 Warden revival window with ResolveArrivalLethals!
+                // D4-H5 / D5-H6: Share the unified first-sighting Phase-1 Warden revival window with ResolveArrivalLethals,
+                // carrying the lethal event sequence cutoff so stale positive HP cannot prematurely clear suspension!
                 if (EvaluateZeroHpWardenRevive(
                     lethalId, lethalPd, dyingHeroId, dyingMaxHp, snapNowSec,
                     allowStartTimer: true,
                     allowFirstSighting: true,
-                    anyPlayerHasTrueCulprit: _lastAcceptedAnyPlayerHasTrueCulprit))
+                    anyPlayerHasTrueCulprit: _lastAcceptedAnyPlayerHasTrueCulprit,
+                    lethalEventSeq: lethalSeq))
                 {
                     arrivalSuspendedWardenIds.Add(lethalId);
                 }

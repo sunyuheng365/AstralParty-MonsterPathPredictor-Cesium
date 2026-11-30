@@ -1047,6 +1047,74 @@ namespace MonsterPathPredictor.Core
             nextHp = Apply(baselineHp, nextMaxHp, realHp, realChangeHp, reportedMaxHp);
             return true;
         }
+
+        /// <summary>
+        /// Exact O(1)-space algebraic closure of arbitrary sequences of HP updates (absolute set, relative delta,
+        /// and <c>[0, MaxHp]</c> clamp): <c>f(x) = clamp(x + Offset, MinOut, MaxOut)</c> (D5-H8).
+        /// Composing <c>g(y) = clamp(y + d, 0, M)</c> with <c>f</c> preserves every intermediate clamp with zero eviction!
+        /// </summary>
+        public struct ClampedHpTransform
+        {
+            public bool IsInitialized;
+            public long Offset;
+            public long MinOut;
+            public long MaxOut;
+            public int EffectiveMaxHp;
+            public bool IsConstant => IsInitialized && MinOut == MaxOut;
+
+            public void Compose(int realHp, int realChangeHp, int reportedMaxHp)
+            {
+                if (!IsInitialized)
+                {
+                    IsInitialized = true;
+                    Offset = 0;
+                    MinOut = 0;
+                    MaxOut = long.MaxValue;
+                    EffectiveMaxHp = 0;
+                }
+                int effMax = reportedMaxHp > 0 ? reportedMaxHp : EffectiveMaxHp;
+                if (effMax > 0) EffectiveMaxHp = effMax;
+                long upper = effMax > 0 ? effMax : long.MaxValue;
+
+                if (realHp != 0)
+                {
+                    long v = ClampLong(realHp, 0, upper);
+                    Offset = 0;
+                    MinOut = v;
+                    MaxOut = v;
+                    return;
+                }
+
+                long d = realChangeHp;
+                Offset = SaturatingAdd(Offset, d);
+                MinOut = ClampLong(SaturatingAdd(MinOut, d), 0, upper);
+                MaxOut = ClampLong(SaturatingAdd(MaxOut, d), 0, upper);
+            }
+
+            public int Evaluate(int priorHp, int priorMaxHp)
+            {
+                if (!IsInitialized) return Math.Max(0, priorHp);
+                int effMax = EffectiveMaxHp > 0 ? EffectiveMaxHp : priorMaxHp;
+                long y = ClampLong(SaturatingAdd(priorHp, Offset), MinOut, MaxOut);
+                if (effMax > 0 && y > effMax) y = effMax;
+                if (y < 0) y = 0;
+                return y > int.MaxValue ? int.MaxValue : (int)y;
+            }
+
+            private static long SaturatingAdd(long a, long b)
+            {
+                if (b > 0 && a > long.MaxValue - b) return long.MaxValue;
+                if (b < 0 && a < long.MinValue - b) return long.MinValue;
+                return a + b;
+            }
+
+            private static long ClampLong(long v, long lo, long hi)
+            {
+                if (v < lo) return lo;
+                if (v > hi) return hi;
+                return v;
+            }
+        }
     }
 
     public static class LivePresenceEvaluator

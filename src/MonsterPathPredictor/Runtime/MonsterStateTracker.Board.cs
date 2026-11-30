@@ -792,11 +792,19 @@ namespace MonsterPathPredictor.Runtime
                         _pendingEventGoldUnits.Remove(uid);
                         if (_confirmedHeroFields.TryGetValue(uid, out var hc)) hc.HasGold = false;
                     }
-                    if (eff.Hp != null && uid > 0 &&
-                        (!_eventHpOrderSeqByUnit.TryGetValue(uid, out long hpOrd) || hpOrd <= eventSeq))
+                    if (eff.Hp != null)
                     {
-                        _eventHpByUnit.Remove(uid);
-                        _eventHpOrderSeqByUnit.Remove(uid);
+                        // D5-H7: Share nested Hp.PlayerId target resolution with TryExtractLiveAttrEvent
+                        // and invalidate both event HP and fallback baseline on incompatible 1096!
+                        long hpTarget = eff.Hp.PlayerId > 0 ? eff.Hp.PlayerId : uid;
+                        if (hpTarget > 0 && (!_eventHpOrderSeqByUnit.TryGetValue(hpTarget, out long hpOrd) || hpOrd <= eventSeq))
+                        {
+                            _eventHpByUnit.Remove(hpTarget);
+                            _eventHpOrderSeqByUnit.Remove(hpTarget);
+                            _eventMaxHpByUnit.Remove(hpTarget);
+                            _observedHpBaselineByUnit.Remove(hpTarget);
+                            _inferredAmbiguousReseedUnits.Add(hpTarget);
+                        }
                     }
                     if (eff.Buff != null)
                     {

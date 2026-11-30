@@ -29,6 +29,8 @@ namespace MonsterPathPredictor.Runtime
             typeof(RoadLineManager).GetField("stopEffects", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo RoadTempStopEffectsField =
             typeof(RoadLineManager).GetField("_TempStopEffects", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo RoadTempRoadLinesField =
+            typeof(RoadLineManager).GetField("_TempRoadLines", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo RoadSearchTerminalsField =
             typeof(RoadLineManager).GetField("_SearchTerminals", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo EventListenerBridgeField =
@@ -49,6 +51,7 @@ namespace MonsterPathPredictor.Runtime
         private static RoadLineData _cachedFirstSearchRef;
         private static RoadLineData _cachedLastSearchRef;
         private static int[] _cachedResult = Array.Empty<int>();
+        private static bool _cachedWasRejected;
         private static readonly List<int> _firstEdgesScratch = new List<int>(8);
 
         // Positive choice-generation guard (D3-M1 / D4-M5): binds _actionSn to _SearchPossiblePaths refs
@@ -73,6 +76,7 @@ namespace MonsterPathPredictor.Runtime
             _cachedFirstSearchRef = null;
             _cachedLastSearchRef = null;
             _cachedResult = Array.Empty<int>();
+            _cachedWasRejected = false;
         }
 
         private static void RecordClosedSelectionSearch(RoadLineManager roadMgr)
@@ -119,7 +123,23 @@ namespace MonsterPathPredictor.Runtime
             return false;
         }
 
-        private static bool IsDestroyedPriorGeneration(RoadLineManager roadMgr)
+        private static bool HasLiveRoadVisuals(RoadLineManager roadMgr)
+        {
+            if (roadMgr == null) return false;
+            try
+            {
+                var roadLines = RoadLinesField?.GetValue(roadMgr) as System.Collections.ICollection;
+                var stopEffects = RoadStopEffectsField?.GetValue(roadMgr) as System.Collections.ICollection;
+                return roadLines != null && roadLines.Count > 0 &&
+                       stopEffects != null && stopEffects.Count > 0;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        internal static bool IsDestroyedPriorGeneration(RoadLineManager roadMgr)
         {
             if (roadMgr == null) return false;
             try
@@ -128,18 +148,27 @@ namespace MonsterPathPredictor.Runtime
                 var stopEffects = RoadStopEffectsField?.GetValue(roadMgr) as System.Collections.ICollection;
                 var tempStopEffects = RoadTempStopEffectsField?.GetValue(roadMgr) as System.Collections.IList;
                 var searchTerminals = RoadSearchTerminalsField?.GetValue(roadMgr) as System.Collections.IList;
-                // DestroyRoad() clears roadLines & stopEffects while leaving _TempStopEffects == _SearchTerminals
-                // from the finished prior GeneratePath(). A new GeneratePath() replaces _SearchTerminals synchronously
-                // and rebuilds _TempStopEffects before restoring roadLines/stopEffects, so exact reference identity
-                // with empty roadLines & stopEffects proves GeneratePath() has NOT yet started for a new choice (D4-M5).
+                // DestroyRoad() clears roadLines & stopEffects while leaving _TempStopEffects equal to _SearchTerminals
+                // from the finished prior GeneratePath(). Shipped GeneratePath reuses value-equal StopEffectData objects
+                // via List.Contains/IndexOf (D5-H4), so use object.Equals (not ReferenceEquals) across all elements!
                 if (roadLines != null && roadLines.Count == 0 &&
-                    stopEffects != null && stopEffects.Count == 0 &&
-                    tempStopEffects != null && searchTerminals != null &&
-                    searchTerminals.Count > 0 &&
-                    tempStopEffects.Count == searchTerminals.Count &&
-                    ReferenceEquals(tempStopEffects[0], searchTerminals[0]))
+                    stopEffects != null && stopEffects.Count == 0)
                 {
-                    return true;
+                    if (tempStopEffects != null && searchTerminals != null &&
+                        searchTerminals.Count > 0 &&
+                        tempStopEffects.Count == searchTerminals.Count &&
+                        object.Equals(tempStopEffects[0], searchTerminals[0]))
+                    {
+                        return true;
+                    }
+                    var tempRoadLines = RoadTempRoadLinesField?.GetValue(roadMgr) as System.Collections.IList;
+                    var searchPaths = RoadSearchPossiblePathsField?.GetValue(roadMgr) as System.Collections.IList;
+                    if (tempRoadLines != null && searchPaths != null &&
+                        tempRoadLines.Count > 0 && searchPaths.Count > 0 &&
+                        object.Equals(tempRoadLines[0], searchPaths[0]))
+                    {
+                        return true;
+                    }
                 }
             }
             catch { }
@@ -262,9 +291,11 @@ namespace MonsterPathPredictor.Runtime
                         }
                     }
                 }
-                // D4-M5: CreateArrow only builds arrows for multi-branch choices (landIds.Count >= 2) and awaits
-                // each arrow sequentially; fewer than 2 active arrows or mixed _actionSn proves partial construction.
-                if (_firstEdgesScratch.Count < 2 || (sawAnyActionSn && !hasConsistentActionSn))
+                // D4-M5 / D5-H4: CreateArrow only builds arrows for multi-branch choices (landIds.Count >= 2) and
+                // installs an EventCallback1 closure carrying positive _actionSn on every arrow. Fewer than 2 arrows,
+                // missing/unreadable _actionSn, or mixed _actionSn proves partial or unverified construction!
+                bool hasBoundActionSn = sawAnyActionSn && hasConsistentActionSn && arrowActionSn > 0;
+                if (_firstEdgesScratch.Count < 2 || !hasBoundActionSn)
                 {
                     ClearResolvedCacheOnly();
                     return false;
@@ -304,15 +335,16 @@ namespace MonsterPathPredictor.Runtime
                 var firstRef = searchPaths[0];
                 var lastRef = searchPaths[searchCount - 1];
 
-                // D3-M1 / D4-M5: Require positive choice-generation freshness (neither closed, nor torn down by
-                // DestroyRoad(), nor bound to a prior _actionSn even when closed frames were missed).
-                bool hasBoundActionSn = sawAnyActionSn && hasConsistentActionSn && arrowActionSn > 0;
+                // D3-M1 / D4-M5 / D5-H4: Require positive choice-generation freshness (verified _actionSn, neither
+                // closed nor torn down by DestroyRoad(), nor bound to a prior _actionSn, and backed by completed
+                // road visuals on first observation when no prior generation reference exists).
                 if (!_generationGuard.IsSearchFreshForChoice(
                     arrowActionSn,
                     hasBoundActionSn,
                     firstRef,
                     lastRef,
-                    IsDestroyedPriorGeneration(roadMgr)))
+                    IsDestroyedPriorGeneration(roadMgr),
+                    HasLiveRoadVisuals(roadMgr)))
                 {
                     ClearResolvedCacheOnly();
                     return false;
@@ -322,13 +354,13 @@ namespace MonsterPathPredictor.Runtime
                     ReferenceEquals(_cachedChar, runningChar) &&
                     _cachedStandId == standId &&
                     _cachedCanStep == canStep &&
-                    _cachedActionSn == (hasBoundActionSn ? arrowActionSn : 0) &&
+                    _cachedActionSn == arrowActionSn &&
                     SameSortedEdges(_cachedFirstEdges, _firstEdgesScratch) &&
                     _cachedSearchCount == searchCount &&
                     ReferenceEquals(_cachedFirstSearchRef, firstRef) &&
                     ReferenceEquals(_cachedLastSearchRef, lastRef))
                 {
-                    if (_cachedResult.Length == 0) return false;
+                    if (_cachedWasRejected || _cachedResult.Length == 0) return false;
                     for (int i = 0; i < _cachedResult.Length; i++) outLandIds.Add(_cachedResult[i]);
                     return true;
                 }
@@ -341,7 +373,7 @@ namespace MonsterPathPredictor.Runtime
                     var fullPath = ReconstructFullPath(node, out bool chainInvalid);
                     if (chainInvalid)
                     {
-                        ClearResolvedCacheOnly();
+                        CacheRejectedChoice(board, runningChar, standId, canStep, arrowActionSn, _firstEdgesScratch, searchCount, firstRef, lastRef);
                         return false;
                     }
                     if (fullPath != null && fullPath.Count >= 2)
@@ -360,7 +392,9 @@ namespace MonsterPathPredictor.Runtime
 
                 if (mismatchedGen || resolved.Count == 0)
                 {
-                    ClearResolvedCacheOnly();
+                    // D5-M7: Cache the rejected choice generation so subsequent frames on the same invalid snapshot
+                    // return immediately in O(1) without repeating path reconstruction or graph validation!
+                    CacheRejectedChoice(board, runningChar, standId, canStep, arrowActionSn, _firstEdgesScratch, searchCount, firstRef, lastRef);
                     return false;
                 }
 
@@ -370,12 +404,13 @@ namespace MonsterPathPredictor.Runtime
                 _cachedChar = runningChar;
                 _cachedStandId = standId;
                 _cachedCanStep = canStep;
-                _cachedActionSn = hasBoundActionSn ? arrowActionSn : 0;
+                _cachedActionSn = arrowActionSn;
                 _cachedFirstEdges = _firstEdgesScratch.ToArray();
                 _cachedSearchCount = searchCount;
                 _cachedFirstSearchRef = firstRef;
                 _cachedLastSearchRef = lastRef;
                 _cachedResult = arr;
+                _cachedWasRejected = false;
 
                 for (int i = 0; i < arr.Length; i++) outLandIds.Add(arr[i]);
                 return true;
@@ -386,6 +421,30 @@ namespace MonsterPathPredictor.Runtime
                 outLandIds.Clear();
                 return false;
             }
+        }
+
+        private static void CacheRejectedChoice(
+            BoardGraph board,
+            Character runningChar,
+            int standId,
+            int canStep,
+            long actionSn,
+            List<int> firstEdges,
+            int searchCount,
+            RoadLineData firstRef,
+            RoadLineData lastRef)
+        {
+            _cachedBoard = board;
+            _cachedChar = runningChar;
+            _cachedStandId = standId;
+            _cachedCanStep = canStep;
+            _cachedActionSn = actionSn;
+            _cachedFirstEdges = firstEdges.ToArray();
+            _cachedSearchCount = searchCount;
+            _cachedFirstSearchRef = firstRef;
+            _cachedLastSearchRef = lastRef;
+            _cachedResult = Array.Empty<int>();
+            _cachedWasRejected = true;
         }
 
         private static List<int> ReconstructFullPath(RoadLineData leaf, out bool chainInvalid)

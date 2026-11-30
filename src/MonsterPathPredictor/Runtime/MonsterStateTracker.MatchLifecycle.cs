@@ -501,6 +501,13 @@ namespace MonsterPathPredictor.Runtime
             return ObserveTurnBoundary(battle, out _, out _);
         }
 
+        public bool ConsumePlaybackTransitionReset()
+        {
+            if (!_pendingPlaybackTransitionCleanup) return false;
+            _pendingPlaybackTransitionCleanup = false;
+            return true;
+        }
+
         internal bool ObserveReplaySessionState(
             bool isReplay,
             int generation,
@@ -512,12 +519,27 @@ namespace MonsterPathPredictor.Runtime
         {
             if (!isReplay)
             {
+                bool wasReplay = _hasObservedReplaySession;
                 _hasObservedReplaySession = false;
                 _lastReplaySessionGeneration = 0;
                 _lastReplayPlaybackStartFrame = -1;
                 _lastReplayCurrentPlayerRef = null;
                 _lastReplayCurRoomInfoRef = null;
-                return false;
+                if (!wasReplay) return false;
+
+                // D5-H3: Replay-to-live transition even when RoomId & StartTime coincide must reset playback state
+                // and trigger controller cleanup (selection, virtual ghosts, choice reader)!
+                long exitSeq = CurrentPublishedEventSeq();
+                ResetOccurrenceScopedStateOnFullSnapshot(
+                    exitSeq,
+                    snapshotRound: liveRoomRound,
+                    isInferredReconnect: false,
+                    isReplaySnapshotSeek: true,
+                    hasSnapshotPveBossActive: livePveBossActive.HasValue,
+                    snapshotPveBossActive: livePveBossActive.GetValueOrDefault());
+                _pendingPlaybackTransitionCleanup = true;
+                PublishTurnStampIfChanged();
+                return true;
             }
 
             if (!_hasObservedReplaySession)
@@ -547,7 +569,7 @@ namespace MonsterPathPredictor.Runtime
                 return false;
             }
 
-            // D4-M6: ReplayLogic.JumpToTurnAsync rebuilds the room directly without firing wrapped 1113 RPC.
+            // D4-M6 / D5-H3: ReplayLogic.JumpToTurnAsync rebuilds the room directly without firing wrapped 1113 RPC.
             // Reset all occurrence-scoped state and round/acted state for backward, forward, or intra-round seeks!
             long seekSeq = CurrentPublishedEventSeq();
             ResetOccurrenceScopedStateOnFullSnapshot(
@@ -557,6 +579,7 @@ namespace MonsterPathPredictor.Runtime
                 isReplaySnapshotSeek: true,
                 hasSnapshotPveBossActive: livePveBossActive.HasValue,
                 snapshotPveBossActive: livePveBossActive.GetValueOrDefault());
+            _pendingPlaybackTransitionCleanup = true;
             PublishTurnStampIfChanged();
             return true;
         }
@@ -1276,10 +1299,9 @@ namespace MonsterPathPredictor.Runtime
                 }
                 if (_parkedOtherMatchBuffOverflows.Count > 0)
                 {
-                    // D4-M1: Adopt incoming-room buff overflow invalidations into _overflowAttrBuckets for the new match!
-                    for (int bi = 0; bi < _parkedOtherMatchBuffOverflows.Count; bi++)
+                    // D4-M1 / D5-M5: Adopt match+unit coalesced incoming-room buff overflow invalidations!
+                    foreach (var bo in _parkedOtherMatchBuffOverflows.Values)
                     {
-                        var bo = _parkedOtherMatchBuffOverflows[bi];
                         if (!IsIncomingMatchRecord(bo.MatchRoomId, bo.MatchStartTime, bo.MatchGen)) continue;
                         var bKey = (bo.UnitId, bo.MatchRoomId, bo.MatchStartTime, newMatchGen);
                         _overflowAttrBuckets.TryGetValue(bKey, out var bucket);

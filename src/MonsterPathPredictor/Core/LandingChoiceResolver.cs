@@ -104,12 +104,13 @@ namespace MonsterPathPredictor.Core
                 return result;
             }
 
-            // D3-M1: If an enabled arrow's first edge CAN complete exact canStep steps on the board yet has
+            // D3-M1 / D5-M7: If an enabled arrow's first edge CAN complete exact canStep steps on the board yet has
             // ZERO matching leaves in _SearchPossiblePaths, RoadLineManager still holds a prior choice's search!
+            // Uses O(|E|) directed-edge cycle detection so huge canStep on cyclic graphs never allocates O(canStep).
             foreach (int firstEdge in validFirstEdges)
             {
                 if (coveredFirstEdges.Contains(firstEdge)) continue;
-                if (ComputeGraphReachableTerminals(board, standLandId, canStep, new[] { firstEdge }).Count > 0)
+                if (HasAnyNonBacktrackingWalk(board, standLandId, firstEdge, canStep))
                 {
                     mismatchedSearchGeneration = true;
                     result.Clear();
@@ -251,9 +252,58 @@ namespace MonsterPathPredictor.Core
         }
 
         /// <summary>
+        /// O(|E|) existence check for a non-backtracking walk of exact length <paramref name="canStep"/>
+        /// starting with <paramref name="standLandId"/> -> <paramref name="firstEdge"/> (D5-M7).
+        /// Any repeated directed edge <c>(cur, prev)</c> lies on a directed non-backtracking cycle that can
+        /// extend to arbitrary length, terminating immediately without O(canStep) allocations.
+        /// </summary>
+        public static bool HasAnyNonBacktrackingWalk(
+            BoardGraph board,
+            int standLandId,
+            int firstEdge,
+            int canStep)
+        {
+            if (board == null || canStep <= 0 || !board.IsValidNeighbor(standLandId, firstEdge))
+                return false;
+            if (canStep == 1) return true;
+
+            var start = (firstEdge, standLandId);
+            var current = new HashSet<(int CurLandId, int PrevLandId)> { start };
+            var next = new HashSet<(int CurLandId, int PrevLandId)>();
+            var seen = new HashSet<(int CurLandId, int PrevLandId)> { start };
+
+            for (int step = 1; step < canStep && current.Count > 0; step++)
+            {
+                next.Clear();
+                foreach (var st in current)
+                {
+                    var nbs = board.GetValidNeighbors(st.CurLandId);
+                    for (int i = 0; i < nbs.Count; i++)
+                    {
+                        int nb = nbs[i];
+                        if (nb == st.PrevLandId) continue;
+                        var nxt = (nb, st.CurLandId);
+                        if (!seen.Add(nxt))
+                        {
+                            // Directed non-backtracking cycle reached at step+1 <= canStep:
+                            // walking around the cycle guarantees a valid walk of exact length canStep!
+                            return true;
+                        }
+                        next.Add(nxt);
+                    }
+                }
+                var tmp = current;
+                current = next;
+                next = tmp;
+            }
+            return current.Count > 0;
+        }
+
+        /// <summary>
         /// Exact-step non-backtracking terminal search matching shipped <c>RoadLineManager.FindCurPath</c>:
         /// advances strictly from <paramref name="enabledFirstEdges"/>, forbids immediate reversals after step 0,
         /// and emits terminals ONLY when remaining steps reach zero (dead ends before step 0 emit no terminal, D2-M1).
+        /// Uses buffer swapping and frontier cycle jumping so huge <paramref name="canStep"/> stays bounded (D5-M7).
         /// </summary>
         public static HashSet<int> ComputeGraphReachableTerminals(
             BoardGraph board,
@@ -270,14 +320,25 @@ namespace MonsterPathPredictor.Core
                 return terminals;
 
             var current = new HashSet<(int CurLandId, int PrevLandId)>();
+            var next = new HashSet<(int CurLandId, int PrevLandId)>();
             foreach (int firstNext in validFirstEdges)
             {
                 current.Add((firstNext, standLandId));
             }
 
+            Dictionary<string, int> seenFrontiers = null;
+            List<List<(int CurLandId, int PrevLandId)>> history = null;
+            bool detectCycles = canStep > 64;
+            if (detectCycles)
+            {
+                seenFrontiers = new Dictionary<string, int>(64);
+                history = new List<List<(int, int)>>(64);
+                RecordFrontier(current, 1, seenFrontiers, history);
+            }
+
             for (int step = 1; step < canStep && current.Count > 0; step++)
             {
-                var next = new HashSet<(int CurLandId, int PrevLandId)>();
+                next.Clear();
                 foreach (var st in current)
                 {
                     var nbs = board.GetValidNeighbors(st.CurLandId);
@@ -288,7 +349,26 @@ namespace MonsterPathPredictor.Core
                         next.Add((nb, st.CurLandId));
                     }
                 }
+                var tmp = current;
                 current = next;
+                next = tmp;
+
+                if (detectCycles && current.Count > 0)
+                {
+                    int nextStep = step + 1;
+                    string key = BuildCanonicalFrontierKey(current, out var sorted);
+                    if (seenFrontiers.TryGetValue(key, out int prevStep))
+                    {
+                        int period = nextStep - prevStep;
+                        int targetIdx = (prevStep - 1) + ((canStep - prevStep) % period);
+                        var finalStates = history[targetIdx];
+                        for (int fi = 0; fi < finalStates.Count; fi++)
+                            terminals.Add(finalStates[fi].CurLandId);
+                        return terminals;
+                    }
+                    seenFrontiers[key] = nextStep;
+                    history.Add(sorted);
+                }
             }
 
             foreach (var st in current)
@@ -296,6 +376,37 @@ namespace MonsterPathPredictor.Core
                 terminals.Add(st.CurLandId);
             }
             return terminals;
+        }
+
+        private static void RecordFrontier(
+            HashSet<(int CurLandId, int PrevLandId)> frontier,
+            int step,
+            Dictionary<string, int> seenFrontiers,
+            List<List<(int CurLandId, int PrevLandId)>> history)
+        {
+            string key = BuildCanonicalFrontierKey(frontier, out var sorted);
+            seenFrontiers[key] = step;
+            history.Add(sorted);
+        }
+
+        private static string BuildCanonicalFrontierKey(
+            HashSet<(int CurLandId, int PrevLandId)> frontier,
+            out List<(int CurLandId, int PrevLandId)> sorted)
+        {
+            sorted = new List<(int, int)>(frontier.Count);
+            foreach (var st in frontier) sorted.Add(st);
+            sorted.Sort((a, b) =>
+            {
+                int c = a.CurLandId.CompareTo(b.CurLandId);
+                return c != 0 ? c : a.PrevLandId.CompareTo(b.PrevLandId);
+            });
+            var sb = new StringBuilder(sorted.Count * 8);
+            for (int i = 0; i < sorted.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(sorted[i].CurLandId).Append(':').Append(sorted[i].PrevLandId);
+            }
+            return sb.ToString();
         }
 
         private static HashSet<int> FilterValidFirstEdges(
@@ -522,22 +633,43 @@ namespace MonsterPathPredictor.Core
             int i = 0;
             while (i < line.Length)
             {
-                // D4-L1: Keep numeric percentage tokens (e.g. 100.00%, >99.99%, <0.01%, 0.00%) atomic when wrapping!
-                if (TryReadAtomicPercentToken(line, i, out int tokLen))
+                char ch = line[i];
+                // D4-L1 / D5-L2: Scan each numeric run ONCE in O(N) total time; keep percentage tokens
+                // (e.g. 100.00%, >99.99%, <0.01%, 0.00%) atomic while emitting non-percent runs directly.
+                if (ch == '<' || ch == '>' || (ch >= '0' && ch <= '9'))
                 {
-                    string tok = line.Substring(i, tokLen);
-                    int tokUnits = EstimateVisualUnits(tok);
-                    if (used > 0 && used + tokUnits > maxVisualUnits)
+                    int runLen = ScanNumericOrPercentRun(line, i, out bool isPercent);
+                    if (isPercent)
                     {
-                        sb.Append('\n').Append("  ");
-                        used = 2;
+                        string tok = line.Substring(i, runLen);
+                        int tokUnits = EstimateVisualUnits(tok);
+                        if (used > 0 && used + tokUnits > maxVisualUnits)
+                        {
+                            sb.Append('\n').Append("  ");
+                            used = 2;
+                        }
+                        sb.Append(tok);
+                        used += tokUnits;
+                        i += runLen;
+                        continue;
                     }
-                    sb.Append(tok);
-                    used += tokUnits;
-                    i += tokLen;
+                    // Emit scanned non-percent numeric run in one pass without re-scanning interior digits.
+                    int end = i + runLen;
+                    while (i < end)
+                    {
+                        char rc = line[i];
+                        int ru = rc > 0x7F ? 2 : 1;
+                        if (used > 0 && used + ru > maxVisualUnits)
+                        {
+                            sb.Append('\n').Append("  ");
+                            used = 2;
+                        }
+                        sb.Append(rc);
+                        used += ru;
+                        i++;
+                    }
                     continue;
                 }
-                char ch = line[i];
                 int u = ch > 0x7F ? 2 : 1;
                 if (used > 0 && used + u > maxVisualUnits)
                 {
@@ -551,29 +683,33 @@ namespace MonsterPathPredictor.Core
             return sb.ToString();
         }
 
-        private static bool TryReadAtomicPercentToken(string s, int start, out int length)
+        private static int ScanNumericOrPercentRun(string s, int start, out bool isPercent)
         {
-            length = 0;
-            if (string.IsNullOrEmpty(s) || start < 0 || start >= s.Length) return false;
+            isPercent = false;
             int p = start;
             if (s[p] == '<' || s[p] == '>') p++;
             int digitStart = p;
             while (p < s.Length && s[p] >= '0' && s[p] <= '9') p++;
-            if (p == digitStart) return false;
+            if (p == digitStart) return 1;
             if (p < s.Length && s[p] == '.')
             {
+                int dotPos = p;
                 p++;
                 int fracStart = p;
                 while (p < s.Length && s[p] >= '0' && s[p] <= '9') p++;
-                if (p == fracStart) return false;
+                if (p == fracStart)
+                {
+                    // Trailing dot without fraction digits: emit up to dot only so any following token starts cleanly.
+                    return dotPos - start;
+                }
             }
             if (p < s.Length && s[p] == '%')
             {
                 p++;
-                length = p - start;
-                return true;
+                isPercent = true;
+                return p - start;
             }
-            return false;
+            return p - start;
         }
 
         private static string CompactSuffixKeepingPercentage(string suffix)
@@ -654,8 +790,13 @@ namespace MonsterPathPredictor.Core
             bool hasConsistentActionSn,
             object firstSearchRef,
             object lastSearchRef,
-            bool isDestroyedPriorGeneration)
+            bool isDestroyedPriorGeneration,
+            bool hasLiveRoadVisuals = true)
         {
+            // D5-H4: Require a verified positive choice serial (_actionSn) on every active arrow.
+            if (!hasConsistentActionSn || actionSn <= 0)
+                return false;
+
             if (firstSearchRef == null || isDestroyedPriorGeneration)
                 return false;
 
@@ -668,12 +809,18 @@ namespace MonsterPathPredictor.Core
 
             // D4-M5: Even when the closed frame was missed, a new _actionSn paired with the previous
             // choice's _SearchPossiblePaths references proves GeneratePath() has not yet run for this choice.
-            if (hasConsistentActionSn &&
-                actionSn > 0 &&
-                _lastConfirmedActionSn > 0 &&
+            if (_lastConfirmedActionSn > 0 &&
                 actionSn != _lastConfirmedActionSn &&
                 ReferenceEquals(firstSearchRef, _lastConfirmedFirstRef) &&
                 ReferenceEquals(lastSearchRef, _lastConfirmedLastRef))
+            {
+                return false;
+            }
+
+            // D5-H4: On first observation (or right after hints were re-enabled with no prior closed/confirmed
+            // reference), require positive completion evidence (live roadLines & stopEffects populated after
+            // DestroyRoad()) so a partially constructed ForceDir arrow pool can never validate a prior turn's search!
+            if (_lastConfirmedActionSn == 0 && _closedFirstRef == null && !hasLiveRoadVisuals)
             {
                 return false;
             }

@@ -720,6 +720,11 @@ namespace MonsterPathPredictor.Runtime
             }
             catch { }
             _hookedStage = null;
+            if (_touchEntryBtn != null)
+            {
+                try { _touchEntryBtn.Dispose(); } catch { }
+                _touchEntryBtn = null;
+            }
             if (_root != null)
             {
                 try { _root.onTouchBegin.RemoveCapture(OnPopupTouchBegin); } catch { }

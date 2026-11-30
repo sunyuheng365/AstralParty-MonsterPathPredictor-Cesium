@@ -164,10 +164,9 @@ namespace MonsterPathPredictor.Core
             // Upcoming-turn evaluator: reject monsters currently executing or already finished this round (D1-M1).
             if (m.IsCurrentlyActing || m.HasActedThisRound) return;
 
-            // D3-H6 / D4-H8: Check HasUnresolvedCombatState BEFORE off-board and immovability filters so an
-            // unplaced or currently-immovable living attacker (e.g. unplaced 1032 with incomplete unlock buffs)
-            // ALWAYS propagates uncertainty rather than silently vanishing into Safe!
-            if (m.HasUnresolvedCombatState && !MonsterDiceModel.IsNonMovementCombatHero(m.HeroId) && !m.IsThief)
+            // D3-H6 / D4-H8 / D5-M4: Check HasUnresolvedCombatState BEFORE off-board and immovability filters,
+            // using the SAME aggressive/non-passive eligibility rule as Snapshot roster completeness!
+            if (m.HasUnresolvedCombatState && m.IsNormalAggressive && !MonsterDiceModel.IsNonMovementCombatHero(m.HeroId) && !m.IsThief)
             {
                 hasUnresolvedMonsterFields = true;
             }
@@ -362,7 +361,9 @@ namespace MonsterPathPredictor.Core
                 [fullAliveMask] = (1.0, false, false)
             };
             var playersByMaskCache = new Dictionary<ulong, List<TrackedPlayer>> { [fullAliveMask] = hypotheticalPlayers };
-            var preActionMasksByMonster = new List<HashSet<ulong>>(eligibleMonsters.Count);
+            // Hot-path Opt #3: Defer per-monster survivor-mask snapshot copies unless local has 0 crime AND a crime-restricted monster exists.
+            bool needCrimeQualification = origSelf != null && origSelf.CrimeNum <= 0 && HasAnyCrimeRestrictedMonster(eligibleMonsters);
+            var preActionMasksByMonster = needCrimeQualification ? new List<HashSet<ulong>>(eligibleMonsters.Count) : null;
 
             var entries = new List<LandingMonsterThreatEntry>();
             var conditionalThreats = new List<LandingConditionalThreatEntry>();
@@ -378,7 +379,10 @@ namespace MonsterPathPredictor.Core
                 var item = eligibleMonsters[mi];
                 var orderedMasks = new List<ulong>(reachableMasks.Keys);
                 orderedMasks.Sort((a, b) => b.CompareTo(a)); // Evaluate fullAliveMask first
-                preActionMasksByMonster.Add(new HashSet<ulong>(orderedMasks));
+                if (preActionMasksByMonster != null)
+                {
+                    preActionMasksByMonster.Add(new HashSet<ulong>(orderedMasks));
+                }
 
                 var nextReachable = new Dictionary<ulong, (double MaxSurvival, bool GuaranteedHit, bool AnyPositiveHit)>(orderedMasks.Count * 2);
                 LandingMonsterThreatEntry baselineEntry = null;
@@ -549,17 +553,20 @@ namespace MonsterPathPredictor.Core
                 }
             }
 
-            // D3-H7 / D4-H7 / D4-H8: Unconditional certainty & minimum combined attack probability across ALL reachable histories!
-            bool isAnyAttackExactCertain = entries.Count > 0 && !hasUnresolved && !anyEarlierStackedDefender && reachableMasks.Count > 0;
+            // D3-H7 / D4-H7 / D4-H8 / D5-M3: Unconditional certainty & minimum combined attack probability across ALL
+            // reachable histories! Preserve exact certainty when EVERY reachable history already guarantees >= 1 hit
+            // (e.g. an independently certain attacker + an unresolved 1004 still has GuaranteedHit=true in every history).
+            bool allHistoriesGuaranteedHit = entries.Count > 0 && reachableMasks.Count > 0;
             double maxSurvivalAcrossHistories = 0.0;
             bool allHistoriesHavePositiveHit = entries.Count > 0 && reachableMasks.Count > 0;
             foreach (var kv in reachableMasks)
             {
-                if (!kv.Value.GuaranteedHit) isAnyAttackExactCertain = false;
+                if (!kv.Value.GuaranteedHit) allHistoriesGuaranteedHit = false;
                 if (!kv.Value.AnyPositiveHit) allHistoriesHavePositiveHit = false;
                 if (kv.Value.MaxSurvival > maxSurvivalAcrossHistories)
                     maxSurvivalAcrossHistories = kv.Value.MaxSurvival;
             }
+            bool isAnyAttackExactCertain = allHistoriesGuaranteedHit;
             double minAnyAttackProb = entries.Count == 0 ? 0.0 : Math.Max(0.0, Math.Min(1.0, 1.0 - maxSurvivalAcrossHistories));
             if (isAnyAttackExactCertain) anyAttackProb = 1.0;
             else anyAttackProb = Math.Max(0.0, Math.Min(1.0, anyAttackProb));
@@ -571,10 +578,12 @@ namespace MonsterPathPredictor.Core
                 anyEarlierCombatReduction = true;
             }
 
-            string qualificationNote = BuildExactCrimeQualificationNote(
-                board, eligibleMonsters, hypotheticalPlayers, trackedTeammates, teammateBitById,
-                playersByMaskCache, preActionMasksByMonster, fullAliveMask,
-                localPlayerIdx, localPlayerId, candidateLandId, origSelf);
+            string qualificationNote = needCrimeQualification
+                ? BuildExactCrimeQualificationNote(
+                    board, eligibleMonsters, hypotheticalPlayers, trackedTeammates, teammateBitById,
+                    playersByMaskCache, preActionMasksByMonster, fullAliveMask,
+                    localPlayerIdx, localPlayerId, candidateLandId, origSelf)
+                : string.Empty;
             bool isConditionalStatus = !string.IsNullOrEmpty(qualificationNote);
 
             entries.Sort(CompareThreatEntries);
@@ -599,6 +608,16 @@ namespace MonsterPathPredictor.Core
                 baselineAnyAttackIsExactCertain: baselineAnyCertain);
 
             return WithFormattedCard(rawSummary, maxDisplayEntries);
+        }
+
+        private static bool HasAnyCrimeRestrictedMonster(List<EligibleMonsterEval> eligibleMonsters)
+        {
+            if (eligibleMonsters == null) return false;
+            for (int i = 0; i < eligibleMonsters.Count; i++)
+            {
+                if (eligibleMonsters[i].EvalState.RequiresCrimeTarget) return true;
+            }
+            return false;
         }
 
         private static string BuildExactCrimeQualificationNote(
@@ -1200,6 +1219,17 @@ namespace MonsterPathPredictor.Core
 
         private static string FormatCombinedSummaryLine(LandingTileThreatSummary summary)
         {
+            // D5-M3: Keep full card and compact badge 100% consistent whenever earlier combat KO,
+            // stacked-defender counter-kill, or unresolved attacker state lowers the reachable minimum.
+            bool hasLowerBoundUncertainty =
+                summary.HasEarlierCombatReduction ||
+                summary.HasEarlierStackedDefender ||
+                summary.HasUnresolvedThreats;
+            bool hasRangeLowerBound =
+                hasLowerBoundUncertainty &&
+                (summary.MinAnyAttackProbability < summary.AnyAttackProbability - 1e-12 ||
+                 (!summary.MinAnyAttackHasPositiveSupport && summary.HasAnyPositiveSupport));
+
             if (summary.HasEarlierCombatReduction)
             {
                 string allAliveText = FormatProbabilityPercent2(
@@ -1211,6 +1241,18 @@ namespace MonsterPathPredictor.Core
                     summary.MinAnyAttackHasPositiveSupport,
                     isExactCertain: false);
                 return "当前全员存活综合受击：" + allAliveText + "（前序队友阵亡最低降至" + minText + "）";
+            }
+            if (hasRangeLowerBound)
+            {
+                string minText = FormatProbabilityPercent2(
+                    summary.MinAnyAttackProbability,
+                    summary.MinAnyAttackHasPositiveSupport,
+                    isExactCertain: false);
+                string maxText = FormatProbabilityPercent2(
+                    summary.AnyAttackProbability,
+                    summary.HasAnyPositiveSupport,
+                    summary.BaselineAnyAttackIsExactCertain);
+                return "综合受击概率：" + minText + "~" + maxText;
             }
             return "综合受击概率：" + FormatProbabilityPercent2(
                 summary.AnyAttackProbability,

@@ -217,6 +217,7 @@ namespace MonsterPathPredictor.Runtime
             long overrideSeq = 0,
             bool fromDeferredEffect = false,
             int spawnHeroId = 0,
+            int spawnMonsterType = 0,
             int spawnNodeId = -1,
             int spawnBackId = -1,
             int spawnHp = 0,
@@ -255,6 +256,7 @@ namespace MonsterPathPredictor.Runtime
                 ClosureSeq = kind == PresenceEventKind.Disappear ? pSeq : 0,
                 FromDeferredEffect = fromDeferredEffect,
                 SpawnHeroId = spawnHeroId,
+                SpawnMonsterType = spawnMonsterType,
                 SpawnNodeId = spawnNodeId,
                 SpawnBackId = spawnBackId,
                 SpawnHp = spawnHp,
@@ -359,22 +361,23 @@ namespace MonsterPathPredictor.Runtime
                                         prevSurvivorSeq = sList[si];
                                 }
                             }
-                            List<long> earlierDisSeqs = null;
+                            List<FoldedDisappearRecord> earlierDisappears = null;
                             List<QueuedPresenceEvent> foldedSpawns = null;
-                            void AddEarlierDisappearSeq(long dSeq)
+                            void AddEarlierDisappear(FoldedDisappearRecord rec)
                             {
-                                if (dSeq <= 0 || dSeq >= c.Sequence) return;
-                                if (earlierDisSeqs == null) earlierDisSeqs = new List<long>(4);
-                                earlierDisSeqs.Add(dSeq);
+                                long effectiveSeq = rec.ClosureSeq > 0 ? rec.ClosureSeq : rec.Seq;
+                                if (effectiveSeq <= 0 || effectiveSeq >= c.Sequence) return;
+                                if (earlierDisappears == null) earlierDisappears = new List<FoldedDisappearRecord>(4);
+                                earlierDisappears.Add(rec);
                             }
                             for (int ui = 0; ui < uList.Count; ui++)
                             {
                                 var rawEv = uList[ui];
                                 if (rawEv.Seq <= prevSurvivorSeq || rawEv.Seq >= c.Sequence) continue;
-                                if (rawEv.CompactionEarlierDisappearSeqs != null)
+                                if (rawEv.CompactionEarlierDisappears != null)
                                 {
-                                    for (int di = 0; di < rawEv.CompactionEarlierDisappearSeqs.Count; di++)
-                                        AddEarlierDisappearSeq(rawEv.CompactionEarlierDisappearSeqs[di]);
+                                    for (int di = 0; di < rawEv.CompactionEarlierDisappears.Count; di++)
+                                        AddEarlierDisappear(rawEv.CompactionEarlierDisappears[di]);
                                 }
                                 if (rawEv.CompactionSupersededSpawns != null)
                                 {
@@ -384,51 +387,78 @@ namespace MonsterPathPredictor.Runtime
                                 if (rawEv.Kind == PresenceEventKind.Disappear)
                                 {
                                     long dSeq = rawEv.ClosureSeq > 0 ? rawEv.ClosureSeq : rawEv.Seq;
-                                    AddEarlierDisappearSeq(dSeq);
+                                    AddEarlierDisappear(new FoldedDisappearRecord
+                                    {
+                                        Seq = rawEv.Seq,
+                                        ClosureSeq = dSeq,
+                                        FromDeferredEffect = rawEv.FromDeferredEffect,
+                                        ObservedHeroRefAtReceipt = rawEv.ObservedHeroRefAtReceipt,
+                                        HasObservedHeroRefAtReceipt = rawEv.HasObservedHeroRefAtReceipt
+                                    });
                                 }
                                 else if (rawEv.Kind == PresenceEventKind.Spawn)
                                 {
                                     if (rawEv.ClosesPriorIncarnation && rawEv.ClosureSeq > 0)
-                                        AddEarlierDisappearSeq(rawEv.ClosureSeq);
+                                    {
+                                        AddEarlierDisappear(new FoldedDisappearRecord
+                                        {
+                                            Seq = rawEv.ClosureSeq,
+                                            ClosureSeq = rawEv.ClosureSeq,
+                                            FromDeferredEffect = rawEv.FromDeferredEffect,
+                                            ObservedHeroRefAtReceipt = rawEv.ObservedHeroRefAtReceipt,
+                                            HasObservedHeroRefAtReceipt = rawEv.HasObservedHeroRefAtReceipt
+                                        });
+                                    }
                                     var flatCopy = rawEv;
                                     flatCopy.ClosesPriorIncarnation = false;
                                     flatCopy.ClosureSeq = 0;
-                                    flatCopy.CompactionEarlierDisappearSeqs = null;
+                                    flatCopy.CompactionEarlierDisappears = null;
                                     flatCopy.CompactionSupersededSpawns = null;
                                     if (foldedSpawns == null) foldedSpawns = new List<QueuedPresenceEvent>(4);
                                     foldedSpawns.Add(flatCopy);
                                 }
                             }
-                            if (meta.CompactionEarlierDisappearSeqs != null)
+                            if (meta.CompactionEarlierDisappears != null)
                             {
-                                for (int di = 0; di < meta.CompactionEarlierDisappearSeqs.Count; di++)
-                                    AddEarlierDisappearSeq(meta.CompactionEarlierDisappearSeqs[di]);
+                                for (int di = 0; di < meta.CompactionEarlierDisappears.Count; di++)
+                                    AddEarlierDisappear(meta.CompactionEarlierDisappears[di]);
                             }
                             if (meta.CompactionSupersededSpawns != null && meta.CompactionSupersededSpawns.Count > 0)
                             {
                                 if (foldedSpawns == null) foldedSpawns = new List<QueuedPresenceEvent>(meta.CompactionSupersededSpawns);
                                 else foldedSpawns.AddRange(meta.CompactionSupersededSpawns);
                             }
-                            if (earlierDisSeqs != null && earlierDisSeqs.Count > 1)
+                            if (earlierDisappears != null && earlierDisappears.Count > 1)
                             {
-                                earlierDisSeqs.Sort();
+                                earlierDisappears.Sort((a, b) =>
+                                {
+                                    long sa = a.ClosureSeq > 0 ? a.ClosureSeq : a.Seq;
+                                    long sb = b.ClosureSeq > 0 ? b.ClosureSeq : b.Seq;
+                                    return sa.CompareTo(sb);
+                                });
                                 int writeIdx = 1;
-                                for (int ri = 1; ri < earlierDisSeqs.Count; ri++)
+                                for (int ri = 1; ri < earlierDisappears.Count; ri++)
                                 {
-                                    if (earlierDisSeqs[ri] != earlierDisSeqs[writeIdx - 1])
-                                        earlierDisSeqs[writeIdx++] = earlierDisSeqs[ri];
+                                    long sCur = earlierDisappears[ri].ClosureSeq > 0 ? earlierDisappears[ri].ClosureSeq : earlierDisappears[ri].Seq;
+                                    long sPrev = earlierDisappears[writeIdx - 1].ClosureSeq > 0 ? earlierDisappears[writeIdx - 1].ClosureSeq : earlierDisappears[writeIdx - 1].Seq;
+                                    if (sCur != sPrev)
+                                        earlierDisappears[writeIdx++] = earlierDisappears[ri];
+                                    else if (!earlierDisappears[writeIdx - 1].HasObservedHeroRefAtReceipt && earlierDisappears[ri].HasObservedHeroRefAtReceipt)
+                                        earlierDisappears[writeIdx - 1] = earlierDisappears[ri];
                                 }
-                                if (writeIdx < earlierDisSeqs.Count)
-                                    earlierDisSeqs.RemoveRange(writeIdx, earlierDisSeqs.Count - writeIdx);
+                                if (writeIdx < earlierDisappears.Count)
+                                    earlierDisappears.RemoveRange(writeIdx, earlierDisappears.Count - writeIdx);
                                 // R9-M9 + R10-H5: Cap folded earlier-disappear history per survivor; record highest discarded seq!
-                                if (earlierDisSeqs.Count > MaxEarlierDisappearsPerSurvivor)
+                                if (earlierDisappears.Count > MaxEarlierDisappearsPerSurvivor)
                                 {
-                                    int dropCount = earlierDisSeqs.Count - MaxEarlierDisappearsPerSurvivor;
-                                    RecordPresenceOverflowDiscardLocked(earlierDisSeqs[dropCount - 1], meta.MatchRoomId, meta.MatchStartTime, meta.MatchGeneration);
-                                    earlierDisSeqs.RemoveRange(0, dropCount);
+                                    int dropCount = earlierDisappears.Count - MaxEarlierDisappearsPerSurvivor;
+                                    var droppedRec = earlierDisappears[dropCount - 1];
+                                    long dropSeq = droppedRec.ClosureSeq > 0 ? droppedRec.ClosureSeq : droppedRec.Seq;
+                                    RecordPresenceOverflowDiscardLocked(dropSeq, meta.MatchRoomId, meta.MatchStartTime, meta.MatchGeneration);
+                                    earlierDisappears.RemoveRange(0, dropCount);
                                 }
                             }
-                            meta.CompactionEarlierDisappearSeqs = earlierDisSeqs;
+                            meta.CompactionEarlierDisappears = earlierDisappears;
                             if (foldedSpawns != null && foldedSpawns.Count > 1)
                             {
                                 foldedSpawns.Sort((a, b) => a.Seq.CompareTo(b.Seq));
@@ -530,7 +560,9 @@ namespace MonsterPathPredictor.Runtime
                         HeroId = hero != null ? hero.HeroId : 0,
                         MonsterType = hero != null ? (int)hero.MonsterType : 0,
                         Hp = hero != null ? hero.Hp : 0,
-                        HasHp = hero != null
+                        // D5-H10: Match live HP-evidence rule (Hp > 0 || MaxHp > 0) so a sparse snapshot with
+                        // unset Hp=0/MaxHp=0 never masks an alive listed attacker as dead!
+                        HasHp = hero != null && (hero.Hp > 0 || hero.MaxHp > 0)
                     });
                 }
             }
@@ -784,6 +816,7 @@ namespace MonsterPathPredictor.Runtime
             int layoutGen = Volatile.Read(ref _layoutGeneration);
             double recvSec = MonotonicSeconds();
             int heroId = 0;
+            int monsterType = 0;
             int hp = 0;
             bool hasHp = false;
             int maxHp = 0;
@@ -798,6 +831,7 @@ namespace MonsterPathPredictor.Runtime
                 if (h != null)
                 {
                     heroId = h.HeroId;
+                    monsterType = (int)h.MonsterType;
                     hp = h.Hp;
                     maxHp = h.MaxHp;
                     hasHp = hp > 0 || maxHp > 0;
@@ -830,6 +864,7 @@ namespace MonsterPathPredictor.Runtime
                     matchStartTime,
                     matchGen,
                     spawnHeroId: heroId,
+                    spawnMonsterType: monsterType,
                     spawnNodeId: nodeId,
                     spawnBackId: backId,
                     spawnHp: hp,
@@ -1742,36 +1777,145 @@ namespace MonsterPathPredictor.Runtime
 
             if (dropped.HasHp)
             {
-                // D4-H1: Preserve ordered HP operations so zero-clamps between relative deltas
-                // (e.g. 5 -> -8 -> +2 = 2) replay identically through LiveHpFormula.TryResolveEventHp!
-                if (bucket.HpOps == null) bucket.HpOps = new List<LiveAttrEvent>(4);
-                var hpOnly = new LiveAttrEvent
+                // D4-H1 / D5-H8: Lossless HP overflow coalescing.
+                // 1. Whenever MaxHp > 0 or absolute RealHp != 0 is observed (or once a ClampedHpTransform is active),
+                //    compose into the exact O(1) ClampedHpTransform monoid f(x)=clamp(x+offset, minOut, maxOut) — zero eviction ever!
+                // 2. While MaxHp == 0 (external MaxHp unknown), collapse no-ops and consecutive same-sign deltas losslessly in HpOps;
+                //    if >MaxQueuedEvents alternating-sign unknown-MaxHp ops occur, explicitly flag HpOverflowInvalidated rather than guessing!
+                bool hasKnownCapOrAbsolute = bucket.HasHpTransform || dropped.MaxHp > 0 || dropped.RealHp != 0;
+                if (hasKnownCapOrAbsolute && !bucket.HpOverflowInvalidated)
                 {
-                    Seq = dropped.Seq,
-                    OrderSeq = dOrder,
-                    BaselineCutoffSeq = dCutoff,
-                    FromDeferredEffect = dropped.FromDeferredEffect,
-                    UnitId = dropped.UnitId,
-                    HasHp = true,
-                    RealHp = dropped.RealHp,
-                    RealChangeHp = dropped.RealChangeHp,
-                    MaxHp = dropped.MaxHp,
-                    ObservedHeroRefAtReceipt = dropped.ObservedHeroRefAtReceipt,
-                    HasObservedHeroRefAtReceipt = dropped.HasObservedHeroRefAtReceipt,
-                    MatchRoomId = dropped.MatchRoomId,
-                    MatchStartTime = dropped.MatchStartTime,
-                    MatchGeneration = dropped.MatchGeneration
-                };
-                if (dropped.RealHp > 0 && dropped.MaxHp > 0 &&
-                    (bucket.HpOps.Count == 0 || dOrder >= bucket.HpOps[bucket.HpOps.Count - 1].OrderSeq))
-                {
-                    bucket.HpOps.Clear();
+                    var tf = bucket.HasHpTransform ? bucket.HpTransform : default;
+                    if (!bucket.HasHpTransform && bucket.HpOps != null && bucket.HpOps.Count > 0)
+                    {
+                        // Only fold prior unknown-MaxHp prefix if it doesn't contain a + then - flip that an external MaxHp could have clipped.
+                        bool sawPos = false;
+                        bool sawPosThenNeg = false;
+                        for (int hi = 0; hi < bucket.HpOps.Count; hi++)
+                        {
+                            var prevOp = bucket.HpOps[hi];
+                            if (prevOp.RealHp == 0 && prevOp.MaxHp <= 0)
+                            {
+                                if (prevOp.RealChangeHp > 0) sawPos = true;
+                                else if (prevOp.RealChangeHp < 0 && sawPos) sawPosThenNeg = true;
+                            }
+                        }
+                        if (!sawPosThenNeg || dropped.RealHp != 0)
+                        {
+                            for (int hi = 0; hi < bucket.HpOps.Count; hi++)
+                            {
+                                var prevOp = bucket.HpOps[hi];
+                                tf.Compose(prevOp.RealHp, prevOp.RealChangeHp, prevOp.MaxHp);
+                            }
+                            bucket.HpOps.Clear();
+                        }
+                    }
+                    tf.Compose(dropped.RealHp, dropped.RealChangeHp, dropped.MaxHp);
+                    if (dropped.RealHp != 0 && bucket.HpOps != null)
+                    {
+                        bucket.HpOps.Clear();
+                    }
+                    bucket.HasHpTransform = true;
+                    bucket.HpTransform = tf;
+                    if (dropped.Seq >= bucket.HpTransformSeq) bucket.HpTransformSeq = dropped.Seq;
+                    if (dOrder >= bucket.HpTransformOrderSeq) bucket.HpTransformOrderSeq = dOrder;
+                    if (bucket.HpTransformCutoffSeq == 0 || dCutoff < bucket.HpTransformCutoffSeq) bucket.HpTransformCutoffSeq = dCutoff;
+                    bucket.HpTransformFromDeferred = dropped.FromDeferredEffect;
+                    bucket.HpTransformHeroRef = dropped.ObservedHeroRefAtReceipt;
+                    bucket.HasHpTransformHeroRef = dropped.HasObservedHeroRefAtReceipt;
                 }
-                else if (bucket.HpOps.Count >= MaxQueuedEvents)
+                else if (!bucket.HpOverflowInvalidated)
                 {
-                    bucket.HpOps.RemoveAt(0);
+                    // Unknown MaxHp (0) and relative-only delta (RealHp == 0):
+                    // Pure zero-delta no-ops leave HP unchanged; consecutive same-sign deltas fold algebraically!
+                    if (bucket.HpOps == null) bucket.HpOps = new List<LiveAttrEvent>(4);
+                    bool foldedIntoLast = false;
+                    if (bucket.HpOps.Count > 0)
+                    {
+                        var last = bucket.HpOps[bucket.HpOps.Count - 1];
+                        bool sameOrder = dOrder >= last.OrderSeq && last.RealHp == 0 && last.MaxHp <= 0;
+                        if (sameOrder && dropped.RealChangeHp == 0)
+                        {
+                            last.Seq = Math.Max(last.Seq, dropped.Seq);
+                            last.OrderSeq = dOrder;
+                            last.FromDeferredEffect = dropped.FromDeferredEffect;
+                            last.ObservedHeroRefAtReceipt = dropped.ObservedHeroRefAtReceipt;
+                            last.HasObservedHeroRefAtReceipt = dropped.HasObservedHeroRefAtReceipt;
+                            bucket.HpOps[bucket.HpOps.Count - 1] = last;
+                            foldedIntoLast = true;
+                        }
+                        else if (sameOrder &&
+                                 ((last.RealChangeHp >= 0 && dropped.RealChangeHp >= 0) ||
+                                  (last.RealChangeHp <= 0 && dropped.RealChangeHp <= 0)))
+                        {
+                            long sum = (long)last.RealChangeHp + dropped.RealChangeHp;
+                            if (sum >= int.MinValue && sum <= int.MaxValue)
+                            {
+                                last.RealChangeHp = (int)sum;
+                                last.Seq = Math.Max(last.Seq, dropped.Seq);
+                                last.OrderSeq = dOrder;
+                                last.FromDeferredEffect = dropped.FromDeferredEffect;
+                                last.ObservedHeroRefAtReceipt = dropped.ObservedHeroRefAtReceipt;
+                                last.HasObservedHeroRefAtReceipt = dropped.HasObservedHeroRefAtReceipt;
+                                bucket.HpOps[bucket.HpOps.Count - 1] = last;
+                                foldedIntoLast = true;
+                            }
+                        }
+                    }
+                    if (!foldedIntoLast)
+                    {
+                        if (bucket.HpOps.Count >= MaxQueuedEvents)
+                        {
+                            bucket.HpOps.Clear();
+                            bucket.HasHpTransform = false;
+                            bucket.HpOverflowInvalidated = true;
+                            bucket.HpOverflowInvalidatedSeq = Math.Max(bucket.HpOverflowInvalidatedSeq, dOrder);
+                        }
+                        else
+                        {
+                            bucket.HpOps.Add(new LiveAttrEvent
+                            {
+                                Seq = dropped.Seq,
+                                OrderSeq = dOrder,
+                                BaselineCutoffSeq = dCutoff,
+                                FromDeferredEffect = dropped.FromDeferredEffect,
+                                UnitId = dropped.UnitId,
+                                HasHp = true,
+                                RealHp = dropped.RealHp,
+                                RealChangeHp = dropped.RealChangeHp,
+                                MaxHp = dropped.MaxHp,
+                                ObservedHeroRefAtReceipt = dropped.ObservedHeroRefAtReceipt,
+                                HasObservedHeroRefAtReceipt = dropped.HasObservedHeroRefAtReceipt,
+                                MatchRoomId = dropped.MatchRoomId,
+                                MatchStartTime = dropped.MatchStartTime,
+                                MatchGeneration = dropped.MatchGeneration
+                            });
+                        }
+                    }
                 }
-                bucket.HpOps.Add(hpOnly);
+                else
+                {
+                    // Already invalidated on unknown-MaxHp alternating overflow: a newer absolute RealHp != 0 heals it!
+                    if (dropped.RealHp != 0 && dOrder >= bucket.HpOverflowInvalidatedSeq)
+                    {
+                        bucket.HpOverflowInvalidated = false;
+                        bucket.HpOverflowInvalidatedSeq = 0;
+                        var tf = default(LiveHpFormula.ClampedHpTransform);
+                        tf.Compose(dropped.RealHp, dropped.RealChangeHp, dropped.MaxHp);
+                        bucket.HasHpTransform = true;
+                        bucket.HpTransform = tf;
+                        bucket.HpTransformSeq = dropped.Seq;
+                        bucket.HpTransformOrderSeq = dOrder;
+                        bucket.HpTransformCutoffSeq = dCutoff;
+                        bucket.HpTransformFromDeferred = dropped.FromDeferredEffect;
+                        bucket.HpTransformHeroRef = dropped.ObservedHeroRefAtReceipt;
+                        bucket.HasHpTransformHeroRef = dropped.HasObservedHeroRefAtReceipt;
+                    }
+                    else
+                    {
+                        bucket.HpOverflowInvalidatedSeq = Math.Max(bucket.HpOverflowInvalidatedSeq, dOrder);
+                    }
+                }
             }
             if (dropped.HasGold && (!bucket.HasGold || dOrder >= bucket.GoldOrderSeq))
             {

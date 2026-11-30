@@ -70,6 +70,7 @@ namespace MonsterPathPredictor.Runtime
             public int LastHp;
             public int LastMaxHp;
             public bool LastHasHp = true;
+            public bool LastHasUnresolvedCombatState;
             public int LastLandId = -1;
             public int LastVisualLandId = -1;
             public int LastFromLandId = -1;
@@ -148,6 +149,22 @@ namespace MonsterPathPredictor.Runtime
             public bool HasHp;
         }
 
+        private struct FoldedDisappearRecord
+        {
+            public long Seq;
+            public long ClosureSeq;
+            public bool FromDeferredEffect;
+            public WeakReference ObservedHeroRefAtReceipt;
+            public bool HasObservedHeroRefAtReceipt;
+        }
+
+        private struct FirstSightingWardenState
+        {
+            public double UntilSec;
+            public long LethalEventSeq;
+            public bool SawZeroLiveHpDuringSuspension;
+        }
+
         private struct QueuedPresenceEvent
         {
             public long Seq;
@@ -160,6 +177,7 @@ namespace MonsterPathPredictor.Runtime
             public long ClosureSeq;
             public bool FromDeferredEffect;
             public int SpawnHeroId;
+            public int SpawnMonsterType;
             public int SpawnNodeId;
             public int SpawnBackId;
             public int SpawnHp;
@@ -179,7 +197,7 @@ namespace MonsterPathPredictor.Runtime
             public WeakReference ObservedHeroRefAtReceipt;
             public bool HasObservedHeroRefAtReceipt;
             public double TimestampSec;
-            public List<long> CompactionEarlierDisappearSeqs;
+            public List<FoldedDisappearRecord> CompactionEarlierDisappears;
             public List<QueuedPresenceEvent> CompactionSupersededSpawns;
         }
 
@@ -198,6 +216,7 @@ namespace MonsterPathPredictor.Runtime
         {
             public long Seq;
             public int HeroId;
+            public int MonsterType;
             public int NodeId;
             public int BackId;
             public int Hp;
@@ -488,6 +507,9 @@ namespace MonsterPathPredictor.Runtime
             public int RealHp;
             public int RealChangeHp;
             public int MaxHp;
+            public bool HasClampedHpTransform;
+            public LiveHpFormula.ClampedHpTransform HpTransform;
+            public bool HpOverflowInvalidated;
             public bool HasGold;
             public int CurrGold;
             public int ChangeGold;
@@ -515,8 +537,19 @@ namespace MonsterPathPredictor.Runtime
             public long MatchStartTime;
             public int MatchGeneration;
 
-            // D4-H1: Preserve ordered HP operations so zero-clamps between relative deltas (e.g. 5 - 8 + 2 = 2) are never lost.
+            // D4-H1 / D5-H8: Exact O(1) clamped-affine HP transform monoid when MaxHp is known + lossless
+            // same-sign coalesced prefix list when MaxHp==0, with explicit invalidation on extreme unknown-MaxHp overflow.
             public List<LiveAttrEvent> HpOps;
+            public bool HasHpTransform;
+            public LiveHpFormula.ClampedHpTransform HpTransform;
+            public long HpTransformSeq;
+            public long HpTransformOrderSeq;
+            public long HpTransformCutoffSeq;
+            public bool HpTransformFromDeferred;
+            public WeakReference HpTransformHeroRef;
+            public bool HasHpTransformHeroRef;
+            public bool HpOverflowInvalidated;
+            public long HpOverflowInvalidatedSeq;
 
             public bool HasGold;
             public long GoldSeq;
@@ -666,8 +699,8 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<ProtocolTurnEvent> _parkedOtherMatchTurns = new List<ProtocolTurnEvent>(8);
         private readonly List<UnitRelocationEvent> _parkedOtherMatchRelocs = new List<UnitRelocationEvent>(8);
         private readonly List<LiveAttrEvent> _parkedOtherMatchAttrs = new List<LiveAttrEvent>(8);
-        private readonly List<(long UnitId, long Seq, long MatchRoomId, long MatchStartTime, int MatchGen, WeakReference HeroRef, bool HasHeroRef)> _parkedOtherMatchBuffOverflows =
-            new List<(long, long, long, long, int, WeakReference, bool)>(4);
+        private readonly Dictionary<(long UnitId, long MatchRoomId, long MatchStartTime, int MatchGen), (long UnitId, long Seq, long MatchRoomId, long MatchStartTime, int MatchGen, WeakReference HeroRef, bool HasHeroRef)> _parkedOtherMatchBuffOverflows =
+            new Dictionary<(long, long, long, int), (long, long, long, long, int, WeakReference, bool)>(8);
         private readonly List<BossPhaseEvent> _parkedOtherMatchBossPhases = new List<BossPhaseEvent>(4);
         private readonly List<MoveWalkRecord> _parkedOtherMatchWalks = new List<MoveWalkRecord>(8);
         private readonly List<SkillMoveQueueRecord> _parkedOtherMatchSkillMoves = new List<SkillMoveQueueRecord>(8);
@@ -828,7 +861,7 @@ namespace MonsterPathPredictor.Runtime
         private readonly Dictionary<long, (int HeroId, int MonsterType)> _quarantinedMonsterMetaByUnit =
             new Dictionary<long, (int, int)>(8);
         private readonly HashSet<long> _retiredZeroHpWardenIds = new HashSet<long>();
-        private readonly Dictionary<long, double> _firstSightingWardenReviveUntilSec = new Dictionary<long, double>(4);
+        private readonly Dictionary<long, FirstSightingWardenState> _firstSightingWardenReviveUntilSec = new Dictionary<long, FirstSightingWardenState>(4);
         private readonly Dictionary<long, long> _buffOverflowPendingReseedByUnit = new Dictionary<long, long>(8);
         private readonly Dictionary<long, long> _lastFullBuffOpSeqByUnit = new Dictionary<long, long>(8);
         private readonly Dictionary<long, QueuedPresenceEvent> _ambiguousDuplicateSpawnByUnit = new Dictionary<long, QueuedPresenceEvent>(4);
@@ -947,6 +980,7 @@ namespace MonsterPathPredictor.Runtime
         private int _lastReplayPlaybackStartFrame;
         private WeakReference _lastReplayCurrentPlayerRef;
         private WeakReference _lastReplayCurRoomInfoRef;
+        private bool _pendingPlaybackTransitionCleanup;
         private long _latestQueuedMovementSeq;
         private int _mainThreadId;
         internal System.Action _testHookAfterMapChangeEpochCapture;
@@ -1177,6 +1211,7 @@ namespace MonsterPathPredictor.Runtime
             _lastReplayPlaybackStartFrame = -1;
             _lastReplayCurrentPlayerRef = null;
             _lastReplayCurRoomInfoRef = null;
+            _pendingPlaybackTransitionCleanup = false;
             _inferredReplacementHeroRefByUnit.Clear();
             _inferredAmbiguousReseedUnits.Clear();
             _appliedStateRevision = 0;

@@ -319,7 +319,9 @@ namespace MonsterPathPredictor.Core
             MinAnyAttackHasPositiveSupport = minAnyAttackProbability >= 0.0 ? minAnyAttackHasPositiveSupport : hasAnyPositiveSupport;
             BaselineAnyAttackIsExactCertain = baselineAnyAttackIsExactCertain || isAnyAttackExactCertain;
             HasAnyPositiveSupport = hasAnyPositiveSupport;
-            IsAnyAttackExactCertain = isAnyAttackExactCertain && !hasEarlierStackedDefender && !hasEarlierCombatReduction;
+            // D5-M3: Preserve unconditional certainty computed across all reachable histories (e.g. an independently
+            // certain attacker alongside an unresolved 1004 or stacked defender still guarantees >=1 hit in every history).
+            IsAnyAttackExactCertain = isAnyAttackExactCertain;
             HasEarlierStackedDefender = hasEarlierStackedDefender;
             HasEarlierCombatReduction = hasEarlierCombatReduction;
             HasUnresolvedThreats = hasUnresolvedThreats;

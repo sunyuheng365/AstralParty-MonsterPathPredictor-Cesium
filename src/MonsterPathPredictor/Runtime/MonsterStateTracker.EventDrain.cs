@@ -472,6 +472,12 @@ namespace MonsterPathPredictor.Runtime
                             ParkOtherMatchRecord(_parkedOtherMatchTurns, ev);
                         continue;
                     }
+                    // D5-H3: Reject queued pre-seek / pre-snapshot turn events so a previously buffered
+                    // RoundStart/ActionStart can NEVER undo an interactive replay seek or replay-to-live reset!
+                    if (_lastExplicitFullSnapshotResetSeq > 0 && ev.Seq > 0 && ev.Seq <= _lastExplicitFullSnapshotResetSeq)
+                    {
+                        continue;
+                    }
                     if (ev.Kind == 2 && ev.Round >= 0)
                     {
                         _roundTracker.ObserveExplicitRoundChange(ev.Round);
@@ -534,43 +540,29 @@ namespace MonsterPathPredictor.Runtime
                 else if (pe.Kind == PresenceEventKind.Disappear && pe.UnitId > 0)
                 {
                     if ((pe.CompactionSupersededSpawns != null && pe.CompactionSupersededSpawns.Count > 0) ||
-                        (pe.CompactionEarlierDisappearSeqs != null && pe.CompactionEarlierDisappearSeqs.Count > 0))
+                        (pe.CompactionEarlierDisappears != null && pe.CompactionEarlierDisappears.Count > 0))
                     {
-                        ReplayCompactedPresenceHistory(pe.UnitId, pe.CompactionEarlierDisappearSeqs, pe.CompactionSupersededSpawns, nowSec);
+                        ReplayCompactedPresenceHistory(pe.UnitId, pe.CompactionEarlierDisappears, pe.CompactionSupersededSpawns, nowSec);
                     }
-                    // Guard against a stale deferred 1096 Disappear arriving after the target unit already respawned!
-                    if (pe.FromDeferredEffect && _incarnationGate.IsSupersededByClosure(pe.UnitId, pe.Seq))
-                    {
-                        continue;
-                    }
-                    // D4-H2: Enforce the exact same inferred-reconnect Hero-identity boundary on Disappear
-                    // so a pre-reconnect outgoing Disappear can NEVER close the replacement unit!
-                    if (_lastExplicitFullSnapshotResetSeq > 0 && pe.Seq <= _lastExplicitFullSnapshotResetSeq)
-                    {
-                        continue;
-                    }
-                    if (_lastFullSnapshotResetWasInferred && _lastFullSnapshotResetSeq > 0 && pe.Seq <= _lastFullSnapshotResetSeq)
-                    {
-                        if (!IsDemonstrablyForInferredReplacement(pe.UnitId, pe.HasObservedHeroRefAtReceipt, pe.ObservedHeroRefAtReceipt))
-                        {
-                            continue;
-                        }
-                    }
-                    // Close the disappearing incarnation IMMEDIATELY at its actual Disappear sequence BEFORE any
-                    // later Spawn so a same-batch Spawn -> Buff is NEVER discarded!
-                    long disCutoff = pe.ClosureSeq > 0 ? pe.ClosureSeq : pe.Seq;
-                    ApplyPresenceDisappearCore(pe.UnitId, disCutoff, nowSec);
+                    TryApplyGuardedDisappear(
+                        pe.UnitId,
+                        pe.Seq,
+                        pe.ClosureSeq,
+                        pe.FromDeferredEffect,
+                        pe.HasObservedHeroRefAtReceipt,
+                        pe.ObservedHeroRefAtReceipt,
+                        nowSec);
                 }
                 else if (pe.Kind == PresenceEventKind.Spawn && pe.UnitId > 0)
                 {
                     bool hasFoldedHistory = (pe.CompactionSupersededSpawns != null && pe.CompactionSupersededSpawns.Count > 0) ||
-                                            (pe.CompactionEarlierDisappearSeqs != null && pe.CompactionEarlierDisappearSeqs.Count > 0);
+                                            (pe.CompactionEarlierDisappears != null && pe.CompactionEarlierDisappears.Count > 0);
                     if (hasFoldedHistory)
                     {
-                        ReplayCompactedPresenceHistory(pe.UnitId, pe.CompactionEarlierDisappearSeqs, pe.CompactionSupersededSpawns, nowSec);
+                        ReplayCompactedPresenceHistory(pe.UnitId, pe.CompactionEarlierDisappears, pe.CompactionSupersededSpawns, nowSec);
                         pe.ClosesPriorIncarnation = false;
                         pe.ClosureSeq = 0;
-                        pe.CompactionEarlierDisappearSeqs = null;
+                        pe.CompactionEarlierDisappears = null;
                         pe.CompactionSupersededSpawns = null;
                     }
                     ApplyPresenceSpawnCore(pe, nowSec, foldedAlreadyReplayed: hasFoldedHistory);
@@ -581,23 +573,66 @@ namespace MonsterPathPredictor.Runtime
             if (appliedAnyPresence) _appliedStateRevision++;
         }
 
+        private void TryApplyGuardedDisappear(
+            long unitId,
+            long seq,
+            long closureSeq,
+            bool fromDeferredEffect,
+            bool hasObservedHeroRefAtReceipt,
+            WeakReference observedHeroRefAtReceipt,
+            double nowSec)
+        {
+            if (unitId <= 0) return;
+            // Guard against a stale deferred 1096 Disappear arriving after the target unit already respawned!
+            if (fromDeferredEffect && _incarnationGate.IsSupersededByClosure(unitId, seq))
+            {
+                return;
+            }
+            // D4-H2 / D5-H2: Enforce the exact same explicit-snapshot & inferred-reconnect Hero-identity boundary
+            // on BOTH direct AND compaction-folded disappearances!
+            if (_lastExplicitFullSnapshotResetSeq > 0 && seq <= _lastExplicitFullSnapshotResetSeq)
+            {
+                return;
+            }
+            if (_lastFullSnapshotResetWasInferred && _lastFullSnapshotResetSeq > 0 && seq <= _lastFullSnapshotResetSeq)
+            {
+                if (!IsDemonstrablyForInferredReplacement(unitId, hasObservedHeroRefAtReceipt, observedHeroRefAtReceipt))
+                {
+                    return;
+                }
+            }
+            // Close the disappearing incarnation IMMEDIATELY at its actual Disappear sequence BEFORE any
+            // later Spawn so a same-batch Spawn -> Buff is NEVER discarded!
+            long disCutoff = closureSeq > 0 ? closureSeq : seq;
+            ApplyPresenceDisappearCore(unitId, disCutoff, nowSec);
+        }
+
         private void ReplayCompactedPresenceHistory(
             long unitId,
-            List<long> earlierDisSeqs,
+            List<FoldedDisappearRecord> earlierDisappears,
             List<QueuedPresenceEvent> foldedSpawns,
             double nowSec)
         {
-            int dCount = earlierDisSeqs != null ? earlierDisSeqs.Count : 0;
+            int dCount = earlierDisappears != null ? earlierDisappears.Count : 0;
             int fCount = foldedSpawns != null ? foldedSpawns.Count : 0;
             int di = 0, fi = 0;
             while (di < dCount || fi < fCount)
             {
-                long nextD = di < dCount ? earlierDisSeqs[di] : long.MaxValue;
+                long nextD = di < dCount
+                    ? (earlierDisappears[di].ClosureSeq > 0 ? earlierDisappears[di].ClosureSeq : earlierDisappears[di].Seq)
+                    : long.MaxValue;
                 long nextF = fi < fCount ? foldedSpawns[fi].Seq : long.MaxValue;
                 if (nextD <= nextF)
                 {
-                    ApplyPresenceDisappearCore(unitId, nextD, nowSec);
-                    di++;
+                    var dRec = earlierDisappears[di++];
+                    TryApplyGuardedDisappear(
+                        unitId,
+                        dRec.Seq > 0 ? dRec.Seq : nextD,
+                        dRec.ClosureSeq,
+                        dRec.FromDeferredEffect,
+                        dRec.HasObservedHeroRefAtReceipt,
+                        dRec.ObservedHeroRefAtReceipt,
+                        nowSec);
                 }
                 else
                 {
@@ -622,6 +657,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 Seq = pe.Seq,
                 HeroId = pe.SpawnHeroId,
+                MonsterType = pe.SpawnMonsterType,
                 NodeId = pe.SpawnNodeId,
                 BackId = pe.SpawnBackId,
                 Hp = pe.SpawnHp,
@@ -1345,9 +1381,16 @@ namespace MonsterPathPredictor.Runtime
                     var bo = _drainBuffOverflowsBuf[bi];
                     if (!IsMatchingEventStamp(bo.MatchRoomId, bo.MatchStartTime, bo.MatchGen))
                     {
-                        // D4-M1: Park incoming-match buff overflow invalidations instead of discarding!
+                        // D4-M1 / D5-M5: Coalesce incoming-match buff overflow invalidations by (unit, match) so
+                        // repeated overflows for one unit can never evict another unit's pending reseed!
                         if (IsIncomingOtherMatchStamp(bo.MatchRoomId, bo.MatchStartTime))
-                            ParkOtherMatchRecord(_parkedOtherMatchBuffOverflows, bo);
+                        {
+                            var pKey = (bo.UnitId, bo.MatchRoomId, bo.MatchStartTime, bo.MatchGen);
+                            if (!_parkedOtherMatchBuffOverflows.TryGetValue(pKey, out var existingBo) || bo.Seq >= existingBo.Seq)
+                            {
+                                _parkedOtherMatchBuffOverflows[pKey] = bo;
+                            }
+                        }
                         continue;
                     }
                     if (bo.UnitId <= 0) continue;
@@ -1456,7 +1499,18 @@ namespace MonsterPathPredictor.Runtime
                 }
                 long orderSeq = la.OrderSeq > 0 ? la.OrderSeq : la.Seq;
                 _appliedStateRevision++;
-                if (la.HasHp)
+                if (la.HpOverflowInvalidated)
+                {
+                    // D5-H8: Unbounded alternating unknown-MaxHp overflow invalidates cached HP until authoritative reseed!
+                    if (!_eventHpOrderSeqByUnit.TryGetValue(uid, out long lastHpOrderInv) || orderSeq >= lastHpOrderInv)
+                    {
+                        _eventHpByUnit.Remove(uid);
+                        _eventHpOrderSeqByUnit.Remove(uid);
+                        _observedHpBaselineByUnit.Remove(uid);
+                        _inferredAmbiguousReseedUnits.Add(uid);
+                    }
+                }
+                else if (la.HasHp)
                 {
                     bool staleHpOrder = _eventHpOrderSeqByUnit.TryGetValue(uid, out long lastHpOrder) && orderSeq < lastHpOrder;
                     if (!staleHpOrder)
@@ -1465,20 +1519,56 @@ namespace MonsterPathPredictor.Runtime
                         bool hasObservedBaseline = _observedHpBaselineByUnit.TryGetValue(uid, out var obsHp);
                         _eventMaxHpByUnit.TryGetValue(uid, out int prevMax);
                         long cutoffSeq = la.BaselineCutoffSeq > 0 ? la.BaselineCutoffSeq : la.Seq;
-                        bool resolved = LiveHpFormula.TryResolveEventHp(
-                            hasPriorEventHp,
-                            priorEventHp,
-                            hasObservedBaseline,
-                            obsHp.Hp,
-                            obsHp.MaxHp,
-                            obsHp.ObservedSeq,
-                            cutoffSeq,
-                            prevMax,
-                            la.RealHp,
-                            la.RealChangeHp,
-                            la.MaxHp,
-                            out int nextHp,
-                            out int nextMaxHp);
+                        bool resolved;
+                        int nextHp = 0;
+                        int nextMaxHp = prevMax;
+                        if (la.HasClampedHpTransform)
+                        {
+                            // D5-H8: Evaluate exact O(1) ClampedHpTransform monoid!
+                            if (la.HpTransform.EffectiveMaxHp > 0) nextMaxHp = la.HpTransform.EffectiveMaxHp;
+                            if (la.HpTransform.IsConstant)
+                            {
+                                nextHp = la.HpTransform.Evaluate(0, nextMaxHp);
+                                resolved = true;
+                            }
+                            else
+                            {
+                                bool hasBase = hasPriorEventHp;
+                                int baseHp = priorEventHp;
+                                if (!hasBase && hasObservedBaseline && obsHp.ObservedSeq < cutoffSeq && (obsHp.Hp > 0 || obsHp.MaxHp > 0))
+                                {
+                                    baseHp = obsHp.Hp;
+                                    hasBase = true;
+                                    if (obsHp.MaxHp > 0 && nextMaxHp <= 0) nextMaxHp = obsHp.MaxHp;
+                                }
+                                if (hasBase)
+                                {
+                                    nextHp = la.HpTransform.Evaluate(baseHp, nextMaxHp);
+                                    resolved = true;
+                                }
+                                else
+                                {
+                                    resolved = false;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            resolved = LiveHpFormula.TryResolveEventHp(
+                                hasPriorEventHp,
+                                priorEventHp,
+                                hasObservedBaseline,
+                                obsHp.Hp,
+                                obsHp.MaxHp,
+                                obsHp.ObservedSeq,
+                                cutoffSeq,
+                                prevMax,
+                                la.RealHp,
+                                la.RealChangeHp,
+                                la.MaxHp,
+                                out nextHp,
+                                out nextMaxHp);
+                        }
                         if (nextMaxHp > 0) _eventMaxHpByUnit[uid] = nextMaxHp;
                         if (resolved)
                         {
@@ -1566,11 +1656,47 @@ namespace MonsterPathPredictor.Runtime
             // Caller MUST hold _eventOrderLock.
             foreach (var bucket in _overflowAttrBuckets.Values)
             {
-                if (bucket.HpOps != null && bucket.HpOps.Count > 0)
+                if (bucket.HpOverflowInvalidated)
                 {
-                    for (int hi = 0; hi < bucket.HpOps.Count; hi++)
+                    _drainAttrsBuf.Add(new LiveAttrEvent
                     {
-                        _drainAttrsBuf.Add(bucket.HpOps[hi]);
+                        Seq = bucket.HpOverflowInvalidatedSeq,
+                        OrderSeq = bucket.HpOverflowInvalidatedSeq,
+                        BaselineCutoffSeq = bucket.HpOverflowInvalidatedSeq,
+                        UnitId = bucket.UnitId,
+                        HpOverflowInvalidated = true,
+                        MatchRoomId = bucket.MatchRoomId,
+                        MatchStartTime = bucket.MatchStartTime,
+                        MatchGeneration = bucket.MatchGeneration
+                    });
+                }
+                else
+                {
+                    if (bucket.HpOps != null && bucket.HpOps.Count > 0)
+                    {
+                        for (int hi = 0; hi < bucket.HpOps.Count; hi++)
+                        {
+                            _drainAttrsBuf.Add(bucket.HpOps[hi]);
+                        }
+                    }
+                    if (bucket.HasHpTransform)
+                    {
+                        _drainAttrsBuf.Add(new LiveAttrEvent
+                        {
+                            Seq = bucket.HpTransformSeq,
+                            OrderSeq = bucket.HpTransformOrderSeq,
+                            BaselineCutoffSeq = bucket.HpTransformCutoffSeq > 0 ? bucket.HpTransformCutoffSeq : bucket.HpTransformSeq,
+                            FromDeferredEffect = bucket.HpTransformFromDeferred,
+                            UnitId = bucket.UnitId,
+                            HasHp = true,
+                            HasClampedHpTransform = true,
+                            HpTransform = bucket.HpTransform,
+                            ObservedHeroRefAtReceipt = bucket.HpTransformHeroRef,
+                            HasObservedHeroRefAtReceipt = bucket.HasHpTransformHeroRef,
+                            MatchRoomId = bucket.MatchRoomId,
+                            MatchStartTime = bucket.MatchStartTime,
+                            MatchGeneration = bucket.MatchGeneration
+                        });
                     }
                 }
                 if (bucket.HasGold)

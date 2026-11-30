@@ -34,6 +34,7 @@ namespace MonsterPathPredictor.Runtime
         // Palette constants and aliases live in MonsterPickerPopup.Theme.cs.
 
         private GComponent _root;
+        private GComponent _touchEntryBtn;
         private GGraph _panelBg;
         private GGraph _headerBg;
         private GGraph _headerLine;
@@ -253,6 +254,69 @@ namespace MonsterPathPredictor.Runtime
 
         public event Action<Action<PredictorSettings>> StyleMutationRequested;
         public event Action StyleResetRequested;
+        /// <summary>Fired when the touch-accessible floating picker button is tapped (Android/handheld, D5-M2).</summary>
+        public event Action TouchEntryToggleRequested;
+
+        internal static bool ShouldShowTouchEntryButton(bool isMobilePlatform, DeviceType deviceType)
+        {
+            return isMobilePlatform || deviceType == DeviceType.Handheld;
+        }
+
+        internal void TriggerTouchEntryToggle()
+        {
+            TouchEntryToggleRequested?.Invoke();
+        }
+
+        public void SyncTouchEntryButton(bool visibleInBattle)
+        {
+            bool shouldShow = visibleInBattle &&
+                              !_temporarilyHidden &&
+                              ShouldShowTouchEntryButton(Application.isMobilePlatform, SystemInfo.deviceType);
+            if (!shouldShow)
+            {
+                if (_touchEntryBtn != null && !_touchEntryBtn.isDisposed && _touchEntryBtn.visible)
+                    _touchEntryBtn.visible = false;
+                return;
+            }
+            if (GRoot.inst == null) return;
+            float stageW = GRoot.inst.width;
+            float stageH = GRoot.inst.height;
+            if (stageW < 80f || stageH < 60f)
+            {
+                if (_touchEntryBtn != null && !_touchEntryBtn.isDisposed) _touchEntryBtn.visible = false;
+                return;
+            }
+            try
+            {
+                if (_touchEntryBtn == null || _touchEntryBtn.isDisposed || _touchEntryBtn.parent != GRoot.inst)
+                {
+                    if (_touchEntryBtn != null)
+                    {
+                        try { _touchEntryBtn.Dispose(); } catch { }
+                        _touchEntryBtn = null;
+                    }
+                    _touchEntryBtn = CreateStyledButton(
+                        "寻路", 56f, 26f,
+                        new Color(0.08f, 0.11f, 0.16f, 0.88f),
+                        PanelBorder,
+                        TextPrimary,
+                        () => TriggerTouchEntryToggle(),
+                        fontSize: 12,
+                        radius: RadiusChip,
+                        hoverFill: AccentSoft,
+                        hoverBorder: Accent,
+                        hoverText: Accent);
+                    _touchEntryBtn.name = "MonsterPathPredictor.TouchEntryBtn";
+                    _touchEntryBtn.sortingOrder = 2195;
+                    GRoot.inst.AddChild(_touchEntryBtn);
+                }
+                float bx = Math.Max(6f, stageW - _touchEntryBtn.width - 10f);
+                float by = Math.Max(6f, Math.Min(stageH - _touchEntryBtn.height - 6f, 10f));
+                _touchEntryBtn.SetXY(bx, by);
+                _touchEntryBtn.visible = true;
+            }
+            catch { }
+        }
 
         public void Toggle()
         {
@@ -334,10 +398,27 @@ namespace MonsterPathPredictor.Runtime
             {
                 _root.visible = _isOpen && !_temporarilyHidden && !_suppressedByViewport;
             }
+            if (hidden && _touchEntryBtn != null && !_touchEntryBtn.isDisposed)
+            {
+                _touchEntryBtn.visible = false;
+            }
         }
 
         public bool ContainsStagePoint(Vector2 stagePos)
         {
+            if (_touchEntryBtn != null && !_touchEntryBtn.isDisposed && _touchEntryBtn.visible)
+            {
+                try
+                {
+                    Vector2 tLocal = _touchEntryBtn.GlobalToLocal(stagePos);
+                    if (tLocal.x >= 0f && tLocal.x <= _touchEntryBtn.width &&
+                        tLocal.y >= 0f && tLocal.y <= _touchEntryBtn.height)
+                    {
+                        return true;
+                    }
+                }
+                catch { }
+            }
             if (!IsOpen || _suppressedByViewport || _root == null || _root.isDisposed || !_root.visible) return false;
             try
             {

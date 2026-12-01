@@ -1562,7 +1562,7 @@ namespace MonsterPathPredictor.Tests
             Assert.True(LiveHpFormula.TryResolveEventHp(
                 hasPriorEventHp: false, priorEventHp: 0,
                 hasObservedBaseline: true, observedHp: 3, observedMaxHp: 10, observedSeq: 10,
-                eventOrderSeq: 15, priorEventMaxHp: 0, realHp: 0, realChangeHp: -2, reportedMaxHp: 0,
+                eventOrderSeq: 15, priorEventMaxHp: 0, realHp: 0, realChangeHp: -2, reportedMaxHp: 10,
                 out int hpAfterPreEvent, out int maxAfterPreEvent));
             Assert.Equal(1, hpAfterPreEvent);
             Assert.Equal(10, maxAfterPreEvent);
@@ -1570,7 +1570,7 @@ namespace MonsterPathPredictor.Tests
             Assert.False(LiveHpFormula.TryResolveEventHp(
                 hasPriorEventHp: false, priorEventHp: 0,
                 hasObservedBaseline: true, observedHp: 1, observedMaxHp: 10, observedSeq: 20,
-                eventOrderSeq: 15, priorEventMaxHp: 0, realHp: 0, realChangeHp: -2, reportedMaxHp: 0,
+                eventOrderSeq: 15, priorEventMaxHp: 0, realHp: 0, realChangeHp: -2, reportedMaxHp: 10,
                 out _, out _));
 
             // 2. M3: Partial incremental buff update (op 1=Add / 2=Remove / 3=Update) + SeedBaselineIfIncomplete

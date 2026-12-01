@@ -527,9 +527,9 @@ namespace MonsterPathPredictor.Runtime
                 _lastReplayCurRoomInfoRef = null;
                 if (!wasReplay) return false;
 
-                // D5-H3: Replay-to-live transition even when RoomId & StartTime coincide must reset playback state
-                // and trigger controller cleanup (selection, virtual ghosts, choice reader)!
-                long exitSeq = CurrentPublishedEventSeq();
+                // D5-H3 / D6-H3: Replay-to-live transition even when RoomId & StartTime coincide must reset playback state,
+                // advance the explicit cutoff & snapshot epoch past all already-queued events, and trigger controller cleanup!
+                long exitSeq = ReserveNextEventSeqAndAdvanceSnapshotEpoch();
                 ResetOccurrenceScopedStateOnFullSnapshot(
                     exitSeq,
                     snapshotRound: liveRoomRound,
@@ -569,9 +569,10 @@ namespace MonsterPathPredictor.Runtime
                 return false;
             }
 
-            // D4-M6 / D5-H3: ReplayLogic.JumpToTurnAsync rebuilds the room directly without firing wrapped 1113 RPC.
-            // Reset all occurrence-scoped state and round/acted state for backward, forward, or intra-round seeks!
-            long seekSeq = CurrentPublishedEventSeq();
+            // D4-M6 / D5-H3 / D6-H3: ReplayLogic.JumpToTurnAsync rebuilds the room directly without firing wrapped 1113 RPC.
+            // Reserve a fresh cutoff & snapshot epoch strictly newer than any already-queued pre-seek snapshot/turn/attr,
+            // while allowing snapshots/events published AFTER this seek to apply cleanly!
+            long seekSeq = ReserveNextEventSeqAndAdvanceSnapshotEpoch();
             ResetOccurrenceScopedStateOnFullSnapshot(
                 seekSeq,
                 snapshotRound: liveRoomRound,
@@ -1285,16 +1286,7 @@ namespace MonsterPathPredictor.Runtime
                     for (int oi = 0; oi < keptOverflow.Count; oi++)
                     {
                         var ob = keptOverflow[oi];
-                        if (ob.HpOps != null)
-                        {
-                            for (int hi = 0; hi < ob.HpOps.Count; hi++)
-                            {
-                                var h = ob.HpOps[hi];
-                                h.MatchGeneration = newMatchGen;
-                                ob.HpOps[hi] = h;
-                            }
-                        }
-                        _overflowAttrBuckets[(ob.UnitId, ob.MatchRoomId, ob.MatchStartTime, ob.MatchGeneration)] = ob;
+                        _overflowAttrBuckets[(ob.UnitId, ob.MatchRoomId, ob.MatchStartTime, ob.MatchGeneration, ob.SnapshotEpoch, ob.UnitIncarnationEpoch)] = ob;
                     }
                 }
                 if (_parkedOtherMatchBuffOverflows.Count > 0)
@@ -1303,12 +1295,14 @@ namespace MonsterPathPredictor.Runtime
                     foreach (var bo in _parkedOtherMatchBuffOverflows.Values)
                     {
                         if (!IsIncomingMatchRecord(bo.MatchRoomId, bo.MatchStartTime, bo.MatchGen)) continue;
-                        var bKey = (bo.UnitId, bo.MatchRoomId, bo.MatchStartTime, newMatchGen);
+                        var bKey = (bo.UnitId, bo.MatchRoomId, bo.MatchStartTime, newMatchGen, 0L, 0L);
                         _overflowAttrBuckets.TryGetValue(bKey, out var bucket);
                         bucket.UnitId = bo.UnitId;
                         bucket.MatchRoomId = bo.MatchRoomId;
                         bucket.MatchStartTime = bo.MatchStartTime;
                         bucket.MatchGeneration = newMatchGen;
+                        bucket.SnapshotEpoch = 0L;
+                        bucket.UnitIncarnationEpoch = 0L;
                         if (!bucket.HasBuffOverflow || bo.Seq >= bucket.BuffOverflowSeq)
                         {
                             bucket.HasBuffOverflow = true;

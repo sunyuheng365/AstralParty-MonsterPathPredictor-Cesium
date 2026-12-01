@@ -1265,11 +1265,11 @@ namespace MonsterPathPredictor.Runtime
             try { liveDupHero = pd.player != null ? pd.player.Hero : null; } catch { }
             if (liveDupHero == null) return false;
 
-            bool isKnownRetiredHero = _retiredSpawnFingerprintsByUnit.TryGetValue(mid, out var retList) &&
-                                      IsMatchingArchivedHeroRef(retList, liveDupHero);
-            if (isKnownRetiredHero)
+            _memories.TryGetValue(mid, out var existingMem);
+            if (IsKnownHeroRefForUnit(mid, liveDupHero, existingMem))
             {
-                // Still the archived retired corpse object — genuine duplicate/stale model, keep dead!
+                // Still the outgoing/retired Hero object (whether bound on _lastExplicitSpawnByUnit,
+                // _retiredSpawnFingerprintsByUnit, _memories, or _retiredLethalMonsterByUnit) — keep rejected (D6-H2)!
                 return false;
             }
 
@@ -1305,12 +1305,19 @@ namespace MonsterPathPredictor.Runtime
             if (!livePosEvidence) return false;
 
             _ambiguousDuplicateSpawnByUnit.Remove(mid);
+            if (_lastExplicitSpawnByUnit.TryGetValue(mid, out var outgoingDupFp))
+            {
+                ArchiveSpawnFingerprintAsRetired(mid, outgoingDupFp);
+            }
             long priorClose = Math.Max(0L, ambigDupSpawn.Seq - 1L);
             _presenceLedger.MarkPresent(mid);
             _incarnationGate.RecordIncarnationClosed(mid, priorClose);
             ClearUnitIncarnationState(mid, preserveRetiredSpawnFingerprint: false, retirementCutoffSeq: priorClose);
             _incarnationGate.RecordIncarnationOpened(mid, ambigDupSpawn.Seq, true, priorClose);
-            _lastExplicitSpawnByUnit[mid] = CreateFingerprintFromSpawnEvent(ambigDupSpawn, nowSec);
+            var resolvedFp = CreateFingerprintFromSpawnEvent(ambigDupSpawn, nowSec);
+            resolvedFp.BoundHeroRef = new WeakReference(liveDupHero);
+            resolvedFp.HasBoundHeroRef = true;
+            _lastExplicitSpawnByUnit[mid] = resolvedFp;
             _retiredMonsterSec.Remove(mid);
             _retiredZeroHpWardenIds.Remove(mid);
             _retiredLethalMonsterByUnit.Remove(mid);

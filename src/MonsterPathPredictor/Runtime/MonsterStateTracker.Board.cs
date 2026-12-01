@@ -794,16 +794,15 @@ namespace MonsterPathPredictor.Runtime
                     }
                     if (eff.Hp != null)
                     {
-                        // D5-H7: Share nested Hp.PlayerId target resolution with TryExtractLiveAttrEvent
-                        // and invalidate both event HP and fallback baseline on incompatible 1096!
-                        long hpTarget = eff.Hp.PlayerId > 0 ? eff.Hp.PlayerId : uid;
-                        if (hpTarget > 0 && (!_eventHpOrderSeqByUnit.TryGetValue(hpTarget, out long hpOrd) || hpOrd <= eventSeq))
+                        // D6-H5: Match shipped BattleLogic.UpdateAllHeroAttr/UpdateBaseAttr IL (IL_003f-0044, IL_015c-0177):
+                        // HP dispatches strictly to outer HeroAttrEffect.PlayerId (never redirecting to nested Hp.PlayerId!).
+                        if (uid > 0 && (!_eventHpOrderSeqByUnit.TryGetValue(uid, out long hpOrd) || hpOrd <= eventSeq))
                         {
-                            _eventHpByUnit.Remove(hpTarget);
-                            _eventHpOrderSeqByUnit.Remove(hpTarget);
-                            _eventMaxHpByUnit.Remove(hpTarget);
-                            _observedHpBaselineByUnit.Remove(hpTarget);
-                            _inferredAmbiguousReseedUnits.Add(hpTarget);
+                            _eventHpByUnit.Remove(uid);
+                            _eventHpOrderSeqByUnit.Remove(uid);
+                            _eventMaxHpByUnit.Remove(uid);
+                            _observedHpBaselineByUnit.Remove(uid);
+                            _inferredAmbiguousReseedUnits.Add(uid);
                         }
                     }
                     if (eff.Buff != null)

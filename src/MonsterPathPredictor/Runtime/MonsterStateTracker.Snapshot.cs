@@ -589,13 +589,7 @@ namespace MonsterPathPredictor.Runtime
                 }
                 // Confirmed fresh positive HP: clear any Warden zero-HP suspension timer & zero-HP retirement marker
                 // BEFORE applying visibility/quarantine filters so a quarantined revival never retains an expired timer!
-                _retiredZeroHpWardenIds.Remove(mid);
-                _firstSightingWardenReviveUntilSec.Remove(mid);
-                if (isCurrentlySuspendedWarden)
-                {
-                    existingWardenMem.ZeroHpSuspendedSinceSec = -1.0;
-                    existingWardenMem.SawZeroLiveHpDuringSuspension = false;
-                }
+                ClearWardenSuspensionOnConfirmedPositiveHp(mid, existingWardenMem);
 
                 var animVis = TryGetAnimatorVisibility(pd);
                 if (EvaluateMonsterPresence(mid, pd, board, animVis, allowRecordQuarantine: true) != UnitPresenceStatus.Present)
@@ -1587,29 +1581,7 @@ namespace MonsterPathPredictor.Runtime
                 bool boss1004PhaseUnknown = false;
                 if (heroId == 1004)
                 {
-                    // D3-H8 / D4-H6: Resolve Pirate King 1004 dormant/awake phase from the unified receipt-sequence domain!
-                    if (IsBossKnownAwake(mid))
-                    {
-                        isDormantSleeping = false;
-                    }
-                    else if (IsBossKnownSleeping(mid))
-                    {
-                        // D5-H5: Shipped BossSleepS2C leaves Room.PveBossActive=true untouched!
-                        // Never let the stale room flag overwrite a known sleep; only newer wake events
-                        // (ThrowDice, Move, attacker Combat, MapEvent 32004/32009, or authoritative full snapshot) wake 1004.
-                        isDormantSleeping = true;
-                    }
-                    else if (TryReadLivePveBossActive() == true)
-                    {
-                        long liveWakeSeq = Math.Max(1L, CurrentPublishedEventSeq());
-                        RecordBossUnitPhase(mid, isAwake: true, liveWakeSeq);
-                        isDormantSleeping = false;
-                    }
-                    else
-                    {
-                        // Late-enable / unseeded phase: keep visible as an uncertain threat rather than falsely Safe.
-                        boss1004PhaseUnknown = true;
-                    }
+                    ResolveBoss1004PhaseForSnapshot(mid, out isDormantSleeping, out boss1004PhaseUnknown);
                 }
                 bool initiatesMovementCombat = !isDormantSleeping && MonsterDiceModel.CanInitiateMovementCombat(
                     heroId, isNormalAggressive, isThief, diceMode);
@@ -1845,42 +1817,7 @@ namespace MonsterPathPredictor.Runtime
                 {
                     continue;
                 }
-                var m = kv.Value;
-                bool isActing = (curActorId == mid);
-                var phBuff = _unitBuffLedgers.TryGetValue(mid, out var phLedger) ? phLedger.BuildSummary() : default;
-                var phDice = MonsterDiceModel.ResolveDiceMode(m.LastHeroId, phBuff);
-                bool phHasCompleteBuffs = phLedger != null && phLedger.HasCompleteInventory;
-                bool phUnknown1032Unlock = m.LastHeroId == 1032 && !phBuff.HasUnlock1032Buff && !phHasCompleteBuffs;
-                bool phUnresolved = m.LastHasUnresolvedCombatState ||
-                                    phUnknown1032Unlock ||
-                                    _buffOverflowPendingReseedByUnit.ContainsKey(mid) ||
-                                    _inferredAmbiguousReseedUnits.Contains(mid);
-                logicalMonsters.Add(new LiveMonsterInfo
-                {
-                    State = new MonsterState
-                    {
-                        MonsterId = mid,
-                        Name = m.NameBucket,
-                        DisplayName = m.NameBucket,
-                        HeroId = m.LastHeroId,
-                        Hp = m.LastHp,
-                        MaxHp = m.LastMaxHp,
-                        HasHp = m.LastHasHp,
-                        IsNormalAggressive = m.LastIsNormalAggressive,
-                        IsThief = m.LastIsThief,
-                        InitiatesMovementCombat = MonsterDiceModel.CanInitiateMovementCombat(m.LastHeroId, m.LastIsNormalAggressive, m.LastIsThief, phDice),
-                        HasUnresolvedCombatState = phUnresolved,
-                        DiceMode = phDice,
-                        ActionWeight = m.LastActionWeight,
-                        SpawnSequence = m.SpawnSequence,
-                        NameOrdinal = m.NameOrdinal,
-                        NameGroupDisambiguated = _disambiguatedNames.Contains(m.NameBucket),
-                        IsCurrentlyActing = isActing,
-                        HasActedThisRound = !isActing && _roundTracker.HasActedThisRound(mid),
-                        CurrentLandId = -1
-                    },
-                    CharacterRef = null
-                });
+                logicalMonsters.Add(BuildRememberedPlaceholderMonster(mid, kv.Value, curActorId));
             }
 
             // Compute action ranks & persistent display names across the FULL logical living monster roster,
@@ -1906,14 +1843,9 @@ namespace MonsterPathPredictor.Runtime
                         _latestLogicalThreatMonsters.Add(lm.State);
                         exportedOnBoardThreatIds.Add(lm.State.MonsterId);
                     }
-                    else if ((lm.State.InitiatesMovementCombat || lm.State.HasUnresolvedCombatState) &&
-                             lm.State.IsNormalAggressive &&
-                             !lm.State.IsThief &&
-                             !MonsterDiceModel.IsNonMovementCombatHero(lm.State.HeroId) &&
-                             (!lm.State.HasHp || lm.State.Hp > 0) &&
-                             !lm.State.HasActedThisRound)
+                    else if (ShouldFlagOffBoardMonsterIncomplete(lm.State))
                     {
-                        // D4-H8: Preserve off-board living attackers with unresolved combat fields (e.g. unplaced 1032)!
+                        // D4-H8 / D5-H9: Preserve off-board living attackers with unresolved combat fields (e.g. unplaced 1032)!
                         threatRosterIncomplete = true;
                     }
                 }
@@ -2550,6 +2482,91 @@ namespace MonsterPathPredictor.Runtime
             _nextNameOrdinalByName[key] = nextOrd;
             if (nextOrd >= 2) _disambiguatedNames.Add(key);
             return nextOrd;
+        }
+
+        private void ClearWardenSuspensionOnConfirmedPositiveHp(long mid, MonsterMemory existingWardenMem)
+        {
+            // D6-H1: Clear first-sighting suspension independently and only mutate existingWardenMem when non-null.
+            _retiredZeroHpWardenIds.Remove(mid);
+            _firstSightingWardenReviveUntilSec.Remove(mid);
+            if (existingWardenMem != null && existingWardenMem.IsZeroHpSuspended)
+            {
+                existingWardenMem.ZeroHpSuspendedSinceSec = -1.0;
+                existingWardenMem.SawZeroLiveHpDuringSuspension = false;
+            }
+        }
+
+        private void ResolveBoss1004PhaseForSnapshot(long mid, out bool isDormantSleeping, out bool boss1004PhaseUnknown)
+        {
+            // D3-H8 / D4-H6 / D5-H5 / D6-M3: Resolve Pirate King 1004 dormant/awake phase strictly from
+            // authoritative snapshots or observed wake/sleep events! Shipped BossSleepS2C leaves
+            // Room.PveBossActive=true untouched, so on late-enable (no observed wake/sleep or snapshot)
+            // we MUST keep phase unknown rather than falsely promoting the stale room flag as confirmed awake!
+            if (IsBossKnownAwake(mid))
+            {
+                isDormantSleeping = false;
+                boss1004PhaseUnknown = false;
+            }
+            else if (IsBossKnownSleeping(mid))
+            {
+                isDormantSleeping = true;
+                boss1004PhaseUnknown = false;
+            }
+            else
+            {
+                isDormantSleeping = false;
+                boss1004PhaseUnknown = true;
+            }
+        }
+
+        private LiveMonsterInfo BuildRememberedPlaceholderMonster(long mid, MonsterMemory m, long curActorId)
+        {
+            bool isActing = (curActorId == mid);
+            var phBuff = _unitBuffLedgers.TryGetValue(mid, out var phLedger) ? phLedger.BuildSummary() : default;
+            var phDice = MonsterDiceModel.ResolveDiceMode(m.LastHeroId, phBuff);
+            bool phHasCompleteBuffs = phLedger != null && phLedger.HasCompleteInventory;
+            bool phUnknown1032Unlock = m.LastHeroId == 1032 && !phBuff.HasUnlock1032Buff && !phHasCompleteBuffs;
+            bool phUnresolved = m.LastHasUnresolvedCombatState ||
+                                phUnknown1032Unlock ||
+                                _buffOverflowPendingReseedByUnit.ContainsKey(mid) ||
+                                _inferredAmbiguousReseedUnits.Contains(mid);
+            return new LiveMonsterInfo
+            {
+                State = new MonsterState
+                {
+                    MonsterId = mid,
+                    Name = m.NameBucket,
+                    DisplayName = m.NameBucket,
+                    HeroId = m.LastHeroId,
+                    Hp = m.LastHp,
+                    MaxHp = m.LastMaxHp,
+                    HasHp = m.LastHasHp,
+                    IsNormalAggressive = m.LastIsNormalAggressive,
+                    IsThief = m.LastIsThief,
+                    InitiatesMovementCombat = MonsterDiceModel.CanInitiateMovementCombat(m.LastHeroId, m.LastIsNormalAggressive, m.LastIsThief, phDice),
+                    HasUnresolvedCombatState = phUnresolved,
+                    DiceMode = phDice,
+                    ActionWeight = m.LastActionWeight,
+                    SpawnSequence = m.SpawnSequence,
+                    NameOrdinal = m.NameOrdinal,
+                    NameGroupDisambiguated = _disambiguatedNames.Contains(m.NameBucket),
+                    IsCurrentlyActing = isActing,
+                    HasActedThisRound = !isActing && _roundTracker.HasActedThisRound(mid),
+                    CurrentLandId = -1
+                },
+                CharacterRef = null
+            };
+        }
+
+        private static bool ShouldFlagOffBoardMonsterIncomplete(MonsterState st)
+        {
+            return st != null &&
+                   (st.InitiatesMovementCombat || st.HasUnresolvedCombatState) &&
+                   st.IsNormalAggressive &&
+                   !st.IsThief &&
+                   !MonsterDiceModel.IsNonMovementCombatHero(st.HeroId) &&
+                   (!st.HasHp || st.Hp > 0) &&
+                   !st.HasActedThisRound;
         }
     }
 }

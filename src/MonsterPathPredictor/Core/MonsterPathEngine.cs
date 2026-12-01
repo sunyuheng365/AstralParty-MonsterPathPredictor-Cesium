@@ -2203,6 +2203,8 @@ namespace MonsterPathPredictor.Core
 
             var targetHitsByStep = new Dictionary<int, (double Prob, double LogProb)>();
             HashSet<int> encounteredCombatLandIds = null;
+            HashSet<int> postCapCombatLandIds = null;
+            Dictionary<int, Dictionary<int, (double Prob, double LogProb)>> encountersByLandStep = null;
             bool anyNonTargetOutcome = false;
             var currentLayer = new Dictionary<(int LandId, int FromLandId), (double Prob, double LogProb)>
             {
@@ -2229,6 +2231,23 @@ namespace MonsterPathPredictor.Core
                         {
                             if (encounteredCombatLandIds == null) encounteredCombatLandIds = new HashSet<int>();
                             encounteredCombatLandIds.Add(st.LandId);
+                            if (encountersByLandStep == null)
+                                encountersByLandStep = new Dictionary<int, Dictionary<int, (double Prob, double LogProb)>>();
+                            if (!encountersByLandStep.TryGetValue(st.LandId, out var stepMap))
+                            {
+                                stepMap = new Dictionary<int, (double Prob, double LogProb)>();
+                                encountersByLandStep[st.LandId] = stepMap;
+                            }
+                            if (stepMap.TryGetValue(step, out var prevEnc))
+                            {
+                                stepMap[step] = (
+                                    Math.Min(1.0, prevEnc.Prob + arrivalProb),
+                                    BoardGraph.LogAddExp(prevEnc.LogProb, arrivalLogProb));
+                            }
+                            else
+                            {
+                                stepMap[step] = (Math.Min(1.0, arrivalProb), arrivalLogProb);
+                            }
                         }
                         bool hitTarget = st.LandId == targetLandId && targetPlayer != null;
                         if (hitTarget)
@@ -2326,8 +2345,11 @@ namespace MonsterPathPredictor.Core
             if (remainingAtCap != null && remainingAtCap.Count > 0 && (targetPlayer != null || collectEncounterGroups))
             {
                 long remainingBudget = maxSteps - workStepCap;
-                if (collectEncounterGroups && encounteredCombatLandIds == null)
-                    encounteredCombatLandIds = new HashSet<int>();
+                if (collectEncounterGroups)
+                {
+                    if (encounteredCombatLandIds == null) encounteredCombatLandIds = new HashSet<int>();
+                    postCapCombatLandIds = new HashSet<int>();
+                }
 
                 hasUnresolvedHorizon = ExplorePostCapReachability(
                     board,
@@ -2339,13 +2361,17 @@ namespace MonsterPathPredictor.Core
                     targetLandId,
                     targetPlayer != null,
                     collectEncounterGroups,
-                    encounteredCombatLandIds,
+                    postCapCombatLandIds,
                     remainingBudget,
                     remainingAtCap,
                     turnBossTargetId,
                     initialBossTargetCleared,
                     shortestPathCache,
                     stopOptions);
+                if (postCapCombatLandIds != null && encounteredCombatLandIds != null)
+                {
+                    foreach (int pcLand in postCapCombatLandIds) encounteredCombatLandIds.Add(pcLand);
+                }
                 if (!hasUnresolvedHorizon)
                 {
                     anyNonTargetOutcome = true;
@@ -2382,18 +2408,22 @@ namespace MonsterPathPredictor.Core
             }
 
             IReadOnlyList<long>[] encounterGroups;
+            EncounterGroupOutcome[] encounterGroupOutcomes;
             if (encounteredCombatLandIds == null || encounteredCombatLandIds.Count == 0)
             {
                 encounterGroups = Array.Empty<IReadOnlyList<long>>();
+                encounterGroupOutcomes = Array.Empty<EncounterGroupOutcome>();
             }
             else
             {
                 var sortedLandIds = new List<int>(encounteredCombatLandIds);
                 sortedLandIds.Sort();
                 encounterGroups = new IReadOnlyList<long>[sortedLandIds.Count];
+                encounterGroupOutcomes = new EncounterGroupOutcome[sortedLandIds.Count];
                 for (int gi = 0; gi < sortedLandIds.Count; gi++)
                 {
-                    var tileDefs = combatPlayersByLand[sortedLandIds[gi]];
+                    int landId = sortedLandIds[gi];
+                    var tileDefs = combatPlayersByLand[landId];
                     var ordered = new List<TrackedPlayer>(tileDefs);
                     ordered.Sort((a, b) =>
                     {
@@ -2403,10 +2433,32 @@ namespace MonsterPathPredictor.Core
                     var ids = new long[ordered.Count];
                     for (int j = 0; j < ordered.Count; j++) ids[j] = ordered[j].PlayerId;
                     encounterGroups[gi] = ids;
+
+                    EncounterGroupStepOutcome[] stepOutcomes = Array.Empty<EncounterGroupStepOutcome>();
+                    if (encountersByLandStep != null && encountersByLandStep.TryGetValue(landId, out var stepMap) && stepMap.Count > 0)
+                    {
+                        var steps = new List<int>(stepMap.Keys);
+                        steps.Sort();
+                        stepOutcomes = new EncounterGroupStepOutcome[steps.Count];
+                        for (int si = 0; si < steps.Count; si++)
+                        {
+                            int s = steps[si];
+                            var sv = stepMap[s];
+                            stepOutcomes[si] = new EncounterGroupStepOutcome(s, sv.Prob, sv.LogProb);
+                        }
+                    }
+                    bool containsTarget = landId == targetLandId && targetPlayer != null;
+                    bool hasPostCap = postCapCombatLandIds != null && postCapCombatLandIds.Contains(landId);
+                    encounterGroupOutcomes[gi] = new EncounterGroupOutcome(
+                        ids,
+                        stepOutcomes,
+                        containsTarget,
+                        containsTarget && hasEarlierStackedDefender,
+                        hasPostCap);
                 }
             }
 
-            return new FirstContactEvaluation(hits, encounterGroups, allPathsHitTarget, hasUnresolvedHorizon);
+            return new FirstContactEvaluation(hits, encounterGroups, allPathsHitTarget, hasUnresolvedHorizon, encounterGroupOutcomes);
         }
 
         private static bool ExplorePostCapReachability(

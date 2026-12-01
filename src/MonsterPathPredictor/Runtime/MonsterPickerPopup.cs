@@ -257,6 +257,44 @@ namespace MonsterPathPredictor.Runtime
         /// <summary>Fired when the touch-accessible floating picker button is tapped (Android/handheld, D5-M2).</summary>
         public event Action TouchEntryToggleRequested;
 
+        internal const float MinSupportedViewportWidth = 60f;
+        internal const float MinSupportedViewportHeight = 80f;
+
+        internal static bool IsViewportSupported(float stageW, float stageH)
+        {
+            return stageW >= MinSupportedViewportWidth && stageH >= MinSupportedViewportHeight;
+        }
+
+        internal static bool TryComputeTouchEntryButtonRect(float stageW, float stageH, out Rect rect)
+        {
+            // D6-L3 / D6-M5: Share the exact popup minimum viewport check and size the touch entry
+            // cleanly inside the supported popup width so entry & popup availability never disagree!
+            if (!IsViewportSupported(stageW, stageH))
+            {
+                rect = default;
+                return false;
+            }
+            float btnW = Math.Min(56f, Math.Max(44f, stageW - 12f));
+            const float btnH = 26f;
+            float rightMargin = stageW >= 76f ? 10f : 6f;
+            float bx = Math.Max(6f, stageW - btnW - rightMargin);
+            float by = Math.Max(6f, Math.Min(stageH - btnH - 6f, 10f));
+            rect = new Rect(bx, by, btnW, btnH);
+            return true;
+        }
+
+        public bool TryGetVisibleTouchEntryRect(out Rect rect)
+        {
+            if (_touchEntryBtn != null && !_touchEntryBtn.isDisposed && _touchEntryBtn.visible &&
+                _touchEntryBtn.width > 0f && _touchEntryBtn.height > 0f)
+            {
+                rect = new Rect(_touchEntryBtn.x, _touchEntryBtn.y, _touchEntryBtn.width, _touchEntryBtn.height);
+                return true;
+            }
+            rect = default;
+            return false;
+        }
+
         internal static bool ShouldShowTouchEntryButton(bool isMobilePlatform, DeviceType deviceType)
         {
             return isMobilePlatform || deviceType == DeviceType.Handheld;
@@ -281,7 +319,7 @@ namespace MonsterPathPredictor.Runtime
             if (GRoot.inst == null) return;
             float stageW = GRoot.inst.width;
             float stageH = GRoot.inst.height;
-            if (stageW < 80f || stageH < 60f)
+            if (!TryComputeTouchEntryButtonRect(stageW, stageH, out var btnRect))
             {
                 if (_touchEntryBtn != null && !_touchEntryBtn.isDisposed) _touchEntryBtn.visible = false;
                 return;
@@ -296,7 +334,7 @@ namespace MonsterPathPredictor.Runtime
                         _touchEntryBtn = null;
                     }
                     _touchEntryBtn = CreateStyledButton(
-                        "寻路", 56f, 26f,
+                        "寻路", btnRect.width, btnRect.height,
                         new Color(0.08f, 0.11f, 0.16f, 0.88f),
                         PanelBorder,
                         TextPrimary,
@@ -310,9 +348,11 @@ namespace MonsterPathPredictor.Runtime
                     _touchEntryBtn.sortingOrder = 2195;
                     GRoot.inst.AddChild(_touchEntryBtn);
                 }
-                float bx = Math.Max(6f, stageW - _touchEntryBtn.width - 10f);
-                float by = Math.Max(6f, Math.Min(stageH - _touchEntryBtn.height - 6f, 10f));
-                _touchEntryBtn.SetXY(bx, by);
+                else if (Math.Abs(_touchEntryBtn.width - btnRect.width) > 0.5f || Math.Abs(_touchEntryBtn.height - btnRect.height) > 0.5f)
+                {
+                    _touchEntryBtn.SetSize(btnRect.width, btnRect.height);
+                }
+                _touchEntryBtn.SetXY(btnRect.x, btnRect.y);
                 _touchEntryBtn.visible = true;
             }
             catch { }
@@ -330,7 +370,7 @@ namespace MonsterPathPredictor.Runtime
         {
             _isOpen = true;
             _temporarilyHidden = false;
-            _suppressedByViewport = GRoot.inst != null && (GRoot.inst.width < 60f || GRoot.inst.height < 80f);
+            _suppressedByViewport = GRoot.inst != null && !IsViewportSupported(GRoot.inst.width, GRoot.inst.height);
             _popupLocalRevision++;
             _lastSignature = string.Empty;
             EnsureCreated();
@@ -462,7 +502,7 @@ namespace MonsterPathPredictor.Runtime
             // Handle minimum legible viewport suppression & restoration BEFORE active-press and cache fast paths!
             // Minimum 60x80 guarantees legible header (>=16px), close button (>=12px), tab strip (>=14px),
             // footer (>=18px), and at least one readable list row (>=14px) without clipping glyphs.
-            bool viewportTooSmall = stageWidth < 60f || stageHeight < 80f;
+            bool viewportTooSmall = !IsViewportSupported(stageWidth, stageHeight);
             if (viewportTooSmall)
             {
                 if (!_suppressedByViewport)

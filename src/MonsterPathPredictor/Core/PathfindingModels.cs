@@ -350,6 +350,72 @@ namespace MonsterPathPredictor.Core
     }
 
     /// <summary>
+    /// Step-level arrival mass for one combat tile encounter group (D6-M1).
+    /// </summary>
+    public readonly struct EncounterGroupStepOutcome
+    {
+        public int DistanceSteps { get; }
+        public double PathProbability { get; }
+        public double LogPathProbability { get; }
+        public bool HasPositiveSupport => PathProbability > 0.0 || !double.IsNegativeInfinity(LogPathProbability);
+
+        public EncounterGroupStepOutcome(int distanceSteps, double pathProbability, double logPathProbability)
+        {
+            DistanceSteps = distanceSteps;
+            PathProbability = pathProbability;
+            LogPathProbability = logPathProbability;
+        }
+    }
+
+    /// <summary>
+    /// Exact mutually-exclusive probability mass for a single combat tile's defender group
+    /// so <see cref="LandingThreatPredictor"/> preserves probability mass across forks and only
+    /// applies teammate-KO uncertainty to monsters acting strictly AFTER the encounter (D6-M1).
+    /// </summary>
+    public sealed class EncounterGroupOutcome
+    {
+        public IReadOnlyList<long> DefenderIds { get; }
+        public IReadOnlyList<EncounterGroupStepOutcome> StepArrivals { get; }
+        public bool ContainsTarget { get; }
+        public bool HasEarlierStackedDefender { get; }
+        public bool HasPostCapArrival { get; }
+
+        public EncounterGroupOutcome(
+            IReadOnlyList<long> defenderIds,
+            IReadOnlyList<EncounterGroupStepOutcome> stepArrivals,
+            bool containsTarget,
+            bool hasEarlierStackedDefender,
+            bool hasPostCapArrival)
+        {
+            if (defenderIds == null || defenderIds.Count == 0)
+            {
+                DefenderIds = Array.Empty<long>();
+            }
+            else
+            {
+                var copy = new long[defenderIds.Count];
+                for (int i = 0; i < defenderIds.Count; i++) copy[i] = defenderIds[i];
+                DefenderIds = new System.Collections.ObjectModel.ReadOnlyCollection<long>(copy);
+            }
+
+            if (stepArrivals == null || stepArrivals.Count == 0)
+            {
+                StepArrivals = Array.Empty<EncounterGroupStepOutcome>();
+            }
+            else
+            {
+                var copy = new EncounterGroupStepOutcome[stepArrivals.Count];
+                for (int i = 0; i < stepArrivals.Count; i++) copy[i] = stepArrivals[i];
+                StepArrivals = new System.Collections.ObjectModel.ReadOnlyCollection<EncounterGroupStepOutcome>(copy);
+            }
+
+            ContainsTarget = containsTarget;
+            HasEarlierStackedDefender = hasEarlierStackedDefender;
+            HasPostCapArrival = hasPostCapArrival;
+        }
+    }
+
+    /// <summary>
     /// Immutable lightweight first-contact evaluation returned by
     /// <see cref="MonsterPathEngine.ComputeFirstContactForLanding"/>.
     /// Avoids constructing or sorting overlay edges, forks, endpoints, and tile steps,
@@ -361,7 +427,8 @@ namespace MonsterPathPredictor.Core
             Array.Empty<FirstContactOutcome>(),
             Array.Empty<IReadOnlyList<long>>(),
             allPathsHitTarget: false,
-            hasUnresolvedHorizon: false);
+            hasUnresolvedHorizon: false,
+            encounterGroupOutcomes: Array.Empty<EncounterGroupOutcome>());
 
         public IReadOnlyList<FirstContactOutcome> TargetHits { get; }
         /// <summary>
@@ -371,6 +438,10 @@ namespace MonsterPathPredictor.Core
         /// branches are never combined into a single turn (D2-H2, D2-H3).
         /// </summary>
         public IReadOnlyList<IReadOnlyList<long>> EncounterDefenderGroups { get; }
+        /// <summary>
+        /// Per-encounter-tile probability masses for exact branch-preserving multi-monster DP (D6-M1).
+        /// </summary>
+        public IReadOnlyList<EncounterGroupOutcome> EncounterGroupOutcomes { get; }
         public bool AllPathsHitTarget { get; }
         public bool HasUnresolvedHorizon { get; }
 
@@ -378,7 +449,8 @@ namespace MonsterPathPredictor.Core
             IReadOnlyList<FirstContactOutcome> targetHits,
             IReadOnlyList<IReadOnlyList<long>> encounterDefenderGroups,
             bool allPathsHitTarget,
-            bool hasUnresolvedHorizon)
+            bool hasUnresolvedHorizon,
+            IReadOnlyList<EncounterGroupOutcome> encounterGroupOutcomes = null)
         {
             if (targetHits == null || targetHits.Count == 0)
             {
@@ -413,6 +485,17 @@ namespace MonsterPathPredictor.Core
                     }
                 }
                 EncounterDefenderGroups = new System.Collections.ObjectModel.ReadOnlyCollection<IReadOnlyList<long>>(groupsCopy);
+            }
+
+            if (encounterGroupOutcomes == null || encounterGroupOutcomes.Count == 0)
+            {
+                EncounterGroupOutcomes = Array.Empty<EncounterGroupOutcome>();
+            }
+            else
+            {
+                var outcomesCopy = new EncounterGroupOutcome[encounterGroupOutcomes.Count];
+                for (int i = 0; i < encounterGroupOutcomes.Count; i++) outcomesCopy[i] = encounterGroupOutcomes[i];
+                EncounterGroupOutcomes = new System.Collections.ObjectModel.ReadOnlyCollection<EncounterGroupOutcome>(outcomesCopy);
             }
 
             AllPathsHitTarget = allPathsHitTarget;

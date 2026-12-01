@@ -992,18 +992,21 @@ namespace MonsterPathPredictor.Core
     }
 
     /// <summary>
-    /// Client-matching HP delta computation matching <c>BattleProperty.OnLifeChanged</c> IL:
-    /// nonzero <c>RealHp</c> wins; otherwise <c>priorHp + realChangeHp</c>, clamped to <c>[0, maxHp]</c>.
+    /// Client-matching HP delta computation matching shipped <c>BattleProperty.OnLifeChanged</c> IL
+    /// (<c>IL_0074-009b</c> &amp; <c>IL_01d3-01ff</c>): nonzero <c>RealHp</c> wins; otherwise
+    /// <c>priorHp + realChangeHp</c>, unconditionally storing <c>maxHP = reportedMaxHp</c> and
+    /// clamping to <c>[0, Max(0, reportedMaxHp)]</c> (so <c>reportedMaxHp == 0</c> clamps to 0, D6-H7).
     /// </summary>
     public static class LiveHpFormula
     {
         public static int Apply(int priorHp, int priorMaxHp, int realHp, int realChangeHp, int reportedMaxHp)
         {
-            int effectiveMax = reportedMaxHp > 0 ? reportedMaxHp : priorMaxHp;
-            int raw = realHp != 0 ? realHp : (priorHp + realChangeHp);
-            int clamped = Math.Max(0, raw);
-            if (effectiveMax > 0) clamped = Math.Min(effectiveMax, clamped);
-            return clamped;
+            _ = priorMaxHp;
+            int effectiveMax = Math.Max(0, reportedMaxHp);
+            long raw = realHp != 0 ? (long)realHp : ((long)priorHp + realChangeHp);
+            long clamped = Math.Max(0L, raw);
+            if (clamped > effectiveMax) clamped = effectiveMax;
+            return (int)clamped;
         }
 
         /// <summary>
@@ -1027,7 +1030,7 @@ namespace MonsterPathPredictor.Core
             out int nextMaxHp)
         {
             nextHp = 0;
-            nextMaxHp = reportedMaxHp > 0 ? reportedMaxHp : priorEventMaxHp;
+            nextMaxHp = Math.Max(0, reportedMaxHp);
 
             bool hasBaseline = hasPriorEventHp;
             int baselineHp = priorEventHp;
@@ -1035,8 +1038,6 @@ namespace MonsterPathPredictor.Core
             {
                 baselineHp = observedHp;
                 hasBaseline = true;
-                if (observedMaxHp > 0 && nextMaxHp <= 0)
-                    nextMaxHp = observedMaxHp;
             }
 
             if (realHp <= 0 && !hasBaseline)
@@ -1044,18 +1045,20 @@ namespace MonsterPathPredictor.Core
                 return false;
             }
 
-            nextHp = Apply(baselineHp, nextMaxHp, realHp, realChangeHp, reportedMaxHp);
+            nextHp = Apply(baselineHp, priorEventMaxHp, realHp, realChangeHp, reportedMaxHp);
             return true;
         }
 
         /// <summary>
-        /// Exact O(1)-space algebraic closure of arbitrary sequences of HP updates (absolute set, relative delta,
-        /// and <c>[0, MaxHp]</c> clamp): <c>f(x) = clamp(x + Offset, MinOut, MaxOut)</c> (D5-H8).
-        /// Composing <c>g(y) = clamp(y + d, 0, M)</c> with <c>f</c> preserves every intermediate clamp with zero eviction!
+        /// Exact O(1)-space algebraic closure of arbitrary sequences of client HP updates matching
+        /// <c>BattleProperty.OnLifeChanged</c>: <c>f(x) = clamp(x + Offset, MinOut, MaxOut)</c> (D5-H8 / D6-H6 / D6-H7).
+        /// Tracks <see cref="HasAbsoluteReset"/> so a relative-only transform without an explicit <c>RealHp &gt; 0</c>
+        /// still requires a valid pre-event baseline, guaranteeing identical results at every drain frequency!
         /// </summary>
         public struct ClampedHpTransform
         {
             public bool IsInitialized;
+            public bool HasAbsoluteReset;
             public long Offset;
             public long MinOut;
             public long MaxOut;
@@ -1067,17 +1070,19 @@ namespace MonsterPathPredictor.Core
                 if (!IsInitialized)
                 {
                     IsInitialized = true;
+                    HasAbsoluteReset = false;
                     Offset = 0;
                     MinOut = 0;
                     MaxOut = long.MaxValue;
                     EffectiveMaxHp = 0;
                 }
-                int effMax = reportedMaxHp > 0 ? reportedMaxHp : EffectiveMaxHp;
-                if (effMax > 0) EffectiveMaxHp = effMax;
-                long upper = effMax > 0 ? effMax : long.MaxValue;
+                int effMax = Math.Max(0, reportedMaxHp);
+                EffectiveMaxHp = effMax;
+                long upper = effMax;
 
                 if (realHp != 0)
                 {
+                    if (realHp > 0) HasAbsoluteReset = true;
                     long v = ClampLong(realHp, 0, upper);
                     Offset = 0;
                     MinOut = v;
@@ -1093,10 +1098,10 @@ namespace MonsterPathPredictor.Core
 
             public int Evaluate(int priorHp, int priorMaxHp)
             {
+                _ = priorMaxHp;
                 if (!IsInitialized) return Math.Max(0, priorHp);
-                int effMax = EffectiveMaxHp > 0 ? EffectiveMaxHp : priorMaxHp;
                 long y = ClampLong(SaturatingAdd(priorHp, Offset), MinOut, MaxOut);
-                if (effMax > 0 && y > effMax) y = effMax;
+                if (y > EffectiveMaxHp) y = EffectiveMaxHp;
                 if (y < 0) y = 0;
                 return y > int.MaxValue ? int.MaxValue : (int)y;
             }

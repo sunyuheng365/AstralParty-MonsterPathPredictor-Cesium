@@ -146,26 +146,27 @@ namespace MonsterPathPredictor.Runtime
             {
                 var roadLines = RoadLinesField?.GetValue(roadMgr) as System.Collections.ICollection;
                 var stopEffects = RoadStopEffectsField?.GetValue(roadMgr) as System.Collections.ICollection;
-                var tempStopEffects = RoadTempStopEffectsField?.GetValue(roadMgr) as System.Collections.IList;
-                var searchTerminals = RoadSearchTerminalsField?.GetValue(roadMgr) as System.Collections.IList;
-                // DestroyRoad() clears roadLines & stopEffects while leaving _TempStopEffects equal to _SearchTerminals
-                // from the finished prior GeneratePath(). Shipped GeneratePath reuses value-equal StopEffectData objects
-                // via List.Contains/IndexOf (D5-H4), so use object.Equals (not ReferenceEquals) across all elements!
+                // DestroyRoad() clears roadLines & stopEffects while leaving _TempStopEffects / _TempRoadLines
+                // populated from the finished prior GeneratePath(). Shipped StopEffectData and RoadLineData
+                // implement IEquatable<T> WITHOUT overriding object.Equals (D6-H4), so compare complete
+                // collections using typed List<T>.Contains (matching GeneratePath.MoveNext IL_020c/021f)!
                 if (roadLines != null && roadLines.Count == 0 &&
                     stopEffects != null && stopEffects.Count == 0)
                 {
+                    var tempStopEffects = RoadTempStopEffectsField?.GetValue(roadMgr) as List<StopEffectData>;
+                    var searchTerminals = RoadSearchTerminalsField?.GetValue(roadMgr) as List<StopEffectData>;
                     if (tempStopEffects != null && searchTerminals != null &&
                         searchTerminals.Count > 0 &&
                         tempStopEffects.Count == searchTerminals.Count &&
-                        object.Equals(tempStopEffects[0], searchTerminals[0]))
+                        AllStopEffectsMatch(tempStopEffects, searchTerminals))
                     {
                         return true;
                     }
-                    var tempRoadLines = RoadTempRoadLinesField?.GetValue(roadMgr) as System.Collections.IList;
-                    var searchPaths = RoadSearchPossiblePathsField?.GetValue(roadMgr) as System.Collections.IList;
+                    var tempRoadLines = RoadTempRoadLinesField?.GetValue(roadMgr) as List<RoadLineData>;
+                    var searchPaths = RoadSearchPossiblePathsField?.GetValue(roadMgr) as List<RoadLineData>;
                     if (tempRoadLines != null && searchPaths != null &&
                         tempRoadLines.Count > 0 && searchPaths.Count > 0 &&
-                        object.Equals(tempRoadLines[0], searchPaths[0]))
+                        AllRoadLinesMatch(tempRoadLines, searchPaths))
                     {
                         return true;
                     }
@@ -173,6 +174,28 @@ namespace MonsterPathPredictor.Runtime
             }
             catch { }
             return false;
+        }
+
+        private static bool AllStopEffectsMatch(List<StopEffectData> tempStopEffects, List<StopEffectData> searchTerminals)
+        {
+            for (int i = 0; i < searchTerminals.Count; i++)
+            {
+                var st = searchTerminals[i];
+                if (st == null || !tempStopEffects.Contains(st))
+                    return false;
+            }
+            return true;
+        }
+
+        private static bool AllRoadLinesMatch(List<RoadLineData> tempRoadLines, List<RoadLineData> searchPaths)
+        {
+            for (int i = 0; i < tempRoadLines.Count; i++)
+            {
+                var rl = tempRoadLines[i];
+                if (rl == null || !searchPaths.Contains(rl))
+                    return false;
+            }
+            return true;
         }
 
         private static bool SameSortedEdges(int[] cached, List<int> live)

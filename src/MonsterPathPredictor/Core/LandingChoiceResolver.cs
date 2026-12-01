@@ -253,9 +253,11 @@ namespace MonsterPathPredictor.Core
 
         /// <summary>
         /// O(|E|) existence check for a non-backtracking walk of exact length <paramref name="canStep"/>
-        /// starting with <paramref name="standLandId"/> -> <paramref name="firstEdge"/> (D5-M7).
-        /// Any repeated directed edge <c>(cur, prev)</c> lies on a directed non-backtracking cycle that can
-        /// extend to arbitrary length, terminating immediately without O(canStep) allocations.
+        /// starting with <paramref name="standLandId"/> -> <paramref name="firstEdge"/> (D5-M7 / D6-M2).
+        /// Uses iterative 3-color DFS on the directed non-backtracking state graph <c>(cur, prev)</c>:
+        /// an ancestor on the active DFS stack (gray) proves a true directed cycle of unbounded length,
+        /// whereas a finished state reached via a converging acyclic branch (black) reuses its memoized
+        /// finite longest-walk length without falsely classifying a DAG merge as a cycle!
         /// </summary>
         public static bool HasAnyNonBacktrackingWalk(
             BoardGraph board,
@@ -267,36 +269,67 @@ namespace MonsterPathPredictor.Core
                 return false;
             if (canStep == 1) return true;
 
+            int targetRemaining = canStep - 1;
             var start = (firstEdge, standLandId);
-            var current = new HashSet<(int CurLandId, int PrevLandId)> { start };
-            var next = new HashSet<(int CurLandId, int PrevLandId)>();
-            var seen = new HashSet<(int CurLandId, int PrevLandId)> { start };
+            // 1 = on active stack (gray), 2 = finished (black)
+            var color = new Dictionary<(int CurLandId, int PrevLandId), byte>(32);
+            var longest = new Dictionary<(int CurLandId, int PrevLandId), int>(32);
+            var stack = new Stack<((int CurLandId, int PrevLandId) State, IReadOnlyList<int> Neighbors, int NextIdx, int Best)>(32);
 
-            for (int step = 1; step < canStep && current.Count > 0; step++)
+            color[start] = 1;
+            stack.Push((start, board.GetValidNeighbors(start.firstEdge), 0, 0));
+
+            while (stack.Count > 0)
             {
-                next.Clear();
-                foreach (var st in current)
+                var frame = stack.Pop();
+                var st = frame.State;
+                var nbs = frame.Neighbors;
+                int idx = frame.NextIdx;
+                int best = frame.Best;
+
+                bool pushedChild = false;
+                while (idx < nbs.Count)
                 {
-                    var nbs = board.GetValidNeighbors(st.CurLandId);
-                    for (int i = 0; i < nbs.Count; i++)
+                    int nb = nbs[idx++];
+                    if (nb == st.PrevLandId) continue;
+                    var nxt = (nb, st.CurLandId);
+                    if (color.TryGetValue(nxt, out byte c))
                     {
-                        int nb = nbs[i];
-                        if (nb == st.PrevLandId) continue;
-                        var nxt = (nb, st.CurLandId);
-                        if (!seen.Add(nxt))
+                        if (c == 1)
                         {
-                            // Directed non-backtracking cycle reached at step+1 <= canStep:
-                            // walking around the cycle guarantees a valid walk of exact length canStep!
+                            // True directed non-backtracking cycle on active path -> arbitrary length exists!
                             return true;
                         }
-                        next.Add(nxt);
+                        int cand = 1 + longest[nxt];
+                        if (cand > best) best = cand;
+                        if (best >= targetRemaining) return true;
+                        continue;
                     }
+                    // Save parent progress and descend into unvisited child state.
+                    stack.Push((st, nbs, idx, best));
+                    color[nxt] = 1;
+                    stack.Push((nxt, board.GetValidNeighbors(nb), 0, 0));
+                    pushedChild = true;
+                    break;
                 }
-                var tmp = current;
-                current = next;
-                next = tmp;
+
+                if (pushedChild) continue;
+
+                color[st] = 2;
+                longest[st] = best;
+                if (best >= targetRemaining) return true;
+
+                if (stack.Count > 0)
+                {
+                    var parent = stack.Pop();
+                    int cand = 1 + best;
+                    int parentBest = cand > parent.Best ? cand : parent.Best;
+                    if (parentBest >= targetRemaining) return true;
+                    stack.Push((parent.State, parent.Neighbors, parent.NextIdx, parentBest));
+                }
             }
-            return current.Count > 0;
+
+            return longest.TryGetValue(start, out int startBest) && startBest >= targetRemaining;
         }
 
         /// <summary>
@@ -817,10 +850,10 @@ namespace MonsterPathPredictor.Core
                 return false;
             }
 
-            // D5-H4: On first observation (or right after hints were re-enabled with no prior closed/confirmed
-            // reference), require positive completion evidence (live roadLines & stopEffects populated after
-            // DestroyRoad()) so a partially constructed ForceDir arrow pool can never validate a prior turn's search!
-            if (_lastConfirmedActionSn == 0 && _closedFirstRef == null && !hasLiveRoadVisuals)
+            // D5-H4 / D6-H4: Always require positive completion evidence (live roadLines & stopEffects populated
+            // after DestroyRoad()) so a cleared or torn-down RoadLineManager generation can NEVER validate a choice,
+            // even after an unrelated prior generation closed!
+            if (!hasLiveRoadVisuals)
             {
                 return false;
             }

@@ -496,9 +496,9 @@ namespace MonsterPathPredictor.Tests
                     CurrDecMove = 2
                 }
             };
-            var tryBuild = typeof(MonsterStateTracker).GetMethod("TryExtractLiveAttrEvent", BindingFlags.Static | BindingFlags.NonPublic);
+            var tryBuild = typeof(MonsterStateTracker).GetMethod("TryExtractLiveAttrEvents", BindingFlags.Static | BindingFlags.NonPublic);
             Assert.NotNull(tryBuild);
-            object[] buildArgs = { eff, 1L, 2L, 1, null };
+            object[] buildArgs = { eff, 1L, 2L, 1, null, false, null };
             bool built = (bool)tryBuild.Invoke(null, buildArgs);
             Assert.True(built);
             object rec = buildArgs[4];
@@ -1162,7 +1162,7 @@ namespace MonsterPathPredictor.Tests
             bucketType.GetField("BuffOverflowSeq").SetValue(roomBBucket, 42L);
             lock (attrLock)
             {
-                buckets[(502L, 200L, 2000L, 0)] = roomBBucket;
+                buckets[(502L, 200L, 2000L, 0, 0L, 0L)] = roomBBucket;
             }
 
             // Drain while Room A is active -> Room B buff overflow must be PARKED, not discarded!
@@ -1509,11 +1509,10 @@ namespace MonsterPathPredictor.Tests
         }
 
         [Fact]
-        public void Production_D5_H7_Incompatible1096_NestedHpPlayerId_InvalidatesTarget502_Preserves501()
+        public void Production_D5_H7_D6_H5_Incompatible1096_OuterEffectPlayerId_InvalidatesTarget501_Preserves502()
         {
-            // Exact Codex D5-H7 reproduction:
-            // Cached HP for 501 and 502; incompatible 1096 carries Effect.PlayerId=501 with nested Hp.PlayerId=502 ->
-            // MUST invalidate 502 and preserve 501!
+            // Verified against shipped BattleLogic.UpdateAllHeroAttr/UpdateBaseAttr IL (IL_003f-0044, IL_015c-0177):
+            // HP dispatches strictly to outer Effect.PlayerId (501), NOT nested Hp.PlayerId (502)!
             var tracker = CreateActiveTracker();
             var hpMap = GetField<Dictionary<long, int>>(tracker, "_eventHpByUnit");
             var hpOrdMap = GetField<Dictionary<long, long>>(tracker, "_eventHpOrderSeqByUnit");
@@ -1530,16 +1529,16 @@ namespace MonsterPathPredictor.Tests
             });
             Invoke(tracker, "InvalidateUpdateHeroAttrList", new List<UpdateHeroAttrS2C> { u }, 5L);
 
-            Assert.True(hpMap.TryGetValue(501, out int hp501));
-            Assert.Equal(10, hp501);
-            Assert.False(hpMap.ContainsKey(502));
-            Assert.Contains(502L, GetField<HashSet<long>>(tracker, "_inferredAmbiguousReseedUnits"));
+            Assert.False(hpMap.ContainsKey(501));
+            Assert.Contains(501L, GetField<HashSet<long>>(tracker, "_inferredAmbiguousReseedUnits"));
+            Assert.True(hpMap.TryGetValue(502, out int hp502));
+            Assert.Equal(12, hp502);
         }
 
         [Fact]
-        public void Production_D5_H8_Overflow512ZeroDeltasAfterLethal_Returns0Hp_And770HealsReturns771Hp()
+        public void Production_D5_H8_D6_H7_Overflow512ZeroDeltas_770HealsWithPositiveCap_AndZeroMaxClamp()
         {
-            // Exact Codex D5-H8 Probe 1: 5/10 HP, -8, followed by 512 zero-delta HP records -> MUST return 0 HP!
+            // Probe 1: 5/10 HP, -8, followed by 512 zero-delta HP records -> exact 0 HP!
             var tracker1 = CreateActiveTracker();
             var hpMap1 = GetField<Dictionary<long, int>>(tracker1, "_eventHpByUnit");
             var maxHpMap1 = GetField<Dictionary<long, int>>(tracker1, "_eventMaxHpByUnit");
@@ -1558,18 +1557,31 @@ namespace MonsterPathPredictor.Tests
             Invoke(tracker1, "DrainLiveAttrAndRelocationQueues");
             Assert.Equal(0, hpMap1[501]);
 
-            // Exact Codex D5-H8 Probe 2: 1 HP + 770 (+1) heals with MaxHp=0 -> MUST return 771 HP!
+            // Probe 2: 1 HP + 770 (+1) heals with MaxHp=1000 -> exact 771 HP;
+            // and with MaxHp=0 -> 0 HP matching shipped BattleProperty.OnLifeChanged IL (D6-H7)!
             var tracker2 = CreateActiveTracker();
             var hpMap2 = GetField<Dictionary<long, int>>(tracker2, "_eventHpByUnit");
             hpMap2[502] = 1;
             for (int i = 0; i < 770; i++)
             {
                 var heal = new UpdateHeroAttrS2C();
-                heal.EffectDatas.Add(new HeroAttrEffect { PlayerId = 502, Hp = new HeroHpChangeS2C { PlayerId = 502, RealChangeHp = 1, MaxHp = 0 } });
+                heal.EffectDatas.Add(new HeroAttrEffect { PlayerId = 502, Hp = new HeroHpChangeS2C { PlayerId = 502, RealChangeHp = 1, MaxHp = 1000 } });
                 Invoke(tracker2, "OnHeroAttrUpdated", heal);
             }
             Invoke(tracker2, "DrainLiveAttrAndRelocationQueues");
             Assert.Equal(771, hpMap2[502]);
+
+            var tracker3 = CreateActiveTracker();
+            var hpMap3 = GetField<Dictionary<long, int>>(tracker3, "_eventHpByUnit");
+            hpMap3[503] = 1;
+            for (int i = 0; i < 770; i++)
+            {
+                var healZero = new UpdateHeroAttrS2C();
+                healZero.EffectDatas.Add(new HeroAttrEffect { PlayerId = 503, Hp = new HeroHpChangeS2C { PlayerId = 503, RealChangeHp = 1, MaxHp = 0 } });
+                Invoke(tracker3, "OnHeroAttrUpdated", healZero);
+            }
+            Invoke(tracker3, "DrainLiveAttrAndRelocationQueues");
+            Assert.Equal(0, hpMap3[503]);
         }
 
         [Fact]
@@ -1658,7 +1670,7 @@ namespace MonsterPathPredictor.Tests
                 bucketType.GetField("MatchGeneration").SetValue(b, 0);
                 bucketType.GetField("HasBuffOverflow").SetValue(b, true);
                 bucketType.GetField("BuffOverflowSeq").SetValue(b, seq);
-                lock (attrLock) { buckets[(unitId, 200L, 2000L, 0)] = b; }
+                lock (attrLock) { buckets[(unitId, 200L, 2000L, 0, 0L, 0L)] = b; }
             }
 
             PutRoomBBuffOverflow(501L, 10L);
@@ -1696,6 +1708,389 @@ namespace MonsterPathPredictor.Tests
             float w220 = DashedOverlayRenderer.ComputeDenseLegendMaxWidth(220.25f);
             Assert.NotEqual(w219, w220);
             Assert.Equal(207f, w219);
+        }
+
+        [Fact]
+        public void Production_D6_H1_FirstSightingWardenRevival_ClearsTimerWithoutNullMemoryCrash()
+        {
+            // Exact Codex D6-H1 reproduction:
+            // Warden 867 with NO memory entry opens first-sighting suspension at lethal seq=50, receives fresh
+            // positive HP 8 at seq=55 -> snapshot revival clearing MUST clear first-sighting timer without throwing NRE!
+            var tracker = CreateActiveTracker();
+            GetField<Dictionary<long, int>>(tracker, "_eventMaxHpByUnit")[867] = 60;
+            var evalMethod = typeof(MonsterStateTracker).GetMethod("EvaluateZeroHpWardenRevive", AnyInstance);
+            Assert.True((bool)evalMethod.Invoke(tracker, new object[] { 867L, null, 1067, 0, 10.0, true, true, false, 50L }));
+
+            GetField<Dictionary<long, int>>(tracker, "_eventHpByUnit")[867] = 8;
+            GetField<Dictionary<long, long>>(tracker, "_eventHpOrderSeqByUnit")[867] = 55L;
+
+            var wardenHero = new Hero { HeroId = 1067, Hp = 8, MaxHp = 60, NodeId = 1, MonsterType = Hero.Types.MonsterType.PveMonster };
+            var rp = (GameLogic.RoomPlayer)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.RoomPlayer));
+            SetField(rp, "serverPlayer", new Player { Id = 867, Hero = wardenHero });
+            var pd = (GameLogic.BattlePlayerData)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.BattlePlayerData));
+            pd.player = rp;
+            var prop = (global::Core.Unit.BattleProperty)RuntimeHelpers.GetUninitializedObject(typeof(global::Core.Unit.BattleProperty));
+            SetField(prop, "HP", new Tools.ReadOnlyReactiveProperty<int>(8));
+            SetField(prop, "maxHP", 60);
+            rp.Property = prop;
+
+            Assert.True((bool)Invoke(tracker, "HasFreshPositiveHpForRevival", pd, 867L, null));
+            var fsDict = (System.Collections.IDictionary)typeof(MonsterStateTracker)
+                .GetField("_firstSightingWardenReviveUntilSec", AnyInstance).GetValue(tracker);
+            Assert.True(fsDict.Contains(867L));
+
+            // Directly execute the production snapshot revival clear path with null MonsterMemory!
+            Invoke(tracker, "ClearWardenSuspensionOnConfirmedPositiveHp", 867L, null);
+            Assert.False(fsDict.Contains(867L));
+        }
+
+        [Fact]
+        public void Production_D6_H2_BoundHeroIdenticalPayloadRespawn_ReopensPresenceForDistinctLivingHero_RejectsOldHero()
+        {
+            // Exact Codex D6-H2 reproduction:
+            // Spawn unit 501, bind its old Hero, disappear 501, then deliver an identical spawn BEFORE
+            // replacement Hero projects -> MUST retain ambiguous spawn and reopen presence when distinct living
+            // Hero appears, while continuing to reject the old bound Hero!
+            var tracker = CreateActiveTracker();
+            var oldHero = new Hero { HeroId = 1005, Hp = 10, MaxHp = 10, NodeId = 2, BackNodeId = 1, MonsterType = Hero.Types.MonsterType.PveMonster };
+            var spawn1 = new MonsterRefreshS2C { Monster = new Player { Id = 501, Hero = oldHero.Clone() } };
+            Invoke(tracker, "OnMonsterRefreshNotify", spawn1);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+
+            // Bind oldHero onto _lastExplicitSpawnByUnit[501]
+            var fpDict = (System.Collections.IDictionary)typeof(MonsterStateTracker)
+                .GetField("_lastExplicitSpawnByUnit", AnyInstance).GetValue(tracker);
+            var fpObj = fpDict[501L];
+            fpObj.GetType().GetField("BoundHeroRef").SetValue(fpObj, new WeakReference(oldHero));
+            fpObj.GetType().GetField("HasBoundHeroRef").SetValue(fpObj, true);
+            fpDict[501L] = fpObj;
+
+            // Disappear unit 501
+            var dis = new UpdateHeroAttrS2C();
+            dis.EffectDatas.Add(new HeroAttrEffect { PlayerId = 501, Disappear = new HeroDisappearS2C { PlayerId = 501 } });
+            Invoke(tracker, "OnHeroAttrUpdated", dis);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var ledger = GetField<UnitPresenceLedger>(tracker, "_presenceLedger");
+            Assert.True(ledger.IsMarkedDisappeared(501L));
+
+            // Identical-payload spawn arrives BEFORE replacement Hero projects!
+            var spawn2 = new MonsterRefreshS2C { Monster = new Player { Id = 501, Hero = oldHero.Clone() } };
+            Invoke(tracker, "OnMonsterRefreshNotify", spawn2);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+
+            // Old bound Hero MUST still be rejected!
+            var oldRp = (GameLogic.RoomPlayer)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.RoomPlayer));
+            SetField(oldRp, "serverPlayer", new Player { Id = 501, Hero = oldHero });
+            var oldPd = (GameLogic.BattlePlayerData)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.BattlePlayerData));
+            oldPd.player = oldRp;
+            Assert.False((bool)Invoke(tracker, "TryResolvePendingAmbiguousSpawn", 501L, oldPd, 25.0));
+            Assert.True(ledger.IsMarkedDisappeared(501L));
+
+            // Distinct living replacement Hero (HP=10) MUST resolve and reopen presence!
+            var newHero = new Hero { HeroId = 1005, Hp = 10, MaxHp = 10, NodeId = 2, BackNodeId = 1, MonsterType = Hero.Types.MonsterType.PveMonster };
+            var newRp = (GameLogic.RoomPlayer)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.RoomPlayer));
+            SetField(newRp, "serverPlayer", new Player { Id = 501, Hero = newHero });
+            var newPd = (GameLogic.BattlePlayerData)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.BattlePlayerData));
+            newPd.player = newRp;
+            Assert.True((bool)Invoke(tracker, "TryResolvePendingAmbiguousSpawn", 501L, newPd, 26.0));
+            Assert.False(ledger.IsMarkedDisappeared(501L));
+        }
+
+        [Fact]
+        public void Production_D6_H3_QueuedReplaySnapshot1113_RejectedAfterBackwardSeek_PostSeekSnapshotApplied()
+        {
+            // Exact Codex D6-H3 reproduction:
+            // Queue same-room replay snapshot 1113 for round 8, seek to round 3, then drain ->
+            // EffectiveRoundNumber MUST stay 3 (NOT jump to 8!), while a snapshot published AFTER the seek applies!
+            var tracker = CreateActiveTracker(roomId: 777, startTime: 888);
+            var roundTracker = GetField<ActionRoundTracker>(tracker, "_roundTracker");
+            Assert.False(tracker.ObserveReplaySessionState(true, 1, 0, new object(), new object(), liveRoomRound: 7));
+
+            var snapRound8 = new Room { Id = 777, StartTime = 888, Round = 8, State = Room.Types.State.Running };
+            Invoke(tracker, "OnFullRoomSnapshotNotify", snapRound8);
+
+            // Seek backward to round 3 BEFORE draining the queued round-8 snapshot!
+            Assert.True(tracker.ObserveReplaySessionState(true, 2, 12, new object(), new object(), liveRoomRound: 3));
+            Assert.Equal(3, roundTracker.LastObservedRound);
+
+            // Draining MUST drop the pre-seek round-8 snapshot!
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.Equal(3, roundTracker.LastObservedRound);
+
+            // A newer snapshot published AFTER the seek MUST apply cleanly!
+            var snapRound4 = new Room { Id = 777, StartTime = 888, Round = 4, State = Room.Types.State.Running };
+            Invoke(tracker, "OnFullRoomSnapshotNotify", snapRound4);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.Equal(4, roundTracker.LastObservedRound);
+        }
+
+        [Fact]
+        public void Production_D6_H4_IsDestroyedPriorGeneration_UsesTypedStopEffectAndRoadLineEquality()
+        {
+            // Exact Codex D6-H4 reproduction:
+            // Cleared roadLines & stopEffects + distinct, value-equal StopEffectData instances (where
+            // object.Equals returns false because StopEffectData only implements IEquatable<StopEffectData>) ->
+            // IsDestroyedPriorGeneration MUST return true!
+            var roadMgr = (global::Core.RoadLineManager)RuntimeHelpers.GetUninitializedObject(typeof(global::Core.RoadLineManager));
+            var s1 = new global::Core.StopEffectData(0) { TotalStep = 3 };
+            var s2 = new global::Core.StopEffectData(0) { TotalStep = 3 };
+            Assert.False(object.Equals(s1, s2)); // Shipped game class does NOT override object.Equals!
+            Assert.True(s1.Equals(s2));          // Typed IEquatable<StopEffectData> returns true!
+
+            SetField(roadMgr, "roadLines", new List<global::Core.RoadLineData>());
+            SetField(roadMgr, "stopEffects", new List<global::Core.StopEffectData>());
+            SetField(roadMgr, "_TempStopEffects", new List<global::Core.StopEffectData> { s1 });
+            SetField(roadMgr, "_SearchTerminals", new List<global::Core.StopEffectData> { s2 });
+            SetField(roadMgr, "_TempRoadLines", new List<global::Core.RoadLineData>());
+            SetField(roadMgr, "_SearchPossiblePaths", new List<global::Core.RoadLineData>());
+
+            Assert.True(LandingChoiceReader.IsDestroyedPriorGeneration(roadMgr));
+
+            // Mismatched terminal MUST return false!
+            SetField(roadMgr, "_SearchTerminals", new List<global::Core.StopEffectData> { new global::Core.StopEffectData(99) { TotalStep = 3 } });
+            Assert.False(LandingChoiceReader.IsDestroyedPriorGeneration(roadMgr));
+        }
+
+        [Fact]
+        public void Production_D6_H5_OuterEffectPlayerId_DispatchesHpTo501_Preserves502()
+        {
+            // Exact Codex D6-H5 reproduction:
+            // Seed 501 and 502 at HP 10. Send outer HeroAttrEffect.PlayerId=501, nested Hp.PlayerId=502,
+            // delta -10, max 10 -> MUST produce 501=0 and 502=10 matching BattleLogic.UpdateAllHeroAttr IL!
+            var tracker = CreateActiveTracker();
+            var hpMap = GetField<Dictionary<long, int>>(tracker, "_eventHpByUnit");
+            var maxHpMap = GetField<Dictionary<long, int>>(tracker, "_eventMaxHpByUnit");
+            hpMap[501] = 10;
+            maxHpMap[501] = 10;
+            hpMap[502] = 10;
+            maxHpMap[502] = 10;
+
+            var upd = new UpdateHeroAttrS2C();
+            upd.EffectDatas.Add(new HeroAttrEffect
+            {
+                PlayerId = 501,
+                Hp = new HeroHpChangeS2C { PlayerId = 502, RealChangeHp = -10, MaxHp = 10 }
+            });
+            Invoke(tracker, "OnHeroAttrUpdated", upd);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+
+            Assert.Equal(0, hpMap[501]);
+            Assert.Equal(10, hpMap[502]);
+        }
+
+        [Fact]
+        public void Production_D6_H6_HpOverflow_DrainTimingInvariant_AndDoesNotCrossSnapshotBoundary()
+        {
+            // Probe A (Exact Codex D6-H6 Repro 1):
+            // From HP 5/max 10, send (+20/max 0), (-12/max 30), then 300 zero deltas/max 30.
+            // Per-record streaming drain AND single-burst overflow MUST BOTH yield 0!
+            var streamTracker = CreateActiveTracker();
+            var sHp = GetField<Dictionary<long, int>>(streamTracker, "_eventHpByUnit");
+            var sMax = GetField<Dictionary<long, int>>(streamTracker, "_eventMaxHpByUnit");
+            sHp[501] = 5; sMax[501] = 10;
+
+            var burstTracker = CreateActiveTracker();
+            var bHp = GetField<Dictionary<long, int>>(burstTracker, "_eventHpByUnit");
+            var bMax = GetField<Dictionary<long, int>>(burstTracker, "_eventMaxHpByUnit");
+            bHp[501] = 5; bMax[501] = 10;
+
+            void Send(MonsterStateTracker t, int delta, int maxHp, bool drainNow)
+            {
+                var u = new UpdateHeroAttrS2C();
+                u.EffectDatas.Add(new HeroAttrEffect
+                {
+                    PlayerId = 501,
+                    Hp = new HeroHpChangeS2C { PlayerId = 501, RealChangeHp = delta, MaxHp = maxHp }
+                });
+                Invoke(t, "OnHeroAttrUpdated", u);
+                if (drainNow) Invoke(t, "DrainLiveAttrAndRelocationQueues");
+            }
+
+            Send(streamTracker, 20, 0, true);
+            Send(streamTracker, -12, 30, true);
+            for (int i = 0; i < 300; i++) Send(streamTracker, 0, 30, true);
+
+            Send(burstTracker, 20, 0, false);
+            Send(burstTracker, -12, 30, false);
+            for (int i = 0; i < 300; i++) Send(burstTracker, 0, 30, false);
+            Invoke(burstTracker, "DrainLiveAttrAndRelocationQueues");
+
+            Assert.Equal(0, sHp[501]);
+            Assert.Equal(0, bHp[501]);
+
+            // Probe B (Exact Codex D6-H6 Repro 2):
+            // HP 9/max 10, then running-room snapshot 1003, then 305 zero deltas ->
+            // BOTH streaming drain AND single-burst drain MUST leave event HP unknown (NOT restoring pre-snapshot 9)!
+            var snapStream = CreateActiveTracker(roomId: 777, startTime: 888);
+            var snapBurst = CreateActiveTracker(roomId: 777, startTime: 888);
+            var roomSnap = new Room { Id = 777, StartTime = 888, Round = 5, State = Room.Types.State.Running };
+            var abs9 = new UpdateHeroAttrS2C();
+            abs9.EffectDatas.Add(new HeroAttrEffect { PlayerId = 501, Hp = new HeroHpChangeS2C { PlayerId = 501, RealHp = 9, MaxHp = 10 } });
+
+            Invoke(snapStream, "OnHeroAttrUpdated", abs9);
+            Invoke(snapStream, "DrainLiveAttrAndRelocationQueues");
+            Invoke(snapStream, "OnFullRoomSnapshotNotify", roomSnap);
+            Invoke(snapStream, "DrainLiveAttrAndRelocationQueues");
+            for (int i = 0; i < 305; i++) Send(snapStream, 0, 10, true);
+
+            Invoke(snapBurst, "OnHeroAttrUpdated", abs9);
+            Invoke(snapBurst, "OnFullRoomSnapshotNotify", roomSnap);
+            for (int i = 0; i < 305; i++) Send(snapBurst, 0, 10, false);
+            Invoke(snapBurst, "DrainLiveAttrAndRelocationQueues");
+
+            Assert.False(GetField<Dictionary<long, int>>(snapStream, "_eventHpByUnit").ContainsKey(501));
+            Assert.False(GetField<Dictionary<long, int>>(snapBurst, "_eventHpByUnit").ContainsKey(501));
+        }
+
+        [Fact]
+        public void Production_D6_M3_LateEnableBoss1004_StaysUnknownWithoutObservedWakeOrAuthoritativeSnapshot()
+        {
+            // Exact Codex D6-M3 reproduction:
+            // Fresh tracker enabled mid-match (no observed wake/sleep and no 1003 snapshot) MUST keep 1004 phase
+            // unknown (boss1004PhaseUnknown=true, isDormantSleeping=false) and NOT promote stale Room.PveBossActive=true!
+            var tracker = CreateActiveTracker();
+            var args = new object[] { 804L, false, false };
+            typeof(MonsterStateTracker).GetMethod("ResolveBoss1004PhaseForSnapshot", AnyInstance).Invoke(tracker, args);
+            Assert.False((bool)args[1]); // isDormantSleeping
+            Assert.True((bool)args[2]);  // boss1004PhaseUnknown
+            Assert.False((bool)Invoke(tracker, "IsBossKnownAwake", 804L));
+            Assert.False((bool)Invoke(tracker, "IsBossKnownSleeping", 804L));
+        }
+
+        [Fact]
+        public void Production_D6_M4_D6_L2_DenseLegendCache_InvalidatesOnBadgeChange_AndColdBuildPreservesFallbackDecision()
+        {
+            // Exact Codex D6-M4 + D6-L2 reproduction:
+            var renderer = new DashedOverlayRenderer();
+            var e1 = new LandingMonsterThreatEntry(
+                monsterId: 10, monsterName: "幽灵", actionOrderRank: 1, distanceSteps: 8,
+                pathProbability: 1.0, rollReachProbability: 0.3, attackProbability: 0.3,
+                logAttackProbability: Math.Log(0.3), hasPositiveSupport: true, isExactCertain: false,
+                hasEarlierStackedDefender: true, diceMode: MonsterDiceMode.StandardUniform1To10, netMoveModifier: 0,
+                distanceBreakdowns: null);
+            var sumWithTeammate = new LandingTileThreatSummary(
+                candidateLandId: 5, entries: new[] { e1 }, conditionalThreats: Array.Empty<LandingConditionalThreatEntry>(),
+                anyAttackProbability: 0.3, hasAnyPositiveSupport: true, isAnyAttackExactCertain: false,
+                hasEarlierStackedDefender: true, hasUnresolvedThreats: false, isConditionalOnCurrentStatus: false,
+                qualificationNote: string.Empty, formattedCardText: "1.会被 幽灵 追击 8 格后攻击，概率：30.00%",
+                hasEarlierCombatReduction: false, fullCardText: "1.会被 幽灵 追击 8 格后攻击，概率：30.00%",
+                minAnyAttackProbability: 0.0, minAnyAttackHasPositiveSupport: false, baselineAnyAttackIsExactCertain: false);
+            var sumNoTeammate = new LandingTileThreatSummary(
+                candidateLandId: 5, entries: new[] { e1 }, conditionalThreats: Array.Empty<LandingConditionalThreatEntry>(),
+                anyAttackProbability: 0.3, hasAnyPositiveSupport: true, isAnyAttackExactCertain: false,
+                hasEarlierStackedDefender: false, hasUnresolvedThreats: false, isConditionalOnCurrentStatus: false,
+                qualificationNote: string.Empty, formattedCardText: "1.会被 幽灵 追击 8 格后攻击，概率：30.00%",
+                hasEarlierCombatReduction: false, fullCardText: "1.会被 幽灵 追击 8 格后攻击，概率：30.00%",
+                minAnyAttackProbability: 0.3, minAnyAttackHasPositiveSupport: true, baselineAnyAttackIsExactCertain: false);
+
+            Assert.Equal(sumWithTeammate.FullCardText, sumNoTeammate.FullCardText);
+            Assert.Equal(sumWithTeammate.Severity, sumNoTeammate.Severity);
+
+            var vis1 = new List<(LandingTileThreatSummary Summary, Point2 TilePt, UnityEngine.Color Accent, int Tag)>
+            {
+                (sumWithTeammate, new Point2(100f, 100f), UnityEngine.Color.white, 1)
+            };
+            var vis2 = new List<(LandingTileThreatSummary Summary, Point2 TilePt, UnityEngine.Color Accent, int Tag)>
+            {
+                (sumNoTeammate, new Point2(100f, 100f), UnityEngine.Color.white, 1)
+            };
+
+            // D6-L2: Record fallback decision, then simulate cold dense legend build (ClearDenseLegendPlanCache) ->
+            // MatchesCachedDenseFallback MUST remain true!
+            var recordMethod = typeof(DashedOverlayRenderer).GetMethod("RecordCachedDenseFallback", AnyInstance);
+            var matchFallbackMethod = typeof(DashedOverlayRenderer).GetMethod("MatchesCachedDenseFallback", AnyInstance);
+            var clearPlanMethod = typeof(DashedOverlayRenderer).GetMethod("ClearDenseLegendPlanCache", AnyInstance);
+            recordMethod.Invoke(renderer, new object[] { vis1, 12, 360, 180, 0, 17 });
+            Assert.True((bool)matchFallbackMethod.Invoke(renderer, new object[] { vis1, 12, 360, 180, 0, 17 }));
+            clearPlanMethod.Invoke(renderer, null);
+            Assert.True((bool)matchFallbackMethod.Invoke(renderer, new object[] { vis1, 12, 360, 180, 0, 17 }));
+
+            // D6-M4: Seed dense legend cache with vis1 (badge "[1] 0.00%~30.00%*"), then check MatchesDenseLegendCache
+            // against vis2 (same FullCardText & Low severity, badge "[1] 30.00%") -> MUST return false!
+            SetField(renderer, "_hasCachedDensePlan", true);
+            SetField(renderer, "_cachedDenseCardFont", 12);
+            SetField(renderer, "_cachedDenseViewW", 360);
+            SetField(renderer, "_cachedDenseViewH", 180);
+            float maxW = DashedOverlayRenderer.ComputeDenseLegendMaxWidth(360);
+            SetField(renderer, "_cachedDenseLegendMaxW", maxW);
+            GetField<List<LandingTileThreatSummary>>(renderer, "_cachedDenseSummaries").Add(sumWithTeammate);
+            GetField<List<int>>(renderer, "_cachedDenseSummaryTags").Add(1);
+            GetField<List<string>>(renderer, "_cachedDenseSummaryTexts").Add(sumWithTeammate.FullCardText);
+            GetField<List<int>>(renderer, "_cachedDenseSummaryLandIds").Add(sumWithTeammate.CandidateLandId);
+            GetField<List<LandingThreatSeverity>>(renderer, "_cachedDenseSummarySeverities").Add(sumWithTeammate.Severity);
+            var fmtBadge = typeof(DashedOverlayRenderer).GetMethod("FormatCompactTileBadge", BindingFlags.Static | BindingFlags.NonPublic);
+            string badge1 = (string)fmtBadge.Invoke(null, new object[] { 1, sumWithTeammate });
+            string badge2 = (string)fmtBadge.Invoke(null, new object[] { 1, sumNoTeammate });
+            Assert.NotEqual(badge1, badge2);
+            GetField<List<string>>(renderer, "_cachedDenseBadgeTexts").Add(badge1);
+
+            var matchDenseMethod = typeof(DashedOverlayRenderer).GetMethod("MatchesDenseLegendCache", AnyInstance);
+            Assert.True((bool)matchDenseMethod.Invoke(renderer, new object[] { vis1, 12, 360, 180, maxW }));
+            Assert.False((bool)matchDenseMethod.Invoke(renderer, new object[] { vis2, 12, 360, 180, maxW }));
+        }
+
+        [Fact]
+        public void Production_D6_M5_D6_L3_AndroidTouchEntry_SharedViewportBounds_AndReservedRectPreventsPillOverlap()
+        {
+            // D6-L3: Entry button & popup MUST share the exact same 60x80 minimum viewport check,
+            // and button geometry MUST fit inside 60x80 and 70x100 while hiding on 100x70!
+            Assert.True(MonsterPickerPopup.IsViewportSupported(70f, 100f));
+            Assert.True(MonsterPickerPopup.TryComputeTouchEntryButtonRect(70f, 100f, out var rect70));
+            Assert.True(rect70.xMin >= 0f && rect70.xMax <= 70f && rect70.yMin >= 0f && rect70.yMax <= 100f);
+
+            Assert.False(MonsterPickerPopup.IsViewportSupported(100f, 70f));
+            Assert.False(MonsterPickerPopup.TryComputeTouchEntryButtonRect(100f, 70f, out _));
+
+            Assert.True(MonsterPickerPopup.IsViewportSupported(60f, 80f));
+            Assert.True(MonsterPickerPopup.TryComputeTouchEntryButtonRect(60f, 80f, out var rect60));
+            Assert.True(rect60.xMin >= 0f && rect60.xMax <= 60f && rect60.yMin >= 0f && rect60.yMax <= 80f);
+
+            // D6-M5: On a 360x180 stage, button occupies (294,10)..(350,36).
+            // Reserving that rect MUST prevent FindNonOverlappingPillCenter from placing a 56x26 pill at (322,23)!
+            Assert.True(MonsterPickerPopup.TryComputeTouchEntryButtonRect(360f, 180f, out var btnRect));
+            Assert.Equal(294f, btnRect.x, 1);
+            Assert.Equal(10f, btnRect.y, 1);
+            Assert.Equal(56f, btnRect.width, 1);
+            Assert.Equal(26f, btnRect.height, 1);
+
+            var renderer = new DashedOverlayRenderer();
+            renderer.SetReservedUiRect(btnRect);
+            var findMethod = typeof(DashedOverlayRenderer).GetMethod("FindNonOverlappingPillCenter", AnyInstance);
+            var args = new object[] { new Point2(322f, 23f), 56f, 26f, 6f, 360f, 180f, false };
+            var placed = (Point2)findMethod.Invoke(renderer, args);
+            Assert.False((bool)args[6]);
+            var pillRect = new UnityEngine.Rect(placed.X - 28f, placed.Y - 13f, 56f, 26f);
+            Assert.False(pillRect.Overlaps(btnRect));
+        }
+
+        [Fact]
+        public void Production_D5_H9_MissingRemembered1032Placeholder_PreservesUnresolvedFlag_AndFlagsRosterIncomplete()
+        {
+            // Affirmative verification for D5-H9:
+            // A remembered off-board 1032 (not yet placed on board) with incomplete buff inventory MUST produce
+            // a placeholder with HasUnresolvedCombatState=true and flag off-board threat roster incomplete!
+            var tracker = CreateActiveTracker();
+            var memType = typeof(MonsterStateTracker).GetNestedType("MonsterMemory", BindingFlags.NonPublic);
+            Assert.NotNull(memType);
+            object mem = Activator.CreateInstance(memType);
+            memType.GetField("NameBucket").SetValue(mem, "神秘怪物");
+            memType.GetField("LastHeroId").SetValue(mem, 1032);
+            memType.GetField("LastHp").SetValue(mem, 30);
+            memType.GetField("LastMaxHp").SetValue(mem, 30);
+            memType.GetField("LastHasHp").SetValue(mem, true);
+            memType.GetField("LastIsNormalAggressive").SetValue(mem, true);
+            memType.GetField("LastIsThief").SetValue(mem, false);
+            memType.GetField("LastHasUnresolvedCombatState").SetValue(mem, false);
+
+            var buildPh = typeof(MonsterStateTracker).GetMethod("BuildRememberedPlaceholderMonster", AnyInstance);
+            var ph = (LiveMonsterInfo)buildPh.Invoke(tracker, new object[] { 932L, mem, 0L });
+            Assert.NotNull(ph);
+            Assert.NotNull(ph.State);
+            Assert.Equal(-1, ph.State.CurrentLandId);
+            Assert.True(ph.State.HasUnresolvedCombatState);
+
+            var flagIncomplete = typeof(MonsterStateTracker).GetMethod("ShouldFlagOffBoardMonsterIncomplete", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.True((bool)flagIncomplete.Invoke(null, new object[] { ph.State }));
         }
     }
 }

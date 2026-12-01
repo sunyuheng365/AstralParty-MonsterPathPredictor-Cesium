@@ -1383,6 +1383,7 @@ namespace MonsterPathPredictor.Runtime
 
         private void RenderActiveOverlay(Camera camera, BattleLogic battle, double nowSec)
         {
+            _renderer.SetReservedUiRect(_popup.TryGetVisibleTouchEntryRect(out var touchEntryRect) ? touchEntryRect : (Rect?)null);
             _virtualSandbox.BuildGhostsInto(_players, _board, _tracker.LocalPlayerId, _ghostBuf);
             var landingThreats = ComputeActiveLandingThreats(battle);
             bool hasPassiveOverlay = _ghostBuf.Count > 0 || (landingThreats != null && landingThreats.Count > 0);

@@ -89,6 +89,7 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<DashQuad> _dashQuadBuf = new List<DashQuad>(32);
         private readonly List<Vector2> _vertBuf = new List<Vector2>(4);
         private readonly List<Rect> _placedPillRects = new List<Rect>(32);
+        private readonly List<Rect> _reservedUiRects = new List<Rect>(2);
         private int _usedLineGraphs;
         private int _usedPills;
         private bool _hasVisibleWidgets;
@@ -116,6 +117,7 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<(LandingTileThreatSummary Summary, Point2 TilePt, Color Accent, int Tag)> _visibleLandingScratch =
             new List<(LandingTileThreatSummary, Point2, Color, int)>(16);
         private readonly List<LandingTileThreatSummary> _cachedDenseSummaries = new List<LandingTileThreatSummary>(16);
+        private readonly List<int> _cachedDenseSummaryTags = new List<int>(16);
         private readonly List<string> _cachedDenseSummaryTexts = new List<string>(16);
         private readonly List<int> _cachedDenseSummaryLandIds = new List<int>(16);
         private readonly List<LandingThreatSeverity> _cachedDenseSummarySeverities = new List<LandingThreatSeverity>(16);
@@ -926,6 +928,19 @@ namespace MonsterPathPredictor.Runtime
             DrawLeaderSegment(tilePt, new Point2(nearX, nearY), 1.8f, new Color(accent.r, accent.g, accent.b, 0.72f));
         }
 
+        /// <summary>
+        /// Reserves a visible independent UI control rectangle (such as the Android floating "寻路" touch button,
+        /// D6-M5) so threat cards, compact tile badges, side legends, and route pills never overlap it.
+        /// </summary>
+        public void SetReservedUiRect(Rect? rect)
+        {
+            _reservedUiRects.Clear();
+            if (rect.HasValue && rect.Value.width > 0f && rect.Value.height > 0f)
+            {
+                _reservedUiRects.Add(rect.Value);
+            }
+        }
+
         private int ComputePlacedRectsHash(int count)
         {
             unchecked
@@ -939,6 +954,15 @@ namespace MonsterPathPredictor.Runtime
                     h = h * 31 + (int)Math.Round(r.width);
                     h = h * 31 + (int)Math.Round(r.height);
                 }
+                for (int i = 0; i < _reservedUiRects.Count; i++)
+                {
+                    var r = _reservedUiRects[i];
+                    h = h * 31 + (int)Math.Round(r.x);
+                    h = h * 31 + (int)Math.Round(r.y);
+                    h = h * 31 + (int)Math.Round(r.width);
+                    h = h * 31 + (int)Math.Round(r.height);
+                }
+                h = h * 31 + _reservedUiRects.Count;
                 return h;
             }
         }
@@ -997,17 +1021,23 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
-        private void ClearDenseLegendCache()
+        private void ClearDenseLegendPlanCache()
         {
             _hasCachedDensePlan = false;
             _cachedDenseLegendMaxW = 0f;
             _cachedDenseSummaries.Clear();
+            _cachedDenseSummaryTags.Clear();
             _cachedDenseSummaryTexts.Clear();
             _cachedDenseSummaryLandIds.Clear();
             _cachedDenseSummarySeverities.Clear();
             _cachedDenseBadgeTexts.Clear();
             _cachedDenseSingleText = null;
             _cachedDenseLegendPages.Clear();
+        }
+
+        private void ClearDenseLegendCache()
+        {
+            ClearDenseLegendPlanCache();
             _cachedLayoutFellBackToDense = false;
             _cachedLayoutAnchors.Clear();
         }
@@ -1043,11 +1073,18 @@ namespace MonsterPathPredictor.Runtime
             }
             for (int i = 0; i < visible.Count; i++)
             {
-                var s = visible[i].Summary;
-                if (ReferenceEquals(s, _cachedDenseSummaries[i])) continue;
+                var item = visible[i];
+                var s = item.Summary;
+                if (ReferenceEquals(s, _cachedDenseSummaries[i]) && item.Tag == _cachedDenseSummaryTags[i])
+                    continue;
+                // D6-M4: Verify compact badge text as well as FullCardText/Severity so a change in
+                // lower-bound uncertainty (e.g. removing a stacked teammate: 0.00%~30.00%* -> 30.00%)
+                // NEVER reuses a stale badge!
                 if (s.CandidateLandId != _cachedDenseSummaryLandIds[i] ||
                     s.Severity != _cachedDenseSummarySeverities[i] ||
-                    !string.Equals(s.FullCardText, _cachedDenseSummaryTexts[i], StringComparison.Ordinal))
+                    item.Tag != _cachedDenseSummaryTags[i] ||
+                    !string.Equals(s.FullCardText, _cachedDenseSummaryTexts[i], StringComparison.Ordinal) ||
+                    !string.Equals(FormatCompactTileBadge(item.Tag, s), _cachedDenseBadgeTexts[i], StringComparison.Ordinal))
                 {
                     return false;
                 }
@@ -1069,7 +1106,9 @@ namespace MonsterPathPredictor.Runtime
             if (MatchesDenseLegendCache(visible, cardFont, viewWInt, viewHInt, legendMaxW))
                 return;
 
-            ClearDenseLegendCache();
+            // D6-L2: Clear ONLY the legend plan cache during cold build, preserving _cachedLayoutFellBackToDense
+            // recorded right before RenderCompactLandingBadgesAndLegend so the next identical frame hits warm!
+            ClearDenseLegendPlanCache();
             var allLegendLines = new List<string>(visible.Count * 3);
             Color legendAccent = LandingSafeColor;
             LandingThreatSeverity worstSev = LandingThreatSeverity.Safe;
@@ -1079,6 +1118,7 @@ namespace MonsterPathPredictor.Runtime
                 var item = visible[i];
                 var s = item.Summary;
                 _cachedDenseSummaries.Add(s);
+                _cachedDenseSummaryTags.Add(item.Tag);
                 _cachedDenseSummaryTexts.Add(s.FullCardText);
                 _cachedDenseSummaryLandIds.Add(s.CandidateLandId);
                 _cachedDenseSummarySeverities.Add(s.Severity);
@@ -2214,6 +2254,15 @@ namespace MonsterPathPredictor.Runtime
                     if (oy <= 0f) continue;
                     total += ox * oy;
                 }
+                for (int i = 0; i < _reservedUiRects.Count; i++)
+                {
+                    var rr = _reservedUiRects[i];
+                    float ox = Math.Min(r, rr.xMax + 2f) - Math.Max(l, rr.xMin - 2f);
+                    if (ox <= 0f) continue;
+                    float oy = Math.Min(b, rr.yMax + gapPx) - Math.Max(t, rr.yMin - gapPx);
+                    if (oy <= 0f) continue;
+                    total += ox * oy;
+                }
                 return total;
             }
 
@@ -2278,6 +2327,15 @@ namespace MonsterPathPredictor.Runtime
                 if (TryCandidate(r.xMin - halfW - hGap, r.center.y)) { hasOverlap = false; return bestCenter; }
                 if (TryCandidate(r.center.x, r.yMin - halfH - gapPx)) { hasOverlap = false; return bestCenter; }
                 if (TryCandidate(r.center.x, r.yMax + halfH + gapPx)) { hasOverlap = false; return bestCenter; }
+            }
+
+            for (int i = 0; i < _reservedUiRects.Count; i++)
+            {
+                var r = _reservedUiRects[i];
+                if (TryCandidate(r.xMin - halfW - hGap, r.center.y)) { hasOverlap = false; return bestCenter; }
+                if (TryCandidate(r.xMax + halfW + hGap, r.center.y)) { hasOverlap = false; return bestCenter; }
+                if (TryCandidate(r.center.x, r.yMax + halfH + gapPx)) { hasOverlap = false; return bestCenter; }
+                if (TryCandidate(r.center.x, r.yMin - halfH - gapPx)) { hasOverlap = false; return bestCenter; }
             }
 
             hasOverlap = bestScore > 0f;

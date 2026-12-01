@@ -86,11 +86,18 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(2, tf2.Evaluate(5, 10));
             Assert.Equal(4, tf2.Evaluate(10, 10));
 
-            // Case 3: 1 HP + 770 x (+1) with no maxHp cap -> exact 771 HP!
+            // Case 3: 1 HP + 770 x (+1) with positive MaxHp=1000 -> exact 771 HP;
+            // and with reportedMaxHp=0 -> 0 HP matching shipped BattleProperty.OnLifeChanged IL (D6-H7)!
             var tf3 = default(LiveHpFormula.ClampedHpTransform);
             for (int i = 0; i < 770; i++)
-                tf3.Compose(0, 1, 0);
-            Assert.Equal(771, tf3.Evaluate(1, 0));
+                tf3.Compose(0, 1, 1000);
+            Assert.Equal(771, tf3.Evaluate(1, 1000));
+
+            var tfZeroCap = default(LiveHpFormula.ClampedHpTransform);
+            for (int i = 0; i < 770; i++)
+                tfZeroCap.Compose(0, 1, 0);
+            Assert.Equal(0, tfZeroCap.Evaluate(1, 0));
+            Assert.Equal(0, LiveHpFormula.Apply(1, 0, 0, 1, 0));
         }
 
         [Fact]

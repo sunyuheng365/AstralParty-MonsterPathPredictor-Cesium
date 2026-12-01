@@ -237,6 +237,17 @@ namespace MonsterPathPredictor.Runtime
         {
             // Caller MUST already hold _eventOrderLock!
             long pSeq = overrideSeq > 0 ? overrideSeq : ++_nextEventSeq;
+            // D6-H6: Advance overflow-coalescing epoch barriers strictly at snapshot and unit-incarnation boundaries
+            // so overflow HP transforms NEVER fold records across a full-snapshot reset or Disappear/Spawn boundary!
+            if (kind == PresenceEventKind.FullSnapshotReset)
+            {
+                _enqueuedFullSnapshotEpoch++;
+            }
+            else if ((kind == PresenceEventKind.Disappear || kind == PresenceEventKind.Spawn) && unitId > 0)
+            {
+                _enqueuedUnitIncarnationEpoch.TryGetValue(unitId, out long prevUnitEpoch);
+                _enqueuedUnitIncarnationEpoch[unitId] = prevUnitEpoch + 1L;
+            }
             long payloadHash = kind == PresenceEventKind.Spawn
                 ? ComputeSpawnPayloadHash(spawnHeroId, spawnNodeId, spawnBackId, spawnHp, hasSpawnHp, spawnMaxHp, spawnMonsterIndex, spawnUniqueNum, spawnFrontIds)
                 : 0L;
@@ -1603,67 +1614,75 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
-        private static bool TryExtractLiveAttrEvent(
+        private static bool TryExtractLiveAttrEvents(
             HeroAttrEffect eff,
             long matchRoomId,
             long matchStartTime,
             int matchGen,
-            out LiveAttrEvent rec)
+            out LiveAttrEvent rec,
+            out bool hasSeparateBuffRec,
+            out LiveAttrEvent buffRec)
         {
-            long targetId = eff.PlayerId;
-            bool any = false;
+            // D6-H5: Match shipped BattleLogic.UpdateAllHeroAttr/UpdateBaseAttr IL (IL_003f-0044, IL_015c-0177)
+            // and BuffLogic.OnBuffChanged IL (IL_002b-0035):
+            //   - Hp, Gold, CrimeNum, NotSelect, AddMove ALWAYS dispatch to outer eff.PlayerId.
+            //   - Buff dispatches to eff.Buff.PlayerId (fallback eff.PlayerId when <= 0).
+            long outerId = eff.PlayerId;
+            bool anyPrimary = false;
+            hasSeparateBuffRec = false;
+            buffRec = default;
             rec = new LiveAttrEvent
             {
-                UnitId = targetId,
+                UnitId = outerId,
                 MatchRoomId = matchRoomId,
                 MatchStartTime = matchStartTime,
                 MatchGeneration = matchGen
             };
 
-            if (eff.Hp != null)
+            if (outerId > 0)
             {
-                rec.HasHp = true;
-                rec.RealHp = eff.Hp.RealHp;
-                rec.RealChangeHp = eff.Hp.RealChangeHp;
-                rec.MaxHp = eff.Hp.MaxHp;
-                if (eff.Hp.PlayerId > 0) rec.UnitId = eff.Hp.PlayerId;
-                any = true;
-            }
-            if (eff.Gold != null)
-            {
-                rec.HasGold = true;
-                rec.CurrGold = eff.Gold.CurrGold;
-                rec.ChangeGold = eff.Gold.ChangeGold;
-                any = true;
-            }
-            if (eff.CrimeNum != null)
-            {
-                rec.HasCrimeNum = true;
-                rec.CrimeNum = Math.Max(0, eff.CrimeNum.CurrNum);
-                any = true;
-            }
-            if (eff.NotSelect != null)
-            {
-                rec.HasNotSelect = true;
-                rec.NotSelect = eff.NotSelect.NotSelect;
-                any = true;
-            }
-            if (eff.AddMove != null)
-            {
-                rec.HasAddMove = true;
-                // Preserve signed modifiers without per-component clamping (D1-M3).
-                rec.CurrAddMove = eff.AddMove.CurrAddMove;
-                rec.CurrDecMove = eff.AddMove.CurrDecMove;
-                if (eff.AddMove.PlayerId > 0) rec.UnitId = eff.AddMove.PlayerId;
-                any = true;
+                if (eff.Hp != null)
+                {
+                    rec.HasHp = true;
+                    rec.RealHp = eff.Hp.RealHp;
+                    rec.RealChangeHp = eff.Hp.RealChangeHp;
+                    rec.MaxHp = eff.Hp.MaxHp;
+                    anyPrimary = true;
+                }
+                if (eff.Gold != null)
+                {
+                    rec.HasGold = true;
+                    rec.CurrGold = eff.Gold.CurrGold;
+                    rec.ChangeGold = eff.Gold.ChangeGold;
+                    anyPrimary = true;
+                }
+                if (eff.CrimeNum != null)
+                {
+                    rec.HasCrimeNum = true;
+                    rec.CrimeNum = Math.Max(0, eff.CrimeNum.CurrNum);
+                    anyPrimary = true;
+                }
+                if (eff.NotSelect != null)
+                {
+                    rec.HasNotSelect = true;
+                    rec.NotSelect = eff.NotSelect.NotSelect;
+                    anyPrimary = true;
+                }
+                if (eff.AddMove != null)
+                {
+                    rec.HasAddMove = true;
+                    // Preserve signed modifiers without per-component clamping (D1-M3).
+                    rec.CurrAddMove = eff.AddMove.CurrAddMove;
+                    rec.CurrDecMove = eff.AddMove.CurrDecMove;
+                    anyPrimary = true;
+                }
             }
             if (eff.Buff != null)
             {
-                rec.HasBuff = true;
-                rec.BuffOp = (int)eff.Buff.Op;
-                if (eff.Buff.PlayerId > 0) rec.UnitId = eff.Buff.PlayerId;
+                long buffTargetId = eff.Buff.PlayerId > 0 ? eff.Buff.PlayerId : outerId;
                 var entries = new List<LiveBuffEntry>(4);
-                if (rec.BuffOp == 0)
+                int buffOp = (int)eff.Buff.Op;
+                if (buffOp == 0)
                 {
                     // D3-M4: Shipped BuffLogic.<OnBuffChanged> reads ONLY eff.Buff.Buffs for Full (Op == 0),
                     // even when the map is empty and/or singular eff.Buff.Buff is also populated.
@@ -1693,10 +1712,34 @@ namespace MonsterPathPredictor.Runtime
                         entries.Add(new LiveBuffEntry(uid, b.BuffId, b.Progress, b.Source != null ? b.Source.Id : 0, hasExplicitKey: true));
                     }
                 }
-                rec.BuffEntries = entries;
-                any = true;
+
+                if (buffTargetId > 0)
+                {
+                    if (!anyPrimary || buffTargetId == outerId)
+                    {
+                        rec.UnitId = buffTargetId;
+                        rec.HasBuff = true;
+                        rec.BuffOp = buffOp;
+                        rec.BuffEntries = entries;
+                        anyPrimary = true;
+                    }
+                    else
+                    {
+                        hasSeparateBuffRec = true;
+                        buffRec = new LiveAttrEvent
+                        {
+                            UnitId = buffTargetId,
+                            HasBuff = true,
+                            BuffOp = buffOp,
+                            BuffEntries = entries,
+                            MatchRoomId = matchRoomId,
+                            MatchStartTime = matchStartTime,
+                            MatchGeneration = matchGen
+                        };
+                    }
+                }
             }
-            return any;
+            return anyPrimary;
         }
 
         private static void AppendDeferredAttrDeltas(
@@ -1711,13 +1754,21 @@ namespace MonsterPathPredictor.Runtime
             double nowSec,
             DeferredDrainBatch targetBatch)
         {
-            if (TryExtractLiveAttrEvent(eff, matchRoomId, matchStartTime, matchGen, out var rec))
+            if (TryExtractLiveAttrEvents(eff, matchRoomId, matchStartTime, matchGen, out var rec, out bool hasSepBuff, out var buffRec))
             {
                 rec.Seq = overrideEventSeq > 0 ? overrideEventSeq : overrideOrderSeq;
                 rec.OrderSeq = overrideOrderSeq > 0 ? overrideOrderSeq : rec.Seq;
                 rec.BaselineCutoffSeq = overrideBaselineCutoffSeq > 0 ? overrideBaselineCutoffSeq : rec.Seq;
                 rec.FromDeferredEffect = fromDeferredEffect;
                 targetBatch.Attrs.Add(rec);
+                if (hasSepBuff)
+                {
+                    buffRec.Seq = rec.Seq;
+                    buffRec.OrderSeq = rec.OrderSeq;
+                    buffRec.BaselineCutoffSeq = rec.BaselineCutoffSeq;
+                    buffRec.FromDeferredEffect = fromDeferredEffect;
+                    targetBatch.Attrs.Add(buffRec);
+                }
             }
 
             if (eff.Disappear != null)
@@ -1763,159 +1814,36 @@ namespace MonsterPathPredictor.Runtime
 
         private void CoalesceOverflowLiveAttrLocked(LiveAttrEvent dropped)
         {
-            // Caller MUST hold _eventOrderLock. Preserves the newest scalar value per field + match stamp
+            // Caller MUST hold _eventOrderLock. Preserves the newest scalar value per field + match stamp,
+            // folds HP losslessly within ONE (snapshotEpoch, incarnationEpoch) via ClampedHpTransform (D6-H6/H7),
             // and flags any evicted buff delta for explicit inventory invalidation/reseed (D3-H1).
             if (dropped.UnitId <= 0) return;
-            var key = (dropped.UnitId, dropped.MatchRoomId, dropped.MatchStartTime, dropped.MatchGeneration);
+            var key = (dropped.UnitId, dropped.MatchRoomId, dropped.MatchStartTime, dropped.MatchGeneration, dropped.SnapshotEpoch, dropped.UnitIncarnationEpoch);
             _overflowAttrBuckets.TryGetValue(key, out var bucket);
             bucket.UnitId = dropped.UnitId;
             bucket.MatchRoomId = dropped.MatchRoomId;
             bucket.MatchStartTime = dropped.MatchStartTime;
             bucket.MatchGeneration = dropped.MatchGeneration;
+            bucket.SnapshotEpoch = dropped.SnapshotEpoch;
+            bucket.UnitIncarnationEpoch = dropped.UnitIncarnationEpoch;
             long dOrder = dropped.OrderSeq > 0 ? dropped.OrderSeq : dropped.Seq;
             long dCutoff = dropped.BaselineCutoffSeq > 0 ? dropped.BaselineCutoffSeq : dropped.Seq;
 
             if (dropped.HasHp)
             {
-                // D4-H1 / D5-H8: Lossless HP overflow coalescing.
-                // 1. Whenever MaxHp > 0 or absolute RealHp != 0 is observed (or once a ClampedHpTransform is active),
-                //    compose into the exact O(1) ClampedHpTransform monoid f(x)=clamp(x+offset, minOut, maxOut) — zero eviction ever!
-                // 2. While MaxHp == 0 (external MaxHp unknown), collapse no-ops and consecutive same-sign deltas losslessly in HpOps;
-                //    if >MaxQueuedEvents alternating-sign unknown-MaxHp ops occur, explicitly flag HpOverflowInvalidated rather than guessing!
-                bool hasKnownCapOrAbsolute = bucket.HasHpTransform || dropped.MaxHp > 0 || dropped.RealHp != 0;
-                if (hasKnownCapOrAbsolute && !bucket.HpOverflowInvalidated)
-                {
-                    var tf = bucket.HasHpTransform ? bucket.HpTransform : default;
-                    if (!bucket.HasHpTransform && bucket.HpOps != null && bucket.HpOps.Count > 0)
-                    {
-                        // Only fold prior unknown-MaxHp prefix if it doesn't contain a + then - flip that an external MaxHp could have clipped.
-                        bool sawPos = false;
-                        bool sawPosThenNeg = false;
-                        for (int hi = 0; hi < bucket.HpOps.Count; hi++)
-                        {
-                            var prevOp = bucket.HpOps[hi];
-                            if (prevOp.RealHp == 0 && prevOp.MaxHp <= 0)
-                            {
-                                if (prevOp.RealChangeHp > 0) sawPos = true;
-                                else if (prevOp.RealChangeHp < 0 && sawPos) sawPosThenNeg = true;
-                            }
-                        }
-                        if (!sawPosThenNeg || dropped.RealHp != 0)
-                        {
-                            for (int hi = 0; hi < bucket.HpOps.Count; hi++)
-                            {
-                                var prevOp = bucket.HpOps[hi];
-                                tf.Compose(prevOp.RealHp, prevOp.RealChangeHp, prevOp.MaxHp);
-                            }
-                            bucket.HpOps.Clear();
-                        }
-                    }
-                    tf.Compose(dropped.RealHp, dropped.RealChangeHp, dropped.MaxHp);
-                    if (dropped.RealHp != 0 && bucket.HpOps != null)
-                    {
-                        bucket.HpOps.Clear();
-                    }
-                    bucket.HasHpTransform = true;
-                    bucket.HpTransform = tf;
-                    if (dropped.Seq >= bucket.HpTransformSeq) bucket.HpTransformSeq = dropped.Seq;
-                    if (dOrder >= bucket.HpTransformOrderSeq) bucket.HpTransformOrderSeq = dOrder;
-                    if (bucket.HpTransformCutoffSeq == 0 || dCutoff < bucket.HpTransformCutoffSeq) bucket.HpTransformCutoffSeq = dCutoff;
-                    bucket.HpTransformFromDeferred = dropped.FromDeferredEffect;
-                    bucket.HpTransformHeroRef = dropped.ObservedHeroRefAtReceipt;
-                    bucket.HasHpTransformHeroRef = dropped.HasObservedHeroRefAtReceipt;
-                }
-                else if (!bucket.HpOverflowInvalidated)
-                {
-                    // Unknown MaxHp (0) and relative-only delta (RealHp == 0):
-                    // Pure zero-delta no-ops leave HP unchanged; consecutive same-sign deltas fold algebraically!
-                    if (bucket.HpOps == null) bucket.HpOps = new List<LiveAttrEvent>(4);
-                    bool foldedIntoLast = false;
-                    if (bucket.HpOps.Count > 0)
-                    {
-                        var last = bucket.HpOps[bucket.HpOps.Count - 1];
-                        bool sameOrder = dOrder >= last.OrderSeq && last.RealHp == 0 && last.MaxHp <= 0;
-                        if (sameOrder && dropped.RealChangeHp == 0)
-                        {
-                            last.Seq = Math.Max(last.Seq, dropped.Seq);
-                            last.OrderSeq = dOrder;
-                            last.FromDeferredEffect = dropped.FromDeferredEffect;
-                            last.ObservedHeroRefAtReceipt = dropped.ObservedHeroRefAtReceipt;
-                            last.HasObservedHeroRefAtReceipt = dropped.HasObservedHeroRefAtReceipt;
-                            bucket.HpOps[bucket.HpOps.Count - 1] = last;
-                            foldedIntoLast = true;
-                        }
-                        else if (sameOrder &&
-                                 ((last.RealChangeHp >= 0 && dropped.RealChangeHp >= 0) ||
-                                  (last.RealChangeHp <= 0 && dropped.RealChangeHp <= 0)))
-                        {
-                            long sum = (long)last.RealChangeHp + dropped.RealChangeHp;
-                            if (sum >= int.MinValue && sum <= int.MaxValue)
-                            {
-                                last.RealChangeHp = (int)sum;
-                                last.Seq = Math.Max(last.Seq, dropped.Seq);
-                                last.OrderSeq = dOrder;
-                                last.FromDeferredEffect = dropped.FromDeferredEffect;
-                                last.ObservedHeroRefAtReceipt = dropped.ObservedHeroRefAtReceipt;
-                                last.HasObservedHeroRefAtReceipt = dropped.HasObservedHeroRefAtReceipt;
-                                bucket.HpOps[bucket.HpOps.Count - 1] = last;
-                                foldedIntoLast = true;
-                            }
-                        }
-                    }
-                    if (!foldedIntoLast)
-                    {
-                        if (bucket.HpOps.Count >= MaxQueuedEvents)
-                        {
-                            bucket.HpOps.Clear();
-                            bucket.HasHpTransform = false;
-                            bucket.HpOverflowInvalidated = true;
-                            bucket.HpOverflowInvalidatedSeq = Math.Max(bucket.HpOverflowInvalidatedSeq, dOrder);
-                        }
-                        else
-                        {
-                            bucket.HpOps.Add(new LiveAttrEvent
-                            {
-                                Seq = dropped.Seq,
-                                OrderSeq = dOrder,
-                                BaselineCutoffSeq = dCutoff,
-                                FromDeferredEffect = dropped.FromDeferredEffect,
-                                UnitId = dropped.UnitId,
-                                HasHp = true,
-                                RealHp = dropped.RealHp,
-                                RealChangeHp = dropped.RealChangeHp,
-                                MaxHp = dropped.MaxHp,
-                                ObservedHeroRefAtReceipt = dropped.ObservedHeroRefAtReceipt,
-                                HasObservedHeroRefAtReceipt = dropped.HasObservedHeroRefAtReceipt,
-                                MatchRoomId = dropped.MatchRoomId,
-                                MatchStartTime = dropped.MatchStartTime,
-                                MatchGeneration = dropped.MatchGeneration
-                            });
-                        }
-                    }
-                }
-                else
-                {
-                    // Already invalidated on unknown-MaxHp alternating overflow: a newer absolute RealHp != 0 heals it!
-                    if (dropped.RealHp != 0 && dOrder >= bucket.HpOverflowInvalidatedSeq)
-                    {
-                        bucket.HpOverflowInvalidated = false;
-                        bucket.HpOverflowInvalidatedSeq = 0;
-                        var tf = default(LiveHpFormula.ClampedHpTransform);
-                        tf.Compose(dropped.RealHp, dropped.RealChangeHp, dropped.MaxHp);
-                        bucket.HasHpTransform = true;
-                        bucket.HpTransform = tf;
-                        bucket.HpTransformSeq = dropped.Seq;
-                        bucket.HpTransformOrderSeq = dOrder;
-                        bucket.HpTransformCutoffSeq = dCutoff;
-                        bucket.HpTransformFromDeferred = dropped.FromDeferredEffect;
-                        bucket.HpTransformHeroRef = dropped.ObservedHeroRefAtReceipt;
-                        bucket.HasHpTransformHeroRef = dropped.HasObservedHeroRefAtReceipt;
-                    }
-                    else
-                    {
-                        bucket.HpOverflowInvalidatedSeq = Math.Max(bucket.HpOverflowInvalidatedSeq, dOrder);
-                    }
-                }
+                // D4-H1 / D5-H8 / D6-H6 / D6-H7: Every BattleProperty.OnLifeChanged carries an explicit client cap
+                // Math.Max(0, dropped.MaxHp), so ALL HP updates in the same (snapshotEpoch, incarnationEpoch) compose
+                // in exact O(1) space into ClampedHpTransform with zero eviction and zero drain-timing divergence!
+                var tf = bucket.HasHpTransform ? bucket.HpTransform : default;
+                tf.Compose(dropped.RealHp, dropped.RealChangeHp, dropped.MaxHp);
+                bucket.HasHpTransform = true;
+                bucket.HpTransform = tf;
+                if (dropped.Seq >= bucket.HpTransformSeq) bucket.HpTransformSeq = dropped.Seq;
+                if (dOrder >= bucket.HpTransformOrderSeq) bucket.HpTransformOrderSeq = dOrder;
+                if (bucket.HpTransformCutoffSeq == 0 || dCutoff < bucket.HpTransformCutoffSeq) bucket.HpTransformCutoffSeq = dCutoff;
+                bucket.HpTransformFromDeferred = dropped.FromDeferredEffect;
+                bucket.HpTransformHeroRef = dropped.ObservedHeroRefAtReceipt;
+                bucket.HasHpTransformHeroRef = dropped.HasObservedHeroRefAtReceipt;
             }
             if (dropped.HasGold && (!bucket.HasGold || dOrder >= bucket.GoldOrderSeq))
             {
@@ -1981,23 +1909,34 @@ namespace MonsterPathPredictor.Runtime
         {
             // Caller MUST already hold _eventOrderLock so attr + Disappear publish atomically!
             long targetId = eff.PlayerId;
-            if (TryExtractLiveAttrEvent(eff, matchRoomId, matchStartTime, matchGen, out var rec))
+            if (TryExtractLiveAttrEvents(eff, matchRoomId, matchStartTime, matchGen, out var rec, out bool hasSepBuff, out var buffRec))
             {
-                long applySeq = ++_nextEventSeq;
-                rec.Seq = overrideEventSeq > 0 ? overrideEventSeq : applySeq;
-                rec.OrderSeq = overrideOrderSeq > 0 ? overrideOrderSeq : applySeq;
-                rec.BaselineCutoffSeq = overrideBaselineCutoffSeq > 0 ? overrideBaselineCutoffSeq : rec.Seq;
-                rec.FromDeferredEffect = fromDeferredEffect;
-                if (TryCaptureObservedHeroRefOnMainThread(rec.UnitId, out var heroRef))
+                void StampAndEnqueue(LiveAttrEvent item)
                 {
-                    rec.ObservedHeroRefAtReceipt = heroRef;
-                    rec.HasObservedHeroRefAtReceipt = true;
+                    long applySeq = ++_nextEventSeq;
+                    item.Seq = overrideEventSeq > 0 ? overrideEventSeq : applySeq;
+                    item.OrderSeq = overrideOrderSeq > 0 ? overrideOrderSeq : applySeq;
+                    item.BaselineCutoffSeq = overrideBaselineCutoffSeq > 0 ? overrideBaselineCutoffSeq : item.Seq;
+                    item.FromDeferredEffect = fromDeferredEffect;
+                    item.SnapshotEpoch = _enqueuedFullSnapshotEpoch;
+                    item.UnitIncarnationEpoch = _enqueuedUnitIncarnationEpoch.TryGetValue(item.UnitId, out long uEp) ? uEp : 0L;
+                    if (TryCaptureObservedHeroRefOnMainThread(item.UnitId, out var heroRef))
+                    {
+                        item.ObservedHeroRefAtReceipt = heroRef;
+                        item.HasObservedHeroRefAtReceipt = true;
+                    }
+                    if (_liveAttrQueue.Count >= MaxQueuedEvents)
+                    {
+                        CoalesceOverflowLiveAttrLocked(_liveAttrQueue.Dequeue());
+                    }
+                    _liveAttrQueue.Enqueue(item);
                 }
-                if (_liveAttrQueue.Count >= MaxQueuedEvents)
+
+                StampAndEnqueue(rec);
+                if (hasSepBuff)
                 {
-                    CoalesceOverflowLiveAttrLocked(_liveAttrQueue.Dequeue());
+                    StampAndEnqueue(buffRec);
                 }
-                _liveAttrQueue.Enqueue(rec);
             }
 
             if (eff.Disappear != null)

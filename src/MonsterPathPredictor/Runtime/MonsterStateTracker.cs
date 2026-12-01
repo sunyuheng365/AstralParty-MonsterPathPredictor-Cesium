@@ -509,7 +509,6 @@ namespace MonsterPathPredictor.Runtime
             public int MaxHp;
             public bool HasClampedHpTransform;
             public LiveHpFormula.ClampedHpTransform HpTransform;
-            public bool HpOverflowInvalidated;
             public bool HasGold;
             public int CurrGold;
             public int ChangeGold;
@@ -528,6 +527,8 @@ namespace MonsterPathPredictor.Runtime
             public long MatchRoomId;
             public long MatchStartTime;
             public int MatchGeneration;
+            public long SnapshotEpoch;
+            public long UnitIncarnationEpoch;
         }
 
         private struct OverflowAttrBucket
@@ -536,10 +537,12 @@ namespace MonsterPathPredictor.Runtime
             public long MatchRoomId;
             public long MatchStartTime;
             public int MatchGeneration;
+            public long SnapshotEpoch;
+            public long UnitIncarnationEpoch;
 
-            // D4-H1 / D5-H8: Exact O(1) clamped-affine HP transform monoid when MaxHp is known + lossless
-            // same-sign coalesced prefix list when MaxHp==0, with explicit invalidation on extreme unknown-MaxHp overflow.
-            public List<LiveAttrEvent> HpOps;
+            // D4-H1 / D5-H8 / D6-H6 / D6-H7: Exact O(1) clamped-affine HP transform monoid strictly isolated per
+            // (unit, match, snapshotEpoch, incarnationEpoch) so overflow coalescing NEVER crosses a snapshot or
+            // incarnation boundary and matches per-record streaming drain at every drain frequency!
             public bool HasHpTransform;
             public LiveHpFormula.ClampedHpTransform HpTransform;
             public long HpTransformSeq;
@@ -548,8 +551,6 @@ namespace MonsterPathPredictor.Runtime
             public bool HpTransformFromDeferred;
             public WeakReference HpTransformHeroRef;
             public bool HasHpTransformHeroRef;
-            public bool HpOverflowInvalidated;
-            public long HpOverflowInvalidatedSeq;
 
             public bool HasGold;
             public long GoldSeq;
@@ -686,9 +687,11 @@ namespace MonsterPathPredictor.Runtime
         private int _presenceCompactionThreshold = MaxQueuedEvents;
         private readonly Queue<UnitRelocationEvent> _relocationQueue = new Queue<UnitRelocationEvent>(16);
         private readonly Queue<LiveAttrEvent> _liveAttrQueue = new Queue<LiveAttrEvent>(16);
-        // D3-H1: Lossless per-(unit, match) scalar coalescing + buff-overflow invalidation when _liveAttrQueue overflows.
-        private readonly Dictionary<(long UnitId, long MatchRoomId, long MatchStartTime, int MatchGen), OverflowAttrBucket> _overflowAttrBuckets =
-            new Dictionary<(long, long, long, int), OverflowAttrBucket>(16);
+        // D3-H1 / D6-H6: Lossless per-(unit, match, snapshotEpoch, incarnationEpoch) scalar & HP monoid coalescing.
+        private readonly Dictionary<(long UnitId, long MatchRoomId, long MatchStartTime, int MatchGen, long SnapshotEpoch, long UnitIncarnationEpoch), OverflowAttrBucket> _overflowAttrBuckets =
+            new Dictionary<(long, long, long, int, long, long), OverflowAttrBucket>(16);
+        private long _enqueuedFullSnapshotEpoch;
+        private readonly Dictionary<long, long> _enqueuedUnitIncarnationEpoch = new Dictionary<long, long>(16);
         private readonly Queue<BossPhaseEvent> _bossPhaseQueue = new Queue<BossPhaseEvent>(8);
         private readonly Queue<MoveWalkRecord> _moveWalkQueue = new Queue<MoveWalkRecord>(16);
         private readonly Queue<SkillMoveQueueRecord> _skillMoveQueue = new Queue<SkillMoveQueueRecord>(16);
@@ -1293,6 +1296,8 @@ namespace MonsterPathPredictor.Runtime
                 _relocationQueue.Clear();
                 _liveAttrQueue.Clear();
                 _overflowAttrBuckets.Clear();
+                _enqueuedFullSnapshotEpoch = 0;
+                _enqueuedUnitIncarnationEpoch.Clear();
                 _bossPhaseQueue.Clear();
                 _moveWalkQueue.Clear();
                 _skillMoveQueue.Clear();

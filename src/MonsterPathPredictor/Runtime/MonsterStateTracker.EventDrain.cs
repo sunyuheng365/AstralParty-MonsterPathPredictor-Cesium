@@ -186,6 +186,10 @@ namespace MonsterPathPredictor.Runtime
                         return true;
                 }
             }
+            if (_retiredLethalMonsterByUnit.TryGetValue(unitId, out var lethalRec) &&
+                lethalRec.HasBoundHeroRef && lethalRec.BoundHeroRef != null &&
+                ReferenceEquals(lethalRec.BoundHeroRef.Target, liveHeroRef))
+                return true;
             return false;
         }
 
@@ -258,6 +262,15 @@ namespace MonsterPathPredictor.Runtime
         private long ReserveNextEventSeq()
         {
             lock (_eventOrderLock) return ++_nextEventSeq;
+        }
+
+        private long ReserveNextEventSeqAndAdvanceSnapshotEpoch()
+        {
+            lock (_eventOrderLock)
+            {
+                _enqueuedFullSnapshotEpoch++;
+                return ++_nextEventSeq;
+            }
         }
 
         private void DrainPresenceEventQueue()
@@ -522,6 +535,14 @@ namespace MonsterPathPredictor.Runtime
                         ParkOtherMatchRecord(_parkedOtherMatchPresence, pe);
                     continue;
                 }
+                // D6-H3: Enforce the explicit full-snapshot / interactive replay-seek cutoff on queued
+                // presence & FullSnapshotReset records too so a buffered pre-seek 1113 (e.g. round 8)
+                // can NEVER undo a completed JumpToTurnAsync seek (e.g. round 3), while preserving
+                // post-seek snapshots whose pe.Seq > _lastExplicitFullSnapshotResetSeq!
+                if (_lastExplicitFullSnapshotResetSeq > 0 && pe.Seq > 0 && pe.Seq <= _lastExplicitFullSnapshotResetSeq)
+                {
+                    continue;
+                }
                 appliedAnyPresence = true;
                 if (pe.Kind == PresenceEventKind.FullSnapshotReset)
                 {
@@ -716,11 +737,16 @@ namespace MonsterPathPredictor.Runtime
                                 _freshSpawnVisibilityExemptIds.Add(pe.UnitId);
                             }
                         }
-                        else if ((IsRetiredSpawnFingerprint(pe.UnitId) || _retiredMonsterSec.ContainsKey(pe.UnitId)) &&
-                                 (!_lastExplicitSpawnByUnit.TryGetValue(pe.UnitId, out var retDupFp) || !retDupFp.HasBoundHeroRef))
+                        else if (IsRetiredSpawnFingerprint(pe.UnitId) ||
+                                 _retiredMonsterSec.ContainsKey(pe.UnitId) ||
+                                 _presenceLedger.IsMarkedDisappeared(pe.UnitId) ||
+                                 _retiredLethalMonsterByUnit.ContainsKey(pe.UnitId) ||
+                                 _retiredZeroHpWardenIds.Contains(pe.UnitId))
                         {
-                            // D4-M2: Identical-payload 1018 arriving after an unbound retirement may be a genuine
-                            // replacement whose new Hero hasn't projected yet — save its spawn cutoff until live Hero resolves it!
+                            // D4-M2 / D6-H2: Identical-payload 1018 arriving after retirement (whether unbound
+                            // OR previously bound to an outgoing Hero!) may be a genuine replacement whose new
+                            // Hero hasn't projected yet — retain its spawn cutoff until a distinct live Hero
+                            // resolves it, while continuing to reject the archived/retired old Hero!
                             if (!_ambiguousDuplicateSpawnByUnit.TryGetValue(pe.UnitId, out var prevAmbig) || pe.Seq > prevAmbig.Seq)
                             {
                                 _ambiguousDuplicateSpawnByUnit[pe.UnitId] = pe;
@@ -1499,18 +1525,7 @@ namespace MonsterPathPredictor.Runtime
                 }
                 long orderSeq = la.OrderSeq > 0 ? la.OrderSeq : la.Seq;
                 _appliedStateRevision++;
-                if (la.HpOverflowInvalidated)
-                {
-                    // D5-H8: Unbounded alternating unknown-MaxHp overflow invalidates cached HP until authoritative reseed!
-                    if (!_eventHpOrderSeqByUnit.TryGetValue(uid, out long lastHpOrderInv) || orderSeq >= lastHpOrderInv)
-                    {
-                        _eventHpByUnit.Remove(uid);
-                        _eventHpOrderSeqByUnit.Remove(uid);
-                        _observedHpBaselineByUnit.Remove(uid);
-                        _inferredAmbiguousReseedUnits.Add(uid);
-                    }
-                }
-                else if (la.HasHp)
+                if (la.HasHp)
                 {
                     bool staleHpOrder = _eventHpOrderSeqByUnit.TryGetValue(uid, out long lastHpOrder) && orderSeq < lastHpOrder;
                     if (!staleHpOrder)
@@ -1524,9 +1539,11 @@ namespace MonsterPathPredictor.Runtime
                         int nextMaxHp = prevMax;
                         if (la.HasClampedHpTransform)
                         {
-                            // D5-H8: Evaluate exact O(1) ClampedHpTransform monoid!
-                            if (la.HpTransform.EffectiveMaxHp > 0) nextMaxHp = la.HpTransform.EffectiveMaxHp;
-                            if (la.HpTransform.IsConstant)
+                            // D5-H8 / D6-H6 / D6-H7: Evaluate exact O(1) ClampedHpTransform monoid!
+                            // Require an explicit RealHp > 0 reset in THIS epoch OR a valid pre-event baseline,
+                            // guaranteeing identical resolved/unresolved state at every drain frequency!
+                            nextMaxHp = la.HpTransform.EffectiveMaxHp;
+                            if (la.HpTransform.HasAbsoluteReset)
                             {
                                 nextHp = la.HpTransform.Evaluate(0, nextMaxHp);
                                 resolved = true;
@@ -1539,7 +1556,6 @@ namespace MonsterPathPredictor.Runtime
                                 {
                                     baseHp = obsHp.Hp;
                                     hasBase = true;
-                                    if (obsHp.MaxHp > 0 && nextMaxHp <= 0) nextMaxHp = obsHp.MaxHp;
                                 }
                                 if (hasBase)
                                 {
@@ -1569,9 +1585,9 @@ namespace MonsterPathPredictor.Runtime
                                 out nextHp,
                                 out nextMaxHp);
                         }
-                        if (nextMaxHp > 0) _eventMaxHpByUnit[uid] = nextMaxHp;
                         if (resolved)
                         {
+                            _eventMaxHpByUnit[uid] = nextMaxHp;
                             _eventHpByUnit[uid] = nextHp;
                             _eventHpOrderSeqByUnit[uid] = orderSeq;
                             if (nextHp > 0)
@@ -1656,48 +1672,26 @@ namespace MonsterPathPredictor.Runtime
             // Caller MUST hold _eventOrderLock.
             foreach (var bucket in _overflowAttrBuckets.Values)
             {
-                if (bucket.HpOverflowInvalidated)
+                if (bucket.HasHpTransform)
                 {
                     _drainAttrsBuf.Add(new LiveAttrEvent
                     {
-                        Seq = bucket.HpOverflowInvalidatedSeq,
-                        OrderSeq = bucket.HpOverflowInvalidatedSeq,
-                        BaselineCutoffSeq = bucket.HpOverflowInvalidatedSeq,
+                        Seq = bucket.HpTransformSeq,
+                        OrderSeq = bucket.HpTransformOrderSeq,
+                        BaselineCutoffSeq = bucket.HpTransformCutoffSeq > 0 ? bucket.HpTransformCutoffSeq : bucket.HpTransformSeq,
+                        FromDeferredEffect = bucket.HpTransformFromDeferred,
                         UnitId = bucket.UnitId,
-                        HpOverflowInvalidated = true,
+                        HasHp = true,
+                        HasClampedHpTransform = true,
+                        HpTransform = bucket.HpTransform,
+                        ObservedHeroRefAtReceipt = bucket.HpTransformHeroRef,
+                        HasObservedHeroRefAtReceipt = bucket.HasHpTransformHeroRef,
                         MatchRoomId = bucket.MatchRoomId,
                         MatchStartTime = bucket.MatchStartTime,
-                        MatchGeneration = bucket.MatchGeneration
+                        MatchGeneration = bucket.MatchGeneration,
+                        SnapshotEpoch = bucket.SnapshotEpoch,
+                        UnitIncarnationEpoch = bucket.UnitIncarnationEpoch
                     });
-                }
-                else
-                {
-                    if (bucket.HpOps != null && bucket.HpOps.Count > 0)
-                    {
-                        for (int hi = 0; hi < bucket.HpOps.Count; hi++)
-                        {
-                            _drainAttrsBuf.Add(bucket.HpOps[hi]);
-                        }
-                    }
-                    if (bucket.HasHpTransform)
-                    {
-                        _drainAttrsBuf.Add(new LiveAttrEvent
-                        {
-                            Seq = bucket.HpTransformSeq,
-                            OrderSeq = bucket.HpTransformOrderSeq,
-                            BaselineCutoffSeq = bucket.HpTransformCutoffSeq > 0 ? bucket.HpTransformCutoffSeq : bucket.HpTransformSeq,
-                            FromDeferredEffect = bucket.HpTransformFromDeferred,
-                            UnitId = bucket.UnitId,
-                            HasHp = true,
-                            HasClampedHpTransform = true,
-                            HpTransform = bucket.HpTransform,
-                            ObservedHeroRefAtReceipt = bucket.HpTransformHeroRef,
-                            HasObservedHeroRefAtReceipt = bucket.HasHpTransformHeroRef,
-                            MatchRoomId = bucket.MatchRoomId,
-                            MatchStartTime = bucket.MatchStartTime,
-                            MatchGeneration = bucket.MatchGeneration
-                        });
-                    }
                 }
                 if (bucket.HasGold)
                 {

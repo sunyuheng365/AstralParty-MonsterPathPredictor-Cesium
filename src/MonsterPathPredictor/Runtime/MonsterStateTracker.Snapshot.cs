@@ -62,7 +62,7 @@ namespace MonsterPathPredictor.Runtime
             }
 
             IReadOnlyList<BattlePlayerData> allUnits;
-            int curLayoutGen = Volatile.Read(ref _layoutGeneration);
+            int curLayoutGen = AtomicRead(ref _layoutGeneration);
             try
             {
                 allUnits = Players.All();
@@ -2123,7 +2123,7 @@ namespace MonsterPathPredictor.Runtime
             }
             _liveBuffScratchBuf.Clear();
 
-            Volatile.Write(ref _combatCaptureContext, new CombatCaptureContext(
+            AtomicWrite(ref _combatCaptureContext, new CombatCaptureContext(
                 _matchRoomId,
                 _matchStartTime,
                 curLayoutGen,

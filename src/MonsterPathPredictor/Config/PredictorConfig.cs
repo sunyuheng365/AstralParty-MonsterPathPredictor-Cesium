@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -341,22 +342,34 @@ namespace MonsterPathPredictor.Config
                 }
             }
 
+            // IL2CPP/HybridCLR strips System.Threading.Mutex(bool, string) and ReleaseMutex() from mscorlib.
+            // Probe via reflection once so desktop .NET retains OS named mutexes while IL2CPP games fall back
+            // cleanly to our cross-process FileShare.None lock-file without emitting stripped MemberRefs!
+            private static readonly Type NamedMutexType = typeof(WaitHandle).Assembly.GetType("System.Threading.Mutex");
+            private static readonly ConstructorInfo NamedMutexCtor = NamedMutexType != null
+                ? NamedMutexType.GetConstructor(new[] { typeof(bool), typeof(string) })
+                : null;
+            private static readonly MethodInfo MutexReleaseMethod = NamedMutexType != null
+                ? NamedMutexType.GetMethod("ReleaseMutex", Type.EmptyTypes)
+                : null;
+            private static readonly bool SupportsNamedMutex = NamedMutexCtor != null && MutexReleaseMethod != null;
+
             private static bool TryAcquireCrossProcessConfigLock(string path, out IDisposable scope)
             {
                 scope = null;
                 int timeoutMs = Math.Max(0, TestConfigLockTimeoutMs);
-                if (!TestForceFileLockFallback)
+                if (!TestForceFileLockFallback && SupportsNamedMutex)
                 {
-                    Mutex mutex = null;
+                    WaitHandle mutex = null;
                     bool acquired = false;
                     try
                     {
-                        mutex = new Mutex(false, ComputeConfigMutexName(path));
+                        mutex = (WaitHandle)NamedMutexCtor.Invoke(new object[] { false, ComputeConfigMutexName(path) });
                         try
                         {
                             acquired = mutex.WaitOne(timeoutMs);
                         }
-                        catch (AbandonedMutexException)
+                        catch (Exception ex) when (string.Equals(ex.GetType().Name, "AbandonedMutexException", StringComparison.Ordinal))
                         {
                             acquired = true;
                         }
@@ -371,27 +384,34 @@ namespace MonsterPathPredictor.Config
                         mutex = null;
                         return true;
                     }
+                    catch (TargetInvocationException tie) when (tie.InnerException is PlatformNotSupportedException)
+                    {
+                        ReleaseAndDisposeMutexQuietly(mutex, acquired);
+                        // Fall through to tested exclusive lock-file fallback on platforms lacking named mutexes.
+                    }
                     catch (PlatformNotSupportedException)
                     {
-                        if (mutex != null)
-                        {
-                            if (acquired) { try { mutex.ReleaseMutex(); } catch { } }
-                            try { mutex.Dispose(); } catch { }
-                        }
+                        ReleaseAndDisposeMutexQuietly(mutex, acquired);
                         // Fall through to tested exclusive lock-file fallback on platforms lacking named mutexes.
                     }
                     catch
                     {
-                        if (mutex != null)
-                        {
-                            if (acquired) { try { mutex.ReleaseMutex(); } catch { } }
-                            try { mutex.Dispose(); } catch { }
-                        }
+                        ReleaseAndDisposeMutexQuietly(mutex, acquired);
                         return false;
                     }
                 }
 
                 return TryAcquireFileLockFallback(path, timeoutMs, out scope);
+            }
+
+            private static void ReleaseAndDisposeMutexQuietly(WaitHandle mutex, bool acquired)
+            {
+                if (mutex == null) return;
+                if (acquired && MutexReleaseMethod != null)
+                {
+                    try { MutexReleaseMethod.Invoke(mutex, null); } catch { }
+                }
+                try { mutex.Dispose(); } catch { }
             }
 
             private static bool TryAcquireFileLockFallback(string path, int timeoutMs, out IDisposable scope)
@@ -444,14 +464,13 @@ namespace MonsterPathPredictor.Config
 
             private sealed class MutexScope : IDisposable
             {
-                private Mutex _mutex;
-                public MutexScope(Mutex mutex) { _mutex = mutex; }
+                private WaitHandle _mutex;
+                public MutexScope(WaitHandle mutex) { _mutex = mutex; }
                 public void Dispose()
                 {
                     var m = Interlocked.Exchange(ref _mutex, null);
                     if (m == null) return;
-                    try { m.ReleaseMutex(); } catch { }
-                    try { m.Dispose(); } catch { }
+                    ReleaseAndDisposeMutexQuietly(m, acquired: true);
                 }
             }
 
@@ -479,7 +498,7 @@ namespace MonsterPathPredictor.Config
                     using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     {
                         fs.Write(bytes, 0, bytes.Length);
-                        fs.Flush(true);
+                        fs.Flush();
                     }
 
                     File.Move(tmpPath, path);
@@ -553,7 +572,7 @@ namespace MonsterPathPredictor.Config
                     using (var tmpFs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
                     {
                         tmpFs.Write(bytes, 0, bytes.Length);
-                        tmpFs.Flush(true);
+                        tmpFs.Flush();
                     }
 
                     // R10-H7: Require a flushed crash journal BEFORE executing the destructive File.Replace!
@@ -796,7 +815,7 @@ namespace MonsterPathPredictor.Config
                     using (var fs = new FileStream(txPath, FileMode.Create, FileAccess.Write, FileShare.None))
                     {
                         fs.Write(data, 0, data.Length);
-                        fs.Flush(true);
+                        fs.Flush();
                     }
                     return true;
                 }

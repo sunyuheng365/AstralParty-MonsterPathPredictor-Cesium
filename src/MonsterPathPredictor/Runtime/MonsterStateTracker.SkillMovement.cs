@@ -869,7 +869,7 @@ namespace MonsterPathPredictor.Runtime
             BoardGraph curBoard;
             lock (_placeQueueLock)
             {
-                curLayoutGen = Volatile.Read(ref _layoutGeneration);
+                curLayoutGen = AtomicRead(ref _layoutGeneration);
                 oldValidatedSeq = _lastOldLayoutValidatedSeq;
                 curValidatedSeq = _validatedPlaceSeq;
                 oldBoard = _previousBoardBeforeTopologyChange;
@@ -972,7 +972,7 @@ namespace MonsterPathPredictor.Runtime
             }
 
             // Prune records from superseded layouts, closed incarnations, or pre-1003 resets FIRST!
-            int curLayoutGen = Volatile.Read(ref _layoutGeneration);
+            int curLayoutGen = AtomicRead(ref _layoutGeneration);
             for (int i = list.Count - 1; i >= 0; i--)
             {
                 var r = list[i];
@@ -1450,7 +1450,7 @@ namespace MonsterPathPredictor.Runtime
             mem.HeuristicSkillCast = uniqueCast;
             mem.SkillMoveCasterPlayerId = uniqueCast.CasterPlayerId;
             mem.SkillMoveTimestampSec = uniqueCast.TimestampSec;
-            PruneExpiredHeuristicClaims(mem, MonotonicSeconds(), Volatile.Read(ref _layoutGeneration));
+            PruneExpiredHeuristicClaims(mem, MonotonicSeconds(), AtomicRead(ref _layoutGeneration));
             if (mem.HeuristicClaims.Count >= 4)
             {
                 // Release BOTH sides when evicting an unresolved claim so victim isn't stranded in AppliedMonsterIds.

@@ -20,10 +20,10 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnThrowDiceNotify(ThrowDiceS2C msg)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents || msg == null || msg.PlayerId <= 0) return;
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
-            int matchGen = Volatile.Read(ref _matchGeneration);
+            int matchGen = AtomicRead(ref _matchGeneration);
             // R9-H1 + R9-H4: Validate epoch, reserve EventSeq, assign DiceSeq, and enqueue ATOMICALLY
             // under _eventOrderLock -> _diceQueueLock so dice order strictly matches unified EventSeq!
             lock (_eventOrderLock)
@@ -56,10 +56,10 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnActionStartNotify(ActionStartNotifyS2C msg)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents || msg == null || msg.PlayerId <= 0) return;
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
-            int matchGen = Volatile.Read(ref _matchGeneration);
+            int matchGen = AtomicRead(ref _matchGeneration);
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
@@ -86,10 +86,10 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnRoundStartNotify(RoundStartS2C msg)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents || msg == null || msg.Round < 0) return;
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
-            int matchGen = Volatile.Read(ref _matchGeneration);
+            int matchGen = AtomicRead(ref _matchGeneration);
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
@@ -110,10 +110,10 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnGameRoundChangedNotify(GameRoundChangeS2C msg)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents || msg == null || msg.Round < 0) return;
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
-            int matchGen = Volatile.Read(ref _matchGeneration);
+            int matchGen = AtomicRead(ref _matchGeneration);
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
@@ -172,8 +172,8 @@ namespace MonsterPathPredictor.Runtime
             if (droppedSeq <= 0) return;
             if (IsMatchingEventStamp(roomId, startTime, matchGen))
             {
-                long prev = Volatile.Read(ref _presenceOverflowDiscardSeq);
-                if (droppedSeq > prev) Volatile.Write(ref _presenceOverflowDiscardSeq, droppedSeq);
+                long prev = AtomicRead(ref _presenceOverflowDiscardSeq);
+                if (droppedSeq > prev) AtomicWrite(ref _presenceOverflowDiscardSeq, droppedSeq);
             }
             var key = (roomId, startTime);
             if (!_presenceOverflowDiscardSeqByMatch.TryGetValue(key, out long prevMatchSeq) || droppedSeq > prevMatchSeq)
@@ -541,7 +541,7 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnFullRoomSnapshotNotifyCore(party.model.Room room, bool isReplaySnapshotSeek)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents || room == null) return;
             long matchRoomId = room.Id;
             long matchStartTime = room.StartTime;
@@ -549,8 +549,8 @@ namespace MonsterPathPredictor.Runtime
             {
                 TryStampCurrentMatch(out matchRoomId, out matchStartTime);
             }
-            int matchGen = Volatile.Read(ref _matchGeneration);
-            int snapshotRound = room.Round >= 0 ? room.Round : Volatile.Read(ref _combatCaptureContext).CurrentRound;
+            int matchGen = AtomicRead(ref _matchGeneration);
+            int snapshotRound = room.Round >= 0 ? room.Round : AtomicRead(ref _combatCaptureContext).CurrentRound;
             // Capture receipt-order domain for snapshot boss assignments alongside OnFightResolved/OnBattleUpdate!
             // Carry room.MapIndex, room.PveBossActive, and room.Monsters membership inside the match-stamped
             // snapshot record so an incoming other-room packet NEVER mutates active state before match acceptance (D3-H4, D3-H8).
@@ -631,10 +631,10 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnBossSleepNotify(BossSleepS2C msg)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents || msg == null || msg.PlayerId <= 0) return;
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
-            int matchGen = Volatile.Read(ref _matchGeneration);
+            int matchGen = AtomicRead(ref _matchGeneration);
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
@@ -655,13 +655,13 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnMapEventNotify(MapEventS2C msg)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents || msg == null) return;
             // Verified across 1,200 real replays (25 Pirate King 1004 matches, 200/200 turns):
             // Map events 32004 and 32009 ("恐怖追击") wake Pirate King 1004 from dormant sleep.
             if (msg.EventId != 32004 && msg.EventId != 32009) return;
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
-            int matchGen = Volatile.Read(ref _matchGeneration);
+            int matchGen = AtomicRead(ref _matchGeneration);
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
@@ -682,18 +682,18 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnGameMove(long playerId, int nodeCount, bool isEnd)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents || playerId <= 0) return;
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
-            int matchGen = Volatile.Read(ref _matchGeneration);
-            int layoutGen = Volatile.Read(ref _layoutGeneration);
+            int matchGen = AtomicRead(ref _matchGeneration);
+            int layoutGen = AtomicRead(ref _layoutGeneration);
             double recvSec = MonotonicSeconds();
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
                 ProbeConsumedSkillMoveTilesLocked();
                 long seq = ++_nextEventSeq;
-                if (seq > Volatile.Read(ref _latestQueuedMovementSeq)) Volatile.Write(ref _latestQueuedMovementSeq, seq);
+                if (seq > AtomicRead(ref _latestQueuedMovementSeq)) AtomicWrite(ref _latestQueuedMovementSeq, seq);
                 if (_moveWalkQueue.Count >= MaxQueuedEvents) _moveWalkQueue.Dequeue();
                 _moveWalkQueue.Enqueue(new MoveWalkRecord
                 {
@@ -713,8 +713,8 @@ namespace MonsterPathPredictor.Runtime
         {
             // R9-H1: Capture collection & match-handoff epochs BEFORE entering _eventOrderLock so an in-flight
             // unstamped 1086 callback stalled across Reset() or match handoff can NEVER mutate transition state!
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
-            int entryHandoffEpoch = Volatile.Read(ref _matchHandoffEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
+            int entryHandoffEpoch = AtomicRead(ref _matchHandoffEpoch);
             if (_testHookAfterMapChangeEpochCapture != null) _testHookAfterMapChangeEpochCapture();
             if (!_acceptEvents || msg == null) return;
             int liveMapIdxBeforeChange = (_capturedMapIndex < 0 && _advertisedMapIndex < 0 && !_pendingMapLayoutTransition)
@@ -746,7 +746,7 @@ namespace MonsterPathPredictor.Runtime
                     // and advance version so abandoned destination events can NEVER leak onto the captured board!
                     if (_pendingMapLayoutTransition)
                     {
-                        int canceledVer = Volatile.Read(ref _mapIndexTransitionVersion);
+                        int canceledVer = AtomicRead(ref _mapIndexTransitionVersion);
                         _canceledMapTransitionVersions.Add(canceledVer);
                         foreach (int pendingVer in _pendingMapTransitionTargetByVersion.Keys)
                         {
@@ -773,11 +773,11 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnMonsterPursuitNotify(MonsterPursuitS2C msg)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents || msg == null || msg.PlayerId <= 0 || msg.NodeId < 0) return;
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
-            int matchGen = Volatile.Read(ref _matchGeneration);
-            int layoutGen = Volatile.Read(ref _layoutGeneration);
+            int matchGen = AtomicRead(ref _matchGeneration);
+            int layoutGen = AtomicRead(ref _layoutGeneration);
             double recvSec = MonotonicSeconds();
             int[] frontIds = Array.Empty<int>();
             try
@@ -794,9 +794,9 @@ namespace MonsterPathPredictor.Runtime
                 if (!CanPublishLocked(entryEpoch)) return;
                 ProbeConsumedSkillMoveTilesLocked();
                 bool duringTransLocked = _pendingMapLayoutTransition;
-                int transVerLocked = Volatile.Read(ref _mapIndexTransitionVersion);
+                int transVerLocked = AtomicRead(ref _mapIndexTransitionVersion);
                 long seq = ++_nextEventSeq;
-                if (seq > Volatile.Read(ref _latestQueuedMovementSeq)) Volatile.Write(ref _latestQueuedMovementSeq, seq);
+                if (seq > AtomicRead(ref _latestQueuedMovementSeq)) AtomicWrite(ref _latestQueuedMovementSeq, seq);
                 if (_relocationQueue.Count >= MaxQueuedEvents) _relocationQueue.Dequeue();
                 _relocationQueue.Enqueue(new UnitRelocationEvent
                 {
@@ -820,11 +820,11 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnMonsterRefreshNotify(MonsterRefreshS2C msg)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents || msg == null || msg.Monster == null || msg.Monster.Id <= 0) return;
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
-            int matchGen = Volatile.Read(ref _matchGeneration);
-            int layoutGen = Volatile.Read(ref _layoutGeneration);
+            int matchGen = AtomicRead(ref _matchGeneration);
+            int layoutGen = AtomicRead(ref _layoutGeneration);
             double recvSec = MonotonicSeconds();
             int heroId = 0;
             int monsterType = 0;
@@ -859,7 +859,7 @@ namespace MonsterPathPredictor.Runtime
             }
             catch { }
             long spawnBossOrderSeq = Interlocked.Increment(ref _bossOrderSeq);
-            int spawnRound = Volatile.Read(ref _combatCaptureContext).CurrentRound;
+            int spawnRound = AtomicRead(ref _combatCaptureContext).CurrentRound;
             // Reserve and publish Spawn presence + Spawn relocation ATOMICALLY under one _eventOrderLock
             // acquisition so overlapping 1018 callbacks can NEVER interleave parts of two incarnations!
             lock (_eventOrderLock)
@@ -867,7 +867,7 @@ namespace MonsterPathPredictor.Runtime
                 if (!CanPublishLocked(entryEpoch)) return;
                 ProbeConsumedSkillMoveTilesLocked();
                 bool duringTransLocked = _pendingMapLayoutTransition;
-                int transVerLocked = Volatile.Read(ref _mapIndexTransitionVersion);
+                int transVerLocked = AtomicRead(ref _mapIndexTransitionVersion);
                 long spawnPresenceSeq = EnqueuePresenceEventLocked(
                     PresenceEventKind.Spawn,
                     msg.Monster.Id,
@@ -888,7 +888,7 @@ namespace MonsterPathPredictor.Runtime
                     snapshotBossOrderSeq: spawnBossOrderSeq,
                     timestampSec: recvSec);
                 long seq = ++_nextEventSeq;
-                if (seq > Volatile.Read(ref _latestQueuedMovementSeq)) Volatile.Write(ref _latestQueuedMovementSeq, seq);
+                if (seq > AtomicRead(ref _latestQueuedMovementSeq)) AtomicWrite(ref _latestQueuedMovementSeq, seq);
                 int subIdx = Interlocked.Increment(ref _nextRelocSubIndex);
                 if (_relocationQueue.Count >= MaxQueuedEvents) _relocationQueue.Dequeue();
                 _relocationQueue.Enqueue(new UnitRelocationEvent
@@ -970,8 +970,8 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnUnitArrivedAtTile(long playerId, int landId)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
-            int entryHandoffEpoch = Volatile.Read(ref _matchHandoffEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
+            int entryHandoffEpoch = AtomicRead(ref _matchHandoffEpoch);
             if (!_acceptEvents || playerId <= 0 || landId < 0) return;
             lock (_eventOrderLock)
             {
@@ -994,7 +994,7 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnRawAction(RawActionEvent ev)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents || ev.Id != 5028 || ev.Data == null || ev.Data.Length == 0) return;
             MoveS2C mv;
             try
@@ -1008,7 +1008,7 @@ namespace MonsterPathPredictor.Runtime
             catch { return; }
             if (mv == null || mv.PlayerId <= 0 || mv.NodeIds == null || mv.NodeIds.Count == 0) return;
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
-            int matchGen = Volatile.Read(ref _matchGeneration);
+            int matchGen = AtomicRead(ref _matchGeneration);
             RecordSkillMoveWalkOrder(mv.PlayerId, mv.NodeIds, matchRoomId, matchStartTime, matchGen, entryEpoch);
         }
 
@@ -1124,7 +1124,7 @@ namespace MonsterPathPredictor.Runtime
                         {
                             OrderSeq = consumedSeq,
                             DuringPendingTransition = _pendingMapLayoutTransition,
-                            MapTransitionVersion = Volatile.Read(ref _mapIndexTransitionVersion)
+                            MapTransitionVersion = AtomicRead(ref _mapIndexTransitionVersion)
                         };
                     }
                 }
@@ -1238,11 +1238,11 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnSkillMoveEffectsNotify(HeroSkillMoveEffectS2C msg)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents || msg == null || msg.EffectData == null || msg.EffectData.Count == 0) return;
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
-            int matchGen = Volatile.Read(ref _matchGeneration);
-            int layoutGen = Volatile.Read(ref _layoutGeneration);
+            int matchGen = AtomicRead(ref _matchGeneration);
+            int layoutGen = AtomicRead(ref _layoutGeneration);
             // Mirror shipped ActionLogic.OnHeroSkillMoveEffectS2CServerCallBack: ANY nonempty EffectData map
             // (even one whose per-tile effect lists are all empty!) triggers a GLOBAL flush of all existing
             // movers in _MoveAttrDict before installing the incoming message!
@@ -1265,7 +1265,7 @@ namespace MonsterPathPredictor.Runtime
                 if (!CanPublishLocked(entryEpoch)) return;
                 ProbeConsumedSkillMoveTilesLocked();
                 bool duringTransLocked = _pendingMapLayoutTransition;
-                int transVerLocked = Volatile.Read(ref _mapIndexTransitionVersion);
+                int transVerLocked = AtomicRead(ref _mapIndexTransitionVersion);
                 long seq = ++_nextEventSeq;
                 if (msg.PlayerId > 0 && entriesByLand.Count > 0)
                 {
@@ -1322,7 +1322,7 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnHeroAttrUpdated(UpdateHeroAttrS2C attr)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents || attr == null || attr.EffectDatas == null || attr.EffectDatas.Count == 0) return;
             IngestHeroAttrEffects(attr, allowThiefSteal: true, requireCollectionEpoch: entryEpoch);
         }
@@ -1346,8 +1346,8 @@ namespace MonsterPathPredictor.Runtime
             if (attr == null || attr.EffectDatas == null || attr.EffectDatas.Count == 0) return;
 
             long ownerId = attr.PlayerId;
-            var pubTurn = Volatile.Read(ref _publishedTurn);
-            var ctx = Volatile.Read(ref _combatCaptureContext);
+            var pubTurn = AtomicRead(ref _publishedTurn);
+            var ctx = AtomicRead(ref _combatCaptureContext);
             int curDiceSeq = CommittedDiceSequence;
             long curPlaceSeq = LatestPlaceSequence;
             int causeId = attr.Cause != null ? (int)attr.Cause.Id : 0;
@@ -1362,9 +1362,9 @@ namespace MonsterPathPredictor.Runtime
             {
                 TryStampCurrentMatch(out matchRoomId, out matchStartTime);
             }
-            int matchGen = overrideMatchGeneration >= 0 ? overrideMatchGeneration : Volatile.Read(ref _matchGeneration);
-            int eventLayoutGen = overrideLayoutGeneration >= 0 ? overrideLayoutGeneration : Volatile.Read(ref _layoutGeneration);
-            int transVer = overrideMapTransitionVersion >= 0 ? overrideMapTransitionVersion : Volatile.Read(ref _mapIndexTransitionVersion);
+            int matchGen = overrideMatchGeneration >= 0 ? overrideMatchGeneration : AtomicRead(ref _matchGeneration);
+            int eventLayoutGen = overrideLayoutGeneration >= 0 ? overrideLayoutGeneration : AtomicRead(ref _layoutGeneration);
+            int transVer = overrideMapTransitionVersion >= 0 ? overrideMapTransitionVersion : AtomicRead(ref _mapIndexTransitionVersion);
             bool duringTrans = overrideDuringTransition.HasValue ? overrideDuringTransition.Value : _pendingMapLayoutTransition;
             double nowSec = MonotonicSeconds();
             bool ctxMatches = ctx != null &&
@@ -1532,7 +1532,7 @@ namespace MonsterPathPredictor.Runtime
                             stealActor = 0;
                         }
                         bool stealTilesCover = ctxMatches && !stealNewerRound && !stealNewerAction &&
-                                               Volatile.Read(ref _latestQueuedMovementSeq) <= stealCtxSeq;
+                                               AtomicRead(ref _latestQueuedMovementSeq) <= stealCtxSeq;
                         if (_thiefStealQueue.Count >= MaxQueuedEvents) _thiefStealQueue.Dequeue();
                         _thiefStealQueue.Enqueue(new ThiefStealRecord
                         {
@@ -1558,7 +1558,7 @@ namespace MonsterPathPredictor.Runtime
                     if (hasPlace)
                     {
                         long relocSeq = overrideEventSeq > 0 ? overrideEventSeq : ++_nextEventSeq;
-                        if (relocSeq > Volatile.Read(ref _latestQueuedMovementSeq)) Volatile.Write(ref _latestQueuedMovementSeq, relocSeq);
+                        if (relocSeq > AtomicRead(ref _latestQueuedMovementSeq)) AtomicWrite(ref _latestQueuedMovementSeq, relocSeq);
                         long relocOrderSeq = overrideOrderSeq > 0 ? overrideOrderSeq : relocSeq;
                         int relocSub = Interlocked.Increment(ref _nextRelocSubIndex);
                         if (_relocationQueue.Count >= MaxQueuedEvents) _relocationQueue.Dequeue();
@@ -1955,14 +1955,14 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnFightResolved(FightSnapshot snap)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents) return;
             PublishCombatEvent(snap.BattleId, snap.AttackerPlayerId, snap.DefenderPlayerId, entryEpoch);
         }
 
         private void OnBattleUpdate(Battle b)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents || b == null) return;
             long atk = b.Attacker != null ? b.Attacker.PlayerId : 0;
             long def = b.Defender != null ? b.Defender.PlayerId : 0;
@@ -1978,9 +1978,9 @@ namespace MonsterPathPredictor.Runtime
         private void PublishCombatEvent(long battleId, long atk, long def, int entryEpoch)
         {
             if (!ReplayBoundaryRules.HasValidCombatParticipant(atk, def)) return;
-            int layoutGen = Volatile.Read(ref _layoutGeneration);
-            var pubTurn = Volatile.Read(ref _publishedTurn);
-            var ctx = Volatile.Read(ref _combatCaptureContext);
+            int layoutGen = AtomicRead(ref _layoutGeneration);
+            var pubTurn = AtomicRead(ref _publishedTurn);
+            var ctx = AtomicRead(ref _combatCaptureContext);
             int curDiceSeq = CommittedDiceSequence;
             long curPlaceSeq = LatestPlaceSequence;
             long orderSeq = Interlocked.Increment(ref _bossOrderSeq);
@@ -1989,14 +1989,14 @@ namespace MonsterPathPredictor.Runtime
             {
                 if (!CanPublishLocked(entryEpoch)) return;
                 // R10-M1: Read main-thread published match identity atomically under _eventOrderLock (zero client reads!).
-                long matchRoomId = Volatile.Read(ref _matchRoomId);
-                long matchStartTime = Volatile.Read(ref _matchStartTime);
+                long matchRoomId = AtomicRead(ref _matchRoomId);
+                long matchStartTime = AtomicRead(ref _matchStartTime);
                 if (matchRoomId == 0 && matchStartTime == 0 && ctx != null && (ctx.MatchRoomId != 0 || ctx.MatchStartTime != 0))
                 {
                     matchRoomId = ctx.MatchRoomId;
                     matchStartTime = ctx.MatchStartTime;
                 }
-                int matchGen = Volatile.Read(ref _matchGeneration);
+                int matchGen = AtomicRead(ref _matchGeneration);
 
                 bool ctxMatches = ctx != null &&
                                   ctx.LayoutGeneration == layoutGen &&
@@ -2036,7 +2036,7 @@ namespace MonsterPathPredictor.Runtime
                 bool ctxTilesCoverReceipt = ctxMatches &&
                                             !hasNewerQueuedRound &&
                                             !hasNewerQueuedAction &&
-                                            Volatile.Read(ref _latestQueuedMovementSeq) <= ctxSeq;
+                                            AtomicRead(ref _latestQueuedMovementSeq) <= ctxSeq;
                 IReadOnlyList<LiveBuffEntry> atkLiveMarks = null;
                 IReadOnlyList<LiveBuffEntry> defLiveMarks = null;
                 int atkLand = -1;
@@ -2089,11 +2089,11 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnSkillUsed(long playerId, int skillId)
         {
-            int entryEpoch = Volatile.Read(ref _collectionEpoch);
+            int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents) return;
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
-            int matchGen = Volatile.Read(ref _matchGeneration);
-            int layoutGen = Volatile.Read(ref _layoutGeneration);
+            int matchGen = AtomicRead(ref _matchGeneration);
+            int layoutGen = AtomicRead(ref _layoutGeneration);
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;

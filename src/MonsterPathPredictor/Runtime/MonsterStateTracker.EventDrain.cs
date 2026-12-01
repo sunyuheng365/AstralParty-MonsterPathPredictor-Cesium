@@ -293,7 +293,7 @@ namespace MonsterPathPredictor.Runtime
             cutoffs.Insert(cPos, disCutoff);
 
             if (!_skillMoveBundles.TryGetBundle(unitId, out var existingBundle) || existingBundle == null) return;
-            int curLayoutGen = Volatile.Read(ref _layoutGeneration);
+            int curLayoutGen = AtomicRead(ref _layoutGeneration);
             long earliestFlushSeq = 0;
             bool flushDuringTrans = false;
             int flushTransVer = -1;
@@ -366,7 +366,7 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
             if (toRetire == null) return;
-            int curLayoutGen = Volatile.Read(ref _layoutGeneration);
+            int curLayoutGen = AtomicRead(ref _layoutGeneration);
             for (int ri = 0; ri < toRetire.Count; ri++)
             {
                 var b = toRetire[ri];
@@ -880,7 +880,7 @@ namespace MonsterPathPredictor.Runtime
                 return;
             }
 
-            int curLayoutGen = Volatile.Read(ref _layoutGeneration);
+            int curLayoutGen = AtomicRead(ref _layoutGeneration);
             int curSnapshotGen = _rosterSnapshotGeneration;
             var flushedBundles = ApplyDrainedWalkRelocationAndSkillMoveEvents(curLayoutGen, curSnapshotGen, nowSec);
 
@@ -2051,7 +2051,7 @@ namespace MonsterPathPredictor.Runtime
         {
             const int MaxPendingCombatPerMonster = 16;
             double nowSec = MonotonicSeconds();
-            int curLayoutGen = Volatile.Read(ref _layoutGeneration);
+            int curLayoutGen = AtomicRead(ref _layoutGeneration);
 
             for (int i = _recentExactDisplacements.Count - 1; i >= 0; i--)
             {

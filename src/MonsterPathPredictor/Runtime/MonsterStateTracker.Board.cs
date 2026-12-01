@@ -18,7 +18,7 @@ namespace MonsterPathPredictor.Runtime
     internal sealed partial class MonsterStateTracker
     {
         public bool HasPendingMapLayoutTransition => _pendingMapLayoutTransition;
-        public int CurrentMapTransitionVersion => Volatile.Read(ref _mapIndexTransitionVersion);
+        public int CurrentMapTransitionVersion => AtomicRead(ref _mapIndexTransitionVersion);
 
         public bool IsLandManagerInstanceReplaced(LandManager manager)
         {
@@ -60,7 +60,7 @@ namespace MonsterPathPredictor.Runtime
                 // events onto the still-live old board!
                 if (boardReplaced)
                 {
-                    int currentVer = Volatile.Read(ref _mapIndexTransitionVersion);
+                    int currentVer = AtomicRead(ref _mapIndexTransitionVersion);
                     int ackVer = capturedTransitionVersion >= 0 ? capturedTransitionVersion : currentVer;
                     bool coversLatestTransition = currentVer <= ackVer;
 
@@ -122,7 +122,7 @@ namespace MonsterPathPredictor.Runtime
         {
             if (completeBoard == null) return;
             int ackVer = capturedTransitionVersion >= 0 ? capturedTransitionVersion : _ackedMapIndexTransitionVersion;
-            int curLayoutGen = Volatile.Read(ref _layoutGeneration);
+            int curLayoutGen = AtomicRead(ref _layoutGeneration);
             // Flush held transition records ONLY when this exact transition version was positively acknowledged
             // and no newer 1086 transition is pending!
             if (!_pendingMapLayoutTransition && ackVer == _ackedMapIndexTransitionVersion &&
@@ -272,7 +272,7 @@ namespace MonsterPathPredictor.Runtime
                 rec.LayoutGeneration = newLayoutGen;
                 rec.DuringPendingTransition = false;
                 rec.ObservedIncompatibleWithPreviousBoard = false;
-                rec.LastCheckedBoardRevision = Volatile.Read(ref _boardScanRevision);
+                rec.LastCheckedBoardRevision = AtomicRead(ref _boardScanRevision);
                 rec.ValidatedForCurrentLayout = newBoardScanMaxSeq > 0 && rec.PlaceSeq <= newBoardScanMaxSeq;
                 return true;
             }
@@ -305,7 +305,7 @@ namespace MonsterPathPredictor.Runtime
                 {
                     _validatedPlaceSeq = newBoardScanMaxSeq;
                 }
-                prevLayoutGen = Volatile.Read(ref _layoutGeneration);
+                prevLayoutGen = AtomicRead(ref _layoutGeneration);
                 newLayoutGen = Interlocked.Increment(ref _layoutGeneration);
             }
 
@@ -441,7 +441,7 @@ namespace MonsterPathPredictor.Runtime
                             hp.LayoutGeneration = newLayoutGen;
                             hp.DuringPendingTransition = false;
                             hp.ObservedIncompatibleWithPreviousBoard = false;
-                            hp.LastCheckedBoardRevision = Volatile.Read(ref _boardScanRevision);
+                            hp.LastCheckedBoardRevision = AtomicRead(ref _boardScanRevision);
                             hp.ValidatedForCurrentLayout = newBoardScanMaxSeq > 0 && hp.PlaceSeq <= newBoardScanMaxSeq;
                             InsertPendingPlaceOrdered(hp);
                         }

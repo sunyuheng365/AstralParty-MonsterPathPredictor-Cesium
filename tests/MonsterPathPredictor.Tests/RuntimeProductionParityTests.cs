@@ -2092,6 +2092,54 @@ namespace MonsterPathPredictor.Tests
             var flagIncomplete = typeof(MonsterStateTracker).GetMethod("ShouldFlagOffBoardMonsterIncomplete", BindingFlags.Static | BindingFlags.NonPublic);
             Assert.True((bool)flagIncomplete.Invoke(null, new object[] { ph.State }));
         }
+
+        [Fact]
+        public void Production_Il2CppAot_NoStrippedBclMemberReferences()
+        {
+            // Regression guard against Unity IL2CPP / HybridCLR MethodNotFind failures:
+            // Astral Party's stripped mscorlib removes Volatile.Read/Write(ref long), FileStream.Flush(bool),
+            // Mutex(bool,string)/ReleaseMutex(), and Assembly.GetType(string,bool).
+            string dllPath = typeof(MonsterStateTracker).Assembly.Location;
+            Assert.True(System.IO.File.Exists(dllPath));
+
+            var forbidden = new List<string>();
+            using (var fs = System.IO.File.OpenRead(dllPath))
+            using (var pe = new System.Reflection.PortableExecutable.PEReader(fs))
+            {
+                var mr = System.Reflection.Metadata.PEReaderExtensions.GetMetadataReader(pe);
+                foreach (var mrHandle in mr.MemberReferences)
+                {
+                    var mref = mr.GetMemberReference(mrHandle);
+                    if (mref.Parent.Kind != System.Reflection.Metadata.HandleKind.TypeReference) continue;
+                    var tr = mr.GetTypeReference((System.Reflection.Metadata.TypeReferenceHandle)mref.Parent);
+                    string ns = mr.GetString(tr.Namespace);
+                    string tn = mr.GetString(tr.Name);
+                    string fullType = string.IsNullOrEmpty(ns) ? tn : (ns + "." + tn);
+                    string member = mr.GetString(mref.Name);
+
+                    if (fullType == "System.Threading.Volatile" ||
+                        fullType == "System.Threading.Mutex")
+                    {
+                        forbidden.Add(fullType + "::" + member);
+                    }
+                    else if (fullType == "System.IO.FileStream" && member == "Flush")
+                    {
+                        var sigBytes = mr.GetBlobBytes(mref.Signature);
+                        // MethodDefSig: [callingConv, paramCount, retType, ...]; paramCount > 0 catches Flush(bool)
+                        if (sigBytes.Length >= 2 && sigBytes[1] > 0)
+                            forbidden.Add("System.IO.FileStream::Flush(bool)");
+                    }
+                    else if (fullType == "System.Reflection.Assembly" && member == "GetType")
+                    {
+                        var sigBytes = mr.GetBlobBytes(mref.Signature);
+                        if (sigBytes.Length >= 2 && sigBytes[1] >= 2)
+                            forbidden.Add("System.Reflection.Assembly::GetType(string,bool)");
+                    }
+                }
+            }
+
+            Assert.Empty(forbidden);
+        }
     }
 }
 #endif

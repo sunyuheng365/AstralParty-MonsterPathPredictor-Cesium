@@ -415,7 +415,7 @@ namespace MonsterPathPredictor.Runtime
         private const double RetiredMonsterGraceSec = 30.0;
 
         /// <summary>
-        /// Immutable main-thread snapshot published via <see cref="Volatile.Write{T}(ref T, T)"/> so
+        /// Immutable main-thread snapshot published atomically via <c>Interlocked.Exchange</c> so
         /// protocol callbacks never traverse Unity scene objects, <c>Players.All()</c>, <c>BuffContainer._buffDict</c>,
         /// or mutable tracker dictionaries off the main thread.
         /// </summary>
@@ -761,7 +761,7 @@ namespace MonsterPathPredictor.Runtime
         private long _presenceOverflowDiscardSeq;
         private readonly Dictionary<(long RoomId, long StartTime), long> _presenceOverflowDiscardSeqByMatch =
             new Dictionary<(long, long), long>(4);
-        private bool HasUncoveredPresenceOverflow => Volatile.Read(ref _presenceOverflowDiscardSeq) > 0;
+        private bool HasUncoveredPresenceOverflow => AtomicRead(ref _presenceOverflowDiscardSeq) > 0;
         // R10-H2: Sequenced action-start retirement cutoffs for deferred 1096 bundles.
         private long _lastAcceptedActionStartSeq;
         private readonly List<long> _acceptedActionStartSeqsThisDrain = new List<long>(4);
@@ -990,17 +990,26 @@ namespace MonsterPathPredictor.Runtime
         private bool _hooked;
         private volatile bool _acceptEvents;
 
+        // IL2CPP/HybridCLR strips System.Threading.Volatile.Read/Write(ref long) from Astral Party's mscorlib.
+        // Route all atomic cross-thread reads/writes strictly through AOT-verified Interlocked primitives.
+        private static int AtomicRead(ref int location) => Interlocked.CompareExchange(ref location, 0, 0);
+        private static void AtomicWrite(ref int location, int value) => Interlocked.Exchange(ref location, value);
+        private static long AtomicRead(ref long location) => Interlocked.Read(ref location);
+        private static void AtomicWrite(ref long location, long value) => Interlocked.Exchange(ref location, value);
+        private static T AtomicRead<T>(ref T location) where T : class => Interlocked.CompareExchange(ref location, null, null);
+        private static void AtomicWrite<T>(ref T location, T value) where T : class => Interlocked.Exchange(ref location, value);
+
         private bool IsMainThreadOrUnbound()
         {
-            int mainId = Volatile.Read(ref _mainThreadId);
+            int mainId = AtomicRead(ref _mainThreadId);
             return mainId == 0 || Environment.CurrentManagedThreadId == mainId;
         }
 
         private void RecordMainThread()
         {
             int cur = Environment.CurrentManagedThreadId;
-            if (Volatile.Read(ref _mainThreadId) != cur)
-                Volatile.Write(ref _mainThreadId, cur);
+            if (AtomicRead(ref _mainThreadId) != cur)
+                AtomicWrite(ref _mainThreadId, cur);
         }
 
         private bool CanPublishLocked(int entryCollectionEpoch)
@@ -1034,7 +1043,7 @@ namespace MonsterPathPredictor.Runtime
         {
             get
             {
-                int curBoardRev = Volatile.Read(ref _boardScanRevision);
+                int curBoardRev = AtomicRead(ref _boardScanRevision);
                 lock (_placeQueueLock)
                 {
                     if (_placeQueue.Count > 0 || _nextPlaceSeq > _validatedPlaceSeq) return true;
@@ -1057,7 +1066,7 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
-        public int MatchGeneration => Volatile.Read(ref _matchGeneration);
+        public int MatchGeneration => AtomicRead(ref _matchGeneration);
 
         private static MonsterStateTracker _activeInstance;
 
@@ -1168,7 +1177,7 @@ namespace MonsterPathPredictor.Runtime
             int turnSeq = _roundTracker.TurnSequence;
             int accRound = _roundTracker.LastObservedRound;
             bool stale = _roundTracker.IsCurrentActorStalePendingRound;
-            var cur = Volatile.Read(ref _publishedTurn);
+            var cur = AtomicRead(ref _publishedTurn);
             if (cur.ActiveActorId == effActor &&
                 cur.RawActorId == rawActor &&
                 cur.TurnSequence == turnSeq &&
@@ -1177,7 +1186,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 return;
             }
-            Volatile.Write(ref _publishedTurn, new TurnStamp(effActor, rawActor, turnSeq, accRound, stale));
+            AtomicWrite(ref _publishedTurn, new TurnStamp(effActor, rawActor, turnSeq, accRound, stale));
         }
 
         public void Reset()
@@ -1276,7 +1285,7 @@ namespace MonsterPathPredictor.Runtime
                 _protocolTurnQueue.Clear();
                 _presenceEventQueue.Clear();
                 _presenceCompactionThreshold = MaxQueuedEvents;
-                Volatile.Write(ref _presenceOverflowDiscardSeq, 0L);
+                AtomicWrite(ref _presenceOverflowDiscardSeq, 0L);
                 _presenceOverflowDiscardSeqByMatch.Clear();
                 _latestQueuedActionStartActorId = 0;
                 _latestQueuedActionStartSeq = 0;
@@ -1288,11 +1297,11 @@ namespace MonsterPathPredictor.Runtime
                 _latestQueuedRoundRoomId = 0;
                 _latestQueuedRoundTime = 0;
                 _latestQueuedRoundGen = 0;
-                Volatile.Write(ref _latestQueuedMovementSeq, 0L);
+                AtomicWrite(ref _latestQueuedMovementSeq, 0L);
                 _lastCapturedLandManager = null;
                 _lastCapturedNodeDict = null;
-                Volatile.Write(ref _matchRoomId, 0L);
-                Volatile.Write(ref _matchStartTime, 0L);
+                AtomicWrite(ref _matchRoomId, 0L);
+                AtomicWrite(ref _matchStartTime, 0L);
                 _relocationQueue.Clear();
                 _liveAttrQueue.Clear();
                 _overflowAttrBuckets.Clear();
@@ -1375,8 +1384,8 @@ namespace MonsterPathPredictor.Runtime
             _snapRecordedHeroIdsBuf.Clear();
             _snapRecordedMonsterIdsBuf.Clear();
             _liveBuffScratchBuf.Clear();
-            Volatile.Write(ref _combatCaptureContext, CombatCaptureContext.Empty);
-            _ackedMapIndexTransitionVersion = Volatile.Read(ref _mapIndexTransitionVersion);
+            AtomicWrite(ref _combatCaptureContext, CombatCaptureContext.Empty);
+            _ackedMapIndexTransitionVersion = AtomicRead(ref _mapIndexTransitionVersion);
             _prevAckedTransitionVersion = _ackedMapIndexTransitionVersion;
             _lastCapturedLandManager = null;
             _lastCapturedNodeDict = null;

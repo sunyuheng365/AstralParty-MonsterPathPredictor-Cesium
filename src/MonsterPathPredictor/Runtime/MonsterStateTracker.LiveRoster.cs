@@ -413,7 +413,7 @@ namespace MonsterPathPredictor.Runtime
             catch { }
 
             bool? preRosterDecision = _syncDirtyTracker.EvaluatePreRosterProbe(
-                Volatile.Read(ref _layoutGeneration),
+                AtomicRead(ref _layoutGeneration),
                 _appliedStateRevision,
                 _roundTracker.EffectiveActiveActorId,
                 _roundTracker.LastObservedRound,
@@ -729,7 +729,7 @@ namespace MonsterPathPredictor.Runtime
         public int TryReadLiveUnitLandId(long unitId)
         {
             if (unitId == 0) return -1;
-            int curLayoutGen = Volatile.Read(ref _layoutGeneration);
+            int curLayoutGen = AtomicRead(ref _layoutGeneration);
             try
             {
                 var all = Players.All();
@@ -1762,7 +1762,7 @@ namespace MonsterPathPredictor.Runtime
             int? lastSeenProto = (pid > 0 && _lastHeroProtoNodeId.TryGetValue(pid, out int prevProto)) ? (int?)prevProto : null;
             bool visualConfirmedBefore = pid > 0 && _heroVisualConfirmedOnCurrentLayout.Contains(pid);
 
-            int curLayoutGen = Volatile.Read(ref _layoutGeneration);
+            int curLayoutGen = AtomicRead(ref _layoutGeneration);
             int curSnapGen = _rosterSnapshotGeneration;
             int pendingLand = -1;
             long pendingSeq = 0;

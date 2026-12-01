@@ -41,10 +41,10 @@ namespace MonsterPathPredictor.Runtime
             {
                 // R10-H5: Only an authoritative snapshot whose sequence strictly exceeds the highest
                 // discarded presence event can clear the overflow gate!
-                long curDiscard = Volatile.Read(ref _presenceOverflowDiscardSeq);
+                long curDiscard = AtomicRead(ref _presenceOverflowDiscardSeq);
                 if (resetSeq > 0 && curDiscard > 0 && resetSeq > curDiscard)
                 {
-                    Volatile.Write(ref _presenceOverflowDiscardSeq, 0L);
+                    AtomicWrite(ref _presenceOverflowDiscardSeq, 0L);
                     var key = (_matchRoomId, _matchStartTime);
                     if (_presenceOverflowDiscardSeqByMatch.TryGetValue(key, out long matchDiscard) && resetSeq > matchDiscard)
                         _presenceOverflowDiscardSeqByMatch.Remove(key);
@@ -77,7 +77,7 @@ namespace MonsterPathPredictor.Runtime
                     _latestQueuedRoundSeq = resetSeq;
                     _latestQueuedRoundRoomId = _matchRoomId;
                     _latestQueuedRoundTime = _matchStartTime;
-                    _latestQueuedRoundGen = Volatile.Read(ref _matchGeneration);
+                    _latestQueuedRoundGen = AtomicRead(ref _matchGeneration);
                     _latestQueuedActionStartActorId = 0;
                 }
                 _pendingDiceByOwner.Clear();
@@ -778,14 +778,14 @@ namespace MonsterPathPredictor.Runtime
                     {
                         _activeActorSteppedThisTurn = true;
                         _activeActorLastSeenLandId = nowLand;
-                        SyncDeferredSkillMoveBundlesWithClient(Volatile.Read(ref _layoutGeneration), curActorId, nowLand);
+                        SyncDeferredSkillMoveBundlesWithClient(AtomicRead(ref _layoutGeneration), curActorId, nowLand);
                     }
                 }
             }
 
             // Keep immutable combat capture snapshot's active actor & round fresh on main thread between 120ms syncs.
-            var existingCtx = Volatile.Read(ref _combatCaptureContext);
-            int curLayout = Volatile.Read(ref _layoutGeneration);
+            var existingCtx = AtomicRead(ref _combatCaptureContext);
+            int curLayout = AtomicRead(ref _layoutGeneration);
             long liveActorForCtx = curActorId > 0 ? curActorId : _roundTracker.ActiveActorId;
             int liveRoundForCtx = curRound >= 0 ? curRound : _roundTracker.LastObservedRound;
             long drainedSeq = _lastDrainedPresenceSeq;
@@ -799,8 +799,8 @@ namespace MonsterPathPredictor.Runtime
                 bool keepMaps = existingCtx.LayoutGeneration == curLayout &&
                                 existingCtx.MatchRoomId == _matchRoomId &&
                                 existingCtx.MatchStartTime == _matchStartTime;
-                bool keepTiles = keepMaps && Volatile.Read(ref _latestQueuedMovementSeq) <= existingCtx.SnapshotEventSeq;
-                Volatile.Write(ref _combatCaptureContext, new CombatCaptureContext(
+                bool keepTiles = keepMaps && AtomicRead(ref _latestQueuedMovementSeq) <= existingCtx.SnapshotEventSeq;
+                AtomicWrite(ref _combatCaptureContext, new CombatCaptureContext(
                     _matchRoomId,
                     _matchStartTime,
                     curLayout,
@@ -921,11 +921,11 @@ namespace MonsterPathPredictor.Runtime
         private bool IsMatchingEventStamp(long eventRoomId, long eventStartTime, int eventMatchGeneration)
         {
             if (_matchRoomId == 0 && _matchStartTime == 0)
-                return eventMatchGeneration == Volatile.Read(ref _matchGeneration);
+                return eventMatchGeneration == AtomicRead(ref _matchGeneration);
             if (eventRoomId != 0 || eventStartTime != 0)
                 return eventRoomId == _matchRoomId && eventStartTime == _matchStartTime;
             // Failed-stamp (0,0) events must belong to the current match generation and cannot cross a confirmed match switch.
-            return eventMatchGeneration == Volatile.Read(ref _matchGeneration);
+            return eventMatchGeneration == AtomicRead(ref _matchGeneration);
         }
 
         private void ResetForNewMatch(long newRoomId, long newStartTime, bool confirmedMatchSwitch)
@@ -1105,7 +1105,7 @@ namespace MonsterPathPredictor.Runtime
                 _mapTransitionTargetHistoryByVersion.Clear();
                 _canceledMapTransitionVersions.Clear();
                 _pendingMapLayoutTransition = false;
-                _ackedMapIndexTransitionVersion = Volatile.Read(ref _mapIndexTransitionVersion);
+                _ackedMapIndexTransitionVersion = AtomicRead(ref _mapIndexTransitionVersion);
                 _prevAckedTransitionVersion = _ackedMapIndexTransitionVersion;
                 _lastCapturedLandManager = null;
                 _lastCapturedNodeDict = null;
@@ -1119,13 +1119,13 @@ namespace MonsterPathPredictor.Runtime
                 _latestQueuedRoundRoomId = 0;
                 _latestQueuedRoundTime = 0;
                 _latestQueuedRoundGen = 0;
-                Volatile.Write(ref _latestQueuedMovementSeq, 0L);
+                AtomicWrite(ref _latestQueuedMovementSeq, 0L);
 
-                prevMatchGen = Volatile.Read(ref _matchGeneration);
-                Volatile.Write(ref _matchRoomId, newRoomId);
-                Volatile.Write(ref _matchStartTime, newStartTime);
+                prevMatchGen = AtomicRead(ref _matchGeneration);
+                AtomicWrite(ref _matchRoomId, newRoomId);
+                AtomicWrite(ref _matchStartTime, newStartTime);
                 newMatchGen = confirmedMatchSwitch ? Interlocked.Increment(ref _matchGeneration) : prevMatchGen;
-                Volatile.Write(ref _combatCaptureContext, CombatCaptureContext.Empty);
+                AtomicWrite(ref _combatCaptureContext, CombatCaptureContext.Empty);
 
                 // R10-H5: Restore any recorded presence-overflow discard sequence belonging to the incoming match
                 // (never blindly clearing overflow across match adoption!).
@@ -1142,7 +1142,7 @@ namespace MonsterPathPredictor.Runtime
                 _presenceOverflowDiscardSeqByMatch.Clear();
                 if (adoptedDiscardSeq > 0)
                     _presenceOverflowDiscardSeqByMatch[(newRoomId, newStartTime)] = adoptedDiscardSeq;
-                Volatile.Write(ref _presenceOverflowDiscardSeq, adoptedDiscardSeq);
+                AtomicWrite(ref _presenceOverflowDiscardSeq, adoptedDiscardSeq);
 
                 // R10-M2: Retain generation/match-scoped battle registrations cleanly across match handoff.
                 _battleRegistry.RetainMatch(newRoomId, newStartTime, newMatchGen, confirmedMatchSwitch);

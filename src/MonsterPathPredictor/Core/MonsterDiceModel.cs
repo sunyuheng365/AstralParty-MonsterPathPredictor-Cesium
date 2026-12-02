@@ -91,10 +91,189 @@ namespace MonsterPathPredictor.Core
         public const int BuffIdImmovable_1031 = 10311101;
         public const int BuffIdImmovable_1032 = 10321101;
         public const int BuffIdUnlock_1032 = 10311102;
+        public const int BuffIdSwallowHaste_1043 = 10430101;
+        public const int BuffIdLonelyPassive_1048 = 10481101;
+        public const int BuffIdLonelyHaste_1048 = 10481102;
+        public const int BuffIdFloatingPass_305 = 3050101;
+
+        public const int HeroIdSwallow_1043 = 1043;
+        public const int SkillIdSwallowHaste_104301 = 104301;
+        public const int SwallowHasteMinDifficulty = 1;
+        public const int SwallowHasteRange = 4;
+        public const int SwallowHasteBonus = 2;
+        public const int SwallowHasteCooldown = 3;
+
+        public const int HeroIdCrane_1045 = 1045;
+        public const int SkillIdCraneTeleport_104501 = 104501;
+        public const int CraneTeleportMinDifficulty = 2;
+        public const int CraneTeleportRange = 3;
+        public const int CraneTeleportDamage = 2;
+        public const int CraneTeleportDamageVulnMax = 3;
+        public const int CraneTeleportCooldown = 2;
+
+        public const int BuffIdSkillDamageInvuln_107 = 1071101;
+        public const int BuffIdWhetstoneLowHpMinusOne_50082 = 5008201;
+        public const int BuffIdNancyFirewall_120 = 1201202;
+        public const int BuffIdNancyPvePassive_120 = 1201301;
+        public const int NancyFirewallDamageReductionMaxRange = 2;
+        public const int BuffIdBerserkVulnPlusOne_20008 = 2000801;
+
+        public static bool IsSkillDamageInvulnBuff(int buffId)
+        {
+            return buffId == BuffIdSkillDamageInvuln_107;
+        }
+
+        public static bool IsSkillDamageMinusOneBuff(int buffId)
+        {
+            return buffId == BuffIdWhetstoneLowHpMinusOne_50082 || buffId == BuffIdNancyFirewall_120;
+        }
+
+        public static bool IsSkillDamagePlusOneVulnBuff(int buffId)
+        {
+            return buffId == BuffIdBerserkVulnPlusOne_20008;
+        }
 
         /// <summary>
-        /// Empirically verified (1,200 real replays, 0 own-turn movement attacks) and official-wiki confirmed
-        /// passive/non-combat heroes that NEVER initiate movement combat when passing players.
+        /// Computes the feasible [min, max] HP damage a single Crane skill cast can deal to a victim with the given
+        /// buff flags, sharing one modifier-aware damage rule across prediction, HUD text, and audit (R4-H4, R5-H9, R5-L2, R6-H5, R6-M3).
+        /// </summary>
+        public static void GetFeasibleCraneDamageBounds(
+            bool hasCompleteBuffInventory,
+            bool hasInvuln,
+            bool hasMinusOne,
+            bool hasVuln,
+            out int minDmg,
+            out int maxDmg)
+        {
+            GetFeasibleCraneDamageBoundsCore(
+                hasCompleteBuffInventory,
+                hasInvuln,
+                minusMin: hasMinusOne ? 1 : 0,
+                minusMax: (!hasCompleteBuffInventory || hasMinusOne) ? 1 : 0,
+                hasVuln,
+                out minDmg,
+                out maxDmg);
+        }
+
+        public static void GetExactCraneStrikeDamageBounds(
+            bool hasCompleteBuffInventory,
+            bool hasInvuln,
+            bool hasUnconditionalMinusOne,
+            bool hasWhetstone50082,
+            int preHp,
+            int maxHp,
+            bool hasNancyFirewall1201202,
+            bool hasNancyPassive1201301,
+            int preTeleportDistance,
+            bool hasVuln,
+            out int minDmg,
+            out int maxDmg)
+        {
+            bool whetstoneGuaranteed = hasWhetstone50082 && preHp > 0 && maxHp > 0 && (long)preHp * 2L < maxHp;
+            bool whetstonePossible = whetstoneGuaranteed || (hasWhetstone50082 && (preHp <= 0 || maxHp <= 0));
+            bool firewallGuaranteed = hasNancyFirewall1201202 && hasNancyPassive1201301 &&
+                                      preTeleportDistance >= 0 && preTeleportDistance <= NancyFirewallDamageReductionMaxRange;
+            bool firewallPossible = firewallGuaranteed ||
+                                    (hasNancyFirewall1201202 && (hasNancyPassive1201301 || !hasCompleteBuffInventory) && preTeleportDistance < 0);
+            int minusMin = (hasUnconditionalMinusOne || whetstoneGuaranteed || firewallGuaranteed) ? 1 : 0;
+            int minusMax = (!hasCompleteBuffInventory || minusMin == 1 || whetstonePossible || firewallPossible) ? 1 : 0;
+            GetFeasibleCraneDamageBoundsCore(hasCompleteBuffInventory, hasInvuln, minusMin, minusMax, hasVuln, out minDmg, out maxDmg);
+        }
+
+        private static void GetFeasibleCraneDamageBoundsCore(
+            bool hasCompleteBuffInventory,
+            bool hasInvuln,
+            int minusMin,
+            int minusMax,
+            bool hasVuln,
+            out int minDmg,
+            out int maxDmg)
+        {
+            // R6-M3: Derive [minDmg, maxDmg] across all buff-inventory completions consistent with already-observed flags.
+            int lo = int.MaxValue;
+            int hi = 0;
+            int invEnd = hasCompleteBuffInventory ? (hasInvuln ? 1 : 0) : 1;
+            int vulEnd = hasCompleteBuffInventory ? (hasVuln ? 1 : 0) : 1;
+            for (int inv = hasInvuln ? 1 : 0; inv <= invEnd; inv++)
+            {
+                for (int minus = minusMin; minus <= minusMax; minus++)
+                {
+                    for (int vuln = hasVuln ? 1 : 0; vuln <= vulEnd; vuln++)
+                    {
+                        int net = inv != 0 ? 0 : Math.Max(0, CraneTeleportDamage + vuln - minus);
+                        if (net < lo) lo = net;
+                        if (net > hi) hi = net;
+                    }
+                }
+            }
+            minDmg = lo == int.MaxValue ? 0 : lo;
+            maxDmg = hi;
+        }
+
+        public static void GetFeasibleCraneDamageBounds(TrackedPlayer player, out int minDmg, out int maxDmg)
+        {
+            if (player == null)
+            {
+                minDmg = 0;
+                maxDmg = CraneTeleportDamageVulnMax;
+                return;
+            }
+            int minusMin = player.HasSkillDamageMinusOne ? 1 : 0;
+            int minusMax = (!player.HasCompleteBuffInventory || player.HasSkillDamageMinusOne || player.HasSkillDamageMinusOneConditional) ? 1 : 0;
+            GetFeasibleCraneDamageBoundsCore(
+                player.HasCompleteBuffInventory,
+                player.HasSkillDamageInvuln,
+                minusMin,
+                minusMax,
+                player.HasSkillDamageVuln,
+                out minDmg,
+                out maxDmg);
+        }
+
+        /// <summary>
+        /// Computes the feasible maximum HP damage a single Crane skill cast can deal to <paramref name="player"/>,
+        /// accounting for invulnerability, -1 damage reduction, +1 vulnerability, and incomplete buff inventory (R4-H4).
+        /// </summary>
+        public static int GetMaxFeasibleCraneDamagePerStrike(TrackedPlayer player)
+        {
+            GetFeasibleCraneDamageBounds(player, out _, out int maxDmg);
+            return maxDmg;
+        }
+
+        public const int HeroIdLonelyBoss_1048 = 1048;
+        public const int LonelySafeRadius = 4;
+        public const int LonelyMoveBonus = 2;
+
+        public const int HeroIdPhoenix_1053 = 1053;
+        public const int PhoenixLowHpMoveBonus = 2;
+
+        public static bool IsForcedRoadblockLandBuff(int buffId)
+        {
+            return buffId == 210001 || buffId == 210101 || buffId == 1301204 || buffId == 1301206;
+        }
+
+        public static bool HasUpcomingModeledActiveSkill(int heroId)
+        {
+            return heroId == HeroIdSwallow_1043 || heroId == HeroIdCrane_1045;
+        }
+
+        public static int GetDefaultModeledSkillCooldown(int heroId)
+        {
+            if (heroId == HeroIdSwallow_1043) return SwallowHasteCooldown;
+            if (heroId == HeroIdCrane_1045) return CraneTeleportCooldown;
+            return 0;
+        }
+
+        public static int GetModeledActiveSkillId(int heroId)
+        {
+            if (heroId == HeroIdSwallow_1043) return SkillIdSwallowHaste_104301;
+            if (heroId == HeroIdCrane_1045) return SkillIdCraneTeleport_104501;
+            return 0;
+        }
+
+        /// <summary>
+        /// Empirically verified (1,600 stratified all-map all-difficulty replays, 0 own-turn attacks) and
+        /// official-wiki confirmed passive/non-combat heroes that NEVER initiate movement combat.
         /// Note: 1032 (练家子) is NOT in this set because once unlocked by buff 10311102 it moves and attacks;
         /// while locked its DiceMode is <see cref="MonsterDiceMode.ImmovableZero"/> so it still poses 0 threat.
         /// </summary>
@@ -103,19 +282,20 @@ namespace MonsterPathPredictor.Core
             switch (heroId)
             {
                 case 1001: // 小偷 (steals stars, never attacks)
-                case 1008: // 狂躁红灵 (fixed 3, explodes via skill, 0/64 own-turn attacks)
-                case 1010: // 长戟灵体 (0/96 own-turn attacks, 23 pass-throughs)
-                case 1014: // 指挥平台 (fixed 3, 0/256 own-turn attacks, 31 pass-throughs)
-                case 1016: // 爆竹呱呱 (0/655 own-turn attacks, 250 pass-throughs)
-                case 1017: // 机械蛇龙 (0/143 own-turn attacks, 42 pass-throughs)
-                case 1031: // 大嗓门 (immovable, 0/70 own-turn attacks)
-                case 1033: // 科学怪人 (0/494 own-turn attacks, 199 pass-throughs)
-                case 1040: // 糖果皮纳塔 (fixed 4, 0/196 own-turn attacks, 38 pass-throughs)
+                case 1008: // 狂躁红灵 (fixed 3, explodes via skill, 0 own-turn attacks)
+                case 1010: // 长戟灵体 (0 own-turn attacks)
+                case 1014: // 指挥平台 (fixed 3, 0 own-turn attacks)
+                case 1016: // 爆竹呱呱 (0/2500 own-turn attacks across all 4 difficulties)
+                case 1017: // 机械蛇龙 (0 own-turn attacks)
+                case 1031: // 大嗓门 (immovable, 0 own-turn attacks)
+                case 1033: // 科学怪人 (0 own-turn attacks)
+                case 1040: // 糖果皮纳塔 (fixed 4, 0 own-turn attacks)
                 case 1042: // 武魂灵体-怨 (official wiki: 不会主动攻击)
+                case 1050: // 姬梦枫（友方） (0/147 own-turn attacks across all 4 difficulties)
                 case 1054: // 三联爆竹呱 (official wiki: 不会主动攻击)
                 case 1058: // 智械中枢 (official wiki: 经过时不会触发战斗)
                 case 1059: // 宝藏桶 (official wiki: 不会主动攻击，无法移动)
-                case 1070: // 大盗 (0/1590 own-turn attacks, 778 pass-throughs)
+                case 1070: // 大盗 (0 own-turn attacks)
                 case 2026: // PVE友方
                 case 2027: // PVE友方
                     return true;

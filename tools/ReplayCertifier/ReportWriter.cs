@@ -44,11 +44,13 @@ namespace MonsterPathPredictor.ReplayCertifier
         public GateStatus AggroGate { get; set; }
         public GateStatus ThiefGate { get; set; }
         public GateStatus CalibrationGate { get; set; }
+        public GateStatus MechanicGate { get; set; }
         public bool Passed =>
             CoverageGate == GateStatus.Pass &&
             AggroGate == GateStatus.Pass &&
             ThiefGate == GateStatus.Pass &&
-            CalibrationGate == GateStatus.Pass;
+            CalibrationGate == GateStatus.Pass &&
+            MechanicGate != GateStatus.Fail;
 
         public long AggroDetTotal { get; set; }
         public long AggroDetHits { get; set; }
@@ -189,7 +191,36 @@ namespace MonsterPathPredictor.ReplayCertifier
                     ? GateStatus.InsufficientSample
                     : GateStatus.Pass);
 
+            long mechMismatches = s.MechanicAudit?.TotalMismatches ?? 0L;
+            // R2-M15: Full MechanicGate PASS requires zero mismatches AND positive effect-level submatches
+            // across all six modeled mechanics (not merely noCastGate observations!).
+            bool hasEffectLevelMechanicCoverage = HasRequiredMechanicEffectCoverage(s.MechanicAudit);
+            eval.MechanicGate = !thresholdsValid || mechMismatches > 0
+                ? GateStatus.Fail
+                : (hasEffectLevelMechanicCoverage ? GateStatus.Pass : GateStatus.InsufficientSample);
+
             return eval;
+        }
+
+        private static bool HasSubMatch(MechanicAuditSummary audit, string mechanicKey, string subKey)
+        {
+            if (audit?.Mechanics == null) return false;
+            if (!audit.Mechanics.TryGetValue(mechanicKey, out var counter) || counter?.SubMatches == null) return false;
+            return counter.SubMatches.TryGetValue(subKey, out long count) && count > 0;
+        }
+
+        private static bool HasRequiredMechanicEffectCoverage(MechanicAuditSummary audit)
+        {
+            if (audit?.Mechanics == null || audit.Mechanics.Count == 0) return false;
+            return HasSubMatch(audit, "swallow1043", "hasteReceipt") &&
+                   HasSubMatch(audit, "crane1045", "tpAndDamage") &&
+                   HasSubMatch(audit, "lonely1048", "grant") &&
+                   HasSubMatch(audit, "lonely1048", "expiry") &&
+                   HasSubMatch(audit, "phoenix1053", "halfHpCrossing") &&
+                   HasSubMatch(audit, "nonAttackingMonsters", "playerTileEncounter") &&
+                   HasSubMatch(audit, "specialStopsHero", "roadblockForcedStop") &&
+                   HasSubMatch(audit, "specialStopsHero", "fillingStationStop") &&
+                   HasSubMatch(audit, "specialStopsHero", "ownBornStop");
         }
 
         public static string FormatAccuracy(long hits, long total, int decimals = 4)
@@ -941,6 +972,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         aggroGate = FormatGate(eval.AggroGate),
                         thiefGate = FormatGate(eval.ThiefGate),
                         calibGate = FormatGate(eval.CalibrationGate),
+                        mechanicGate = FormatGate(eval.MechanicGate),
                         minDetAcc = t.MinDetAccuracy,
                         minThiefAcc = t.MinThiefAccuracy,
                         maxAbsZ = t.MaxAbsZ,
@@ -968,8 +1000,26 @@ namespace MonsterPathPredictor.ReplayCertifier
                         samples = b.Mismatches.Take(15)
                     }),
                     byMap = s.ByMap.OrderBy(k => k.Key).Select(k => new { mapId = k.Key, mapName = catalog.GetMapName(k.Key), k.Value.Replays, k.Value.DetHits, k.Value.DetTotal, k.Value.ProbTotal, k.Value.ThiefDetHits, k.Value.ThiefDetTotal, k.Value.ThiefProbTotal }),
+                    byMapDifficulty = s.ByMapDifficulty.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => new { cell = k.Key, k.Value.Replays, k.Value.DetHits, k.Value.DetTotal, k.Value.ProbTotal, k.Value.ThiefDetHits, k.Value.ThiefDetTotal, k.Value.ThiefProbTotal }),
+                    byMapVariantDifficulty = s.ByMapVariantDifficulty.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => new { cell = k.Key, k.Value.Replays, k.Value.DetHits, k.Value.DetTotal, k.Value.ProbTotal, k.Value.ThiefDetHits, k.Value.ThiefDetTotal, k.Value.ThiefProbTotal }),
                     calibration = eval.CalibrationRows.Select(r => new { bin = r.Bin, n = r.N, predicted = r.Predicted, observed = r.Observed, diff = r.Diff, z = r.JsonZ, zStatus = r.ZStatus, shapes = r.Shapes }),
-                    frontAudit = s.FrontAudit
+                    frontAudit = s.FrontAudit,
+                    mechanicAudit = new
+                    {
+                        totalMismatches = s.MechanicAudit.TotalMismatches,
+                        mechanics = s.MechanicAudit.Mechanics.Values.Select(m => new
+                        {
+                            key = m.Key,
+                            name = m.Name,
+                            opportunities = m.Opportunities,
+                            observations = m.Observations,
+                            matches = m.Matches,
+                            mismatches = m.Mismatches,
+                            unresolved = m.Unresolved,
+                            subMatches = m.SubMatches,
+                            samples = m.Samples.Take(15)
+                        })
+                    }
                 };
                 jsonContent = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
             }
@@ -984,6 +1034,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 sb.AppendLine($"- **Aggressive 100%-Deterministic Accuracy**: **{aggroDetHits:N0} / {aggroDetTotal:N0} = {FormatAccuracy(aggroDetHits, aggroDetTotal)}** (95% Wilson `{wilsonStr}`)");
                 sb.AppendLine($"- **Thief 100%-Deterministic Accuracy**: **{thiefB.DetHits:N0} / {thiefB.DetTotal:N0} = {FormatAccuracy(thiefB.DetHits, thiefB.DetTotal)}** (multi-branch: {thiefB.ProbTotal:N0})");
                 sb.AppendLine($"- **Probabilistic Multi-Branch Calibration**: {aggroProbTotal:N0} forks, {eval.EvaluatedBins} bins, max `|z| = {worstZ:F2}`");
+                sb.AppendLine($"- **Mechanic Audit Gate**: `{FormatGate(eval.MechanicGate)}` (mismatches: {s.MechanicAudit.TotalMismatches:N0})");
                 sb.AppendLine();
                 sb.AppendLine("| Bucket | Total | Det Hits / Total | Accuracy | Multi-Branch |");
                 sb.AppendLine("| --- | ---: | ---: | ---: | ---: |");
@@ -998,6 +1049,56 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     var ms = kv.Value;
                     sb.AppendLine($"| {kv.Key} | {catalog.GetMapName(kv.Key)} | {ms.Replays:N0} | {ms.DetHits:N0} / {ms.DetTotal:N0} | {FormatAccuracy(ms.DetHits, ms.DetTotal)} | {ms.ProbTotal:N0} |");
+                }
+                if (s.ByMapDifficulty.Count > 0)
+                {
+                    sb.AppendLine();
+                    sb.AppendLine("| Map:Difficulty | Replays | Det Hits / Total | Accuracy | Multi-Branch |");
+                    sb.AppendLine("| --- | ---: | ---: | ---: | ---: |");
+                    foreach (var kv in s.ByMapDifficulty.OrderBy(k => k.Key, StringComparer.Ordinal))
+                    {
+                        var ms = kv.Value;
+                        sb.AppendLine($"| {kv.Key} | {ms.Replays:N0} | {ms.DetHits:N0} / {ms.DetTotal:N0} | {FormatAccuracy(ms.DetHits, ms.DetTotal)} | {ms.ProbTotal:N0} |");
+                    }
+                }
+                if (s.ByMapVariantDifficulty.Count > 0)
+                {
+                    sb.AppendLine();
+                    sb.AppendLine("| Map:Variant:Difficulty | Replays | Det Hits / Total | Accuracy | Multi-Branch |");
+                    sb.AppendLine("| --- | ---: | ---: | ---: | ---: |");
+                    foreach (var kv in s.ByMapVariantDifficulty.OrderBy(k => k.Key, StringComparer.Ordinal))
+                    {
+                        var ms = kv.Value;
+                        sb.AppendLine($"| {kv.Key} | {ms.Replays:N0} | {ms.DetHits:N0} / {ms.DetTotal:N0} | {FormatAccuracy(ms.DetHits, ms.DetTotal)} | {ms.ProbTotal:N0} |");
+                    }
+                }
+                if (s.MechanicAudit.Mechanics.Count > 0)
+                {
+                    sb.AppendLine();
+                    sb.AppendLine("| Mechanic | Opportunities | Observations | Matches | Mismatches | Unresolved | Effect Breakdown |");
+                    sb.AppendLine("| --- | ---: | ---: | ---: | ---: | ---: | --- |");
+                    foreach (var m in s.MechanicAudit.Mechanics.Values)
+                    {
+                        string subBreakdown = (m.SubMatches != null && m.SubMatches.Count > 0)
+                            ? string.Join(", ", m.SubMatches.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => $"{k.Key}={k.Value:N0}"))
+                            : "—";
+                        sb.AppendLine($"| {m.Name} | {m.Opportunities:N0} | {m.Observations:N0} | {m.Matches:N0} | {m.Mismatches:N0} | {m.Unresolved:N0} | {subBreakdown} |");
+                    }
+                    // R2-L3: Emit bounded mismatch samples in Markdown so Markdown-only readers can diagnose failures!
+                    var failedMechanics = s.MechanicAudit.Mechanics.Values.Where(m => m.Mismatches > 0 && m.Samples.Count > 0).ToList();
+                    if (failedMechanics.Count > 0)
+                    {
+                        sb.AppendLine();
+                        sb.AppendLine("## Mechanic Mismatch Samples");
+                        foreach (var m in failedMechanics)
+                        {
+                            sb.AppendLine($"- **{m.Name}** (`{m.Key}`, {m.Mismatches:N0} mismatches):");
+                            foreach (var sample in m.Samples.Take(15))
+                            {
+                                sb.AppendLine($"  - `{sample}`");
+                            }
+                        }
+                    }
                 }
                 mdContent = sb.ToString();
             }
@@ -1020,6 +1121,9 @@ namespace MonsterPathPredictor.ReplayCertifier
             Console.WriteLine($"  [GATE 1] Aggressive 100%-Det : {aggroDetHits:N0}/{aggroDetTotal:N0} = {FormatAccuracy(aggroDetHits, aggroDetTotal)} (95% Wilson {wilsonStr}, req >= {t.MinDetAccuracy * 100:F2}%, n >= {t.MinAggroSamples}) => {FormatGate(eval.AggroGate)}");
             Console.WriteLine($"  [GATE 2] Thief 100%-Det      : {thiefB.DetHits:N0}/{thiefB.DetTotal:N0} = {FormatAccuracy(thiefB.DetHits, thiefB.DetTotal)} (multi-branch={thiefB.ProbTotal:N0}, req >= {t.MinThiefAccuracy * 100:F2}%, n >= {t.MinThiefSamples}) => {FormatGate(eval.ThiefGate)}");
             Console.WriteLine($"  [GATE 3] Prob Calibration    : {aggroProbTotal:N0} multi-branch forks, {eval.EvaluatedBins} bins (n>=30), max |z|={worstZ:F2} (req <= {t.MaxAbsZ:F1}) => {FormatGate(eval.CalibrationGate)}");
+            long mechObs = s.MechanicAudit.Mechanics.Values.Sum(m => m.Observations);
+            int mechCovered = s.MechanicAudit.Mechanics.Values.Count(m => m.Observations > 0);
+            Console.WriteLine($"  [GATE 4] Mechanic Audit      : {mechCovered}/{s.MechanicAudit.Mechanics.Count} mechanics covered, obs={mechObs:N0}, mismatches={s.MechanicAudit.TotalMismatches:N0} => {FormatGate(eval.MechanicGate)}");
             Console.WriteLine("-------------------------------------------------------------------------");
 
             Console.WriteLine("\n=== PER-MAP BREAKDOWN ===");
@@ -1062,6 +1166,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                 long totalMismatch = detMismatch + b.OutOfSupport;
                 Console.WriteLine($"--- {b.Name} (mismatches={totalMismatch}, detMismatch={detMismatch}, outOfSupport={b.OutOfSupport}, showing up to {b.Mismatches.Count}) ---");
                 foreach (var m in b.Mismatches.Take(12)) Console.WriteLine("  " + m);
+            }
+            foreach (var mc in s.MechanicAudit.Mechanics.Values)
+            {
+                if (mc.Mismatches == 0) continue;
+                Console.WriteLine($"--- Mechanic {mc.Key} ({mc.Name}, mismatches={mc.Mismatches}, showing up to {mc.Samples.Count}) ---");
+                foreach (var ms in mc.Samples.Take(12)) Console.WriteLine("  " + ms);
             }
 
             if (!string.IsNullOrWhiteSpace(jsonOut)) Console.WriteLine($"\nWrote JSON report: {jsonOut}");

@@ -4,7 +4,8 @@ param(
     [switch]$FullGrayCorpus,
     [string]$CacheSourceDir = $env:MPP_CACHE_DIR,
     [string]$MapsSourceDir = $env:MPP_MAPS_DIR,
-    [string]$GrayCorpusFile = $env:MPP_GRAY_CORPUS_FILE
+    [string]$GrayCorpusFile = $env:MPP_GRAY_CORPUS_FILE,
+    [string]$ExpectedVersion = '1.2.0'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -58,11 +59,14 @@ $certExe = Join-Path $RepoRoot 'tools\ReplayCertifier\bin\Release\net8.0\ReplayC
 Assert-True (Test-Path -LiteralPath $certExe -PathType Leaf) "Built ReplayCertifier.exe missing at $certExe"
 
 $manifest = Get-Content -LiteralPath (Join-Path $RepoRoot 'src\MonsterPathPredictor\MonsterPathPredictor.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+Assert-True (-not [string]::IsNullOrWhiteSpace($ExpectedVersion)) "ExpectedVersion must be non-empty"
+Assert-Equal $ExpectedVersion ([string]$manifest.version) "Candidate manifest version must equal independent ExpectedVersion ($ExpectedVersion)"
 $Context = [pscustomobject]@{
-    RepoRoot       = $RepoRoot
-    ModId          = [string]$manifest.id
-    ModVersion     = [string]$manifest.version
-    DistZipName    = "$($manifest.id)-$($manifest.version).zip"
+    RepoRoot        = $RepoRoot
+    ModId           = [string]$manifest.id
+    ModVersion      = $ExpectedVersion
+    ExpectedVersion = $ExpectedVersion
+    DistZipName     = "$($manifest.id)-$ExpectedVersion.zip"
     CertifyScript  = Join-Path $RepoRoot 'scripts\certify-replays.ps1'
     PackageScript  = Join-Path $RepoRoot 'scripts\package.ps1'
     CertifierExe   = $certExe

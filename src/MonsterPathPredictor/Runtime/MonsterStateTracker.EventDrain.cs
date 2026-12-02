@@ -121,16 +121,28 @@ namespace MonsterPathPredictor.Runtime
 
         private static bool MatchesSpawnPayload(ExplicitSpawnFingerprint prev, QueuedPresenceEvent pe)
         {
-            return prev.PayloadHash == pe.SpawnPayloadHash &&
-                   prev.HeroId == pe.SpawnHeroId &&
-                   prev.NodeId == pe.SpawnNodeId &&
-                   prev.BackId == pe.SpawnBackId &&
-                   prev.HasHp == pe.HasSpawnHp &&
-                   (!pe.HasSpawnHp || prev.Hp == pe.SpawnHp) &&
-                   prev.MaxHp == pe.SpawnMaxHp &&
-                   prev.MonsterIndex == pe.SpawnMonsterIndex &&
-                   prev.UniqueNum == pe.SpawnUniqueNum &&
-                   AreIntArraysEqual(prev.FrontNodeIds, pe.SpawnFrontNodeIds);
+            if (prev.PayloadHash != pe.SpawnPayloadHash ||
+                prev.HeroId != pe.SpawnHeroId ||
+                prev.NodeId != pe.SpawnNodeId ||
+                prev.BackId != pe.SpawnBackId ||
+                prev.HasHp != pe.HasSpawnHp ||
+                (pe.HasSpawnHp && prev.Hp != pe.SpawnHp) ||
+                prev.MaxHp != pe.SpawnMaxHp ||
+                prev.MonsterIndex != pe.SpawnMonsterIndex ||
+                prev.UniqueNum != pe.SpawnUniqueNum ||
+                !AreIntArraysEqual(prev.FrontNodeIds, pe.SpawnFrontNodeIds))
+            {
+                return false;
+            }
+            if (prev.UniqueNum == 0 && pe.SpawnUniqueNum == 0 &&
+                prev.MonsterIndex == 0 && pe.SpawnMonsterIndex == 0 &&
+                !MonsterSkillCooldownTracker.AreRetransmittedSkillCdPayloadsCompatible(
+                    prev.SkillCdPayloadKind, prev.ActiveSkillCdRemaining,
+                    pe.SpawnSkillCdPayloadKind, pe.SpawnActiveSkillCdRemaining))
+            {
+                return false;
+            }
+            return true;
         }
 
         private void ArchiveSpawnFingerprintAsRetired(long unitId, ExplicitSpawnFingerprint fp)
@@ -468,6 +480,10 @@ namespace MonsterPathPredictor.Runtime
             if (_drainPresenceBuf.Count > 1) _drainPresenceBuf.Sort((a, b) => a.Seq.CompareTo(b.Seq));
 
             bool appliedAnyPresence = false;
+            _roundTimelineThisDrain.Clear();
+            // R3-M8: Seed the drain timeline from EffectiveRoundNumber (not LastObservedRound) so a provisional
+            // round established in an earlier drain is NOT re-aged when the next drain receives a cast + confirmation!
+            _roundTimelineThisDrain.Add((0L, Math.Max(1, _roundTracker.EffectiveRoundNumber)));
             int ti = 0, pi = 0;
             while (ti < _drainTurnsBuf.Count || pi < _drainPresenceBuf.Count)
             {
@@ -493,7 +509,17 @@ namespace MonsterPathPredictor.Runtime
                     }
                     if (ev.Kind == 2 && ev.Round >= 0)
                     {
+                        int prevAcceptedRound = _roundTracker.LastObservedRound;
                         _roundTracker.ObserveExplicitRoundChange(ev.Round);
+                        if (ev.Seq > AtomicRead(ref _lastAppliedRoundEventSeq))
+                            AtomicWrite(ref _lastAppliedRoundEventSeq, ev.Seq);
+                        // R2-M18: Record EffectiveRoundNumber so provisional N+1 and confirmed N+1 resolve identically!
+                        _roundTimelineThisDrain.Add((ev.Seq, Math.Max(1, _roundTracker.EffectiveRoundNumber)));
+                        // R1-M11: Clear move prompt on ACCEPTED round advance (both 1015 and 1117), never on duplicate 1015!
+                        if (_roundTracker.LastObservedRound != prevAcceptedRound && ev.Seq > _latestAcceptedTurnOrRoundBoundarySeq)
+                        {
+                            _latestAcceptedTurnOrRoundBoundarySeq = ev.Seq;
+                        }
                     }
                     else if (ev.Kind == 1 && ev.ActorId > 0)
                     {
@@ -505,17 +531,23 @@ namespace MonsterPathPredictor.Runtime
                             id => _rosterAliveMonsterIds.Contains(id),
                             TryIsUnitHero,
                             earlier);
+                        if (ev.Seq > 0)
+                        {
+                            // R2-M18: Capture provisional round N+1 established by this action in the ordered round timeline!
+                            _roundTimelineThisDrain.Add((ev.Seq, Math.Max(1, _roundTracker.EffectiveRoundNumber)));
+                            RecordV12LonelyActionStart(ev.ActorId, ev.Seq);
+                        }
                         if (res.ShouldResetMovementState)
                         {
                             _pendingExplicitActionReset = true;
                             _pendingDiceByOwner.Remove(prevActor);
                             _currentTurnOwnerStartDiceSeq = 0;
-                            // R10-H2: Retire prior-turn deferred 1096 bundles at the accepted 1026 action-start
-                            // boundary (preserving tiles whose consumption was observed strictly before ev.Seq!).
+                            // R10-H2 + R1-M11: Retire prior-turn deferred 1096 bundles & stale move prompts at accepted 1026!
                             if (ev.Seq > 0)
                             {
                                 _acceptedActionStartSeqsThisDrain.Add(ev.Seq);
                                 if (ev.Seq > _lastAcceptedActionStartSeq) _lastAcceptedActionStartSeq = ev.Seq;
+                                if (ev.Seq > _latestAcceptedTurnOrRoundBoundarySeq) _latestAcceptedTurnOrRoundBoundarySeq = ev.Seq;
                                 RetireSkillMoveBundlesBeforeActionStart(ev.Seq, checkDrainSkillMovesForEarlierFlush: true);
                             }
                         }
@@ -557,6 +589,17 @@ namespace MonsterPathPredictor.Runtime
                         hasSnapshotPveBossActive: pe.HasSnapshotPveBossActive,
                         snapshotPveBossActive: pe.SnapshotPveBossActive,
                         snapshotMonsters: pe.SnapshotMonsters);
+                    ApplySnapshotV12State(
+                        pe.Seq,
+                        pe.SnapshotRound,
+                        pe.SnapshotDifficulty,
+                        isInferredReconnect: false,
+                        pe.SnapshotMonsters,
+                        pe.SnapshotRoadblocks,
+                        pe.SnapshotMapIndex);
+                    _roundTimelineThisDrain.Add((pe.Seq, Math.Max(1, _roundTracker.EffectiveRoundNumber)));
+                    if (pe.Seq > _latestAcceptedTurnOrRoundBoundarySeq)
+                        _latestAcceptedTurnOrRoundBoundarySeq = pe.Seq;
                 }
                 else if (pe.Kind == PresenceEventKind.Disappear && pe.UnitId > 0)
                 {
@@ -688,6 +731,8 @@ namespace MonsterPathPredictor.Runtime
                 UniqueNum = pe.SpawnUniqueNum,
                 FrontNodeIds = pe.SpawnFrontNodeIds ?? Array.Empty<int>(),
                 PayloadHash = pe.SpawnPayloadHash,
+                ActiveSkillCdRemaining = pe.SpawnActiveSkillCdRemaining,
+                SkillCdPayloadKind = pe.SpawnSkillCdPayloadKind,
                 BoundaryRound = spawnBoundaryRound,
                 BoundaryTurnSeq = _roundTracker.TurnSequence,
                 BoundaryBossOrderSeq = spawnBoundaryOrder,
@@ -701,6 +746,7 @@ namespace MonsterPathPredictor.Runtime
             CapturePreRetirementFlushedBundle(unitId, disCutoff);
             _incarnationGate.RecordIncarnationClosed(unitId, disCutoff);
             _presenceLedger.MarkDisappeared(unitId);
+            RecordV12MonsterDisappear(unitId);
             _retiredLethalMonsterByUnit.Remove(unitId);
             ClearUnitIncarnationState(unitId, preserveRetiredSpawnFingerprint: true, retirementCutoffSeq: disCutoff);
             if (_memories.ContainsKey(unitId) || _rosterAliveMonsterIds.Contains(unitId))
@@ -755,6 +801,32 @@ namespace MonsterPathPredictor.Runtime
                         return;
             }
 
+            // R2-H4: Classify a retransmitted 1018 spawn against the snapshot incarnation BEFORE retiring
+            // or calling ClearUnitIncarnationState (which deletes _snapshotMonsterIdentityByUnit and cooldowns)!
+            if (!pe.ClosesPriorIncarnation &&
+                !_presenceLedger.IsMarkedDisappeared(pe.UnitId) &&
+                !_retiredMonsterSec.ContainsKey(pe.UnitId) &&
+                !_retiredLethalMonsterByUnit.ContainsKey(pe.UnitId) &&
+                !_retiredZeroHpWardenIds.Contains(pe.UnitId) &&
+                IsRetransmittedSnapshotMonsterIdentity(
+                    pe.UnitId,
+                    pe.SpawnHeroId,
+                    pe.SpawnMonsterIndex,
+                    pe.SpawnUniqueNum,
+                    pe.SpawnNodeId,
+                    pe.SpawnHp,
+                    pe.HasSpawnHp,
+                    pe.SpawnActiveSkillCdRemaining,
+                    pe.SpawnActiveSkillCdKnown,
+                    pe.SpawnSkillCdPayloadKind))
+            {
+                _presenceLedger.MarkPresent(pe.UnitId);
+                if (!pe.HasSpawnHp || pe.SpawnHp > 0)
+                    _rosterAliveMonsterIds.Add(pe.UnitId);
+                _lastExplicitSpawnByUnit[pe.UnitId] = CreateFingerprintFromSpawnEvent(pe, nowSec);
+                return;
+            }
+
             // D3-H3: Include retirement markers (_retiredMonsterSec / _retiredZeroHpWardenIds) so a same-ID
             // respawn after retirement ALWAYS opens a replacement incarnation with a pre-spawn cutoff and clears
             // any late pre-spawn scalar/AddMove deltas from the outgoing monster.
@@ -803,6 +875,22 @@ namespace MonsterPathPredictor.Runtime
                 bool awakeAtSpawn = _hasPveBossGlobalPhase && _pveBossGlobalAwake;
                 RecordBossUnitPhase(pe.UnitId, awakeAtSpawn, pe.Seq);
             }
+            RecordV12MonsterSpawnReady(
+                pe.UnitId,
+                pe.SpawnHeroId,
+                pe.Seq,
+                pe.SpawnLonelyPassiveBuffUid,
+                pe.SpawnHasLonelyHasteBuff,
+                pe.SpawnMonsterIndex,
+                pe.SpawnUniqueNum,
+                pe.SpawnNodeId,
+                pe.SpawnHp,
+                pe.HasSpawnHp,
+                pe.SpawnActiveSkillCdRemaining,
+                pe.SpawnActiveSkillCdKnown,
+                pe.SpawnSkillCdPayloadKind,
+                pe.SpawnHasObservedAddMove,
+                pe.SpawnObservedAddMove);
             if (!pe.HasSpawnHp || pe.SpawnHp > 0)
             {
                 _rosterAliveMonsterIds.Add(pe.UnitId);
@@ -832,9 +920,11 @@ namespace MonsterPathPredictor.Runtime
             _snapshottedConsumedTilesBuf.Clear();
             _closedUnitCutoffsThisDrain.Clear();
             _acceptedActionStartSeqsThisDrain.Clear();
+            _roundTimelineThisDrain.Clear();
+            _roundTimelineThisDrain.Add((0L, Math.Max(1, _roundTracker.EffectiveRoundNumber)));
 
-            // Detach turns, presence, dependent streams, combats (for exact EventSeq mark resolution), AND
-            // already-consumed tile stamps ATOMICALLY under ONE _eventOrderLock acquisition up to seqWatermark!
+            // Detach turns, presence, dependent streams, V12 skills/roadblocks/prompts, combats, AND
+            // already-consumed tile stamps ATOMICALLY under ONE _eventOrderLock acquisition up to seqWatermark (R1-H5)!
             long seqWatermark;
             lock (_eventOrderLock)
             {
@@ -859,10 +949,13 @@ namespace MonsterPathPredictor.Runtime
                 while (_liveAttrQueue.Count > 0) _drainAttrsBuf.Add(_liveAttrQueue.Dequeue());
                 while (_bossPhaseQueue.Count > 0) _drainBossPhaseBuf.Add(_bossPhaseQueue.Dequeue());
                 while (_combatQueue.Count > 0) _drainCombatsForMarksBuf.Add(_combatQueue.Dequeue());
+                DetachV12StreamsLocked();
             }
 
             // Apply ALL turn & presence barriers through seqWatermark in strict unified Seq order FIRST!
             ApplyDrainedTurnsAndPresenceMerged(nowSec);
+            // Apply V12 streams bound to the SAME seqWatermark immediately after turns/presence (R1-H5, R1-H6, R2-M6, R2-M7, R2-M11, R2-M16)!
+            ApplyDetachedV12StreamsAfterTurnsAndPresence(AtomicRead(ref _layoutGeneration));
             if (_drainBossPhaseBuf.Count > 0)
             {
                 ApplyDrainedBossPhaseEvents();
@@ -924,6 +1017,8 @@ namespace MonsterPathPredictor.Runtime
             ApplyDrainedAttrEvents();
             _closedUnitCutoffsThisDrain.Clear();
             _acceptedActionStartSeqsThisDrain.Clear();
+            _roundTimelineThisDrain.Clear();
+            _roundTimelineThisDrain.Add((0L, Math.Max(1, _roundTracker.EffectiveRoundNumber)));
         }
 
         private void ApplyDeferredDrainBatch(
@@ -1628,6 +1723,15 @@ namespace MonsterPathPredictor.Runtime
                 {
                     _eventAddMoveByUnit[uid] = (la.CurrAddMove, la.CurrDecMove);
                     _eventAddMoveOrderSeqByUnit[uid] = orderSeq;
+                    if (la.AddMoveOverflowed)
+                    {
+                        // R1-M9: Apply hidden-buff overflow invalidation strictly AFTER match/snapshot/incarnation filtering!
+                        RecordV12LonelyOverflow(uid);
+                    }
+                    else
+                    {
+                        RecordV12LonelyAddMove(uid, la.CurrAddMove, la.AddMoveCauseId, la.Seq > 0 ? la.Seq : orderSeq);
+                    }
                 }
                 if (la.HasBuff)
                 {
@@ -1760,6 +1864,8 @@ namespace MonsterPathPredictor.Runtime
                         HasAddMove = true,
                         CurrAddMove = bucket.CurrAddMove,
                         CurrDecMove = bucket.CurrDecMove,
+                        AddMoveCauseId = bucket.AddMoveCauseId,
+                        AddMoveOverflowed = bucket.AddMoveOverflowed,
                         ObservedHeroRefAtReceipt = bucket.AddMoveHeroRef,
                         HasObservedHeroRefAtReceipt = bucket.HasAddMoveHeroRef,
                         MatchRoomId = bucket.MatchRoomId,
@@ -2059,15 +2165,14 @@ namespace MonsterPathPredictor.Runtime
                     _recentExactDisplacements.RemoveAt(i);
             }
 
-            while (_skillQueue.TryDequeue(out var sk))
+            // Skill casts were already detached atomically under _eventOrderLock at seqWatermark and applied
+            // to _skillCooldownTracker; recheck _lastFullSnapshotResetSeq before forwarding to _recentSkills (R2-M6)!
+            long dispSkillCutoff = _lastFullSnapshotResetSeq;
+            for (int ski = 0; ski < _pendingDisplacementSkillCastsBuf.Count; ski++)
             {
+                var sk = _pendingDisplacementSkillCastsBuf[ski];
                 if (sk == null) continue;
-                if (!IsMatchingEventStamp(sk.MatchRoomId, sk.MatchStartTime, sk.MatchGeneration))
-                {
-                    if (IsIncomingOtherMatchStamp(sk.MatchRoomId, sk.MatchStartTime))
-                        ParkOtherMatchRecord(_parkedOtherMatchSkills, sk);
-                    continue;
-                }
+                if (dispSkillCutoff > 0 && sk.EventSeq > 0 && sk.EventSeq <= dispSkillCutoff) continue;
                 if (sk.LayoutGeneration == curLayoutGen)
                 {
                     // Reject known non-displacement skills (SkillId > 0 not matching 109/128/306 active skills)
@@ -2096,6 +2201,7 @@ namespace MonsterPathPredictor.Runtime
                     _recentSkills.Add(sk);
                 }
             }
+            _pendingDisplacementSkillCastsBuf.Clear();
             for (int i = _recentSkills.Count - 1; i >= 0; i--)
             {
                 if (_recentSkills[i].LayoutGeneration != curLayoutGen || (nowSec - _recentSkills[i].TimestampSec) > 2.5)

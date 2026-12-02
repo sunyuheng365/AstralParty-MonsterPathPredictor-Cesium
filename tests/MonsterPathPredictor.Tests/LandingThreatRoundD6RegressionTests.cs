@@ -154,7 +154,7 @@ namespace MonsterPathPredictor.Tests
             Assert.True(sInc.BaselineAnyAttackIsExactCertain);
             Assert.False(sInc.Entries[0].IsExactCertain);
 
-            // Control: an independent guaranteed attacker MUST preserve IsAnyAttackExactCertain=true and Min=1.0!
+            // Control (non-crane difficulty 0): an independent guaranteed attacker preserves IsAnyAttackExactCertain=true and Min=1.0!
             var independentBoard = BuildLineBoard(3);
             var indepPlayers = new List<TrackedPlayer>
             {
@@ -168,10 +168,24 @@ namespace MonsterPathPredictor.Tests
                 indepPlayers,
                 localPlayerId: 10,
                 candidateLandIds: new[] { 1 },
-                threatRosterIncomplete: true);
+                threatRosterIncomplete: true,
+                context: new LandingEvaluationContext { Difficulty = 0 });
             Assert.True(indepRes[0].HasUnresolvedThreats);
             Assert.True(indepRes[0].IsAnyAttackExactCertain);
             Assert.Equal(1.0, indepRes[0].MinAnyAttackProbability, 6);
+
+            // R1-H4: On crane-capable / unknown difficulty with incomplete roster, an omitted earlier crane could
+            // teleport Local away from tile 1 -> MUST NOT certify IsAnyAttackExactCertain=true!
+            var craneCapableIncompleteRes = LandingThreatPredictor.EvaluateCandidates(
+                independentBoard,
+                new[] { indepMonster },
+                indepPlayers,
+                localPlayerId: 10,
+                candidateLandIds: new[] { 1 },
+                threatRosterIncomplete: true,
+                context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.True(craneCapableIncompleteRes[0].HasUnresolvedThreats);
+            Assert.False(craneCapableIncompleteRes[0].IsAnyAttackExactCertain);
         }
 
         [Fact]

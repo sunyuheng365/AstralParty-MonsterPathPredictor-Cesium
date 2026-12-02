@@ -50,7 +50,22 @@ namespace MonsterPathPredictor.Runtime
         private void EnqueueProtocolTurnLocked(ProtocolTurnEvent ev)
         {
             if (ev.Seq <= 0) ev.Seq = ++_nextEventSeq;
-            if (_protocolTurnQueue.Count >= MaxQueuedEvents) _protocolTurnQueue.Dequeue();
+            if (_protocolTurnQueue.Count >= MaxQueuedEvents)
+            {
+                var droppedTurn = _protocolTurnQueue.Dequeue();
+                if (droppedTurn.Kind == 1)
+                {
+                    // R1-M9 + R2-M7: Scope turn-queue overflow by match identity AND affected unit ID!
+                    long droppedSeq = droppedTurn.Seq > 0 ? droppedTurn.Seq : ev.Seq;
+                    RecordStreamOverflowLocked(
+                        _turnQueueOverflows,
+                        droppedSeq,
+                        droppedTurn.MatchRoomId,
+                        droppedTurn.MatchStartTime,
+                        droppedTurn.MatchGeneration,
+                        droppedTurn.ActorId);
+                }
+            }
             _protocolTurnQueue.Enqueue(ev);
         }
 
@@ -228,12 +243,21 @@ namespace MonsterPathPredictor.Runtime
             int[] spawnFrontIds = null,
             int snapshotRound = -1,
             int snapshotMapIndex = -1,
+            int snapshotDifficulty = -1,
             long snapshotBossOrderSeq = 0,
             double timestampSec = 0.0,
             bool hasSnapshotPveBossActive = false,
             bool snapshotPveBossActive = false,
             bool isReplaySnapshotSeek = false,
-            List<SnapshotMonsterExpectation> snapshotMonsters = null)
+            List<SnapshotMonsterExpectation> snapshotMonsters = null,
+            List<LandBuffNodeDelta> snapshotRoadblocks = null,
+            long spawnLonelyPassiveBuffUid = 0,
+            bool spawnHasLonelyHasteBuff = false,
+            bool spawnHasObservedAddMove = false,
+            int spawnObservedAddMove = 0,
+            int spawnActiveSkillCdRemaining = 0,
+            bool spawnActiveSkillCdKnown = true,
+            MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind spawnSkillCdPayloadKind = MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind.NotModeled)
         {
             // Caller MUST already hold _eventOrderLock!
             long pSeq = overrideSeq > 0 ? overrideSeq : ++_nextEventSeq;
@@ -251,6 +275,18 @@ namespace MonsterPathPredictor.Runtime
             long payloadHash = kind == PresenceEventKind.Spawn
                 ? ComputeSpawnPayloadHash(spawnHeroId, spawnNodeId, spawnBackId, spawnHp, hasSpawnHp, spawnMaxHp, spawnMonsterIndex, spawnUniqueNum, spawnFrontIds)
                 : 0L;
+            if (kind == PresenceEventKind.Spawn &&
+                spawnUniqueNum == 0 &&
+                spawnMonsterIndex == 0 &&
+                spawnSkillCdPayloadKind != MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind.NotModeled)
+            {
+                unchecked
+                {
+                    payloadHash = (payloadHash * 1099511628211L) ^ ((int)spawnSkillCdPayloadKind + 1);
+                    if (spawnSkillCdPayloadKind == MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind.ExplicitKnown)
+                        payloadHash = (payloadHash * 1099511628211L) ^ spawnActiveSkillCdRemaining;
+                }
+            }
             WeakReference receiptHeroRef = null;
             bool hasReceiptHeroRef = kind == PresenceEventKind.Disappear &&
                                      unitId > 0 &&
@@ -277,13 +313,22 @@ namespace MonsterPathPredictor.Runtime
                 SpawnUniqueNum = spawnUniqueNum,
                 SpawnFrontNodeIds = spawnFrontIds,
                 SpawnPayloadHash = payloadHash,
+                SpawnLonelyPassiveBuffUid = spawnLonelyPassiveBuffUid,
+                SpawnHasLonelyHasteBuff = spawnHasLonelyHasteBuff,
+                SpawnHasObservedAddMove = spawnHasObservedAddMove,
+                SpawnObservedAddMove = spawnObservedAddMove,
+                SpawnActiveSkillCdRemaining = spawnActiveSkillCdRemaining,
+                SpawnActiveSkillCdKnown = spawnActiveSkillCdKnown,
+                SpawnSkillCdPayloadKind = spawnSkillCdPayloadKind,
                 SnapshotRound = snapshotRound,
                 SnapshotMapIndex = snapshotMapIndex,
+                SnapshotDifficulty = snapshotDifficulty,
                 SnapshotBossOrderSeq = snapshotBossOrderSeq,
                 HasSnapshotPveBossActive = hasSnapshotPveBossActive,
                 SnapshotPveBossActive = snapshotPveBossActive,
                 IsReplaySnapshotSeek = isReplaySnapshotSeek,
                 SnapshotMonsters = snapshotMonsters,
+                SnapshotRoadblocks = snapshotRoadblocks,
                 ObservedHeroRefAtReceipt = receiptHeroRef,
                 HasObservedHeroRefAtReceipt = hasReceiptHeroRef,
                 TimestampSec = timestampSec
@@ -556,7 +601,9 @@ namespace MonsterPathPredictor.Runtime
             // snapshot record so an incoming other-room packet NEVER mutates active state before match acceptance (D3-H4, D3-H8).
             long snapshotBossOrderSeq = Interlocked.Increment(ref _bossOrderSeq);
             int snapshotMapIndex = room.MapIndex;
+            int snapshotDifficulty = room.Difficulty >= 0 ? room.Difficulty : -1;
             bool snapshotPveBossActive = room.PveBossActive;
+            var snapshotRoadblocks = ExtractSnapshotRoadblocks(room);
             var snapshotMonsters = new List<SnapshotMonsterExpectation>(room.Monsters != null ? room.Monsters.Count : 0);
             if (room.Monsters != null)
             {
@@ -565,15 +612,42 @@ namespace MonsterPathPredictor.Runtime
                     var m = room.Monsters[i];
                     if (m == null || m.Id <= 0) continue;
                     var hero = m.Hero;
+                    int heroId = hero != null ? hero.HeroId : 0;
+                    int cdRem = -1;
+                    bool cdKnown = false;
+                    var cdKind = MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind.NotModeled;
+                    if (hero != null && MonsterDiceModel.HasUpcomingModeledActiveSkill(heroId))
+                    {
+                        cdKind = MonsterSkillCooldownTracker.ClassifySnapshotSkillCd(heroId, hero.SkillCds, out cdRem, out cdKnown);
+                    }
+                    long lonelyPassiveUid = 0;
+                    bool hasLonelyHaste = false;
+                    int initialAddMove = 0;
+                    bool hasInitialAddMove = false;
+                    if (hero != null && heroId == MonsterDiceModel.HeroIdLonelyBoss_1048)
+                    {
+                        ExtractLonelyBuffInfo(hero, out lonelyPassiveUid, out hasLonelyHaste);
+                        hasInitialAddMove = TryExtractHeroSnapshotAddMove(hero, out initialAddMove);
+                    }
                     snapshotMonsters.Add(new SnapshotMonsterExpectation
                     {
                         UnitId = m.Id,
-                        HeroId = hero != null ? hero.HeroId : 0,
+                        HeroId = heroId,
                         MonsterType = hero != null ? (int)hero.MonsterType : 0,
+                        NodeId = hero != null ? hero.NodeId : -1,
                         Hp = hero != null ? hero.Hp : 0,
                         // D5-H10: Match live HP-evidence rule (Hp > 0 || MaxHp > 0) so a sparse snapshot with
                         // unset Hp=0/MaxHp=0 never masks an alive listed attacker as dead!
-                        HasHp = hero != null && (hero.Hp > 0 || hero.MaxHp > 0)
+                        HasHp = hero != null && (hero.Hp > 0 || hero.MaxHp > 0),
+                        ActiveSkillCdRemaining = cdRem,
+                        ActiveSkillCdKnown = cdKnown,
+                        ActiveSkillCdPayloadKind = cdKind,
+                        LonelyPassiveBuffUid = lonelyPassiveUid,
+                        HasLonelyHasteBuff = hasLonelyHaste,
+                        InitialAddMove = initialAddMove,
+                        HasInitialAddMove = hasInitialAddMove,
+                        MonsterIndex = hero != null ? hero.MonsterIndex : 0,
+                        UniqueNum = hero != null ? hero.UniqueNum : 0
                     });
                 }
             }
@@ -589,11 +663,13 @@ namespace MonsterPathPredictor.Runtime
                     matchGen,
                     snapshotRound: snapshotRound,
                     snapshotMapIndex: snapshotMapIndex,
+                    snapshotDifficulty: snapshotDifficulty,
                     snapshotBossOrderSeq: snapshotBossOrderSeq,
                     hasSnapshotPveBossActive: true,
                     snapshotPveBossActive: snapshotPveBossActive,
                     isReplaySnapshotSeek: isReplaySnapshotSeek,
-                    snapshotMonsters: snapshotMonsters);
+                    snapshotMonsters: snapshotMonsters,
+                    snapshotRoadblocks: snapshotRoadblocks);
                 if (snapshotRound >= 0)
                 {
                     if (isReplaySnapshotSeek)
@@ -706,6 +782,7 @@ namespace MonsterPathPredictor.Runtime
                     LayoutGeneration = layoutGen,
                     TimestampSec = recvSec
                 });
+                EnqueueMovePromptClearLocked(playerId, matchRoomId, matchStartTime, matchGen, layoutGen);
             }
         }
 
@@ -836,6 +913,13 @@ namespace MonsterPathPredictor.Runtime
             int nodeId = -1;
             int backId = -1;
             int[] frontIds = Array.Empty<int>();
+            long spawnLonelyPassiveUid = 0;
+            bool spawnHasLonelyHaste = false;
+            bool spawnHasObservedAddMove = false;
+            int spawnObservedAddMove = 0;
+            int spawnActiveSkillCd = 0;
+            bool spawnActiveSkillCdKnown = true;
+            var spawnSkillCdPayloadKind = MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind.NotModeled;
             try
             {
                 var h = msg.Monster.Hero;
@@ -850,6 +934,16 @@ namespace MonsterPathPredictor.Runtime
                     uniqueNum = h.UniqueNum;
                     nodeId = h.NodeId;
                     backId = h.BackNodeId;
+                    if (MonsterDiceModel.HasUpcomingModeledActiveSkill(heroId))
+                    {
+                        spawnSkillCdPayloadKind = MonsterSkillCooldownTracker.ClassifySnapshotSkillCd(
+                            heroId, h.SkillCds, out spawnActiveSkillCd, out spawnActiveSkillCdKnown);
+                    }
+                    if (heroId == MonsterDiceModel.HeroIdLonelyBoss_1048)
+                    {
+                        ExtractLonelyBuffInfo(h, out spawnLonelyPassiveUid, out spawnHasLonelyHaste);
+                        spawnHasObservedAddMove = TryExtractHeroSnapshotAddMove(h, out spawnObservedAddMove);
+                    }
                     if (h.FrontNodeIds != null && h.FrontNodeIds.Count > 0)
                     {
                         frontIds = new int[h.FrontNodeIds.Count];
@@ -886,7 +980,14 @@ namespace MonsterPathPredictor.Runtime
                     spawnFrontIds: frontIds,
                     snapshotRound: spawnRound,
                     snapshotBossOrderSeq: spawnBossOrderSeq,
-                    timestampSec: recvSec);
+                    timestampSec: recvSec,
+                    spawnLonelyPassiveBuffUid: spawnLonelyPassiveUid,
+                    spawnHasLonelyHasteBuff: spawnHasLonelyHaste,
+                    spawnHasObservedAddMove: spawnHasObservedAddMove,
+                    spawnObservedAddMove: spawnObservedAddMove,
+                    spawnActiveSkillCdRemaining: spawnActiveSkillCd,
+                    spawnActiveSkillCdKnown: spawnActiveSkillCdKnown,
+                    spawnSkillCdPayloadKind: spawnSkillCdPayloadKind);
                 long seq = ++_nextEventSeq;
                 if (seq > AtomicRead(ref _latestQueuedMovementSeq)) AtomicWrite(ref _latestQueuedMovementSeq, seq);
                 int subIdx = Interlocked.Increment(ref _nextRelocSubIndex);
@@ -995,7 +1096,18 @@ namespace MonsterPathPredictor.Runtime
         private void OnRawAction(RawActionEvent ev)
         {
             int entryEpoch = AtomicRead(ref _collectionEpoch);
-            if (!_acceptEvents || ev.Id != 5028 || ev.Data == null || ev.Data.Length == 0) return;
+            if (!_acceptEvents) return;
+            if (ev.Id == 5027 || ev.Id == 5077)
+            {
+                HandleRawActionMovePrompt(ev, entryEpoch);
+                return;
+            }
+            if (ev.Id == 5056 && ev.Data != null && ev.Data.Length > 0)
+            {
+                HandleRawActionUseEffectCard(ev, entryEpoch);
+                return;
+            }
+            if (ev.Id != 5028 || ev.Data == null || ev.Data.Length == 0) return;
             MoveS2C mv;
             try
             {
@@ -1350,7 +1462,8 @@ namespace MonsterPathPredictor.Runtime
             var ctx = AtomicRead(ref _combatCaptureContext);
             int curDiceSeq = CommittedDiceSequence;
             long curPlaceSeq = LatestPlaceSequence;
-            int causeId = attr.Cause != null ? (int)attr.Cause.Id : 0;
+            long rawCauseId = attr.Cause != null ? attr.Cause.Id : 0L;
+            int causeId = (int)rawCauseId;
             long matchRoomId;
             long matchStartTime;
             if (overrideMatchGeneration >= 0)
@@ -1434,7 +1547,8 @@ namespace MonsterPathPredictor.Runtime
                         overrideBaselineCutoffSeq,
                         overrideOrderSeq,
                         nowSec,
-                        targetBatch);
+                        targetBatch,
+                        rawCauseId);
 
                     if (hasPlace)
                     {
@@ -1505,7 +1619,8 @@ namespace MonsterPathPredictor.Runtime
                         overrideEventSeq,
                         fromDeferredEffect,
                         overrideBaselineCutoffSeq,
-                        overrideOrderSeq);
+                        overrideOrderSeq,
+                        rawCauseId);
 
                     if (hasSteal)
                     {
@@ -1752,10 +1867,12 @@ namespace MonsterPathPredictor.Runtime
             long overrideBaselineCutoffSeq,
             long overrideOrderSeq,
             double nowSec,
-            DeferredDrainBatch targetBatch)
+            DeferredDrainBatch targetBatch,
+            long attrCauseId = 0)
         {
             if (TryExtractLiveAttrEvents(eff, matchRoomId, matchStartTime, matchGen, out var rec, out bool hasSepBuff, out var buffRec))
             {
+                if (rec.HasAddMove) rec.AddMoveCauseId = attrCauseId;
                 rec.Seq = overrideEventSeq > 0 ? overrideEventSeq : overrideOrderSeq;
                 rec.OrderSeq = overrideOrderSeq > 0 ? overrideOrderSeq : rec.Seq;
                 rec.BaselineCutoffSeq = overrideBaselineCutoffSeq > 0 ? overrideBaselineCutoffSeq : rec.Seq;
@@ -1876,16 +1993,21 @@ namespace MonsterPathPredictor.Runtime
                 bucket.NotSelectHeroRef = dropped.ObservedHeroRefAtReceipt;
                 bucket.HasNotSelectHeroRef = dropped.HasObservedHeroRefAtReceipt;
             }
-            if (dropped.HasAddMove && (!bucket.HasAddMove || dOrder >= bucket.AddMoveOrderSeq))
+            if (dropped.HasAddMove)
             {
-                bucket.HasAddMove = true;
-                bucket.AddMoveSeq = dropped.Seq;
-                bucket.AddMoveOrderSeq = dOrder;
-                bucket.AddMoveFromDeferred = dropped.FromDeferredEffect;
-                bucket.CurrAddMove = dropped.CurrAddMove;
-                bucket.CurrDecMove = dropped.CurrDecMove;
-                bucket.AddMoveHeroRef = dropped.ObservedHeroRefAtReceipt;
-                bucket.HasAddMoveHeroRef = dropped.HasObservedHeroRefAtReceipt;
+                bucket.AddMoveOverflowed = true;
+                if (!bucket.HasAddMove || dOrder >= bucket.AddMoveOrderSeq)
+                {
+                    bucket.HasAddMove = true;
+                    bucket.AddMoveSeq = dropped.Seq;
+                    bucket.AddMoveOrderSeq = dOrder;
+                    bucket.AddMoveFromDeferred = dropped.FromDeferredEffect;
+                    bucket.CurrAddMove = dropped.CurrAddMove;
+                    bucket.CurrDecMove = dropped.CurrDecMove;
+                    bucket.AddMoveCauseId = dropped.AddMoveCauseId;
+                    bucket.AddMoveHeroRef = dropped.ObservedHeroRefAtReceipt;
+                    bucket.HasAddMoveHeroRef = dropped.HasObservedHeroRefAtReceipt;
+                }
             }
             if (dropped.HasBuff && (!bucket.HasBuffOverflow || dropped.Seq >= bucket.BuffOverflowSeq))
             {
@@ -1905,12 +2027,14 @@ namespace MonsterPathPredictor.Runtime
             long overrideEventSeq = 0,
             bool fromDeferredEffect = false,
             long overrideBaselineCutoffSeq = 0,
-            long overrideOrderSeq = 0)
+            long overrideOrderSeq = 0,
+            long attrCauseId = 0)
         {
             // Caller MUST already hold _eventOrderLock so attr + Disappear publish atomically!
             long targetId = eff.PlayerId;
             if (TryExtractLiveAttrEvents(eff, matchRoomId, matchStartTime, matchGen, out var rec, out bool hasSepBuff, out var buffRec))
             {
+                if (rec.HasAddMove) rec.AddMoveCauseId = attrCauseId;
                 void StampAndEnqueue(LiveAttrEvent item)
                 {
                     long applySeq = ++_nextEventSeq;
@@ -2094,14 +2218,50 @@ namespace MonsterPathPredictor.Runtime
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
             int matchGen = AtomicRead(ref _matchGeneration);
             int layoutGen = AtomicRead(ref _layoutGeneration);
+            int curRound = AtomicRead(ref _publishedTurn).AcceptedRound;
+            // R3-M3: GameEvents.SkillUsed is an unkeyed SDK pre-handler callback; NEVER stamp HasExplicitCdPayload=true
+            // from a pre-handler live probe (which could read a stale value like 4 and overwrite a wire 5056 sentinel 98!).
+            // Wire 5056 always takes precedence; absent wire 5056, post-dispatch live reads resolve it cleanly.
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
-                if (_skillQueue.Count >= MaxQueuedEvents) _skillQueue.TryDequeue(out _);
+                bool queuedRoundMatches = _latestQueuedRound >= 0 &&
+                                          _latestQueuedRoundRoomId == matchRoomId &&
+                                          _latestQueuedRoundTime == matchStartTime &&
+                                          _latestQueuedRoundGen == matchGen;
+                if (queuedRoundMatches && _latestQueuedRoundSeq > AtomicRead(ref _lastAppliedRoundEventSeq))
+                {
+                    // Honor BOTH forward RoundStart AND backward 1113 seek round updates strictly by sequence (Codex Med #2)!
+                    curRound = _latestQueuedRound;
+                }
+                long seq = ++_nextEventSeq;
+                if (_skillQueue.Count >= MaxQueuedEvents)
+                {
+                    if (_skillQueue.TryDequeue(out var droppedSk) && droppedSk != null)
+                    {
+                        RecordStreamOverflowLocked(
+                            _skillQueueOverflows,
+                            droppedSk.EventSeq > 0 ? droppedSk.EventSeq : seq,
+                            droppedSk.MatchRoomId,
+                            droppedSk.MatchStartTime,
+                            droppedSk.MatchGeneration,
+                            droppedSk.CasterPlayerId);
+                    }
+                    else
+                    {
+                        RecordStreamOverflowLocked(_skillQueueOverflows, seq, matchRoomId, matchStartTime, matchGen, playerId);
+                    }
+                }
                 _skillQueue.Enqueue(new SkillCastRecord
                 {
+                    EventSeq = seq,
+                    CapturedRound = curRound,
                     CasterPlayerId = playerId,
                     SkillId = skillId,
+                    HasExplicitCdPayload = false,
+                    AppliedCd = -1,
+                    IsSentinelCd = false,
+                    FromRawProtocol = false,
                     MatchRoomId = matchRoomId,
                     MatchStartTime = matchStartTime,
                     MatchGeneration = matchGen,

@@ -57,11 +57,15 @@ namespace MonsterPathPredictor.ReplayCertifier
             public int SpawnHp;
             public int SpawnMaxHp;
             public int[] SpawnFrontNodeIds = Array.Empty<int>();
+            public int SpawnActiveSkillCdRemaining;
+            public MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind SpawnSkillCdPayloadKind;
             public int NodeId;
+            public int BornNodeId = -1;
             public int BackNodeId;
             public int[] FrontNodeIds = Array.Empty<int>();
             public int Hp;
             public int MaxHp;
+            public int ExtraAddMove;
             public int Gold;
             public int CrimeNum;
             public int CrimeBuffProgress;
@@ -156,6 +160,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             var spawnedAtTile = new Dictionary<long, int>();
             var pendingMoveEffects = new Dictionary<long, PendingMoveEffectBundle>();
             var battleRegistry = new CombatBattleRegistry();
+            var auditor = new ReplayMechanicAuditor(replayId, summary);
+            IReadOnlyDictionary<int, int> curLandTypes = null;
             long curTurnActor = 0;
             bool unknownLayout = false;
             bool parseError = false;
@@ -226,7 +232,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 mapIndex = newIdx;
                 board = nb;
+                catalog.TryGetLandTypes(mapId, mapIndex, out curLandTypes);
                 curLayoutGen++;
+                auditor.OnLayoutChanged();
                 turnStartLandId = -1;
                 startedOnFork = false;
                 pendingMoveEffects.Clear();
@@ -249,7 +257,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 return true;
             }
 
-            void SyncRoom(dynamic room, bool preservePendingEffects = false, bool preserveDisplacementHops = false)
+            void SyncRoom(dynamic room, bool preservePendingEffects = false, bool preserveDisplacementHops = false, bool isInitial1003 = false)
             {
                 int snapMapId = (int)room.MapId;
                 if (mapId != 0 && snapMapId != 0 && snapMapId != mapId)
@@ -266,6 +274,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         bool hadBoard = board != null;
                         mapIndex = newIdx;
                         board = nb;
+                        catalog.TryGetLandTypes(mapId, mapIndex, out curLandTypes);
                         if (hadBoard) curLayoutGen++;
                     }
                     else { unknownLayout = true; return; }
@@ -280,6 +289,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 bool preserveSameLayoutHops = preserveDisplacementHops && !layoutChanged;
                 if (!preserveSameLayoutEffects) pendingMoveEffects.Clear();
                 var prevPlayerMeta = new Dictionary<long, (int HeroId, int Incarnation, List<(int From, int To)> Hops, int PreBack, int PreLanding)>();
+                var prevValidatedBornByPlayer = new Dictionary<long, int>();
                 var prevMonsterMeta = new Dictionary<long, (int HeroId, int Incarnation, bool WardenRevealed, BossTargetLockState BossLock, List<(int From, int To)> Hops, SkillMoveKind Kind, int Land, int PushDir, int PushFrom, long SpawnHash, int SpawnNodeId, int SpawnBackNodeId, int SpawnHp, int SpawnMaxHp, int[] SpawnFrontNodeIds, int MonsterIndex, int UniqueNum)>();
                 foreach (var kv in players)
                 {
@@ -289,6 +299,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                     int preBack = !layoutChanged ? kv.Value.PreTeleportBackNodeId : -1;
                     int preLand = !layoutChanged ? kv.Value.PreTeleportLandingNodeId : -1;
                     prevPlayerMeta[kv.Key] = (kv.Value.HeroId, kv.Value.Incarnation, hops, preBack, preLand);
+                    if (!layoutChanged && kv.Value.BornNodeId >= 0)
+                        prevValidatedBornByPlayer[kv.Key] = kv.Value.BornNodeId;
                 }
                 foreach (var kv in monsters)
                 {
@@ -333,6 +345,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             players[u.Id] = u;
                         }
                     }
+                ValidatePlayerBornNodeIds(players, board, curLandTypes, isInitial1003, prevValidatedBornByPlayer);
                 if (room.Monsters != null)
                     foreach (dynamic m in (IEnumerable)room.Monsters)
                     {
@@ -342,7 +355,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                         if (m.Hero != null)
                         {
                             int heroId = (int)m.Hero.HeroId;
-                            bool sameInc = prevMonsterMeta.TryGetValue(mid, out var mm) && mm.HeroId == heroId;
+                            int incMonsterIndex = 0, incUniqueNum = 0;
+                            try { incMonsterIndex = (int)m.Hero.MonsterIndex; } catch { }
+                            try { incUniqueNum = (int)m.Hero.UniqueNum; } catch { }
+                            // R3-M11: Compare incoming UniqueNum and MonsterIndex BEFORE setting sameInc so a new
+                            // incarnation of the SAME HeroId opens a new Incarnation and resets ongoing turn state!
+                            bool sameInc = prevMonsterMeta.TryGetValue(mid, out var mm) &&
+                                           mm.HeroId == heroId &&
+                                           (mm.UniqueNum <= 0 || incUniqueNum <= 0 || mm.UniqueNum == incUniqueNum) &&
+                                           (mm.MonsterIndex <= 0 || incMonsterIndex <= 0 || mm.MonsterIndex == incMonsterIndex);
                             int inc = sameInc ? mm.Incarnation : nextIncarnation++;
                             UnitSim u = BuildUnit(m, true, curLayoutGen, inc);
                             ValidateUnitPlacement(u, "SyncRoom.Monster");
@@ -353,16 +374,23 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 // strictly across the SAME incarnation (matching HeroId).
                                 if (mm.WardenRevealed) u.WardenRevealed = true;
                                 u.BossLock = mm.BossLock;
+                                // R4-M9: Retain newly learned non-default identity fields (e.g. 0->77) instead of overwriting
+                                // them with stale zero values, and refresh SpawnPayloadHash when identity was learned!
+                                if (u.MonsterIndex <= 0 && mm.MonsterIndex > 0) u.MonsterIndex = mm.MonsterIndex;
+                                if (u.UniqueNum <= 0 && mm.UniqueNum > 0) u.UniqueNum = mm.UniqueNum;
                                 if (mm.SpawnHash != 0)
                                 {
-                                    u.SpawnPayloadHash = mm.SpawnHash;
+                                    u.SpawnPayloadHash = (u.MonsterIndex == mm.MonsterIndex && u.UniqueNum == mm.UniqueNum)
+                                        ? mm.SpawnHash
+                                        : ReplayBoundaryRules.ComputeSpawnPayloadHash(
+                                            u.HeroId, mm.SpawnNodeId, mm.SpawnBackNodeId, mm.SpawnHp,
+                                            mm.SpawnHp > 0 || mm.SpawnMaxHp > 0, mm.SpawnMaxHp,
+                                            u.MonsterIndex, u.UniqueNum, mm.SpawnFrontNodeIds ?? Array.Empty<int>());
                                     u.SpawnNodeId = mm.SpawnNodeId;
                                     u.SpawnBackNodeId = mm.SpawnBackNodeId;
                                     u.SpawnHp = mm.SpawnHp;
                                     u.SpawnMaxHp = mm.SpawnMaxHp;
                                     u.SpawnFrontNodeIds = mm.SpawnFrontNodeIds ?? Array.Empty<int>();
-                                    u.MonsterIndex = mm.MonsterIndex;
-                                    u.UniqueNum = mm.UniqueNum;
                                 }
                                 if (mm.Hops.Count > 0 && u.NodeId == mm.Hops[^1].To)
                                 {
@@ -398,6 +426,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     // State-carrying protocol frames must never have empty payload
                     if (isStateFrame) decodeFailed = true;
+                    else if (lifecycle == StreamLifecycleState.Running && (cmd == 5056 || cmd == 1013 || cmd == 5078))
+                        auditor.OnAuditFrameDecodeFailure(cmd);
                     continue;
                 }
 
@@ -435,12 +465,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                         return summary;
                     }
                     if (!catalog.TryGetGraph(mapId, mapIndex, out board)) { unknownLayout = true; break; }
+                    catalog.TryGetLandTypes(mapId, mapIndex, out curLandTypes);
 
                     mapStat = new MapStats();
                     summary.ByMap[mapId] = mapStat;
-                    SyncRoom(running.Room);
+                    SyncRoom(running.Room, isInitial1003: true);
                     if (unknownLayout) break;
                     curRound = (int)running.Room.Round;
+                    auditor.OnRoomSnapshot(running.Room, mapId, curRound, isInitial1003: true, monsters: monsters);
                     lifecycle = StreamLifecycleState.Running;
                     continue;
                 }
@@ -501,6 +533,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         try { finTime = (long)fin.FinishTime; } catch { }
                         summary.LegacyMatchIdentity = TryBuildLegacyMatchIdentity(mapId, finRoomId, roomStartTime, finTime);
                     }
+                    auditor.FlushOnReplayEnd();
                     lifecycle = StreamLifecycleState.Finished;
                 }
                 else if (cmd == 1015 || cmd == 1117)
@@ -515,6 +548,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (ReplayBoundaryRules.ShouldAcceptExplicitRoundAdvance(curRound, nextRound))
                     {
                         curRound = nextRound;
+                        auditor.OnRoundChanged(curRound);
                         curTurnActorValid = false;
                         actorAwaitingFirstDice = false;
                         ClearTileScopedTurnFlags();
@@ -555,6 +589,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             turnStartLandId = -1;
                             startedOnFork = false;
                         }
+                        auditor.OnActionStart(actActor, board, players, monsters, curLayoutGen);
                     }
                 }
                 else if (cmd == 1113)
@@ -569,6 +604,21 @@ namespace MonsterPathPredictor.ReplayCertifier
                                         (snapRound != curRound);
                     int prevActorTile = tentativeSameTurn ? GetActorTile(curTurnActor) : -1;
                     int prevMapIndex = mapIndex;
+                    int prevActorHeroId = 0;
+                    int prevActorIncarnation = 0;
+                    if (curTurnActor != 0)
+                    {
+                        if (monsters.TryGetValue(curTurnActor, out var prevMon))
+                        {
+                            prevActorHeroId = prevMon.HeroId;
+                            prevActorIncarnation = prevMon.Incarnation;
+                        }
+                        else if (players.TryGetValue(curTurnActor, out var prevPl))
+                        {
+                            prevActorHeroId = prevPl.HeroId;
+                            prevActorIncarnation = prevPl.Incarnation;
+                        }
+                    }
                     SyncRoom(snap.Room, preservePendingEffects: tentativeSameTurn, preserveDisplacementHops: !isTurnSwitch);
                     if (unknownLayout || decodeFailed) break;
                     if (snapActor != 0 && !registeredRoomIds.Contains(snapActor))
@@ -595,7 +645,39 @@ namespace MonsterPathPredictor.ReplayCertifier
                         effectiveSnapActor = 0;
                         nextActorValid = false;
                     }
-                    bool sameOngoingTurn = tentativeSameTurn && nextActorValid && effectiveSnapActor == curTurnActor;
+                    // R2-M13: Include actor HeroId and Incarnation in sameOngoingTurn so replacing Crane 22 with
+                    // Swallow 22 on the same round/layout closes the old opportunity and reseeds the replacement!
+                    int nextActorHeroId = 0;
+                    int nextActorIncarnation = 0;
+                    if (effectiveSnapActor != 0)
+                    {
+                        if (monsters.TryGetValue(effectiveSnapActor, out var nextMon))
+                        {
+                            nextActorHeroId = nextMon.HeroId;
+                            nextActorIncarnation = nextMon.Incarnation;
+                        }
+                        else if (players.TryGetValue(effectiveSnapActor, out var nextPl))
+                        {
+                            nextActorHeroId = nextPl.HeroId;
+                            nextActorIncarnation = nextPl.Incarnation;
+                        }
+                    }
+                    bool sameActorIdentity = (prevActorHeroId == 0 && nextActorHeroId == 0) ||
+                                             (prevActorHeroId == nextActorHeroId && prevActorIncarnation == nextActorIncarnation);
+                    bool sameOngoingTurn = tentativeSameTurn && nextActorValid && effectiveSnapActor == curTurnActor && sameActorIdentity;
+                    auditor.OnRoomSnapshot(
+                        snap.Room,
+                        mapId,
+                        snapRound,
+                        isInitial1003: false,
+                        layoutChanged: mapIndex != prevMapIndex,
+                        sameOngoingTurn: sameOngoingTurn,
+                        effectiveActorId: effectiveSnapActor,
+                        monsters: monsters,
+                        board: board,
+                        players: players,
+                        curLayoutGen: curLayoutGen,
+                        replacedSameActorId: !sameOngoingTurn && effectiveSnapActor != 0 && effectiveSnapActor == curTurnActor);
                     curRound = snapRound;
                     curTurnActor = effectiveSnapActor;
                     curTurnActorValid = nextActorValid;
@@ -709,6 +791,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         candidate.BossLock.SeedFromFreshSnapshot(candidate.BossTargetId, ++snapshotGen, turnSeq, ++eventOrderSeq);
                         candidate.BossTargetId = candidate.BossLock.ActiveBossTargetId;
                         monsters[candidate.Id] = candidate;
+                        auditor.OnMonsterSpawn(candidate, false, (object)mr.Monster.Hero);
                         registeredRoomIds.Add(candidate.Id);
                         seenMonsters.Add(candidate.Id);
                         spawnedAtTile[candidate.Id] = candidate.NodeId;
@@ -803,7 +886,11 @@ namespace MonsterPathPredictor.ReplayCertifier
                             turnStartLandId = -1;
                             startedOnFork = false;
                         }
+                        // R4-H12: Forward dice-only turn openings (5022 without preceding 1026) to the auditor
+                        // so subsequent OnMove & OnBattle checks (e.g. non-attacking 1016!) own the new turn!
+                        auditor.OnDiceOnlyTurnStart(actorId, board, players, monsters, curLayoutGen);
                     }
+                    auditor.OnThrowDice(actorId, monsters);
                 }
                 else if (cmd == 1040)
                 {
@@ -819,6 +906,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             if (mic != null && !TrySwitchMapLayout((int)mic.MapId, (int)mic.NewIndex)) break;
                         }
                     }
+                    auditor.OnAttrEffectsBeforeApply(attr, board, players, monsters, curLayoutGen);
                     bool stole = ApplyAttr(attr, board, players, monsters, false, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool curActorLeftTile);
                     if (curActorLeftTile) ClearTileScopedTurnFlags();
                     if (stole)
@@ -973,6 +1061,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         if (ReplayBoundaryRules.HasValidCombatParticipant(atk, def) &&
                             battleRegistry.TryRegisterFirstReceipt(battleId))
                         {
+                            auditor.OnBattle(atk, def, players, monsters);
                             if (curTurnActorValid && (atk == curTurnActor || def == curTurnActor))
                             {
                                 if (atk == curTurnActor) launchedFightTurn = true;
@@ -1005,11 +1094,21 @@ namespace MonsterPathPredictor.ReplayCertifier
                     long pid = (long)die.PlayerId;
                     if (players.TryGetValue(pid, out var dp)) dp.Hp = 0;
                     if (monsters.TryGetValue(pid, out var dm)) dm.Hp = 0;
+                    auditor.OnUnitDied(pid);
                 }
                 else if (cmd == 5028)
                 {
                     dynamic mv = decoder.TryDecode("party.protocol.MoveS2C", bytes, fOff, fLen);
                     if (mv == null) { decodeFailed = true; continue; }
+                    try
+                    {
+                        long mvPid = (long)mv.PlayerId;
+                        int[] mvNodes = ToIntArray((IEnumerable)mv.NodeIds);
+                        bool mvEnd = false;
+                        try { mvEnd = (bool)mv.End; } catch { }
+                        auditor.OnMove(mvPid, mvNodes, mvEnd, players, monsters, curLayoutGen);
+                    }
+                    catch { }
                     if (!HandleMove(mv, replayId, mapId, curRound, fi, board, curLayoutGen, players, monsters, spawnedAtTile, pendingMoveEffects,
                             curTurnActor, curTurnActorValid, turnSeq, ref eventOrderSeq, curTurnForceDir, ref playerSteppedThisTurn,
                             startedOnFork, turnStartLandId, ref stepped, ref foughtOnTile, launchedFightTurn, ref thiefStoleOnTile, thiefStoleTurn,
@@ -1021,6 +1120,25 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (!foughtOnTile) { foughtTile = -1; foughtLayoutIdx = -1; }
                     if (!thiefStoleOnTile) { thiefStoleTile = -1; thiefStoleLayoutIdx = -1; }
                     SyncTileScopedTurnFlags();
+                }
+                else if (cmd == 5056)
+                {
+                    // Non-state audit frame (IsStateFrame intentionally unchanged per Codex #8; R1-M16 tracks decode integrity).
+                    dynamic uec = decoder.TryDecode("party.protocol.UseEffectCardS2C", bytes, fOff, fLen);
+                    if (uec != null) auditor.OnUseEffectCardS2C(uec, monsters);
+                    else auditor.OnAuditFrameDecodeFailure(cmd);
+                }
+                else if (cmd == 1013)
+                {
+                    dynamic lb = decoder.TryDecode("party.protocol.LandBuffsS2C", bytes, fOff, fLen);
+                    if (lb != null) auditor.OnLandBuffsS2C(lb);
+                    else auditor.OnAuditFrameDecodeFailure(cmd);
+                }
+                else if (cmd == 5078)
+                {
+                    dynamic sc = decoder.TryDecode("party.protocol.StopOrContinueS2C", bytes, fOff, fLen);
+                    if (sc != null) auditor.OnStopOrContinueS2C(sc, players, curLandTypes, curLayoutGen);
+                    else auditor.OnAuditFrameDecodeFailure(cmd);
                 }
             }
 
@@ -1089,8 +1207,24 @@ namespace MonsterPathPredictor.ReplayCertifier
                 };
             }
 
+            auditor.FlushOnReplayEnd();
             summary.ReplaysVerified = 1;
-            if (mapStat != null) mapStat.Replays = 1;
+            if (mapStat != null)
+            {
+                mapStat.Replays = 1;
+                if (auditor.Difficulty >= 0)
+                {
+                    var diffCopy = new MapStats();
+                    diffCopy.MergeFrom(mapStat);
+                    summary.ByMapDifficulty[$"{mapId}:{auditor.Difficulty}"] = diffCopy;
+                    if (auditor.MapDifficultyId >= 0)
+                    {
+                        var varCopy = new MapStats();
+                        varCopy.MergeFrom(mapStat);
+                        summary.ByMapVariantDifficulty[$"{mapId}:{auditor.MapDifficultyId}:{auditor.Difficulty}"] = varCopy;
+                    }
+                }
+            }
             return summary;
         }
     }

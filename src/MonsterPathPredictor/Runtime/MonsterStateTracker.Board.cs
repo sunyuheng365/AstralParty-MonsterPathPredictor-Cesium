@@ -183,6 +183,7 @@ namespace MonsterPathPredictor.Runtime
                 _lastValidatedBoard = completeBoard;
                 if (placeSeq > _validatedPlaceSeq) _validatedPlaceSeq = placeSeq;
             }
+            ConfirmPendingSnapshotRoadblocksForBoard(curLayoutGen);
 
             foreach (var list in _pendingPlaceByMonster.Values)
             {
@@ -316,6 +317,7 @@ namespace MonsterPathPredictor.Runtime
             _turnStartLayoutInvalidated = true;
             _recentSkills.Clear();
             _recentExactDisplacements.Clear();
+            OnV12BoardTopologyChanged(newLayoutGen);
 
             // Snapshot pre-layout hero protocol tiles and drop old-layout pending relocations & walk timers so
             // overlapping tile IDs or old walk timestamps can NEVER validate or classify the replacement board!
@@ -376,6 +378,9 @@ namespace MonsterPathPredictor.Runtime
             foreach (var hc in _confirmedHeroFields.Values)
             {
                 hc.LandId = -1;
+                // R3-M6: Invalidate cached Born tile ownership across board layout transitions!
+                hc.BornLandId = -1;
+                hc.HasBornLandId = false;
             }
             _pendingPursuitByMonster.Clear();
             _latestLogicalLandByUnit.Clear();

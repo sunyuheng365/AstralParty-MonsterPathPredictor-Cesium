@@ -340,7 +340,51 @@ namespace MonsterPathPredictor.ReplayCertifier
             {
                 try { u.BossTargetId = (long)h.BossTargetId; } catch { }
                 try { u.IsLaunchFight = (bool)h.IsLaunchFight; } catch { }
+                if (MonsterDiceModel.HasUpcomingModeledActiveSkill(initHeroId))
+                {
+                    Dictionary<int, int> cdDict = null;
+                    try
+                    {
+                        if (h.SkillCds != null)
+                        {
+                            foreach (dynamic kv in (IEnumerable)h.SkillCds)
+                            {
+                                cdDict ??= new Dictionary<int, int>();
+                                cdDict[Convert.ToInt32(kv.Key)] = Convert.ToInt32(kv.Value);
+                            }
+                        }
+                    }
+                    catch { }
+                    u.SpawnSkillCdPayloadKind = MonsterSkillCooldownTracker.ClassifySnapshotSkillCd(
+                        initHeroId, cdDict, out int cdRem, out _);
+                    u.SpawnActiveSkillCdRemaining = cdRem;
+                }
             }
+            else
+            {
+                u.BornNodeId = -1;
+                try { int b = (int)h.BeBornNodeId; if (b >= 0) u.BornNodeId = b; } catch { }
+            }
+            try
+            {
+                int sumAdd = 0;
+                bool hasAa = false;
+                if (h.AdditionAttrs != null)
+                {
+                    foreach (dynamic kv in (IEnumerable)h.AdditionAttrs)
+                    {
+                        if (kv?.Value != null)
+                        {
+                            // CurrAddMove is the sum of positive AdditionAttrs.MovePoint entries (negative entries belong to CurrMinusMove).
+                            int mp = (int)kv.Value.MovePoint;
+                            if (mp > 0) sumAdd += mp;
+                            hasAa = true;
+                        }
+                    }
+                }
+                u.ExtraAddMove = hasAa ? sumAdd : (int)h.AppendMovePoint1;
+            }
+            catch { }
             if (h.Buffs != null)
             {
                 var initBuffs = new List<LiveBuffEntry>();
@@ -384,6 +428,137 @@ namespace MonsterPathPredictor.ReplayCertifier
             for (int i = 0; i < al; i++)
             {
                 if (prev.SpawnFrontNodeIds[i] != incoming.SpawnFrontNodeIds[i]) return false;
+            }
+            // R5-M5: Share the live tracker's cooldown-aware default-identity retransmission rule!
+            if (prev.UniqueNum == 0 && incoming.UniqueNum == 0 &&
+                prev.MonsterIndex == 0 && incoming.MonsterIndex == 0 &&
+                !MonsterSkillCooldownTracker.AreRetransmittedSkillCdPayloadsCompatible(
+                    prev.SpawnSkillCdPayloadKind, prev.SpawnActiveSkillCdRemaining,
+                    incoming.SpawnSkillCdPayloadKind, incoming.SpawnActiveSkillCdRemaining))
+            {
+                return false;
+            }
+            return true;
+        }
+
+        private static void ValidatePlayerBornNodeIds(
+            Dictionary<long, UnitSim> players,
+            BoardGraph board,
+            IReadOnlyDictionary<int, int> landTypes,
+            bool isInitial1003 = false,
+            Dictionary<long, int> prevValidatedBornByPlayer = null)
+        {
+            if (players == null || players.Count == 0) return;
+            bool hasLandTypes = landTypes != null && landTypes.Count > 0;
+            int totalBoardBornTiles = 0;
+            if (hasLandTypes)
+            {
+                foreach (var kv in landTypes)
+                    if (kv.Value == BoardCatalog.LandTypeBorn) totalBoardBornTiles++;
+            }
+            var claimCounts = new Dictionary<int, int>();
+            int zeroClaims = 0;
+            foreach (var p in players.Values)
+            {
+                if (p == null) continue;
+                int b = p.BornNodeId;
+                if (b < 0 || board == null || !board.Contains(b))
+                {
+                    p.BornNodeId = -1;
+                    continue;
+                }
+                if (hasLandTypes)
+                {
+                    if (!landTypes.TryGetValue(b, out int lt) || lt != BoardCatalog.LandTypeBorn)
+                    {
+                        p.BornNodeId = -1;
+                        continue;
+                    }
+                }
+                claimCounts[b] = claimCounts.TryGetValue(b, out int cnt) ? cnt + 1 : 1;
+                if (b == 0) zeroClaims++;
+            }
+
+            bool allBoardBornsDistinctlyCovered = hasLandTypes && totalBoardBornTiles > 0 && claimCounts.Count == totalBoardBornTiles;
+            foreach (var p in players.Values)
+            {
+                if (p == null || p.BornNodeId < 0) continue;
+                int b = p.BornNodeId;
+                if (claimCounts.TryGetValue(b, out int cnt) && cnt > 1)
+                {
+                    // Multiple players claiming the same spawn tile (including unset protobuf default 0) is ambiguous.
+                    p.BornNodeId = -1;
+                    continue;
+                }
+                if (b == 0)
+                {
+                    bool corroboratedByInitialPos = isInitial1003 && p.NodeId == 0;
+                    bool corroboratedByPrior = prevValidatedBornByPlayer != null &&
+                        prevValidatedBornByPlayer.TryGetValue(p.Id, out int prevBorn) && prevBorn == 0;
+                    if (hasLandTypes)
+                    {
+                        // R2-M9: With multiple Born tiles on the board, proto default 0 requires ownership corroboration
+                        // (sole Born tile, initial 1003 position == 0, prior verified ownership, or full distinct Born coverage).
+                        if (totalBoardBornTiles > 1 && !corroboratedByInitialPos && !corroboratedByPrior && !allBoardBornsDistinctlyCovered)
+                            p.BornNodeId = -1;
+                    }
+                    else
+                    {
+                        // Without land_type metadata, BeBornNodeId == 0 requires corroboration (initial pos == 0,
+                        // prior verified ownership, or a 4-player room where all other players have distinct positive spawns).
+                        bool fourPlayerDistinct = players.Count >= 4 && zeroClaims == 1 && claimCounts.Count == players.Count;
+                        if (!corroboratedByInitialPos && !corroboratedByPrior && !fourPlayerDistinct)
+                            p.BornNodeId = -1;
+                    }
+                }
+            }
+        }
+
+        private static bool TryComputeNextHpFromEffect(
+            int currentHp,
+            int currentMaxHp,
+            object hpObjRaw,
+            out int nextHp,
+            out int nextMaxHp,
+            out bool isDamageReceipt)
+        {
+            dynamic hpObj = hpObjRaw;
+            nextHp = currentHp;
+            nextMaxHp = currentMaxHp;
+            isDamageReceipt = false;
+            if (hpObj == null) return false;
+
+            bool hasRealFields = HasRealHpSchema((object)hpObj);
+            int realHp = 0, realChangeHp = 0;
+            if (hasRealFields)
+            {
+                try
+                {
+                    realHp = (int)hpObj.RealHp;
+                    realChangeHp = (int)hpObj.RealChangeHp;
+                }
+                catch { hasRealFields = false; }
+            }
+            int maxHp = 0, currHp = 0, oriHp = 0, changeHp = 0;
+            try { maxHp = (int)hpObj.MaxHp; } catch { }
+            try { currHp = (int)hpObj.CurrHp; } catch { }
+            try { oriHp = (int)hpObj.OriHp; } catch { }
+            try { changeHp = (int)hpObj.ChangeHp; } catch { }
+
+            if (maxHp > 0) nextMaxHp = maxHp;
+            else if (nextMaxHp <= 0 && currentHp > 0) nextMaxHp = Math.Max(currentHp, Math.Max(realHp, currHp));
+            int effectiveReportedMax = maxHp > 0 ? maxHp : nextMaxHp;
+            if (hasRealFields)
+            {
+                nextHp = LiveHpFormula.Apply(currentHp, nextMaxHp, realHp, realChangeHp, effectiveReportedMax);
+                // Any non-healing eff.Hp payload from a damage cause (including 0-damage shield/Hospital absorption)
+                // is an authentic damage receipt (verified on 1789998148868925 R7 F2047).
+                isDamageReceipt = changeHp <= 0 && realChangeHp <= 0;
+            }
+            else if (maxHp > 0 || oriHp > 0 || changeHp != 0 || currHp > 0)
+            {
+                nextHp = Math.Max(0, currHp);
+                isDamageReceipt = changeHp <= 0 && (changeHp < 0 || nextHp < currentHp);
             }
             return true;
         }
@@ -482,32 +657,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     if (hpTarget != null)
                     {
-                        bool hasRealFields = HasRealHpSchema((object)eff.Hp);
-                        int realHp = 0, realChangeHp = 0;
-                        if (hasRealFields)
-                        {
-                            try
-                            {
-                                realHp = (int)eff.Hp.RealHp;
-                                realChangeHp = (int)eff.Hp.RealChangeHp;
-                            }
-                            catch { hasRealFields = false; }
-                        }
-                        int maxHp = 0, currHp = 0, oriHp = 0, changeHp = 0;
-                        try { maxHp = (int)eff.Hp.MaxHp; } catch { }
-                        try { currHp = (int)eff.Hp.CurrHp; } catch { }
-                        try { oriHp = (int)eff.Hp.OriHp; } catch { }
-                        try { changeHp = (int)eff.Hp.ChangeHp; } catch { }
-
-                        if (maxHp > 0) hpTarget.MaxHp = maxHp;
-                        if (hasRealFields)
-                        {
-                            hpTarget.Hp = LiveHpFormula.Apply(hpTarget.Hp, hpTarget.MaxHp, realHp, realChangeHp, maxHp);
-                        }
-                        else if (maxHp > 0 || oriHp > 0 || changeHp != 0 || currHp > 0)
-                        {
-                            hpTarget.Hp = Math.Max(0, currHp);
-                        }
+                        TryComputeNextHpFromEffect(hpTarget.Hp, hpTarget.MaxHp, (object)eff.Hp, out int computedHp, out int computedMaxHp, out _);
+                        hpTarget.MaxHp = computedMaxHp;
+                        hpTarget.Hp = computedHp;
                     }
                 }
                 if (target != null && eff.Gold != null)
@@ -518,6 +670,19 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 if (target != null && eff.CrimeNum != null) target.CrimeNum = Math.Max(0, (int)eff.CrimeNum.CurrNum);
                 if (target != null && eff.NotSelect != null) target.NotSelect = (bool)eff.NotSelect.NotSelect;
+                try
+                {
+                    if (eff.AddMove != null)
+                    {
+                        long amPid = pid;
+                        try { long nested = (long)eff.AddMove.PlayerId; if (nested > 0) amPid = nested; } catch { }
+                        if (players.TryGetValue(amPid, out var amTarget) || monsters.TryGetValue(amPid, out amTarget))
+                        {
+                            amTarget.ExtraAddMove = (int)eff.AddMove.CurrAddMove;
+                        }
+                    }
+                }
+                catch { }
                 if (eff.Disappear != null)
                 {
                     long disPid = pid;

@@ -100,6 +100,109 @@ namespace MonsterPathPredictor.ReplayCertifier
         }
     }
 
+    public sealed class MechanicAuditCounter
+    {
+        public string Key { get; set; }
+        public string Name { get; set; }
+        public long Opportunities { get; set; }
+        public long Observations { get; set; }
+        public long Matches { get; set; }
+        public long Mismatches { get; set; }
+        public long Unresolved { get; set; }
+        public Dictionary<string, long> SubMatches { get; set; } = new(StringComparer.Ordinal);
+        public List<string> Samples { get; set; } = new();
+
+        public void RecordMatch(string subKey = null)
+        {
+            Opportunities++;
+            Observations++;
+            Matches++;
+            if (!string.IsNullOrEmpty(subKey))
+            {
+                SubMatches.TryGetValue(subKey, out long cur);
+                SubMatches[subKey] = cur + 1;
+            }
+        }
+
+        public void RecordMismatch(string sample, int maxSamples = 25)
+        {
+            Opportunities++;
+            Observations++;
+            Mismatches++;
+            if (!string.IsNullOrEmpty(sample) && Samples.Count < maxSamples)
+                Samples.Add(sample);
+        }
+
+        public void RecordUnresolved()
+        {
+            Opportunities++;
+            Unresolved++;
+        }
+
+        public void MergeFrom(MechanicAuditCounter o, int maxSamples = 25)
+        {
+            if (o == null) return;
+            Opportunities += o.Opportunities;
+            Observations += o.Observations;
+            Matches += o.Matches;
+            Mismatches += o.Mismatches;
+            Unresolved += o.Unresolved;
+            if (o.SubMatches != null)
+            {
+                foreach (var kv in o.SubMatches)
+                {
+                    SubMatches.TryGetValue(kv.Key, out long cur);
+                    SubMatches[kv.Key] = cur + kv.Value;
+                }
+            }
+            if (o.Samples != null)
+            {
+                foreach (var s in o.Samples)
+                {
+                    if (Samples.Count >= maxSamples) break;
+                    Samples.Add(s);
+                }
+            }
+        }
+    }
+
+    public sealed class MechanicAuditSummary
+    {
+        public Dictionary<string, MechanicAuditCounter> Mechanics { get; set; } = new(StringComparer.Ordinal)
+        {
+            ["swallow1043"] = new MechanicAuditCounter { Key = "swallow1043", Name = "迎宾燕「疾驰」(难度/冷却/4格/非自身)" },
+            ["crane1045"] = new MechanicAuditCounter { Key = "crane1045", Name = "铜盏仙鹤「仙力反噬」(难度/冷却/3格/出生点)" },
+            ["lonely1048"] = new MechanicAuditCounter { Key = "lonely1048", Name = "姬梦枫（鸳鸯意识）「孤寂」(4格外+2)" },
+            ["phoenix1053"] = new MechanicAuditCounter { Key = "phoenix1053", Name = "失控凤凰「浴火」(自损跨半血+2)" },
+            ["nonAttackingMonsters"] = new MechanicAuditCounter { Key = "nonAttackingMonsters", Name = "非主动攻击怪物零寻路战斗" },
+            ["specialStopsHero"] = new MechanicAuditCounter { Key = "specialStopsHero", Name = "特殊停留点(路障强停/本位出生点/飘浮穿透)" }
+        };
+
+        public long TotalMismatches
+        {
+            get
+            {
+                long total = 0;
+                foreach (var c in Mechanics.Values) total += c.Mismatches;
+                return total;
+            }
+        }
+
+        public void MergeFrom(MechanicAuditSummary o)
+        {
+            if (o?.Mechanics == null) return;
+            foreach (var kv in o.Mechanics)
+            {
+                if (!Mechanics.TryGetValue(kv.Key, out var cur))
+                {
+                    cur = new MechanicAuditCounter { Key = kv.Key, Name = kv.Value.Name };
+                    Mechanics[kv.Key] = cur;
+                }
+                cur.MergeFrom(kv.Value);
+            }
+        }
+    }
+
     public sealed class CertificationSummary
     {
         public int ReplaysAttempted;
@@ -154,8 +257,11 @@ namespace MonsterPathPredictor.ReplayCertifier
             ["ThiefFork"] = new BucketStats { Key = "ThiefFork", Name = "小偷岔路含偷窃 (ThiefFork)" }
         };
         public Dictionary<int, MapStats> ByMap = new();
+        public Dictionary<string, MapStats> ByMapDifficulty = new(StringComparer.Ordinal);
+        public Dictionary<string, MapStats> ByMapVariantDifficulty = new(StringComparer.Ordinal);
         public Dictionary<string, ProbBin> ProbBins = new();
         public FrontAuditStats FrontAudit = new();
+        public MechanicAuditSummary MechanicAudit = new();
 
         public void MergeFrom(CertificationSummary other)
         {
@@ -184,11 +290,22 @@ namespace MonsterPathPredictor.ReplayCertifier
                 UnresolvedActorForkSamples.Add(sample);
             }
             FrontAudit.MergeFrom(other.FrontAudit);
+            MechanicAudit.MergeFrom(other.MechanicAudit);
 
             foreach (var kv in other.Buckets) Buckets[kv.Key].MergeFrom(kv.Value);
             foreach (var kv in other.ByMap)
             {
                 if (!ByMap.TryGetValue(kv.Key, out var ms)) ByMap[kv.Key] = ms = new MapStats();
+                ms.MergeFrom(kv.Value);
+            }
+            foreach (var kv in other.ByMapDifficulty)
+            {
+                if (!ByMapDifficulty.TryGetValue(kv.Key, out var ms)) ByMapDifficulty[kv.Key] = ms = new MapStats();
+                ms.MergeFrom(kv.Value);
+            }
+            foreach (var kv in other.ByMapVariantDifficulty)
+            {
+                if (!ByMapVariantDifficulty.TryGetValue(kv.Key, out var ms)) ByMapVariantDifficulty[kv.Key] = ms = new MapStats();
                 ms.MergeFrom(kv.Value);
             }
             foreach (var kv in other.ProbBins)

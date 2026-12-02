@@ -1136,7 +1136,8 @@ namespace MonsterPathPredictor.Runtime
                 }
                 else
                 {
-                    allLegendLines.Add("[" + item.Tag + "] 落点 #" + s.CandidateLandId);
+                    string kindLabel = LandingThreatPredictor.FormatCandidateKindTag(s.CandidateKind);
+                    allLegendLines.Add("[" + item.Tag + "] " + (string.IsNullOrEmpty(kindLabel) ? "候选落点" : kindLabel));
                     var split = detail.Split('\n');
                     for (int si = 0; si < split.Length; si++) allLegendLines.Add(split[si]);
                 }
@@ -1198,7 +1199,8 @@ namespace MonsterPathPredictor.Runtime
                 }
                 else
                 {
-                    wrappedLines.Add("[" + item.Tag + "] 落点 #" + item.Summary.CandidateLandId);
+                    string kindLabel = LandingThreatPredictor.FormatCandidateKindTag(item.Summary.CandidateKind);
+                    wrappedLines.Add("[" + item.Tag + "] " + (string.IsNullOrEmpty(kindLabel) ? "候选落点" : kindLabel));
                     var split = formatted.Split('\n');
                     for (int si = 0; si < split.Length; si++) wrappedLines.Add(split[si]);
                 }
@@ -1206,6 +1208,17 @@ namespace MonsterPathPredictor.Runtime
 
             // D4-M8: Measure every column slice WITH the page footer included and NEVER assume line 1 fits
             // without proving both width and height fit!
+            // Reserve measured space for teammate banner on every continuation page too (Codex #9).
+            string pageBanner = string.Empty;
+            if (visible.Count > 0 && visible[0].Summary != null && visible[0].Summary.IsTeammateActor)
+            {
+                string who = !string.IsNullOrEmpty(visible[0].Summary.ActorDisplayLabel)
+                    ? visible[0].Summary.ActorDisplayLabel
+                    : "队友";
+                pageBanner = "【队友 " + who + "】";
+            }
+            string pageHeaderProbe = string.IsNullOrEmpty(pageBanner) ? string.Empty : (pageBanner + "\n");
+
             const string FullFooterProbe = "\n[第 999/999 页 · 自动轮播]";
             const string CompactFooterProbe = "\n[999/999]";
             bool useCompactFooter = false;
@@ -1229,7 +1242,7 @@ namespace MonsterPathPredictor.Runtime
                 while (lo <= hi)
                 {
                     int mid = lo + ((hi - lo) >> 1);
-                    string trialText = string.Join("\n", wrappedLines.GetRange(cursor, mid)) + footerProbe;
+                    string trialText = pageHeaderProbe + string.Join("\n", wrappedLines.GetRange(cursor, mid)) + footerProbe;
                     var probe = PrepareLandingCard(trialText, colFont, legendAccent, isSafe: false, colMaxW, legendMaxH, out bool probeClipped);
                     bool fits = probe.HasContent && !probeClipped;
                     float probeW = probe.Width;
@@ -1319,6 +1332,10 @@ namespace MonsterPathPredictor.Runtime
             for (int pi = 0; pi < totalPages; pi++)
             {
                 var page = rawPages[pi];
+                if (!string.IsNullOrEmpty(pageBanner) && page.Count > 0 && !page[0].StartsWith(pageBanner, StringComparison.Ordinal))
+                {
+                    page[0] = pageBanner + "\n" + page[0];
+                }
                 if (totalPages > 1 && page.Count > 0)
                 {
                     string footer = useCompactFooter
@@ -1425,11 +1442,15 @@ namespace MonsterPathPredictor.Runtime
                     : FormatCompactTileBadge(item.Tag, item.Summary);
                 if (!TryPlaceNonOverlappingBadge(item, badgeText, badgeFont, maxBadgeW, maxBadgeH, viewW, viewH))
                 {
-                    // Fallback to minimal "[tag]" pill if full compact badge collided or clipped on a tiny viewport.
-                    string minimalTag = "[" + item.Tag + "]";
-                    if (!string.Equals(minimalTag, badgeText, StringComparison.Ordinal))
+                    // Tiered hazard-preserving fallback before bare "[tag]" so lethal crane warnings survive tiny viewports (Codex Med #6)!
+                    var fallbacks = BuildCompactBadgeFallbacks(item.Tag, item.Summary);
+                    int smallFont = Math.Max(9, badgeFont - 1);
+                    for (int fi = 0; fi < fallbacks.Count; fi++)
                     {
-                        TryPlaceNonOverlappingBadge(item, minimalTag, Math.Max(9, badgeFont - 1), maxBadgeW, maxBadgeH, viewW, viewH);
+                        string fb = fallbacks[fi];
+                        if (string.Equals(fb, badgeText, StringComparison.Ordinal)) continue;
+                        if (TryPlaceNonOverlappingBadge(item, fb, smallFont, maxBadgeW, maxBadgeH, viewW, viewH))
+                            break;
                     }
                 }
             }
@@ -1478,10 +1499,31 @@ namespace MonsterPathPredictor.Runtime
                 summary.HasUnresolvedThreats;
             string star = hasQualifier ? "*" : string.Empty;
 
+            // Preserve actor label, special-stop tag, and crane hazard warning in compact dense-fallback badges (Codex #9).
+            string prefix = "[" + tag + "] ";
+            if (summary.IsTeammateActor)
+            {
+                string actorLabel = !string.IsNullOrEmpty(summary.ActorDisplayLabel) ? summary.ActorDisplayLabel : "队友";
+                prefix += "【队友 " + actorLabel + "】";
+            }
+            string stopTag = LandingCandidateSpec.FormatCompactTag(summary.CandidateKind);
+            if (!string.IsNullOrEmpty(stopTag))
+            {
+                prefix += stopTag + " ";
+            }
+            string craneShort = summary.WillBeTeleportedByCrane
+                ? (summary.CraneTeleportLethalCertain
+                    ? "鹤传致死!"
+                    : (summary.CraneTeleportLethalRisk ? "鹤传可能致死!" : "鹤传!"))
+                : (summary.CraneTeleportUncertain
+                    ? (summary.CraneTeleportLethalRisk ? "鹤传可能致死?" : "鹤传?")
+                    : string.Empty);
+
             if (summary.IsSafe)
-                return "[" + tag + "] 安全" + star;
+                return prefix + "安全" + star;
             if (summary.HasAnyPositiveSupport)
             {
+                string craneSuffix = !string.IsNullOrEmpty(craneShort) ? (" " + craneShort) : string.Empty;
                 // D4-H7 / D4-H8: Surface the lower bound range whenever earlier combat reduction,
                 // earlier stacked defender counter-kill, or unresolved monster state lowers the minimum!
                 bool hasLowerBoundUncertainty =
@@ -1496,14 +1538,83 @@ namespace MonsterPathPredictor.Runtime
                         summary.MinAnyAttackProbability, summary.MinAnyAttackHasPositiveSupport, isExactCertain: false);
                     string maxStr = LandingThreatPredictor.FormatProbabilityPercent2(
                         summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.BaselineAnyAttackIsExactCertain);
-                    return "[" + tag + "] " + minStr + "~" + maxStr + "*";
+                    return prefix + minStr + "~" + maxStr + "*" + craneSuffix;
                 }
-                return "[" + tag + "] " + LandingThreatPredictor.FormatProbabilityPercent2(
-                    summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.IsAnyAttackExactCertain) + star;
+                return prefix + LandingThreatPredictor.FormatProbabilityPercent2(
+                    summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.IsAnyAttackExactCertain) + star + craneSuffix;
             }
+            if (!string.IsNullOrEmpty(craneShort))
+                return prefix + craneShort + star;
             if (summary.HasConditionalTeammateKoRisk)
-                return "[" + tag + "] *条件风险";
-            return "[" + tag + "] 待确认";
+                return prefix + "*条件风险";
+            return prefix + "待确认";
+        }
+
+        private static string FormatCompactTeammateSeatTag(string actorDisplayLabel)
+        {
+            if (string.IsNullOrEmpty(actorDisplayLabel)) return "队友";
+            string trimmed = actorDisplayLabel.Trim();
+            if (trimmed.Length == 0) return "队友";
+            if (trimmed.Length >= 2 && (trimmed[0] == 'P' || trimmed[0] == 'p') && trimmed[1] >= '1' && trimmed[1] <= '9')
+            {
+                return "P" + trimmed[1];
+            }
+            return trimmed.Length <= 2 ? trimmed : trimmed.Substring(0, 2);
+        }
+
+        internal static List<string> BuildCompactBadgeFallbacks(int tag, LandingTileThreatSummary summary)
+        {
+            var list = new List<string>(4);
+            bool isTeammate = summary != null && summary.IsTeammateActor;
+            string compactSeat = isTeammate ? FormatCompactTeammateSeatTag(summary.ActorDisplayLabel) : string.Empty;
+            string spacedSeat = isTeammate ? (" " + compactSeat) : string.Empty;
+            if (summary != null)
+            {
+                if (summary.WillBeTeleportedByCrane)
+                {
+                    if (summary.CraneTeleportLethalCertain)
+                    {
+                        list.Add("[" + tag + "]" + spacedSeat + " 鹤传致死!");
+                        list.Add("[" + tag + "]" + compactSeat + "致死!");
+                    }
+                    else if (summary.CraneTeleportLethalRisk)
+                    {
+                        list.Add("[" + tag + "]" + spacedSeat + " 鹤传可能致死!");
+                        list.Add("[" + tag + "]" + compactSeat + "可能致死!");
+                    }
+                    else
+                    {
+                        list.Add("[" + tag + "]" + spacedSeat + " 鹤传!");
+                        list.Add("[" + tag + "]" + compactSeat + "鹤!");
+                    }
+                }
+                else if (summary.CraneTeleportUncertain)
+                {
+                    if (summary.CraneTeleportLethalRisk)
+                    {
+                        list.Add("[" + tag + "]" + spacedSeat + " 鹤传可能致死?");
+                        list.Add("[" + tag + "]" + compactSeat + "可能致死?");
+                    }
+                    else
+                    {
+                        list.Add("[" + tag + "]" + spacedSeat + " 鹤传?");
+                        list.Add("[" + tag + "]" + compactSeat + "鹤?");
+                    }
+                }
+                else if (summary.Severity == LandingThreatSeverity.High)
+                {
+                    list.Add("[" + tag + "]" + spacedSeat + " 危!");
+                }
+            }
+            if (isTeammate)
+            {
+                list.Add("[" + tag + "]" + compactSeat);
+            }
+            else
+            {
+                list.Add("[" + tag + "]");
+            }
+            return list;
         }
 
         private PooledPill PrepareLandingCard(

@@ -34,6 +34,8 @@ namespace MonsterPathPredictor.Runtime
         private readonly LandingThreatCache _landingThreatCache = new LandingThreatCache();
         private readonly List<VirtualPlayerGhost> _ghostBuf = new List<VirtualPlayerGhost>(4);
         private readonly List<int> _landingCandidateBuf = new List<int>(8);
+        private readonly ActiveLandingChoice _activeLandingChoiceBuf = new ActiveLandingChoice();
+        private readonly LandingEvaluationContext _landingEvalContext = new LandingEvaluationContext();
         private long _landingThreatSemanticRevision = 1;
 
         private PredictorSettings _settings = new PredictorSettings();
@@ -784,6 +786,26 @@ namespace MonsterPathPredictor.Runtime
                         existing.Slot = upd.Slot;
                         if (!string.IsNullOrEmpty(upd.Name)) existing.Name = upd.Name;
                         existing.LandId = mergedLand;
+                        if (upd.BornLandId >= 0 && (_board == null || _board.Contains(upd.BornLandId)))
+                            existing.BornLandId = upd.BornLandId;
+                        else if (_board != null && existing.BornLandId >= 0 && !_board.Contains(existing.BornLandId))
+                            existing.BornLandId = -1;
+                        if (upd.HasHp)
+                        {
+                            existing.Hp = upd.Hp;
+                            existing.HasHp = true;
+                        }
+                        else
+                        {
+                            existing.Hp = 0;
+                            existing.HasHp = false;
+                        }
+                        existing.IgnoresRoadblocks = upd.IgnoresRoadblocks;
+                        existing.HasCompleteBuffInventory = upd.HasCompleteBuffInventory;
+                        existing.HasSkillDamageInvuln = upd.HasSkillDamageInvuln;
+                        existing.HasSkillDamageMinusOne = upd.HasSkillDamageMinusOne;
+                        existing.HasSkillDamageMinusOneConditional = upd.HasSkillDamageMinusOneConditional;
+                        existing.HasSkillDamageVuln = upd.HasSkillDamageVuln;
                         existing.IsAlive = upd.IsAlive;
                         existing.IsConfirmedAbsent = upd.IsConfirmedAbsent;
                         existing.IsPresenceQuarantined = upd.IsPresenceQuarantined;
@@ -1358,27 +1380,48 @@ namespace MonsterPathPredictor.Runtime
 
         private IReadOnlyList<LandingTileThreatSummary> ComputeActiveLandingThreats(BattleLogic battle)
         {
-            if (!_settings.ShowLandingThreatHints || _board == null || battle == null || _tracker.LocalPlayerId == 0)
+            if (!_settings.ShowLandingThreatHints || _board == null || battle == null)
             {
                 _landingThreatCache.Clear();
                 return null;
             }
-            if (!LandingChoiceReader.TryReadSelectableLandingTiles(_board, battle, _tracker.LocalPlayerId, _landingCandidateBuf))
+            if (!LandingChoiceReader.TryReadActiveLandingChoice(
+                _board,
+                battle,
+                _tracker.LocalPlayerId,
+                _players,
+                _tracker.CurrentMovePrompt,
+                _tracker.CurrentLayoutGeneration,
+                _tracker.TileStopMap,
+                _tracker.TileStopRevision,
+                _activeLandingChoiceBuf))
             {
                 _landingThreatCache.Clear();
                 return null;
             }
+            _landingCandidateBuf.Clear();
+            for (int i = 0; i < _activeLandingChoiceBuf.CandidateSpecs.Count; i++)
+            {
+                _landingCandidateBuf.Add(_activeLandingChoiceBuf.CandidateSpecs[i].LandId);
+            }
+            _landingEvalContext.Difficulty = _tracker.CurrentDifficulty;
+            _landingEvalContext.IsTeammateActor = _activeLandingChoiceBuf.IsTeammate;
+            _landingEvalContext.ActorDisplayLabel = _activeLandingChoiceBuf.ActorDisplayLabel;
+            _landingEvalContext.CandidateSpecs = _activeLandingChoiceBuf.CandidateSpecs;
+            _landingEvalContext.TileStops = _tracker.TileStopMap;
+
             bool incomplete = _tracker.LatestThreatRosterIncomplete || _lastSnapshotInvalid || _awaitingPostLayoutUnitSync;
             return _landingThreatCache.GetOrComputeWithRevision(
                 _board,
                 _tracker.LatestLogicalThreatMonsters,
                 _players,
-                _tracker.LocalPlayerId,
+                _activeLandingChoiceBuf.ActorPlayerId,
                 _landingCandidateBuf,
                 _virtualSandbox.LayoutGeneration,
                 _landingThreatSemanticRevision,
                 LandingThreatPredictor.DefaultMaxDisplayEntries,
-                incomplete);
+                incomplete,
+                _landingEvalContext);
         }
 
         private void RenderActiveOverlay(Camera camera, BattleLogic battle, double nowSec)

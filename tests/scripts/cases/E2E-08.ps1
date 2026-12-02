@@ -63,11 +63,22 @@ try {
 
     $manifestObj = [System.IO.File]::ReadAllText($extManifest, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
     Assert-Equal $Ctx.ModId $manifestObj.id "Manifest id"
-    Assert-Equal $Ctx.ModVersion $manifestObj.version "Manifest version"
+    Assert-Equal $Ctx.ExpectedVersion ([string]$manifestObj.version) "Manifest version must equal ExpectedVersion"
+    [xml]$csprojXml = Get-Content -LiteralPath (Join-Path $Ctx.RepoRoot 'src\MonsterPathPredictor\MonsterPathPredictor.csproj') -Raw -Encoding UTF8
+    $csprojVersion = ([string]$csprojXml.Project.PropertyGroup.Version).Trim()
+    Assert-Equal $Ctx.ExpectedVersion $csprojVersion "Csproj <Version> must equal ExpectedVersion"
+    # R2-L2: Compare parsed AssemblyName.Version and exact ProductVersion (minus +gitsha metadata) against independent ExpectedVersion!
+    $asmVersion = [System.Reflection.AssemblyName]::GetAssemblyName($extDll).Version
+    $expectedAsmVersion = [version]"$($Ctx.ExpectedVersion).0"
+    Assert-Equal $expectedAsmVersion $asmVersion "Packaged DLL AssemblyVersion ($asmVersion) must equal $expectedAsmVersion"
+    $dllFileVer = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($extDll)
+    $productBase = ([string]$dllFileVer.ProductVersion -split '\+', 2)[0]
+    Assert-Equal $Ctx.ExpectedVersion $productBase "Packaged DLL ProductVersion base ($productBase from '$($dllFileVer.ProductVersion)') must exactly equal $($Ctx.ExpectedVersion)"
+    Assert-Equal $expectedAsmVersion ([version]"$($dllFileVer.FileMajorPart).$($dllFileVer.FileMinorPart).$($dllFileVer.FileBuildPart).$($dllFileVer.FilePrivatePart)") "Packaged DLL FileVersion must equal $expectedAsmVersion"
     $configObj = [System.IO.File]::ReadAllText($extConfig, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
     Assert-True ($null -ne $configObj) "config.json parses as valid JSON"
 
-    return "ZIP verified: 3 forward-slash entries, MZ DLL (0 builder path leaks) & manifest/config SHA-256 match Release output, clean isolated dist/"
+    return "ZIP verified (v$($Ctx.ExpectedVersion)): 3 forward-slash entries, exact Assembly/File/Product/Manifest/Csproj versions, MZ DLL (0 builder path leaks), clean isolated dist/"
 } finally {
     Remove-E2ETempDir -Path $tmp
 }

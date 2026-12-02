@@ -10,12 +10,26 @@ using MonsterPathPredictor.Core;
 
 namespace MonsterPathPredictor.Runtime
 {
+    internal sealed class ActiveLandingChoice
+    {
+        public long ActorPlayerId;
+        public bool IsTeammate;
+        public string ActorDisplayLabel = string.Empty;
+        public readonly List<LandingCandidateSpec> CandidateSpecs = new List<LandingCandidateSpec>(8);
+
+        public void Clear()
+        {
+            ActorPlayerId = 0;
+            IsTeammate = false;
+            ActorDisplayLabel = string.Empty;
+            CandidateSpecs.Clear();
+        }
+    }
+
     /// <summary>
-    /// Reads the live local player's active post-dice selectable landing tiles directly from the game's
-    /// <see cref="MoveArrowManager"/> and <see cref="RoadLineManager"/> singletons.
-    /// Reads synchronously populated <c>_SearchPossiblePaths</c> (<c>RoadLineData.Step == 0</c>) instead
-    /// of async presentation <c>stopEffects</c> (D2-H1), verifies live <c>CharacterInst</c> object
-    /// identity (D2-M2), and caches the resolved choice per occurrence (Structural Opt #1).
+    /// Reads the live active post-dice selectable landing tiles (for both the local player and teammates,
+    /// including <c>StopOrContinue</c> prompts and special-stop tiles like 保障点/起始点/路障) directly from
+    /// <see cref="MoveArrowManager"/>, <see cref="RoadLineManager"/>, and protocol-bound <see cref="ActiveMovePrompt"/>.
     /// </summary>
     internal static class LandingChoiceReader
     {
@@ -48,9 +62,15 @@ namespace MonsterPathPredictor.Runtime
         private static long _cachedActionSn;
         private static int[] _cachedFirstEdges = Array.Empty<int>();
         private static int _cachedSearchCount;
+        private static ulong _cachedSearchFingerprint;
         private static RoadLineData _cachedFirstSearchRef;
         private static RoadLineData _cachedLastSearchRef;
-        private static int[] _cachedResult = Array.Empty<int>();
+        private static long _cachedTileStopRevision = -1;
+        private static int _cachedActorBornLandId = -1;
+        private static bool _cachedActorIgnoresRoadblocks;
+        private static ActiveMovePromptKind _cachedPromptKind;
+        private static bool _cachedIsTeammate;
+        private static LandingCandidateSpec[] _cachedSpecResult = Array.Empty<LandingCandidateSpec>();
         private static bool _cachedWasRejected;
         private static readonly List<int> _firstEdgesScratch = new List<int>(8);
 
@@ -73,9 +93,15 @@ namespace MonsterPathPredictor.Runtime
             _cachedActionSn = 0;
             _cachedFirstEdges = Array.Empty<int>();
             _cachedSearchCount = 0;
+            _cachedSearchFingerprint = 0UL;
             _cachedFirstSearchRef = null;
             _cachedLastSearchRef = null;
-            _cachedResult = Array.Empty<int>();
+            _cachedTileStopRevision = -1;
+            _cachedActorBornLandId = -1;
+            _cachedActorIgnoresRoadblocks = false;
+            _cachedPromptKind = ActiveMovePromptKind.None;
+            _cachedIsTeammate = false;
+            _cachedSpecResult = Array.Empty<LandingCandidateSpec>();
             _cachedWasRejected = false;
         }
 
@@ -216,7 +242,29 @@ namespace MonsterPathPredictor.Runtime
         {
             if (outLandIds == null) return false;
             outLandIds.Clear();
-            if (board == null || battle == null || localPlayerId == 0)
+            var choice = new ActiveLandingChoice();
+            if (!TryReadActiveLandingChoice(board, battle, localPlayerId, null, default, 0, null, 0L, choice))
+                return false;
+            if (choice.IsTeammate) return false;
+            for (int i = 0; i < choice.CandidateSpecs.Count; i++)
+                outLandIds.Add(choice.CandidateSpecs[i].LandId);
+            return outLandIds.Count > 0;
+        }
+
+        public static bool TryReadActiveLandingChoice(
+            BoardGraph board,
+            BattleLogic battle,
+            long localPlayerId,
+            IReadOnlyList<TrackedPlayer> players,
+            ActiveMovePrompt activePrompt,
+            int currentLayoutGen,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            long tileStopRevision,
+            ActiveLandingChoice outChoice)
+        {
+            if (outChoice == null) return false;
+            outChoice.Clear();
+            if (board == null || battle == null)
             {
                 ClearCache();
                 return false;
@@ -224,7 +272,8 @@ namespace MonsterPathPredictor.Runtime
 
             try
             {
-                if (battle.curPlayerId != localPlayerId)
+                long curPlayerId = battle.curPlayerId;
+                if (curPlayerId <= 0)
                 {
                     if (SimpleSingletonProvider<RoadLineManager>.hasInstance)
                         RecordClosedSelectionSearch(SimpleSingletonProvider<RoadLineManager>.inst);
@@ -232,19 +281,66 @@ namespace MonsterPathPredictor.Runtime
                     return false;
                 }
 
-                if (SimpleSingletonProvider<GameLogicManager>.hasInstance)
+                bool isLocalActor = localPlayerId > 0 && curPlayerId == localPlayerId;
+                if (isLocalActor && SimpleSingletonProvider<GameLogicManager>.hasInstance)
                 {
                     var gm = SimpleSingletonProvider<GameLogicManager>.inst;
                     if (gm != null && gm.account != null && !gm.account.IsSelf(localPlayerId))
                     {
-                        ClearResolvedCacheOnly();
-                        return false;
+                        isLocalActor = false;
                     }
                 }
 
-                if (!SimpleSingletonProvider<MoveArrowManager>.hasInstance) { ClearResolvedCacheOnly(); return false; }
-                var arrowMgr = SimpleSingletonProvider<MoveArrowManager>.inst;
-                if (arrowMgr == null || !arrowMgr.IsSelectDir())
+                TrackedPlayer actorPlayer = FindTrackedPlayer(players, curPlayerId);
+                if (!isLocalActor && (actorPlayer == null || !actorPlayer.IsAlive || actorPlayer.IsConfirmedAbsent || actorPlayer.IsPresenceQuarantined))
+                {
+                    // Must be a tracked living hero to show teammate hints (never a monster!).
+                    if (SimpleSingletonProvider<RoadLineManager>.hasInstance)
+                        RecordClosedSelectionSearch(SimpleSingletonProvider<RoadLineManager>.inst);
+                    ClearResolvedCacheOnly();
+                    return false;
+                }
+
+                int actorBornLandId = actorPlayer != null ? actorPlayer.BornLandId : -1;
+                bool actorIgnoresRoadblocks = actorPlayer != null && actorPlayer.IgnoresRoadblocks;
+                string actorLabel = actorPlayer != null
+                    ? (!string.IsNullOrEmpty(actorPlayer.SeatTag) ? actorPlayer.SeatTag : actorPlayer.Name)
+                    : string.Empty;
+
+                var curPd = battle.GetCurrentPlayer();
+                var liveChar = curPd != null ? curPd.CharacterInst : null;
+                if (liveChar == null || !UnityObject.IsAlive(liveChar) || liveChar.player == null || liveChar.player.Id != curPlayerId)
+                {
+                    ClearResolvedCacheOnly();
+                    return false;
+                }
+                if (actorBornLandId < 0)
+                {
+                    actorBornLandId = ResolveValidatedBornLandId(curPd, curPd.player, board, tileStops);
+                }
+
+                bool hasMatchingPrompt = activePrompt.IsActive &&
+                                         activePrompt.ActorPlayerId == curPlayerId &&
+                                         activePrompt.LayoutGeneration == currentLayoutGen;
+
+                // Branch B: Active StopOrContinue (5077) prompt for local OR teammate (Codex #1).
+                if (hasMatchingPrompt && activePrompt.Kind == ActiveMovePromptKind.StopOrContinue)
+                {
+                    return TryReadStopOrContinueChoice(
+                        board, liveChar, curPlayerId, !isLocalActor, actorLabel,
+                        activePrompt.ActionSn, tileStops, tileStopRevision,
+                        actorBornLandId, actorIgnoresRoadblocks, outChoice);
+                }
+
+                bool localSelectDir = isLocalActor &&
+                                      SimpleSingletonProvider<MoveArrowManager>.hasInstance &&
+                                      SimpleSingletonProvider<MoveArrowManager>.inst != null &&
+                                      SimpleSingletonProvider<MoveArrowManager>.inst.IsSelectDir();
+                bool teammateMovePrompt = !isLocalActor &&
+                                          hasMatchingPrompt &&
+                                          activePrompt.Kind == ActiveMovePromptKind.Move;
+
+                if (!localSelectDir && !teammateMovePrompt)
                 {
                     if (SimpleSingletonProvider<RoadLineManager>.hasInstance)
                         RecordClosedSelectionSearch(SimpleSingletonProvider<RoadLineManager>.inst);
@@ -256,92 +352,43 @@ namespace MonsterPathPredictor.Runtime
                 var roadMgr = SimpleSingletonProvider<RoadLineManager>.inst;
                 if (roadMgr == null) { ClearResolvedCacheOnly(); return false; }
 
-                var curPd = battle.GetCurrentPlayer();
-                var liveChar = curPd != null ? curPd.CharacterInst : null;
-                if (liveChar == null || !UnityObject.IsAlive(liveChar)) { ClearResolvedCacheOnly(); return false; }
-                if (liveChar.player == null || liveChar.player.Id != localPlayerId) { ClearResolvedCacheOnly(); return false; }
-
                 var runningChar = RoadRunningCharField != null
                     ? RoadRunningCharField.GetValue(roadMgr) as Character
                     : null;
-                // Verify object identity against current BattlePlayerData.CharacterInst to defeat same-ID replacement races (D2-M2).
                 if (!ReferenceEquals(runningChar, liveChar)) { ClearResolvedCacheOnly(); return false; }
 
                 int canStep = runningChar.canStep;
                 if (canStep <= 0) { ClearResolvedCacheOnly(); return false; }
 
                 var standLand = runningChar.standLand;
-                int standId = -1;
-                if (standLand != null && UnityObject.IsAlive(standLand))
-                {
-                    standId = standLand.Id;
-                }
+                int standId = (standLand != null && UnityObject.IsAlive(standLand)) ? standLand.Id : -1;
                 if (!board.Contains(standId)) { ClearResolvedCacheOnly(); return false; }
 
                 _firstEdgesScratch.Clear();
-                long arrowActionSn = 0;
-                bool hasConsistentActionSn = true;
-                bool sawAnyActionSn = false;
-                var pool = arrowMgr.ArrowPool;
-                if (pool != null)
+                long choiceActionSn = 0;
+                bool hasBoundActionSn = false;
+
+                if (localSelectDir)
                 {
-                    for (int i = 0; i < pool.Count; i++)
+                    var arrowMgr = SimpleSingletonProvider<MoveArrowManager>.inst;
+                    if (!CollectLocalArrowFirstEdges(board, arrowMgr, standLand, runningChar, standId, out choiceActionSn))
                     {
-                        var arrow = pool[i];
-                        if (arrow == null || !UnityObject.IsAlive(arrow)) continue;
-                        if (arrow.gameObject == null || !arrow.gameObject.activeInHierarchy) continue;
-                        if (arrow.StartLandId != standId) continue;
-                        int endId = arrow.EndLandId;
-                        if (board.IsValidNeighbor(standId, endId) && !_firstEdgesScratch.Contains(endId))
-                        {
-                            _firstEdgesScratch.Add(endId);
-                            if (TryReadArrowActionSn(arrow, out long sn))
-                            {
-                                if (!sawAnyActionSn)
-                                {
-                                    sawAnyActionSn = true;
-                                    arrowActionSn = sn;
-                                }
-                                else if (arrowActionSn != sn)
-                                {
-                                    hasConsistentActionSn = false;
-                                }
-                            }
-                            else
-                            {
-                                hasConsistentActionSn = false;
-                            }
-                        }
+                        ClearResolvedCacheOnly();
+                        return false;
+                    }
+                    hasBoundActionSn = choiceActionSn > 0;
+                }
+                else
+                {
+                    // Teammate Move (5027): validate legal exits from CanSelectedLandId(ForceDir ? -1 : fromLandId) (Codex #1).
+                    choiceActionSn = activePrompt.ActionSn;
+                    hasBoundActionSn = choiceActionSn > 0;
+                    if (!hasBoundActionSn || !CollectLegalFirstEdgesForMove(board, standLand, runningChar, standId, activePrompt.ForceDir))
+                    {
+                        ClearResolvedCacheOnly();
+                        return false;
                     }
                 }
-                // D4-M5 / D5-H4: CreateArrow only builds arrows for multi-branch choices (landIds.Count >= 2) and
-                // installs an EventCallback1 closure carrying positive _actionSn on every arrow. Fewer than 2 arrows,
-                // missing/unreadable _actionSn, or mixed _actionSn proves partial or unverified construction!
-                bool hasBoundActionSn = sawAnyActionSn && hasConsistentActionSn && arrowActionSn > 0;
-                if (_firstEdgesScratch.Count < 2 || !hasBoundActionSn)
-                {
-                    ClearResolvedCacheOnly();
-                    return false;
-                }
-                // Also verify every normal selectable exit from UnitLand.CanSelectedLandId(fromLandId) is already present
-                // (ForceDir=true builds CanSelectedLandId(-1), which is always a superset of CanSelectedLandId(fromLandId)).
-                try
-                {
-                    var expectedNormal = standLand.CanSelectedLandId(runningChar.fromLandId);
-                    if (expectedNormal != null)
-                    {
-                        for (int ei = 0; ei < expectedNormal.Count; ei++)
-                        {
-                            int reqEnd = expectedNormal[ei];
-                            if (board.IsValidNeighbor(standId, reqEnd) && !_firstEdgesScratch.Contains(reqEnd))
-                            {
-                                ClearResolvedCacheOnly();
-                                return false;
-                            }
-                        }
-                    }
-                }
-                catch { }
                 _firstEdgesScratch.Sort();
 
                 var searchPaths = RoadSearchPossiblePathsField != null
@@ -349,7 +396,6 @@ namespace MonsterPathPredictor.Runtime
                     : null;
                 if (searchPaths == null || searchPaths.Count == 0)
                 {
-                    // Arrows exist before GeneratePath finishes synchronously -> hide hint cleanly until ready (D2-M2).
                     ClearResolvedCacheOnly();
                     return false;
                 }
@@ -357,12 +403,10 @@ namespace MonsterPathPredictor.Runtime
                 int searchCount = searchPaths.Count;
                 var firstRef = searchPaths[0];
                 var lastRef = searchPaths[searchCount - 1];
+                ulong searchFp = ComputeSearchPathsFingerprint(searchPaths);
 
-                // D3-M1 / D4-M5 / D5-H4: Require positive choice-generation freshness (verified _actionSn, neither
-                // closed nor torn down by DestroyRoad(), nor bound to a prior _actionSn, and backed by completed
-                // road visuals on first observation when no prior generation reference exists).
                 if (!_generationGuard.IsSearchFreshForChoice(
-                    arrowActionSn,
+                    choiceActionSn,
                     hasBoundActionSn,
                     firstRef,
                     lastRef,
@@ -373,80 +417,421 @@ namespace MonsterPathPredictor.Runtime
                     return false;
                 }
 
-                if (ReferenceEquals(_cachedBoard, board) &&
-                    ReferenceEquals(_cachedChar, runningChar) &&
-                    _cachedStandId == standId &&
-                    _cachedCanStep == canStep &&
-                    _cachedActionSn == arrowActionSn &&
-                    SameSortedEdges(_cachedFirstEdges, _firstEdgesScratch) &&
-                    _cachedSearchCount == searchCount &&
-                    ReferenceEquals(_cachedFirstSearchRef, firstRef) &&
-                    ReferenceEquals(_cachedLastSearchRef, lastRef))
+                if (MatchesResolvedCache(
+                    board, runningChar, standId, canStep, choiceActionSn, _firstEdgesScratch,
+                    searchCount, searchFp, firstRef, lastRef, tileStopRevision, actorBornLandId,
+                    actorIgnoresRoadblocks, ActiveMovePromptKind.Move, !isLocalActor))
                 {
-                    if (_cachedWasRejected || _cachedResult.Length == 0) return false;
-                    for (int i = 0; i < _cachedResult.Length; i++) outLandIds.Add(_cachedResult[i]);
+                    if (_cachedWasRejected || _cachedSpecResult.Length == 0) return false;
+                    PopulateChoice(outChoice, curPlayerId, !isLocalActor, actorLabel, _cachedSpecResult);
                     return true;
                 }
 
                 var leafPaths = new List<IReadOnlyList<int>>(searchCount);
+                var partialPaths = new List<IReadOnlyList<int>>(searchCount);
                 for (int i = 0; i < searchCount; i++)
                 {
                     var node = searchPaths[i];
-                    if (node == null || node.Step != 0) continue;
+                    if (node == null) continue;
                     var fullPath = ReconstructFullPath(node, out bool chainInvalid);
                     if (chainInvalid)
                     {
-                        CacheRejectedChoice(board, runningChar, standId, canStep, arrowActionSn, _firstEdgesScratch, searchCount, firstRef, lastRef);
+                        CacheChoiceResult(
+                            board, runningChar, standId, canStep, choiceActionSn, _firstEdgesScratch,
+                            searchCount, searchFp, firstRef, lastRef, tileStopRevision, actorBornLandId,
+                            actorIgnoresRoadblocks, ActiveMovePromptKind.Move, !isLocalActor,
+                            Array.Empty<LandingCandidateSpec>(), rejected: true);
                         return false;
                     }
                     if (fullPath != null && fullPath.Count >= 2)
                     {
-                        leafPaths.Add(fullPath);
+                        if (node.Step == 0) leafPaths.Add(fullPath);
+                        else partialPaths.Add(fullPath);
                     }
                 }
 
-                var resolved = LandingChoiceResolver.ResolveFromSearchPaths(
+                var resolved = LandingChoiceResolver.ResolveCandidatesWithSpecialStops(
                     board,
                     standId,
                     canStep,
                     _firstEdgesScratch,
                     leafPaths,
+                    partialPaths,
+                    tileStops,
+                    actorBornLandId,
+                    actorIgnoresRoadblocks,
                     out bool mismatchedGen);
 
                 if (mismatchedGen || resolved.Count == 0)
                 {
-                    // D5-M7: Cache the rejected choice generation so subsequent frames on the same invalid snapshot
-                    // return immediately in O(1) without repeating path reconstruction or graph validation!
-                    CacheRejectedChoice(board, runningChar, standId, canStep, arrowActionSn, _firstEdgesScratch, searchCount, firstRef, lastRef);
+                    CacheChoiceResult(
+                        board, runningChar, standId, canStep, choiceActionSn, _firstEdgesScratch,
+                        searchCount, searchFp, firstRef, lastRef, tileStopRevision, actorBornLandId,
+                        actorIgnoresRoadblocks, ActiveMovePromptKind.Move, !isLocalActor,
+                        Array.Empty<LandingCandidateSpec>(), rejected: true);
                     return false;
                 }
 
-                _generationGuard.CommitVerifiedChoice(arrowActionSn, hasBoundActionSn, firstRef, lastRef);
+                _generationGuard.CommitVerifiedChoice(choiceActionSn, hasBoundActionSn, firstRef, lastRef);
                 var arr = resolved.ToArray();
-                _cachedBoard = board;
-                _cachedChar = runningChar;
-                _cachedStandId = standId;
-                _cachedCanStep = canStep;
-                _cachedActionSn = arrowActionSn;
-                _cachedFirstEdges = _firstEdgesScratch.ToArray();
-                _cachedSearchCount = searchCount;
-                _cachedFirstSearchRef = firstRef;
-                _cachedLastSearchRef = lastRef;
-                _cachedResult = arr;
-                _cachedWasRejected = false;
-
-                for (int i = 0; i < arr.Length; i++) outLandIds.Add(arr[i]);
+                CacheChoiceResult(
+                    board, runningChar, standId, canStep, choiceActionSn, _firstEdgesScratch,
+                    searchCount, searchFp, firstRef, lastRef, tileStopRevision, actorBornLandId,
+                    actorIgnoresRoadblocks, ActiveMovePromptKind.Move, !isLocalActor,
+                    arr, rejected: false);
+                PopulateChoice(outChoice, curPlayerId, !isLocalActor, actorLabel, arr);
                 return true;
             }
             catch
             {
                 ClearResolvedCacheOnly();
-                outLandIds.Clear();
+                outChoice.Clear();
                 return false;
             }
         }
 
-        private static void CacheRejectedChoice(
+        private static bool TryReadStopOrContinueChoice(
+            BoardGraph board,
+            Character liveChar,
+            long actorPlayerId,
+            bool isTeammate,
+            string actorLabel,
+            long promptSn,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            long tileStopRevision,
+            int actorBornLandId,
+            bool actorIgnoresRoadblocks,
+            ActiveLandingChoice outChoice)
+        {
+            var standLand = liveChar.standLand;
+            int standId = (standLand != null && UnityObject.IsAlive(standLand)) ? standLand.Id : -1;
+            if (!board.Contains(standId)) { ClearResolvedCacheOnly(); return false; }
+
+            int canStep = liveChar.canStep;
+            _firstEdgesScratch.Clear();
+            if (canStep > 0)
+            {
+                CollectLegalFirstEdgesForMove(board, standLand, liveChar, standId, forceDir: false);
+                _firstEdgesScratch.Sort();
+            }
+
+            if (MatchesResolvedCache(
+                board, liveChar, standId, canStep, promptSn, _firstEdgesScratch,
+                0, 0UL, null, null, tileStopRevision, actorBornLandId,
+                actorIgnoresRoadblocks, ActiveMovePromptKind.StopOrContinue, isTeammate))
+            {
+                if (_cachedWasRejected || _cachedSpecResult.Length == 0) return false;
+                PopulateChoice(outChoice, actorPlayerId, isTeammate, actorLabel, _cachedSpecResult);
+                return true;
+            }
+
+            var resolved = LandingChoiceResolver.ResolveStopPromptCandidates(
+                board, standId, canStep, _firstEdgesScratch, tileStops, actorBornLandId, actorIgnoresRoadblocks);
+            if (resolved.Count == 0) return false;
+
+            var arr = resolved.ToArray();
+            CacheChoiceResult(
+                board, liveChar, standId, canStep, promptSn, _firstEdgesScratch,
+                0, 0UL, null, null, tileStopRevision, actorBornLandId,
+                actorIgnoresRoadblocks, ActiveMovePromptKind.StopOrContinue, isTeammate,
+                arr, rejected: false);
+            PopulateChoice(outChoice, actorPlayerId, isTeammate, actorLabel, arr);
+            return true;
+        }
+
+        private static bool CollectLocalArrowFirstEdges(
+            BoardGraph board,
+            MoveArrowManager arrowMgr,
+            UnitLand standLand,
+            Character runningChar,
+            int standId,
+            out long arrowActionSn)
+        {
+            arrowActionSn = 0;
+            bool hasConsistentActionSn = true;
+            bool sawAnyActionSn = false;
+            var pool = arrowMgr != null ? arrowMgr.ArrowPool : null;
+            if (pool != null)
+            {
+                for (int i = 0; i < pool.Count; i++)
+                {
+                    var arrow = pool[i];
+                    if (arrow == null || !UnityObject.IsAlive(arrow)) continue;
+                    if (arrow.gameObject == null || !arrow.gameObject.activeInHierarchy) continue;
+                    if (arrow.StartLandId != standId) continue;
+                    int endId = arrow.EndLandId;
+                    if (board.IsValidNeighbor(standId, endId) && !_firstEdgesScratch.Contains(endId))
+                    {
+                        _firstEdgesScratch.Add(endId);
+                        if (TryReadArrowActionSn(arrow, out long sn))
+                        {
+                            if (!sawAnyActionSn) { sawAnyActionSn = true; arrowActionSn = sn; }
+                            else if (arrowActionSn != sn) hasConsistentActionSn = false;
+                        }
+                        else
+                        {
+                            hasConsistentActionSn = false;
+                        }
+                    }
+                }
+            }
+            if (_firstEdgesScratch.Count < 2 || !sawAnyActionSn || !hasConsistentActionSn || arrowActionSn <= 0)
+                return false;
+
+            try
+            {
+                var expectedNormal = standLand.CanSelectedLandId(runningChar.fromLandId);
+                if (expectedNormal != null)
+                {
+                    for (int ei = 0; ei < expectedNormal.Count; ei++)
+                    {
+                        int reqEnd = expectedNormal[ei];
+                        if (board.IsValidNeighbor(standId, reqEnd) && !_firstEdgesScratch.Contains(reqEnd))
+                            return false;
+                    }
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        private static bool CollectLegalFirstEdgesForMove(
+            BoardGraph board,
+            UnitLand standLand,
+            Character ch,
+            int standId,
+            bool forceDir)
+        {
+            try
+            {
+                int fromId = forceDir ? -1 : ch.fromLandId;
+                var legal = standLand != null ? standLand.CanSelectedLandId(fromId) : null;
+                if (legal != null && legal.Count > 0)
+                {
+                    for (int i = 0; i < legal.Count; i++)
+                    {
+                        int endId = legal[i];
+                        if (board.IsValidNeighbor(standId, endId) && !_firstEdgesScratch.Contains(endId))
+                            _firstEdgesScratch.Add(endId);
+                    }
+                }
+            }
+            catch { }
+            if (_firstEdgesScratch.Count == 0)
+            {
+                var fallback = forceDir ? board.GetValidNeighbors(standId) : board.GetForwardNeighbors(standId, ch.fromLandId);
+                for (int i = 0; i < fallback.Count; i++)
+                {
+                    if (!_firstEdgesScratch.Contains(fallback[i])) _firstEdgesScratch.Add(fallback[i]);
+                }
+            }
+            return _firstEdgesScratch.Count > 0;
+        }
+
+        private static TrackedPlayer FindTrackedPlayer(IReadOnlyList<TrackedPlayer> players, long playerId)
+        {
+            if (players == null || playerId <= 0) return null;
+            for (int i = 0; i < players.Count; i++)
+            {
+                var p = players[i];
+                if (p != null && p.PlayerId == playerId) return p;
+            }
+            return null;
+        }
+
+        private static void PopulateChoice(
+            ActiveLandingChoice outChoice,
+            long actorPlayerId,
+            bool isTeammate,
+            string actorLabel,
+            LandingCandidateSpec[] specs)
+        {
+            outChoice.ActorPlayerId = actorPlayerId;
+            outChoice.IsTeammate = isTeammate;
+            outChoice.ActorDisplayLabel = actorLabel ?? string.Empty;
+            outChoice.CandidateSpecs.Clear();
+            for (int i = 0; i < specs.Length; i++) outChoice.CandidateSpecs.Add(specs[i]);
+        }
+
+        internal static int ResolveValidatedBornLandId(
+            BattlePlayerData pd,
+            RoomPlayer p,
+            BoardGraph board,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            IReadOnlyDictionary<int, int> bornLandBySlot = null)
+        {
+            // R1-M6 + R2-M9 + R3-M6: Proto3 Hero.BeBornNodeId defaults to 0 on uninitialized messages, AND
+            // BattlePlayerData.GetBornLandId() returns 0 on slot-lookup failure! Resolve explicit slot->Born node
+            // ownership first (distinguishing valid tile 0 from lookup failure), then fall back safely to protoBorn.
+            int protoBorn = -1;
+            int playerSlot = -1;
+            try
+            {
+                var rp = p ?? (pd != null ? pd.player : null);
+                if (rp != null)
+                {
+                    playerSlot = rp.Slot;
+                    if (rp.Hero != null) protoBorn = rp.Hero.BeBornNodeId;
+                }
+            }
+            catch { }
+
+            int bornTileCount = 0;
+            if (tileStops != null && tileStops.Count > 0)
+            {
+                foreach (var kv in tileStops)
+                {
+                    if ((kv.Value & TileStopFlags.BornTile) != 0)
+                        bornTileCount++;
+                }
+            }
+            bool hasKnownBornTiles = bornTileCount > 0;
+
+            bool IsValidBornTile(int id)
+            {
+                if (id < 0) return false;
+                if (board != null && !board.Contains(id)) return false;
+                if (hasKnownBornTiles)
+                {
+                    return tileStops.TryGetValue(id, out var fl) && (fl & TileStopFlags.BornTile) != 0;
+                }
+                return true;
+            }
+
+            // 1. Explicit slot-to-Born-node lookup (authoritative for BOTH tile 0 and positive tiles).
+            bool checkedExplicitSlotTable = false;
+            if (playerSlot >= 0)
+            {
+                if (bornLandBySlot != null && bornLandBySlot.Count > 0)
+                {
+                    checkedExplicitSlotTable = true;
+                    if (bornLandBySlot.TryGetValue(playerSlot, out int mappedBorn) && IsValidBornTile(mappedBorn))
+                        return mappedBorn;
+                }
+                else
+                {
+                    try
+                    {
+                        if (SimpleSingletonProvider<LandManager>.hasInstance &&
+                            SimpleSingletonProvider<LandManager>.inst != null &&
+                            SimpleSingletonProvider<LandManager>.inst.NodeDict != null &&
+                            SimpleSingletonProvider<LandManager>.inst.NodeDict.Count > 0)
+                        {
+                            bool sawAnyBornNode = false;
+                            foreach (var kv in SimpleSingletonProvider<LandManager>.inst.NodeDict)
+                            {
+                                var unit = kv.Value;
+                                if (unit == null || unit.LandType != LandType.Born) continue;
+                                sawAnyBornNode = true;
+                                int serial = -1;
+                                try
+                                {
+                                    var info = unit.GetNodeInfo();
+                                    serial = info != null ? info.playerSerialNumber : unit.PlayerSerialNumber;
+                                }
+                                catch
+                                {
+                                    try { serial = unit.PlayerSerialNumber; } catch { }
+                                }
+                                if (serial == playerSlot && IsValidBornTile(kv.Key))
+                                    return kv.Key;
+                            }
+                            if (sawAnyBornNode) checkedExplicitSlotTable = true;
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            // 2. If explicit slot table was NOT available, probe BattlePlayerData.GetBornLandId() ONLY for positive IDs
+            //    (> 0 cannot be the game's failure sentinel 0!). NEVER accept liveBorn == 0 as valid ownership of tile 0!
+            if (!checkedExplicitSlotTable && pd != null)
+            {
+                int liveBorn = -1;
+                try { liveBorn = pd.GetBornLandId(); } catch { }
+                if (liveBorn > 0 && IsValidBornTile(liveBorn))
+                    return liveBorn;
+            }
+
+            // 3. Valid positive proto BeBornNodeId (cannot be proto3 unset default 0).
+            if (protoBorn > 0 && IsValidBornTile(protoBorn))
+                return protoBorn;
+
+            // 4. Tile 0 via protoBorn == 0 ONLY when tile 0 is the sole Born tile on the board.
+            if (hasKnownBornTiles && bornTileCount == 1 && IsValidBornTile(0) && protoBorn == 0)
+                return 0;
+
+            return -1;
+        }
+
+        private static ulong ComputeSearchPathsFingerprint(List<RoadLineData> searchPaths)
+        {
+            return ComputeSearchChainFingerprint(
+                searchPaths,
+                static n => n.Step,
+                static n => n.Path,
+                static n => n.PreLines);
+        }
+
+        internal static ulong ComputeSearchChainFingerprint<T>(
+            IReadOnlyList<T> searchPaths,
+            Func<T, int> getStep,
+            Func<T, IReadOnlyList<int>> getPath,
+            Func<T, T> getParent) where T : class
+        {
+            // R1-M13 + R2-M10: Full-depth (4096, matching LandingChoiceResolver.MaxRoadLineAncestors) FNV-1a fingerprint
+            // over ALL chain refs, Step, Path segments, parent chains, and cycle/overflow termination!
+            const int MaxChainDepth = 4096;
+            unchecked
+            {
+                const ulong fnvOffset = 14695981039346656037UL;
+                const ulong fnvPrime = 1099511628211UL;
+                ulong h = fnvOffset;
+                int count = searchPaths != null ? searchPaths.Count : 0;
+                h = (h ^ (ulong)(uint)count) * fnvPrime;
+                if (count == 0) return h;
+                var visited = new HashSet<T>();
+                for (int i = 0; i < count; i++)
+                {
+                    var cur = searchPaths[i];
+                    visited.Clear();
+                    int depth = 0;
+                    bool hitCycle = false;
+                    while (cur != null && depth < MaxChainDepth)
+                    {
+                        if (!visited.Add(cur))
+                        {
+                            hitCycle = true;
+                            h = (h ^ 0xDEAD0001UL) * fnvPrime;
+                            break;
+                        }
+                        h = (h ^ (ulong)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(cur)) * fnvPrime;
+                        h = (h ^ (ulong)(uint)getStep(cur)) * fnvPrime;
+                        var seg = getPath(cur);
+                        if (seg != null)
+                        {
+                            h = (h ^ (ulong)(uint)seg.Count) * fnvPrime;
+                            for (int si = 0; si < seg.Count; si++)
+                                h = (h ^ (ulong)(uint)seg[si]) * fnvPrime;
+                        }
+                        else
+                        {
+                            h = (h ^ 0xFF00FF00UL) * fnvPrime;
+                        }
+                        cur = getParent(cur);
+                        depth++;
+                    }
+                    if (!hitCycle && cur != null)
+                    {
+                        h = (h ^ 0xDEAD0002UL) * fnvPrime;
+                    }
+                    h = (h ^ (ulong)(uint)(depth + 1)) * fnvPrime;
+                }
+                return h;
+            }
+        }
+
+        private static bool MatchesResolvedCache(
             BoardGraph board,
             Character runningChar,
             int standId,
@@ -454,8 +839,50 @@ namespace MonsterPathPredictor.Runtime
             long actionSn,
             List<int> firstEdges,
             int searchCount,
+            ulong searchFingerprint,
             RoadLineData firstRef,
-            RoadLineData lastRef)
+            RoadLineData lastRef,
+            long tileStopRevision,
+            int actorBornLandId,
+            bool actorIgnoresRoadblocks,
+            ActiveMovePromptKind promptKind,
+            bool isTeammate)
+        {
+            return ReferenceEquals(_cachedBoard, board) &&
+                   ReferenceEquals(_cachedChar, runningChar) &&
+                   _cachedStandId == standId &&
+                   _cachedCanStep == canStep &&
+                   _cachedActionSn == actionSn &&
+                   SameSortedEdges(_cachedFirstEdges, firstEdges) &&
+                   _cachedSearchCount == searchCount &&
+                   _cachedSearchFingerprint == searchFingerprint &&
+                   ReferenceEquals(_cachedFirstSearchRef, firstRef) &&
+                   ReferenceEquals(_cachedLastSearchRef, lastRef) &&
+                   _cachedTileStopRevision == tileStopRevision &&
+                   _cachedActorBornLandId == actorBornLandId &&
+                   _cachedActorIgnoresRoadblocks == actorIgnoresRoadblocks &&
+                   _cachedPromptKind == promptKind &&
+                   _cachedIsTeammate == isTeammate;
+        }
+
+        private static void CacheChoiceResult(
+            BoardGraph board,
+            Character runningChar,
+            int standId,
+            int canStep,
+            long actionSn,
+            List<int> firstEdges,
+            int searchCount,
+            ulong searchFingerprint,
+            RoadLineData firstRef,
+            RoadLineData lastRef,
+            long tileStopRevision,
+            int actorBornLandId,
+            bool actorIgnoresRoadblocks,
+            ActiveMovePromptKind promptKind,
+            bool isTeammate,
+            LandingCandidateSpec[] result,
+            bool rejected)
         {
             _cachedBoard = board;
             _cachedChar = runningChar;
@@ -464,10 +891,16 @@ namespace MonsterPathPredictor.Runtime
             _cachedActionSn = actionSn;
             _cachedFirstEdges = firstEdges.ToArray();
             _cachedSearchCount = searchCount;
+            _cachedSearchFingerprint = searchFingerprint;
             _cachedFirstSearchRef = firstRef;
             _cachedLastSearchRef = lastRef;
-            _cachedResult = Array.Empty<int>();
-            _cachedWasRejected = true;
+            _cachedTileStopRevision = tileStopRevision;
+            _cachedActorBornLandId = actorBornLandId;
+            _cachedActorIgnoresRoadblocks = actorIgnoresRoadblocks;
+            _cachedPromptKind = promptKind;
+            _cachedIsTeammate = isTeammate;
+            _cachedSpecResult = result ?? Array.Empty<LandingCandidateSpec>();
+            _cachedWasRejected = rejected;
         }
 
         private static List<int> ReconstructFullPath(RoadLineData leaf, out bool chainInvalid)

@@ -268,6 +268,19 @@ namespace MonsterPathPredictor.ReplayCertifier
 
         public static async Task<int> Main(string[] args)
         {
+            try
+            {
+                return await RunMainAsync(args);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"FATAL: {ex}");
+                return 1;
+            }
+        }
+
+        private static async Task<int> RunMainAsync(string[] args)
+        {
             if (!TryParseArgs(args, out var opts, out string parseError))
             {
                 Console.Error.WriteLine(parseError);

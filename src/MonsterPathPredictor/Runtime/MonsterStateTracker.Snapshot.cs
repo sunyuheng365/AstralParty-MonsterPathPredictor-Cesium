@@ -97,6 +97,7 @@ namespace MonsterPathPredictor.Runtime
             _snapshotArrowReadsByMonster.Clear();
 
             DrainEventQueues();
+            RefreshV12SnapshotState(battle, _lastCapturedLandManager as LandManager, board);
 
             // Use ONE consistent accepted turn & round observation throughout the snapshot (no second round read!).
             long curActorId = _roundTracker.EffectiveActiveActorId;
@@ -1547,7 +1548,10 @@ namespace MonsterPathPredictor.Runtime
                     : null;
                 bool isTaunted = TryReadTauntTargetFromLedger(monsterBuffLedger, heroIdToPlayerId, out long tauntTargetId);
                 bool requiresCrimeTarget = IsCrimeRestrictedMonster(monsterBuffLedger, mem, heroId, anyPlayerHasTrueCulprit);
-                SafeHp(pd, out int hp, out int maxHp, out bool hasHp, out _);
+                ReadAuthoritativeHpForProjection(
+                    pd, mid, awaitingHeroReplacement,
+                    out int hp, out int maxHp, out bool hasHp,
+                    out int liveHpForBaseline, out int liveMaxHpForBaseline, out bool liveHasHpForBaseline);
                 bool bossTargetClearedThisTurn = (curActorId == mid) && (mem.BossLock.ClearedTurnSequence == turnSeq);
 
                 if (knownWeightOpt.HasValue && knownWeightOpt.Value > 0)
@@ -1565,9 +1569,9 @@ namespace MonsterPathPredictor.Runtime
                 mem.LastHp = hp;
                 mem.LastMaxHp = maxHp;
                 mem.LastHasHp = hasHp;
-                if (!awaitingHeroReplacement && hasHp && (hp > 0 || maxHp > 0))
+                if (!awaitingHeroReplacement && liveHasHpForBaseline && (liveHpForBaseline > 0 || liveMaxHpForBaseline > 0))
                 {
-                    _observedHpBaselineByUnit[mid] = (hp, maxHp, hpBaselineObservedSeq);
+                    _observedHpBaselineByUnit[mid] = (liveHpForBaseline, liveMaxHpForBaseline, hpBaselineObservedSeq);
                 }
 
                 bool isCurrentlyActing = (curActorId == mid);
@@ -1606,6 +1610,8 @@ namespace MonsterPathPredictor.Runtime
                                                 unknownMovePoints;
                 mem.LastHasUnresolvedCombatState = hasUnresolvedCombatState;
 
+                ResolveMonsterActiveSkillCooldown(pd, mid, heroId, awaitingHeroReplacement, out int activeSkillCdRem, out bool activeSkillCdKnown);
+                ResolveMonsterLonelyHaste(mid, heroId, extraAddMove, monsterBuffLedger, out bool hasLonelyHasteBuff, out bool hasLonelyHasteKnown);
                 var state = new MonsterState
                 {
                     MonsterId = mid,
@@ -1620,6 +1626,12 @@ namespace MonsterPathPredictor.Runtime
                     InitiatesMovementCombat = initiatesMovementCombat,
                     IsDormantSleeping = isDormantSleeping,
                     HasUnresolvedCombatState = hasUnresolvedCombatState,
+                    HasSwallowHasteBuff = monsterBuffSummary.HasSwallowHasteBuff,
+                    HasLonelyHasteBuff = hasLonelyHasteBuff,
+                    HasLonelyHasteKnown = hasLonelyHasteKnown,
+                    HasCompleteBuffInventory = hasCompleteMonsterBuffs,
+                    ActiveSkillCooldownRemaining = activeSkillCdRem,
+                    ActiveSkillCooldownKnown = activeSkillCdKnown,
                     ActionWeight = actionWeight,
                     SpawnSequence = mem.SpawnSequence,
                     NameOrdinal = mem.NameOrdinal,
@@ -1824,7 +1836,6 @@ namespace MonsterPathPredictor.Runtime
             // export ALL confirmed living monsters on valid tiles to LatestLogicalThreatMonsters (even if their
             // visual animator is temporarily unrenderable, D1-H2), and keep picker/overlay list strictly renderable.
             MonsterActionOrder.SortAndAssign(logicalMonsters, m => m.State);
-            _latestLogicalThreatMonsters.Clear();
             var exportedOnBoardThreatIds = new HashSet<long>();
             bool threatRosterIncomplete = !rosterAuthoritative ||
                 conflictingUnitIds.Count > 0 ||
@@ -1833,27 +1844,7 @@ namespace MonsterPathPredictor.Runtime
                 HasUncoveredPresenceOverflow ||
                 hasUnresolvedSkippedMonsters ||
                 _reconnectReconciler.HasAnyAwaitingReplacement;
-            for (int i = 0; i < logicalMonsters.Count; i++)
-            {
-                var lm = logicalMonsters[i];
-                if (lm.State != null)
-                {
-                    if (lm.State.CurrentLandId >= 0)
-                    {
-                        _latestLogicalThreatMonsters.Add(lm.State);
-                        exportedOnBoardThreatIds.Add(lm.State.MonsterId);
-                    }
-                    else if (ShouldFlagOffBoardMonsterIncomplete(lm.State))
-                    {
-                        // D4-H8 / D5-H9: Preserve off-board living attackers with unresolved combat fields (e.g. unplaced 1032)!
-                        threatRosterIncomplete = true;
-                    }
-                }
-                if (lm.CharacterRef != null && lm.State.CurrentLandId >= 0)
-                {
-                    monsters.Add(lm);
-                }
-            }
+            PopulateLogicalThreatRoster(logicalMonsters, monsters, exportedOnBoardThreatIds, ref threatRosterIncomplete);
             // D2-H5 / D3-H4 / D3-M2 / D3-M3: Reconcile player reseed flags, first-sighting Warden revival windows,
             // expected 1003 snapshot monsters, newly announced 1018 spawns, fresh spawn markers, and persistent
             // hidden-monster quarantines before declaring the threat roster complete.
@@ -2530,6 +2521,7 @@ namespace MonsterPathPredictor.Runtime
                                 phUnknown1032Unlock ||
                                 _buffOverflowPendingReseedByUnit.ContainsKey(mid) ||
                                 _inferredAmbiguousReseedUnits.Contains(mid);
+            ResolveMonsterActiveSkillCooldown(null, mid, m.LastHeroId, awaitingHeroReplacement: false, out int phActiveSkillCd, out bool phActiveSkillCdKnown);
             return new LiveMonsterInfo
             {
                 State = new MonsterState
@@ -2546,6 +2538,8 @@ namespace MonsterPathPredictor.Runtime
                     InitiatesMovementCombat = MonsterDiceModel.CanInitiateMovementCombat(m.LastHeroId, m.LastIsNormalAggressive, m.LastIsThief, phDice),
                     HasUnresolvedCombatState = phUnresolved,
                     DiceMode = phDice,
+                    ActiveSkillCooldownRemaining = phActiveSkillCd,
+                    ActiveSkillCooldownKnown = phActiveSkillCdKnown,
                     ActionWeight = m.LastActionWeight,
                     SpawnSequence = m.SpawnSequence,
                     NameOrdinal = m.NameOrdinal,
@@ -2556,6 +2550,53 @@ namespace MonsterPathPredictor.Runtime
                 },
                 CharacterRef = null
             };
+        }
+
+        internal void PopulateLogicalThreatRoster(
+            IReadOnlyList<LiveMonsterInfo> logicalMonsters,
+            List<LiveMonsterInfo> renderedMonsters,
+            HashSet<long> exportedOnBoardThreatIds,
+            ref bool threatRosterIncomplete)
+        {
+            _latestLogicalThreatMonsters.Clear();
+            if (logicalMonsters == null) return;
+            for (int i = 0; i < logicalMonsters.Count; i++)
+            {
+                var lm = logicalMonsters[i];
+                if (lm.State != null)
+                {
+                    if (lm.State.CurrentLandId >= 0)
+                    {
+                        _latestLogicalThreatMonsters.Add(lm.State);
+                        exportedOnBoardThreatIds?.Add(lm.State.MonsterId);
+                    }
+                    else
+                    {
+                        bool keepOffBoardSkillCaster =
+                            !lm.State.IsDormantSleeping &&
+                            !lm.State.IsCurrentlyActing &&
+                            !lm.State.HasActedThisRound &&
+                            (!lm.State.HasHp || lm.State.Hp > 0) &&
+                            MonsterDiceModel.HasUpcomingModeledActiveSkill(lm.State.HeroId);
+                        if (keepOffBoardSkillCaster)
+                        {
+                            // R4-H2: Preserve off-board active-skill casters (1043/1045) in the logical threat roster
+                            // with their hero, cooldown, and action order while keeping threatRosterIncomplete=true!
+                            _latestLogicalThreatMonsters.Add(lm.State);
+                            threatRosterIncomplete = true;
+                        }
+                        else if (ShouldFlagOffBoardMonsterIncomplete(lm.State))
+                        {
+                            // D4-H8 / D5-H9: Preserve off-board living attackers with unresolved combat fields (e.g. unplaced 1032)!
+                            threatRosterIncomplete = true;
+                        }
+                    }
+                }
+                if (lm.CharacterRef != null && lm.State != null && lm.State.CurrentLandId >= 0)
+                {
+                    renderedMonsters?.Add(lm);
+                }
+            }
         }
 
         private static bool ShouldFlagOffBoardMonsterIncomplete(MonsterState st)

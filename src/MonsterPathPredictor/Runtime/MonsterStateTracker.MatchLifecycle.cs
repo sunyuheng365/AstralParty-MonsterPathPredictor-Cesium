@@ -103,6 +103,7 @@ namespace MonsterPathPredictor.Runtime
             _freshSpawnedMonsterIds.Clear();
             _freshSpawnVisibilityExemptIds.Clear();
             _quarantinedHeroIds.Clear();
+            InvalidateV12StateAtSnapshotBoundary(resetSeq, isInferredReconnect);
             _quarantinedMonsterIds.Clear();
             _quarantinedMonsterMetaByUnit.Clear();
             _firstSightingWardenReviveUntilSec.Clear();
@@ -862,6 +863,7 @@ namespace MonsterPathPredictor.Runtime
             _quarantinedMonsterMetaByUnit.Remove(unitId);
             _bossPhaseByUnit.Remove(unitId);
             _expectedFullSnapshotMonsters.Remove(unitId);
+            RecordV12MonsterDisappear(unitId);
             _freshSpawnedMonsterIds.Remove(unitId);
             if (preserveRetiredSpawnFingerprint)
             {
@@ -1490,6 +1492,7 @@ namespace MonsterPathPredictor.Runtime
                     _recentSkills.RemoveAt(i);
                 }
             }
+            var promotedIncomingCasts = new List<SkillCastRecord>(4);
             for (int i = 0; i < _parkedOtherMatchSkills.Count; i++)
             {
                 var skp = _parkedOtherMatchSkills[i];
@@ -1498,6 +1501,7 @@ namespace MonsterPathPredictor.Runtime
                     skp.MatchGeneration = newMatchGen;
                     skp.LayoutGeneration = newLayoutGen;
                     _recentSkills.Add(skp);
+                    promotedIncomingCasts.Add(skp);
                 }
             }
             _parkedOtherMatchSkills.Clear();
@@ -1508,7 +1512,16 @@ namespace MonsterPathPredictor.Runtime
                     skq.MatchGeneration = newMatchGen;
                     skq.LayoutGeneration = newLayoutGen;
                     _recentSkills.Add(skq);
+                    promotedIncomingCasts.Add(skq);
                 }
+            }
+            PromoteOrClearParkedV12RecordsOnMatchSwitch(newMatchGen, newLayoutGen, IsIncomingMatchRecord);
+            // Re-enqueue promoted incoming-match casts in EventSeq order so DrainEventQueues replays them
+            // through _skillCooldownTracker AFTER any promoted incoming-match snapshot/spawn (Codex Med #1)!
+            promotedIncomingCasts.Sort((a, b) => a.EventSeq.CompareTo(b.EventSeq));
+            for (int i = 0; i < promotedIncomingCasts.Count; i++)
+            {
+                _skillQueue.Enqueue(promotedIncomingCasts[i]);
             }
 
             // Partition BOTH already-drained pending dice rolls AND parked + queued dice rolls in receipt order.

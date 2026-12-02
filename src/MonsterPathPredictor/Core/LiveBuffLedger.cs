@@ -52,6 +52,14 @@ namespace MonsterPathPredictor.Core
         public bool HasImmovable1031Buff { get; }
         public bool HasImmovable1032Buff { get; }
         public bool HasUnlock1032Buff { get; }
+        public bool HasSwallowHasteBuff { get; }
+        public bool HasLonelyHasteBuff { get; }
+        public bool HasFloatingRoadblockPass { get; }
+        public bool HasSkillDamageInvuln { get; }
+        public bool HasSkillDamageMinusOne { get; }
+        public bool HasSkillDamageVuln { get; }
+        public bool HasWhetstoneLowHpBuff { get; }
+        public bool HasNancyFirewallCloseRangeBuff { get; }
 
         /// <summary>
         /// Preserved 9-argument constructor for binary compatibility with precompiled consumers.
@@ -81,7 +89,49 @@ namespace MonsterPathPredictor.Core
                 hasImmovable1031Buff: false,
                 hasImmovable1032Buff: false,
                 hasUnlock1032Buff: false,
-                hasCompleteInventory: hasConfirmedData)
+                hasCompleteInventory: hasConfirmedData,
+                hasSwallowHasteBuff: false,
+                hasLonelyHasteBuff: false,
+                hasFloatingRoadblockPass: false)
+        {
+        }
+
+        /// <summary>Binary-compatible v1.1.6 forwarding constructor (R1-L5).</summary>
+        public LiveBuffSummary(
+            bool hasConfirmedData,
+            bool hasProblemStudent,
+            bool hasMandarinDuck,
+            bool isTrueCulprit,
+            bool hasUnchallengeableStealth,
+            bool hasWardenReveal,
+            int crimeBuffProgress,
+            bool hasTaunt,
+            int tauntSourceSkillId,
+            bool hasFixed4Buff,
+            bool hasFixed3Buff,
+            bool hasImmovable1031Buff,
+            bool hasImmovable1032Buff,
+            bool hasUnlock1032Buff,
+            bool hasCompleteInventory)
+            : this(
+                hasConfirmedData,
+                hasProblemStudent,
+                hasMandarinDuck,
+                isTrueCulprit,
+                hasUnchallengeableStealth,
+                hasWardenReveal,
+                crimeBuffProgress,
+                hasTaunt,
+                tauntSourceSkillId,
+                hasFixed4Buff,
+                hasFixed3Buff,
+                hasImmovable1031Buff,
+                hasImmovable1032Buff,
+                hasUnlock1032Buff,
+                hasCompleteInventory,
+                hasSwallowHasteBuff: false,
+                hasLonelyHasteBuff: false,
+                hasFloatingRoadblockPass: false)
         {
         }
 
@@ -100,7 +150,13 @@ namespace MonsterPathPredictor.Core
             bool hasImmovable1031Buff = false,
             bool hasImmovable1032Buff = false,
             bool hasUnlock1032Buff = false,
-            bool hasCompleteInventory = false)
+            bool hasCompleteInventory = false,
+            bool hasSwallowHasteBuff = false,
+            bool hasLonelyHasteBuff = false,
+            bool hasFloatingRoadblockPass = false,
+            bool hasSkillDamageInvuln = false,
+            bool hasSkillDamageMinusOne = false,
+            bool hasSkillDamageVuln = false)
         {
             HasConfirmedData = hasConfirmedData;
             HasCompleteInventory = hasConfirmedData && hasCompleteInventory;
@@ -117,6 +173,65 @@ namespace MonsterPathPredictor.Core
             HasImmovable1031Buff = hasImmovable1031Buff;
             HasImmovable1032Buff = hasImmovable1032Buff;
             HasUnlock1032Buff = hasUnlock1032Buff;
+            HasSwallowHasteBuff = hasSwallowHasteBuff;
+            HasLonelyHasteBuff = hasLonelyHasteBuff;
+            HasFloatingRoadblockPass = hasFloatingRoadblockPass;
+            HasSkillDamageInvuln = hasSkillDamageInvuln;
+            HasSkillDamageMinusOne = hasSkillDamageMinusOne;
+            HasSkillDamageVuln = hasSkillDamageVuln;
+            HasWhetstoneLowHpBuff = false;
+            HasNancyFirewallCloseRangeBuff = false;
+        }
+
+        internal LiveBuffSummary(
+            bool hasConfirmedData,
+            bool hasProblemStudent,
+            bool hasMandarinDuck,
+            bool isTrueCulprit,
+            bool hasUnchallengeableStealth,
+            bool hasWardenReveal,
+            int crimeBuffProgress,
+            bool hasTaunt,
+            int tauntSourceSkillId,
+            bool hasFixed4Buff,
+            bool hasFixed3Buff,
+            bool hasImmovable1031Buff,
+            bool hasImmovable1032Buff,
+            bool hasUnlock1032Buff,
+            bool hasCompleteInventory,
+            bool hasSwallowHasteBuff,
+            bool hasLonelyHasteBuff,
+            bool hasFloatingRoadblockPass,
+            bool hasSkillDamageInvuln,
+            bool hasSkillDamageMinusOne,
+            bool hasSkillDamageVuln,
+            bool hasWhetstoneLowHpBuff,
+            bool hasNancyFirewallCloseRangeBuff)
+            : this(
+                hasConfirmedData,
+                hasProblemStudent,
+                hasMandarinDuck,
+                isTrueCulprit,
+                hasUnchallengeableStealth,
+                hasWardenReveal,
+                crimeBuffProgress,
+                hasTaunt,
+                tauntSourceSkillId,
+                hasFixed4Buff,
+                hasFixed3Buff,
+                hasImmovable1031Buff,
+                hasImmovable1032Buff,
+                hasUnlock1032Buff,
+                hasCompleteInventory,
+                hasSwallowHasteBuff,
+                hasLonelyHasteBuff,
+                hasFloatingRoadblockPass,
+                hasSkillDamageInvuln,
+                hasSkillDamageMinusOne,
+                hasSkillDamageVuln)
+        {
+            HasWhetstoneLowHpBuff = hasWhetstoneLowHpBuff;
+            HasNancyFirewallCloseRangeBuff = hasNancyFirewallCloseRangeBuff;
         }
     }
 
@@ -376,6 +491,35 @@ namespace MonsterPathPredictor.Core
             return false;
         }
 
+        public bool ContainsUniqueId(long uniqueId)
+        {
+            return uniqueId > 0 && _byUniqueId.ContainsKey(uniqueId);
+        }
+
+        public int CountBuffInstances(int buffId)
+        {
+            int count = 0;
+            foreach (var kv in _byUniqueId)
+            {
+                if (kv.Value.BuffId == buffId) count++;
+            }
+            return count;
+        }
+
+        public bool TryFindBuffUniqueId(int buffId, out long uniqueId)
+        {
+            foreach (var kv in _byUniqueId)
+            {
+                if (kv.Value.BuffId == buffId && kv.Key > 0)
+                {
+                    uniqueId = kv.Key;
+                    return true;
+                }
+            }
+            uniqueId = 0;
+            return false;
+        }
+
         public bool HasAnyExcludedBuff(HashSet<int> excludedIds)
         {
             if (excludedIds == null || excludedIds.Count == 0) return false;
@@ -405,10 +549,28 @@ namespace MonsterPathPredictor.Core
             bool imm1031 = false;
             bool imm1032 = false;
             bool unlock1032 = false;
+            bool swallowHaste = false;
+            bool lonelyHaste = false;
+            bool floatingPass = false;
+            bool skillDmgInvuln = false;
+            bool skillDmgMinusOne = false;
+            bool skillDmgVuln = false;
+            bool whetstoneLowHp = false;
+            bool nancyFirewall = false;
+            bool nancyPvePassive = false;
 
             foreach (var kv in _byUniqueId)
             {
                 var b = kv.Value;
+                if (MonsterDiceModel.IsSkillDamageInvulnBuff(b.BuffId)) skillDmgInvuln = true;
+                else if (MonsterDiceModel.IsSkillDamageMinusOneBuff(b.BuffId))
+                {
+                    skillDmgMinusOne = true;
+                    if (b.BuffId == MonsterDiceModel.BuffIdWhetstoneLowHpMinusOne_50082) whetstoneLowHp = true;
+                    else if (b.BuffId == MonsterDiceModel.BuffIdNancyFirewall_120) nancyFirewall = true;
+                }
+                else if (MonsterDiceModel.IsSkillDamagePlusOneVulnBuff(b.BuffId)) skillDmgVuln = true;
+                else if (b.BuffId == MonsterDiceModel.BuffIdNancyPvePassive_120) nancyPvePassive = true;
                 switch (b.BuffId)
                 {
                     case 2101001: ps = true; break;
@@ -444,11 +606,24 @@ namespace MonsterPathPredictor.Core
                     case MonsterDiceModel.BuffIdUnlock_1032:
                         unlock1032 = true;
                         break;
+                    case MonsterDiceModel.BuffIdSwallowHaste_1043:
+                        swallowHaste = true;
+                        break;
+                    case MonsterDiceModel.BuffIdLonelyHaste_1048:
+                        lonelyHaste = true;
+                        break;
+                    case MonsterDiceModel.BuffIdFloatingPass_305:
+                        floatingPass = true;
+                        break;
                 }
             }
             if (wardenRev) _wardenRevealedLatched = true;
+            bool firewallCloseRange = nancyFirewall && (nancyPvePassive || !_hasCompleteInventory);
             return new LiveBuffSummary(true, ps, md, tc, stealth, wardenRev, crimeProg, taunt, tauntSkill,
-                fixed4, fixed3, imm1031, imm1032, unlock1032, hasCompleteInventory: _hasCompleteInventory);
+                fixed4, fixed3, imm1031, imm1032, unlock1032, hasCompleteInventory: _hasCompleteInventory,
+                hasSwallowHasteBuff: swallowHaste, hasLonelyHasteBuff: lonelyHaste, hasFloatingRoadblockPass: floatingPass,
+                hasSkillDamageInvuln: skillDmgInvuln, hasSkillDamageMinusOne: skillDmgMinusOne, hasSkillDamageVuln: skillDmgVuln,
+                hasWhetstoneLowHpBuff: whetstoneLowHp, hasNancyFirewallCloseRangeBuff: firewallCloseRange);
         }
     }
 

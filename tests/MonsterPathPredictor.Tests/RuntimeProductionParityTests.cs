@@ -2140,6 +2140,857 @@ namespace MonsterPathPredictor.Tests
 
             Assert.Empty(forbidden);
         }
+
+        [Fact]
+        public void Production_R1_RuntimeFixes_H6_M10_M11_L3()
+        {
+            var tracker = CreateActiveTracker();
+
+            // R1-L3: Land-buff-only and prompt-only records immediately mark HasQueuedRouteMutationEvents dirty!
+            Assert.False((bool)Invoke(tracker, "HasQueuedRouteMutationEvents", false));
+            var lbMsg = new LandBuffsS2C();
+            var lbWrap = new LandBuffsS2C.Types.LandBuffsWrap { NodeId = 4, BuffArr = new BuffArray() };
+            lbWrap.BuffArr.Buffs[1] = new Buff { UniqueId = 1, BuffId = 210001 };
+            lbMsg.Buffs.Add(lbWrap);
+            Invoke(tracker, "OnLandBuffsNotify", lbMsg);
+            Assert.True((bool)Invoke(tracker, "HasQueuedRouteMutationEvents", false));
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var rbMap = GetField<Dictionary<int, bool>>(tracker, "_protocolRoadblockByLand");
+            Assert.True(rbMap.TryGetValue(4, out bool isRb) && isRb);
+
+            byte[] ToBytes(Google.Protobuf.IMessage msg)
+            {
+                using (var ms = new System.IO.MemoryStream())
+                {
+                    using (var cos = new Google.Protobuf.CodedOutputStream(ms, leaveOpen: true))
+                        msg.WriteTo(cos);
+                    return ms.ToArray();
+                }
+            }
+
+            // R1-M11: Open 5027 prompt for Sn=42; stale 5077 Stop=true for Sn=41 must NOT clear Sn=42;
+            // 5077 Stop=true with no Info clears without opening a prompt; duplicate 1015 does NOT clear, accepted 1117 DOES clear!
+            int epoch = (int)typeof(MonsterStateTracker).GetField("_collectionEpoch", AnyInstance).GetValue(tracker);
+            var open5027 = new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5027, PlayerId = 10, Sn = 42, Data = Array.Empty<byte>() };
+            Invoke(tracker, "HandleRawActionMovePrompt", open5027, epoch);
+            Assert.True((bool)Invoke(tracker, "HasQueuedRouteMutationEvents", false));
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(tracker.CurrentMovePrompt.IsActive);
+            Assert.Equal(10L, tracker.CurrentMovePrompt.ActorPlayerId);
+            Assert.Equal(42L, tracker.CurrentMovePrompt.ActionSn);
+
+            var staleClear = new CesiumLoader.SDK.Gameplay.RawActionEvent
+            {
+                Id = 5077,
+                PlayerId = 10,
+                Sn = 41,
+                Data = ToBytes(new StopOrContinueC2S { Info = new ActionInfo { Sn = 41 }, Stop = true })
+            };
+            Invoke(tracker, "HandleRawActionMovePrompt", staleClear, epoch);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(tracker.CurrentMovePrompt.IsActive);
+            Assert.Equal(42L, tracker.CurrentMovePrompt.ActionSn);
+
+            // R2-M11: Unnumbered 5077 Stop=true is StopOrContinue-scoped and MUST NOT clear an active 5027 Move prompt!
+            var noInfoStop = new CesiumLoader.SDK.Gameplay.RawActionEvent
+            {
+                Id = 5077,
+                PlayerId = 10,
+                Sn = 0,
+                Data = ToBytes(new StopOrContinueC2S { Stop = true })
+            };
+            Invoke(tracker, "HandleRawActionMovePrompt", noInfoStop, epoch);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(tracker.CurrentMovePrompt.IsActive);
+            Assert.Equal(42L, tracker.CurrentMovePrompt.ActionSn);
+
+            // Matching 5027 Move submission clears the 5027 Move prompt without opening a phantom prompt:
+            var moveAnswer = new CesiumLoader.SDK.Gameplay.RawActionEvent
+            {
+                Id = 5027,
+                PlayerId = 10,
+                Sn = 0,
+                Data = ToBytes(new MoveC2S { Direction = 1 })
+            };
+            Invoke(tracker, "HandleRawActionMovePrompt", moveAnswer, epoch);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(tracker.CurrentMovePrompt.IsActive);
+
+            // Unnumbered 5077 Stop=true DOES clear an active 5077 StopOrContinue prompt without opening a phantom prompt:
+            var openStop = new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5077, PlayerId = 10, Sn = 420, Data = Array.Empty<byte>() };
+            Invoke(tracker, "HandleRawActionMovePrompt", openStop, epoch);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(tracker.CurrentMovePrompt.IsActive);
+            Assert.Equal(ActiveMovePromptKind.StopOrContinue, tracker.CurrentMovePrompt.Kind);
+            Invoke(tracker, "HandleRawActionMovePrompt", noInfoStop, epoch);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(tracker.CurrentMovePrompt.IsActive);
+
+            // Seed round 1 first, reopen prompt, verify duplicate round 1015 does NOT clear, then accepted 1117 round 2 DOES clear!
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 1 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var open43 = new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5027, PlayerId = 10, Sn = 43, Data = Array.Empty<byte>() };
+            Invoke(tracker, "HandleRawActionMovePrompt", open43, epoch);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(tracker.CurrentMovePrompt.IsActive);
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 1 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(tracker.CurrentMovePrompt.IsActive);
+            Invoke(tracker, "OnGameRoundChangedNotify", new GameRoundChangeS2C { Round = 2 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(tracker.CurrentMovePrompt.IsActive);
+
+            // R1-M10: Snapshot seeds Crane at CD=1 -> retransmitted 1018 spawn with same identity must NOT reset CD to 0!
+            var room = new Room { Id = 777, StartTime = 888, Round = 2, State = Room.Types.State.Running };
+            var craneHero = new Hero { HeroId = 1045, Hp = 20, MaxHp = 20, NodeId = 3, MonsterIndex = 1, UniqueNum = 77, MonsterType = Hero.Types.MonsterType.PveBoss };
+            craneHero.SkillCds[104501] = 1;
+            room.Monsters.Add(new Player { Id = 845, Hero = craneHero });
+            Invoke(tracker, "OnFullRoomSnapshotNotify", room);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var cdTracker = GetField<MonsterSkillCooldownTracker>(tracker, "_skillCooldownTracker");
+            Assert.True(cdTracker.TryGetRemaining(845, 2, out int cdBefore));
+            Assert.Equal(1, cdBefore);
+            var retransmit = new MonsterRefreshS2C { Monster = new Player { Id = 845, Hero = new Hero { HeroId = 1045, Hp = 20, MaxHp = 20, NodeId = 3, MonsterIndex = 1, UniqueNum = 77 } } };
+            Invoke(tracker, "OnMonsterRefreshNotify", retransmit);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(845, 2, out int cdAfter));
+            Assert.Equal(1, cdAfter);
+
+            // R1-H6: Inferred reconnect cutoff drops stale pre-reconnect prompt queued earlier!
+            var open44 = new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5027, PlayerId = 10, Sn = 44, Data = Array.Empty<byte>() };
+            Invoke(tracker, "HandleRawActionMovePrompt", open44, epoch);
+            typeof(MonsterStateTracker).GetField("_lastFullSnapshotResetSeq", AnyInstance).SetValue(tracker, 999999L);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(tracker.CurrentMovePrompt.IsActive);
+        }
+
+        [Fact]
+        public void Production_R1_M5_M6_BornZeroValidation_AndPartialRosterMerge()
+        {
+            // R1-M6: ResolveValidatedBornLandId rejects unset 0 on non-Born tile, accepts 0 when tile 0 IS a BornTile!
+            var board = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1 }),
+                new LandNodeSnapshot(1, new[] { 0 })
+            });
+            GameLogic.RoomPlayer MakeUninitRoomPlayer(Hero hero)
+            {
+                var rp = (GameLogic.RoomPlayer)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.RoomPlayer));
+                typeof(GameLogic.RoomPlayer).GetField("serverPlayer", AnyInstance).SetValue(rp, new Player { Id = 1, Hero = hero });
+                return rp;
+            }
+            var pZero = MakeUninitRoomPlayer(new Hero { HeroId = 101, BeBornNodeId = 0 });
+            var pOne = MakeUninitRoomPlayer(new Hero { HeroId = 102, BeBornNodeId = 1 });
+            var nonBornStops = new Dictionary<int, TileStopFlags> { [1] = TileStopFlags.BornTile };
+            Assert.Equal(-1, LandingChoiceReader.ResolveValidatedBornLandId(null, pZero, board, nonBornStops));
+            Assert.Equal(1, LandingChoiceReader.ResolveValidatedBornLandId(null, pOne, board, nonBornStops));
+            var zeroBornStops = new Dictionary<int, TileStopFlags> { [0] = TileStopFlags.BornTile };
+            Assert.Equal(0, LandingChoiceReader.ResolveValidatedBornLandId(null, pZero, board, zeroBornStops));
+
+            // R1-M5: Partial player roster update merges BornLandId, Hp, HasHp, IgnoresRoadblocks on existing player!
+            var ctrl = (MonsterPathController)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MonsterPathController));
+            var prev = new List<TrackedPlayer>
+            {
+                new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 0, Hp = 10, HasHp = true, IgnoresRoadblocks = true, IsAlive = true, IsTargetable = true, CanBeAttacked = true },
+                new TrackedPlayer { PlayerId = 2, Slot = 1, LandId = 1, BornLandId = 1, Hp = 10, HasHp = true, IgnoresRoadblocks = false, IsAlive = true, IsTargetable = true, CanBeAttacked = true }
+            };
+            typeof(MonsterPathController).GetField("_players", AnyInstance).SetValue(ctrl, prev);
+            typeof(MonsterPathController).GetField("_board", AnyInstance).SetValue(ctrl, board);
+            var vsField = typeof(MonsterPathController).GetField("_virtualSandbox", AnyInstance);
+            vsField.SetValue(ctrl, Activator.CreateInstance(vsField.FieldType));
+            typeof(MonsterPathController).GetField("_tracker", AnyInstance).SetValue(ctrl, CreateActiveTracker());
+            var pkField = typeof(MonsterPathController).GetField("_picker", AnyInstance);
+            pkField.SetValue(ctrl, Activator.CreateInstance(pkField.FieldType));
+            var lcField = typeof(MonsterPathController).GetField("_landingThreatCache", AnyInstance);
+            if (lcField != null) lcField.SetValue(ctrl, Activator.CreateInstance(lcField.FieldType));
+            var pcField = typeof(MonsterPathController).GetField("_planCache", AnyInstance);
+            if (pcField != null) pcField.SetValue(ctrl, Activator.CreateInstance(pcField.FieldType));
+            var partialIncoming = new List<TrackedPlayer>
+            {
+                new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 1, Hp = 2, HasHp = true, IgnoresRoadblocks = false, IsAlive = true, IsTargetable = true, CanBeAttacked = true }
+            };
+            Invoke(ctrl, "MergePartialPlayerUpdates", partialIncoming);
+            Assert.Equal(2, prev.Count);
+            var m1 = prev.Find(x => x.PlayerId == 1);
+            Assert.Equal(1, m1.BornLandId);
+            Assert.Equal(2, m1.Hp);
+            Assert.True(m1.HasHp);
+            Assert.False(m1.IgnoresRoadblocks);
+            // If HP becomes unreadable in a later partial update, HasHp MUST drop to false (not retain stale Hp=2)!
+            Invoke(ctrl, "MergePartialPlayerUpdates", new List<TrackedPlayer>
+            {
+                new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 1, BornLandId = -1, Hp = 0, HasHp = false, IgnoresRoadblocks = false, IsAlive = true, IsTargetable = true, CanBeAttacked = true }
+            });
+            Assert.False(m1.HasHp);
+        }
+
+        [Fact]
+        public void Production_R2_RuntimeFixes_H4_M1_M6_M7_M9_M10_M11_M16_M18_M19()
+        {
+            byte[] ToBytes(Google.Protobuf.IMessage msg)
+            {
+                using (var ms = new System.IO.MemoryStream())
+                {
+                    using (var cos = new Google.Protobuf.CodedOutputStream(ms, leaveOpen: true))
+                        msg.WriteTo(cos);
+                    return ms.ToArray();
+                }
+            }
+
+            var tracker = CreateActiveTracker();
+            int epoch = (int)typeof(MonsterStateTracker).GetField("_collectionEpoch", AnyInstance).GetValue(tracker);
+
+            // R2-H4: Snapshot seeds Crane 845 at CD=1 + populated live roster (_rosterAliveMonsterIds!) -> retransmitted 1018 preserves CD=1!
+            var room = new Room { Id = 777, StartTime = 888, Round = 2, MapIndex = 1, State = Room.Types.State.Running };
+            var craneHero = new Hero { HeroId = 1045, Hp = 20, MaxHp = 20, NodeId = 3, MonsterIndex = 1, UniqueNum = 77, MonsterType = Hero.Types.MonsterType.PveBoss };
+            craneHero.SkillCds[104501] = 1;
+            room.Monsters.Add(new Player { Id = 845, Hero = craneHero });
+            var rbArr = new BuffArray();
+            rbArr.Buffs[1] = new Buff { UniqueId = 1, BuffId = 210001 };
+            room.LandBuffs[5] = rbArr;
+            Invoke(tracker, "OnFullRoomSnapshotNotify", room);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+
+            // Populate live roster marker (reproducing R2-H4 failure where hasExistingIncarnation wiped snapshot identity!)
+            var aliveSet = GetField<HashSet<long>>(tracker, "_rosterAliveMonsterIds");
+            aliveSet.Add(845);
+            var cdTracker = GetField<MonsterSkillCooldownTracker>(tracker, "_skillCooldownTracker");
+            Assert.True(cdTracker.TryGetRemaining(845, 2, out int cdBefore));
+            Assert.Equal(1, cdBefore);
+            var retransmit = new MonsterRefreshS2C { Monster = new Player { Id = 845, Hero = new Hero { HeroId = 1045, Hp = 20, MaxHp = 20, NodeId = 3, MonsterIndex = 1, UniqueNum = 77 } } };
+            Invoke(tracker, "OnMonsterRefreshNotify", retransmit);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(845, 2, out int cdAfter));
+            Assert.Equal(1, cdAfter);
+
+            // R2-M19 + R4-M8: Snapshot for new layout (MapIndex=1, roadblock at 5) received BEFORE board discovery
+            // stays isolated in _pendingSnapshotRoadblockByLand and promotes into _protocolRoadblockByLand when MapIndex=1 loads!
+            var pendingRb = GetField<Dictionary<int, bool>>(tracker, "_pendingSnapshotRoadblockByLand");
+            var protoRb = GetField<Dictionary<int, bool>>(tracker, "_protocolRoadblockByLand");
+            Assert.True(pendingRb.TryGetValue(5, out bool rbBefore) && rbBefore);
+            var newBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1 }),
+                new LandNodeSnapshot(1, new[] { 0, 5 }),
+                new LandNodeSnapshot(5, new[] { 1 })
+            });
+            typeof(MonsterStateTracker).GetField("_capturedMapIndex", AnyInstance).SetValue(tracker, 1);
+            tracker.NotifyBoardTopologyChanged(newBoard);
+            Assert.True(protoRb.TryGetValue(5, out bool rbAfter) && rbAfter);
+
+            // R2-M1: Wire 5056 with keyed CD=4 -> known CD=4; sentinel 98 -> unknown; unkeyed OnSkillUsed without live CD -> retains unknown!
+            var uec4 = new UseEffectCardS2C { PlayerId = 845, UseSkill = true, SkillId = 104501 };
+            uec4.SkillCds[104501] = 4;
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 845, Data = ToBytes(uec4) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(845, 2, out int keyedCd4));
+            Assert.Equal(4, keyedCd4);
+
+            var uec98 = new UseEffectCardS2C { PlayerId = 845, UseSkill = true, SkillId = 104501 };
+            uec98.SkillCds[104501] = 98;
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 845, Data = ToBytes(uec98) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.TryGetRemaining(845, 2, out _));
+
+            // Unkeyed SDK SkillUsed on another Crane 846 (no live roster CD) MUST retain unknown, NOT fabricate default 2!
+            Invoke(tracker, "OnSkillUsed", 846L, 104501);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.TryGetRemaining(846, 2, out _));
+
+            // R2-M6 + R3-L2: Cast below _lastFullSnapshotResetSeq cutoff is rejected from BOTH cooldown tracker AND _recentSkills
+            // through BOTH drains (DrainLiveAttrAndRelocationQueues + DrainEventQueues), while a fresh post-cutoff control enters _recentSkills!
+            Invoke(tracker, "DrainEventQueues");
+            var recentSkills = GetField<System.Collections.IList>(tracker, "_recentSkills");
+            recentSkills.Clear();
+            long resetSeq = (long)typeof(MonsterStateTracker).GetField("_lastFullSnapshotResetSeq", AnyInstance).GetValue(tracker);
+            double nowMonotonic = (double)typeof(MonsterStateTracker).GetMethod("MonotonicSeconds", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic).Invoke(null, null);
+            var skillCastType = typeof(MonsterStateTracker).GetNestedType("SkillCastRecord", AnyInstance);
+            var staleCastObj = Activator.CreateInstance(skillCastType);
+            skillCastType.GetField("EventSeq").SetValue(staleCastObj, Math.Max(1L, resetSeq - 1));
+            skillCastType.GetField("CasterPlayerId").SetValue(staleCastObj, 847L);
+            skillCastType.GetField("SkillId").SetValue(staleCastObj, 104501);
+            skillCastType.GetField("MatchRoomId").SetValue(staleCastObj, 777L);
+            skillCastType.GetField("MatchStartTime").SetValue(staleCastObj, 888L);
+            skillCastType.GetField("MatchGeneration").SetValue(staleCastObj, tracker.MatchGeneration);
+            skillCastType.GetField("LayoutGeneration").SetValue(staleCastObj, tracker.CurrentLayoutGeneration);
+            skillCastType.GetField("TimestampSec").SetValue(staleCastObj, nowMonotonic);
+            var skillQueue = typeof(MonsterStateTracker).GetField("_skillQueue", AnyInstance).GetValue(tracker);
+            skillQueue.GetType().GetMethod("Enqueue").Invoke(skillQueue, new[] { staleCastObj });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "DrainEventQueues");
+            Assert.Empty(recentSkills);
+
+            // Fresh-cast control: post-cutoff cast MUST enter _recentSkills after the exact same two drains!
+            var freshCastObj = Activator.CreateInstance(skillCastType);
+            skillCastType.GetField("EventSeq").SetValue(freshCastObj, resetSeq + 1000L);
+            skillCastType.GetField("CasterPlayerId").SetValue(freshCastObj, 848L);
+            skillCastType.GetField("SkillId").SetValue(freshCastObj, 104501);
+            skillCastType.GetField("MatchRoomId").SetValue(freshCastObj, 777L);
+            skillCastType.GetField("MatchStartTime").SetValue(freshCastObj, 888L);
+            skillCastType.GetField("MatchGeneration").SetValue(freshCastObj, tracker.MatchGeneration);
+            skillCastType.GetField("LayoutGeneration").SetValue(freshCastObj, tracker.CurrentLayoutGeneration);
+            skillCastType.GetField("TimestampSec").SetValue(freshCastObj, nowMonotonic);
+            skillQueue.GetType().GetMethod("Enqueue").Invoke(skillQueue, new[] { freshCastObj });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "DrainEventQueues");
+            Assert.Single(recentSkills);
+            Assert.Equal(848L, (long)skillCastType.GetField("CasterPlayerId").GetValue(recentSkills[0]));
+            recentSkills.Clear();
+
+            // R2-M11: Delayed unnumbered 5078 (StopOrContinueS2C) for stop prompt 41 preserves newer Move prompt 42!
+            Invoke(tracker, "HandleRawActionMovePrompt", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5077, PlayerId = 10, Sn = 41, Data = Array.Empty<byte>() }, epoch);
+            Invoke(tracker, "HandleRawActionMovePrompt", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5027, PlayerId = 10, Sn = 42, Data = Array.Empty<byte>() }, epoch);
+            Invoke(tracker, "OnStopOrContinueNotify", new StopOrContinueS2C { PlayerId = 10, Stop = false });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(tracker.CurrentMovePrompt.IsActive);
+            Assert.Equal(ActiveMovePromptKind.Move, tracker.CurrentMovePrompt.Kind);
+            Assert.Equal(42L, tracker.CurrentMovePrompt.ActionSn);
+
+            // R2-M16: Draining a lone 1013 roadblock change advances _appliedStateRevision (so HasLiveUnitStateChanged detects it after drain)!
+            long revBefore = (long)typeof(MonsterStateTracker).GetField("_appliedStateRevision", AnyInstance).GetValue(tracker);
+            var lbMsg = new LandBuffsS2C();
+            var lbWrap = new LandBuffsS2C.Types.LandBuffsWrap { NodeId = 1, BuffArr = new BuffArray() };
+            lbWrap.BuffArr.Buffs[1] = new Buff { UniqueId = 9, BuffId = 210001 };
+            lbMsg.Buffs.Add(lbWrap);
+            Invoke(tracker, "OnLandBuffsNotify", lbMsg);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            long revAfter = (long)typeof(MonsterStateTracker).GetField("_appliedStateRevision", AnyInstance).GetValue(tracker);
+            Assert.True(revAfter > revBefore);
+
+            // R2-M18: Provisional round N+1 established by action start before 1015 confirmation must NOT double-age cooldown!
+            var roundTracker = GetField<ActionRoundTracker>(tracker, "_roundTracker");
+            aliveSet.Add(845);
+            aliveSet.Add(846);
+            roundTracker.ObserveExplicitRoundChange(5);
+            roundTracker.ObserveExplicitActionStart(845, 5, id => aliveSet.Contains(id), _ => false); // 845 acts in round 5
+            roundTracker.ObserveExplicitActionStart(846, 5, id => aliveSet.Contains(id), _ => false); // 846 acts in round 5 (marks 845 acted)
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 845 }); // 845 repeats -> provisional round 6!
+            var uecProvisional = new UseEffectCardS2C { PlayerId = 845, UseSkill = true, SkillId = 104501 };
+            uecProvisional.SkillCds[104501] = 2;
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 845, Data = ToBytes(uecProvisional) });
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 6 }); // confirms round 6
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.Equal(6, roundTracker.EffectiveRoundNumber);
+            Assert.True(cdTracker.TryGetRemaining(845, roundTracker.EffectiveRoundNumber, out int provCd));
+            Assert.Equal(2, provCd);
+
+            // R2-M9: Multi-Born board with unset proto 0 & unavailable live data MUST return -1 (unknown)!
+            var multiBornBoard = new BoardGraph(new[] { new LandNodeSnapshot(0, new[] { 8 }), new LandNodeSnapshot(8, new[] { 0 }) });
+            var multiBornStops = new Dictionary<int, TileStopFlags> { [0] = TileStopFlags.BornTile, [8] = TileStopFlags.BornTile };
+            var rpUnset = (GameLogic.RoomPlayer)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.RoomPlayer));
+            typeof(GameLogic.RoomPlayer).GetField("serverPlayer", AnyInstance).SetValue(rpUnset, new Player { Id = 1, Hero = new Hero { HeroId = 101, BeBornNodeId = 0 } });
+            Assert.Equal(-1, LandingChoiceReader.ResolveValidatedBornLandId(null, rpUnset, multiBornBoard, multiBornStops));
+
+            // R2-M10: ComputeSearchChainFingerprint (used by ComputeSearchPathsFingerprint) must inspect beyond depth 64
+            // (mutation or cycle at ancestor 70 changes the fingerprint)!
+            var nodes = new List<Tuple<int, int[], object>>();
+            Tuple<int, int[], object> BuildChain(int depth)
+            {
+                Tuple<int, int[], object> cur = null;
+                for (int d = depth; d >= 0; d--)
+                {
+                    cur = Tuple.Create(d, new[] { d }, (object)cur);
+                    nodes.Add(cur);
+                }
+                return cur;
+            }
+            var root = BuildChain(75);
+            ulong fp1 = LandingChoiceReader.ComputeSearchChainFingerprint(
+                new[] { root }, n => n.Item1, n => n.Item2, n => (Tuple<int, int[], object>)n.Item3);
+            // Mutate ancestor 70's path segment IN-PLACE (same object references, deep ancestor value changed!)
+            nodes[5].Item2[0] = 999;
+            ulong fp2 = LandingChoiceReader.ComputeSearchChainFingerprint(
+                new[] { root }, n => n.Item1, n => n.Item2, n => (Tuple<int, int[], object>)n.Item3);
+            Assert.NotEqual(fp1, fp2);
+
+            // R2-M7: Overflow stamp from parked other match (999/1111) MUST NOT invalidate active match (777/888),
+            // and promoting incoming match (999/1111) MUST preserve its overflow stamp until superseded!
+            var recordOvMethod = typeof(MonsterStateTracker).GetMethod("RecordStreamOverflowLocked", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var skillOvList = typeof(MonsterStateTracker).GetField("_skillQueueOverflows", AnyInstance).GetValue(tracker);
+            recordOvMethod.Invoke(null, new object[] { skillOvList, 9999999L, 999L, 1111L, tracker.MatchGeneration, 0L });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.HasOverflowedUnknown); // Active match 777/888 unaffected!
+            Func<long, long, int, bool> matchIncoming = (rid, st, mg) => rid == 999L && st == 1111L;
+            Invoke(tracker, "PromoteOrClearParkedV12RecordsOnMatchSwitch", tracker.MatchGeneration + 1, tracker.CurrentLayoutGeneration, matchIncoming);
+            var promotedSkillOv = typeof(MonsterStateTracker).GetField("_skillQueueOverflows", AnyInstance).GetValue(tracker);
+            Assert.Equal(1, (int)promotedSkillOv.GetType().GetProperty("Count").GetValue(promotedSkillOv));
+        }
+
+        [Fact]
+        public void Production_R3_RuntimeFixes_M2_M3_M4_M6_M7_M8_M9_M10()
+        {
+            var tracker = CreateActiveTracker();
+            int epoch = (int)typeof(MonsterStateTracker).GetField("_collectionEpoch", AnyInstance).GetValue(tracker);
+            var cdTracker = GetField<MonsterSkillCooldownTracker>(tracker, "_skillCooldownTracker");
+            var roundTracker = GetField<ActionRoundTracker>(tracker, "_roundTracker");
+            var aliveSet = GetField<HashSet<long>>(tracker, "_rosterAliveMonsterIds");
+
+            static byte[] ToBytes(Google.Protobuf.IMessage msg)
+            {
+                using var ms = new System.IO.MemoryStream();
+                using (var cos = new Google.Protobuf.CodedOutputStream(ms, leaveOpen: true))
+                {
+                    msg.WriteTo(cos);
+                }
+                return ms.ToArray();
+            }
+
+            // R3-M2: Snapshot Crane with CD=1 and default UniqueNum=0, MonsterIndex=0 -> retransmitting 1018
+            // with SkillCds[104501]=1 MUST keep known CD=1 (NOT reset to ready CD=0)!
+            var snapRoom = new Room { Id = 777, StartTime = 888, Round = 2, MapIndex = 0, Difficulty = 2, State = Room.Types.State.Running };
+            var snapHero = new Hero { HeroId = 1045, NodeId = 4, Hp = 10, MaxHp = 10, MonsterIndex = 0, UniqueNum = 0 };
+            snapHero.SkillCds[104501] = 1;
+            snapRoom.Monsters.Add(new Player { Id = 910, Hero = snapHero });
+            var snapHero2 = new Hero { HeroId = 1045, NodeId = 6, Hp = 10, MaxHp = 10, MonsterIndex = 0, UniqueNum = 0 };
+            snapHero2.SkillCds[104501] = 2;
+            snapRoom.Monsters.Add(new Player { Id = 911, Hero = snapHero2 });
+            Invoke(tracker, "OnFullRoomSnapshotNotify", snapRoom);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(910, 2, out int cdBeforeRetrans));
+            Assert.Equal(1, cdBeforeRetrans);
+
+            var retransHero = new Hero { HeroId = 1045, NodeId = 4, Hp = 10, MaxHp = 10, MonsterIndex = 0, UniqueNum = 0 };
+            retransHero.SkillCds[104501] = 1;
+            Invoke(tracker, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = new Player { Id = 910, Hero = retransHero } });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(910, 2, out int cdAfterRetrans));
+            Assert.Equal(1, cdAfterRetrans);
+
+            // R3-M3: Wire 5056 keyed sentinel 98 followed by SDK OnSkillUsed MUST stay unknown (NEVER overwritten by SDK pre-handler sample)!
+            var uec98 = new UseEffectCardS2C { PlayerId = 910, UseSkill = true, SkillId = 104501 };
+            uec98.SkillCds[104501] = 98;
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 910, Data = ToBytes(uec98) });
+            Invoke(tracker, "OnSkillUsed", 910L, 104501);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.TryGetRemaining(910, 2, out _));
+
+            // R3-M4 (part a): Unit-scoped skill overflow for unit 910 MUST NOT invalidate independently known unit 911!
+            var recordOvMethod = typeof(MonsterStateTracker).GetMethod("RecordStreamOverflowLocked", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var skillOvStore = typeof(MonsterStateTracker).GetField("_skillQueueOverflows", AnyInstance).GetValue(tracker);
+            recordOvMethod.Invoke(null, new object[] { skillOvStore, 999999L, 777L, 888L, tracker.MatchGeneration, 910L });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.TryGetRemaining(910, 2, out _));
+            Assert.True(cdTracker.TryGetRemaining(911, 2, out int cd911StillKnown));
+            Assert.Equal(2, cd911StillKnown);
+
+            // R3-M4 (part b) + R4-L4: Room-indexed overflow store compacts per-room units into a room wildcard
+            // without ever overwriting an earlier room's stamp!
+            var testOvStore = Activator.CreateInstance(skillOvStore.GetType());
+            recordOvMethod.Invoke(null, new object[] { testOvStore, 100L, 5001L, 1001L, 1, 10L });
+            for (int u = 1; u <= 16; u++)
+            {
+                recordOvMethod.Invoke(null, new object[] { testOvStore, 200L + u, 5002L, 1002L, 1, 100L + u });
+            }
+            var stampType = typeof(MonsterStateTracker).GetNestedType("StreamOverflowStamp", AnyInstance);
+            var copiedList = (System.Collections.IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(stampType));
+            testOvStore.GetType().GetMethod("CopyTo").Invoke(testOvStore, new object[] { copiedList });
+            bool keptRoom5001 = false;
+            bool keptRoom5002 = false;
+            foreach (var item in copiedList)
+            {
+                long rid = (long)item.GetType().GetField("MatchRoomId").GetValue(item);
+                if (rid == 5001L) keptRoom5001 = true;
+                if (rid == 5002L) keptRoom5002 = true;
+            }
+            Assert.True(keptRoom5001, "R3-M4: Earlier room 5001 loss record must NOT be overwritten!");
+            Assert.True(keptRoom5002, "R3-M4: Room 5002 compacted loss record must be preserved!");
+            Assert.Equal(2, copiedList.Count);
+
+            // R3-M6: Board with Born tiles 0 & 8, non-null live BattlePlayerData with no matching slot (GetBornLandId()->0)
+            // + valid proto BeBornNodeId=8 MUST return 8 (NOT 0); AND NotifyBoardTopologyChanged clears cached BornLandId!
+            var multiBornBoard = new BoardGraph(new[] { new LandNodeSnapshot(0, new[] { 8 }), new LandNodeSnapshot(8, new[] { 0 }) });
+            var multiBornStops = new Dictionary<int, TileStopFlags> { [0] = TileStopFlags.BornTile, [8] = TileStopFlags.BornTile };
+            var rp8 = (GameLogic.RoomPlayer)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.RoomPlayer));
+            typeof(GameLogic.RoomPlayer).GetField("serverPlayer", AnyInstance).SetValue(rp8, new Player { Id = 1, Slot = 2, Hero = new Hero { HeroId = 101, BeBornNodeId = 8 } });
+            var pdNoSlot = (GameLogic.BattlePlayerData)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.BattlePlayerData));
+            typeof(GameLogic.BattlePlayerData).GetField("player", AnyInstance).SetValue(pdNoSlot, rp8);
+            Assert.Equal(8, LandingChoiceReader.ResolveValidatedBornLandId(pdNoSlot, rp8, multiBornBoard, multiBornStops, new Dictionary<int, int> { [0] = 0 }));
+            // Explicit slot 0 -> tile 0 IS accepted even when protoBorn is stale 8!
+            typeof(GameLogic.RoomPlayer).GetField("serverPlayer", AnyInstance).SetValue(rp8, new Player { Id = 1, Slot = 0, Hero = new Hero { HeroId = 101, BeBornNodeId = 8 } });
+            Assert.Equal(0, LandingChoiceReader.ResolveValidatedBornLandId(pdNoSlot, rp8, multiBornBoard, multiBornStops, new Dictionary<int, int> { [0] = 0, [1] = 8 }));
+
+            var confirmedHeroFields = (System.Collections.IDictionary)typeof(MonsterStateTracker).GetField("_confirmedHeroFields", AnyInstance).GetValue(tracker);
+            var hcType = typeof(MonsterStateTracker).GetNestedType("ConfirmedHeroCache", AnyInstance);
+            var hcInst = Activator.CreateInstance(hcType);
+            hcType.GetField("BornLandId").SetValue(hcInst, 8);
+            hcType.GetField("HasBornLandId").SetValue(hcInst, true);
+            confirmedHeroFields[1L] = hcInst;
+            tracker.NotifyBoardTopologyChanged(multiBornBoard);
+            Assert.False((bool)hcType.GetField("HasBornLandId").GetValue(hcInst));
+            Assert.Equal(-1, (int)hcType.GetField("BornLandId").GetValue(hcInst));
+
+            // R3-M7: Stop prompt 41 -> round advance -> stop prompt 42 for same actor -> delayed unnumbered 5078 preserves prompt 42!
+            Invoke(tracker, "HandleRawActionMovePrompt", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5077, PlayerId = 10, Sn = 41, Data = Array.Empty<byte>() }, epoch);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 3 });
+            Invoke(tracker, "HandleRawActionMovePrompt", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5077, PlayerId = 10, Sn = 42, Data = Array.Empty<byte>() }, epoch);
+            Invoke(tracker, "OnStopOrContinueNotify", new StopOrContinueS2C { PlayerId = 10, Stop = false });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(tracker.CurrentMovePrompt.IsActive);
+            Assert.Equal(ActiveMovePromptKind.StopOrContinue, tracker.CurrentMovePrompt.Kind);
+            Assert.Equal(42L, tracker.CurrentMovePrompt.ActionSn);
+
+            // R3-M8: Split provisional round 6 across TWO drains -> Drain 2 cast + round-6 confirmation MUST stay CD=2 (not CD=1)!
+            aliveSet.Add(911);
+            aliveSet.Add(912);
+            roundTracker.ObserveExplicitRoundChange(5);
+            roundTracker.ObserveExplicitActionStart(911, 5, id => aliveSet.Contains(id), _ => false);
+            roundTracker.ObserveExplicitActionStart(912, 5, id => aliveSet.Contains(id), _ => false);
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 911 }); // establishes provisional round 6
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues"); // Drain 1 completes!
+            Assert.Equal(6, roundTracker.EffectiveRoundNumber);
+            var uecSplit = new UseEffectCardS2C { PlayerId = 911, UseSkill = true, SkillId = 104501 };
+            uecSplit.SkillCds[104501] = 2;
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 911, Data = ToBytes(uecSplit) });
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 6 }); // Drain 2 confirms round 6
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(911, roundTracker.EffectiveRoundNumber, out int splitCd));
+            Assert.Equal(2, splitCd);
+
+            // R3-M9: Live fallback supplies roadblock 5 (empty protocol map), then 1013 explicitly clears block 5 -> _appliedStateRevision MUST advance!
+            typeof(MonsterStateTracker).GetField("_hasProtocolLandBuffBaseline", AnyInstance).SetValue(tracker, false);
+            var protoRb = GetField<Dictionary<int, bool>>(tracker, "_protocolRoadblockByLand");
+            protoRb.Clear();
+            var stopMap = GetField<Dictionary<int, TileStopFlags>>(tracker, "_tileStopMap");
+            stopMap[5] = TileStopFlags.ForcedRoadblock;
+            long revBeforeClear = (long)typeof(MonsterStateTracker).GetField("_appliedStateRevision", AnyInstance).GetValue(tracker);
+            var clearMsg = new LandBuffsS2C();
+            clearMsg.Buffs.Add(new LandBuffsS2C.Types.LandBuffsWrap { NodeId = 5, BuffArr = new BuffArray() });
+            Invoke(tracker, "OnLandBuffsNotify", clearMsg);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            long revAfterClear = (long)typeof(MonsterStateTracker).GetField("_appliedStateRevision", AnyInstance).GetValue(tracker);
+            Assert.True(revAfterClear > revBeforeClear, "R3-M9: Explicit 1013 clear overriding live fallback roadblock must advance _appliedStateRevision!");
+
+            // R3-M10: Pending 1113 for map 1 with roadblock 5 -> board ack while _capturedMapIndex=-1 MUST NOT consume it;
+            // subsequent matching map 1 transition MUST preserve roadblock 5!
+            var pendingRoom = new Room { Id = 777, StartTime = 888, Round = 7, MapIndex = 1, Difficulty = 2, State = Room.Types.State.Running };
+            var pendingRbArr = new BuffArray();
+            pendingRbArr.Buffs[1] = new Buff { UniqueId = 1, BuffId = 210001 };
+            pendingRoom.LandBuffs[5] = pendingRbArr;
+            typeof(MonsterStateTracker).GetField("_capturedMapIndex", AnyInstance).SetValue(tracker, -1);
+            Invoke(tracker, "OnFullRoomSnapshotNotify", pendingRoom);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "ConfirmPendingSnapshotRoadblocksForBoard", tracker.CurrentLayoutGeneration);
+            Assert.True((bool)typeof(MonsterStateTracker).GetField("_protocolRoadblockPendingBoardAck", AnyInstance).GetValue(tracker));
+            typeof(MonsterStateTracker).GetField("_capturedMapIndex", AnyInstance).SetValue(tracker, 1);
+            var map1Board = new BoardGraph(new[] { new LandNodeSnapshot(0, new[] { 5 }), new LandNodeSnapshot(5, new[] { 0 }) });
+            tracker.NotifyBoardTopologyChanged(map1Board);
+            Assert.False((bool)typeof(MonsterStateTracker).GetField("_protocolRoadblockPendingBoardAck", AnyInstance).GetValue(tracker));
+            Assert.True(protoRb.TryGetValue(5, out bool rbMap1) && rbMap1);
+        }
+
+        [Fact]
+        public void Production_R4_RuntimeFixes_M3_M4_M5_M7_M8_L4()
+        {
+            var tracker = CreateActiveTracker();
+            int epoch = (int)typeof(MonsterStateTracker).GetField("_collectionEpoch", AnyInstance).GetValue(tracker);
+            var cdTracker = GetField<MonsterSkillCooldownTracker>(tracker, "_skillCooldownTracker");
+
+            static byte[] ToBytes(Google.Protobuf.IMessage msg)
+            {
+                using var ms = new System.IO.MemoryStream();
+                using (var cos = new Google.Protobuf.CodedOutputStream(ms, leaveOpen: true))
+                {
+                    msg.WriteTo(cos);
+                }
+                return ms.ToArray();
+            }
+
+            // R4-M3: Default-identity Crane at tile 4, HP 10, CD 0 -> 1018 at tile 7, HP 3, CD 2 MUST NOT retain stale CD 0!
+            var snapM3 = new Room { Id = 777, StartTime = 888, Round = 2, MapIndex = 0, Difficulty = 2, State = Room.Types.State.Running };
+            snapM3.Monsters.Add(new Player { Id = 910, Hero = new Hero { HeroId = 1045, NodeId = 4, Hp = 10, MaxHp = 10, MonsterIndex = 0, UniqueNum = 0 } });
+            snapM3.Players.Add(new Player { Id = 10, Slot = 0, Hero = new Hero { HeroId = 101, NodeId = 0, Hp = 10 } });
+            Invoke(tracker, "OnFullRoomSnapshotNotify", snapM3);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(910, 2, out int m3InitCd) && m3InitCd == 0);
+
+            var conflictHero = new Hero { HeroId = 1045, NodeId = 7, Hp = 3, MaxHp = 10, MonsterIndex = 0, UniqueNum = 0 };
+            conflictHero.SkillCds[104501] = 2;
+            Invoke(tracker, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = new Player { Id = 910, Hero = conflictHero } });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(910, 2, out int m3NewCd));
+            Assert.Equal(2, m3NewCd);
+
+            // R4-M4: Queue keyed cast for inc 77, replace with ready inc 78 via 1018, then deliver 78's unkeyed SDK SkillUsed ->
+            // ONE drain MUST report unknown (pending live read), NEVER stale CD 0!
+            Invoke(tracker, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = new Player { Id = 910, Hero = new Hero { HeroId = 1045, NodeId = 4, Hp = 10, MaxHp = 10, UniqueNum = 77 } } });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var uec77 = new UseEffectCardS2C { PlayerId = 910, UseSkill = true, SkillId = 104501 };
+            uec77.SkillCds[104501] = 2;
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 910, Data = ToBytes(uec77) });
+            Invoke(tracker, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = new Player { Id = 910, Hero = new Hero { HeroId = 1045, NodeId = 4, Hp = 10, MaxHp = 10, UniqueNum = 78 } } });
+            Invoke(tracker, "OnSkillUsed", 910L, 104501);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.TryGetRemaining(910, 2, out _), "R4-M4: Old inc 77's keyed cast must NOT suppress inc 78's unkeyed SDK cast!");
+
+            // R4-M5: Overflow cast for unit 910 BEFORE newer 1018 spawn (inc 79, CD 2) -> drain MUST preserve known CD 2!
+            var recordOvMethod = typeof(MonsterStateTracker).GetMethod("RecordStreamOverflowLocked", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var skillOvStore = typeof(MonsterStateTracker).GetField("_skillQueueOverflows", AnyInstance).GetValue(tracker);
+            long ovSeq = (long)typeof(MonsterStateTracker).GetField("_nextEventSeq", AnyInstance).GetValue(tracker) + 1L;
+            typeof(MonsterStateTracker).GetField("_nextEventSeq", AnyInstance).SetValue(tracker, ovSeq);
+            recordOvMethod.Invoke(null, new object[] { skillOvStore, ovSeq, 777L, 888L, tracker.MatchGeneration, 910L });
+            var inc79Hero = new Hero { HeroId = 1045, NodeId = 4, Hp = 10, MaxHp = 10, UniqueNum = 79 };
+            inc79Hero.SkillCds[104501] = 2;
+            Invoke(tracker, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = new Player { Id = 910, Hero = inc79Hero } });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(910, 2, out int m5Cd));
+            Assert.Equal(2, m5Cd);
+
+            // R4-M7: Stop prompt 41 -> same-room snapshot retaining player 10 -> prompt 42 -> delayed unnumbered 5078 from 41 preserves 42!
+            Invoke(tracker, "HandleRawActionMovePrompt", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5077, PlayerId = 10, Sn = 41, Data = Array.Empty<byte>() }, epoch);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnFullRoomSnapshotNotify", snapM3);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "HandleRawActionMovePrompt", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5077, PlayerId = 10, Sn = 42, Data = Array.Empty<byte>() }, epoch);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnStopOrContinueNotify", new StopOrContinueS2C { PlayerId = 10, Stop = false });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(tracker.CurrentMovePrompt.IsActive);
+            Assert.Equal(42L, tracker.CurrentMovePrompt.ActionSn);
+
+            // R4-M8: Map 0 captured -> pending map-1 1113 with roadblock 5 -> current-layout clear for tile 5 -> promote to map 1 keeps tile 5!
+            typeof(MonsterStateTracker).GetField("_capturedMapIndex", AnyInstance).SetValue(tracker, 0);
+            var pendingMap1 = new Room { Id = 777, StartTime = 888, Round = 2, MapIndex = 1, Difficulty = 2, State = Room.Types.State.Running };
+            var rbArr = new BuffArray();
+            rbArr.Buffs[1] = new Buff { UniqueId = 1, BuffId = 210001 };
+            pendingMap1.LandBuffs[5] = rbArr;
+            Invoke(tracker, "OnFullRoomSnapshotNotify", pendingMap1);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var clearTile5 = new LandBuffsS2C();
+            clearTile5.Buffs.Add(new LandBuffsS2C.Types.LandBuffsWrap { NodeId = 5, BuffArr = new BuffArray() });
+            Invoke(tracker, "OnLandBuffsNotify", clearTile5);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            typeof(MonsterStateTracker).GetField("_capturedMapIndex", AnyInstance).SetValue(tracker, 1);
+            tracker.NotifyBoardTopologyChanged(new BoardGraph(new[] { new LandNodeSnapshot(0, new[] { 5 }), new LandNodeSnapshot(5, new[] { 0 }) }));
+            var protoRb = GetField<Dictionary<int, bool>>(tracker, "_protocolRoadblockByLand");
+            Assert.True(protoRb.TryGetValue(5, out bool map1HasRb5) && map1HasRb5, "R4-M8: Map-0 delta must NOT clear pending map-1 roadblock!");
+
+            // R4-L4: Room-indexed O(1) store keeps distinct rooms isolated without nested scans, folds >8 units per room
+            // into one wildcard, and retires prior rooms cleanly on match lifecycle transition!
+            for (int r = 1; r <= 256; r++)
+            {
+                int unitCount = (r == 1) ? 12 : 1;
+                for (int u = 1; u <= unitCount; u++)
+                    recordOvMethod.Invoke(null, new object[] { skillOvStore, (long)(r * 100 + u), 10000L + r, 20000L + r, 1, (long)u });
+            }
+            Assert.Equal(256, (int)skillOvStore.GetType().GetProperty("RoomCount").GetValue(skillOvStore));
+            Assert.Equal(256, (int)skillOvStore.GetType().GetProperty("Count").GetValue(skillOvStore));
+            Func<long, long, int, bool> keepRoom256 = (rid, st, mg) => rid == 10256L && st == 20256L;
+            Invoke(tracker, "PromoteOrClearParkedV12RecordsOnMatchSwitch", tracker.MatchGeneration + 1, tracker.CurrentLayoutGeneration, keepRoom256);
+            Assert.Equal(1, (int)skillOvStore.GetType().GetProperty("RoomCount").GetValue(skillOvStore));
+            Assert.Equal(1, (int)skillOvStore.GetType().GetProperty("Count").GetValue(skillOvStore));
+
+            // R4-H2 (Runtime export): Off-board negative-position active-skill caster (1043/1045) MUST be preserved in
+            // LatestLogicalThreatMonsters with HeroId, cooldown, and ActionOrderRank while setting threatRosterIncomplete=true!
+            var logicalList = new List<LiveMonsterInfo>
+            {
+                new LiveMonsterInfo
+                {
+                    State = new MonsterState
+                    {
+                        MonsterId = 9901,
+                        HeroId = MonsterDiceModel.HeroIdSwallow_1043,
+                        Name = "迎宾燕",
+                        DisplayName = "迎宾燕",
+                        Hp = 10,
+                        MaxHp = 10,
+                        HasHp = true,
+                        IsNormalAggressive = true,
+                        InitiatesMovementCombat = true,
+                        ActiveSkillCooldownRemaining = 0,
+                        ActiveSkillCooldownKnown = true,
+                        ActionWeight = 10,
+                        SpawnSequence = 1,
+                        CurrentLandId = -1
+                    }
+                },
+                new LiveMonsterInfo
+                {
+                    State = new MonsterState
+                    {
+                        MonsterId = 9902,
+                        HeroId = 1003,
+                        Name = "守卫",
+                        DisplayName = "守卫",
+                        Hp = 10,
+                        MaxHp = 10,
+                        HasHp = true,
+                        IsNormalAggressive = true,
+                        InitiatesMovementCombat = true,
+                        ActionWeight = 50,
+                        SpawnSequence = 2,
+                        CurrentLandId = 1
+                    }
+                }
+            };
+            MonsterActionOrder.SortAndAssign(logicalList, m => m.State);
+            bool exportInc = false;
+            tracker.PopulateLogicalThreatRoster(logicalList, new List<LiveMonsterInfo>(), new HashSet<long>(), ref exportInc);
+            Assert.True(exportInc);
+            Assert.Equal(2, tracker.LatestLogicalThreatMonsters.Count);
+            Assert.Contains(tracker.LatestLogicalThreatMonsters, m => m.MonsterId == 9901 && m.CurrentLandId == -1 && m.ActionOrderRank == 1);
+        }
+
+        [Fact]
+        public void Production_R5_RuntimeFixes_H5_M3_M4_M6_M7()
+        {
+            // R5-H5: Partial roster merge updates HasCompleteBuffInventory + all 3 skill-damage flags (both loss and gain of protection)!
+            var lineBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1 }),
+                new LandNodeSnapshot(1, new[] { 0, 2 }),
+                new LandNodeSnapshot(2, new[] { 1 })
+            });
+            var ctrl = (MonsterPathController)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MonsterPathController));
+            var roster = new List<TrackedPlayer>
+            {
+                new TrackedPlayer
+                {
+                    PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 1, Hp = 3, HasHp = true,
+                    IsAlive = true, IsTargetable = true, CanBeAttacked = false,
+                    HasCompleteBuffInventory = true, HasSkillDamageInvuln = true, HasSkillDamageVuln = false
+                },
+                new TrackedPlayer { PlayerId = 2, Slot = 1, LandId = 2, BornLandId = 2, Hp = 10, HasHp = true, IsAlive = true }
+            };
+            typeof(MonsterPathController).GetField("_players", AnyInstance).SetValue(ctrl, roster);
+            typeof(MonsterPathController).GetField("_board", AnyInstance).SetValue(ctrl, lineBoard);
+            var vsField = typeof(MonsterPathController).GetField("_virtualSandbox", AnyInstance);
+            vsField.SetValue(ctrl, Activator.CreateInstance(vsField.FieldType));
+            typeof(MonsterPathController).GetField("_tracker", AnyInstance).SetValue(ctrl, CreateActiveTracker());
+            var pkField = typeof(MonsterPathController).GetField("_picker", AnyInstance);
+            pkField.SetValue(ctrl, Activator.CreateInstance(pkField.FieldType));
+            var lcField = typeof(MonsterPathController).GetField("_landingThreatCache", AnyInstance);
+            if (lcField != null) lcField.SetValue(ctrl, Activator.CreateInstance(lcField.FieldType));
+            var pcField = typeof(MonsterPathController).GetField("_planCache", AnyInstance);
+            if (pcField != null) pcField.SetValue(ctrl, Activator.CreateInstance(pcField.FieldType));
+
+            var readyCrane = new MonsterState
+            {
+                MonsterId = 500, HeroId = MonsterDiceModel.HeroIdCrane_1045, Name = "铜盏仙鹤", DisplayName = "铜盏仙鹤",
+                CurrentLandId = 0, Hp = 10, MaxHp = 10, HasHp = true, IsNormalAggressive = true, InitiatesMovementCombat = true,
+                ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0, ActionOrderRank = 1
+            };
+
+            // Loss of invuln + gain of vuln via partial merge -> MUST warn lethal on 3-HP stealthed actor!
+            Invoke(ctrl, "MergePartialPlayerUpdates", new List<TrackedPlayer>
+            {
+                new TrackedPlayer
+                {
+                    PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 1, Hp = 3, HasHp = true,
+                    IsAlive = true, IsTargetable = true, CanBeAttacked = false,
+                    HasCompleteBuffInventory = true, HasSkillDamageInvuln = false, HasSkillDamageMinusOne = false, HasSkillDamageVuln = true
+                }
+            });
+            var evalLoss = LandingThreatPredictor.EvaluateCandidate(lineBoard, new[] { readyCrane }, roster, 1, 1, context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.True(evalLoss.CraneTeleportLethalRisk);
+
+            // Gain of invuln via partial merge -> clears lethal warning!
+            Invoke(ctrl, "MergePartialPlayerUpdates", new List<TrackedPlayer>
+            {
+                new TrackedPlayer
+                {
+                    PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 1, Hp = 3, HasHp = true,
+                    IsAlive = true, IsTargetable = true, CanBeAttacked = false,
+                    HasCompleteBuffInventory = true, HasSkillDamageInvuln = true, HasSkillDamageMinusOne = false, HasSkillDamageVuln = false
+                }
+            });
+            var evalGain = LandingThreatPredictor.EvaluateCandidate(lineBoard, new[] { readyCrane }, roster, 1, 1, context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.False(evalGain.CraneTeleportLethalRisk);
+
+            // R5-M3: Lost casts for 9 distinct units fold into wildcard; newer 1018 spawn for unit 910 at CD 2 BEFORE drain preserves CD 2!
+            var tracker = CreateActiveTracker();
+            int epoch = (int)typeof(MonsterStateTracker).GetField("_collectionEpoch", AnyInstance).GetValue(tracker);
+            var cdTracker = GetField<MonsterSkillCooldownTracker>(tracker, "_skillCooldownTracker");
+            var lonelyTracker = GetField<LonelyHasteTracker>(tracker, "_lonelyHasteTracker");
+            var initRoom = new Room { Id = 777, StartTime = 888, Round = 2, MapIndex = 0, Difficulty = 2, State = Room.Types.State.Running };
+            initRoom.Players.Add(new Player { Id = 10, Slot = 0, Hero = new Hero { HeroId = 101, NodeId = 0, Hp = 10 } });
+            Invoke(tracker, "OnFullRoomSnapshotNotify", initRoom);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+
+            var recordOvMethod = typeof(MonsterStateTracker).GetMethod("RecordStreamOverflowLocked", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var skillOvStore = typeof(MonsterStateTracker).GetField("_skillQueueOverflows", AnyInstance).GetValue(tracker);
+            for (int u = 1; u <= 9; u++)
+            {
+                long s = (long)typeof(MonsterStateTracker).GetField("_nextEventSeq", AnyInstance).GetValue(tracker) + 1L;
+                typeof(MonsterStateTracker).GetField("_nextEventSeq", AnyInstance).SetValue(tracker, s);
+                recordOvMethod.Invoke(null, new object[] { skillOvStore, s, 777L, 888L, tracker.MatchGeneration, 901L + u });
+            }
+            var fresh910 = new Hero { HeroId = 1045, NodeId = 2, Hp = 10, MaxHp = 10, UniqueNum = 88 };
+            fresh910.SkillCds[104501] = 2;
+            Invoke(tracker, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = new Player { Id = 910, Hero = fresh910 } });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.HasOverflowedUnknown);
+            Assert.True(cdTracker.TryGetRemaining(910, 2, out int m3Cd));
+            Assert.Equal(2, m3Cd);
+
+            // R5-M4: Snapshot default-identity Crane at CD 0 -> same-position, same-HP 1018 with explicit sentinel 98 MUST become unknown!
+            var snapM4 = new Room { Id = 777, StartTime = 888, Round = 2, MapIndex = 0, Difficulty = 2, State = Room.Types.State.Running };
+            snapM4.Monsters.Add(new Player { Id = 920, Hero = new Hero { HeroId = 1045, NodeId = 1, Hp = 10, MaxHp = 10, MonsterIndex = 0, UniqueNum = 0 } });
+            snapM4.Players.Add(new Player { Id = 10, Slot = 0, Hero = new Hero { HeroId = 101, NodeId = 0, Hp = 10 } });
+            Invoke(tracker, "OnFullRoomSnapshotNotify", snapM4);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(920, 2, out int m4Init) && m4Init == 0);
+
+            var sent98Hero = new Hero { HeroId = 1045, NodeId = 1, Hp = 10, MaxHp = 10, MonsterIndex = 0, UniqueNum = 0 };
+            sent98Hero.SkillCds[104501] = 98;
+            Invoke(tracker, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = new Player { Id = 920, Hero = sent98Hero } });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.TryGetRemaining(920, 2, out _));
+
+            // R5-M6: Spawn Lonely via 1018 with passive UID 99, no haste, AppendMovePoint1=4 -> UID 99 reports 6 before ActionStart => Known & Active!
+            var lonelySpawnHero = new Hero { HeroId = MonsterDiceModel.HeroIdLonelyBoss_1048, NodeId = 2, Hp = 20, MaxHp = 20, AppendMovePoint1 = 4 };
+            lonelySpawnHero.Buffs[99] = new Buff { UniqueId = 99, BuffId = MonsterDiceModel.BuffIdLonelyPassive_1048 };
+            Invoke(tracker, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = new Player { Id = 930, Hero = lonelySpawnHero } });
+            var attr6 = new UpdateHeroAttrS2C { PlayerId = 930 };
+            var causeProp = typeof(UpdateHeroAttrS2C).GetProperty("Cause");
+            var causeInst = Activator.CreateInstance(causeProp.PropertyType);
+            causeProp.PropertyType.GetProperty("Id").SetValue(causeInst, 99L);
+            causeProp.SetValue(attr6, causeInst);
+            attr6.EffectDatas.Add(new HeroAttrEffect { PlayerId = 930, AddMove = new HeroAddMoveChangeS2C { PlayerId = 930, CurrAddMove = 6 } });
+            Invoke(tracker, "OnHeroAttrUpdated", attr6);
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 930 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            lonelyTracker.Resolve(930, 6, out bool m6Active, out bool m6Known);
+            Assert.True(m6Known);
+            Assert.True(m6Active);
+
+            // R5-M7: Stop prompt 41 -> board topology change in same match -> prompt 42 -> delayed unnumbered 5078 from 41 MUST preserve 42!
+            Invoke(tracker, "HandleRawActionMovePrompt", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5077, PlayerId = 10, Sn = 41, Data = Array.Empty<byte>() }, epoch);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            tracker.NotifyBoardTopologyChanged(lineBoard);
+            Invoke(tracker, "HandleRawActionMovePrompt", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5077, PlayerId = 10, Sn = 42, Data = Array.Empty<byte>() }, epoch);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(tracker.CurrentMovePrompt.IsActive && tracker.CurrentMovePrompt.ActionSn == 42L);
+            Invoke(tracker, "OnStopOrContinueNotify", new StopOrContinueS2C { PlayerId = 10, Stop = false });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(tracker.CurrentMovePrompt.IsActive);
+            Assert.Equal(42L, tracker.CurrentMovePrompt.ActionSn);
+
+            // R6-M2: Interleaved stop prompts A/41 -> B/42 -> A/43: delayed unnumbered 5078 receipt from A/41 MUST preserve A/43!
+            Invoke(tracker, "HandleRawActionMovePrompt", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5077, PlayerId = 10, Sn = 141, Data = Array.Empty<byte>() }, epoch);
+            Invoke(tracker, "HandleRawActionMovePrompt", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5077, PlayerId = 20, Sn = 142, Data = Array.Empty<byte>() }, epoch);
+            Invoke(tracker, "HandleRawActionMovePrompt", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5077, PlayerId = 10, Sn = 143, Data = Array.Empty<byte>() }, epoch);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(tracker.CurrentMovePrompt.IsActive && tracker.CurrentMovePrompt.ActorPlayerId == 10L && tracker.CurrentMovePrompt.ActionSn == 143L);
+            Invoke(tracker, "OnStopOrContinueNotify", new StopOrContinueS2C { PlayerId = 10, Stop = false });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(tracker.CurrentMovePrompt.IsActive);
+            Assert.Equal(10L, tracker.CurrentMovePrompt.ActorPlayerId);
+            Assert.Equal(143L, tracker.CurrentMovePrompt.ActionSn);
+
+            // R6-M3: Partial roster merge into incomplete inventory with known -1 reduction clears 3-HP Crane lethality!
+            Invoke(ctrl, "MergePartialPlayerUpdates", new List<TrackedPlayer>
+            {
+                new TrackedPlayer
+                {
+                    PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 1, Hp = 3, HasHp = true,
+                    IsAlive = true, IsTargetable = true, CanBeAttacked = false,
+                    HasCompleteBuffInventory = false, HasSkillDamageInvuln = false, HasSkillDamageMinusOne = true, HasSkillDamageVuln = false
+                }
+            });
+            var evalM3 = LandingThreatPredictor.EvaluateCandidate(lineBoard, new[] { readyCrane }, roster, 1, 1, context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.False(evalM3.CraneTeleportLethalRisk);
+        }
     }
 }
 #endif

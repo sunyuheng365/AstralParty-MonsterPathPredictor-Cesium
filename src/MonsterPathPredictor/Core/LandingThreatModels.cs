@@ -13,6 +13,144 @@ namespace MonsterPathPredictor.Core
         Uncertain = 4
     }
 
+    public enum LandingCandidateKind
+    {
+        Terminal = 0,
+        OptionalFillingStation = 1,
+        OptionalOwnBorn = 2,
+        ForcedRoadblock = 3,
+        CurrentStopPrompt = 4
+    }
+
+    [Flags]
+    public enum TileStopFlags
+    {
+        None = 0,
+        OptionalFillingStation = 1,
+        BornTile = 2,
+        ForcedRoadblock = 4
+    }
+
+    public enum ActiveMovePromptKind
+    {
+        None = 0,
+        Move = 1,
+        StopOrContinue = 2
+    }
+
+    /// <summary>
+    /// Protocol-bound active movement choice prompt captured from <c>PredictActionS2C</c> (<c>5027</c> Move / <c>5077</c> StopOrContinue).
+    /// </summary>
+    public readonly struct ActiveMovePrompt : IEquatable<ActiveMovePrompt>
+    {
+        public long ActorPlayerId { get; }
+        public ActiveMovePromptKind Kind { get; }
+        public long ActionSn { get; }
+        public bool ForceDir { get; }
+        public long EventSeq { get; }
+        public int LayoutGeneration { get; }
+
+        public bool IsActive => ActorPlayerId > 0 && Kind != ActiveMovePromptKind.None;
+
+        public ActiveMovePrompt(
+            long actorPlayerId,
+            ActiveMovePromptKind kind,
+            long actionSn,
+            bool forceDir,
+            long eventSeq,
+            int layoutGeneration)
+        {
+            ActorPlayerId = actorPlayerId;
+            Kind = kind;
+            ActionSn = actionSn;
+            ForceDir = forceDir;
+            EventSeq = eventSeq;
+            LayoutGeneration = layoutGeneration;
+        }
+
+        public bool Equals(ActiveMovePrompt other)
+            => ActorPlayerId == other.ActorPlayerId &&
+               Kind == other.Kind &&
+               ActionSn == other.ActionSn &&
+               ForceDir == other.ForceDir &&
+               EventSeq == other.EventSeq &&
+               LayoutGeneration == other.LayoutGeneration;
+
+        public override bool Equals(object obj) => obj is ActiveMovePrompt other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                int h = ActorPlayerId.GetHashCode();
+                h = (h * 397) ^ (int)Kind;
+                h = (h * 397) ^ ActionSn.GetHashCode();
+                h = (h * 397) ^ (ForceDir ? 1 : 0);
+                h = (h * 397) ^ EventSeq.GetHashCode();
+                h = (h * 397) ^ LayoutGeneration;
+                return h;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Identifies a selectable or intermediate special-stop landing tile along the active player's movement preview.
+    /// </summary>
+    public readonly struct LandingCandidateSpec : IEquatable<LandingCandidateSpec>
+    {
+        public int LandId { get; }
+        public LandingCandidateKind Kind { get; }
+
+        public LandingCandidateSpec(int landId, LandingCandidateKind kind = LandingCandidateKind.Terminal)
+        {
+            LandId = landId;
+            Kind = kind;
+        }
+
+        public static string FormatTag(LandingCandidateKind kind)
+        {
+            switch (kind)
+            {
+                case LandingCandidateKind.OptionalFillingStation: return "【保障点】";
+                case LandingCandidateKind.OptionalOwnBorn: return "【起始点】";
+                case LandingCandidateKind.ForcedRoadblock: return "【路障强停】";
+                case LandingCandidateKind.CurrentStopPrompt: return "【停留当前格】";
+                default: return string.Empty;
+            }
+        }
+
+        public static string FormatCompactTag(LandingCandidateKind kind)
+        {
+            switch (kind)
+            {
+                case LandingCandidateKind.OptionalFillingStation: return "保障点";
+                case LandingCandidateKind.OptionalOwnBorn: return "起始点";
+                case LandingCandidateKind.ForcedRoadblock: return "路障";
+                case LandingCandidateKind.CurrentStopPrompt: return "停留";
+                default: return string.Empty;
+            }
+        }
+
+        public bool Equals(LandingCandidateSpec other) => LandId == other.LandId && Kind == other.Kind;
+        public override bool Equals(object obj) => obj is LandingCandidateSpec other && Equals(other);
+        public override int GetHashCode() => unchecked((LandId * 397) ^ (int)Kind);
+    }
+
+    /// <summary>
+    /// Optional evaluation context supplying room difficulty, teammate-actor metadata, and per-tile stop kinds.
+    /// </summary>
+    public sealed class LandingEvaluationContext
+    {
+        /// <summary>
+        /// Match difficulty (<c>Room.Difficulty</c>: 0=难度1 .. 4=难度5; -1 = unknown).
+        /// </summary>
+        public int Difficulty { get; set; } = -1;
+        public bool IsTeammateActor { get; set; }
+        public string ActorDisplayLabel { get; set; } = string.Empty;
+        public IReadOnlyList<LandingCandidateSpec> CandidateSpecs { get; set; }
+        public IReadOnlyDictionary<int, TileStopFlags> TileStops { get; set; }
+    }
+
     /// <summary>
     /// Immutable breakdown for one first-hit step distance of a threatening monster.
     /// </summary>
@@ -82,7 +220,45 @@ namespace MonsterPathPredictor.Core
         public string UnresolvedStateNote { get; }
         public MonsterDiceMode DiceMode { get; }
         public long NetMoveModifier { get; }
+        public string SkillProvenanceNote { get; }
+        public bool EvaluatesAfterCraneTeleport { get; }
         public IReadOnlyList<LandingThreatDistanceBreakdown> DistanceBreakdowns { get; }
+
+        /// <summary>Binary-compatible v1.1.6 constructor forwarding overload (R2-M17).</summary>
+        public LandingMonsterThreatEntry(
+            long monsterId,
+            string monsterName,
+            int actionOrderRank,
+            int distanceSteps,
+            double pathProbability,
+            double rollReachProbability,
+            double attackProbability,
+            double logAttackProbability,
+            bool hasPositiveSupport,
+            bool isExactCertain,
+            bool hasEarlierStackedDefender,
+            MonsterDiceMode diceMode,
+            long netMoveModifier,
+            IReadOnlyList<LandingThreatDistanceBreakdown> distanceBreakdowns,
+            double minAttackProbabilityAcrossReachableStates,
+            bool hasEarlierCombatReduction,
+            string reductionConditionTeammatesLabel,
+            bool baselineIsExactCertain,
+            double minAttackLogProbabilityAcrossReachableStates,
+            bool minAcrossReachableHasPositiveSupport,
+            bool minAcrossReachableIsExactCertain,
+            bool hasUnresolvedCombatState,
+            string unresolvedStateNote)
+            : this(
+                monsterId, monsterName, actionOrderRank, distanceSteps, pathProbability, rollReachProbability,
+                attackProbability, logAttackProbability, hasPositiveSupport, isExactCertain, hasEarlierStackedDefender,
+                diceMode, netMoveModifier, distanceBreakdowns, minAttackProbabilityAcrossReachableStates,
+                hasEarlierCombatReduction, reductionConditionTeammatesLabel, baselineIsExactCertain,
+                minAttackLogProbabilityAcrossReachableStates, minAcrossReachableHasPositiveSupport,
+                minAcrossReachableIsExactCertain, hasUnresolvedCombatState, unresolvedStateNote,
+                skillProvenanceNote: null, evaluatesAfterCraneTeleport: false)
+        {
+        }
 
         public LandingMonsterThreatEntry(
             long monsterId,
@@ -107,7 +283,9 @@ namespace MonsterPathPredictor.Core
             bool minAcrossReachableHasPositiveSupport = false,
             bool minAcrossReachableIsExactCertain = false,
             bool hasUnresolvedCombatState = false,
-            string unresolvedStateNote = null)
+            string unresolvedStateNote = null,
+            string skillProvenanceNote = null,
+            bool evaluatesAfterCraneTeleport = false)
         {
             MonsterId = monsterId;
             MonsterName = monsterName ?? string.Empty;
@@ -140,6 +318,8 @@ namespace MonsterPathPredictor.Core
             ReductionConditionTeammatesLabel = reductionConditionTeammatesLabel ?? string.Empty;
             DiceMode = diceMode;
             NetMoveModifier = netMoveModifier;
+            SkillProvenanceNote = skillProvenanceNote ?? string.Empty;
+            EvaluatesAfterCraneTeleport = evaluatesAfterCraneTeleport;
 
             if (distanceBreakdowns == null || distanceBreakdowns.Count == 0)
             {
@@ -171,7 +351,28 @@ namespace MonsterPathPredictor.Core
         public bool IsExactCertain { get; }
         public bool HasEarlierStackedDefender { get; }
         public string BlockingTeammatesLabel { get; }
+        public string SkillProvenanceNote { get; }
         public IReadOnlyList<LandingThreatDistanceBreakdown> DistanceBreakdowns { get; }
+
+        /// <summary>Binary-compatible v1.1.6 constructor forwarding overload (R2-M17).</summary>
+        public LandingConditionalThreatEntry(
+            long monsterId,
+            string monsterName,
+            int actionOrderRank,
+            int distanceSteps,
+            double attackProbability,
+            bool hasPositiveSupport,
+            bool isExactCertain,
+            string blockingTeammatesLabel,
+            double logAttackProbability,
+            bool hasEarlierStackedDefender,
+            IReadOnlyList<LandingThreatDistanceBreakdown> distanceBreakdowns)
+            : this(
+                monsterId, monsterName, actionOrderRank, distanceSteps, attackProbability,
+                hasPositiveSupport, isExactCertain, blockingTeammatesLabel, logAttackProbability,
+                hasEarlierStackedDefender, distanceBreakdowns, skillProvenanceNote: null)
+        {
+        }
 
         public LandingConditionalThreatEntry(
             long monsterId,
@@ -184,7 +385,8 @@ namespace MonsterPathPredictor.Core
             string blockingTeammatesLabel,
             double logAttackProbability = double.NegativeInfinity,
             bool hasEarlierStackedDefender = false,
-            IReadOnlyList<LandingThreatDistanceBreakdown> distanceBreakdowns = null)
+            IReadOnlyList<LandingThreatDistanceBreakdown> distanceBreakdowns = null,
+            string skillProvenanceNote = null)
         {
             MonsterId = monsterId;
             MonsterName = monsterName ?? string.Empty;
@@ -198,6 +400,7 @@ namespace MonsterPathPredictor.Core
             IsExactCertain = isExactCertain;
             HasEarlierStackedDefender = hasEarlierStackedDefender;
             BlockingTeammatesLabel = blockingTeammatesLabel ?? string.Empty;
+            SkillProvenanceNote = skillProvenanceNote ?? string.Empty;
 
             if (distanceBreakdowns == null || distanceBreakdowns.Count == 0)
             {
@@ -236,8 +439,21 @@ namespace MonsterPathPredictor.Core
         public string FormattedCardText { get; }
         /// <summary>Cached unlimited-entry card text reused by the overlay renderer without reformatting per frame (Structural Opt #3).</summary>
         public string FullCardText { get; }
+        public LandingCandidateKind CandidateKind { get; }
+        public bool IsTeammateActor { get; }
+        public string ActorDisplayLabel { get; }
+        public bool WillBeTeleportedByCrane { get; }
+        public bool CraneTeleportUncertain { get; }
+        public bool CraneTeleportLethalRisk { get; }
+        public bool CraneTeleportLethalCertain { get; }
+        public string CraneTeleportNote { get; }
 
-        public bool IsSafe => !HasAnyPositiveSupport && !HasConditionalTeammateKoRisk && !HasUnresolvedThreats;
+        public bool IsSafe =>
+            !HasAnyPositiveSupport &&
+            !HasConditionalTeammateKoRisk &&
+            !HasUnresolvedThreats &&
+            !WillBeTeleportedByCrane &&
+            !CraneTeleportUncertain;
 
         public LandingThreatSeverity Severity
         {
@@ -252,9 +468,18 @@ namespace MonsterPathPredictor.Core
                     bool canDropToZero = MinAnyAttackProbability <= 0.0 && !MinAnyAttackHasPositiveSupport &&
                                          (HasEarlierCombatReduction || HasEarlierStackedDefender || HasUnresolvedThreats);
                     double effProb = canDropToZero ? AnyAttackProbability * 0.75 : AnyAttackProbability;
-                    if (effProb >= 0.80) return LandingThreatSeverity.High;
-                    if (effProb >= 0.40) return LandingThreatSeverity.Medium;
+                    if (effProb >= 0.80 || CraneTeleportLethalRisk) return LandingThreatSeverity.High;
+                    if (effProb >= 0.40 || WillBeTeleportedByCrane) return LandingThreatSeverity.Medium;
                     return LandingThreatSeverity.Low;
+                }
+                if (CraneTeleportLethalRisk)
+                {
+                    // R1-M15: Preserve lethal risk elevation even when the crane cast itself is uncertain!
+                    return LandingThreatSeverity.High;
+                }
+                if (WillBeTeleportedByCrane)
+                {
+                    return LandingThreatSeverity.Medium;
                 }
                 if (HasConditionalTeammateKoRisk)
                 {
@@ -267,9 +492,38 @@ namespace MonsterPathPredictor.Core
                     if (maxCond >= 0.80) return LandingThreatSeverity.Medium;
                     return LandingThreatSeverity.Low;
                 }
-                if (HasUnresolvedThreats) return LandingThreatSeverity.Uncertain;
+                if (HasUnresolvedThreats || CraneTeleportUncertain) return LandingThreatSeverity.Uncertain;
                 return LandingThreatSeverity.Safe;
             }
+        }
+
+        /// <summary>Binary-compatible v1.1.6 constructor forwarding overload (R2-M17).</summary>
+        public LandingTileThreatSummary(
+            int candidateLandId,
+            IReadOnlyList<LandingMonsterThreatEntry> entries,
+            IReadOnlyList<LandingConditionalThreatEntry> conditionalThreats,
+            double anyAttackProbability,
+            bool hasAnyPositiveSupport,
+            bool isAnyAttackExactCertain,
+            bool hasEarlierStackedDefender,
+            bool hasUnresolvedThreats,
+            bool isConditionalOnCurrentStatus,
+            string qualificationNote,
+            string formattedCardText,
+            bool hasEarlierCombatReduction,
+            string fullCardText,
+            double minAnyAttackProbability,
+            bool minAnyAttackHasPositiveSupport,
+            bool baselineAnyAttackIsExactCertain)
+            : this(
+                candidateLandId, entries, conditionalThreats, anyAttackProbability, hasAnyPositiveSupport,
+                isAnyAttackExactCertain, hasEarlierStackedDefender, hasUnresolvedThreats, isConditionalOnCurrentStatus,
+                qualificationNote, formattedCardText, hasEarlierCombatReduction, fullCardText, minAnyAttackProbability,
+                minAnyAttackHasPositiveSupport, baselineAnyAttackIsExactCertain,
+                candidateKind: LandingCandidateKind.Terminal, isTeammateActor: false, actorDisplayLabel: null,
+                willBeTeleportedByCrane: false, craneTeleportUncertain: false, craneTeleportLethalRisk: false,
+                craneTeleportNote: null, craneTeleportLethalCertain: false)
+        {
         }
 
         public LandingTileThreatSummary(
@@ -288,7 +542,15 @@ namespace MonsterPathPredictor.Core
             string fullCardText = null,
             double minAnyAttackProbability = -1.0,
             bool minAnyAttackHasPositiveSupport = false,
-            bool baselineAnyAttackIsExactCertain = false)
+            bool baselineAnyAttackIsExactCertain = false,
+            LandingCandidateKind candidateKind = LandingCandidateKind.Terminal,
+            bool isTeammateActor = false,
+            string actorDisplayLabel = null,
+            bool willBeTeleportedByCrane = false,
+            bool craneTeleportUncertain = false,
+            bool craneTeleportLethalRisk = false,
+            string craneTeleportNote = null,
+            bool craneTeleportLethalCertain = false)
         {
             CandidateLandId = candidateLandId;
 
@@ -329,6 +591,14 @@ namespace MonsterPathPredictor.Core
             QualificationNote = qualificationNote ?? string.Empty;
             FormattedCardText = formattedCardText ?? string.Empty;
             FullCardText = fullCardText ?? FormattedCardText;
+            CandidateKind = candidateKind;
+            IsTeammateActor = isTeammateActor;
+            ActorDisplayLabel = actorDisplayLabel ?? string.Empty;
+            WillBeTeleportedByCrane = willBeTeleportedByCrane;
+            CraneTeleportUncertain = craneTeleportUncertain;
+            CraneTeleportLethalRisk = craneTeleportLethalRisk;
+            CraneTeleportLethalCertain = craneTeleportLethalCertain && willBeTeleportedByCrane;
+            CraneTeleportNote = craneTeleportNote ?? string.Empty;
         }
     }
 
@@ -349,7 +619,11 @@ namespace MonsterPathPredictor.Core
         private int _lastLayoutGen;
         private int _lastMaxDisplayEntries;
         private bool _lastThreatRosterIncomplete;
-        private int[] _lastCandidates = Array.Empty<int>();
+        private int _lastDifficulty = -1;
+        private bool _lastIsTeammateActor;
+        private string _lastActorDisplayLabel = string.Empty;
+        private LandingCandidateSpec[] _lastCandidateSpecs = Array.Empty<LandingCandidateSpec>();
+        private int[] _lastBornTileIds = Array.Empty<int>();
         private IReadOnlyList<LandingTileThreatSummary> _cachedResults = EmptyResult;
 
         public void Clear()
@@ -362,8 +636,28 @@ namespace MonsterPathPredictor.Core
             _lastLayoutGen = 0;
             _lastMaxDisplayEntries = 0;
             _lastThreatRosterIncomplete = false;
-            _lastCandidates = Array.Empty<int>();
+            _lastDifficulty = -1;
+            _lastIsTeammateActor = false;
+            _lastActorDisplayLabel = string.Empty;
+            _lastCandidateSpecs = Array.Empty<LandingCandidateSpec>();
+            _lastBornTileIds = Array.Empty<int>();
             _cachedResults = EmptyResult;
+        }
+
+        /// <summary>Binary-compatible v1.1.6 forwarding overload (R1-L5).</summary>
+        public IReadOnlyList<LandingTileThreatSummary> GetOrCompute(
+            BoardGraph board,
+            IReadOnlyList<MonsterState> monsters,
+            IReadOnlyList<TrackedPlayer> players,
+            long localPlayerId,
+            IReadOnlyList<int> candidateLandIds,
+            int layoutGen,
+            int maxDisplayEntries,
+            bool threatRosterIncomplete)
+        {
+            return GetOrCompute(
+                board, monsters, players, localPlayerId, candidateLandIds, layoutGen,
+                maxDisplayEntries, threatRosterIncomplete, context: null);
         }
 
         public IReadOnlyList<LandingTileThreatSummary> GetOrCompute(
@@ -374,16 +668,18 @@ namespace MonsterPathPredictor.Core
             IReadOnlyList<int> candidateLandIds,
             int layoutGen,
             int maxDisplayEntries = LandingThreatPredictor.DefaultMaxDisplayEntries,
-            bool threatRosterIncomplete = false)
+            bool threatRosterIncomplete = false,
+            LandingEvaluationContext context = null)
         {
-            if (board == null || candidateLandIds == null || candidateLandIds.Count == 0 || localPlayerId == 0)
+            var specs = ResolveCandidateSpecs(candidateLandIds, context);
+            if (board == null || specs.Count == 0 || localPlayerId == 0)
             {
                 Clear();
                 return EmptyResult;
             }
 
             string sig = LandingThreatPredictor.ComputeInputSignature(
-                monsters, players, localPlayerId, candidateLandIds, layoutGen, maxDisplayEntries, threatRosterIncomplete);
+                monsters, players, localPlayerId, candidateLandIds, layoutGen, maxDisplayEntries, threatRosterIncomplete, context);
             if (ReferenceEquals(_lastBoard, board) && string.Equals(_lastSignature, sig, StringComparison.Ordinal))
             {
                 return _cachedResults;
@@ -391,7 +687,7 @@ namespace MonsterPathPredictor.Core
 
             // Compute into local FIRST so an exception never publishes a new key with stale results (D1-L3).
             var computed = LandingThreatPredictor.EvaluateCandidates(
-                board, monsters, players, localPlayerId, candidateLandIds, maxDisplayEntries, threatRosterIncomplete);
+                board, monsters, players, localPlayerId, candidateLandIds, maxDisplayEntries, threatRosterIncomplete, context);
             var frozen = new ReadOnlyCollection<LandingTileThreatSummary>(computed);
 
             _lastBoard = board;
@@ -403,8 +699,25 @@ namespace MonsterPathPredictor.Core
 
         /// <summary>
         /// Zero-allocation-on-hit fast path keyed by a snapshot-scoped semantic revision plus the active
-        /// candidate tile list. Falls back to canonical signature verification when the revision changes.
+        /// candidate tile specs and evaluation context. Falls back to canonical signature verification when the revision changes.
         /// </summary>
+        /// <summary>Binary-compatible v1.1.6 forwarding overload (R1-L5).</summary>
+        public IReadOnlyList<LandingTileThreatSummary> GetOrComputeWithRevision(
+            BoardGraph board,
+            IReadOnlyList<MonsterState> monsters,
+            IReadOnlyList<TrackedPlayer> players,
+            long localPlayerId,
+            IReadOnlyList<int> candidateLandIds,
+            int layoutGen,
+            long semanticRevision,
+            int maxDisplayEntries,
+            bool threatRosterIncomplete)
+        {
+            return GetOrComputeWithRevision(
+                board, monsters, players, localPlayerId, candidateLandIds, layoutGen, semanticRevision,
+                maxDisplayEntries, threatRosterIncomplete, context: null);
+        }
+
         public IReadOnlyList<LandingTileThreatSummary> GetOrComputeWithRevision(
             BoardGraph board,
             IReadOnlyList<MonsterState> monsters,
@@ -414,14 +727,25 @@ namespace MonsterPathPredictor.Core
             int layoutGen,
             long semanticRevision,
             int maxDisplayEntries = LandingThreatPredictor.DefaultMaxDisplayEntries,
-            bool threatRosterIncomplete = false)
+            bool threatRosterIncomplete = false,
+            LandingEvaluationContext context = null)
         {
-            if (board == null || candidateLandIds == null || candidateLandIds.Count == 0 || localPlayerId == 0)
+            var contextSpecs = context != null && context.CandidateSpecs != null && context.CandidateSpecs.Count > 0
+                ? context.CandidateSpecs
+                : null;
+            int candidateCount = contextSpecs != null ? contextSpecs.Count : (candidateLandIds != null ? candidateLandIds.Count : 0);
+            if (board == null || candidateCount == 0 || localPlayerId == 0)
             {
                 Clear();
                 return EmptyResult;
             }
 
+            int diff = context != null ? context.Difficulty : -1;
+            bool isTeammate = context != null && context.IsTeammateActor;
+            string actorLabel = context != null ? (context.ActorDisplayLabel ?? string.Empty) : string.Empty;
+            var tileStops = context != null ? context.TileStops : null;
+
+            // R4-M2 + R4-L5: Zero-allocation fast-path hit check covering BOTH legacy candidate IDs AND context Born tiles!
             if (_hasSemanticKey &&
                 ReferenceEquals(_lastBoard, board) &&
                 _lastSemanticRevision == semanticRevision &&
@@ -429,31 +753,41 @@ namespace MonsterPathPredictor.Core
                 _lastLayoutGen == layoutGen &&
                 _lastMaxDisplayEntries == maxDisplayEntries &&
                 _lastThreatRosterIncomplete == threatRosterIncomplete &&
-                SameCandidateList(_lastCandidates, candidateLandIds))
+                _lastDifficulty == diff &&
+                _lastIsTeammateActor == isTeammate &&
+                string.Equals(_lastActorDisplayLabel, actorLabel, StringComparison.Ordinal) &&
+                SameCandidateSpecsOrIds(_lastCandidateSpecs, contextSpecs, candidateLandIds) &&
+                SameBornTileSet(_lastBornTileIds, tileStops))
             {
                 return _cachedResults;
             }
 
             string sig = LandingThreatPredictor.ComputeInputSignature(
-                monsters, players, localPlayerId, candidateLandIds, layoutGen, maxDisplayEntries, threatRosterIncomplete);
+                monsters, players, localPlayerId, candidateLandIds, layoutGen, maxDisplayEntries, threatRosterIncomplete, context);
             if (ReferenceEquals(_lastBoard, board) && string.Equals(_lastSignature, sig, StringComparison.Ordinal))
             {
-                // Complete candidate copy BEFORE mutating any cache field so an exception never publishes a partial key (D2-L1).
-                var adoptedCandidates = CopyCandidates(candidateLandIds);
+                // Complete candidate + Born copies BEFORE mutating any cache field so an exception never publishes a partial key (D2-L1).
+                var adoptedSpecs = CopyCandidateSpecsOrIds(contextSpecs, candidateLandIds);
+                var adoptedBorns = ExtractSortedBornTileIds(tileStops);
                 _hasSemanticKey = true;
                 _lastSemanticRevision = semanticRevision;
                 _lastLocalPlayerId = localPlayerId;
                 _lastLayoutGen = layoutGen;
                 _lastMaxDisplayEntries = maxDisplayEntries;
                 _lastThreatRosterIncomplete = threatRosterIncomplete;
-                _lastCandidates = adoptedCandidates;
+                _lastDifficulty = diff;
+                _lastIsTeammateActor = isTeammate;
+                _lastActorDisplayLabel = actorLabel;
+                _lastCandidateSpecs = adoptedSpecs;
+                _lastBornTileIds = adoptedBorns;
                 return _cachedResults;
             }
 
             var computed = LandingThreatPredictor.EvaluateCandidates(
-                board, monsters, players, localPlayerId, candidateLandIds, maxDisplayEntries, threatRosterIncomplete);
+                board, monsters, players, localPlayerId, candidateLandIds, maxDisplayEntries, threatRosterIncomplete, context);
             var frozen = new ReadOnlyCollection<LandingTileThreatSummary>(computed);
-            var candCopy = CopyCandidates(candidateLandIds);
+            var specCopy = CopyCandidateSpecsOrIds(contextSpecs, candidateLandIds);
+            var bornCopy = ExtractSortedBornTileIds(tileStops);
 
             _lastBoard = board;
             _lastSignature = sig;
@@ -463,26 +797,139 @@ namespace MonsterPathPredictor.Core
             _lastLayoutGen = layoutGen;
             _lastMaxDisplayEntries = maxDisplayEntries;
             _lastThreatRosterIncomplete = threatRosterIncomplete;
-            _lastCandidates = candCopy;
+            _lastDifficulty = diff;
+            _lastIsTeammateActor = isTeammate;
+            _lastActorDisplayLabel = actorLabel;
+            _lastCandidateSpecs = specCopy;
+            _lastBornTileIds = bornCopy;
             _cachedResults = frozen;
             return _cachedResults;
         }
 
-        private static bool SameCandidateList(int[] cached, IReadOnlyList<int> incoming)
+        private static IReadOnlyList<LandingCandidateSpec> ResolveCandidateSpecs(
+            IReadOnlyList<int> candidateLandIds,
+            LandingEvaluationContext context)
         {
-            if (cached == null || incoming == null || cached.Length != incoming.Count) return false;
+            if (context != null && context.CandidateSpecs != null && context.CandidateSpecs.Count > 0)
+                return context.CandidateSpecs;
+            if (candidateLandIds == null || candidateLandIds.Count == 0)
+                return Array.Empty<LandingCandidateSpec>();
+            var arr = new LandingCandidateSpec[candidateLandIds.Count];
+            for (int i = 0; i < candidateLandIds.Count; i++)
+                arr[i] = new LandingCandidateSpec(candidateLandIds[i], LandingCandidateKind.Terminal);
+            return arr;
+        }
+
+        private static bool SameCandidateSpecsOrIds(
+            LandingCandidateSpec[] cached,
+            IReadOnlyList<LandingCandidateSpec> contextSpecs,
+            IReadOnlyList<int> candidateLandIds)
+        {
+            if (cached == null) return false;
+            if (contextSpecs != null)
+            {
+                if (cached.Length != contextSpecs.Count) return false;
+                for (int i = 0; i < cached.Length; i++)
+                {
+                    if (!cached[i].Equals(contextSpecs[i])) return false;
+                }
+                return true;
+            }
+            if (candidateLandIds == null || cached.Length != candidateLandIds.Count) return false;
             for (int i = 0; i < cached.Length; i++)
             {
-                if (cached[i] != incoming[i]) return false;
+                if (cached[i].Kind != LandingCandidateKind.Terminal || cached[i].LandId != candidateLandIds[i])
+                    return false;
             }
             return true;
         }
 
-        private static int[] CopyCandidates(IReadOnlyList<int> list)
+        private static LandingCandidateSpec[] CopyCandidateSpecsOrIds(
+            IReadOnlyList<LandingCandidateSpec> contextSpecs,
+            IReadOnlyList<int> candidateLandIds)
         {
-            var copy = new int[list.Count];
-            for (int i = 0; i < list.Count; i++) copy[i] = list[i];
-            return copy;
+            if (contextSpecs != null)
+            {
+                var copy = new LandingCandidateSpec[contextSpecs.Count];
+                for (int i = 0; i < contextSpecs.Count; i++) copy[i] = contextSpecs[i];
+                return copy;
+            }
+            if (candidateLandIds == null || candidateLandIds.Count == 0)
+                return Array.Empty<LandingCandidateSpec>();
+            var arr = new LandingCandidateSpec[candidateLandIds.Count];
+            for (int i = 0; i < candidateLandIds.Count; i++)
+                arr[i] = new LandingCandidateSpec(candidateLandIds[i], LandingCandidateKind.Terminal);
+            return arr;
+        }
+
+        private static bool SameBornTileSet(int[] cachedSortedBornIds, IReadOnlyDictionary<int, TileStopFlags> tileStops)
+        {
+            int expectedCount = cachedSortedBornIds != null ? cachedSortedBornIds.Length : 0;
+            if (tileStops == null || tileStops.Count == 0)
+                return expectedCount == 0;
+
+            int matchedCount = 0;
+            if (tileStops is Dictionary<int, TileStopFlags> concreteDict)
+            {
+                foreach (var kv in concreteDict)
+                {
+                    if ((kv.Value & TileStopFlags.BornTile) == 0) continue;
+                    if (!ContainsSortedInt(cachedSortedBornIds, kv.Key)) return false;
+                    matchedCount++;
+                }
+            }
+            else
+            {
+                foreach (var kv in tileStops)
+                {
+                    if ((kv.Value & TileStopFlags.BornTile) == 0) continue;
+                    if (!ContainsSortedInt(cachedSortedBornIds, kv.Key)) return false;
+                    matchedCount++;
+                }
+            }
+            return matchedCount == expectedCount;
+        }
+
+        private static bool ContainsSortedInt(int[] sorted, int target)
+        {
+            if (sorted == null || sorted.Length == 0) return false;
+            int lo = 0, hi = sorted.Length - 1;
+            while (lo <= hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                int v = sorted[mid];
+                if (v == target) return true;
+                if (v < target) lo = mid + 1;
+                else hi = mid - 1;
+            }
+            return false;
+        }
+
+        private static int[] ExtractSortedBornTileIds(IReadOnlyDictionary<int, TileStopFlags> tileStops)
+        {
+            if (tileStops == null || tileStops.Count == 0) return Array.Empty<int>();
+            List<int> list = null;
+            if (tileStops is Dictionary<int, TileStopFlags> concreteDict)
+            {
+                foreach (var kv in concreteDict)
+                {
+                    if ((kv.Value & TileStopFlags.BornTile) == 0) continue;
+                    if (list == null) list = new List<int>(4);
+                    list.Add(kv.Key);
+                }
+            }
+            else
+            {
+                foreach (var kv in tileStops)
+                {
+                    if ((kv.Value & TileStopFlags.BornTile) == 0) continue;
+                    if (list == null) list = new List<int>(4);
+                    list.Add(kv.Key);
+                }
+            }
+            if (list == null || list.Count == 0) return Array.Empty<int>();
+            list.Sort();
+            return list.ToArray();
         }
     }
 }

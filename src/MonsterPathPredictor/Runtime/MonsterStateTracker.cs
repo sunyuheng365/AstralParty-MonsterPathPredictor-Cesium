@@ -145,8 +145,18 @@ namespace MonsterPathPredictor.Runtime
             public long UnitId;
             public int HeroId;
             public int MonsterType;
+            public int NodeId;
             public int Hp;
             public bool HasHp;
+            public int ActiveSkillCdRemaining;
+            public bool ActiveSkillCdKnown;
+            public MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind ActiveSkillCdPayloadKind;
+            public long LonelyPassiveBuffUid;
+            public bool HasLonelyHasteBuff;
+            public int InitialAddMove;
+            public bool HasInitialAddMove;
+            public int MonsterIndex;
+            public int UniqueNum;
         }
 
         private struct FoldedDisappearRecord
@@ -187,13 +197,22 @@ namespace MonsterPathPredictor.Runtime
             public int SpawnUniqueNum;
             public int[] SpawnFrontNodeIds;
             public long SpawnPayloadHash;
+            public long SpawnLonelyPassiveBuffUid;
+            public bool SpawnHasLonelyHasteBuff;
+            public bool SpawnHasObservedAddMove;
+            public int SpawnObservedAddMove;
+            public int SpawnActiveSkillCdRemaining;
+            public bool SpawnActiveSkillCdKnown;
+            public MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind SpawnSkillCdPayloadKind;
             public int SnapshotRound;
             public int SnapshotMapIndex;
+            public int SnapshotDifficulty;
             public long SnapshotBossOrderSeq;
             public bool HasSnapshotPveBossActive;
             public bool SnapshotPveBossActive;
             public bool IsReplaySnapshotSeek;
             public List<SnapshotMonsterExpectation> SnapshotMonsters;
+            public List<LandBuffNodeDelta> SnapshotRoadblocks;
             public WeakReference ObservedHeroRefAtReceipt;
             public bool HasObservedHeroRefAtReceipt;
             public double TimestampSec;
@@ -226,6 +245,8 @@ namespace MonsterPathPredictor.Runtime
             public int UniqueNum;
             public int[] FrontNodeIds;
             public long PayloadHash;
+            public int ActiveSkillCdRemaining;
+            public MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind SkillCdPayloadKind;
             public int BoundaryRound;
             public int BoundaryTurnSeq;
             public long BoundaryBossOrderSeq;
@@ -249,13 +270,26 @@ namespace MonsterPathPredictor.Runtime
             public int Slot;
             public string Name = string.Empty;
             public int LandId = -1;
+            public int BornLandId = -1;
+            public bool HasBornLandId;
+            public int Hp;
+            public bool HasHp;
+            public int MaxHp;
+            public bool HasMaxHp;
+            public bool IgnoresRoadblocks;
             public bool IsAlive = true;
             public bool HasRawNotSelect;
             public bool RawNotSelect;
             public bool HasBuffRead;
+            public bool HasCompleteBuffInventory;
             public bool HasExcludedBuff;
             public bool CanBeAttacked = true;
             public bool IsTrueCulprit;
+            public bool HasSkillDamageInvuln;
+            public bool HasSkillDamageMinusOne;
+            public bool HasWhetstoneLowHpBuff;
+            public bool HasNancyFirewallCloseRangeBuff;
+            public bool HasSkillDamageVuln;
             public bool HasGold;
             public int Gold = -1;
             public bool HasCrimeNum;
@@ -280,11 +314,24 @@ namespace MonsterPathPredictor.Runtime
                 HasRawNotSelect = false;
                 RawNotSelect = false;
                 HasBuffRead = false;
+                HasCompleteBuffInventory = false;
                 HasExcludedBuff = false;
                 CanBeAttacked = true;
                 IsTrueCulprit = false;
+                HasSkillDamageInvuln = false;
+                HasSkillDamageMinusOne = false;
+                HasWhetstoneLowHpBuff = false;
+                HasNancyFirewallCloseRangeBuff = false;
+                HasSkillDamageVuln = false;
                 HasProblemStudentMark = false;
                 HasMandarinDuckMark = false;
+                BornLandId = -1;
+                HasBornLandId = false;
+                Hp = 0;
+                HasHp = false;
+                MaxHp = 0;
+                HasMaxHp = false;
+                IgnoresRoadblocks = false;
             }
         }
 
@@ -325,8 +372,14 @@ namespace MonsterPathPredictor.Runtime
 
         private sealed class SkillCastRecord
         {
+            public long EventSeq;
+            public int CapturedRound;
             public long CasterPlayerId;
             public int SkillId;
+            public bool HasExplicitCdPayload;
+            public int AppliedCd;
+            public bool IsSentinelCd;
+            public bool FromRawProtocol;
             public long MatchRoomId;
             public long MatchStartTime;
             public int MatchGeneration;
@@ -519,6 +572,8 @@ namespace MonsterPathPredictor.Runtime
             public bool HasAddMove;
             public int CurrAddMove;
             public int CurrDecMove;
+            public long AddMoveCauseId;
+            public bool AddMoveOverflowed;
             public bool HasBuff;
             public int BuffOp;
             public List<LiveBuffEntry> BuffEntries;
@@ -583,6 +638,8 @@ namespace MonsterPathPredictor.Runtime
             public bool AddMoveFromDeferred;
             public int CurrAddMove;
             public int CurrDecMove;
+            public long AddMoveCauseId;
+            public bool AddMoveOverflowed;
             public WeakReference AddMoveHeroRef;
             public bool HasAddMoveHeroRef;
 
@@ -1091,6 +1148,8 @@ namespace MonsterPathPredictor.Runtime
             _rpcHooks.SkillMoveEffectsQueued += OnSkillMoveEffectsNotify;
             _rpcHooks.BossSleepReceived += OnBossSleepNotify;
             _rpcHooks.MapEventReceived += OnMapEventNotify;
+            _rpcHooks.LandBuffsReceived += OnLandBuffsNotify;
+            _rpcHooks.StopOrContinueReceived += OnStopOrContinueNotify;
             _rpcHooks.FullRoomSnapshotReceived += OnFullRoomSnapshotNotify;
             _rpcHooks.ReplaySnapshotReceived += OnReplaySnapshotNotify;
             _rpcHooks.EnsureHooked();
@@ -1125,6 +1184,8 @@ namespace MonsterPathPredictor.Runtime
             _rpcHooks.SkillMoveEffectsQueued -= OnSkillMoveEffectsNotify;
             _rpcHooks.BossSleepReceived -= OnBossSleepNotify;
             _rpcHooks.MapEventReceived -= OnMapEventNotify;
+            _rpcHooks.LandBuffsReceived -= OnLandBuffsNotify;
+            _rpcHooks.StopOrContinueReceived -= OnStopOrContinueNotify;
             _rpcHooks.FullRoomSnapshotReceived -= OnFullRoomSnapshotNotify;
             _rpcHooks.ReplaySnapshotReceived -= OnReplaySnapshotNotify;
             _rpcHooks.Unhook();
@@ -1405,6 +1466,7 @@ namespace MonsterPathPredictor.Runtime
                 _lastConsumedDiceSeq = _totalDiceSeq;
             }
             while (_skillQueue.TryDequeue(out _)) { }
+            ResetV12State();
             _nextSpawnSequence = 1;
             _localPlayerId = 0;
             _activeActorStartLandId = -1;

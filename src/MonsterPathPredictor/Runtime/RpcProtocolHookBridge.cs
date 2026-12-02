@@ -26,6 +26,8 @@ namespace MonsterPathPredictor.Runtime
         public event Action<HeroSkillMoveEffectS2C> SkillMoveEffectsQueued;
         public event Action<BossSleepS2C> BossSleepReceived;
         public event Action<MapEventS2C> MapEventReceived;
+        public event Action<LandBuffsS2C> LandBuffsReceived;
+        public event Action<StopOrContinueS2C> StopOrContinueReceived;
         public event Action<party.model.Room> FullRoomSnapshotReceived;
         public event Action<party.model.Room> ReplaySnapshotReceived;
 
@@ -285,6 +287,8 @@ namespace MonsterPathPredictor.Runtime
         private readonly Slot<HeroSkillMoveEffectS2CRPC.OnHeroSkillMoveEffectS2CServerDelegate> _skillMoveEffect = new Slot<HeroSkillMoveEffectS2CRPC.OnHeroSkillMoveEffectS2CServerDelegate>();
         private readonly Slot<BossSleepS2CRPC.OnBossSleepS2CServerDelegate> _bossSleep = new Slot<BossSleepS2CRPC.OnBossSleepS2CServerDelegate>();
         private readonly Slot<MapEventS2CRPC.OnMapEventS2CServerDelegate> _mapEvent = new Slot<MapEventS2CRPC.OnMapEventS2CServerDelegate>();
+        private readonly Slot<LandBuffsS2CRPC.OnLandBuffsS2CServerDelegate> _landBuffs = new Slot<LandBuffsS2CRPC.OnLandBuffsS2CServerDelegate>();
+        private readonly Slot<StopOrContinueS2CRPC.OnStopOrContinueS2CServerDelegate> _stopOrContinue = new Slot<StopOrContinueS2CRPC.OnStopOrContinueS2CServerDelegate>();
         private readonly Slot<RunningGameS2CRPC.OnRunningGameS2CServerDelegate> _runningGame = new Slot<RunningGameS2CRPC.OnRunningGameS2CServerDelegate>();
         private readonly Slot<SyncRoomS2CRPC.OnSyncRoomS2CServerDelegate> _syncRoom = new Slot<SyncRoomS2CRPC.OnSyncRoomS2CServerDelegate>();
         private readonly Slot<WatchRefreshRoomStateS2CRPC.OnWatchRefreshRoomStateS2CServerDelegate> _watchRefreshRoom = new Slot<WatchRefreshRoomStateS2CRPC.OnWatchRefreshRoomStateS2CServerDelegate>();
@@ -364,6 +368,16 @@ namespace MonsterPathPredictor.Runtime
                 else if (!_mapEvent.IsAlreadyInstalled(mapEventOwner, mapEventOwner.OnMapEventS2CServerCallBackAsync))
                     InstallMapEvent(mapEventOwner);
 
+                var landBuffsOwner = rpc.LandBuffsS2C;
+                if (landBuffsOwner == null) _landBuffs.DetachAllManaged();
+                else if (!_landBuffs.IsAlreadyInstalled(landBuffsOwner, landBuffsOwner.OnLandBuffsS2CServerCallBackAsync))
+                    InstallLandBuffs(landBuffsOwner);
+
+                var stopOrContinueOwner = rpc.StopOrContinueS2C;
+                if (stopOrContinueOwner == null) _stopOrContinue.DetachAllManaged();
+                else if (!_stopOrContinue.IsAlreadyInstalled(stopOrContinueOwner, stopOrContinueOwner.OnStopOrContinueS2CServerCallBackAsync))
+                    InstallStopOrContinue(stopOrContinueOwner);
+
                 // Hook ONLY roster-bearing full room snapshot callbacks (RunningGameS2C=1003, SyncRoomS2C,
                 // WatchRefreshRoomStateS2C, ReplaySnapshotS2C=1113) and require a non-null Room in State.Running
                 // (matching shipped RoomLogic.OnRunningGameS2CServerCallBack / OnSyncRoomS2CServerCallBack IL where
@@ -403,6 +417,8 @@ namespace MonsterPathPredictor.Runtime
             _skillMoveEffect.DetachAllManaged();
             _bossSleep.DetachAllManaged();
             _mapEvent.DetachAllManaged();
+            _landBuffs.DetachAllManaged();
+            _stopOrContinue.DetachAllManaged();
             _runningGame.DetachAllManaged();
             _syncRoom.DetachAllManaged();
             _watchRefreshRoom.DetachAllManaged();
@@ -449,6 +465,14 @@ namespace MonsterPathPredictor.Runtime
             _mapEvent.EnsureManaged(owner, () => owner.OnMapEventS2CServerCallBackAsync, w => owner.OnMapEventS2CServerCallBackAsync = w,
                 orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(MapEventReceived, m); return orig(m, err, d); });
 
+        private void InstallLandBuffs(LandBuffsS2CRPC owner) =>
+            _landBuffs.EnsureManaged(owner, () => owner.OnLandBuffsS2CServerCallBackAsync, w => owner.OnLandBuffsS2CServerCallBackAsync = w,
+                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(LandBuffsReceived, m); return orig(m, err, d); });
+
+        private void InstallStopOrContinue(StopOrContinueS2CRPC owner) =>
+            _stopOrContinue.EnsureManaged(owner, () => owner.OnStopOrContinueS2CServerCallBackAsync, w => owner.OnStopOrContinueS2CServerCallBackAsync = w,
+                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(StopOrContinueReceived, m); return orig(m, err, d); });
+
         private void InstallRunningGame(RunningGameS2CRPC owner) =>
             _runningGame.EnsureManaged(owner, () => owner.OnRunningGameS2CServerCallBackAsync, w => owner.OnRunningGameS2CServerCallBackAsync = w,
                 orig => (m, err, d) => { if (TryExtractRunningRoom(m, err, out var room)) SafeInvoke(FullRoomSnapshotReceived, room); return orig(m, err, d); });
@@ -480,6 +504,8 @@ namespace MonsterPathPredictor.Runtime
                 _skillMoveEffect.RestoreAll();
                 _bossSleep.RestoreAll();
                 _mapEvent.RestoreAll();
+                _landBuffs.RestoreAll();
+                _stopOrContinue.RestoreAll();
                 _runningGame.RestoreAll();
                 _syncRoom.RestoreAll();
                 _watchRefreshRoom.RestoreAll();

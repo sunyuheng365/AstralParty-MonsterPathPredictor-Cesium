@@ -372,7 +372,9 @@ namespace MonsterPathPredictor.Runtime
                     _liveAttrQueue.Count > 0 ||
                     _moveWalkQueue.Count > 0 ||
                     _skillMoveQueue.Count > 0 ||
-                    _protocolTurnQueue.Count > 0)
+                    _protocolTurnQueue.Count > 0 ||
+                    _landBuffUpdateQueue.Count > 0 ||
+                    _movePromptQueue.Count > 0)
                 {
                     return true;
                 }
@@ -1314,6 +1316,22 @@ namespace MonsterPathPredictor.Runtime
             _incarnationGate.RecordIncarnationClosed(mid, priorClose);
             ClearUnitIncarnationState(mid, preserveRetiredSpawnFingerprint: false, retirementCutoffSeq: priorClose);
             _incarnationGate.RecordIncarnationOpened(mid, ambigDupSpawn.Seq, true, priorClose);
+            RecordV12MonsterSpawnReady(
+                mid,
+                ambigDupSpawn.SpawnHeroId,
+                ambigDupSpawn.Seq,
+                ambigDupSpawn.SpawnLonelyPassiveBuffUid,
+                ambigDupSpawn.SpawnHasLonelyHasteBuff,
+                ambigDupSpawn.SpawnMonsterIndex,
+                ambigDupSpawn.SpawnUniqueNum,
+                ambigDupSpawn.SpawnNodeId,
+                ambigDupSpawn.SpawnHp,
+                ambigDupSpawn.HasSpawnHp,
+                ambigDupSpawn.SpawnActiveSkillCdRemaining,
+                ambigDupSpawn.SpawnActiveSkillCdKnown,
+                ambigDupSpawn.SpawnSkillCdPayloadKind,
+                ambigDupSpawn.SpawnHasObservedAddMove,
+                ambigDupSpawn.SpawnObservedAddMove);
             var resolvedFp = CreateFingerprintFromSpawnEvent(ambigDupSpawn, nowSec);
             resolvedFp.BoundHeroRef = new WeakReference(liveDupHero);
             resolvedFp.HasBoundHeroRef = true;

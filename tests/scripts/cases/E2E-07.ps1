@@ -66,6 +66,25 @@ try {
     Assert-Equal ($j1.replays | ConvertTo-Json -Compress -Depth 6) ($j2.replays | ConvertTo-Json -Compress -Depth 6) "7A replays metrics deterministic across repeats"
     Assert-Equal ($j1.buckets | ConvertTo-Json -Compress -Depth 6) ($j2.buckets | ConvertTo-Json -Compress -Depth 6) "7A buckets deterministic across repeats"
     Assert-Equal ($j1.byMap | ConvertTo-Json -Compress -Depth 6) ($j2.byMap | ConvertTo-Json -Compress -Depth 6) "7A byMap deterministic across repeats"
+    Assert-Equal ($j1.byMapDifficulty | ConvertTo-Json -Compress -Depth 6) ($j2.byMapDifficulty | ConvertTo-Json -Compress -Depth 6) "7A byMapDifficulty deterministic across repeats"
+    Assert-Equal ($j1.byMapVariantDifficulty | ConvertTo-Json -Compress -Depth 6) ($j2.byMapVariantDifficulty | ConvertTo-Json -Compress -Depth 6) "7A byMapVariantDifficulty deterministic across repeats"
+    Assert-Equal ($j1.mechanicAudit | ConvertTo-Json -Compress -Depth 6) ($j2.mechanicAudit | ConvertTo-Json -Compress -Depth 6) "7A mechanicAudit deterministic across repeats"
+    Assert-True ($j1.byMapDifficulty.Count -gt 0) "7A byMapDifficulty must be non-empty"
+    Assert-True ($j1.byMapVariantDifficulty.Count -gt 0) "7A byMapVariantDifficulty must be non-empty"
+    $requiredMechKeys7 = @('swallow1043', 'crane1045', 'lonely1048', 'phoenix1053', 'nonAttackingMonsters', 'specialStopsHero')
+    $mechByKey7 = @{}
+    $totalMechObs7 = [long]0
+    foreach ($me in $j1.mechanicAudit.mechanics) {
+        $mechByKey7[$me.key] = $me
+        $totalMechObs7 += [long]$me.observations
+    }
+    foreach ($rk in $requiredMechKeys7) {
+        Assert-True ($mechByKey7.ContainsKey($rk)) "7A mechanicAudit missing required mechanic key: $rk"
+    }
+    Assert-True ($totalMechObs7 -gt 0) "7A mechanicAudit must record substantive observations (> 0, got $totalMechObs7)"
+    Assert-Equal 0 ([long]$j1.mechanicAudit.totalMismatches) "7A mechanicAudit must have 0 mismatches"
+    Assert-True (($md1 -join "`n").Contains('| Map:Variant:Difficulty |')) "7A Markdown must contain variant strata table"
+    Assert-True (($md1 -join "`n").Contains('| Effect Breakdown |')) "7A Markdown must contain mechanic effect breakdown column"
     Assert-Equal ($j1.frontAudit | ConvertTo-Json -Compress -Depth 6) ($j2.frontAudit | ConvertTo-Json -Compress -Depth 6) "7A frontAudit deterministic across repeats"
     Assert-Equal ($md1 -join "`n") ($md2 -join "`n") "7A Markdown tables deterministic across repeats"
     Assert-NoMatchingFiles -Directory $outDir -Patterns @('*.tmp.*', '*.bak.*') -Message "7A no leftover temp/bak files in report dir"

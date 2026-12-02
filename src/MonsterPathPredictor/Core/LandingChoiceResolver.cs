@@ -122,6 +122,676 @@ namespace MonsterPathPredictor.Core
             return result;
         }
 
+        private static int GetCandidateKindPrecedence(LandingCandidateKind kind)
+        {
+            switch (kind)
+            {
+                case LandingCandidateKind.CurrentStopPrompt: return 4;
+                case LandingCandidateKind.ForcedRoadblock: return 3;
+                case LandingCandidateKind.OptionalFillingStation: return 2;
+                case LandingCandidateKind.OptionalOwnBorn: return 1;
+                default: return 0;
+            }
+        }
+
+        private static void MergeCandidateKind(Dictionary<int, LandingCandidateKind> map, int landId, LandingCandidateKind kind)
+        {
+            if (!map.TryGetValue(landId, out var prev) || GetCandidateKindPrecedence(kind) > GetCandidateKindPrecedence(prev))
+            {
+                map[landId] = kind;
+            }
+        }
+
+        /// <summary>
+        /// Validates the live search generation first (preserving full-step &amp; first-edge invariants, plus
+        /// dead-end partial-path validation when no branch can complete <paramref name="canStep"/>), then runs a
+        /// bounded stop-aware non-backtracking traversal for hero movement (handling forced roadblocks, optional
+        /// 保障点, own 起始点, floating pass-through, and alternate unobstructed bypasses, Codex #6).
+        /// </summary>
+        public static List<LandingCandidateSpec> ResolveCandidatesWithSpecialStops(
+            BoardGraph board,
+            int standLandId,
+            int canStep,
+            IReadOnlyCollection<int> enabledFirstEdges,
+            IReadOnlyList<IReadOnlyList<int>> searchLeafPaths,
+            IReadOnlyList<IReadOnlyList<int>> partialSearchPaths,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            int actorBornLandId,
+            bool actorIgnoresRoadblocks,
+            out bool mismatchedSearchGeneration)
+        {
+            mismatchedSearchGeneration = false;
+            var specs = new List<LandingCandidateSpec>();
+            if (board == null || !board.Contains(standLandId) || canStep <= 0)
+                return specs;
+
+            var validFirstEdges = FilterValidFirstEdges(board, standLandId, enabledFirstEdges);
+            if (validFirstEdges.Count == 0)
+                return specs;
+
+            bool anyFullWalkPossible = false;
+            foreach (int fe in validFirstEdges)
+            {
+                if (HasAnyNonBacktrackingWalk(board, standLandId, fe, canStep))
+                {
+                    anyFullWalkPossible = true;
+                    break;
+                }
+            }
+
+            var merged = new Dictionary<int, LandingCandidateKind>(16);
+            if (anyFullWalkPossible)
+            {
+                ResolveFromSearchPaths(board, standLandId, canStep, validFirstEdges, searchLeafPaths, out mismatchedSearchGeneration);
+                if (mismatchedSearchGeneration) return specs;
+                // R1-M12 + R2-H3: Derive stops and terminals strictly from edge-validated searchLeafPaths,
+                // AND also merge evidenced stops from valid partialSearchPaths (e.g., a dead-end roadblock branch
+                // coexisting with a full-walk branch in another direction!).
+                CollectStopsFromValidatedPaths(
+                    board, searchLeafPaths, standLandId, canStep, validFirstEdges, tileStops, actorBornLandId, actorIgnoresRoadblocks,
+                    requireExactStep: true, merged);
+                if (partialSearchPaths != null && partialSearchPaths.Count > 0)
+                {
+                    CollectStopsFromValidatedPaths(
+                        board, partialSearchPaths, standLandId, canStep, validFirstEdges, tileStops, actorBornLandId, actorIgnoresRoadblocks,
+                        requireExactStep: false, merged);
+                }
+            }
+            else
+            {
+                // All branches hit dead ends before canStep (e.g. a roadblock before a dead end): validate EVERY partial path
+                // and derive candidates strictly from those validated partial path prefixes (R1-M12 + R2-H3)!
+                if (!ValidatePartialSearchPaths(board, standLandId, canStep, validFirstEdges, partialSearchPaths))
+                {
+                    mismatchedSearchGeneration = true;
+                    return specs;
+                }
+                CollectStopsFromValidatedPaths(
+                    board, partialSearchPaths, standLandId, canStep, validFirstEdges, tileStops, actorBornLandId, actorIgnoresRoadblocks,
+                    requireExactStep: false, merged);
+            }
+
+            foreach (var kv in merged)
+            {
+                specs.Add(new LandingCandidateSpec(kv.Key, kv.Value));
+            }
+            specs.Sort((a, b) => a.LandId.CompareTo(b.LandId));
+            return specs;
+        }
+
+        /// <summary>
+        /// Resolves candidates for an active <c>StopOrContinue</c> (<c>5077</c>) prompt: always includes the
+        /// standing tile as <see cref="LandingCandidateKind.CurrentStopPrompt"/>, plus all reachable downstream
+        /// stops/terminals when valid forward edges and remaining steps exist (Codex #1).
+        /// </summary>
+        public static List<LandingCandidateSpec> ResolveStopPromptCandidates(
+            BoardGraph board,
+            int standLandId,
+            int canStep,
+            IReadOnlyCollection<int> forwardFirstEdges,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            int actorBornLandId,
+            bool actorIgnoresRoadblocks)
+        {
+            var specs = new List<LandingCandidateSpec>();
+            if (board == null || !board.Contains(standLandId))
+                return specs;
+
+            var merged = new Dictionary<int, LandingCandidateKind>(16);
+            MergeCandidateKind(merged, standLandId, LandingCandidateKind.CurrentStopPrompt);
+
+            if (canStep > 0 && forwardFirstEdges != null)
+            {
+                var validFirstEdges = FilterValidFirstEdges(board, standLandId, forwardFirstEdges);
+                if (validFirstEdges.Count > 0)
+                {
+                    CollectStopAwareCandidates(board, standLandId, canStep, validFirstEdges, tileStops, actorBornLandId, actorIgnoresRoadblocks, merged);
+                }
+            }
+
+            foreach (var kv in merged)
+            {
+                specs.Add(new LandingCandidateSpec(kv.Key, kv.Value));
+            }
+            specs.Sort((a, b) => a.LandId.CompareTo(b.LandId));
+            return specs;
+        }
+
+        private static bool ValidatePartialSearchPaths(
+            BoardGraph board,
+            int standLandId,
+            int canStep,
+            HashSet<int> validFirstEdges,
+            IReadOnlyList<IReadOnlyList<int>> partialPaths)
+        {
+            if (partialPaths == null || partialPaths.Count == 0) return false;
+            bool sawValid = false;
+            for (int i = 0; i < partialPaths.Count; i++)
+            {
+                var p = partialPaths[i];
+                if (p == null || p.Count < 2) return false;
+                if (p[0] != standLandId || p.Count - 1 > canStep) return false;
+                if (!IsValidNonBacktrackWalk(board, p)) return false;
+                if (!validFirstEdges.Contains(p[1])) return false;
+                sawValid = true;
+            }
+            return sawValid;
+        }
+
+        private static void CollectStopsFromValidatedPaths(
+            BoardGraph board,
+            IReadOnlyList<IReadOnlyList<int>> candidatePaths,
+            int standLandId,
+            int canStep,
+            HashSet<int> validFirstEdges,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            int actorBornLandId,
+            bool actorIgnoresRoadblocks,
+            bool requireExactStep,
+            Dictionary<int, LandingCandidateKind> merged)
+        {
+            if (candidatePaths == null) return;
+            for (int pi = 0; pi < candidatePaths.Count; pi++)
+            {
+                var path = candidatePaths[pi];
+                if (path == null || path.Count < 2 || path[0] != standLandId || !validFirstEdges.Contains(path[1]))
+                    continue;
+                int pathSteps = path.Count - 1;
+                if (requireExactStep ? (pathSteps != canStep) : (pathSteps > canStep))
+                    continue;
+                // R2-H3: Strictly verify every edge of the path on the board before emitting any stop/terminal!
+                if (!IsValidNonBacktrackWalk(board, path))
+                    continue;
+                int lastIdx = pathSteps;
+                bool truncatedByRoadblock = false;
+                for (int si = 1; si <= lastIdx; si++)
+                {
+                    int cur = path[si];
+                    TileStopFlags flags = TileStopFlags.None;
+                    if (tileStops != null) tileStops.TryGetValue(cur, out flags);
+                    bool isRoadblock = !actorIgnoresRoadblocks && (flags & TileStopFlags.ForcedRoadblock) != 0;
+                    if (isRoadblock)
+                    {
+                        MergeCandidateKind(merged, cur, LandingCandidateKind.ForcedRoadblock);
+                        truncatedByRoadblock = true;
+                        break;
+                    }
+                    if (si < canStep)
+                    {
+                        if ((flags & TileStopFlags.OptionalFillingStation) != 0)
+                        {
+                            MergeCandidateKind(merged, cur, LandingCandidateKind.OptionalFillingStation);
+                        }
+                        else if (actorBornLandId >= 0 && cur == actorBornLandId && (flags & TileStopFlags.BornTile) != 0)
+                        {
+                            MergeCandidateKind(merged, cur, LandingCandidateKind.OptionalOwnBorn);
+                        }
+                    }
+                }
+                if (!truncatedByRoadblock && lastIdx == canStep)
+                {
+                    MergeCandidateKind(merged, path[lastIdx], LandingCandidateKind.Terminal);
+                }
+            }
+        }
+
+        private static void CollectStopAwareCandidates(
+            BoardGraph board,
+            int standLandId,
+            int canStep,
+            HashSet<int> validFirstEdges,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            int actorBornLandId,
+            bool actorIgnoresRoadblocks,
+            Dictionary<int, LandingCandidateKind> merged)
+        {
+            if (canStep <= 0) return;
+
+            // R5-M9 + R4-M12: O(1)-space Brent cycle fast-path whenever each initial choice leads into a deterministic
+            // corridor/cycle (0 heap arrays, handles 8,192-tile rings and multi-cycle branches in < 1 KiB!).
+            bool preserveStandingPrompt = merged.TryGetValue(standLandId, out var standingKind)
+                && standingKind == LandingCandidateKind.CurrentStopPrompt;
+            if (TryCollectDeterministicBranchesInConstantSpace(
+                board, standLandId, canStep, validFirstEdges, tileStops, actorBornLandId, actorIgnoresRoadblocks, merged))
+            {
+                return;
+            }
+            merged.Clear();
+            // R6-H3: Preserve the active standing stop-prompt option ("Stay") when falling back to the branching solver.
+            if (preserveStandingPrompt)
+            {
+                merged[standLandId] = LandingCandidateKind.CurrentStopPrompt;
+            }
+
+            // General branching fallback with flat CSR transitions (zero per-node List/int[] allocations)
+            // + bounded matrix squaring (n <= 256) / 2-vector bitset stepping (n > 256).
+            var edgeIndexByPair = new Dictionary<long, int>(Math.Min(canStep, 128));
+            var edgeCur = new List<int>(32);
+            var edgeIsRoadblock = new List<bool>(32);
+            var edgeFirstSucc = new List<int>(32);
+            var edgeExtraStart = new List<int>(32);
+            var edgeExtraCount = new List<int>(32);
+            List<int> edgeExtraDest = null;
+            var initialIndices = new List<int>(validFirstEdges.Count);
+            var bfsQueue = new Queue<(int EdgeIdx, int Dist)>();
+
+            int GetOrRegisterEdge(int prev, int cur, out bool added)
+            {
+                long key = ((long)(uint)prev << 32) | (uint)cur;
+                if (edgeIndexByPair.TryGetValue(key, out int idx))
+                {
+                    added = false;
+                    return idx;
+                }
+                idx = edgeCur.Count;
+                edgeIndexByPair[key] = idx;
+                edgeCur.Add(cur);
+                TileStopFlags fl = TileStopFlags.None;
+                if (tileStops != null) tileStops.TryGetValue(cur, out fl);
+                bool rb = !actorIgnoresRoadblocks && (fl & TileStopFlags.ForcedRoadblock) != 0;
+                edgeIsRoadblock.Add(rb);
+                edgeFirstSucc.Add(-1);
+                edgeExtraStart.Add(-1);
+                edgeExtraCount.Add(0);
+                added = true;
+                return idx;
+            }
+
+            foreach (int fe in validFirstEdges)
+            {
+                if (!board.IsValidNeighbor(standLandId, fe)) continue;
+                int idx = GetOrRegisterEdge(standLandId, fe, out bool added);
+                if (added)
+                {
+                    initialIndices.Add(idx);
+                    bfsQueue.Enqueue((idx, 1));
+                }
+            }
+            if (initialIndices.Count == 0) return;
+
+            if (canStep == 1)
+            {
+                for (int i = 0; i < initialIndices.Count; i++)
+                {
+                    int idx = initialIndices[i];
+                    MergeCandidateKind(merged, edgeCur[idx],
+                        edgeIsRoadblock[idx] ? LandingCandidateKind.ForcedRoadblock : LandingCandidateKind.Terminal);
+                }
+                return;
+            }
+
+            var edgePrev = new List<int>(32);
+            for (int i = 0; i < initialIndices.Count; i++) edgePrev.Add(standLandId);
+
+            // 1. BFS up to depth (canStep - 1) discovers ALL reachable directed edges, records ALL intermediate
+            //    forced roadblocks and optional stops, and builds the exact transition list edgeOut[idx]!
+            while (bfsQueue.Count > 0)
+            {
+                var (idx, dist) = bfsQueue.Dequeue();
+                int cur = edgeCur[idx];
+                int prev = edgePrev[idx];
+
+                if (dist < canStep)
+                {
+                    if (edgeIsRoadblock[idx])
+                    {
+                        MergeCandidateKind(merged, cur, LandingCandidateKind.ForcedRoadblock);
+                        continue; // Roadblock truncates this branch
+                    }
+
+                    TileStopFlags fl = TileStopFlags.None;
+                    if (tileStops != null) tileStops.TryGetValue(cur, out fl);
+                    if ((fl & TileStopFlags.OptionalFillingStation) != 0)
+                    {
+                        MergeCandidateKind(merged, cur, LandingCandidateKind.OptionalFillingStation);
+                    }
+                    else if ((fl & TileStopFlags.BornTile) != 0 && actorBornLandId >= 0 && cur == actorBornLandId)
+                    {
+                        MergeCandidateKind(merged, cur, LandingCandidateKind.OptionalOwnBorn);
+                    }
+
+                    var nbs = board.GetValidNeighbors(cur);
+                    int firstDst = -1;
+                    int extraStart = -1;
+                    int extraCnt = 0;
+                    for (int ni = 0; ni < nbs.Count; ni++)
+                    {
+                        int nxt = nbs[ni];
+                        if (nxt == prev) continue;
+                        int nxtIdx = GetOrRegisterEdge(cur, nxt, out bool added);
+                        if (added)
+                        {
+                            edgePrev.Add(cur);
+                            if (dist + 1 < canStep) bfsQueue.Enqueue((nxtIdx, dist + 1));
+                        }
+                        if (firstDst < 0)
+                        {
+                            firstDst = nxtIdx;
+                        }
+                        else
+                        {
+                            if (edgeExtraDest == null) edgeExtraDest = new List<int>(16);
+                            if (extraStart < 0) extraStart = edgeExtraDest.Count;
+                            edgeExtraDest.Add(nxtIdx);
+                            extraCnt++;
+                        }
+                    }
+                    edgeFirstSucc[idx] = firstDst;
+                    edgeExtraStart[idx] = extraStart;
+                    edgeExtraCount[idx] = extraCnt;
+                }
+            }
+
+            int n = edgeCur.Count;
+            int remainingSteps = canStep - 1;
+            int words = (n + 63) >> 6;
+            var vec = new ulong[words];
+            for (int i = 0; i < initialIndices.Count; i++)
+            {
+                int idx = initialIndices[i];
+                vec[idx >> 6] |= 1UL << (idx & 63);
+            }
+
+            // R6-M4: Binary matrix squaring up to n <= 1024 (at most 256 KiB total for mat + matSq, O(log steps) time),
+            // and Brent repeated-reachable-set cycle skipping when n > 1024 so huge step counts never stall HUD threads!
+            if (remainingSteps <= 32 || n > 1024)
+            {
+                var nextVec = new ulong[words];
+                ulong[] tortVec = remainingSteps > 32 ? new ulong[words] : null;
+                int tortStep = -1;
+                int power = 1;
+                int stepsSincePower = 0;
+                for (int s = 0; s < remainingSteps; s++)
+                {
+                    Array.Clear(nextVec, 0, words);
+                    bool anyAlive = false;
+                    for (int w = 0; w < words; w++)
+                    {
+                        ulong bits = vec[w];
+                        while (bits != 0UL)
+                        {
+                            int bit = TrailingZeroCount64(bits);
+                            bits &= bits - 1UL;
+                            int src = (w << 6) + bit;
+                            int d0 = edgeFirstSucc[src];
+                            if (d0 < 0) continue;
+                            nextVec[d0 >> 6] |= 1UL << (d0 & 63);
+                            anyAlive = true;
+                            int ec = edgeExtraCount[src];
+                            if (ec > 0)
+                            {
+                                int es = edgeExtraStart[src];
+                                for (int oi = 0; oi < ec; oi++)
+                                {
+                                    int dst = edgeExtraDest[es + oi];
+                                    nextVec[dst >> 6] |= 1UL << (dst & 63);
+                                }
+                            }
+                        }
+                    }
+                    var tmp = vec; vec = nextVec; nextVec = tmp;
+                    if (!anyAlive) break;
+                    if (tortVec != null)
+                    {
+                        if (tortStep >= 0 && BitsetEquals(vec, tortVec, words))
+                        {
+                            int cycleLen = (s + 1) - tortStep;
+                            if (cycleLen > 0)
+                            {
+                                int rem = remainingSteps - 1 - s;
+                                s += (rem / cycleLen) * cycleLen;
+                                tortVec = null;
+                                continue;
+                            }
+                        }
+                        if (stepsSincePower == power)
+                        {
+                            Array.Copy(vec, tortVec, words);
+                            tortStep = s + 1;
+                            if (power < (1 << 29)) power <<= 1;
+                            stepsSincePower = 0;
+                        }
+                        stepsSincePower++;
+                    }
+                }
+            }
+            else
+            {
+                // Build N x N boolean transition matrix M (rows = src edge, bits = dst edges) and compute vec * M^remainingSteps.
+                var mat = new ulong[n * words];
+                for (int src = 0; src < n; src++)
+                {
+                    int d0 = edgeFirstSucc[src];
+                    if (d0 < 0) continue;
+                    int rowOff = src * words;
+                    mat[rowOff + (d0 >> 6)] |= 1UL << (d0 & 63);
+                    int ec = edgeExtraCount[src];
+                    if (ec > 0)
+                    {
+                        int es = edgeExtraStart[src];
+                        for (int oi = 0; oi < ec; oi++)
+                        {
+                            int dst = edgeExtraDest[es + oi];
+                            mat[rowOff + (dst >> 6)] |= 1UL << (dst & 63);
+                        }
+                    }
+                }
+
+                var nextVec = new ulong[words];
+                var matSq = new ulong[n * words];
+                int exp = remainingSteps;
+                while (exp > 0)
+                {
+                    if ((exp & 1) != 0)
+                    {
+                        // vec = vec * mat
+                        Array.Clear(nextVec, 0, words);
+                        for (int w = 0; w < words; w++)
+                        {
+                            ulong bits = vec[w];
+                            while (bits != 0UL)
+                            {
+                                int bit = TrailingZeroCount64(bits);
+                                bits &= bits - 1UL;
+                                int src = (w << 6) + bit;
+                                int rowOff = src * words;
+                                for (int dw = 0; dw < words; dw++)
+                                    nextVec[dw] |= mat[rowOff + dw];
+                            }
+                        }
+                        var tv = vec; vec = nextVec; nextVec = tv;
+                    }
+                    exp >>= 1;
+                    if (exp == 0) break;
+
+                    // matSq = mat * mat
+                    Array.Clear(matSq, 0, matSq.Length);
+                    for (int src = 0; src < n; src++)
+                    {
+                        int srcOff = src * words;
+                        for (int w = 0; w < words; w++)
+                        {
+                            ulong bits = mat[srcOff + w];
+                            while (bits != 0UL)
+                            {
+                                int bit = TrailingZeroCount64(bits);
+                                bits &= bits - 1UL;
+                                int mid = (w << 6) + bit;
+                                int midOff = mid * words;
+                                for (int dw = 0; dw < words; dw++)
+                                    matSq[srcOff + dw] |= mat[midOff + dw];
+                            }
+                        }
+                    }
+                    var tm = mat; mat = matSq; matSq = tm;
+                }
+            }
+
+            for (int w = 0; w < words; w++)
+            {
+                ulong bits = vec[w];
+                while (bits != 0UL)
+                {
+                    int bit = TrailingZeroCount64(bits);
+                    bits &= bits - 1UL;
+                    int idx = (w << 6) + bit;
+                    if (idx < n)
+                    {
+                        MergeCandidateKind(merged, edgeCur[idx],
+                            edgeIsRoadblock[idx] ? LandingCandidateKind.ForcedRoadblock : LandingCandidateKind.Terminal);
+                    }
+                }
+            }
+        }
+
+        private static bool TryCollectDeterministicBranchesInConstantSpace(
+            BoardGraph board,
+            int standLandId,
+            int canStep,
+            HashSet<int> validFirstEdges,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            int actorBornLandId,
+            bool actorIgnoresRoadblocks,
+            Dictionary<int, LandingCandidateKind> merged)
+        {
+            foreach (int fe in validFirstEdges)
+            {
+                if (!board.IsValidNeighbor(standLandId, fe)) continue;
+                int prev = standLandId;
+                int cur = fe;
+                int dist = 1;
+                int tortPrev = int.MinValue;
+                int tortCur = int.MinValue;
+                int tortDist = 0;
+                int power = 1;
+                int stepsSincePower = 0;
+
+                while (true)
+                {
+                    TileStopFlags fl = TileStopFlags.None;
+                    if (tileStops != null) tileStops.TryGetValue(cur, out fl);
+                    bool isRb = !actorIgnoresRoadblocks && (fl & TileStopFlags.ForcedRoadblock) != 0;
+
+                    if (dist >= canStep)
+                    {
+                        MergeCandidateKind(merged, cur, isRb ? LandingCandidateKind.ForcedRoadblock : LandingCandidateKind.Terminal);
+                        break;
+                    }
+                    if (isRb)
+                    {
+                        MergeCandidateKind(merged, cur, LandingCandidateKind.ForcedRoadblock);
+                        break;
+                    }
+                    if ((fl & TileStopFlags.OptionalFillingStation) != 0)
+                    {
+                        MergeCandidateKind(merged, cur, LandingCandidateKind.OptionalFillingStation);
+                    }
+                    else if ((fl & TileStopFlags.BornTile) != 0 && actorBornLandId >= 0 && cur == actorBornLandId)
+                    {
+                        MergeCandidateKind(merged, cur, LandingCandidateKind.OptionalOwnBorn);
+                    }
+
+                    var nbs = board.GetValidNeighbors(cur);
+                    int next = -1;
+                    bool hasNext = false;
+                    for (int ni = 0; ni < nbs.Count; ni++)
+                    {
+                        int cand = nbs[ni];
+                        if (cand == prev) continue;
+                        if (hasNext) return false; // Branching fork encountered -> fall back to general solver!
+                        next = cand;
+                        hasNext = true;
+                    }
+                    if (!hasNext) break; // Dead end before reaching canStep
+
+                    if (cur == tortPrev && next == tortCur)
+                    {
+                        int cycleLen = dist - tortDist;
+                        if (cycleLen > 0)
+                        {
+                            int rem = (canStep - dist) % cycleLen;
+                            prev = cur;
+                            cur = next;
+                            for (int r = 1; r < rem; r++)
+                            {
+                                var cNbs = board.GetValidNeighbors(cur);
+                                int cNext = -1;
+                                for (int ni = 0; ni < cNbs.Count; ni++)
+                                {
+                                    if (cNbs[ni] != prev) { cNext = cNbs[ni]; break; }
+                                }
+                                prev = cur;
+                                cur = cNext;
+                            }
+                            if (rem == 0)
+                            {
+                                // Terminal at step == dist + k*cycleLen == tortPrev!
+                                cur = prev;
+                            }
+                            TileStopFlags termFl = TileStopFlags.None;
+                            if (tileStops != null) tileStops.TryGetValue(cur, out termFl);
+                            bool termRb = !actorIgnoresRoadblocks && (termFl & TileStopFlags.ForcedRoadblock) != 0;
+                            MergeCandidateKind(merged, cur, termRb ? LandingCandidateKind.ForcedRoadblock : LandingCandidateKind.Terminal);
+                            break;
+                        }
+                    }
+
+                    if (stepsSincePower == power)
+                    {
+                        tortPrev = cur;
+                        tortCur = next;
+                        tortDist = dist;
+                        if (power < (1 << 29)) power <<= 1;
+                        stepsSincePower = 0;
+                    }
+                    stepsSincePower++;
+                    prev = cur;
+                    cur = next;
+                    dist++;
+                }
+            }
+            return true;
+        }
+
+        private static bool BitsetEquals(ulong[] a, ulong[] b, int words)
+        {
+            for (int w = 0; w < words; w++)
+            {
+                if (a[w] != b[w]) return false;
+            }
+            return true;
+        }
+
+        private static int TrailingZeroCount64(ulong v)
+        {
+            // Pure netstandard2.0 / IL2CPP-safe De Bruijn CTZ (zero BitOperations dependency!).
+            int c = 0;
+            if ((v & 0xFFFFFFFFUL) == 0UL) { v >>= 32; c += 32; }
+            if ((v & 0xFFFFUL) == 0UL) { v >>= 16; c += 16; }
+            if ((v & 0xFFUL) == 0UL) { v >>= 8; c += 8; }
+            if ((v & 0xFUL) == 0UL) { v >>= 4; c += 4; }
+            if ((v & 0x3UL) == 0UL) { v >>= 2; c += 2; }
+            if ((v & 0x1UL) == 0UL) { c += 1; }
+            return c;
+        }
+
+        private static int CompareEdgePairs((int Prev, int Cur) a, (int Prev, int Cur) b)
+        {
+            int c = a.Prev.CompareTo(b.Prev);
+            return c != 0 ? c : a.Cur.CompareTo(b.Cur);
+        }
+
+        private static string BuildFrontierKey(List<(int Prev, int Cur)> frontier)
+        {
+            var sb = new StringBuilder(frontier.Count * 8);
+            for (int i = 0; i < frontier.Count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append(frontier[i].Prev).Append('>').Append(frontier[i].Cur);
+            }
+            return sb.ToString();
+        }
+
         /// <summary>
         /// Reconstructs a full tile path from a linked <c>PreLines</c>-style segment chain with true
         /// reference-cycle detection and an explicit work cap (never silently truncating at 64 segments, D3-L4).

@@ -162,6 +162,18 @@ namespace MonsterPathPredictor.Core
         /// phase for 1004, or first unreadable AddMove modifiers) prevent ruling out an attack (D3-H6).
         /// </summary>
         public bool HasUnresolvedCombatState { get; set; }
+        /// <summary>True when buff 10430101 (迎宾燕「疾驰」+2 移速) is currently active on this monster.</summary>
+        public bool HasSwallowHasteBuff { get; set; }
+        /// <summary>True when buff 10481102 (姬梦枫·鸳鸯意识「孤寂」+2 移速) is currently active on this monster.</summary>
+        public bool HasLonelyHasteBuff { get; set; }
+        /// <summary>True when whether hidden buff 10481102 is held is confirmed (10481102 is omitted from incremental 1040 Buff updates).</summary>
+        public bool HasLonelyHasteKnown { get; set; } = true;
+        /// <summary>True when this monster's live buff inventory is complete (absence of 10430101 is confirmed).</summary>
+        public bool HasCompleteBuffInventory { get; set; } = true;
+        /// <summary>Remaining active-skill cooldown in rounds (0 = ready to cast on upcoming turn; -1 = unknown).</summary>
+        public int ActiveSkillCooldownRemaining { get; set; } = -1;
+        /// <summary>True when <see cref="ActiveSkillCooldownRemaining"/> was verified from spawn/snapshot/cast history.</summary>
+        public bool ActiveSkillCooldownKnown { get; set; }
     }
 
     public sealed class TrackedPlayer
@@ -171,6 +183,22 @@ namespace MonsterPathPredictor.Core
         public int Slot { get; set; }
         public string Name { get; set; } = string.Empty;
         public int LandId { get; set; } = -1;
+        /// <summary>Player's starting/spawn tile ID (<c>Hero.BeBornNodeId</c> / <c>BattlePlayerData.GetBornLandId()</c>; -1 if unknown).</summary>
+        public int BornLandId { get; set; } = -1;
+        public int Hp { get; set; }
+        public bool HasHp { get; set; }
+        /// <summary>True when holding buff 3050101 (远野汉娜「飘浮魔法」) allowing pass-through over roadblocks.</summary>
+        public bool IgnoresRoadblocks { get; set; }
+        /// <summary>True when this player's live/protocol buff inventory was completely inspected (R4-H4).</summary>
+        public bool HasCompleteBuffInventory { get; set; }
+        /// <summary>True when holding an invulnerability buff (1071101) blocking skill damage (R4-H4).</summary>
+        public bool HasSkillDamageInvuln { get; set; }
+        /// <summary>True when holding an unconditionally active -1 skill-damage reduction (e.g. 5008201 磨刀石 below 50% HP) (R4-H4, R6-H5).</summary>
+        public bool HasSkillDamageMinusOne { get; set; }
+        /// <summary>True when holding a range/HP-conditional -1 skill-damage reduction (e.g. 1201202+1201301 防火墙 within 2 steps, or 5008201 with unknown MaxHp) (R6-H5).</summary>
+        public bool HasSkillDamageMinusOneConditional { get; set; }
+        /// <summary>True when holding a +1 vulnerability debuff (2000801 狂暴卡) raising Crane hit from 2 to 3 (R4-H4, R6-H5).</summary>
+        public bool HasSkillDamageVuln { get; set; }
         public bool IsAlive { get; set; } = true;
         /// <summary>True when the player was explicitly removed via <c>HeroAttrEffect.Disappear</c> (not ordinary HP death).</summary>
         public bool IsConfirmedAbsent { get; set; }

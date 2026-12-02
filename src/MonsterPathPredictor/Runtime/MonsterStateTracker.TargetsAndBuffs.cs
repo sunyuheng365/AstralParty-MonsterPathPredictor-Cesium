@@ -135,6 +135,13 @@ namespace MonsterPathPredictor.Runtime
                 bool hasProblemStudent = false;
                 bool hasMandarinDuck = false;
                 bool hasUnchallengeableStealth = false;
+                bool hasFloatingRoadblockPass = false;
+                bool hasSkillDamageInvuln = false;
+                bool hasSkillDamageMinusOne = false;
+                bool hasWhetstoneLowHpBuff = false;
+                bool hasNancyFirewallCloseRangeBuff = false;
+                bool hasSkillDamageVuln = false;
+                bool hasCompleteBuffInventory = false;
                 bool hasExcludedBuff = false;
                 int crimeFromBuff = 0;
                 bool anyBuffSourceRead = false;
@@ -153,10 +160,17 @@ namespace MonsterPathPredictor.Runtime
                     _buffOverflowPendingReseedByUnit.Remove(p.Id);
                     var summary = ledger.BuildSummary();
                     anyBuffSourceRead = summary.HasConfirmedData;
+                    hasCompleteBuffInventory = summary.HasCompleteInventory;
                     hasProblemStudent = summary.HasProblemStudent;
                     hasMandarinDuck = summary.HasMandarinDuck;
                     isTrueCulprit = summary.IsTrueCulprit;
                     hasUnchallengeableStealth = summary.HasUnchallengeableStealth;
+                    hasFloatingRoadblockPass = summary.HasFloatingRoadblockPass;
+                    hasSkillDamageInvuln = summary.HasSkillDamageInvuln;
+                    hasSkillDamageMinusOne = summary.HasSkillDamageMinusOne;
+                    hasWhetstoneLowHpBuff = summary.HasWhetstoneLowHpBuff;
+                    hasNancyFirewallCloseRangeBuff = summary.HasNancyFirewallCloseRangeBuff;
+                    hasSkillDamageVuln = summary.HasSkillDamageVuln;
                     crimeFromBuff = summary.CrimeBuffProgress;
                     hasExcludedBuff = ledger.HasAnyExcludedBuff(settings != null ? settings.ExcludedPlayerBuffIds : null);
                 }
@@ -193,10 +207,17 @@ namespace MonsterPathPredictor.Runtime
                     {
                         var summary = evLedger.BuildSummary();
                         anyBuffSourceRead = summary.HasConfirmedData;
+                        hasCompleteBuffInventory = summary.HasCompleteInventory;
                         hasProblemStudent = summary.HasProblemStudent;
                         hasMandarinDuck = summary.HasMandarinDuck;
                         isTrueCulprit = summary.IsTrueCulprit;
                         hasUnchallengeableStealth = summary.HasUnchallengeableStealth;
+                        hasFloatingRoadblockPass = summary.HasFloatingRoadblockPass;
+                        hasSkillDamageInvuln = summary.HasSkillDamageInvuln;
+                        hasSkillDamageMinusOne = summary.HasSkillDamageMinusOne;
+                        hasWhetstoneLowHpBuff = summary.HasWhetstoneLowHpBuff;
+                        hasNancyFirewallCloseRangeBuff = summary.HasNancyFirewallCloseRangeBuff;
+                        hasSkillDamageVuln = summary.HasSkillDamageVuln;
                         crimeFromBuff = summary.CrimeBuffProgress;
                         hasExcludedBuff = evLedger.HasAnyExcludedBuff(settings != null ? settings.ExcludedPlayerBuffIds : null);
                     }
@@ -212,6 +233,12 @@ namespace MonsterPathPredictor.Runtime
                             hasProblemStudent = cache.HasProblemStudentMark || summary.HasProblemStudent;
                             hasMandarinDuck = cache.HasMandarinDuckMark || summary.HasMandarinDuck;
                             hasUnchallengeableStealth = !cache.CanBeAttacked || summary.HasUnchallengeableStealth;
+                            hasFloatingRoadblockPass = cache.IgnoresRoadblocks || summary.HasFloatingRoadblockPass;
+                            hasSkillDamageInvuln = cache.HasSkillDamageInvuln || summary.HasSkillDamageInvuln;
+                            hasSkillDamageMinusOne = cache.HasSkillDamageMinusOne || summary.HasSkillDamageMinusOne;
+                            hasWhetstoneLowHpBuff = cache.HasWhetstoneLowHpBuff || summary.HasWhetstoneLowHpBuff;
+                            hasNancyFirewallCloseRangeBuff = cache.HasNancyFirewallCloseRangeBuff || summary.HasNancyFirewallCloseRangeBuff;
+                            hasSkillDamageVuln = cache.HasSkillDamageVuln || summary.HasSkillDamageVuln;
                             isTrueCulprit = cache.IsTrueCulprit || summary.IsTrueCulprit;
                             crimeFromBuff = summary.CrimeBuffProgress;
                         }
@@ -221,6 +248,12 @@ namespace MonsterPathPredictor.Runtime
                             hasProblemStudent = summary.HasProblemStudent;
                             hasMandarinDuck = summary.HasMandarinDuck;
                             hasUnchallengeableStealth = summary.HasUnchallengeableStealth;
+                            hasFloatingRoadblockPass = summary.HasFloatingRoadblockPass;
+                            hasSkillDamageInvuln = summary.HasSkillDamageInvuln;
+                            hasSkillDamageMinusOne = summary.HasSkillDamageMinusOne;
+                            hasWhetstoneLowHpBuff = summary.HasWhetstoneLowHpBuff;
+                            hasNancyFirewallCloseRangeBuff = summary.HasNancyFirewallCloseRangeBuff;
+                            hasSkillDamageVuln = summary.HasSkillDamageVuln;
                             isTrueCulprit = summary.IsTrueCulprit;
                             crimeFromBuff = summary.CrimeBuffProgress;
                         }
@@ -231,18 +264,32 @@ namespace MonsterPathPredictor.Runtime
                 if (anyBuffSourceRead && !awaitingHeroReplacement)
                 {
                     cache.HasBuffRead = true;
+                    cache.HasCompleteBuffInventory = hasCompleteBuffInventory;
                     cache.HasExcludedBuff = hasExcludedBuff;
                     cache.HasProblemStudentMark = hasProblemStudent;
                     cache.HasMandarinDuckMark = hasMandarinDuck;
                     cache.CanBeAttacked = !hasUnchallengeableStealth;
+                    cache.IgnoresRoadblocks = hasFloatingRoadblockPass;
+                    cache.HasSkillDamageInvuln = hasSkillDamageInvuln;
+                    cache.HasSkillDamageMinusOne = hasSkillDamageMinusOne;
+                    cache.HasWhetstoneLowHpBuff = hasWhetstoneLowHpBuff;
+                    cache.HasNancyFirewallCloseRangeBuff = hasNancyFirewallCloseRangeBuff;
+                    cache.HasSkillDamageVuln = hasSkillDamageVuln;
                     cache.IsTrueCulprit = isTrueCulprit;
                 }
                 else if (!anyBuffSourceRead && cache.HasBuffRead && !(_unitBuffLedgers.TryGetValue(p.Id, out var pChk) && pChk.HasConfirmedState))
                 {
+                    hasCompleteBuffInventory = cache.HasCompleteBuffInventory;
                     hasExcludedBuff = cache.HasExcludedBuff;
                     hasProblemStudent = cache.HasProblemStudentMark;
                     hasMandarinDuck = cache.HasMandarinDuckMark;
                     hasUnchallengeableStealth = !cache.CanBeAttacked;
+                    hasFloatingRoadblockPass = cache.IgnoresRoadblocks;
+                    hasSkillDamageInvuln = cache.HasSkillDamageInvuln;
+                    hasSkillDamageMinusOne = cache.HasSkillDamageMinusOne;
+                    hasWhetstoneLowHpBuff = cache.HasWhetstoneLowHpBuff;
+                    hasNancyFirewallCloseRangeBuff = cache.HasNancyFirewallCloseRangeBuff;
+                    hasSkillDamageVuln = cache.HasSkillDamageVuln;
                     isTrueCulprit = cache.IsTrueCulprit;
                 }
 
@@ -325,12 +372,63 @@ namespace MonsterPathPredictor.Runtime
                     _inferredAmbiguousReseedUnits.Remove(p.Id);
                 }
 
+                int bornLandId = TryReadBornLandId(pd, p, board);
+                if (bornLandId >= 0 && !awaitingHeroReplacement)
+                {
+                    cache.BornLandId = bornLandId;
+                    cache.HasBornLandId = true;
+                }
+                else if (bornLandId < 0 && cache.HasBornLandId)
+                {
+                    bornLandId = cache.BornLandId;
+                }
+
+                ReadAuthoritativeHpForProjection(pd, p.Id, awaitingHeroReplacement, out int playerHp, out int playerMaxHp, out bool playerHasHp, out _, out _, out _);
+                bool playerHasMaxHp = playerMaxHp > 0;
+                if (playerHasHp && !awaitingHeroReplacement)
+                {
+                    cache.Hp = playerHp;
+                    cache.HasHp = true;
+                }
+                else if (!playerHasHp && cache.HasHp)
+                {
+                    playerHp = cache.Hp;
+                    playerHasHp = true;
+                }
+                if (playerHasMaxHp && !awaitingHeroReplacement)
+                {
+                    cache.MaxHp = playerMaxHp;
+                    cache.HasMaxHp = true;
+                }
+                else if (!playerHasMaxHp && cache.HasMaxHp)
+                {
+                    playerMaxHp = cache.MaxHp;
+                    playerHasMaxHp = true;
+                }
+
+                bool effectiveUnconditionalMinusOne =
+                    hasWhetstoneLowHpBuff && playerHasHp && playerHasMaxHp &&
+                    playerHp > 0 && playerMaxHp > 0 && (long)playerHp * 2L < playerMaxHp;
+                bool effectiveConditionalMinusOne =
+                    !effectiveUnconditionalMinusOne &&
+                    (hasNancyFirewallCloseRangeBuff ||
+                     (hasWhetstoneLowHpBuff && (!playerHasHp || !playerHasMaxHp || playerMaxHp <= 0)));
+
                 return new TrackedPlayer
                 {
                     PlayerId = p.Id,
                     Slot = slot,
                     Name = nick,
                     LandId = landId,
+                    BornLandId = bornLandId,
+                    Hp = playerHp,
+                    HasHp = playerHasHp,
+                    IgnoresRoadblocks = hasFloatingRoadblockPass,
+                    HasCompleteBuffInventory = hasCompleteBuffInventory && !_buffOverflowPendingReseedByUnit.ContainsKey(p.Id),
+                    HasSkillDamageInvuln = hasSkillDamageInvuln,
+                    HasSkillDamageMinusOne = effectiveUnconditionalMinusOne,
+                    HasSkillDamageMinusOneConditional = effectiveConditionalMinusOne,
+                    HasSkillDamageVuln = hasSkillDamageVuln,
                     IsAlive = !dead,
                     IsTargetable = !effectiveNotSelect && !quarantined && !confirmedAbsent,
                     // User-configured excludedPlayerBuffIds only excludes pursuit (IsTargetable),

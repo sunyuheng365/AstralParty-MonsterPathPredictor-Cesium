@@ -13,7 +13,10 @@ namespace MonsterPathPredictor.ReplayCertifier
     /// </summary>
     public sealed class BoardCatalog
     {
-        private readonly Dictionary<int, List<(int SceneId, BoardGraph Graph)>> _byMap = new();
+        public const int LandTypeBorn = 1;
+        public const int LandTypeFillingStation = 2;
+
+        private readonly Dictionary<int, List<(int SceneId, BoardGraph Graph, Dictionary<int, int> LandTypes)>> _byMap = new();
         private readonly Dictionary<int, string> _names = new();
 
         public int MapCount => _byMap.Count;
@@ -26,6 +29,17 @@ namespace MonsterPathPredictor.ReplayCertifier
             if (!_byMap.TryGetValue(mapId, out var scenes) || scenes.Count == 0) return false;
             if (mapIndex < 0 || mapIndex >= scenes.Count) return false;
             graph = scenes[mapIndex].Graph;
+            return true;
+        }
+
+        public bool TryGetLandTypes(int mapId, int mapIndex, out IReadOnlyDictionary<int, int> landTypes)
+        {
+            landTypes = null;
+            if (!_byMap.TryGetValue(mapId, out var scenes) || scenes.Count == 0) return false;
+            if (mapIndex < 0 || mapIndex >= scenes.Count) return false;
+            var lt = scenes[mapIndex].LandTypes;
+            if (lt == null || lt.Count == 0) return false;
+            landTypes = lt;
             return true;
         }
 
@@ -46,14 +60,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                     string name = mapEl.GetProperty("name").GetString() ?? mapId.ToString();
                     _names[mapId] = name;
 
-                    var scenes = new List<(int SceneId, BoardGraph Graph)>();
+                    var scenes = new List<(int SceneId, BoardGraph Graph, Dictionary<int, int> LandTypes)>();
                     foreach (var prop in mapEl.GetProperty("layouts").EnumerateObject())
                     {
                         if (!int.TryParse(prop.Name, out int sceneId)) continue;
-                        var graph = ParseNodes(prop.Value.GetProperty("nodes"), mapId, sceneId, jsonPath);
+                        var graph = ParseNodes(prop.Value.GetProperty("nodes"), mapId, sceneId, jsonPath, out var landTypes);
                         if (!graph.IsCompletePlayableBoard())
                             throw new InvalidDataException($"Map {mapId} layout {sceneId} in \"{jsonPath}\" must contain at least 2 active nodes and 1 active edge.");
-                        scenes.Add((sceneId, graph));
+                        scenes.Add((sceneId, graph, landTypes));
                     }
                     scenes.Sort((a, b) => a.SceneId.CompareTo(b.SceneId));
                     if (scenes.Count > 0)
@@ -70,21 +84,22 @@ namespace MonsterPathPredictor.ReplayCertifier
                 int mapId = idEl.GetInt32();
                 string name = root.TryGetProperty("name", out var nEl) ? (nEl.GetString() ?? mapId.ToString()) : mapId.ToString();
                 int sceneId = root.TryGetProperty("scene", out var sEl) ? sEl.GetInt32() : 0;
-                var graph = ParseNodes(nodesEl, mapId, sceneId, jsonPath);
+                var graph = ParseNodes(nodesEl, mapId, sceneId, jsonPath, out var landTypes);
                 if (!graph.IsCompletePlayableBoard())
                     throw new InvalidDataException($"Map {mapId} layout {sceneId} in \"{jsonPath}\" must contain at least 2 active nodes and 1 active edge.");
                 _names[mapId] = name;
-                _byMap[mapId] = new List<(int, BoardGraph)> { (sceneId, graph) };
+                _byMap[mapId] = new List<(int, BoardGraph, Dictionary<int, int>)> { (sceneId, graph, landTypes) };
                 return 1;
             }
 
             return 0;
         }
 
-        private static BoardGraph ParseNodes(JsonElement nodesEl, int mapId, int sceneId, string jsonPath)
+        private static BoardGraph ParseNodes(JsonElement nodesEl, int mapId, int sceneId, string jsonPath, out Dictionary<int, int> landTypes)
         {
             var nodes = new List<LandNodeSnapshot>();
             var seenIds = new HashSet<int>();
+            landTypes = new Dictionary<int, int>();
             foreach (var nEl in nodesEl.EnumerateArray())
             {
                 int id = nEl.GetProperty("id").GetInt32();
@@ -97,6 +112,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     throw new InvalidDataException(
                         $"Map {mapId} layout {sceneId} in \"{jsonPath}\" contains duplicate node id {id}.");
+                }
+                if (nEl.TryGetProperty("land_type", out var ltEl) && ltEl.ValueKind == JsonValueKind.Number && ltEl.TryGetInt32(out int ltVal))
+                {
+                    landTypes[id] = ltVal;
                 }
                 var nbs = nEl.GetProperty("neighbors").EnumerateArray().Select(x => x.GetInt32()).ToArray();
                 nodes.Add(new LandNodeSnapshot(id, nbs));

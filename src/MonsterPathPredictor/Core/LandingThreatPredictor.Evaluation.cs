@@ -19,7 +19,8 @@ namespace MonsterPathPredictor.Core
             int difficulty,
             bool isTeammateActor,
             string actorDisplayLabel,
-            IReadOnlyDictionary<int, TileStopFlags> tileStops)
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            int mapId = -1)
         {
             List<int> knownBornTiles = CollectKnownBornTiles(board, tileStops);
             var rawSelf = players[localPlayerIdx];
@@ -32,7 +33,8 @@ namespace MonsterPathPredictor.Core
                 for (int i = 0; i < eligibleMonsters.Count; i++)
                     orderedForDest[i] = eligibleMonsters[i].EvalState;
                 var candidateBorns = CollectFeasibleActorBornDestinations(
-                    board, eligibleMonsters, orderedForDest, candidateSpec.LandId, knownBornTiles);
+                    board, eligibleMonsters, orderedForDest, candidateSpec.LandId, knownBornTiles, rawSelf, players,
+                    out bool bornSignatureBudgetExceeded);
                 if (candidateBorns.Count > 0)
                 {
                     var perDestSummaries = new List<LandingTileThreatSummary>(candidateBorns.Count);
@@ -42,13 +44,14 @@ namespace MonsterPathPredictor.Core
                             board, eligibleMonsters, players, localPlayerIdx, localPlayerId, candidateSpec,
                             maxDisplayEntries, unresolvedRoster, missingMonstersPossible, hasUnplacedPossibleCrane,
                             difficulty, isTeammateActor, actorDisplayLabel, tileStops, knownBornTiles,
-                            actorBornOverride: candidateBorns[bi], reportActorHasBorn: false));
+                            actorBornOverride: candidateBorns[bi], reportActorHasBorn: false, mapId: mapId));
                     }
-                    if (perDestSummaries.Count == 1)
+                    if (perDestSummaries.Count == 1 && !bornSignatureBudgetExceeded)
                         return perDestSummaries[0];
                     return CombineUnknownActorBornSummaries(
                         perDestSummaries, board, orderedForDest, rawSelf, candidateSpec, candidateBorns,
-                        difficulty, maxDisplayEntries, isTeammateActor, actorDisplayLabel);
+                        difficulty, maxDisplayEntries, isTeammateActor, actorDisplayLabel,
+                        bornSignatureBudgetExceeded);
                 }
             }
 
@@ -58,7 +61,7 @@ namespace MonsterPathPredictor.Core
                 board, eligibleMonsters, players, localPlayerIdx, localPlayerId, candidateSpec,
                 maxDisplayEntries, unresolvedRoster, missingMonstersPossible, hasUnplacedPossibleCrane,
                 difficulty, isTeammateActor, actorDisplayLabel, tileStops, knownBornTiles,
-                actorBornOverride: fixedBornOverride, reportActorHasBorn: reportHasBorn);
+                actorBornOverride: fixedBornOverride, reportActorHasBorn: reportHasBorn, mapId: mapId);
         }
 
         private static LandingTileThreatSummary EvaluateSingleCandidateWithFixedActorBorn(
@@ -78,7 +81,8 @@ namespace MonsterPathPredictor.Core
             IReadOnlyDictionary<int, TileStopFlags> tileStops,
             List<int> knownBornTiles,
             int? actorBornOverride,
-            bool reportActorHasBorn)
+            bool reportActorHasBorn,
+            int mapId = -1)
         {
             int candidateLandId = candidateSpec.LandId;
             int? singletonTeammateBorn = knownBornTiles != null && knownBornTiles.Count == 1 ? (int?)knownBornTiles[0] : null;
@@ -88,6 +92,7 @@ namespace MonsterPathPredictor.Core
 
             var hypotheticalPlayers = new List<TrackedPlayer>(players.Count);
             var trackedTeammates = new List<TrackedPlayer>(4);
+            var unplacedDdTeammates = new List<TrackedPlayer>(4);
             var teammateBitById = new Dictionary<long, int>(4);
             for (int i = 0; i < players.Count; i++)
             {
@@ -104,10 +109,18 @@ namespace MonsterPathPredictor.Core
                         : rawTm;
                 }
                 hypotheticalPlayers.Add(p);
-                if (i != localPlayerIdx && p != null && p.IsAlive && !p.IsConfirmedAbsent &&
-                    !p.IsPresenceQuarantined && board.Contains(p.LandId) && trackedTeammates.Count < 10)
+                if (i != localPlayerIdx && p != null && p.IsAlive && !p.IsConfirmedAbsent && !p.IsPresenceQuarantined)
                 {
-                    trackedTeammates.Add(p);
+                    if (board.Contains(p.LandId) && trackedTeammates.Count < 10)
+                    {
+                        trackedTeammates.Add(p);
+                    }
+                    else if (!board.Contains(p.LandId) && (p.IsSkillTargetable || p.IsTargetable || p.CanBeAttacked))
+                    {
+                        // V13-R1-H6 + H7: Retain unplaced living teammates for direct-damage targeting,
+                        // Piñata fork expansion, AND earlier movement-combat HP widening!
+                        unplacedDdTeammates.Add(p);
+                    }
                 }
             }
             trackedTeammates.Sort((a, b) =>
@@ -115,8 +128,17 @@ namespace MonsterPathPredictor.Core
                 int sc = a.Slot.CompareTo(b.Slot);
                 return sc != 0 ? sc : a.PlayerId.CompareTo(b.PlayerId);
             });
+            unplacedDdTeammates.Sort((a, b) =>
+            {
+                int sc = a.Slot.CompareTo(b.Slot);
+                return sc != 0 ? sc : a.PlayerId.CompareTo(b.PlayerId);
+            });
             for (int ti = 0; ti < trackedTeammates.Count; ti++)
                 teammateBitById[trackedTeammates[ti].PlayerId] = ti;
+
+            var ddTeammates = new List<TrackedPlayer>(trackedTeammates.Count + unplacedDdTeammates.Count);
+            ddTeammates.AddRange(trackedTeammates);
+            ddTeammates.AddRange(unplacedDdTeammates);
 
             var orderedStates = new MonsterState[eligibleMonsters.Count];
             for (int i = 0; i < eligibleMonsters.Count; i++)
@@ -125,29 +147,18 @@ namespace MonsterPathPredictor.Core
             ulong fullAliveMask = trackedTeammates.Count == 0 ? 0UL : ((1UL << trackedTeammates.Count) - 1UL);
             var initialState = new SkillSimulationState(fullAliveMask, 0u, 0u);
 
-            // Even when CanBeAttacked == false (stealth), still evaluate crane (1045) skill damage & teleport!
-            if (!origSelf.CanBeAttacked || eligibleMonsters.Count == 0)
+            // V13-R1-H6: Only short-circuit when there are zero eligible monsters! A stealth actor (!CanBeAttacked)
+            // runs the ordered simulation below so earlier movement combat against teammates still updates teammate HP
+            // bounds for subsequent highest-HP direct-damage skills (e.g. 1002 -> 1010).
+            if (eligibleMonsters.Count == 0)
             {
-                LandingThreatSkillSimulator.EvaluateExactActorCraneTelemetry(
-                    board, orderedStates, origSelf, candidateLandId, origSelf.BornLandId, difficulty,
-                    out bool stealthCraneTp, out bool stealthCraneUncertain, out bool stealthCraneLethal, out string stealthCraneName,
-                    out _, out _, out bool stealthPosUnc, out bool stealthCastUnc);
-                const bool stealthCraneLethalCertain = false;
                 bool stealthUnresolved = origSelf.CanBeAttacked
                     ? unresolvedRoster
                     : (hasUnplacedPossibleCrane ||
-                       stealthCraneUncertain ||
-                       (stealthCraneTp && !reportActorHasBorn) ||
                        (missingMonstersPossible && (difficulty < 0 || difficulty >= MonsterDiceModel.CraneTeleportMinDifficulty)));
-                string stealthNote = (!origSelf.CanBeAttacked && (eligibleMonsters.Count > 0 || hasUnplacedPossibleCrane))
+                string stealthNote = (!origSelf.CanBeAttacked && hasUnplacedPossibleCrane)
                     ? "按当前隐匿/免战状态估算"
                     : string.Empty;
-                MonsterDiceModel.GetFeasibleCraneDamageBounds(origSelf, out int stealthMinDmg, out int stealthMaxDmg);
-                string craneNote = BuildCraneTeleportNote(
-                    stealthCraneTp, stealthCraneUncertain, stealthCraneLethal, stealthCraneLethalCertain,
-                    stealthCraneName, actorHasBorn: reportActorHasBorn,
-                    minDmgPerStrike: stealthMinDmg, maxDmgPerStrike: stealthMaxDmg,
-                    hasPositionUncertainty: stealthPosUnc, hasCastGateUncertainty: stealthCastUnc);
                 var emptySummary = new LandingTileThreatSummary(
                     candidateLandId,
                     Array.Empty<LandingMonsterThreatEntry>(),
@@ -162,21 +173,16 @@ namespace MonsterPathPredictor.Core
                     formattedCardText: string.Empty,
                     candidateKind: candidateSpec.Kind,
                     isTeammateActor: isTeammateActor,
-                    actorDisplayLabel: actorDisplayLabel,
-                    willBeTeleportedByCrane: stealthCraneTp,
-                    craneTeleportUncertain: stealthCraneUncertain,
-                    craneTeleportLethalRisk: stealthCraneLethal,
-                    craneTeleportNote: craneNote,
-                    craneTeleportLethalCertain: stealthCraneLethalCertain);
+                    actorDisplayLabel: actorDisplayLabel);
                 return WithFormattedCard(emptySummary, maxDisplayEntries);
             }
 
             return EvaluateCombatCandidateWithSkills(
-                board, eligibleMonsters, orderedStates, hypotheticalPlayers, trackedTeammates,
+                board, eligibleMonsters, orderedStates, hypotheticalPlayers, trackedTeammates, ddTeammates,
                 teammateBitById, localPlayerIdx, localPlayerId, origSelf, candidateSpec,
                 fullAliveMask, initialState, maxDisplayEntries, unresolvedRoster, missingMonstersPossible,
                 hasUnplacedPossibleCrane, difficulty, isTeammateActor, actorDisplayLabel, tileStops,
-                knownBornTiles, reportActorHasBorn);
+                knownBornTiles, reportActorHasBorn, mapId, actorStealthNoCombat: !origSelf.CanBeAttacked);
         }
 
         private static LandingTileThreatSummary EvaluateCombatCandidateWithSkills(
@@ -185,6 +191,7 @@ namespace MonsterPathPredictor.Core
             MonsterState[] orderedStates,
             List<TrackedPlayer> hypotheticalPlayers,
             List<TrackedPlayer> trackedTeammates,
+            List<TrackedPlayer> ddTeammates,
             Dictionary<long, int> teammateBitById,
             int localPlayerIdx,
             long localPlayerId,
@@ -201,10 +208,25 @@ namespace MonsterPathPredictor.Core
             string actorDisplayLabel,
             IReadOnlyDictionary<int, TileStopFlags> tileStops,
             List<int> knownBornTiles,
-            bool reportActorHasBorn)
+            bool reportActorHasBorn,
+            int mapId = -1,
+            bool actorStealthNoCombat = false)
         {
             const int MaxSimulatedStates = 64;
             int candidateLandId = candidateSpec.LandId;
+            var ddCtx = LandingDirectDamageSimulator.CreateContext(
+                board, origSelf, candidateLandId, candidateSpec.Kind, ddTeammates,
+                difficulty, mapId, knownBornTiles);
+            // V13-R1-H1: Apply landing brew heal (Gourd Drink +2 / Immortal Brew +3) to origSelf BEFORE any
+            // monster pre-roll skill simulation (e.g. Crane lethality cast-pruning), since landing heals happen first!
+            if (ddCtx.ActorBrewHealApplied > 0 && origSelf != null && origSelf.HasHp)
+            {
+                int postHealHp = origSelf.MaxHp > 0
+                    ? Math.Min(origSelf.MaxHp, origSelf.Hp + ddCtx.ActorBrewHealApplied)
+                    : (origSelf.Hp + ddCtx.ActorBrewHealApplied);
+                origSelf = ClonePlayerAtLand(origSelf, origSelf.LandId, origSelf.IsAlive, hpOverride: postHealHp);
+            }
+            var ddStepsByMonster = new DirectDamageStepFeedback[eligibleMonsters.Count];
             var reachableStates = new HashSet<SkillSimulationState> { initialState };
             var stateCauseMap = new Dictionary<SkillSimulationState, string>();
             var playersByPosKeyCache = new Dictionary<(ulong Mask, uint TpBits, uint UnkTmBits), List<TrackedPlayer>>
@@ -266,6 +288,15 @@ namespace MonsterPathPredictor.Core
             for (int mi = 0; mi < eligibleMonsters.Count; mi++)
             {
                 var item = eligibleMonsters[mi];
+                var ddStep = LandingDirectDamageSimulator.AdvanceOneMonster(
+                    ddCtx, mi, item.EvalState, item.DisplayName, hypotheticalPlayers);
+                ddStepsByMonster[mi] = ddStep;
+                bool isPinata = item.EvalState.HeroId == MonsterDiceModel.HeroIdPinata_1040;
+                ulong preWalkGuarKo = isPinata ? 0UL : ddStep.GuaranteedKoTeammateMask;
+                var preWalkFeasibleKoMasks = isPinata ? null : ddStep.FeasibleDirectKoMasks;
+                bool preWalkActorGuarDead = !isPinata && ddStep.ActorGuaranteedDead;
+                bool preWalkActorPossDead = !isPinata && ddStep.ActorPossibleDead;
+                ulong stepCombatTmMask = 0UL;
                 var orderedStatesList = new List<SkillSimulationState>(reachableStates);
                 orderedStatesList.Sort((a, b) =>
                 {
@@ -304,9 +335,21 @@ namespace MonsterPathPredictor.Core
                     var st = orderedStatesList[si];
                     bool isPrimaryPreState = st.Equals(primaryState);
                     string inheritedCause = stateCauseMap.TryGetValue(st, out var sc) ? sc : string.Empty;
-                    var branches = LandingThreatSkillSimulator.EvaluatePreRollBranches(
+                    int brPreHp = ddStep.PreStepActorMaxHp;
+                    bool brPreShield = ddStep.PreStepActorMayHaveShield;
+                    if (ddStep.PreStepActorHasHp && ddStep.PreStepActorBoundsByLand != null)
+                    {
+                        int stActorLand = LandingThreatSkillSimulator.ResolvePlayerEffectiveLand(board, origSelf, candidateLandId, st.IsActorTeleported);
+                        if (ddStep.PreStepActorBoundsByLand.TryGetValue(stActorLand, out var lb))
+                        {
+                            brPreHp = lb.MaxHp;
+                            brPreShield = lb.MayHaveShield;
+                        }
+                    }
+                    var branches = LandingThreatSkillSimulator.EvaluatePreRollBranchesWithPreStepActor(
                         board, orderedStates, mi, st, origSelf, candidateLandId,
-                        trackedTeammates, hypotheticalPlayers, difficulty, orderedStatesList.Count, knownBornTiles);
+                        trackedTeammates, hypotheticalPlayers, difficulty, orderedStatesList.Count, knownBornTiles,
+                        brPreHp, ddStep.PreStepActorHasHp, brPreShield);
 
                     for (int bi = 0; bi < branches.Count; bi++)
                     {
@@ -314,9 +357,13 @@ namespace MonsterPathPredictor.Core
                         if (br.HasUnresolvedPreRoll) hasUnresolved = true;
                         bool isBaselineBranch = isPrimaryPreState && br.IsPrimaryBaseline;
                         string branchCause = !string.IsNullOrEmpty(br.BranchCauseLabel) ? br.BranchCauseLabel : inheritedCause;
+                        // V13-R1-H1: Apply this monster's pre-roll direct-damage guaranteed teammate KOs BEFORE evaluating its own walk!
+                        var postStateAfterGuar = preWalkGuarKo != 0UL
+                            ? br.PostState.WithAliveMask(br.PostState.AliveTeammatesMask & ~preWalkGuarKo)
+                            : br.PostState;
                         if (isBaselineBranch)
                         {
-                            nextPrimaryState = br.PostState;
+                            nextPrimaryState = postStateAfterGuar;
                             if (br.ActorTeleportedThisTurn)
                             {
                                 willBeTeleportedByCrane = true;
@@ -342,154 +389,281 @@ namespace MonsterPathPredictor.Core
                             craneTeleportLethalRisk = true;
                         }
 
+                        // V13-R1-H1: If this Crane branch GUARANTEES actor death (including on known-ready WillCast
+                        // after earlier Loudmouth/direct damage!), the actor cannot survive to face movement combat —
+                        // do NOT forward this dead state into nextReachable or subsequent guard walk evaluation!
+                        if (br.ActorTeleportLethalCertain)
+                        {
+                            continue;
+                        }
+
                         // R2-M20 + R3-H4: Enforce bounded simulation state budget while MERGING overflow states
                         // conservatively (unioning future Swallow indices into SwallowUncertainFuture) instead of
                         // silently discarding possible future attackers!
                         if (isBaselineBranch || nextReachable.Count < MaxSimulatedStates)
                         {
-                            nextReachable.Add(br.PostState);
-                            if (!isBaselineBranch && !string.IsNullOrEmpty(branchCause) && !nextStateCauseMap.ContainsKey(br.PostState))
-                                nextStateCauseMap[br.PostState] = branchCause;
+                            nextReachable.Add(postStateAfterGuar);
+                            if (!isBaselineBranch && !string.IsNullOrEmpty(branchCause) && !nextStateCauseMap.ContainsKey(postStateAfterGuar))
+                                nextStateCauseMap[postStateAfterGuar] = branchCause;
                         }
                         else
                         {
                             hasUnresolved = true;
                             overflowMerged = hasOverflowMerged
-                                ? MergeOverflowSimulationState(overflowMerged, br.PostState)
-                                : br.PostState;
+                                ? MergeOverflowSimulationState(overflowMerged, postStateAfterGuar)
+                                : postStateAfterGuar;
                             hasOverflowMerged = true;
                         }
-                        if (item.IsUnplacedCombatant && br.EffectiveDistribution.CanMove)
+                        if (!actorStealthNoCombat && item.IsUnplacedCombatant && br.EffectiveDistribution.CanMove)
                         {
                             hasUnresolved = true;
                         }
-                        if (nextReachable.Count < MaxSimulatedStates)
+                        if (item.IsUnplacedCombatant && br.EffectiveDistribution.CanMove)
                         {
-                            AddCraneStruckTeammateKoStates(br.PostState, br.CraneStruckTeammateBits, trackedTeammates.Count, nextReachable);
-                            if (item.IsUnplacedCombatant && br.EffectiveDistribution.CanMove)
+                            // R5-H13 + R6-M1 + V13-R1-H6: Only branch on an unplaced combatant knocking out a teammate when
+                            // its effective step distribution at rank mi can actually move and encounter that teammate,
+                            // AND feed those feasible teammate combat victims into direct-damage HP simulation!
+                            for (int ti = 0; ti < trackedTeammates.Count && ti < 10; ti++)
                             {
-                                // R5-H13 + R6-M1: Only branch on an unplaced combatant knocking out a teammate when
-                                // its effective step distribution at rank mi can actually move and encounter that teammate!
-                                for (int ti = 0; ti < trackedTeammates.Count && ti < 10 && nextReachable.Count < MaxSimulatedStates; ti++)
+                                if (CanUnplacedCombatantReachTeammate(
+                                        board, item.EvalState, br.EffectiveDistribution, postStateAfterGuar,
+                                        trackedTeammates[ti], ti, knownBornTiles))
                                 {
-                                    if (CanUnplacedCombatantReachTeammate(
-                                            board, item.EvalState, br.EffectiveDistribution, br.PostState,
-                                            trackedTeammates[ti], ti, knownBornTiles))
-                                    {
-                                        nextReachable.Add(br.PostState.WithAliveMask(br.PostState.AliveTeammatesMask & ~(1UL << ti)));
-                                    }
+                                    stepCombatTmMask |= (1UL << ti);
+                                    if (nextReachable.Count < MaxSimulatedStates)
+                                        nextReachable.Add(postStateAfterGuar.WithAliveMask(postStateAfterGuar.AliveTeammatesMask & ~(1UL << ti)));
                                 }
+                            }
+                        }
+                        // V13-R1-H1: Crane teammate KOs are ALREADY jointly computed with actor survival inside ddStep
+                        // (preWalkGuarKo + preWalkFeasibleKoMasks); never use detached br.CraneStruckTeammateBits when
+                        // direct-damage feedback is present, or a cast that kills BOTH blocker and actor fabricates a walk hit!
+                        uint legacyCraneBits = ddCtx != null && item.EvalState.HeroId == MonsterDiceModel.HeroIdCrane_1045
+                            ? 0u
+                            : br.CraneStruckTeammateBits;
+                        if (legacyCraneBits != 0u && nextReachable.Count < MaxSimulatedStates)
+                        {
+                            AddCraneStruckTeammateKoStates(postStateAfterGuar, legacyCraneBits, trackedTeammates.Count, nextReachable);
+                        }
+
+                        var walkVariants = new List<(SkillSimulationState State, bool IsBaseline, string Cause)>(4)
+                        {
+                            (postStateAfterGuar, isBaselineBranch, branchCause)
+                        };
+                        if (preWalkFeasibleKoMasks != null && preWalkFeasibleKoMasks.Count > 0)
+                        {
+                            // V13-R1-H1: Apply ONLY joint teammate KO subsets actually realized within a single
+                            // surviving direct-damage history (never Cartesian products across mutually exclusive placements!).
+                            var seenExtraDrops = new HashSet<ulong>();
+                            for (int fki = 0; fki < preWalkFeasibleKoMasks.Count; fki++)
+                            {
+                                ulong dropMask = preWalkFeasibleKoMasks[fki] & postStateAfterGuar.AliveTeammatesMask & fullAliveMask;
+                                if (dropMask == 0UL || !seenExtraDrops.Add(dropMask)) continue;
+                                var possSt = postStateAfterGuar.WithAliveMask(postStateAfterGuar.AliveTeammatesMask & ~dropMask);
+                                string possCause = "技能击倒" + FormatKnockedOutTeammatesLabel(trackedTeammates, postStateAfterGuar.AliveTeammatesMask, possSt.AliveTeammatesMask);
+                                if (nextReachable.Count < MaxSimulatedStates)
+                                {
+                                    nextReachable.Add(possSt);
+                                    if (!nextStateCauseMap.ContainsKey(possSt)) nextStateCauseMap[possSt] = possCause;
+                                }
+                                walkVariants.Add((possSt, false, possCause));
                             }
                         }
 
                         if (!item.CanInitiateCombat) continue;
 
-                        LandingMonsterThreatEntry grouped = null;
-                        FirstContactEvaluation eval = null;
-                        LandingMonsterThreatEntry unkBornEntry = null;
-                        if (br.EffectiveDistribution.CanMove)
+                        if (br.EffectiveDistribution.CanMove && br.EffectiveDistribution.MaxSteps >= 1 && ddTeammates.Count > trackedTeammates.Count)
                         {
-                            if (br.PostState.IsActorTeleportDestinationUnknown && knownBornTiles.Count > 0)
+                            // V13-R1-H6: Unplaced living teammates (indices >= trackedTeammates.Count in ddTeammates) could occupy
+                            // any reachable tile on the board and get attacked by this combatant before later direct-damage skills!
+                            bool monsterHasStep = item.IsUnplacedCombatant
+                                ? board.ActiveDirectedEdgeCount > 0
+                                : (board.Contains(item.EvalState.CurrentLandId) && board.GetValidNeighbors(item.EvalState.CurrentLandId).Count > 0);
+                            if (monsterHasStep)
                             {
-                                // R4-H5: Known Born tiles restrict feasible destinations strictly to knownBornTiles
-                                // (NEVER evaluate impossible pre-teleport tile br.EffectiveActorLandId!).
-                                grouped = EvaluateKnownBornSetThreat(
-                                    mi, item, board, br.PostState, br.EffectiveDistribution,
-                                    knownBornTiles, GetOrEvaluate, out eval, origSelf, trackedTeammates, GetPlayersFor(br.PostState), localPlayerIdx, localPlayerId);
-                                if (eval != null && eval.HasUnresolvedHorizon) hasUnresolved = true;
-                            }
-                            else
-                            {
-                                eval = GetOrEvaluate(mi, br.PostState, br.EffectiveDistribution, br.EffectiveActorLandId);
-                                if (eval.HasUnresolvedHorizon) hasUnresolved = true;
-
-                                bool unkTmCanAffect = CanUnknownTeammateBornInterceptEncounter(
-                                    board, item, eval, br.EffectiveDistribution, br.EffectiveActorLandId,
-                                    origSelf, trackedTeammates, GetPlayersFor(br.PostState), localPlayerIdx, localPlayerId,
-                                    br.PostState, knownBornTiles,
-                                    out bool hasTightUnkTmMin, out double tightUnkTmMinP, out double tightUnkTmMinLog, out bool tightUnkTmMinPos);
-                                grouped = BuildGroupedEntry(
-                                    item, eval, br.EffectiveDistribution,
-                                    br.SkillProvenanceNote, br.PostState.IsActorTeleported,
-                                    br.PostState.IsActorTeleportDestinationUnknown,
-                                    unkTmCanAffect && !hasTightUnkTmMin);
-                                if (grouped != null && unkTmCanAffect && hasTightUnkTmMin)
+                                for (int uti = trackedTeammates.Count; uti < ddTeammates.Count && uti < 63; uti++)
                                 {
-                                    grouped = CloneEntryWithReduction(
-                                        grouped, null, tightUnkTmMinP, tightUnkTmMinLog, tightUnkTmMinPos,
-                                        minExact: false, isReduction: false);
-                                }
-
-                                // R3-M1 + R4-H5: Without Born metadata, preserve feasible attackers starting at step 1!
-                                if (br.PostState.IsActorTeleportDestinationUnknown)
-                                {
-                                    unkBornEntry = EvaluateUnknownActorBornBestThreat(
-                                        mi, item, board, br.PostState, br.EffectiveDistribution,
-                                        br.EffectiveActorLandId, knownBornTiles, GetPlayersFor(br.PostState),
-                                        localPlayerId, GetOrEvaluate);
+                                    var ut = ddTeammates[uti];
+                                    if (ut == null || !ut.IsAlive || ut.IsConfirmedAbsent || ut.IsPresenceQuarantined || !ut.CanBeAttacked) continue;
+                                    if (item.EvalState.RequiresCrimeTarget && ut.CrimeNum <= 0) continue;
+                                    stepCombatTmMask |= (1UL << uti);
                                 }
                             }
                         }
 
-                        // R1-H2 + R4-L2: Assign baselineEntry FIRST before comparing unknown-Born alternatives!
-                        if (isBaselineBranch)
+                        for (int wvi = 0; wvi < walkVariants.Count; wvi++)
                         {
-                            baselineEntry = grouped;
-                        }
-                        else
-                        {
-                            if (IsStrictlyHigherOutcome(grouped, baselineEntry))
+                            var wState = walkVariants[wvi].State;
+                            bool wIsBaseline = walkVariants[wvi].IsBaseline;
+                            string wCause = walkVariants[wvi].Cause;
+
+                            LandingMonsterThreatEntry grouped = null;
+                            FirstContactEvaluation eval = null;
+                            LandingMonsterThreatEntry unkBornEntry = null;
+                            if (br.EffectiveDistribution.CanMove)
                             {
-                                if (bestHigherEntry == null || IsStrictlyHigherOutcome(grouped, bestHigherEntry))
+                                if (actorStealthNoCombat || preWalkActorGuarDead)
                                 {
-                                    bestHigherEntry = grouped;
-                                    bestHigherState = br.PostState;
-                                    bestHigherDist = br.EffectiveDistribution;
-                                    bestHigherWasFromAltSkillBranch = br.PostState.AliveTeammatesMask == fullAliveMask;
-                                    bool samePosAndKoAsPrimary =
-                                        br.PostState.AliveTeammatesMask == nextPrimaryState.AliveTeammatesMask &&
-                                        br.PostState.TeleportedPlayersBits == nextPrimaryState.TeleportedPlayersBits &&
-                                        br.PostState.UnknownTeleportTeammatesBits == nextPrimaryState.UnknownTeleportTeammatesBits;
-                                    string effectiveHigherCause = (samePosAndKoAsPrimary && !string.IsNullOrEmpty(inheritedCause))
-                                        ? inheritedCause
-                                        : (!string.IsNullOrEmpty(branchCause)
-                                            ? branchCause
-                                            : (!string.IsNullOrEmpty(br.SkillProvenanceNote) ? br.SkillProvenanceNote : "前序技能或状态变化"));
-                                    bestHigherCauseLabel = effectiveHigherCause;
+                                    // V13-R1-H6 + H1: Actor cannot be fought in movement combat (stealth or already KO'd by pre-roll skill),
+                                    // yet teammates can still be fought and have their HP bounds widened for subsequent skills!
+                                    if (trackedTeammates.Count > 0)
+                                    {
+                                        eval = GetOrEvaluate(mi, wState, br.EffectiveDistribution, br.EffectiveActorLandId);
+                                    }
+                                }
+                                else if (wState.IsActorTeleportDestinationUnknown && knownBornTiles.Count > 0)
+                                {
+                                    // R4-H5: Known Born tiles restrict feasible destinations strictly to knownBornTiles
+                                    // (NEVER evaluate impossible pre-teleport tile br.EffectiveActorLandId!).
+                                    grouped = EvaluateKnownBornSetThreat(
+                                        mi, item, board, wState, br.EffectiveDistribution,
+                                        knownBornTiles, GetOrEvaluate, out eval, origSelf, trackedTeammates, GetPlayersFor(wState), localPlayerIdx, localPlayerId);
+                                    if (eval != null && eval.HasUnresolvedHorizon) hasUnresolved = true;
+                                }
+                                else
+                                {
+                                    eval = GetOrEvaluate(mi, wState, br.EffectiveDistribution, br.EffectiveActorLandId);
+                                    if (eval.HasUnresolvedHorizon) hasUnresolved = true;
+
+                                    bool unkTmCanAffect = CanUnknownTeammateBornInterceptEncounter(
+                                        board, item, eval, br.EffectiveDistribution, br.EffectiveActorLandId,
+                                        origSelf, trackedTeammates, GetPlayersFor(wState), localPlayerIdx, localPlayerId,
+                                        wState, knownBornTiles,
+                                        out bool hasTightUnkTmMin, out double tightUnkTmMinP, out double tightUnkTmMinLog, out bool tightUnkTmMinPos);
+                                    grouped = BuildGroupedEntry(
+                                        item, eval, br.EffectiveDistribution,
+                                        br.SkillProvenanceNote, wState.IsActorTeleported,
+                                        wState.IsActorTeleportDestinationUnknown,
+                                        unkTmCanAffect && !hasTightUnkTmMin);
+                                    if (grouped != null && unkTmCanAffect && hasTightUnkTmMin)
+                                    {
+                                        grouped = CloneEntryWithReduction(
+                                            grouped, null, tightUnkTmMinP, tightUnkTmMinLog, tightUnkTmMinPos,
+                                            minExact: false, isReduction: false);
+                                    }
+
+                                    // R3-M1 + R4-H5: Without Born metadata, preserve feasible attackers starting at step 1!
+                                    if (wState.IsActorTeleportDestinationUnknown)
+                                    {
+                                        unkBornEntry = EvaluateUnknownActorBornBestThreat(
+                                            mi, item, board, wState, br.EffectiveDistribution,
+                                            br.EffectiveActorLandId, knownBornTiles, GetPlayersFor(wState),
+                                            localPlayerId, GetOrEvaluate);
+                                    }
                                 }
                             }
-                            // R4-H1: Compare branch LOWER BOUNDS (MinAttackProbabilityAcrossReachableStates) so a branch
-                            // with an earlier stacked defender (headline 90%, min 0%) accurately lowers the entry minimum!
-                            if (CompareEntryLowerBound(grouped, baselineEntry) < 0)
+
+                            if (!actorStealthNoCombat && !preWalkActorGuarDead)
                             {
-                                if (!hasReduction || CompareEntryLowerBound(grouped, worstReductionEntry) < 0)
+                                // R1-H2 + R4-L2: Assign baselineEntry FIRST before comparing unknown-Born alternatives!
+                                if (wIsBaseline)
                                 {
-                                    worstReductionEntry = grouped;
-                                    reductionState = br.PostState;
+                                    baselineEntry = grouped;
                                 }
-                                hasReduction = true;
-                            }
-                        }
+                                else
+                                {
+                                    if (IsStrictlyHigherOutcome(grouped, baselineEntry))
+                                    {
+                                        if (bestHigherEntry == null || IsStrictlyHigherOutcome(grouped, bestHigherEntry))
+                                        {
+                                            bestHigherEntry = grouped;
+                                            bestHigherState = wState;
+                                            bestHigherDist = br.EffectiveDistribution;
+                                            bestHigherWasFromAltSkillBranch = wState.AliveTeammatesMask == fullAliveMask;
+                                            bool samePosAndKoAsPrimary =
+                                                wState.AliveTeammatesMask == nextPrimaryState.AliveTeammatesMask &&
+                                                wState.TeleportedPlayersBits == nextPrimaryState.TeleportedPlayersBits &&
+                                                wState.UnknownTeleportTeammatesBits == nextPrimaryState.UnknownTeleportTeammatesBits;
+                                            string effectiveHigherCause = (samePosAndKoAsPrimary && !string.IsNullOrEmpty(inheritedCause))
+                                                ? inheritedCause
+                                                : (!string.IsNullOrEmpty(wCause)
+                                                    ? wCause
+                                                    : (!string.IsNullOrEmpty(br.SkillProvenanceNote) ? br.SkillProvenanceNote : "前序技能或状态变化"));
+                                            bestHigherCauseLabel = effectiveHigherCause;
+                                        }
+                                    }
+                                    // R4-H1: Compare branch LOWER BOUNDS (MinAttackProbabilityAcrossReachableStates) so a branch
+                                    // with an earlier stacked defender (headline 90%, min 0%) accurately lowers the entry minimum!
+                                    if (CompareEntryLowerBound(grouped, baselineEntry) < 0)
+                                    {
+                                        if (!hasReduction || CompareEntryLowerBound(grouped, worstReductionEntry) < 0)
+                                        {
+                                            worstReductionEntry = grouped;
+                                            reductionState = wState;
+                                        }
+                                        hasReduction = true;
+                                    }
+                                }
 
-                        if (unkBornEntry != null && IsStrictlyHigherOutcome(unkBornEntry, baselineEntry))
-                        {
-                            if (bestHigherEntry == null || IsStrictlyHigherOutcome(unkBornEntry, bestHigherEntry))
+                                if (unkBornEntry != null && IsStrictlyHigherOutcome(unkBornEntry, baselineEntry))
+                                {
+                                    if (bestHigherEntry == null || IsStrictlyHigherOutcome(unkBornEntry, bestHigherEntry))
+                                    {
+                                        bestHigherEntry = unkBornEntry;
+                                        bestHigherState = wState;
+                                        bestHigherDist = br.EffectiveDistribution;
+                                        bestHigherWasFromAltSkillBranch = true;
+                                        bestHigherCauseLabel = "铜盏仙鹤传送落点待确认";
+                                    }
+                                }
+                            }
+
+                            if (eval != null && eval.EncounterDefenderGroups != null)
                             {
-                                bestHigherEntry = unkBornEntry;
-                                bestHigherState = br.PostState;
-                                bestHigherDist = br.EffectiveDistribution;
-                                bestHigherWasFromAltSkillBranch = true;
-                                bestHigherCauseLabel = "铜盏仙鹤传送落点待确认";
+                                for (int gi = 0; gi < eval.EncounterDefenderGroups.Count; gi++)
+                                {
+                                    var grp = eval.EncounterDefenderGroups[gi];
+                                    if (grp == null) continue;
+                                    for (int di = 0; di < grp.Count; di++)
+                                    {
+                                        long dpid = grp[di];
+                                        if (dpid != localPlayerId && teammateBitById.TryGetValue(dpid, out int tbit) && tbit >= 0 && tbit < 63)
+                                            stepCombatTmMask |= (1UL << tbit);
+                                    }
+                                }
                             }
-                        }
 
-                        if (eval != null && nextReachable.Count < MaxSimulatedStates)
-                        {
-                            AddEncounterDefenderKoStates(
-                                br.PostState, br.CraneStruckTeammateBits, eval.EncounterDefenderGroups,
-                                teammateBitById, localPlayerId, trackedTeammates.Count, nextReachable);
+                            if (eval != null && nextReachable.Count < MaxSimulatedStates)
+                            {
+                                AddEncounterDefenderKoStates(
+                                    wState, legacyCraneBits, eval.EncounterDefenderGroups,
+                                    teammateBitById, localPlayerId, trackedTeammates.Count, nextReachable);
+                            }
                         }
                     }
+                }
+
+                // Codex #1 & #3 + V13-R1-H1: Propagate Piñata post-pass-through teammate KOs (replacing guaranteed-dead
+                // teammates in nextReachable) AND widen teammate HP bounds in direct-damage frontier after movement combat!
+                if (isPinata && ddStep.PossibleKoTeammateMask != 0UL)
+                {
+                    if (ddStep.GuaranteedKoTeammateMask != 0UL)
+                    {
+                        nextPrimaryState = nextPrimaryState.WithAliveMask(nextPrimaryState.AliveTeammatesMask & ~ddStep.GuaranteedKoTeammateMask);
+                        var replaced = new HashSet<SkillSimulationState>();
+                        foreach (var stKo in nextReachable)
+                            replaced.Add(stKo.WithAliveMask(stKo.AliveTeammatesMask & ~ddStep.GuaranteedKoTeammateMask));
+                        nextReachable = replaced;
+                    }
+                    var pinataMasks = ddStep.FeasibleDirectKoMasks;
+                    if (pinataMasks != null && pinataMasks.Count > 0 && nextReachable.Count < MaxSimulatedStates)
+                    {
+                        var koSnapshot = new List<SkillSimulationState>(nextReachable);
+                        for (int ki = 0; ki < koSnapshot.Count && nextReachable.Count < MaxSimulatedStates; ki++)
+                        {
+                            var stKo = koSnapshot[ki];
+                            for (int fki = 0; fki < pinataMasks.Count && nextReachable.Count < MaxSimulatedStates; fki++)
+                            {
+                                ulong dropMask = pinataMasks[fki] & stKo.AliveTeammatesMask & fullAliveMask;
+                                if (dropMask != 0UL)
+                                    nextReachable.Add(stKo.WithAliveMask(stKo.AliveTeammatesMask & ~dropMask));
+                            }
+                        }
+                    }
+                }
+                if (stepCombatTmMask != 0UL)
+                {
+                    LandingDirectDamageSimulator.ApplyExternalCombatUncertainty(ddCtx, stepCombatTmMask);
                 }
 
                 // R4-L2: Re-verify bestHigherEntry strictly beats the completed baselineEntry before emitting conditional row!
@@ -519,7 +693,17 @@ namespace MonsterPathPredictor.Core
                     bool effectiveIsReduction = false;
                     bool minChanged = false;
 
-                    if (hasReduction)
+                    if (preWalkActorPossDead)
+                    {
+                        // V13-R1-H1: If an earlier or pre-walk skill can already KO the actor on a feasible history,
+                        // this monster's movement attack is NOT guaranteed across all histories (min = 0)!
+                        effectiveMinP = 0.0;
+                        effectiveMinLogP = double.NegativeInfinity;
+                        effectiveMinPos = false;
+                        effectiveMinExact = false;
+                        minChanged = true;
+                    }
+                    else if (hasReduction)
                     {
                         bool isTeammateKoReduction = reductionState.AliveTeammatesMask != fullAliveMask;
                         if (isTeammateKoReduction) anyEarlierCombatReduction = true;
@@ -623,16 +807,41 @@ namespace MonsterPathPredictor.Core
                 }
             }
 
-            // R5-H4 + R5-M1 + R5-M2 + R6-L2: Reconcile Crane teleport, cumulative strike lethality, and exact uncertainty causes!
+            // R5-H4 + R5-M1 + R5-M2 + R6-L2 + V13-R1-M1: Unify Crane damage, lethality, AND teleport certainty strictly
+            // from histories where Crane actually strikes the living actor (ddRes), so an actor already killed by an
+            // earlier skill never gets a phantom "will teleport, damage immune" notice!
             LandingThreatSkillSimulator.EvaluateExactActorCraneTelemetry(
                 board, orderedStates, origSelf, candidateLandId, origSelf.BornLandId, difficulty,
-                out bool exactWillTp, out bool exactTpUncertain, out bool exactLethalRisk, out string exactCasterName,
+                out bool exactWillTp, out bool exactTpUncertain, out _, out string exactCasterName,
                 out _, out _, out bool exactPosUnc, out bool exactCastUnc);
-            willBeTeleportedByCrane = exactWillTp;
-            craneTeleportUncertain = exactTpUncertain;
-            craneTeleportLethalRisk = exactLethalRisk;
+            var ddRes = LandingDirectDamageSimulator.FinalizeResult(ddCtx);
+            if (!ddRes.CranePossibleTeleport)
+            {
+                willBeTeleportedByCrane = false;
+                craneTeleportUncertain = false;
+                craneTeleportLethalRisk = false;
+                craneTeleportLethalCertain = false;
+            }
+            else
+            {
+                willBeTeleportedByCrane = exactWillTp && ddRes.CraneWillTeleport;
+                craneTeleportUncertain = !willBeTeleportedByCrane && (exactTpUncertain || ddRes.CranePossibleTeleport);
+                craneTeleportLethalRisk = ddRes.HasCraneHit && ddRes.CraneLethalRisk;
+                craneTeleportLethalCertain = ddRes.HasCraneHit && reportActorHasBorn && ddRes.CraneLethalCertain;
+            }
+            int craneMinDmg = ddRes.HasCraneHit ? ddRes.CraneHitMinDamage : 0;
+            int craneMaxDmg = ddRes.HasCraneHit ? ddRes.CraneHitMaxDamage : 0;
             if (!string.IsNullOrEmpty(exactCasterName))
                 craneCasterName = exactCasterName;
+
+            if (actorStealthNoCombat)
+            {
+                hasUnresolved = hasUnplacedPossibleCrane ||
+                                craneTeleportUncertain ||
+                                (willBeTeleportedByCrane && !reportActorHasBorn) ||
+                                ddRes.HasUnresolved ||
+                                (missingMonstersPossible && (difficulty < 0 || difficulty >= MonsterDiceModel.CraneTeleportMinDifficulty));
+            }
 
             return FinalizeCandidateSummary(
                 board, eligibleMonsters, orderedStates, hypotheticalPlayers, trackedTeammates, teammateBitById,
@@ -643,7 +852,7 @@ namespace MonsterPathPredictor.Core
                 willBeTeleportedByCrane, craneTeleportUncertain, craneTeleportLethalRisk, craneTeleportLethalCertain, craneCasterName,
                 needCrimeQualification, preActionStatesByMonster, playersByPosKeyCache,
                 difficulty, isTeammateActor, actorDisplayLabel, maxDisplayEntries, GetOrEvaluate, knownBornTiles, reportActorHasBorn,
-                exactPosUnc, exactCastUnc);
+                exactPosUnc, exactCastUnc, ddRes, ddStepsByMonster, actorStealthNoCombat, hasUnplacedPossibleCrane, craneMinDmg, craneMaxDmg);
         }
 
         private static LandingTileThreatSummary FinalizeCandidateSummary(
@@ -685,7 +894,13 @@ namespace MonsterPathPredictor.Core
             IReadOnlyList<int> knownBornTiles,
             bool reportActorHasBorn = true,
             bool cranePosUncertain = false,
-            bool craneCastUncertain = true)
+            bool craneCastUncertain = true,
+            DirectDamageSimulationResult ddRes = null,
+            DirectDamageStepFeedback[] ddStepsByMonster = null,
+            bool actorStealthNoCombat = false,
+            bool hasUnplacedPossibleCrane = false,
+            int craneMinDmgOverride = -1,
+            int craneMaxDmgOverride = -1)
         {
             int candidateLandId = candidateSpec.LandId;
             var dpMemo = new Dictionary<(int MonsterIdx, SkillSimulationState State), (double MaxSurvival, bool GuaranteedHit, bool AnyPositiveHit)>();
@@ -695,7 +910,7 @@ namespace MonsterPathPredictor.Core
                 ? EvaluateWorstCaseRemaining(
                     0, initialState, board, eligibleMonsters, orderedStates, origSelf, candidateLandId,
                     trackedTeammates, hypotheticalPlayers, teammateBitById, localPlayerId, difficulty,
-                    getOrEvaluate, dpMemo, ref dpWorkBudget, ref dpBudgetExhausted, knownBornTiles)
+                    getOrEvaluate, dpMemo, ref dpWorkBudget, ref dpBudgetExhausted, knownBornTiles, ddStepsByMonster)
                 : (MaxSurvival: 1.0, GuaranteedHit: false, AnyPositiveHit: false);
             if (dpBudgetExhausted) hasUnresolved = true;
 
@@ -757,7 +972,7 @@ namespace MonsterPathPredictor.Core
                                     var subDp = EvaluateWorstCaseRemaining(
                                         0, new SkillSimulationState(subMask, tpBits, 0UL), board, eligibleMonsters, orderedStates,
                                         origSelf, candidateLandId, trackedTeammates, hypotheticalPlayers, teammateBitById,
-                                        localPlayerId, difficulty, getOrEvaluate, dpMemo, ref dpWorkBudget, ref dpBudgetExhausted, knownBornTiles);
+                                        localPlayerId, difficulty, getOrEvaluate, dpMemo, ref dpWorkBudget, ref dpBudgetExhausted, knownBornTiles, ddStepsByMonster);
                                     if (dpBudgetExhausted) hasUnresolved = true;
                                     if (subDp.MaxSurvival > maxSurvivalAcrossHistories)
                                         maxSurvivalAcrossHistories = subDp.MaxSurvival;
@@ -794,14 +1009,25 @@ namespace MonsterPathPredictor.Core
                 anyEarlierCombatReduction = true;
             }
 
-            string qualificationNote = needCrimeQualification
-                ? BuildExactCrimeQualificationNote(
-                    board, eligibleMonsters, orderedStates, hypotheticalPlayers, trackedTeammates, teammateBitById,
-                    playersByPosKeyCache, preActionStatesByMonster, fullAliveMask,
-                    localPlayerIdx, localPlayerId, candidateLandId, origSelf, difficulty)
-                : string.Empty;
+            string qualificationNote = actorStealthNoCombat
+                ? ((eligibleMonsters.Count > 0 || hasUnplacedPossibleCrane) ? "按当前隐匿/免战状态估算" : string.Empty)
+                : (needCrimeQualification
+                    ? BuildExactCrimeQualificationNote(
+                        board, eligibleMonsters, orderedStates, hypotheticalPlayers, trackedTeammates, teammateBitById,
+                        playersByPosKeyCache, preActionStatesByMonster, fullAliveMask,
+                        localPlayerIdx, localPlayerId, candidateLandId, origSelf, difficulty)
+                    : string.Empty);
             bool isConditionalStatus = !string.IsNullOrEmpty(qualificationNote);
-            MonsterDiceModel.GetFeasibleCraneDamageBounds(origSelf, out int craneMinDmg, out int craneMaxDmg);
+            int craneMinDmg, craneMaxDmg;
+            if (craneMinDmgOverride >= 0 && craneMaxDmgOverride >= 0)
+            {
+                craneMinDmg = craneMinDmgOverride;
+                craneMaxDmg = craneMaxDmgOverride;
+            }
+            else
+            {
+                MonsterDiceModel.GetFeasibleCraneDamageBounds(origSelf, out craneMinDmg, out craneMaxDmg);
+            }
             string craneNote = BuildCraneTeleportNote(
                 willBeTeleportedByCrane, craneTeleportUncertain, craneTeleportLethalRisk, craneTeleportLethalCertain,
                 craneCasterName, actorHasBorn: actorBornValid,
@@ -835,7 +1061,15 @@ namespace MonsterPathPredictor.Core
                 craneTeleportUncertain: craneTeleportUncertain,
                 craneTeleportLethalRisk: craneTeleportLethalRisk,
                 craneTeleportNote: craneNote,
-                craneTeleportLethalCertain: craneTeleportLethalCertain);
+                craneTeleportLethalCertain: craneTeleportLethalCertain,
+                directDamageEntries: ddRes != null ? ddRes.Entries : null,
+                totalDirectDamageMin: ddRes != null ? ddRes.TotalMinDamage : 0,
+                totalDirectDamageMax: ddRes != null ? ddRes.TotalMaxDamage : 0,
+                hasAnyDirectDamage: ddRes != null && ddRes.HasAnyDirectDamage,
+                hasCertainDirectDamage: ddRes != null && ddRes.HasCertainDirectDamage,
+                hasUncertainDirectDamage: ddRes != null && ddRes.HasUncertainDirectDamage,
+                directDamageLethalRisk: ddRes != null && ddRes.LethalRisk,
+                directDamageLethalCertain: ddRes != null && ddRes.LethalCertain);
 
             return WithFormattedCard(rawSummary, maxDisplayEntries);
         }
@@ -857,7 +1091,8 @@ namespace MonsterPathPredictor.Core
             Dictionary<(int MonsterIdx, SkillSimulationState State), (double MaxSurvival, bool GuaranteedHit, bool AnyPositiveHit)> memo,
             ref int dpBudget,
             ref bool dpBudgetExhausted,
-            IReadOnlyList<int> knownBornTiles = null)
+            IReadOnlyList<int> knownBornTiles = null,
+            DirectDamageStepFeedback[] ddStepsByMonster = null)
         {
             if (monsterIdx >= eligibleMonsters.Count)
                 return (1.0, false, false);
@@ -875,9 +1110,33 @@ namespace MonsterPathPredictor.Core
             }
             dpBudget--;
 
-            var branches = LandingThreatSkillSimulator.EvaluatePreRollBranches(
+            var ddStep = ddStepsByMonster != null && monsterIdx < ddStepsByMonster.Length ? ddStepsByMonster[monsterIdx] : default;
+            bool isPinata = eligibleMonsters[monsterIdx].EvalState.HeroId == MonsterDiceModel.HeroIdPinata_1040;
+            if (!isPinata && (ddStep.ActorGuaranteedDead || ddStep.ActorPossibleDead))
+            {
+                var actorDead = (1.0, false, false);
+                memo[key] = actorDead;
+                return actorDead;
+            }
+            ulong preWalkGuarKo = isPinata ? 0UL : ddStep.GuaranteedKoTeammateMask;
+            var preWalkFeasibleKoMasks = isPinata ? null : ddStep.FeasibleDirectKoMasks;
+            ulong trackedAliveBits = trackedTeammates.Count == 0 ? 0UL : ((1UL << trackedTeammates.Count) - 1UL);
+
+            int dpPreHp = ddStep.PreStepActorMaxHp;
+            bool dpPreShield = ddStep.PreStepActorMayHaveShield;
+            if (ddStep.PreStepActorHasHp && ddStep.PreStepActorBoundsByLand != null)
+            {
+                int stActorLand = LandingThreatSkillSimulator.ResolvePlayerEffectiveLand(board, origSelf, candidateLandId, state.IsActorTeleported);
+                if (ddStep.PreStepActorBoundsByLand.TryGetValue(stActorLand, out var lb))
+                {
+                    dpPreHp = lb.MaxHp;
+                    dpPreShield = lb.MayHaveShield;
+                }
+            }
+            var branches = LandingThreatSkillSimulator.EvaluatePreRollBranchesWithPreStepActor(
                 board, orderedStates, monsterIdx, state, origSelf, candidateLandId,
-                trackedTeammates, hypotheticalPlayers, difficulty, memo.Count, knownBornTiles);
+                trackedTeammates, hypotheticalPlayers, difficulty, memo.Count, knownBornTiles,
+                dpPreHp, ddStep.PreStepActorHasHp, dpPreShield);
 
             (double MaxSurvival, bool GuaranteedHit, bool AnyPositiveHit) combined = (0.0, true, true);
             bool hasCombined = false;
@@ -885,12 +1144,39 @@ namespace MonsterPathPredictor.Core
             for (int bi = 0; bi < branches.Count; bi++)
             {
                 var br = branches[bi];
+                // V13-R1-H1: A branch where Crane guarantees actor death cannot experience subsequent movement combat!
+                if (br.ActorTeleportLethalCertain)
+                {
+                    var deadBr = (1.0, false, false);
+                    combined = hasCombined ? MergeWorstCase(combined, deadBr) : deadBr;
+                    hasCombined = true;
+                    continue;
+                }
+                var effPost = preWalkGuarKo != 0UL
+                    ? br.PostState.WithAliveMask(br.PostState.AliveTeammatesMask & ~preWalkGuarKo)
+                    : br.PostState;
                 var brWorst = EvaluateSingleBranchWorstCase(
-                    monsterIdx, br, board, eligibleMonsters, orderedStates, origSelf, candidateLandId,
+                    monsterIdx, br, effPost, board, eligibleMonsters, orderedStates, origSelf, candidateLandId,
                     trackedTeammates, hypotheticalPlayers, teammateBitById, localPlayerId, difficulty,
-                    getOrEvaluate, memo, ref dpBudget, ref dpBudgetExhausted, knownBornTiles);
+                    getOrEvaluate, memo, ref dpBudget, ref dpBudgetExhausted, knownBornTiles, ddStepsByMonster);
                 combined = hasCombined ? MergeWorstCase(combined, brWorst) : brWorst;
                 hasCombined = true;
+
+                if (preWalkFeasibleKoMasks != null && preWalkFeasibleKoMasks.Count > 0)
+                {
+                    var seenDrops = new HashSet<ulong>();
+                    for (int fki = 0; fki < preWalkFeasibleKoMasks.Count; fki++)
+                    {
+                        ulong dropMask = preWalkFeasibleKoMasks[fki] & effPost.AliveTeammatesMask & trackedAliveBits;
+                        if (dropMask == 0UL || !seenDrops.Add(dropMask)) continue;
+                        var altPost = effPost.WithAliveMask(effPost.AliveTeammatesMask & ~dropMask);
+                        var altWorst = EvaluateSingleBranchWorstCase(
+                            monsterIdx, br, altPost, board, eligibleMonsters, orderedStates, origSelf, candidateLandId,
+                            trackedTeammates, hypotheticalPlayers, teammateBitById, localPlayerId, difficulty,
+                            getOrEvaluate, memo, ref dpBudget, ref dpBudgetExhausted, knownBornTiles, ddStepsByMonster);
+                        combined = MergeWorstCase(combined, altWorst);
+                    }
+                }
             }
 
             if (!hasCombined) combined = (1.0, false, false);
@@ -901,6 +1187,7 @@ namespace MonsterPathPredictor.Core
         private static (double MaxSurvival, bool GuaranteedHit, bool AnyPositiveHit) EvaluateSingleBranchWorstCase(
             int monsterIdx,
             TurnPreRollBranch br,
+            SkillSimulationState postState,
             BoardGraph board,
             List<EligibleMonsterEval> eligibleMonsters,
             MonsterState[] orderedStates,
@@ -915,32 +1202,58 @@ namespace MonsterPathPredictor.Core
             Dictionary<(int MonsterIdx, SkillSimulationState State), (double MaxSurvival, bool GuaranteedHit, bool AnyPositiveHit)> memo,
             ref int dpBudget,
             ref bool dpBudgetExhausted,
-            IReadOnlyList<int> knownBornTiles = null)
+            IReadOnlyList<int> knownBornTiles = null,
+            DirectDamageStepFeedback[] ddStepsByMonster = null)
         {
             var item = eligibleMonsters[monsterIdx];
+            var ddStep = ddStepsByMonster != null && monsterIdx < ddStepsByMonster.Length ? ddStepsByMonster[monsterIdx] : default;
+            bool isPinata = item.EvalState.HeroId == MonsterDiceModel.HeroIdPinata_1040;
+            var contState = (isPinata && ddStep.GuaranteedKoTeammateMask != 0UL)
+                ? postState.WithAliveMask(postState.AliveTeammatesMask & ~ddStep.GuaranteedKoTeammateMask)
+                : postState;
+            uint contExtraKoBits = (ddStepsByMonster != null && item.EvalState.HeroId == MonsterDiceModel.HeroIdCrane_1045)
+                ? 0u
+                : br.CraneStruckTeammateBits;
 
-            // Precompute continuation across all plausible crane-struck teammate KO subsets (Codex #2 & #3).
+            // Precompute continuation across all plausible crane-struck & feasible Piñata teammate KO subsets (Codex #2 & #3, V13-R1-H1).
             var noEncounter = WorstCaseAcrossCraneStruckKOs(
-                monsterIdx + 1, br.PostState, br.CraneStruckTeammateBits, trackedTeammates.Count,
+                monsterIdx + 1, contState, contExtraKoBits, trackedTeammates.Count,
                 board, eligibleMonsters, orderedStates, origSelf, candidateLandId,
                 trackedTeammates, hypotheticalPlayers, teammateBitById, localPlayerId, difficulty,
-                getOrEvaluate, memo, ref dpBudget, ref dpBudgetExhausted, knownBornTiles);
+                getOrEvaluate, memo, ref dpBudget, ref dpBudgetExhausted, knownBornTiles, ddStepsByMonster);
+            if (isPinata && ddStep.FeasibleDirectKoMasks != null && ddStep.FeasibleDirectKoMasks.Count > 0)
+            {
+                ulong trackedAliveBits = trackedTeammates.Count == 0 ? 0UL : ((1UL << trackedTeammates.Count) - 1UL);
+                var seenPinataDrops = new HashSet<ulong>();
+                for (int fki = 0; fki < ddStep.FeasibleDirectKoMasks.Count; fki++)
+                {
+                    ulong dropMask = ddStep.FeasibleDirectKoMasks[fki] & contState.AliveTeammatesMask & trackedAliveBits;
+                    if (dropMask == 0UL || !seenPinataDrops.Add(dropMask)) continue;
+                    var altCont = WorstCaseAcrossCraneStruckKOs(
+                        monsterIdx + 1, contState.WithAliveMask(contState.AliveTeammatesMask & ~dropMask),
+                        contExtraKoBits, trackedTeammates.Count,
+                        board, eligibleMonsters, orderedStates, origSelf, candidateLandId,
+                        trackedTeammates, hypotheticalPlayers, teammateBitById, localPlayerId, difficulty,
+                        getOrEvaluate, memo, ref dpBudget, ref dpBudgetExhausted, knownBornTiles, ddStepsByMonster);
+                    noEncounter = MergeWorstCase(noEncounter, altCont);
+                }
+            }
 
             if (item.IsUnplacedCombatant && br.EffectiveDistribution.CanMove)
             {
                 for (int ti = 0; ti < trackedTeammates.Count && ti < 10; ti++)
                 {
                     if (!CanUnplacedCombatantReachTeammate(
-                            board, item.EvalState, br.EffectiveDistribution, br.PostState,
+                            board, item.EvalState, br.EffectiveDistribution, postState,
                             trackedTeammates[ti], ti, knownBornTiles))
                     {
                         continue;
                     }
                     var koDp = EvaluateWorstCaseRemaining(
-                        monsterIdx + 1, br.PostState.WithAliveMask(br.PostState.AliveTeammatesMask & ~(1UL << ti)),
+                        monsterIdx + 1, postState.WithAliveMask(postState.AliveTeammatesMask & ~(1UL << ti)),
                         board, eligibleMonsters, orderedStates, origSelf, candidateLandId,
                         trackedTeammates, hypotheticalPlayers, teammateBitById, localPlayerId, difficulty,
-                        getOrEvaluate, memo, ref dpBudget, ref dpBudgetExhausted, knownBornTiles);
+                        getOrEvaluate, memo, ref dpBudget, ref dpBudgetExhausted, knownBornTiles, ddStepsByMonster);
                     if (koDp.MaxSurvival > noEncounter.MaxSurvival) noEncounter.MaxSurvival = koDp.MaxSurvival;
                     noEncounter.GuaranteedHit = noEncounter.GuaranteedHit && koDp.GuaranteedHit;
                     noEncounter.AnyPositiveHit = noEncounter.AnyPositiveHit && koDp.AnyPositiveHit;
@@ -950,21 +1263,21 @@ namespace MonsterPathPredictor.Core
             if (!item.CanInitiateCombat || !br.EffectiveDistribution.CanMove)
                 return noEncounter;
 
-            var eval = getOrEvaluate(monsterIdx, br.PostState, br.EffectiveDistribution, br.EffectiveActorLandId);
+            var eval = getOrEvaluate(monsterIdx, postState, br.EffectiveDistribution, br.EffectiveActorLandId);
             bool unkTmCanAffect = CanUnknownTeammateBornInterceptEncounter(
                 board, item, eval, br.EffectiveDistribution, br.EffectiveActorLandId,
                 origSelf, trackedTeammates, hypotheticalPlayers, -1, localPlayerId,
-                br.PostState, knownBornTiles,
+                postState, knownBornTiles,
                 out bool hasTightUnkTmMin, out double tightUnkTmMinP, out _, out bool tightUnkTmMinPos);
             var grouped = BuildGroupedEntry(
                 item, eval, br.EffectiveDistribution,
-                br.SkillProvenanceNote, br.PostState.IsActorTeleported,
-                br.PostState.IsActorTeleportDestinationUnknown,
+                br.SkillProvenanceNote, postState.IsActorTeleported,
+                postState.IsActorTeleportDestinationUnknown,
                 unkTmCanAffect && !hasTightUnkTmMin);
             // R1-H3 + R6-H2: Only lower survival bounds for unknown-Born teleported teammates when at least one
             // feasible teammate Born destination actually intercepts THIS monster's encounter with the actor!
             bool monsterUnresolved = item.EvalState.HasUnresolvedCombatState ||
-                                     br.PostState.IsActorTeleportDestinationUnknown ||
+                                     postState.IsActorTeleportDestinationUnknown ||
                                      (unkTmCanAffect && !hasTightUnkTmMin);
 
             if (grouped != null && grouped.IsExactCertain && !monsterUnresolved && !unkTmCanAffect && !eval.HasUnresolvedHorizon)
@@ -1012,21 +1325,21 @@ namespace MonsterPathPredictor.Core
                 else
                 {
                     branchWorst = WorstCaseAcrossDefenderGroupKOs(
-                        monsterIdx + 1, br.PostState, br.CraneStruckTeammateBits, ego.DefenderIds,
+                        monsterIdx + 1, postState, contExtraKoBits, ego.DefenderIds,
                         teammateBitById, localPlayerId, trackedTeammates.Count,
                         board, eligibleMonsters, orderedStates, origSelf, candidateLandId,
                         trackedTeammates, hypotheticalPlayers, difficulty, getOrEvaluate, memo, noEncounter,
-                        ref dpBudget, ref dpBudgetExhausted);
+                        ref dpBudget, ref dpBudgetExhausted, knownBornTiles, ddStepsByMonster);
                 }
 
                 if (ego.HasPostCapArrival && eval.HasUnresolvedHorizon)
                 {
                     var pcWorst = WorstCaseAcrossDefenderGroupKOs(
-                        monsterIdx + 1, br.PostState, br.CraneStruckTeammateBits, ego.DefenderIds,
+                        monsterIdx + 1, postState, contExtraKoBits, ego.DefenderIds,
                         teammateBitById, localPlayerId, trackedTeammates.Count,
                         board, eligibleMonsters, orderedStates, origSelf, candidateLandId,
                         trackedTeammates, hypotheticalPlayers, difficulty, getOrEvaluate, memo, noEncounter,
-                        ref dpBudget, ref dpBudgetExhausted);
+                        ref dpBudget, ref dpBudgetExhausted, knownBornTiles, ddStepsByMonster);
                     postCapWorst = MergeWorstCase(postCapWorst, pcWorst);
                 }
 
@@ -1095,12 +1408,13 @@ namespace MonsterPathPredictor.Core
             Dictionary<(int MonsterIdx, SkillSimulationState State), (double MaxSurvival, bool GuaranteedHit, bool AnyPositiveHit)> memo,
             ref int dpBudget,
             ref bool dpBudgetExhausted,
-            IReadOnlyList<int> knownBornTiles = null)
+            IReadOnlyList<int> knownBornTiles = null,
+            DirectDamageStepFeedback[] ddStepsByMonster = null)
         {
             var worst = EvaluateWorstCaseRemaining(
                 nextMonsterIdx, postState, board, eligibleMonsters, orderedStates, origSelf, candidateLandId,
                 trackedTeammates, hypotheticalPlayers, teammateBitById, localPlayerId, difficulty, getOrEvaluate, memo,
-                ref dpBudget, ref dpBudgetExhausted, knownBornTiles);
+                ref dpBudget, ref dpBudgetExhausted, knownBornTiles, ddStepsByMonster);
             if (craneStruckBits == 0u) return worst;
 
             var bits = CollectActiveBits(postState.AliveTeammatesMask, craneStruckBits, teammateCount);
@@ -1115,7 +1429,7 @@ namespace MonsterPathPredictor.Core
                     nextMonsterIdx, postState.WithAliveMask(postState.AliveTeammatesMask & ~koMask),
                     board, eligibleMonsters, orderedStates, origSelf, candidateLandId,
                     trackedTeammates, hypotheticalPlayers, teammateBitById, localPlayerId, difficulty, getOrEvaluate, memo,
-                    ref dpBudget, ref dpBudgetExhausted, knownBornTiles);
+                    ref dpBudget, ref dpBudgetExhausted, knownBornTiles, ddStepsByMonster);
                 worst = MergeWorstCase(worst, subRes);
             }
             return worst;
@@ -1141,7 +1455,9 @@ namespace MonsterPathPredictor.Core
             Dictionary<(int MonsterIdx, SkillSimulationState State), (double MaxSurvival, bool GuaranteedHit, bool AnyPositiveHit)> memo,
             (double MaxSurvival, bool GuaranteedHit, bool AnyPositiveHit) baseContinuation,
             ref int dpBudget,
-            ref bool dpBudgetExhausted)
+            ref bool dpBudgetExhausted,
+            IReadOnlyList<int> knownBornTiles = null,
+            DirectDamageStepFeedback[] ddStepsByMonster = null)
         {
             var worst = baseContinuation;
             uint combinedMaskBits = craneStruckBits;
@@ -1164,7 +1480,7 @@ namespace MonsterPathPredictor.Core
                     nextMonsterIdx, postState.WithAliveMask(postState.AliveTeammatesMask & ~koMask),
                     board, eligibleMonsters, orderedStates, origSelf, candidateLandId,
                     trackedTeammates, hypotheticalPlayers, teammateBitById, localPlayerId, difficulty, getOrEvaluate, memo,
-                    ref dpBudget, ref dpBudgetExhausted);
+                    ref dpBudget, ref dpBudgetExhausted, knownBornTiles, ddStepsByMonster);
                 worst = MergeWorstCase(worst, subRes);
             }
             return worst;
@@ -1956,8 +2272,12 @@ namespace MonsterPathPredictor.Core
             List<EligibleMonsterEval> eligibleMonsters,
             MonsterState[] orderedStates,
             int candidateLandId,
-            List<int> knownBornTiles)
+            List<int> knownBornTiles,
+            TrackedPlayer rawSelf,
+            IReadOnlyList<TrackedPlayer> players,
+            out bool budgetExceeded)
         {
+            budgetExceeded = false;
             var result = new List<int>();
             if (board == null) return result;
             if (knownBornTiles != null && knownBornTiles.Count > 0)
@@ -1973,9 +2293,9 @@ namespace MonsterPathPredictor.Core
             var allActive = new List<int>();
             foreach (var node in board.ActiveNodes())
                 allActive.Add(node.Id);
-            // R6-H1: Evaluate all active nodes up to 256 directly, and above 256 partition by exact uncapped
-            // Crane-3-step & Lonely-4-step reachability signatures + combatant horizons so NO shared lethal
-            // destination (e.g. tile 64 on a 65+ tile branching board) can ever be missed!
+            // R6-H1 + V13-R1-H8: Evaluate all active nodes up to 256 directly, and above 256 partition by exact
+            // reachability signatures across Crane, Lonely, ALL direct-damage casters, and modifier boundaries
+            // (Nancy <=2, Partner 306 <=4) plus combatant horizons so NO lethal Born destination can ever be excluded!
             if (allActive.Count <= 256)
                 return allActive;
 
@@ -1987,19 +2307,81 @@ namespace MonsterPathPredictor.Core
             }
 
             AddDest(candidateLandId);
-            var craneReachSets = new List<HashSet<int>>();
-            var lonelyReachSets = new List<HashSet<int>>();
+            var sigSets = new List<HashSet<int>>();
+            bool selfHasNancy = rawSelf != null && (rawSelf.HasNancyFirewallBuff || rawSelf.HasNancyPvePassiveBuff);
+            var unplacedCasters = new List<MonsterState>(4);
             for (int mi = 0; mi < orderedStates.Length; mi++)
             {
                 var m = orderedStates[mi];
-                if (m == null || m.CurrentLandId < 0 || !board.Contains(m.CurrentLandId)) continue;
+                if (m == null) continue;
+                if (m.CurrentLandId < 0 || !board.Contains(m.CurrentLandId))
+                {
+                    if (MonsterDiceModel.HasModeledDirectDamageAbility(m.HeroId))
+                        unplacedCasters.Add(m);
+                    continue;
+                }
                 if (m.HeroId == MonsterDiceModel.HeroIdCrane_1045)
                 {
-                    craneReachSets.Add(CollectDirectedNeighborhood(board, m.CurrentLandId, MonsterDiceModel.CraneTeleportRange, -1));
+                    sigSets.Add(CollectDirectedNeighborhood(board, m.CurrentLandId, MonsterDiceModel.CraneTeleportRange, -1));
+                    if (selfHasNancy) sigSets.Add(CollectDirectedNeighborhood(board, m.CurrentLandId, MonsterDiceModel.NancyFirewallDamageReductionMinExclusiveRange, -1));
                 }
                 else if (m.HeroId == MonsterDiceModel.HeroIdLonelyBoss_1048)
                 {
-                    lonelyReachSets.Add(CollectDirectedNeighborhood(board, m.CurrentLandId, MonsterDiceModel.LonelySafeRadius, -1));
+                    sigSets.Add(CollectDirectedNeighborhood(board, m.CurrentLandId, MonsterDiceModel.LonelySafeRadius, -1));
+                }
+                else if (m.HeroId == MonsterDiceModel.HeroIdPinata_1040)
+                {
+                    // V13-R1-H8: Distinguish Piñata's directed forward 4-step routes from tiles behind it!
+                    var forwardSet = CollectDirectedNeighborhood(board, m.CurrentLandId, 4, m.FromLandId);
+                    forwardSet.Remove(m.CurrentLandId);
+                    sigSets.Add(forwardSet);
+                    foreach (int fid in forwardSet)
+                    {
+                        if (result.Count < 256) AddDest(fid);
+                    }
+                }
+                else if (MonsterDiceModel.HasModeledDirectDamageAbility(m.HeroId))
+                {
+                    int skillRange = GetDirectDamageBoundaryRange(m.HeroId);
+                    if (skillRange > 0)
+                    {
+                        if (m.HeroId == MonsterDiceModel.HeroIdCollectorBear_1073)
+                        {
+                            // V13-R1-H8: Collector Bear targets the NEAREST player in range <= 5, so distinguish
+                            // every exact distance ring r = 0..5 to preserve nearest-player tie-breaking!
+                            for (int r = 0; r <= skillRange; r++)
+                                sigSets.Add(CollectDirectedNeighborhood(board, m.CurrentLandId, r, -1));
+                        }
+                        else if (m.HeroId == MonsterDiceModel.HeroIdJellyMage_1022)
+                        {
+                            // V13-R1-H8: Jelly Mage hits tiles BOTH reachable from Jelly AND strictly > 5 steps away;
+                            // emit the exact reachable-beyond-5 set so unreachable tiles never collapse with >5 hit tiles!
+                            var jellyHitSet = new HashSet<int>();
+                            var q = new Queue<(int Tile, int Dist)>();
+                            var vis = new HashSet<int> { m.CurrentLandId };
+                            q.Enqueue((m.CurrentLandId, 0));
+                            while (q.Count > 0)
+                            {
+                                var (cur, d) = q.Dequeue();
+                                if (d > MonsterDiceModel.JellyMissileMinExclusiveRange) jellyHitSet.Add(cur);
+                                var nbs = board.GetValidNeighbors(cur);
+                                for (int ni = 0; ni < nbs.Count; ni++)
+                                {
+                                    int nb = nbs[ni];
+                                    if (vis.Add(nb)) q.Enqueue((nb, d + 1));
+                                }
+                            }
+                            sigSets.Add(jellyHitSet);
+                        }
+                        else
+                        {
+                            sigSets.Add(CollectDirectedNeighborhood(board, m.CurrentLandId, skillRange, -1));
+                        }
+                    }
+                    // V13-R1-H8: Global skills (Pirate 1004, Omen 1038, Chaos 1039 -> skillRange <= 0) ALSO obey
+                    // Nancy's >2 firewall/passive distance threshold! Emit the <=2 neighborhood for both ranged and global skills!
+                    if (selfHasNancy && (skillRange <= 0 || skillRange > MonsterDiceModel.NancyFirewallDamageReductionMinExclusiveRange))
+                        sigSets.Add(CollectDirectedNeighborhood(board, m.CurrentLandId, MonsterDiceModel.NancyFirewallDamageReductionMinExclusiveRange, -1));
                 }
                 if (eligibleMonsters[mi].CanInitiateCombat)
                 {
@@ -2012,22 +2394,302 @@ namespace MonsterPathPredictor.Core
                 }
             }
 
+            if (unplacedCasters.Count > 0)
+            {
+                // V13-R1-H8: Unplaced direct-damage casters can be placed relative to any living teammate's tile/Born
+                // (or candidateLandId / placed monster), so distinguish actor Born destinations that cross the
+                // caster's range boundary relative to each anchor (e.g. unplaced Jelly > 5 from teammate Born 0)!
+                var anchors = new List<int>(8);
+                var anchorDedup = new HashSet<int>();
+                void AddAnchor(int tid)
+                {
+                    if (tid >= 0 && board.Contains(tid) && anchorDedup.Add(tid)) anchors.Add(tid);
+                }
+                AddAnchor(candidateLandId);
+                if (players != null)
+                {
+                    for (int pi = 0; pi < players.Count; pi++)
+                    {
+                        var tp = players[pi];
+                        if (tp == null || !tp.IsAlive || tp.IsConfirmedAbsent || tp.IsPresenceQuarantined) continue;
+                        AddAnchor(tp.LandId);
+                        AddAnchor(tp.BornLandId);
+                    }
+                }
+                for (int ui = 0; ui < unplacedCasters.Count; ui++)
+                {
+                    int hId = unplacedCasters[ui].HeroId;
+                    int effRange = hId == MonsterDiceModel.HeroIdPinata_1040
+                        ? 4
+                        : (hId == MonsterDiceModel.HeroIdJellyMage_1022
+                            ? MonsterDiceModel.JellyMissileMinExclusiveRange
+                            : GetDirectDamageBoundaryRange(hId));
+                    if (effRange <= 0) continue;
+                    for (int ai = 0; ai < anchors.Count; ai++)
+                    {
+                        int anchor = anchors[ai];
+                        if (hId == MonsterDiceModel.HeroIdCollectorBear_1073)
+                        {
+                            for (int r = 0; r <= effRange; r++)
+                                sigSets.Add(CollectDirectedNeighborhood(board, anchor, r, -1));
+                        }
+                        else
+                        {
+                            sigSets.Add(CollectDirectedNeighborhood(board, anchor, effRange, -1));
+                            var revField = board.ComputeShortestPathsTo(anchor);
+                            var revSet = new HashSet<int>();
+                            foreach (var node in board.ActiveNodes())
+                            {
+                                if (revField.GetDistance(node.Id) <= effRange) revSet.Add(node.Id);
+                            }
+                            sigSets.Add(revSet);
+                            if (hId == MonsterDiceModel.HeroIdJellyMage_1022)
+                            {
+                                var beyondSet = new HashSet<int>();
+                                var q = new Queue<(int Tile, int Dist)>();
+                                var vis = new HashSet<int> { anchor };
+                                q.Enqueue((anchor, 0));
+                                while (q.Count > 0)
+                                {
+                                    var (cur, d) = q.Dequeue();
+                                    if (d > MonsterDiceModel.JellyMissileMinExclusiveRange) beyondSet.Add(cur);
+                                    var nbs = board.GetValidNeighbors(cur);
+                                    for (int ni = 0; ni < nbs.Count; ni++)
+                                    {
+                                        int nb = nbs[ni];
+                                        if (vis.Add(nb)) q.Enqueue((nb, d + 1));
+                                    }
+                                }
+                                sigSets.Add(beyondSet);
+                            }
+                        }
+                    }
+                }
+
+                // V13-R1-H8: When ANY unplaced Jelly Mage (1022) exists on a >256-node board, distinguish candidate
+                // Born tiles b by JOINT single-origin reachability (exists ONE node x with 5 < dist(x, b) < INF
+                // that simultaneously misses any subset of living teammates' current/Born tiles!), skipping zero
+                // in-degree filler nodes in O(1) so even 1,025+ node sparse boards stay exact, and flagging
+                // budgetExceeded conservatively if total relaxations ever exceed 250,000!
+                bool hasUnplacedJelly = false;
+                for (int ui = 0; ui < unplacedCasters.Count; ui++)
+                {
+                    if (unplacedCasters[ui].HeroId == MonsterDiceModel.HeroIdJellyMage_1022)
+                    {
+                        hasUnplacedJelly = true;
+                        break;
+                    }
+                }
+                if (hasUnplacedJelly)
+                {
+                    var tmAnchors = new List<int>(8);
+                    var tmAnchorIdx = new Dictionary<int, int>(8);
+                    int AddTmAnchor(int tid)
+                    {
+                        if (tid < 0 || !board.Contains(tid)) return -1;
+                        if (tmAnchorIdx.TryGetValue(tid, out int ex)) return ex;
+                        if (tmAnchors.Count >= 16) return -1;
+                        int idx = tmAnchors.Count;
+                        tmAnchors.Add(tid);
+                        tmAnchorIdx[tid] = idx;
+                        return idx;
+                    }
+                    var tmCurrBit = new List<int>(4);
+                    var tmBornBit = new List<int>(4);
+                    if (players != null)
+                    {
+                        for (int pi = 0; pi < players.Count; pi++)
+                        {
+                            var tp = players[pi];
+                            if (tp == null || (rawSelf != null && tp.PlayerId == rawSelf.PlayerId) ||
+                                !tp.IsAlive || tp.IsConfirmedAbsent || tp.IsPresenceQuarantined) continue;
+                            int cb = AddTmAnchor(tp.LandId);
+                            int bb = AddTmAnchor(tp.BornLandId);
+                            if (cb >= 0) tmCurrBit.Add(cb);
+                            if (bb >= 0) tmBornBit.Add(bb);
+                        }
+                    }
+                    var hitAnchorMask = new Dictionary<int, uint>(allActive.Count);
+                    for (int ai = 0; ai < tmAnchors.Count; ai++)
+                    {
+                        uint bit = 1u << ai;
+                        var rf = board.ComputeShortestPathsTo(tmAnchors[ai]);
+                        for (int ni = 0; ni < allActive.Count; ni++)
+                        {
+                            int u = allActive[ni];
+                            int d = rf.GetDistance(u);
+                            if (d > MonsterDiceModel.JellyMissileMinExclusiveRange && d < int.MaxValue)
+                            {
+                                hitAnchorMask.TryGetValue(u, out uint curM);
+                                hitAnchorMask[u] = curM | bit;
+                            }
+                        }
+                    }
+                    var checkMasks = new List<uint>(16);
+                    var checkMaskDedup = new HashSet<uint>();
+                    void AddCheckMask(uint msk) { if (checkMaskDedup.Add(msk)) checkMasks.Add(msk); }
+                    AddCheckMask(0u); // any origin at finite dist > 5
+                    uint allTmMask = tmAnchors.Count > 0 ? ((1u << tmAnchors.Count) - 1u) : 0u;
+                    AddCheckMask(allTmMask);
+                    void AddSubsets(List<int> bits)
+                    {
+                        int cnt = Math.Min(bits.Count, 3);
+                        int total = 1 << cnt;
+                        for (int s = 1; s < total; s++)
+                        {
+                            uint msk = 0u;
+                            for (int b = 0; b < cnt; b++)
+                                if ((s & (1 << b)) != 0) msk |= (1u << bits[b]);
+                            AddCheckMask(msk);
+                        }
+                    }
+                    AddSubsets(tmCurrBit);
+                    AddSubsets(tmBornBit);
+
+                    var revAdj = new Dictionary<int, List<int>>(allActive.Count);
+                    for (int ni = 0; ni < allActive.Count; ni++)
+                    {
+                        int u = allActive[ni];
+                        var nbs = board.GetValidNeighbors(u);
+                        for (int k = 0; k < nbs.Count; k++)
+                        {
+                            int v = nbs[k];
+                            if (!revAdj.TryGetValue(v, out var list))
+                            {
+                                list = new List<int>(2);
+                                revAdj[v] = list;
+                            }
+                            list.Add(u);
+                        }
+                    }
+
+                    var jellyMaskSets = new HashSet<int>[checkMasks.Count];
+                    for (int ci = 0; ci < checkMasks.Count; ci++) jellyMaskSets[ci] = new HashSet<int>();
+                    var rQueue = new Queue<(int Tile, int Dist)>();
+                    var rVis = new HashSet<int>();
+                    var foundMask = new bool[checkMasks.Count];
+                    const int MaxJellyRevRelaxations = 250000;
+                    int totalRelaxations = 0;
+
+                    for (int bi = 0; bi < allActive.Count; bi++)
+                    {
+                        int targetB = allActive[bi];
+                        if (!revAdj.ContainsKey(targetB)) continue;
+                        if (totalRelaxations >= MaxJellyRevRelaxations)
+                        {
+                            budgetExceeded = true;
+                            break;
+                        }
+                        rQueue.Clear();
+                        rVis.Clear();
+                        Array.Clear(foundMask, 0, foundMask.Length);
+                        int foundCount = 0;
+                        rVis.Add(targetB);
+                        rQueue.Enqueue((targetB, 0));
+                        while (rQueue.Count > 0)
+                        {
+                            var (cur, d) = rQueue.Dequeue();
+                            if (d > MonsterDiceModel.JellyMissileMinExclusiveRange)
+                            {
+                                hitAnchorMask.TryGetValue(cur, out uint hm);
+                                for (int ci = 0; ci < checkMasks.Count; ci++)
+                                {
+                                    if (!foundMask[ci] && (hm & checkMasks[ci]) == 0u)
+                                    {
+                                        foundMask[ci] = true;
+                                        foundCount++;
+                                    }
+                                }
+                                if (foundCount >= checkMasks.Count) break;
+                            }
+                            if (!revAdj.TryGetValue(cur, out var preds)) continue;
+                            for (int pi = 0; pi < preds.Count; pi++)
+                            {
+                                totalRelaxations++;
+                                int pred = preds[pi];
+                                if (rVis.Add(pred)) rQueue.Enqueue((pred, d + 1));
+                                if (totalRelaxations >= MaxJellyRevRelaxations)
+                                {
+                                    budgetExceeded = true;
+                                    break;
+                                }
+                            }
+                            if (budgetExceeded) break;
+                        }
+                        for (int ci = 0; ci < checkMasks.Count; ci++)
+                        {
+                            if (foundMask[ci]) jellyMaskSets[ci].Add(targetB);
+                        }
+                    }
+                    for (int ci = 0; ci < checkMasks.Count; ci++)
+                        sigSets.Add(jellyMaskSets[ci]);
+                }
+            }
+
+            if (rawSelf != null && players != null &&
+                (rawSelf.HasPartner306ReduceBuff || rawSelf.HeroId == MonsterDiceModel.HeroIdPartner306))
+            {
+                void AddPartner306Neighborhood(int centerTile)
+                {
+                    if (!board.Contains(centerTile)) return;
+                    var p306Set = CollectDirectedNeighborhood(board, centerTile, MonsterDiceModel.Partner306ReduceMaxRange, -1);
+                    var revField = board.ComputeShortestPathsTo(centerTile);
+                    foreach (var node in board.ActiveNodes())
+                    {
+                        if (revField.GetDistance(node.Id) <= MonsterDiceModel.Partner306ReduceMaxRange)
+                            p306Set.Add(node.Id);
+                    }
+                    sigSets.Add(p306Set);
+                }
+
+                for (int pi = 0; pi < players.Count; pi++)
+                {
+                    var tp = players[pi];
+                    if (tp == null || tp.PlayerId == rawSelf.PlayerId || !tp.IsAlive || tp.IsConfirmedAbsent || tp.IsPresenceQuarantined) continue;
+                    // V13-R1-H8: Handle BOTH directions of Partner 306 proximity reduction:
+                    // (a) Actor holds 3061301 -> distance to teammate Hero 306;
+                    // (b) Actor IS Hero 306 -> distance to any teammate holding 3061301 (moving actor >4 away disables their -1!).
+                    bool relevantPair =
+                        (rawSelf.HasPartner306ReduceBuff && tp.HeroId == MonsterDiceModel.HeroIdPartner306) ||
+                        (rawSelf.HeroId == MonsterDiceModel.HeroIdPartner306 && tp.HasPartner306ReduceBuff);
+                    if (!relevantPair) continue;
+                    if (board.Contains(tp.LandId)) AddPartner306Neighborhood(tp.LandId);
+                    // V13-R1-H8: Crane can also teleport the teammate to its Born tile before later casters act!
+                    if (board.Contains(tp.BornLandId) && tp.BornLandId != tp.LandId) AddPartner306Neighborhood(tp.BornLandId);
+                }
+            }
+
             var seenSignatures = new HashSet<string>();
             for (int i = 0; i < allActive.Count; i++)
             {
                 int tid = allActive[i];
-                var sigSb = new System.Text.StringBuilder(craneReachSets.Count + lonelyReachSets.Count + 2);
-                for (int ci = 0; ci < craneReachSets.Count; ci++)
-                    sigSb.Append(craneReachSets[ci].Contains(tid) ? '1' : '0');
-                sigSb.Append('|');
-                for (int li = 0; li < lonelyReachSets.Count; li++)
-                    sigSb.Append(lonelyReachSets[li].Contains(tid) ? '1' : '0');
+                var sigSb = new System.Text.StringBuilder(sigSets.Count + 2);
+                for (int si = 0; si < sigSets.Count; si++)
+                    sigSb.Append(sigSets[si].Contains(tid) ? '1' : '0');
                 if (seenSignatures.Add(sigSb.ToString()))
                 {
                     AddDest(tid);
                 }
             }
             return result;
+        }
+
+        private static int GetDirectDamageBoundaryRange(int heroId)
+        {
+            switch (heroId)
+            {
+                case MonsterDiceModel.HeroIdHalberd_1010: return MonsterDiceModel.HalberdRange;
+                case MonsterDiceModel.HeroIdFirecracker_1016: return MonsterDiceModel.FirecrackerRange;
+                case MonsterDiceModel.HeroIdJellyMage_1022: return MonsterDiceModel.JellyMissileMinExclusiveRange;
+                case MonsterDiceModel.HeroIdDreamAzusa_1026: return MonsterDiceModel.DreamDiscardRange;
+                case MonsterDiceModel.HeroIdLoudmouth_1031: return MonsterDiceModel.LoudmouthRange;
+                case MonsterDiceModel.HeroIdPinata_1040: return 4;
+                case MonsterDiceModel.HeroIdCrane_1045: return MonsterDiceModel.CraneTeleportRange;
+                case MonsterDiceModel.HeroIdGawuKid_1071: return MonsterDiceModel.GawuRange;
+                case MonsterDiceModel.HeroIdToyDino_1072: return MonsterDiceModel.ToyDinoRange;
+                case MonsterDiceModel.HeroIdCollectorBear_1073: return MonsterDiceModel.CollectorBearRange;
+                default: return 0;
+            }
         }
 
         private static LandingTileThreatSummary CombineUnknownActorBornSummaries(
@@ -2040,7 +2702,8 @@ namespace MonsterPathPredictor.Core
             int difficulty,
             int maxDisplayEntries,
             bool isTeammateActor,
-            string actorDisplayLabel)
+            string actorDisplayLabel,
+            bool bornSignatureBudgetExceeded = false)
         {
             double maxAnyProb = 0.0;
             double minAnyProb = 1.0;
@@ -2054,8 +2717,6 @@ namespace MonsterPathPredictor.Core
             bool anyCondStatus = false;
             string qualNote = string.Empty;
             string craneCaster = string.Empty;
-            int globalMinStrikes = int.MaxValue;
-            int globalMaxStrikes = 0;
             bool anyLethalRisk = false;
             bool anyPosUnc = false;
             bool anyCastUnc = false;
@@ -2063,16 +2724,12 @@ namespace MonsterPathPredictor.Core
             {
                 LandingThreatSkillSimulator.EvaluateExactActorCraneTelemetry(
                     board, orderedStates, rawSelf, candidateSpec.LandId, candidateBorns[bi], difficulty,
-                    out _, out _, out bool bLethal, out string bCaster, out int bMinS, out int bMaxS,
+                    out _, out _, out _, out string bCaster, out _, out _,
                     out bool bPosUnc, out bool bCastUnc);
-                if (bMinS < globalMinStrikes) globalMinStrikes = bMinS;
-                if (bMaxS > globalMaxStrikes) globalMaxStrikes = bMaxS;
-                if (bLethal) anyLethalRisk = true;
                 if (bPosUnc) anyPosUnc = true;
                 if (bCastUnc) anyCastUnc = true;
                 if (string.IsNullOrEmpty(craneCaster) && !string.IsNullOrEmpty(bCaster)) craneCaster = bCaster;
             }
-            if (globalMinStrikes == int.MaxValue) globalMinStrikes = 0;
 
             var bestEntryByMonster = new Dictionary<long, LandingMonsterThreatEntry>();
             var entryPresentCount = new Dictionary<long, int>();
@@ -2084,6 +2741,11 @@ namespace MonsterPathPredictor.Core
             var bestCondEvalByMonster = new Dictionary<long, LandingMonsterThreatEntry>();
 
             int n = summaries.Count;
+            bool allWillTp = n > 0;
+            bool anyWillTp = false;
+            bool anyTpUnc = false;
+            int minDestCraneEntries = int.MaxValue;
+            int maxDestCraneEntries = 0;
             for (int i = 0; i < n; i++)
             {
                 var s = summaries[i];
@@ -2101,6 +2763,16 @@ namespace MonsterPathPredictor.Core
                     anyCondStatus = true;
                     qualNote = s.QualificationNote;
                 }
+                if (s.WillBeTeleportedByCrane) anyWillTp = true;
+                else allWillTp = false;
+                if (s.CraneTeleportUncertain) anyTpUnc = true;
+                int destCraneCnt = 0;
+                for (int dci = 0; dci < s.DirectDamageEntries.Count; dci++)
+                {
+                    if (s.DirectDamageEntries[dci].HeroId == MonsterDiceModel.HeroIdCrane_1045) destCraneCnt++;
+                }
+                if (destCraneCnt < minDestCraneEntries) minDestCraneEntries = destCraneCnt;
+                if (destCraneCnt > maxDestCraneEntries) maxDestCraneEntries = destCraneCnt;
                 if (s.CraneTeleportLethalRisk) anyLethalRisk = true;
                 if (string.IsNullOrEmpty(craneCaster) && !string.IsNullOrEmpty(s.CraneTeleportNote))
                 {
@@ -2146,9 +2818,14 @@ namespace MonsterPathPredictor.Core
                 }
             }
 
-            bool willTp = globalMinStrikes >= 1;
-            bool tpUncertain = globalMaxStrikes > globalMinStrikes;
-            bool anyPossibleTp = globalMaxStrikes >= 1;
+            // V13-R1-M1: Derive merged Crane teleport certainty strictly from per-destination simulated summaries
+            // (so an actor already KO'd before Crane on every destination never emits WillBeTeleportedByCrane = true,
+            // while multi-Crane strike-count differences across unknown Born destinations remain uncertain!).
+            if (minDestCraneEntries == int.MaxValue) minDestCraneEntries = 0;
+            bool willTp = allWillTp;
+            bool anyPossibleTp = anyWillTp || anyTpUnc;
+            bool tpUncertain = anyPossibleTp && (!willTp || anyTpUnc || maxDestCraneEntries > minDestCraneEntries);
+            if (!anyPossibleTp) anyLethalRisk = false;
             if (anyPossibleTp) anyUnresolved = true;
 
             var mergedEntries = new List<LandingMonsterThreatEntry>(bestEntryByMonster.Count);
@@ -2192,7 +2869,202 @@ namespace MonsterPathPredictor.Core
             }
             mergedConds.Sort(CompareConditionalEntries);
 
-            MonsterDiceModel.GetFeasibleCraneDamageBounds(rawSelf, out int minDmg, out int maxDmg);
+            // V13-R1-M7 + M1: Merge per-monster direct-damage bounds across ALL feasible Born destinations
+            // (including 0 when a caster misses on any destination) and unify Crane damage bounds from the merged results!
+            int mergedDdMin = int.MaxValue;
+            int mergedDdMax = 0;
+            bool mergedAnyDd = false;
+            bool mergedCertainDd = true;
+            bool mergedUncertainDd = false;
+            bool mergedDdLethalRisk = false;
+            bool mergedDdLethalCertain = true;
+            int mergedCraneMinDmg = int.MaxValue;
+            int mergedCraneMaxDmg = 0;
+            bool anyCraneDmgSample = false;
+
+            // V13-R1-M7: Key merged direct-damage entries by stable occurrence (so multiple unkeyed MonsterId==0 monsters never collapse!).
+            var mergedDdAccum = new Dictionary<(long MonsterId, int HeroId, int SkillId, int OccurrenceOrdinal), (
+                LandingDirectDamageEntry Template,
+                int MinDmg,
+                int MaxDmg,
+                double MinProb,
+                double MaxProb,
+                bool AllExactProb,
+                bool AnyUnresolvedUpper,
+                int MinDist,
+                bool AllCertain,
+                bool AnyUncertain,
+                bool IsPassThrough,
+                bool AppliesAttention,
+                bool IsUncondGawu,
+                bool TeleportsToBorn,
+                int Count)>();
+
+            for (int i = 0; i < n; i++)
+            {
+                var s = summaries[i];
+                if (s.TotalDirectDamageMin < mergedDdMin) mergedDdMin = s.TotalDirectDamageMin;
+                if (s.TotalDirectDamageMax > mergedDdMax) mergedDdMax = s.TotalDirectDamageMax;
+                if (s.HasAnyDirectDamage) mergedAnyDd = true;
+                mergedCertainDd = mergedCertainDd && s.HasCertainDirectDamage;
+                if (s.HasUncertainDirectDamage) mergedUncertainDd = true;
+                if (s.DirectDamageLethalRisk) mergedDdLethalRisk = true;
+                mergedDdLethalCertain = mergedDdLethalCertain && s.DirectDamageLethalCertain;
+
+                int destCraneMin = 0, destCraneMax = 0;
+                bool destHasCrane = false;
+                var unkeyedOrdinals = new Dictionary<(int HeroId, int SkillId), int>(4);
+                for (int di = 0; di < s.DirectDamageEntries.Count; di++)
+                {
+                    var dde = s.DirectDamageEntries[di];
+                    if (dde.HeroId == MonsterDiceModel.HeroIdCrane_1045)
+                    {
+                        destHasCrane = true;
+                        destCraneMin += dde.MinDamage;
+                        destCraneMax += dde.MaxDamage;
+                    }
+                    int occOrd;
+                    if (dde.SourceMonsterIndex >= 0)
+                    {
+                        occOrd = dde.SourceMonsterIndex;
+                    }
+                    else if (dde.MonsterId <= 0)
+                    {
+                        var uk = (dde.HeroId, dde.SkillId);
+                        unkeyedOrdinals.TryGetValue(uk, out occOrd);
+                        unkeyedOrdinals[uk] = occOrd + 1;
+                        occOrd = -1000 - occOrd;
+                    }
+                    else
+                    {
+                        occOrd = -1;
+                    }
+                    var ddKey = (dde.MonsterId, dde.HeroId, dde.SkillId, occOrd);
+                    if (!mergedDdAccum.TryGetValue(ddKey, out var acc))
+                    {
+                        mergedDdAccum[ddKey] = (
+                            dde,
+                            dde.MinDamage,
+                            dde.MaxDamage,
+                            dde.HitProbabilityMin,
+                            dde.HitProbabilityMax,
+                            dde.HasExactHitProbability,
+                            dde.HasUnresolvedUpperBound,
+                            dde.DistanceSteps >= 0 ? dde.DistanceSteps : int.MaxValue,
+                            dde.IsCertain,
+                            dde.IsUncertain,
+                            dde.IsPassThrough,
+                            dde.AppliesAttentionMark,
+                            dde.IsUnconditionalLowHpGawu,
+                            dde.TeleportsToBorn,
+                            1);
+                    }
+                    else
+                    {
+                        int nextMin = Math.Min(acc.MinDmg, dde.MinDamage);
+                        int nextMax = Math.Max(acc.MaxDmg, dde.MaxDamage);
+                        double nextMinProb = Math.Min(acc.MinProb, dde.HitProbabilityMin);
+                        double nextMaxProb = Math.Max(acc.MaxProb, dde.HitProbabilityMax);
+                        bool nextExactProb = acc.AllExactProb && dde.HasExactHitProbability && Math.Abs(nextMaxProb - nextMinProb) <= 1e-12;
+                        bool nextUnresUpper = acc.AnyUnresolvedUpper || dde.HasUnresolvedUpperBound;
+                        int nextDist = dde.DistanceSteps >= 0 ? Math.Min(acc.MinDist, dde.DistanceSteps) : acc.MinDist;
+                        bool nextCertain = acc.AllCertain && dde.IsCertain && nextMin == nextMax;
+                        bool nextUnc = acc.AnyUncertain || dde.IsUncertain || nextMin != nextMax;
+                        var bestTmpl = (dde.MaxDamage > acc.Template.MaxDamage || dde.HitProbability > acc.Template.HitProbability) ? dde : acc.Template;
+                        mergedDdAccum[ddKey] = (
+                            bestTmpl,
+                            nextMin,
+                            nextMax,
+                            nextMinProb,
+                            nextMaxProb,
+                            nextExactProb,
+                            nextUnresUpper,
+                            nextDist,
+                            nextCertain,
+                            nextUnc,
+                            acc.IsPassThrough || dde.IsPassThrough,
+                            acc.AppliesAttention || dde.AppliesAttentionMark,
+                            acc.IsUncondGawu || dde.IsUnconditionalLowHpGawu,
+                            acc.TeleportsToBorn || dde.TeleportsToBorn,
+                            acc.Count + 1);
+                    }
+                }
+                if (destHasCrane)
+                {
+                    anyCraneDmgSample = true;
+                    if (destCraneMin < mergedCraneMinDmg) mergedCraneMinDmg = destCraneMin;
+                    if (destCraneMax > mergedCraneMaxDmg) mergedCraneMaxDmg = destCraneMax;
+                }
+            }
+            if (mergedDdMin == int.MaxValue) mergedDdMin = 0;
+
+            var mergedDdEntries = new List<LandingDirectDamageEntry>(mergedDdAccum.Count);
+            foreach (var kv in mergedDdAccum)
+            {
+                var acc = kv.Value;
+                bool inAll = acc.Count == n;
+                int finalMin = inAll ? acc.MinDmg : 0;
+                int finalMax = acc.MaxDmg;
+                double finalMinProb = inAll ? acc.MinProb : 0.0;
+                double finalMaxProb = acc.MaxProb;
+                bool finalUnc = acc.AnyUncertain || !inAll || finalMin != finalMax;
+                bool finalExactProb = inAll && acc.AllExactProb && !finalUnc;
+                bool finalCertain = inAll && acc.AllCertain && !finalUnc;
+                bool isImpactful = finalMax > 0 || acc.AnyUnresolvedUpper || acc.TeleportsToBorn || acc.AppliesAttention;
+                if (isImpactful && finalUnc) mergedUncertainDd = true;
+                int finalDist = acc.MinDist == int.MaxValue ? -1 : acc.MinDist;
+                string note = !inAll && string.IsNullOrEmpty(acc.Template.ConditionNote)
+                    ? "传送落点待确认"
+                    : acc.Template.ConditionNote;
+                mergedDdEntries.Add(new LandingDirectDamageEntry(
+                    acc.Template.MonsterId, acc.Template.MonsterName, acc.Template.HeroId, acc.Template.SkillId,
+                    acc.Template.ActionOrderRank, finalDist, finalMin, finalMax,
+                    finalMaxProb, finalMinProb, finalMaxProb, finalExactProb, acc.AnyUnresolvedUpper,
+                    isCertain: finalCertain, isUncertain: finalUnc,
+                    isPassThrough: acc.IsPassThrough, appliesAttentionMark: acc.AppliesAttention,
+                    isUnconditionalLowHpGawu: acc.IsUncondGawu, teleportsToBorn: acc.TeleportsToBorn,
+                    conditionNote: note)
+                {
+                    SourceMonsterIndex = acc.Template.SourceMonsterIndex
+                });
+            }
+            mergedDdEntries.Sort((a, b) => a.ActionOrderRank.CompareTo(b.ActionOrderRank));
+
+            if (bornSignatureBudgetExceeded)
+            {
+                // V13-R1-H8: Conservative budget-overflow fallback — never silently hide unplaced Jelly lethal risk!
+                anyUnresolved = true;
+                mergedUncertainDd = true;
+                if (rawSelf == null || !rawSelf.HasSkillDamageInvuln)
+                {
+                    int unplacedJellies = 0;
+                    if (orderedStates != null)
+                    {
+                        for (int oi = 0; oi < orderedStates.Length; oi++)
+                        {
+                            var om = orderedStates[oi];
+                            if (om != null && om.HeroId == MonsterDiceModel.HeroIdJellyMage_1022 &&
+                                (om.CurrentLandId < 0 || !board.Contains(om.CurrentLandId)))
+                                unplacedJellies++;
+                        }
+                    }
+                    if (unplacedJellies > 0)
+                    {
+                        int perHit = MonsterDiceModel.JellyMissileDamage + (rawSelf != null ? Math.Max(0, rawSelf.SkillDamageVulnStacks) : 0);
+                        int extraMax = unplacedJellies * perHit;
+                        if (extraMax > 0)
+                        {
+                            mergedDdMax += extraMax;
+                            mergedAnyDd = true;
+                            if (rawSelf != null && rawSelf.HasHp && mergedDdMax >= rawSelf.Hp)
+                                mergedDdLethalRisk = true;
+                        }
+                    }
+                }
+            }
+
+            int minDmg = anyCraneDmgSample && mergedCraneMinDmg != int.MaxValue ? mergedCraneMinDmg : 0;
+            int maxDmg = anyCraneDmgSample ? mergedCraneMaxDmg : 0;
             string craneNote = BuildCraneTeleportNote(
                 willTp, tpUncertain, anyLethalRisk, false,
                 craneCaster, actorHasBorn: false,
@@ -2224,7 +3096,15 @@ namespace MonsterPathPredictor.Core
                 craneTeleportUncertain: tpUncertain,
                 craneTeleportLethalRisk: anyLethalRisk,
                 craneTeleportNote: craneNote,
-                craneTeleportLethalCertain: false);
+                craneTeleportLethalCertain: false,
+                directDamageEntries: mergedDdEntries,
+                totalDirectDamageMin: mergedDdMin,
+                totalDirectDamageMax: mergedDdMax,
+                hasAnyDirectDamage: mergedAnyDd,
+                hasCertainDirectDamage: mergedCertainDd && mergedAnyDd,
+                hasUncertainDirectDamage: mergedUncertainDd,
+                directDamageLethalRisk: mergedDdLethalRisk,
+                directDamageLethalCertain: mergedDdLethalCertain && mergedAnyDd);
             return WithFormattedCard(combined, maxDisplayEntries);
         }
 

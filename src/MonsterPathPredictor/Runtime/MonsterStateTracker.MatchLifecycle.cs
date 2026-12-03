@@ -65,6 +65,20 @@ namespace MonsterPathPredictor.Runtime
             _activeActorLastSeenLandId = -1;
             _activeActorLastSeenFromVisual = false;
             _activeActorSteppedThisTurn = false;
+            // V13-R1-H10 + M13: Capture backward/seek status BEFORE mutating _roundTracker.
+            // 1113 ReplaySnapshotS2C invokes OnReplaySnapshotNotify BOTH for normal forward periodic snapshots AND
+            // for backward seeks: preserve Pirate 1004 omitted-key CDs on forward continuous transitions (round >= prevRound),
+            // while backward round jumps / inferred reconnects clear future CDs!
+            int prevRoundBeforeSnapshot = _roundTracker.LastObservedRound;
+            bool isBackwardRoundJump = snapshotRound > 0 && prevRoundBeforeSnapshot > 0 && snapshotRound < prevRoundBeforeSnapshot;
+            // V13-R1-H10 + M13: Separate hard backward/reconnect transitions from same-round replay snapshots.
+            // A repeated or forward R6 snapshot still postdates an R5 Pirate cast (BaseRound 5 < 6), so keep
+            // prior-round omitted-key CDs via InvalidatePreSnapshotEntriesAtOrAfterRound(snapshotRound, resetSeq)
+            // while still clearing any cast recorded in snapshotRound itself!
+            bool isHardBackwardOrReconnect = isInferredReconnect || isBackwardRoundJump;
+            bool isSameRoundReplaySeek = isReplaySnapshotSeek && _hasSnapshotBoundary && _lastSnapshotBoundaryRound > 0 && snapshotRound == _lastSnapshotBoundaryRound;
+            bool preserveCdForFollowingFullSnapshot = !isHardBackwardOrReconnect && snapshotMonsters != null &&
+                (prevRoundBeforeSnapshot <= 0 || snapshotRound <= 0 || snapshotRound >= prevRoundBeforeSnapshot);
             if (isReplaySnapshotSeek)
             {
                 // D3-L3 / D4-M6: Any interactive replay seek (backward, forward, or within the same round)
@@ -103,7 +117,7 @@ namespace MonsterPathPredictor.Runtime
             _freshSpawnedMonsterIds.Clear();
             _freshSpawnVisibilityExemptIds.Clear();
             _quarantinedHeroIds.Clear();
-            InvalidateV12StateAtSnapshotBoundary(resetSeq, isInferredReconnect);
+            InvalidateV12StateAtSnapshotBoundary(resetSeq, isInferredReconnect, isHardBackwardOrReconnect, preserveCdForFollowingFullSnapshot, snapshotRound, isReplaySnapshotSeek, isSameRoundReplaySeek, snapshotMonsters);
             _quarantinedMonsterIds.Clear();
             _quarantinedMonsterMetaByUnit.Clear();
             _firstSightingWardenReviveUntilSec.Clear();
@@ -863,7 +877,7 @@ namespace MonsterPathPredictor.Runtime
             _quarantinedMonsterMetaByUnit.Remove(unitId);
             _bossPhaseByUnit.Remove(unitId);
             _expectedFullSnapshotMonsters.Remove(unitId);
-            RecordV12MonsterDisappear(unitId);
+            RecordV12MonsterDisappear(unitId, retirementCutoffSeq);
             _freshSpawnedMonsterIds.Remove(unitId);
             if (preserveRetiredSpawnFingerprint)
             {

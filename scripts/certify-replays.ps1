@@ -14,6 +14,7 @@ param(
     [int]$Limit = 0,
     [switch]$SaveCache,
     [switch]$Offline,
+    [switch]$StrictAllGates,
     [string]$CertifierExe
 )
 
@@ -71,6 +72,7 @@ if (-not [string]::IsNullOrWhiteSpace($CacheDir)) { $cliArgs += @("--cache-dir",
 if ($PSBoundParameters.ContainsKey('Limit') -or $Limit -gt 0) { $cliArgs += @("--limit", $Limit.ToString()) }
 if ($SaveCache) { $cliArgs += "--save-cache" }
 if ($Offline) { $cliArgs += "--offline" }
+if ($StrictAllGates) { $cliArgs += "--strict-all-gates" }
 
 Write-Host "=== Running Automated Replay Certification ===" -ForegroundColor Cyan
 & $Exe @cliArgs

@@ -182,10 +182,18 @@ namespace MonsterPathPredictor.Tests
             var customPassive = MakeMonster(33, "非战斗单位", landId: 0, heroId: 1002);
             customPassive.InitiatesMovementCombat = false;
 
+            var resNoPinata = LandingThreatPredictor.EvaluateCandidate(
+                line, new[] { platform1014, bandit1070, customPassive }, players, 1, candidateLandId: 1);
+            Assert.True(resNoPinata.IsSafe);
+            Assert.Empty(resNoPinata.Entries);
+
+            // 1040 (糖果皮纳塔) never initiates movement combat (Entries empty), but deals 2 pass-through skill damage (v1.3)!
             var res = LandingThreatPredictor.EvaluateCandidate(
                 line, new[] { platform1014, bandit1070, pinata1040, customPassive }, players, 1, candidateLandId: 1);
-            Assert.True(res.IsSafe);
             Assert.Empty(res.Entries);
+            Assert.Equal(0.0, res.AnyAttackProbability, 6);
+            Assert.True(res.HasAnyDirectDamage);
+            Assert.Equal(1040, res.DirectDamageEntries[0].HeroId);
         }
 
         [Fact]

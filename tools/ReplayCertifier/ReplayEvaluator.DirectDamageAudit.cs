@@ -1,0 +1,1635 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using MonsterPathPredictor.Core;
+
+namespace MonsterPathPredictor.ReplayCertifier
+{
+    internal static partial class ReplayEvaluator
+    {
+        private sealed partial class ReplayMechanicAuditor
+        {
+            private sealed class ExpectedDdVictim
+            {
+                public long VictimId;
+                public int MinDmg;
+                public int MaxDmg;
+                public int PreHp;
+                public int PreMaxHp;
+                public int Dist;
+                public bool MustHit;
+                public bool HasShield1071101;
+                public bool ExpectsAttentionGrant;
+                public bool ObservedAttentionGrant;
+                public bool ExpectsAttentionConsume;
+                public bool ObservedAttentionConsume;
+                public bool VictimDiedFromHit;
+                public string MatchSubKey;
+                public int ReceiptCount;
+                public bool Matched;
+                public bool Mismatched;
+                public bool Unresolved;
+                public string Detail;
+            }
+
+            private sealed class DirectDamageTurnExpectation
+            {
+                public long ActorId;
+                public int Incarnation;
+                public int HeroId;
+                public int SkillId;
+                public string SkillKey;
+                public bool? ExpectedCast;
+                public bool ExpectsZeroPlayerDamage;
+                public string NegativeSubKey;
+                public bool AmbiguousPreState;
+                public bool MidTurnDecodeCorrupt;
+                public bool Cast5056Observed;
+                public bool SawPostSkillPhase;
+                public bool AnyPlayerDamageObserved;
+                public bool UnexpectedVictimObserved;
+                public string UnexpectedDetail;
+                public readonly Dictionary<long, ExpectedDdVictim> ExpectedVictims = new();
+                public readonly Dictionary<long, ExpectedDdVictim> AmbiguousVictims = new();
+                public bool OpenedBySeekReseed;
+                public bool Finalized;
+            }
+
+            public bool HasObservedDirectDamageProgressForActor(long actorId)
+            {
+                if (_ddTurn != null && !_ddTurn.Finalized && _ddTurn.ActorId == actorId &&
+                    (_ddTurn.Cast5056Observed || _ddTurn.AnyPlayerDamageObserved || _ddTurn.SawPostSkillPhase))
+                    return true;
+                if (_pinataTurnActive && _pinataActorId == actorId && (_pinataSawMovePacket || _pinataStepsTaken > 0))
+                    return true;
+                return false;
+            }
+
+            private sealed class PinataTileExpectation
+            {
+                public int TileId;
+                public readonly Dictionary<long, ExpectedDdVictim> ExpectedVictims = new();
+                public bool UnexpectedVictimObserved;
+                public string UnexpectedDetail;
+                public bool Closed;
+            }
+
+            private readonly Dictionary<long, bool> _boss1004SleepingByMonster = new();
+            private bool _boss1004GlobalKnown;
+            private bool _boss1004GlobalAwake;
+            private readonly Dictionary<long, (int Round, int Incarnation)> _gawuPreTurnAuditedByMonster = new();
+            private DirectDamageTurnExpectation _ddTurn;
+
+            // Pinata 1040 pass-through tracking (steps 1..4 hit, step 0 safe, frozen against production ComputePassThroughForLanding)
+            private bool _pinataTurnActive;
+            private long _pinataActorId;
+            private int _pinataIncarnation;
+            private int _pinataStartTile = -1;
+            private int _pinataStepsTaken;
+            private bool _pinataSawMovePacket;
+            private readonly HashSet<long> _pinataStep0Players = new();
+            private bool _pinataStep0HitObserved;
+            private PinataTileExpectation _pinataCurrentTileExp;
+            private List<int[]> _pinataPredictedRoutes;
+            private readonly List<int> _pinataObservedSteps = new();
+            private bool _pinataRouteMismatchObserved;
+            private bool _pinataRouteSupportUnknown;
+            private readonly List<string> _pinataPendingMatchSubKeys = new();
+            private int _pinataPendingUnresolvedCount;
+
+            private static string ResolveDirectDamageSkillKey(int heroId)
+            {
+                return heroId switch
+                {
+                    MonsterDiceModel.HeroIdPirateBoss_1004 => "pirate1004",
+                    MonsterDiceModel.HeroIdHalberd_1010 => "halberd1010",
+                    MonsterDiceModel.HeroIdFirecracker_1016 => "firecracker1016",
+                    MonsterDiceModel.HeroIdJellyMage_1022 => "jelly1022",
+                    MonsterDiceModel.HeroIdDreamAzusa_1026 => "azusa1026",
+                    MonsterDiceModel.HeroIdLoudmouth_1031 => "loudmouth1031",
+                    MonsterDiceModel.HeroIdOmen_1038 => "omen1038",
+                    MonsterDiceModel.HeroIdChaos_1039 => "chaos1039",
+                    MonsterDiceModel.HeroIdPinata_1040 => "pinata1040",
+                    MonsterDiceModel.HeroIdGawuKid_1071 => "gawu1071",
+                    MonsterDiceModel.HeroIdToyDino_1072 => "dino1072",
+                    MonsterDiceModel.HeroIdCollectorBear_1073 => "bear1073",
+                    _ => null
+                };
+            }
+
+            private static bool IsGate5DirectDamageHero(int heroId)
+            {
+                return heroId != MonsterDiceModel.HeroIdCrane_1045 &&
+                       ResolveDirectDamageSkillKey(heroId) != null;
+            }
+
+            private static bool IsGate5DirectDamageCauseId(long rawCauseId, int casterHeroId)
+            {
+                if (rawCauseId <= 0 || rawCauseId > int.MaxValue) return false;
+                int cid = (int)rawCauseId;
+                return cid switch
+                {
+                    MonsterDiceModel.SkillIdPirateShot_100401 => true,
+                    MonsterDiceModel.SkillIdHalberdPoison_101001 => true,
+                    MonsterDiceModel.SkillIdFirecracker_101601 => true,
+                    MonsterDiceModel.SkillIdJellyMissile_102201 => true,
+                    MonsterDiceModel.SkillIdDreamDiscard_102601 => true,
+                    MonsterDiceModel.SkillIdLoudmouth_103101 => true,
+                    MonsterDiceModel.SkillIdHomunculusDrain_103701 => true,
+                    MonsterDiceModel.SkillIdPinataPass_104011 => true,
+                    MonsterDiceModel.SkillIdGawuLowDiff_107111 => true,
+                    MonsterDiceModel.SkillIdGawuHighDiff_107113 => true,
+                    MonsterDiceModel.SkillIdToyDino_107201 => true,
+                    MonsterDiceModel.SkillIdCollectorBear_107301 => true,
+                    _ => false
+                };
+            }
+
+            public void OnBossSleepS2C(dynamic msg)
+            {
+                if (msg == null) return;
+                long pid = 0;
+                try { pid = (long)msg.PlayerId; } catch { }
+                if (pid > 0) _boss1004SleepingByMonster[pid] = true;
+            }
+
+            public void OnMapEventS2C(dynamic msg)
+            {
+                if (msg == null) return;
+                int evId = 0;
+                try { evId = (int)msg.EventId; } catch { }
+                if (evId == 32004 || evId == 32009)
+                {
+                    _boss1004GlobalKnown = true;
+                    _boss1004GlobalAwake = true;
+                    _boss1004SleepingByMonster.Clear();
+                }
+            }
+
+            private bool TryGetBoss1004Sleeping(long monsterId, out bool isSleeping)
+            {
+                if (_boss1004SleepingByMonster.TryGetValue(monsterId, out isSleeping)) return true;
+                if (_boss1004GlobalKnown)
+                {
+                    isSleeping = !_boss1004GlobalAwake;
+                    return true;
+                }
+                isSleeping = false;
+                return false;
+            }
+
+            private void OnDirectDamageAuditDecodeFailure(int cmdId)
+            {
+                if (cmdId == 1043 || cmdId == 1055)
+                {
+                    _boss1004GlobalKnown = false;
+                }
+                else if (cmdId == 5056)
+                {
+                    // V13-R1-M21: Mark mid-turn decode corruption WITHOUT masking already-established definite mismatches!
+                    if (_ddTurn != null && !_ddTurn.Finalized && _ddTurn.HeroId != MonsterDiceModel.HeroIdGawuKid_1071)
+                    {
+                        _ddTurn.MidTurnDecodeCorrupt = true;
+                    }
+                }
+            }
+
+            private void OnDirectDamageLayoutChanged()
+            {
+                FinalizeActiveDirectDamageTurn(asUnresolved: true, isNormalTurnBoundary: false);
+                FinalizePinataTurn(asUnresolved: true);
+                _gawuPreTurnAuditedByMonster.Clear();
+            }
+
+            private void OnDirectDamageRoundChanged(int round)
+            {
+                FinalizeActiveDirectDamageTurn(asUnresolved: true, isNormalTurnBoundary: true);
+                FinalizePinataTurn(asUnresolved: false);
+                _gawuPreTurnAuditedByMonster.Clear();
+            }
+
+            private void OnDirectDamageRoomSnapshot(
+                dynamic room,
+                bool isInitial1003,
+                bool layoutChanged,
+                bool sameOngoingTurn,
+                long effectiveActorId,
+                Dictionary<long, UnitSim> monsters,
+                BoardGraph board,
+                Dictionary<long, UnitSim> players,
+                int curLayoutGen,
+                bool replacedSameActorId,
+                bool isBackwardSeek = false)
+            {
+                if (isInitial1003)
+                {
+                    _boss1004SleepingByMonster.Clear();
+                    _gawuPreTurnAuditedByMonster.Clear();
+                    try
+                    {
+                        _boss1004GlobalAwake = (bool)room.PveBossActive;
+                        _boss1004GlobalKnown = true;
+                    }
+                    catch { _boss1004GlobalKnown = false; }
+                }
+                else
+                {
+                    if (!sameOngoingTurn || layoutChanged || replacedSameActorId || isBackwardSeek)
+                    {
+                        bool aborted = layoutChanged || replacedSameActorId || isBackwardSeek;
+                        FinalizeActiveDirectDamageTurn(asUnresolved: true, isNormalTurnBoundary: !aborted);
+                        FinalizePinataTurn(asUnresolved: aborted);
+                    }
+                    // V13-R1-M14: Reconcile authoritative PveBossActive on EVERY 1113 snapshot (not just when unknown!),
+                    // clearing stale per-monster sleeping overrides whenever snapshot reports awake!
+                    try
+                    {
+                        bool snapAwake = (bool)room.PveBossActive;
+                        _boss1004GlobalAwake = snapAwake;
+                        _boss1004GlobalKnown = true;
+                        if (snapAwake) _boss1004SleepingByMonster.Clear();
+                    }
+                    catch { }
+                    if (monsters != null && _boss1004SleepingByMonster.Count > 0)
+                    {
+                        List<long> staleIds = null;
+                        foreach (var kv in _boss1004SleepingByMonster)
+                        {
+                            if (!monsters.TryGetValue(kv.Key, out var m) || m == null || m.Hp <= 0 || m.IsConfirmedAbsent)
+                                (staleIds ??= new List<long>()).Add(kv.Key);
+                        }
+                        if (staleIds != null)
+                        {
+                            for (int i = 0; i < staleIds.Count; i++) _boss1004SleepingByMonster.Remove(staleIds[i]);
+                        }
+                    }
+                    // V13-R1-H11: When a seek/rewind lands directly on a direct-damage monster's turn start (without a
+                    // fresh 1026), reseed a clean turn expectation so the replayed receipts match cleanly!
+                    if (isBackwardSeek && !layoutChanged && effectiveActorId != 0 &&
+                        board != null && players != null && monsters != null &&
+                        monsters.ContainsKey(effectiveActorId))
+                    {
+                        OnDirectDamageActionStart(effectiveActorId, board, players, monsters, curLayoutGen);
+                        if (_ddTurn != null && _ddTurn.ActorId == effectiveActorId)
+                            _ddTurn.OpenedBySeekReseed = true;
+                    }
+                }
+            }
+
+            private void OnDirectDamageMonsterSpawn(UnitSim spawned)
+            {
+                if (spawned == null || spawned.Id <= 0) return;
+                _boss1004SleepingByMonster.Remove(spawned.Id);
+                _gawuPreTurnAuditedByMonster.Remove(spawned.Id);
+                if (_ddTurn != null && _ddTurn.ActorId == spawned.Id)
+                    FinalizeActiveDirectDamageTurn(asUnresolved: true, isNormalTurnBoundary: false);
+                if (_pinataTurnActive && _pinataActorId == spawned.Id)
+                    FinalizePinataTurn(asUnresolved: true);
+            }
+
+            private void OnDirectDamageUnitDied(long unitId)
+            {
+                if (_ddTurn != null && _ddTurn.ActorId == unitId)
+                {
+                    bool finishedSkillWindow = _ddTurn.SawPostSkillPhase;
+                    FinalizeActiveDirectDamageTurn(asUnresolved: !finishedSkillWindow, isNormalTurnBoundary: finishedSkillWindow);
+                }
+                if (_pinataTurnActive && _pinataActorId == unitId)
+                    FinalizePinataTurn(asUnresolved: true);
+            }
+
+            private void OnDirectDamageClosePendingTurn(
+                bool asUnresolved,
+                bool aborted = false,
+                bool isReplayEnd = false,
+                long keepPreTurnGawuActorId = 0)
+            {
+                // V13-R1-H11 + M20:
+                // - Preserve an open pre-1026 Gawu 1071 expectation belonging to this exact actor across its own ActionStart!
+                // - Mid-turn abort (layout/replacement/backward seek): never promote out of Unresolved.
+                // - Replay end (1016/EOF): promote ONLY turns that already passed post-skill phase (SawPostSkillPhase).
+                // - Normal turn/round boundary: promote completed turns cleanly.
+                if (aborted)
+                {
+                    FinalizeActiveDirectDamageTurn(asUnresolved: true, isNormalTurnBoundary: false);
+                    FinalizePinataTurn(asUnresolved: true);
+                }
+                else if (isReplayEnd)
+                {
+                    bool ddPassedSkillWindow = _ddTurn != null && _ddTurn.SawPostSkillPhase;
+                    FinalizeActiveDirectDamageTurn(asUnresolved: !ddPassedSkillWindow, isNormalTurnBoundary: ddPassedSkillWindow);
+                    bool pinataIncompleteAtReplayEnd = _pinataStepsTaken <= 0 ||
+                        (!_pinataRouteSupportUnknown && !PinataObservedMatchesCompletePredictedRoute());
+                    FinalizePinataTurn(asUnresolved: pinataIncompleteAtReplayEnd);
+                }
+                else
+                {
+                    bool preserveSameGawu =
+                        keepPreTurnGawuActorId > 0 &&
+                        _ddTurn != null && !_ddTurn.Finalized &&
+                        _ddTurn.ActorId == keepPreTurnGawuActorId &&
+                        _ddTurn.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 &&
+                        _gawuPreTurnAuditedByMonster.TryGetValue(keepPreTurnGawuActorId, out var preG) &&
+                        preG.Round == _curRound && preG.Incarnation == _ddTurn.Incarnation;
+                    bool discardIdleSeekReseed =
+                        keepPreTurnGawuActorId > 0 &&
+                        _ddTurn != null && !_ddTurn.Finalized &&
+                        _ddTurn.OpenedBySeekReseed &&
+                        _ddTurn.ActorId == keepPreTurnGawuActorId &&
+                        !_ddTurn.Cast5056Observed && !_ddTurn.AnyPlayerDamageObserved && !_ddTurn.SawPostSkillPhase;
+                    if (discardIdleSeekReseed)
+                        _ddTurn = null;
+                    else if (!preserveSameGawu)
+                        FinalizeActiveDirectDamageTurn(asUnresolved: asUnresolved, isNormalTurnBoundary: true);
+                    FinalizePinataTurn(asUnresolved: false);
+                }
+            }
+
+            private void OnDirectDamageDiceOnlyTurnStart(
+                long actorId,
+                BoardGraph board,
+                Dictionary<long, UnitSim> players,
+                Dictionary<long, UnitSim> monsters,
+                int curLayoutGen)
+            {
+                FinalizeActiveDirectDamageTurn(asUnresolved: true, isNormalTurnBoundary: true);
+                FinalizePinataTurn(asUnresolved: false);
+                if (actorId != 0 && monsters != null && monsters.TryGetValue(actorId, out var m) &&
+                    m.HeroId == MonsterDiceModel.HeroIdPinata_1040 &&
+                    m.Hp > 0 && !m.IsConfirmedAbsent && m.LayoutGeneration == curLayoutGen && board != null && board.Contains(m.NodeId))
+                {
+                    BeginPinataTurn(m, board, players, curLayoutGen);
+                }
+            }
+
+            private void OnDirectDamageActionStart(
+                long actorId,
+                BoardGraph board,
+                Dictionary<long, UnitSim> players,
+                Dictionary<long, UnitSim> monsters,
+                int curLayoutGen)
+            {
+                // V13-R1-M20: If pre-1026 Gawu passive already opened _ddTurn for this exact actor & round,
+                // keep _ddTurn open through the turn so multi-frame damage/buff-consume & duplicate checks apply!
+                if (_ddTurn != null && !_ddTurn.Finalized && _ddTurn.ActorId == actorId &&
+                    _ddTurn.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 &&
+                    _gawuPreTurnAuditedByMonster.TryGetValue(actorId, out var preG) &&
+                    preG.Round == _curRound && preG.Incarnation == _ddTurn.Incarnation)
+                {
+                    FinalizePinataTurn(asUnresolved: false);
+                    return;
+                }
+                FinalizeActiveDirectDamageTurn(asUnresolved: true, isNormalTurnBoundary: true);
+                FinalizePinataTurn(asUnresolved: false);
+                if (actorId == 0 || board == null || players == null || monsters == null) return;
+                if (!monsters.TryGetValue(actorId, out var m)) return;
+                if (m.Hp <= 0 || m.IsConfirmedAbsent || m.LayoutGeneration != curLayoutGen || !board.Contains(m.NodeId)) return;
+                if (!IsGate5DirectDamageHero(m.HeroId)) return;
+
+                if (m.HeroId == MonsterDiceModel.HeroIdPinata_1040)
+                {
+                    BeginPinataTurn(m, board, players, curLayoutGen);
+                    return;
+                }
+
+                if (m.HeroId == MonsterDiceModel.HeroIdGawuKid_1071)
+                {
+                    if (_gawuPreTurnAuditedByMonster.TryGetValue(m.Id, out var prevAud) &&
+                        prevAud.Round == _curRound && prevAud.Incarnation == m.Incarnation)
+                    {
+                        return;
+                    }
+                }
+
+                _ddTurn = BuildFrozenDirectDamageExpectation(m, board, players, curLayoutGen);
+            }
+
+            private static bool IsDirectDamageSkillTargetable(UnitSim p, BoardGraph board, int curLayoutGen)
+            {
+                if (p == null || p.Hp <= 0 || p.IsConfirmedAbsent) return false;
+                if (p.LayoutGeneration != curLayoutGen) return false;
+                if (board != null && !board.Contains(p.NodeId)) return false;
+                // Empirically verified: 1270202 stealth blocks combat targeting only; monsters still hit stealthed players with skills.
+                // Only NotSelect (true untargetable / off-board) suppresses skill targeting.
+                if (p.NotSelect) return false;
+                return true;
+            }
+
+            private ExpectedDdVictim CreateExpectedDdVictim(
+                UnitSim victim,
+                int baseDamage,
+                int dist,
+                string matchSubKey,
+                Dictionary<long, UnitSim> players,
+                BoardGraph board,
+                int curLayoutGen)
+            {
+                var bsum = victim.BuffMap.BuildSummary();
+                bool hasShield = victim.BuffIds.Contains(MonsterDiceModel.BuffIdSkillDamageInvuln_107) || bsum.HasSkillDamageInvuln;
+                bool hasMapMinusTwo = bsum.HasMapDamageMinusTwoBuff;
+                bool hasWhet = bsum.HasWhetstoneLowHpBuff;
+                bool hasWhetAct = bsum.HasWhetstoneActiveBuff;
+                bool hasNancyFw = bsum.HasNancyFirewallBuff;
+                bool hasNancyPas = bsum.HasNancyPvePassiveBuff;
+                bool hasVuln = bsum.HasSkillDamageVuln;
+                bool hasTrueCulprit = victim.BuffIds.Contains(MonsterDiceModel.BuffIdTrueCulpritVulnPlusTwo_1067) || bsum.IsTrueCulprit;
+                ComputeExtraSkillDamageModifiers(victim, victim.NodeId, players, board, curLayoutGen, out int extraFlatRed, out int vulnStacks);
+                MonsterDiceModel.GetFeasibleSkillDamageBounds(
+                    baseDamage: baseDamage,
+                    hasCompleteBuffInventory: victim.BuffMap.HasCompleteInventory,
+                    hasActiveShield1071101: hasShield,
+                    hasMapMinusTwo8000001: hasMapMinusTwo,
+                    hasUnconditionalMinusOne: false,
+                    hasWhetstone50082: hasWhet,
+                    hasWhetstoneActive5008202: hasWhetAct,
+                    preHpMin: victim.Hp,
+                    preHpMax: victim.Hp,
+                    maxHp: victim.MaxHp,
+                    hasNancyFirewall1201202: hasNancyFw,
+                    hasNancyPassive1201301: hasNancyPas,
+                    distanceSteps: dist >= 0 && dist < int.MaxValue ? dist : -1,
+                    hasVulnPlusOne2000801: hasVuln,
+                    hasTrueCulpritPlusTwo10671302: hasTrueCulprit,
+                    allowUnobservedTrueCulprit: _mapId == 82016 && !victim.BuffMap.HasCompleteInventory,
+                    allowUnobservedMapMinusTwo: _mapId == 82017 && !victim.BuffMap.HasCompleteInventory,
+                    extraFlatReduction: extraFlatRed,
+                    vulnPlusOneStacks: vulnStacks,
+                    out int minDmg,
+                    out int maxDmg);
+
+                return new ExpectedDdVictim
+                {
+                    VictimId = victim.Id,
+                    MinDmg = minDmg,
+                    MaxDmg = maxDmg,
+                    PreHp = victim.Hp,
+                    PreMaxHp = victim.MaxHp,
+                    Dist = dist,
+                    MustHit = true,
+                    HasShield1071101 = hasShield,
+                    MatchSubKey = matchSubKey
+                };
+            }
+
+            private static CraneDamageAuditOutcome EvaluateDirectDamageHpReceipt(
+                dynamic hpObj,
+                UnitSim victim,
+                ExpectedDdVictim exp,
+                out string detail,
+                out bool victimDied)
+            {
+                detail = null;
+                victimDied = false;
+                if (hpObj == null || victim == null || exp == null)
+                {
+                    detail = "null hp/victim/expectation";
+                    return CraneDamageAuditOutcome.Unresolved;
+                }
+
+                // V13-R1-H12: Share the exact same schema-aware HP & zero-damage/shielded validator as Gate 4!
+                if (!TryParseAndValidateSkillHpHeader(
+                    (object)hpObj, victim,
+                    out int preHp, out _, out int nextHp, out int changeHp, out int realChangeHp,
+                    out bool hasRealFields, out int effectiveLoss, out _, out victimDied,
+                    out var earlyOutcome, out detail))
+                {
+                    return earlyOutcome;
+                }
+
+                return ValidateSkillHpReceiptAgainstBounds(
+                    exp.HasShield1071101, exp.MinDmg, exp.MaxDmg,
+                    preHp, nextHp, effectiveLoss, changeHp, realChangeHp, hasRealFields, out detail);
+            }
+
+            private DirectDamageTurnExpectation BuildFrozenDirectDamageExpectation(
+                UnitSim m,
+                BoardGraph board,
+                Dictionary<long, UnitSim> players,
+                int curLayoutGen)
+            {
+                string skillKey = ResolveDirectDamageSkillKey(m.HeroId);
+                int round = _curRound > 0 ? _curRound : 1;
+                int expectedSkillId = m.HeroId == MonsterDiceModel.HeroIdGawuKid_1071
+                    ? (m.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdGawuHighDiffPassive_10711301)
+                        ? MonsterDiceModel.SkillIdGawuHighDiff_107113
+                        : MonsterDiceModel.SkillIdGawuLowDiff_107111)
+                    : MonsterDiceModel.GetModeledActiveSkillId(m.HeroId);
+
+                var exp = new DirectDamageTurnExpectation
+                {
+                    ActorId = m.Id,
+                    Incarnation = m.Incarnation,
+                    HeroId = m.HeroId,
+                    SkillId = expectedSkillId,
+                    SkillKey = skillKey
+                };
+
+                if (_skillStreamCorrupt && m.HeroId != MonsterDiceModel.HeroIdGawuKid_1071)
+                {
+                    exp.AmbiguousPreState = true;
+                    return exp;
+                }
+
+                // 1. Check cast eligibility (sleep, difficulty gate, Azusa disable, cooldown)
+                if (m.HeroId == MonsterDiceModel.HeroIdPirateBoss_1004)
+                {
+                    if (!TryGetBoss1004Sleeping(m.Id, out bool isSleeping))
+                    {
+                        exp.AmbiguousPreState = true;
+                        return exp;
+                    }
+                    if (isSleeping)
+                    {
+                        exp.ExpectedCast = false;
+                        exp.ExpectsZeroPlayerDamage = true;
+                        exp.NegativeSubKey = "negSleepOrCd";
+                        return exp;
+                    }
+                    if (!_cdTracker.TryGetRemaining(m.Id, round, out int cdRem))
+                    {
+                        exp.AmbiguousPreState = true;
+                        return exp;
+                    }
+                    if (cdRem > 0)
+                    {
+                        exp.ExpectedCast = false;
+                        exp.ExpectsZeroPlayerDamage = true;
+                        exp.NegativeSubKey = "negSleepOrCd";
+                        return exp;
+                    }
+                    exp.ExpectedCast = true;
+                }
+                else if (m.HeroId == MonsterDiceModel.HeroIdOmen_1038)
+                {
+                    if (_difficulty < 0)
+                    {
+                        exp.AmbiguousPreState = true;
+                        return exp;
+                    }
+                    if (_difficulty < MonsterDiceModel.OmenDrainMinDifficulty)
+                    {
+                        exp.ExpectedCast = false;
+                        exp.ExpectsZeroPlayerDamage = true;
+                        exp.NegativeSubKey = "negDiff0NoCast";
+                        return exp;
+                    }
+                    if (!_cdTracker.TryGetRemaining(m.Id, round, out int cdRem))
+                    {
+                        exp.AmbiguousPreState = true;
+                        return exp;
+                    }
+                    if (cdRem > 0)
+                    {
+                        exp.ExpectedCast = false;
+                        exp.ExpectsZeroPlayerDamage = true;
+                        exp.NegativeSubKey = "negCd";
+                        return exp;
+                    }
+                    exp.ExpectedCast = true;
+                }
+                else if (m.HeroId == MonsterDiceModel.HeroIdDreamAzusa_1026)
+                {
+                    if (m.AzusaNextTurnDisabled)
+                    {
+                        exp.ExpectedCast = false;
+                        exp.ExpectsZeroPlayerDamage = true;
+                        exp.NegativeSubKey = "negHighHandOrDisabled";
+                        return exp;
+                    }
+                    if (!_cdTracker.TryGetRemaining(m.Id, round, out int cdRem))
+                    {
+                        exp.AmbiguousPreState = true;
+                        return exp;
+                    }
+                    if (cdRem > 0)
+                    {
+                        exp.ExpectedCast = false;
+                        exp.ExpectsZeroPlayerDamage = true;
+                        exp.NegativeSubKey = "negCd";
+                        return exp;
+                    }
+                    exp.ExpectedCast = true;
+                }
+                else if (m.HeroId != MonsterDiceModel.HeroIdGawuKid_1071)
+                {
+                    if (!_cdTracker.TryGetRemaining(m.Id, round, out int cdRem))
+                    {
+                        exp.AmbiguousPreState = true;
+                        return exp;
+                    }
+                    if (cdRem > 0)
+                    {
+                        exp.ExpectedCast = false;
+                        exp.ExpectsZeroPlayerDamage = true;
+                        exp.NegativeSubKey = "negCd";
+                        return exp;
+                    }
+                    exp.ExpectedCast = true;
+                }
+                else
+                {
+                    exp.ExpectedCast = true;
+                }
+
+                // 2. Collect targetable players and directed distances from monster
+                var eligible = new List<(UnitSim Player, int Dist)>(4);
+                foreach (var p in players.Values)
+                {
+                    if (!IsDirectDamageSkillTargetable(p, board, curLayoutGen)) continue;
+                    int d = board.ComputeShortestPathsTo(p.NodeId).GetDistance(m.NodeId);
+                    eligible.Add((p, d));
+                }
+
+                // 3. Apply hero-specific range / target selection rule
+                switch (m.HeroId)
+                {
+                    case MonsterDiceModel.HeroIdPirateBoss_1004:
+                    case MonsterDiceModel.HeroIdHalberd_1010:
+                    case MonsterDiceModel.HeroIdFirecracker_1016:
+                    case MonsterDiceModel.HeroIdJellyMage_1022:
+                    {
+                        int baseDmg = m.HeroId switch
+                        {
+                            MonsterDiceModel.HeroIdPirateBoss_1004 => MonsterDiceModel.PirateShotDamage,
+                            MonsterDiceModel.HeroIdHalberd_1010 => MonsterDiceModel.HalberdDamage,
+                            MonsterDiceModel.HeroIdJellyMage_1022 => MonsterDiceModel.JellyMissileDamage,
+                            _ => m.HasLiveAttack ? m.LiveAttack : -1
+                        };
+                        if (baseDmg < 0)
+                        {
+                            exp.AmbiguousPreState = true;
+                            return exp;
+                        }
+                        UnitSim best = null;
+                        int bestDist = -1;
+                        for (int i = 0; i < eligible.Count; i++)
+                        {
+                            var (p, d) = eligible[i];
+                            bool inR = m.HeroId switch
+                            {
+                                MonsterDiceModel.HeroIdPirateBoss_1004 => true,
+                                MonsterDiceModel.HeroIdHalberd_1010 => d >= 0 && d <= MonsterDiceModel.HalberdRange,
+                                MonsterDiceModel.HeroIdFirecracker_1016 => d >= 0 && d <= MonsterDiceModel.FirecrackerRange,
+                                MonsterDiceModel.HeroIdJellyMage_1022 => d > MonsterDiceModel.JellyMissileMinExclusiveRange && d < int.MaxValue,
+                                _ => false
+                            };
+                            if (!inR) continue;
+                            if (best == null || p.Hp > best.Hp || (p.Hp == best.Hp && p.Slot < best.Slot))
+                            {
+                                best = p;
+                                bestDist = d;
+                            }
+                        }
+                        if (best == null)
+                        {
+                            exp.ExpectsZeroPlayerDamage = true;
+                            exp.NegativeSubKey = m.HeroId == MonsterDiceModel.HeroIdJellyMage_1022 ? "negInRange5Safe" : "negOutOfRange";
+                        }
+                        else
+                        {
+                            exp.ExpectedVictims[best.Id] = CreateExpectedDdVictim(best, baseDmg, bestDist, "hitMatch", players, board, curLayoutGen);
+                        }
+                        break;
+                    }
+
+                    case MonsterDiceModel.HeroIdCollectorBear_1073:
+                    {
+                        UnitSim best = null;
+                        int bestDist = int.MaxValue;
+                        for (int i = 0; i < eligible.Count; i++)
+                        {
+                            var (p, d) = eligible[i];
+                            if (d < 0 || d > MonsterDiceModel.CollectorBearRange) continue;
+                            if (best == null || d < bestDist || (d == bestDist && p.Slot < best.Slot))
+                            {
+                                best = p;
+                                bestDist = d;
+                            }
+                        }
+                        if (best == null)
+                        {
+                            exp.ExpectsZeroPlayerDamage = true;
+                            exp.NegativeSubKey = "negOutOfRange";
+                        }
+                        else
+                        {
+                            var vBear = CreateExpectedDdVictim(best, MonsterDiceModel.CollectorBearDamage, bestDist, "hitMatch", players, board, curLayoutGen);
+                            // V13-R1-M20: Verify Bear 1073 grants 10711103 attention mark when victim does not already hold it!
+                            vBear.ExpectsAttentionGrant = !best.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdGawuAttention_10711103);
+                            exp.ExpectedVictims[best.Id] = vBear;
+                        }
+                        break;
+                    }
+
+                    case MonsterDiceModel.HeroIdDreamAzusa_1026:
+                    {
+                        bool anyInRange = false;
+                        for (int i = 0; i < eligible.Count; i++)
+                        {
+                            var (p, d) = eligible[i];
+                            if (d < 0 || d > MonsterDiceModel.DreamDiscardRange) continue;
+                            anyInRange = true;
+                            if (!p.HasHandCardCount)
+                            {
+                                // V13-R1-M21: Track ambiguous-hand players with their exact damage bounds if hit,
+                                // so an impossible damage value (e.g. 8 dmg on empty-buff Azusa) STILL mismatches!
+                                exp.AmbiguousVictims[p.Id] = CreateExpectedDdVictim(p, MonsterDiceModel.DreamDiscardDamage, d, "hitMatch", players, board, curLayoutGen);
+                                continue;
+                            }
+                            if (p.HandCardCount < MonsterDiceModel.DreamDiscardCardThreshold)
+                            {
+                                exp.ExpectedVictims[p.Id] = CreateExpectedDdVictim(p, MonsterDiceModel.DreamDiscardDamage, d, "hitMatch", players, board, curLayoutGen);
+                            }
+                        }
+                        if (exp.ExpectedVictims.Count == 0 && exp.AmbiguousVictims.Count == 0)
+                        {
+                            exp.ExpectsZeroPlayerDamage = true;
+                            exp.NegativeSubKey = anyInRange ? "negHighHandOrDisabled" : "negOutOfRange";
+                        }
+                        break;
+                    }
+
+                    case MonsterDiceModel.HeroIdLoudmouth_1031:
+                    case MonsterDiceModel.HeroIdToyDino_1072:
+                    {
+                        int maxR = m.HeroId == MonsterDiceModel.HeroIdLoudmouth_1031 ? MonsterDiceModel.LoudmouthRange : MonsterDiceModel.ToyDinoRange;
+                        int baseD = m.HeroId == MonsterDiceModel.HeroIdLoudmouth_1031 ? MonsterDiceModel.LoudmouthDamage : MonsterDiceModel.ToyDinoDamage;
+                        for (int i = 0; i < eligible.Count; i++)
+                        {
+                            var (p, d) = eligible[i];
+                            if (d < 0 || d > maxR) continue;
+                            exp.ExpectedVictims[p.Id] = CreateExpectedDdVictim(p, baseD, d, "hitMatch", players, board, curLayoutGen);
+                        }
+                        if (exp.ExpectedVictims.Count == 0)
+                        {
+                            exp.ExpectsZeroPlayerDamage = true;
+                            exp.NegativeSubKey = "negOutOfRange";
+                        }
+                        break;
+                    }
+
+                    case MonsterDiceModel.HeroIdOmen_1038:
+                    case MonsterDiceModel.HeroIdChaos_1039:
+                    {
+                        for (int i = 0; i < eligible.Count; i++)
+                        {
+                            var (p, d) = eligible[i];
+                            // Empirically verified on 160 map-82014 replays (1,789/1,789 = 100%): Remold state is Hero.ModityNum > 0!
+                            if (p.ModityNum > 0)
+                            {
+                                exp.ExpectedVictims[p.Id] = CreateExpectedDdVictim(p, MonsterDiceModel.HomunculusDrainDamage, d, "hitMatch", players, board, curLayoutGen);
+                            }
+                        }
+                        if (exp.ExpectedVictims.Count == 0)
+                        {
+                            exp.ExpectsZeroPlayerDamage = true;
+                            exp.NegativeSubKey = "negNoRemoldTarget";
+                        }
+                        break;
+                    }
+
+                    case MonsterDiceModel.HeroIdGawuKid_1071:
+                    {
+                        bool has1301 = m.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdGawuHighDiffPassive_10711301);
+                        if (!has1301 && !m.BuffMap.HasCompleteInventory && _difficulty >= MonsterDiceModel.GawuHighDiffMinDifficulty)
+                        {
+                            exp.AmbiguousPreState = true;
+                            return exp;
+                        }
+                        // V13-R1-M23: When Gawu has 10711301 but MaxHp <= 0 (or Hp <= 0), HP fraction is UNKNOWN:
+                        // do NOT assume high-HP (!uncondLowHp) and award negHighHpUnmarked!
+                        bool hasValidHpFraction = m.Hp > 0 && m.MaxHp > 0;
+                        bool uncondLowHpUnknown = has1301 && !hasValidHpFraction;
+                        bool uncondLowHp = has1301 && hasValidHpFraction && MonsterDiceModel.IsGawuLowHpUnconditionalActive(m.Hp, m.MaxHp);
+                        bool anyInRangeUnmarked = false;
+                        for (int i = 0; i < eligible.Count; i++)
+                        {
+                            var (p, d) = eligible[i];
+                            if (d < 0 || d > MonsterDiceModel.GawuRange) continue;
+                            bool hasAttn = p.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdGawuAttention_10711103);
+                            if (uncondLowHp)
+                            {
+                                string sub = hasAttn ? "hitMarked" : "hitUncondLowHp";
+                                var vGawu = CreateExpectedDdVictim(p, MonsterDiceModel.GawuDamage, d, sub, players, board, curLayoutGen);
+                                vGawu.ExpectsAttentionConsume = hasAttn;
+                                exp.ExpectedVictims[p.Id] = vGawu;
+                            }
+                            else if (hasAttn)
+                            {
+                                var vGawu = CreateExpectedDdVictim(p, MonsterDiceModel.GawuDamage, d, "hitMarked", players, board, curLayoutGen);
+                                vGawu.ExpectsAttentionConsume = true;
+                                exp.ExpectedVictims[p.Id] = vGawu;
+                            }
+                            else if (uncondLowHpUnknown || !p.BuffMap.HasCompleteInventory)
+                            {
+                                // V13-R1-M21 + M23: Keep unmarked unknown-fraction / incomplete-buff players ambiguous
+                                // with their exact damage bounds if hit so impossible damage STILL mismatches!
+                                exp.AmbiguousVictims[p.Id] = CreateExpectedDdVictim(p, MonsterDiceModel.GawuDamage, d, "hitUncondLowHp", players, board, curLayoutGen);
+                            }
+                            else
+                            {
+                                anyInRangeUnmarked = true;
+                            }
+                        }
+                        if (exp.ExpectedVictims.Count == 0 && exp.AmbiguousVictims.Count == 0)
+                        {
+                            exp.ExpectsZeroPlayerDamage = true;
+                            // V13-R1-M23: Award negHighHpUnmarked ONLY when Gawu has 10711301, positive valid HP/MaxHp,
+                            // genuinely high-HP (!uncondLowHp), AND at least one eligible living unmarked player is in range!
+                            exp.NegativeSubKey = (has1301 && hasValidHpFraction && !uncondLowHp && anyInRangeUnmarked)
+                                ? "negHighHpUnmarked"
+                                : "negUnmarkedOrRange";
+                        }
+                        break;
+                    }
+                }
+
+                return exp;
+            }
+
+            private static bool IsMatchingDirectDamageCause(long rawCauseId, DirectDamageTurnExpectation exp)
+            {
+                if (exp == null || rawCauseId <= 0 || rawCauseId > int.MaxValue) return false;
+                int cid = (int)rawCauseId;
+                // V13-R1-M20: Require exact frozen skill ID (107113 vs 107111 — NEVER cross-credit Gawu variants!).
+                if (exp.HeroId == MonsterDiceModel.HeroIdGawuKid_1071)
+                    return cid == exp.SkillId;
+                return exp.HeroId switch
+                {
+                    MonsterDiceModel.HeroIdPirateBoss_1004 => cid == MonsterDiceModel.SkillIdPirateShot_100401,
+                    MonsterDiceModel.HeroIdHalberd_1010 => cid == MonsterDiceModel.SkillIdHalberdPoison_101001,
+                    MonsterDiceModel.HeroIdFirecracker_1016 => cid == MonsterDiceModel.SkillIdFirecracker_101601,
+                    MonsterDiceModel.HeroIdJellyMage_1022 => cid == MonsterDiceModel.SkillIdJellyMissile_102201,
+                    MonsterDiceModel.HeroIdDreamAzusa_1026 => cid == MonsterDiceModel.SkillIdDreamDiscard_102601,
+                    MonsterDiceModel.HeroIdLoudmouth_1031 => cid == MonsterDiceModel.SkillIdLoudmouth_103101,
+                    MonsterDiceModel.HeroIdOmen_1038 => cid == MonsterDiceModel.SkillIdHomunculusDrain_103701,
+                    MonsterDiceModel.HeroIdChaos_1039 => cid == MonsterDiceModel.SkillIdHomunculusDrain_103701,
+                    MonsterDiceModel.HeroIdToyDino_1072 => cid == MonsterDiceModel.SkillIdToyDino_107201,
+                    MonsterDiceModel.HeroIdCollectorBear_1073 => cid == MonsterDiceModel.SkillIdCollectorBear_107301,
+                    _ => false
+                };
+            }
+
+            private static void ObserveDirectDamageBuffOps(
+                dynamic attr,
+                long rawCauseId,
+                long casterId,
+                DirectDamageTurnExpectation exp,
+                Dictionary<long, UnitSim> players)
+            {
+                if (attr?.EffectDatas == null || exp == null || exp.ExpectedVictims.Count == 0) return;
+                if (exp.HeroId != MonsterDiceModel.HeroIdCollectorBear_1073 && exp.HeroId != MonsterDiceModel.HeroIdGawuKid_1071)
+                    return;
+
+                // V13-R1-M20: Step a per-player shadow LiveBuffMap through the EXACT ordered ExtractBuffEntriesFromEffect
+                // + ApplyOperation sequence as ApplyAttr so intra-packet mutations (e.g. Op=2(601) followed by Op=3(601)
+                // in a single 1040) match split-packet semantics 100%!
+                Dictionary<long, LiveBuffMap> shadowByPlayer = null;
+                var rawSources = new List<long>(4);
+
+                foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
+                {
+                    if (eff == null || eff.Buff == null) continue;
+                    long pid = 0;
+                    try { pid = (long)eff.PlayerId; } catch { }
+                    try { long nested = (long)eff.Buff.PlayerId; if (nested > 0) pid = nested; } catch { }
+                    if (pid <= 0 || !exp.ExpectedVictims.TryGetValue(pid, out var vExp)) continue;
+
+                    int op = 0;
+                    try { op = Convert.ToInt32(eff.Buff.Op); } catch { continue; }
+                    UnitSim victimUnit = null;
+                    bool hasVictimUnit = players != null && players.TryGetValue(pid, out victimUnit) && victimUnit != null;
+                    LiveBuffMap shadow = null;
+                    if (hasVictimUnit)
+                    {
+                        shadowByPlayer ??= new Dictionary<long, LiveBuffMap>(exp.ExpectedVictims.Count);
+                        if (!shadowByPlayer.TryGetValue(pid, out shadow))
+                        {
+                            shadow = victimUnit.BuffMap.Clone();
+                            shadowByPlayer[pid] = shadow;
+                        }
+                    }
+
+                    rawSources.Clear();
+                    List<LiveBuffEntry> entries;
+                    try { entries = ExtractBuffEntriesFromEffect(eff.Buff, op, rawSources); }
+                    catch { entries = new List<LiveBuffEntry>(); }
+
+                    int attnCountBefore = shadow != null ? shadow.CountBuffInstances(MonsterDiceModel.BuffIdGawuAttention_10711103) : 0;
+
+                    if (exp.HeroId == MonsterDiceModel.HeroIdCollectorBear_1073)
+                    {
+                        // V13-R1-M20: Require Bear attribution (casterId == Bear, rawCause == 107301, or Buff.Source.Id == 107301)
+                        // with NO conflicting foreign caster, outer cause, OR Buff.Source.Id, and for Op=3 require
+                        // the target key to currently exist in the player's sequential shadow LiveBuffMap!
+                        bool noForeignCaster = casterId <= 0 || casterId == exp.ActorId;
+                        bool noForeignCause = rawCauseId <= 0 || rawCauseId == MonsterDiceModel.SkillIdCollectorBear_107301;
+                        if ((op == 0 || op == 1 || op == 3) && noForeignCaster && noForeignCause)
+                        {
+                            for (int i = 0; i < entries.Count; i++)
+                            {
+                                var e = entries[i];
+                                if (e.BuffId != MonsterDiceModel.BuffIdGawuAttention_10711103) continue;
+                                bool changeEffective = op != 3 || (shadow != null && e.HasExplicitKey && shadow.ContainsExplicitKey(e.UniqueId));
+                                if (!changeEffective) continue;
+                                long attnSourceSkillId = i < rawSources.Count ? rawSources[i] : 0L;
+                                bool noForeignBuffSource = attnSourceSkillId <= 0 || attnSourceSkillId == MonsterDiceModel.SkillIdCollectorBear_107301;
+                                bool hasBearAttribution =
+                                    casterId == exp.ActorId ||
+                                    rawCauseId == MonsterDiceModel.SkillIdCollectorBear_107301 ||
+                                    attnSourceSkillId == MonsterDiceModel.SkillIdCollectorBear_107301;
+                                if (noForeignBuffSource && hasBearAttribution)
+                                {
+                                    vExp.ObservedAttentionGrant = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (shadow != null)
+                    {
+                        int causeForApply = (rawCauseId >= int.MinValue && rawCauseId <= int.MaxValue) ? (int)rawCauseId : 0;
+                        shadow.ApplyOperation(op, entries, causeForApply);
+                    }
+
+                    if (exp.HeroId == MonsterDiceModel.HeroIdGawuKid_1071)
+                    {
+                        bool noForeignCaster = casterId <= 0 || casterId == exp.ActorId;
+                        bool noForeignCause = rawCauseId <= 0 || rawCauseId == exp.SkillId;
+                        int attnCountAfter = shadow != null ? shadow.CountBuffInstances(MonsterDiceModel.BuffIdGawuAttention_10711103) : attnCountBefore;
+                        if (noForeignCaster && noForeignCause && (op == 2 || op == 0) && attnCountAfter < attnCountBefore)
+                            vExp.ObservedAttentionConsume = true;
+                    }
+                }
+            }
+
+            private void OnDirectDamageUseEffectCardS2C(
+                long casterId,
+                int skillId,
+                int skillHeroId,
+                Dictionary<long, UnitSim> monsters)
+            {
+                if (_ddTurn != null && !_ddTurn.Finalized && _ddTurn.ActorId == casterId)
+                {
+                    _ddTurn.Cast5056Observed = true;
+                    if (_ddTurn.ExpectedCast == false && !_ddTurn.AmbiguousPreState)
+                    {
+                        _ddTurn.UnexpectedVictimObserved = true;
+                        _ddTurn.UnexpectedDetail = $"unexpected 5056 cast ({skillId}) when expected no-cast ({_ddTurn.NegativeSubKey})";
+                    }
+                }
+                else if (skillHeroId == MonsterDiceModel.HeroIdOmen_1038 && _difficulty == 0 &&
+                         monsters != null && monsters.TryGetValue(casterId, out var om) && om.HeroId == MonsterDiceModel.HeroIdOmen_1038)
+                {
+                    _summary.DirectDamageAudit.Skills["omen1038"].RecordMismatch(
+                        $"{_replayId} map={_mapId} diff=0 R{_curRound} h=1038 unexpected 5056 cast ({skillId}) on Difficulty 0");
+                }
+            }
+
+            private void ApplyDirectDamageAttrToExpectation(
+                dynamic attr,
+                long rawCauseId,
+                long casterId,
+                DirectDamageTurnExpectation exp,
+                Dictionary<long, UnitSim> players)
+            {
+                if (attr?.EffectDatas == null || exp == null || players == null) return;
+                ObserveDirectDamageBuffOps(attr, rawCauseId, casterId, exp, players);
+                foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
+                {
+                    if (eff == null || eff.Hp == null) continue;
+                    long pid = 0;
+                    try { pid = (long)eff.PlayerId; } catch { }
+                    try { long nested = (long)eff.Hp.PlayerId; if (nested > 0) pid = nested; } catch { }
+                    if (pid <= 0 || !players.TryGetValue(pid, out var victim)) continue;
+
+                    int dmgType = 0;
+                    try { dmgType = Convert.ToInt32(eff.Hp.DamageType); } catch { }
+                    if (dmgType == 7) continue;
+
+                    exp.AnyPlayerDamageObserved = true;
+                    if (exp.ExpectedVictims.TryGetValue(pid, out var vExp))
+                    {
+                        vExp.ReceiptCount++;
+                        var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vExp, out string detail, out bool victimDied);
+                        if (victimDied) vExp.VictimDiedFromHit = true;
+                        if (outcome == CraneDamageAuditOutcome.Match) vExp.Matched = true;
+                        else if (outcome == CraneDamageAuditOutcome.Mismatch) { vExp.Mismatched = true; vExp.Detail = detail; }
+                        else { vExp.Unresolved = true; vExp.Detail = detail; }
+                    }
+                    else if (exp.AmbiguousVictims.TryGetValue(pid, out var vAmb))
+                    {
+                        // V13-R1-M21: Even when hit vs miss is unknown (e.g. unknown hand), an observed damage
+                        // receipt MUST still obey the exact feasible damage bounds if hit (never permitting e.g. 8 dmg)!
+                        vAmb.ReceiptCount++;
+                        var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vAmb, out string detail, out bool victimDied);
+                        if (victimDied) vAmb.VictimDiedFromHit = true;
+                        if (outcome == CraneDamageAuditOutcome.Mismatch) { vAmb.Mismatched = true; vAmb.Detail = detail; }
+                    }
+                    else
+                    {
+                        exp.UnexpectedVictimObserved = true;
+                        exp.UnexpectedDetail = $"unexpected victim={pid}(h={victim.HeroId},hp={victim.Hp},node={victim.NodeId}) for h={exp.HeroId} cause={rawCauseId}";
+                    }
+                }
+            }
+
+            private void OnDirectDamageAttrEffectsBeforeApply(
+                dynamic attr,
+                long rawCauseId,
+                long casterId,
+                BoardGraph board,
+                Dictionary<long, UnitSim> players,
+                Dictionary<long, UnitSim> monsters,
+                int curLayoutGen)
+            {
+                if (attr?.EffectDatas == null) return;
+
+                if (rawCauseId == MonsterDiceModel.SkillIdPinataPass_104011 ||
+                    (_pinataTurnActive && casterId == _pinataActorId))
+                {
+                    ProcessPinataAttrBeforeApply(attr, rawCauseId, casterId, -1, players);
+                }
+
+                // V13-R1-M20: Pre-1026 turn-start passive 107111/107113 on 1071 (GawuKid):
+                // check duplicate-audit guard BEFORE building expectation, enforce exact frozen skill ID,
+                // and keep _ddTurn open through Gawu's turn so follow-up buff deletion & duplicate hits are verified!
+                if ((rawCauseId == MonsterDiceModel.SkillIdGawuLowDiff_107111 ||
+                     rawCauseId == MonsterDiceModel.SkillIdGawuHighDiff_107113) &&
+                    casterId > 0 && monsters != null && monsters.TryGetValue(casterId, out var gawuM) &&
+                    gawuM.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 &&
+                    (_ddTurn == null || _ddTurn.Finalized || _ddTurn.ActorId != casterId))
+                {
+                    if (_gawuPreTurnAuditedByMonster.TryGetValue(gawuM.Id, out var prevGawu) &&
+                        prevGawu.Round == _curRound && prevGawu.Incarnation == gawuM.Incarnation)
+                    {
+                        _summary.DirectDamageAudit.Skills["gawu1071"].RecordMismatch(
+                            $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1071 duplicate pre-turn passive cause={rawCauseId}");
+                        return;
+                    }
+                    if (gawuM.Hp > 0 && !gawuM.IsConfirmedAbsent && gawuM.LayoutGeneration == curLayoutGen &&
+                        board != null && board.Contains(gawuM.NodeId))
+                    {
+                        // Pre-1026 Gawu passive marks the transition from the previous actor's turn into Gawu's turn:
+                        // finalize the previous actor's open turn BEFORE opening Gawu's _ddTurn!
+                        FinalizeActiveDirectDamageTurn(asUnresolved: true, isNormalTurnBoundary: true);
+                        FinalizePinataTurn(asUnresolved: false);
+                        var preExp = BuildFrozenDirectDamageExpectation(gawuM, board, players, curLayoutGen);
+                        if (!preExp.AmbiguousPreState && (int)rawCauseId != preExp.SkillId)
+                        {
+                            preExp.UnexpectedVictimObserved = true;
+                            preExp.UnexpectedDetail = $"wrong Gawu skill variant cause={rawCauseId} expected={preExp.SkillId}";
+                        }
+                        else
+                        {
+                            ApplyDirectDamageAttrToExpectation(attr, rawCauseId, casterId, preExp, players);
+                        }
+                        _gawuPreTurnAuditedByMonster[gawuM.Id] = (_curRound, gawuM.Incarnation);
+                        _ddTurn = preExp;
+                    }
+                    return;
+                }
+
+                // Fallback 100401 cooldown tracking when 1040 arrives without 5056
+                if (rawCauseId == MonsterDiceModel.SkillIdPirateShot_100401 &&
+                    casterId > 0 && monsters != null && monsters.TryGetValue(casterId, out var pirateM) &&
+                    pirateM.HeroId == MonsterDiceModel.HeroIdPirateBoss_1004 &&
+                    (_ddTurn == null || _ddTurn.ActorId != casterId || !_ddTurn.Cast5056Observed))
+                {
+                    _cdTracker.RecordCast(casterId, pirateM.HeroId, MonsterDiceModel.SkillIdPirateShot_100401,
+                        MonsterDiceModel.PirateShotCooldown, _curRound > 0 ? _curRound : 1, ++_seq, false);
+                }
+
+                if (_ddTurn != null && !_ddTurn.Finalized)
+                {
+                    // Observe Bear 1073 / Gawu 1071 attention buff ops with explicit attribution check!
+                    if (_ddTurn.HeroId == MonsterDiceModel.HeroIdCollectorBear_1073 ||
+                        _ddTurn.HeroId == MonsterDiceModel.HeroIdGawuKid_1071)
+                    {
+                        ObserveDirectDamageBuffOps(attr, rawCauseId, casterId, _ddTurn, players);
+                    }
+
+                    if (casterId == _ddTurn.ActorId)
+                    {
+                        if (_ddTurn.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 &&
+                            (rawCauseId == MonsterDiceModel.SkillIdGawuLowDiff_107111 || rawCauseId == MonsterDiceModel.SkillIdGawuHighDiff_107113) &&
+                            (int)rawCauseId != _ddTurn.SkillId)
+                        {
+                            _ddTurn.UnexpectedVictimObserved = true;
+                            _ddTurn.UnexpectedDetail = $"wrong Gawu skill variant cause={rawCauseId} expected={_ddTurn.SkillId}";
+                        }
+                        else if (IsMatchingDirectDamageCause(rawCauseId, _ddTurn))
+                        {
+                            ApplyDirectDamageAttrToExpectation(attr, rawCauseId, casterId, _ddTurn, players);
+                        }
+                    }
+                }
+            }
+
+            private void OnDirectDamageThrowDice(long actorId, Dictionary<long, UnitSim> monsters)
+            {
+                // V13-R1-H11: Keep _ddTurn open past 5022 until the actor's turn occurrence closes so late
+                // attributable damage receipts still contradict negative expectations or flag duplicates!
+                if (_ddTurn != null && !_ddTurn.Finalized && _ddTurn.ActorId == actorId)
+                {
+                    _ddTurn.SawPostSkillPhase = true;
+                }
+                if (_pinataTurnActive && actorId == _pinataActorId)
+                {
+                    _pinataSawMovePacket = true;
+                }
+            }
+
+            private void OnDirectDamageMove(
+                long actorId,
+                int[] nodeIds,
+                bool isEnd,
+                Dictionary<long, UnitSim> players,
+                Dictionary<long, UnitSim> monsters,
+                int curLayoutGen)
+            {
+                // V13-R1-H11: Keep _ddTurn open past 5028 until the actor's turn occurrence closes!
+                if (_ddTurn != null && !_ddTurn.Finalized && _ddTurn.ActorId == actorId)
+                {
+                    _ddTurn.SawPostSkillPhase = true;
+                }
+                if (_pinataTurnActive && actorId == _pinataActorId)
+                {
+                    _pinataSawMovePacket = true;
+                }
+            }
+
+            private void FinalizeActiveDirectDamageTurn(bool asUnresolved, bool isNormalTurnBoundary = false)
+            {
+                if (_ddTurn == null) return;
+                var exp = _ddTurn;
+                _ddTurn = null;
+                bool effUnresolved = asUnresolved;
+                // V13-R1-H11: Only genuine normal turn/round boundaries (NEVER aborted layout/EOF/replacement)
+                // promote a completed turn (SawPostSkillPhase, immovable 1031, or clean no-cast) out of unresolved!
+                if (isNormalTurnBoundary)
+                {
+                    if (exp.SawPostSkillPhase ||
+                        exp.HeroId == MonsterDiceModel.HeroIdLoudmouth_1031 ||
+                        (exp.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 && (exp.AnyPlayerDamageObserved || exp.ExpectsZeroPlayerDamage)) ||
+                        (exp.ExpectedCast == false && exp.ExpectsZeroPlayerDamage && !exp.Cast5056Observed && !exp.AnyPlayerDamageObserved))
+                    {
+                        effUnresolved = false;
+                    }
+                }
+                FinalizeDirectDamageExpectation(exp, effUnresolved);
+            }
+
+            private void FinalizeDirectDamageExpectation(DirectDamageTurnExpectation exp, bool asUnresolved)
+            {
+                if (exp == null || exp.Finalized || string.IsNullOrEmpty(exp.SkillKey)) return;
+                exp.Finalized = true;
+                var counter = _summary.DirectDamageAudit.Skills[exp.SkillKey];
+
+                if (exp.AmbiguousPreState)
+                {
+                    counter.RecordUnresolved();
+                    return;
+                }
+                if (exp.UnexpectedVictimObserved)
+                {
+                    counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} {exp.UnexpectedDetail}");
+                    return;
+                }
+
+                // V13-R1-M21 + M20 + H11: Pass 1 checks ALL definite AND ambiguous victims for already-established
+                // contradictions (bad damage amount or duplicate receipt) BEFORE unresolved flags!
+                foreach (var v in exp.ExpectedVictims.Values)
+                {
+                    if (v.Mismatched)
+                    {
+                        counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} victim={v.VictimId} {v.Detail}");
+                        return;
+                    }
+                    if (v.ReceiptCount > 1)
+                    {
+                        counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} duplicate damage receipts ({v.ReceiptCount}) on victim={v.VictimId}");
+                        return;
+                    }
+                }
+                foreach (var v in exp.AmbiguousVictims.Values)
+                {
+                    if (v.Mismatched)
+                    {
+                        counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} ambiguous victim={v.VictimId} {v.Detail}");
+                        return;
+                    }
+                    if (v.ReceiptCount > 1)
+                    {
+                        counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} duplicate damage receipts ({v.ReceiptCount}) on ambiguous victim={v.VictimId}");
+                        return;
+                    }
+                }
+
+                if (exp.ExpectsZeroPlayerDamage)
+                {
+                    if (exp.AnyPlayerDamageObserved)
+                    {
+                        counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} observed damage when expected zero ({exp.NegativeSubKey})");
+                        return;
+                    }
+                    if (exp.MidTurnDecodeCorrupt || asUnresolved || exp.AmbiguousVictims.Count > 0) { counter.RecordUnresolved(); return; }
+                    counter.RecordMatch(exp.NegativeSubKey ?? "negZeroDamage");
+                    return;
+                }
+
+                if (exp.MidTurnDecodeCorrupt || asUnresolved)
+                {
+                    counter.RecordUnresolved();
+                    return;
+                }
+
+                // Pass 1b (clean completed turn only): check missing receipts & missing Bear/Gawu attention ops!
+                foreach (var v in exp.ExpectedVictims.Values)
+                {
+                    if (v.ReceiptCount == 0)
+                    {
+                        counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} missing expected damage on victim={v.VictimId} (dist={v.Dist}, preHp={v.PreHp}, expected=[{v.MinDmg}..{v.MaxDmg}], cast5056={exp.Cast5056Observed})");
+                        return;
+                    }
+                    if (v.ReceiptCount == 1 && !v.VictimDiedFromHit)
+                    {
+                        if (v.ExpectsAttentionGrant && !v.ObservedAttentionGrant)
+                        {
+                            counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1073 missing 10711103 attention grant on surviving victim={v.VictimId}");
+                            return;
+                        }
+                        if (v.ExpectsAttentionConsume && !v.ObservedAttentionConsume)
+                        {
+                            counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1071 missing 10711103 attention consumption on surviving victim={v.VictimId}");
+                            return;
+                        }
+                    }
+                }
+
+                // Pass 2: Check for any unresolved definite victim or ambiguous co-present candidate (only after confirming zero mismatches!).
+                if (exp.AmbiguousVictims.Count > 0)
+                {
+                    counter.RecordUnresolved();
+                    return;
+                }
+                foreach (var v in exp.ExpectedVictims.Values)
+                {
+                    if (v.ReceiptCount == 0 || v.Unresolved)
+                    {
+                        counter.RecordUnresolved();
+                        return;
+                    }
+                }
+
+                // Pass 3: All victims matched cleanly on an unaborted, uncorrupted occurrence.
+                foreach (var v in exp.ExpectedVictims.Values)
+                {
+                    counter.RecordMatch(v.MatchSubKey ?? "hitMatch");
+                }
+            }
+
+            private void BeginPinataTurn(UnitSim m, BoardGraph board, Dictionary<long, UnitSim> players, int curLayoutGen)
+            {
+                FinalizePinataTurn(asUnresolved: false);
+                _pinataTurnActive = true;
+                _pinataActorId = m.Id;
+                _pinataIncarnation = m.Incarnation;
+                _pinataStartTile = m.NodeId;
+                _pinataStepsTaken = 0;
+                _pinataSawMovePacket = false;
+                _pinataStep0Players.Clear();
+                _pinataStep0HitObserved = false;
+                _pinataCurrentTileExp = null;
+                _pinataObservedSteps.Clear();
+                _pinataRouteMismatchObserved = false;
+                _pinataRouteSupportUnknown = false;
+                _pinataPredictedRoutes = null;
+                _pinataPendingMatchSubKeys.Clear();
+                _pinataPendingUnresolvedCount = 0;
+
+                // V13-R1-H13: Freeze production MonsterPathEngine.ComputePassThroughForLanding routes BEFORE Piñata moves!
+                if (board != null && players != null && board.Contains(m.NodeId))
+                {
+                    var mState = new MonsterState
+                    {
+                        MonsterId = m.Id,
+                        HeroId = m.HeroId,
+                        IsNormalAggressive = false,
+                        InitiatesMovementCombat = false,
+                        DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers,
+                        CurrentLandId = m.NodeId,
+                        FromLandId = m.BackNodeId,
+                        FrontNodeIds = m.FrontNodeIds,
+                        TurnStartLandId = m.NodeId,
+                        SkillMoveKind = m.PendingSkillMoveLandId == m.NodeId ? m.PendingSkillMoveKind : SkillMoveKind.None,
+                        SkillMovePushDirectionLandId = m.PendingSkillMoveLandId == m.NodeId ? m.PendingSkillMovePushDirId : -1,
+                        SkillMovePushFromLandId = m.PendingSkillMoveLandId == m.NodeId ? m.PendingSkillMovePushFromId : -1
+                    };
+                    var trackedPlayers = BuildTrackedPlayers(players, curLayoutGen);
+                    var ptEval = MonsterPathEngine.ComputePassThroughForLanding(
+                        board, mState, trackedPlayers, 0L, -1, null, null, fixedSteps: 4);
+                    if (ptEval != null && ptEval.JointOutcomes != null && ptEval.JointOutcomes.Count > 0)
+                    {
+                        _pinataPredictedRoutes = new List<int[]>(ptEval.JointOutcomes.Count);
+                        for (int i = 0; i < ptEval.JointOutcomes.Count; i++)
+                        {
+                            var st = ptEval.JointOutcomes[i].StepTiles;
+                            if (st != null && st.Length > 0) _pinataPredictedRoutes.Add(st);
+                        }
+                    }
+                }
+                if (_pinataPredictedRoutes == null || _pinataPredictedRoutes.Count == 0)
+                {
+                    _pinataRouteSupportUnknown = true;
+                }
+
+                if (players != null)
+                {
+                    foreach (var p in players.Values)
+                    {
+                        if (IsDirectDamageSkillTargetable(p, null, curLayoutGen) && p.NodeId == m.NodeId)
+                            _pinataStep0Players.Add(p.Id);
+                    }
+                }
+            }
+
+            private bool PinataObservedPrefixInPredictedSupport()
+            {
+                if (_pinataObservedSteps.Count == 0) return true;
+                if (_pinataPredictedRoutes == null || _pinataPredictedRoutes.Count == 0)
+                    return false;
+                for (int ri = 0; ri < _pinataPredictedRoutes.Count; ri++)
+                {
+                    var route = _pinataPredictedRoutes[ri];
+                    if (route.Length < _pinataObservedSteps.Count) continue;
+                    bool match = true;
+                    for (int si = 0; si < _pinataObservedSteps.Count; si++)
+                    {
+                        if (route[si] != _pinataObservedSteps[si]) { match = false; break; }
+                    }
+                    if (match) return true;
+                }
+                return false;
+            }
+
+            private bool PinataObservedMatchesCompletePredictedRoute()
+            {
+                if (_pinataObservedSteps.Count == 0) return false;
+                if (_pinataPredictedRoutes == null || _pinataPredictedRoutes.Count == 0)
+                    return false;
+                for (int ri = 0; ri < _pinataPredictedRoutes.Count; ri++)
+                {
+                    var route = _pinataPredictedRoutes[ri];
+                    if (route.Length != _pinataObservedSteps.Count) continue;
+                    bool match = true;
+                    for (int si = 0; si < _pinataObservedSteps.Count; si++)
+                    {
+                        if (route[si] != _pinataObservedSteps[si]) { match = false; break; }
+                    }
+                    if (match) return true;
+                }
+                return false;
+            }
+
+            public void OnUnitSteppedOntoTile(
+                UnitSim mover,
+                int tileId,
+                BoardGraph board,
+                Dictionary<long, UnitSim> players,
+                Dictionary<long, UnitSim> monsters,
+                int curLayoutGen)
+            {
+                if (!_pinataTurnActive || mover == null || !mover.IsMonster ||
+                    mover.Id != _pinataActorId || mover.Incarnation != _pinataIncarnation)
+                    return;
+
+                ClosePinataCurrentTile(asUnresolved: false);
+                _pinataStepsTaken++;
+                // V13-R1-H13: Enforce strict steps 1..4 — reject any 5th movement edge as a Mismatch even without a receipt!
+                if (_pinataStepsTaken > 4)
+                {
+                    _pinataCurrentTileExp = null;
+                    if (!_pinataRouteMismatchObserved)
+                    {
+                        _pinataRouteMismatchObserved = true;
+                        _summary.DirectDamageAudit.Skills["pinata1040"].RecordMismatch(
+                            $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1040 exceeded 4 pass-through steps (steps={_pinataStepsTaken}, tile={tileId})");
+                    }
+                    return;
+                }
+
+                _pinataObservedSteps.Add(tileId);
+                if (!_pinataRouteSupportUnknown && !_pinataRouteMismatchObserved && !PinataObservedPrefixInPredictedSupport())
+                {
+                    _pinataRouteMismatchObserved = true;
+                    _summary.DirectDamageAudit.Skills["pinata1040"].RecordMismatch(
+                        $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1040 observed route [{string.Join("->", _pinataObservedSteps)}] outside production ComputePassThroughForLanding support from start={_pinataStartTile}");
+                }
+
+                var tileExp = new PinataTileExpectation { TileId = tileId };
+                if (players != null)
+                {
+                    foreach (var p in players.Values)
+                    {
+                        if (IsDirectDamageSkillTargetable(p, board, curLayoutGen) && p.NodeId == tileId)
+                        {
+                            tileExp.ExpectedVictims[p.Id] = CreateExpectedDdVictim(p, MonsterDiceModel.PinataPassDamage, 0, "hitMatch", players, board, curLayoutGen);
+                        }
+                    }
+                }
+                _pinataCurrentTileExp = tileExp;
+            }
+
+            public void OnSkillMoveAttrBeforeApply(
+                UnitSim mover,
+                int tileId,
+                dynamic attr,
+                BoardGraph board,
+                Dictionary<long, UnitSim> players,
+                Dictionary<long, UnitSim> monsters,
+                int curLayoutGen)
+            {
+                if (attr?.EffectDatas == null) return;
+                long rawCauseId = 0;
+                long casterId = 0;
+                try { if (attr.Cause != null) rawCauseId = (long)attr.Cause.Id; } catch { }
+                try { casterId = (long)attr.PlayerId; } catch { }
+                if (casterId <= 0 && mover != null) casterId = mover.Id;
+
+                if (rawCauseId == MonsterDiceModel.SkillIdPinataPass_104011 ||
+                    (_pinataTurnActive && mover != null && mover.Id == _pinataActorId))
+                {
+                    ProcessPinataAttrBeforeApply(attr, rawCauseId, casterId, tileId, players);
+                }
+            }
+
+            private void ProcessPinataAttrBeforeApply(
+                dynamic attr,
+                long rawCauseId,
+                long casterId,
+                int hintTileId,
+                Dictionary<long, UnitSim> players)
+            {
+                if (attr?.EffectDatas == null || players == null) return;
+                if (rawCauseId != MonsterDiceModel.SkillIdPinataPass_104011) return;
+
+                foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
+                {
+                    if (eff == null || eff.Hp == null) continue;
+                    long pid = 0;
+                    try { pid = (long)eff.PlayerId; } catch { }
+                    try { long nested = (long)eff.Hp.PlayerId; if (nested > 0) pid = nested; } catch { }
+                    if (pid <= 0 || !players.TryGetValue(pid, out var victim)) continue;
+
+                    int dmgType = 0;
+                    try { dmgType = Convert.ToInt32(eff.Hp.DamageType); } catch { }
+                    if (dmgType == 7) continue;
+
+                    // V13-R1-H13: Require active Piñata caster/incarnation AND steps 1..4 on every 104011 receipt!
+                    if (!_pinataTurnActive || (casterId > 0 && casterId != _pinataActorId) || _pinataStepsTaken > 4)
+                    {
+                        _summary.DirectDamageAudit.Skills["pinata1040"].RecordMismatch(
+                            $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1040 invalid 104011 receipt caster={casterId} activePinata={_pinataActorId} steps={_pinataStepsTaken} victim={pid}");
+                        continue;
+                    }
+
+                    if (_pinataStepsTaken == 0 && _pinataStep0Players.Contains(pid))
+                    {
+                        _pinataStep0HitObserved = true;
+                        _summary.DirectDamageAudit.Skills["pinata1040"].RecordMismatch(
+                            $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1040 unexpected step-0 hit on player={pid} at tile={_pinataStartTile}");
+                        continue;
+                    }
+
+                    if (_pinataCurrentTileExp != null && !_pinataCurrentTileExp.Closed &&
+                        _pinataCurrentTileExp.ExpectedVictims.TryGetValue(pid, out var vExp))
+                    {
+                        vExp.ReceiptCount++;
+                        var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vExp, out string detail, out bool _);
+                        if (outcome == CraneDamageAuditOutcome.Mismatch) { vExp.Mismatched = true; vExp.Detail = detail; }
+                        else if (casterId <= 0)
+                        {
+                            // V13-R1-H13: Withhold hit credit when standalone 104011 lacks attributable casterId!
+                            vExp.Unresolved = true;
+                            vExp.Detail = "unattributed 104011 receipt (casterId=0)";
+                        }
+                        else if (outcome == CraneDamageAuditOutcome.Match) vExp.Matched = true;
+                        else { vExp.Unresolved = true; vExp.Detail = detail; }
+                    }
+                    else
+                    {
+                        if (_pinataCurrentTileExp != null && !_pinataCurrentTileExp.Closed)
+                        {
+                            _pinataCurrentTileExp.UnexpectedVictimObserved = true;
+                            _pinataCurrentTileExp.UnexpectedDetail = $"unexpected pass-through victim={pid} at tile={_pinataCurrentTileExp.TileId} (hint={hintTileId}, pNode={victim.NodeId})";
+                        }
+                        else
+                        {
+                            _summary.DirectDamageAudit.Skills["pinata1040"].RecordMismatch(
+                                $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1040 unexpected 104011 damage on player={pid} outside active pass-through tile (steps={_pinataStepsTaken}, hint={hintTileId})");
+                        }
+                    }
+                }
+            }
+
+            private void ClosePinataCurrentTile(bool asUnresolved)
+            {
+                if (_pinataCurrentTileExp == null || _pinataCurrentTileExp.Closed) return;
+                var tileExp = _pinataCurrentTileExp;
+                tileExp.Closed = true;
+                _pinataCurrentTileExp = null;
+
+                var counter = _summary.DirectDamageAudit.Skills["pinata1040"];
+                if (tileExp.UnexpectedVictimObserved)
+                {
+                    counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1040 {tileExp.UnexpectedDetail}");
+                    return;
+                }
+                if (tileExp.ExpectedVictims.Count == 0) return;
+
+                // V13-R1-M21 + H13: Two-pass victim scan; never award hitMatch when route diverged, route support is unknown, or turn aborted!
+                bool anyMismatch = false;
+                foreach (var v in tileExp.ExpectedVictims.Values)
+                {
+                    if (v.Mismatched)
+                    {
+                        counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1040 tile={tileExp.TileId} victim={v.VictimId} {v.Detail}");
+                        anyMismatch = true;
+                    }
+                    else if (v.ReceiptCount == 0 && !asUnresolved)
+                    {
+                        counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1040 tile={tileExp.TileId} missing 104011 damage on victim={v.VictimId}");
+                        anyMismatch = true;
+                    }
+                    else if (v.ReceiptCount > 1)
+                    {
+                        counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1040 tile={tileExp.TileId} duplicate 104011 receipts ({v.ReceiptCount}) on victim={v.VictimId}");
+                        anyMismatch = true;
+                    }
+                }
+                if (anyMismatch || _pinataRouteMismatchObserved) return;
+
+                // V13-R1-H13: Buffer per-tile hit matches until FinalizePinataTurn verifies complete predicted route length!
+                foreach (var v in tileExp.ExpectedVictims.Values)
+                {
+                    if (asUnresolved || _pinataRouteSupportUnknown || v.ReceiptCount == 0 || v.Unresolved)
+                        _pinataPendingUnresolvedCount++;
+                    else
+                        _pinataPendingMatchSubKeys.Add(v.MatchSubKey ?? "hitMatch");
+                }
+            }
+
+            private void FinalizePinataTurn(bool asUnresolved)
+            {
+                if (!_pinataTurnActive) return;
+                ClosePinataCurrentTile(asUnresolved);
+                var counter = _summary.DirectDamageAudit.Skills["pinata1040"];
+                // V13-R1-H13: At normal turn close, require the observed route to match a COMPLETE predicted route
+                // (including catching completed zero-edge 5028 [0] End=true turns on an open board)!
+                if (!asUnresolved && (_pinataStepsTaken > 0 || _pinataSawMovePacket) && !_pinataRouteSupportUnknown && !_pinataRouteMismatchObserved &&
+                    !PinataObservedMatchesCompletePredictedRoute())
+                {
+                    _pinataRouteMismatchObserved = true;
+                    counter.RecordMismatch(
+                        $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1040 incomplete pass-through route [{string.Join("->", _pinataObservedSteps)}] (expected full predicted route from start={_pinataStartTile})");
+                }
+                if (!_pinataRouteMismatchObserved)
+                {
+                    for (int i = 0; i < _pinataPendingMatchSubKeys.Count; i++)
+                    {
+                        if (asUnresolved || _pinataRouteSupportUnknown) counter.RecordUnresolved();
+                        else counter.RecordMatch(_pinataPendingMatchSubKeys[i]);
+                    }
+                    for (int i = 0; i < _pinataPendingUnresolvedCount; i++)
+                    {
+                        counter.RecordUnresolved();
+                    }
+                    if (_pinataStepsTaken > 0 && _pinataStep0Players.Count > 0 && !_pinataStep0HitObserved)
+                    {
+                        if (asUnresolved || _pinataRouteSupportUnknown)
+                            counter.RecordUnresolved();
+                        else
+                            counter.RecordMatch("negStep0Safe");
+                    }
+                }
+                _pinataTurnActive = false;
+                _pinataActorId = 0;
+                _pinataIncarnation = 0;
+                _pinataStartTile = -1;
+                _pinataStepsTaken = 0;
+                _pinataSawMovePacket = false;
+                _pinataStep0Players.Clear();
+                _pinataStep0HitObserved = false;
+                _pinataCurrentTileExp = null;
+                _pinataPredictedRoutes = null;
+                _pinataObservedSteps.Clear();
+                _pinataRouteMismatchObserved = false;
+                _pinataRouteSupportUnknown = false;
+                _pinataPendingMatchSubKeys.Clear();
+                _pinataPendingUnresolvedCount = 0;
+            }
+        }
+    }
+}

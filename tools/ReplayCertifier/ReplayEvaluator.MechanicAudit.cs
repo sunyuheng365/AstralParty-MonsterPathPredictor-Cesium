@@ -7,7 +7,7 @@ namespace MonsterPathPredictor.ReplayCertifier
 {
     internal static partial class ReplayEvaluator
     {
-        private sealed class ReplayMechanicAuditor
+        private sealed partial class ReplayMechanicAuditor
         {
             private enum CraneDamageAuditOutcome
             {
@@ -52,7 +52,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             private readonly string _replayId;
             private readonly CertificationSummary _summary;
             private readonly MonsterSkillCooldownTracker _cdTracker = new();
-            private readonly HashSet<int> _roadblockNodes = new();
+            private readonly Dictionary<int, TileStopFlags> _roadblockNodes = new();
             private int _difficulty = -1;
             private int _mapDifficultyId = -1;
             private int _mapId;
@@ -114,7 +114,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             private bool _pendingPhoenixConflictingSource;
             private bool _turnNonAttackMonsterEncounteredPlayer;
             private bool _turnNonAttackMonsterInitiatedBattle;
-            private readonly Dictionary<long, (int Tile, int Incarnation)> _pendingRoadblockStopTileByPlayer = new();
+            private readonly Dictionary<long, (int Tile, int Incarnation, TileStopFlags ForcedFlags, bool HasKnownRemaining, int RemainingAfter)> _pendingRoadblockStopTileByPlayer = new();
             private readonly Dictionary<long, (int Tile, int Incarnation)> _openOptionalStopOpportunityByPlayer = new();
 
             public int Difficulty => _difficulty;
@@ -149,6 +149,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     _summary.MechanicAudit.Mechanics["specialStopsHero"].RecordUnresolved();
                 }
+                OnDirectDamageAuditDecodeFailure(cmdId);
             }
 
             public void OnLayoutChanged()
@@ -157,6 +158,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 ExpirePreTurnPhoenixBurnsAsUnresolved();
                 ClosePendingTurnOpportunities(asUnresolved: true, closeRoadblockAsUnresolved: true, abortPendingNoCast: true);
                 ClearOccurrenceScopedState();
+                OnDirectDamageLayoutChanged();
             }
 
             private void ExpirePreTurnPhoenixBurnsAsUnresolved(long keepActorId = 0)
@@ -272,10 +274,21 @@ namespace MonsterPathPredictor.ReplayCertifier
                     string key = _turnActorHeroId == MonsterDiceModel.HeroIdSwallow_1043 ? "swallow1043" : "crane1045";
                     _summary.MechanicAudit.Mechanics[key].RecordUnresolved();
                 }
+                OnDirectDamageUnitDied(unitId);
             }
 
-            private void ClosePendingTurnOpportunities(bool asUnresolved, bool closeRoadblockAsUnresolved = true, bool abortPendingNoCast = false)
+            private void ClosePendingTurnOpportunities(
+                bool asUnresolved,
+                bool closeRoadblockAsUnresolved = true,
+                bool abortPendingNoCast = false,
+                bool isReplayEnd = false,
+                long keepPreTurnGawuActorId = 0)
             {
+                OnDirectDamageClosePendingTurn(
+                    asUnresolved,
+                    aborted: abortPendingNoCast,
+                    isReplayEnd: isReplayEnd,
+                    keepPreTurnGawuActorId: keepPreTurnGawuActorId);
                 // R6-H4: Finalize deferred noCastGate only at the action boundary after reconciling post-roll effects!
                 FinalizePendingNoCastGate(abortedMidTurn: abortPendingNoCast);
                 _turnPostRollInvalidSkillActorId = 0;
@@ -329,10 +342,11 @@ namespace MonsterPathPredictor.ReplayCertifier
 
             public void FlushOnReplayEnd()
             {
-                // R2-M14 + R4-H10: At replay end (1016 / EOF), unclosed End=false roadblock arrivals, unconsumed
-                // pre-action Phoenix burns, and unfinished skill/phoenix turns are recorded Unresolved.
+                // R2-M14 + R4-H10 + V13-R1-H11: At replay end (1016 / EOF), unclosed End=false roadblock arrivals, unconsumed
+                // pre-action Phoenix burns, and unfinished pre-roll direct-damage turns are closed as Unresolved,
+                // while turns that already passed 5022 ThrowDice cleanly finalize!
                 ExpirePreTurnPhoenixBurnsAsUnresolved();
-                ClosePendingTurnOpportunities(asUnresolved: true, closeRoadblockAsUnresolved: true);
+                ClosePendingTurnOpportunities(asUnresolved: true, closeRoadblockAsUnresolved: true, abortPendingNoCast: false, isReplayEnd: true);
             }
 
             public void OnRoomSnapshot(
@@ -347,7 +361,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 BoardGraph board = null,
                 Dictionary<long, UnitSim> players = null,
                 int curLayoutGen = 0,
-                bool replacedSameActorId = false)
+                bool replacedSameActorId = false,
+                bool isBackwardSeek = false)
             {
                 _mapId = mapId;
                 _curRound = curRound > 0 ? curRound : 1;
@@ -356,12 +371,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                     try { _difficulty = (int)room.Difficulty; } catch { _difficulty = -1; }
                     try { _mapDifficultyId = (int)room.MapDifficultyId; } catch { _mapDifficultyId = -1; }
                 }
-                else if (!sameOngoingTurn || layoutChanged)
+                else if (!sameOngoingTurn || layoutChanged || isBackwardSeek)
                 {
-                    // R1-M18 / R2-M13 / R4-H10: Room replacement changes turn, layout, or actor identity — expire
+                    // R1-M18 / R2-M13 / R4-H10 / V13-R1-H10: Room replacement changes turn, layout, or actor identity — expire
                     // unconsumed pre-action Phoenix burns, close incomplete opportunities unresolved, and reset state!
                     ExpirePreTurnPhoenixBurnsAsUnresolved();
-                    ClosePendingTurnOpportunities(asUnresolved: true, closeRoadblockAsUnresolved: true, abortPendingNoCast: layoutChanged || replacedSameActorId);
+                    ClosePendingTurnOpportunities(asUnresolved: true, closeRoadblockAsUnresolved: true, abortPendingNoCast: layoutChanged || replacedSameActorId || isBackwardSeek);
                     ClearOccurrenceScopedState();
                     _turnActorId = effectiveActorId;
                     _turnActorHeroId = (effectiveActorId != 0 && monsters != null && monsters.TryGetValue(effectiveActorId, out var em))
@@ -407,15 +422,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                         {
                             int nodeId = Convert.ToInt32(kv.Key);
                             if (nodeId < 0 || kv.Value?.Buffs == null) continue;
+                            TileStopFlags fFlags = TileStopFlags.None;
                             foreach (dynamic bkv in (IEnumerable)kv.Value.Buffs)
                             {
                                 dynamic b = bkv?.Value;
-                                if (b != null && MonsterDiceModel.IsForcedRoadblockLandBuff((int)b.BuffId))
-                                {
-                                    _roadblockNodes.Add(nodeId);
-                                    break;
-                                }
+                                if (b != null)
+                                    fFlags |= MonsterDiceModel.ClassifyForcedStopLandBuff((int)b.BuffId);
                             }
+                            if (fFlags != TileStopFlags.None)
+                                _roadblockNodes[nodeId] = fFlags;
                         }
                     }
                 }
@@ -427,7 +442,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     List<long> droppedPending = null;
                     foreach (var kv in _pendingRoadblockStopTileByPlayer)
                     {
-                        bool blockPresent = _roadblockNodes.Contains(kv.Value.Tile);
+                        bool blockPresent = _roadblockNodes.ContainsKey(kv.Value.Tile);
                         bool playerStillOnBlock = players != null &&
                             players.TryGetValue(kv.Key, out var sp) &&
                             sp != null &&
@@ -558,12 +573,26 @@ namespace MonsterPathPredictor.ReplayCertifier
                             int skillId = MonsterDiceModel.GetModeledActiveSkillId(heroId);
                             if (skillId <= 0) continue;
                             var cdMap = ExtractSkillCdDict(m.Hero);
-                            bool known = MonsterSkillCooldownTracker.TryExtractSnapshotSkillCd(heroId, cdMap, out int rem);
+                            var cdKind = MonsterSkillCooldownTracker.ClassifySnapshotSkillCd(heroId, cdMap, out int rem, out bool known);
+                            // V13-R1-M13: Seed omitted-key 1004 CD as ready ONLY on confirmed initial match start (round <= 1),
+                            // NEVER on a recording beginning mid-match (round > 1)!
+                            if (!known && isInitial1003 && _curRound <= 1 &&
+                                cdKind == MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind.MissingKey &&
+                                MonsterDiceModel.OmitsSnapshotSkillCdKey(heroId))
+                            {
+                                rem = 0;
+                                known = true;
+                            }
                             cdRows.Add((mid, heroId, skillId, rem, known));
                         }
                     }
                 }
                 catch { }
+                // V13-R1-H10: Reset cooldown tracker on backward replay seeks so future CDs never leak into earlier rounds!
+                if (isBackwardSeek)
+                {
+                    _cdTracker.Reset();
+                }
                 _cdTracker.ReplaceFromFullSnapshot(++_seq, _curRound, cdRows);
 
                 // R2-M13: If a same-round, same-layout 1113 replaced the active actor ID with a different hero/incarnation
@@ -573,6 +602,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     SeedActiveSkillOpportunityForActor(effectiveActorId, board, players, monsters, curLayoutGen);
                 }
+                OnDirectDamageRoomSnapshot(room, isInitial1003, layoutChanged, sameOngoingTurn, effectiveActorId, monsters, board, players, curLayoutGen, replacedSameActorId, isBackwardSeek);
             }
 
             public void OnRoundChanged(int round)
@@ -582,6 +612,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 ExpirePreTurnPhoenixBurnsAsUnresolved();
                 if (round > 0) _curRound = round;
                 ClosePendingTurnOpportunities(asUnresolved: true, closeRoadblockAsUnresolved: true);
+                OnDirectDamageRoundChanged(round);
             }
 
             public void OnMonsterSpawn(UnitSim spawned, bool isDuplicate, dynamic rawHero = null)
@@ -651,11 +682,19 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     // R4-M10: Share spawn cooldown parsing with the live tracker (preserve positive SkillCds and sentinel unknown!).
                     var cdMap = ExtractSkillCdDict(rawHero);
-                    bool cdKnown = MonsterSkillCooldownTracker.TryExtractSnapshotSkillCd(spawned.HeroId, cdMap, out int initCd);
+                    var cdKind = MonsterSkillCooldownTracker.ClassifySnapshotSkillCd(spawned.HeroId, cdMap, out int initCd, out bool cdKnown);
+                    if (!cdKnown &&
+                        cdKind == MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind.MissingKey &&
+                        MonsterDiceModel.OmitsSnapshotSkillCdKey(spawned.HeroId))
+                    {
+                        initCd = 0;
+                        cdKnown = true;
+                    }
                     _cdTracker.RecordSpawnWithCooldown(
                         spawned.Id, spawned.HeroId, _curRound > 0 ? _curRound : 1, ++_seq, ++_incarnationCounter,
                         initCd, cdKnown);
                 }
+                OnDirectDamageMonsterSpawn(spawned);
             }
 
             public void OnLandBuffsS2C(dynamic msg)
@@ -669,22 +708,19 @@ namespace MonsterPathPredictor.ReplayCertifier
                         if (wrap == null) continue;
                         int nodeId = (int)wrap.NodeId;
                         if (nodeId < 0) continue;
-                        bool hasRoadblock = false;
+                        TileStopFlags fFlags = TileStopFlags.None;
                         if (wrap.BuffArr?.Buffs != null)
                         {
                             foreach (dynamic bkv in (IEnumerable)wrap.BuffArr.Buffs)
                             {
                                 dynamic b = bkv?.Value;
-                                if (b != null && MonsterDiceModel.IsForcedRoadblockLandBuff((int)b.BuffId))
-                                {
-                                    hasRoadblock = true;
-                                    break;
-                                }
+                                if (b != null)
+                                    fFlags |= MonsterDiceModel.ClassifyForcedStopLandBuff((int)b.BuffId);
                             }
                         }
-                        if (hasRoadblock)
+                        if (fFlags != TileStopFlags.None)
                         {
-                            _roadblockNodes.Add(nodeId);
+                            _roadblockNodes[nodeId] = fFlags;
                         }
                         else
                         {
@@ -823,7 +859,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                 // R1-M18 + R4-H10: Close any unfinished skill/phoenix opportunity from a previous turn as unresolved,
                 // and expire any pre-action Phoenix burn belonging to a different actor at this intervening turn boundary!
                 ExpirePreTurnPhoenixBurnsAsUnresolved(keepActorId: actorId);
-                ClosePendingTurnOpportunities(asUnresolved: true);
+                // V13-R1-M20: Preserve an open pre-1026 Gawu 1071 expectation belonging to this exact actor
+                // across its own ActionStart so OnDirectDamageActionStart keeps it open for follow-up receipts!
+                ClosePendingTurnOpportunities(asUnresolved: true, keepPreTurnGawuActorId: actorId);
                 _turnActorId = actorId;
                 _turnActorHeroId = 0;
                 _turnExpectedSkillId = 0;
@@ -848,6 +886,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (m.Hp <= 0 || m.IsConfirmedAbsent || m.LayoutGeneration != curLayoutGen || !board.Contains(m.NodeId)) return;
 
                 _turnActorHeroId = m.HeroId;
+                OnDirectDamageActionStart(actorId, board, players, monsters, curLayoutGen);
 
                 // 1. Pre-effect prediction & expected-recipient freeze for 1043 (Swallow) & 1045 (Crane) (R1-H8)
                 if (m.HeroId == MonsterDiceModel.HeroIdSwallow_1043 || m.HeroId == MonsterDiceModel.HeroIdCrane_1045)
@@ -1013,6 +1052,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     _summary.MechanicAudit.Mechanics["lonely1048"].RecordUnresolved();
                 else if (m.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 && !actorHadPreTurnPhoenixBurn)
                     _summary.MechanicAudit.Mechanics["phoenix1053"].RecordUnresolved();
+                OnDirectDamageDiceOnlyTurnStart(actorId, board, players, monsters, curLayoutGen);
             }
 
             public void OnUseEffectCardS2C(dynamic msg, Dictionary<long, UnitSim> monsters)
@@ -1033,25 +1073,32 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 int skillId = (int)rawSkillId;
 
-                int skillHeroId = 0;
-                if (skillId == MonsterDiceModel.SkillIdSwallowHaste_104301) skillHeroId = MonsterDiceModel.HeroIdSwallow_1043;
-                else if (skillId == MonsterDiceModel.SkillIdCraneTeleport_104501) skillHeroId = MonsterDiceModel.HeroIdCrane_1045;
+                if (!MonsterDiceModel.IsModeledActiveSkillId(skillId)) return;
+                int casterHeroHint = (monsters != null && monsters.TryGetValue(casterId, out var casterUnit)) ? casterUnit.HeroId : 0;
+                int skillHeroId = MonsterDiceModel.ResolveHeroIdForActiveSkill(skillId, casterHeroHint);
                 if (skillHeroId <= 0) return;
 
-                if (casterId == _turnActorId && _turnSkillAuditPending)
+                if (MonsterDiceModel.IsV12SwallowOrCraneHero(skillHeroId))
                 {
-                    if (skillId == _turnExpectedSkillId)
-                        _turnActiveSkillCastObserved = true;
-                    else
-                        _turnWrongModeledSkillCast = true;
+                    if (casterId == _turnActorId && _turnSkillAuditPending)
+                    {
+                        if (skillId == _turnExpectedSkillId)
+                            _turnActiveSkillCastObserved = true;
+                        else
+                            _turnWrongModeledSkillCast = true;
+                    }
+                    else if (casterId == _turnActorId && _turnPendingNoCastFinalization)
+                    {
+                        // R6-H4: Active modeled skill cast arriving AFTER ThrowDice invalidates pending noCastGate!
+                        _turnPendingNoCastFinalization = false;
+                        string key = _turnPendingNoCastHeroId == MonsterDiceModel.HeroIdSwallow_1043 ? "swallow1043" : "crane1045";
+                        _summary.MechanicAudit.Mechanics[key].RecordMismatch(
+                            $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={_turnPendingNoCastHeroId} observed post-roll 5056 cast ({skillId}) after no-cast roll");
+                    }
                 }
-                else if (casterId == _turnActorId && _turnPendingNoCastFinalization)
+                else
                 {
-                    // R6-H4: Active modeled skill cast arriving AFTER ThrowDice invalidates pending noCastGate!
-                    _turnPendingNoCastFinalization = false;
-                    string key = _turnPendingNoCastHeroId == MonsterDiceModel.HeroIdSwallow_1043 ? "swallow1043" : "crane1045";
-                    _summary.MechanicAudit.Mechanics[key].RecordMismatch(
-                        $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={_turnPendingNoCastHeroId} observed post-roll 5056 cast ({skillId}) after no-cast roll");
+                    OnDirectDamageUseEffectCardS2C(casterId, skillId, skillHeroId, monsters);
                 }
 
                 // Only record into cooldown tracker when caster actually matches the skill's hero (R1-H8)
@@ -1088,17 +1135,78 @@ namespace MonsterPathPredictor.ReplayCertifier
                 return r;
             }
 
-            private CraneDamageAuditOutcome TryAuditCraneHpDamage(UnitSim victim, int preTeleportDistance, object hpObjRaw, out string detail)
+            private static void ComputeExtraSkillDamageModifiers(
+                UnitSim victim,
+                int effectiveVictimNodeId,
+                Dictionary<long, UnitSim> players,
+                BoardGraph board,
+                int curLayoutGen,
+                out int extraFlatReduction,
+                out int vulnPlusOneStacks)
             {
+                var bsum = victim.BuffMap.BuildSummary();
+                extraFlatReduction = bsum.SkillDamageFlatReduction;
+                vulnPlusOneStacks = bsum.SkillDamageVulnStacks;
+                if (bsum.HasPartner306ReduceBuff &&
+                    players != null &&
+                    board != null &&
+                    effectiveVictimNodeId >= 0 &&
+                    board.Contains(effectiveVictimNodeId))
+                {
+                    foreach (var p in players.Values)
+                    {
+                        if (p == null || p.Id == victim.Id || p.HeroId != MonsterDiceModel.HeroIdPartner306) continue;
+                        if (p.Hp <= 0 || p.IsConfirmedAbsent || p.LayoutGeneration != curLayoutGen) continue;
+                        if (p.NodeId < 0 || !board.Contains(p.NodeId)) continue;
+                        int d1 = board.ComputeShortestPathsTo(p.NodeId).GetDistance(effectiveVictimNodeId);
+                        int d2 = board.ComputeShortestPathsTo(effectiveVictimNodeId).GetDistance(p.NodeId);
+                        int minD = Math.Min(d1, d2);
+                        if (minD >= 0 && minD <= MonsterDiceModel.Partner306ReduceMaxRange)
+                        {
+                            extraFlatReduction += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // V13-R1-H12: Shared schema-aware HP receipt parser & validator used by BOTH Gate 4 (Crane 1045)
+            // and Gate 5 (DirectDamage), ensuring identical pre/post-HP and zero-damage/shielded validation!
+            private static bool TryParseAndValidateSkillHpHeader(
+                object hpObjRaw,
+                UnitSim victim,
+                out int preHp,
+                out int auditMaxHp,
+                out int nextHp,
+                out int changeHp,
+                out int realChangeHp,
+                out bool hasRealFields,
+                out int effectiveLoss,
+                out bool hasRawMaxHp,
+                out bool victimDied,
+                out CraneDamageAuditOutcome earlyOutcome,
+                out string detail)
+            {
+                preHp = victim != null ? victim.Hp : 0;
+                auditMaxHp = victim != null ? victim.MaxHp : 0;
+                nextHp = preHp;
+                changeHp = 0;
+                realChangeHp = 0;
+                hasRealFields = false;
+                effectiveLoss = 0;
+                hasRawMaxHp = false;
+                victimDied = false;
+                earlyOutcome = CraneDamageAuditOutcome.Unresolved;
                 detail = null;
+
                 if (victim == null || hpObjRaw == null)
                 {
                     detail = "missing hp payload";
-                    return CraneDamageAuditOutcome.Unresolved;
+                    return false;
                 }
                 dynamic hpObj = hpObjRaw;
-                bool hasRealFields = HasRealHpSchema(hpObjRaw);
-                int realHp = 0, realChangeHp = 0, maxHp = 0, currHp = 0, oriHp = 0, changeHp = 0;
+                hasRealFields = HasRealHpSchema(hpObjRaw);
+                int realHp = 0, maxHp = 0, currHp = 0, oriHp = 0;
                 if (hasRealFields)
                 {
                     try { realHp = (int)hpObj.RealHp; realChangeHp = (int)hpObj.RealChangeHp; }
@@ -1108,77 +1216,76 @@ namespace MonsterPathPredictor.ReplayCertifier
                 try { currHp = (int)hpObj.CurrHp; } catch { }
                 try { oriHp = (int)hpObj.OriHp; } catch { }
                 try { changeHp = (int)hpObj.ChangeHp; } catch { }
+                hasRawMaxHp = maxHp > 0;
 
                 if (changeHp == 0 && realChangeHp == 0 && oriHp == 0 && currHp == 0 && realHp == 0 && maxHp == 0)
                 {
                     detail = "hp payload lacks damage fields";
-                    return CraneDamageAuditOutcome.Unresolved;
+                    earlyOutcome = CraneDamageAuditOutcome.Unresolved;
+                    return false;
                 }
-
-                // R3-H6: Reconcile preHp, postHp (CurrHp & RealHp), ChangeHp, and RealChangeHp together!
                 if (oriHp > 0 && victim.Hp > 0 && oriHp != victim.Hp)
                 {
                     detail = $"preHp contradiction victim={victim.Hp} ori={oriHp}";
-                    return CraneDamageAuditOutcome.Mismatch;
+                    earlyOutcome = CraneDamageAuditOutcome.Mismatch;
+                    return false;
                 }
-                int preHp = oriHp > 0 ? oriHp : victim.Hp;
-                int auditMaxHp = maxHp > 0
+
+                preHp = oriHp > 0 ? oriHp : victim.Hp;
+                auditMaxHp = maxHp > 0
                     ? maxHp
                     : (victim.MaxHp > 0 ? victim.MaxHp : Math.Max(preHp, Math.Max(realHp, currHp)));
-                int nextHp = hasRealFields
+                nextHp = hasRealFields
                     ? LiveHpFormula.Apply(victim.Hp, auditMaxHp, realHp, realChangeHp, auditMaxHp)
                     : (maxHp > 0 || oriHp > 0 || changeHp != 0 || currHp > 0 ? Math.Max(0, currHp) : victim.Hp);
                 if (hasRealFields && realHp > 0 && currHp > 0 && realHp != currHp)
                 {
                     detail = $"postHp contradiction realHp={realHp} currHp={currHp}";
-                    return CraneDamageAuditOutcome.Mismatch;
+                    earlyOutcome = CraneDamageAuditOutcome.Mismatch;
+                    return false;
                 }
                 if (currHp > 0 && nextHp != currHp)
                 {
                     detail = $"postHp contradiction nextHp={nextHp} currHp={currHp}";
-                    return CraneDamageAuditOutcome.Mismatch;
+                    earlyOutcome = CraneDamageAuditOutcome.Mismatch;
+                    return false;
                 }
                 if (hasRealFields && realHp > 0 && nextHp != realHp)
                 {
                     detail = $"postHp contradiction nextHp={nextHp} realHp={realHp}";
-                    return CraneDamageAuditOutcome.Mismatch;
+                    earlyOutcome = CraneDamageAuditOutcome.Mismatch;
+                    return false;
                 }
-                int effectiveLoss = preHp - nextHp;
+                victimDied = nextHp <= 0;
+                effectiveLoss = preHp - nextHp;
 
                 if (changeHp > 0 || realChangeHp > 0 || effectiveLoss < 0)
                 {
                     detail = $"pre={preHp} next={nextHp} chg={changeHp} rchg={realChangeHp} (healing)";
-                    return CraneDamageAuditOutcome.Mismatch;
+                    earlyOutcome = CraneDamageAuditOutcome.Mismatch;
+                    return false;
                 }
+                return true;
+            }
 
-                bool hasInvuln = victim.BuffIds.Contains(MonsterDiceModel.BuffIdSkillDamageInvuln_107) ||
-                                 victim.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdSkillDamageInvuln_107);
-                bool hasWhetstone = victim.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdWhetstoneLowHpMinusOne_50082);
-                bool hasNancyFirewall = victim.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdNancyFirewall_120);
-                bool hasNancyPassive = victim.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdNancyPvePassive_120);
-                bool hasPlusOneVuln = victim.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdBerserkVulnPlusOne_20008);
-                bool hasKnownMaxHpForAudit = maxHp > 0 || victim.MaxHp > 0;
-
-                // R5-H9 + R6-H5: Share MonsterDiceModel's empirically verified modifier-aware damage rule
-                // (1071101 invuln -> 0; 5008201 磨刀石 at hp<50% -> -1; 1201202+1201301 防火墙 at d<=2 -> -1; 2000801 狂暴 -> +1)!
-                MonsterDiceModel.GetExactCraneStrikeDamageBounds(
-                    hasCompleteBuffInventory: true,
-                    hasInvuln,
-                    hasUnconditionalMinusOne: false,
-                    hasWhetstone,
-                    preHp,
-                    hasKnownMaxHpForAudit ? auditMaxHp : 0,
-                    hasNancyFirewall,
-                    hasNancyPassive,
-                    preTeleportDistance >= 0 && preTeleportDistance <= MonsterDiceModel.CraneTeleportRange ? preTeleportDistance : -1,
-                    hasPlusOneVuln,
-                    out int expectedMinDmg,
-                    out int expectedMaxDmg);
-                if (hasInvuln || expectedMaxDmg == 0)
+            private static CraneDamageAuditOutcome ValidateSkillHpReceiptAgainstBounds(
+                bool hasShield1071101,
+                int expectedMinDmg,
+                int expectedMaxDmg,
+                int preHp,
+                int nextHp,
+                int effectiveLoss,
+                int changeHp,
+                int realChangeHp,
+                bool hasRealFields,
+                out string detail)
+            {
+                detail = null;
+                if (hasShield1071101 || expectedMaxDmg == 0)
                 {
                     if (changeHp == 0 && (!hasRealFields || realChangeHp == 0) && effectiveLoss == 0)
                         return CraneDamageAuditOutcome.Match;
-                    detail = $"invulnerable victim (1071101) took damage pre={preHp} next={nextHp} chg={changeHp} rchg={realChangeHp} loss={effectiveLoss}";
+                    detail = $"invulnerable/zero-dmg victim took damage pre={preHp} next={nextHp} chg={changeHp} rchg={realChangeHp} loss={effectiveLoss}";
                     return CraneDamageAuditOutcome.Mismatch;
                 }
 
@@ -1216,13 +1323,71 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return CraneDamageAuditOutcome.Mismatch;
                 }
 
-                // R4-H7 + R5-H9 + R6-H5: Validate BOTH populated deltas AND effective HP loss strictly against
-                // the modifier-aware expected damage, including lethal clamp and shield absorption!
                 if (MatchesExpectedDamage(expectedMaxDmg, preHp, effectiveLoss, changeHp, realChangeHp, hasRealFields))
                     return CraneDamageAuditOutcome.Match;
 
                 detail = $"pre={preHp} next={nextHp} chg={changeHp} rchg={realChangeHp} loss={effectiveLoss} expectedDmg={expectedMaxDmg}";
                 return CraneDamageAuditOutcome.Mismatch;
+            }
+
+            private CraneDamageAuditOutcome TryAuditCraneHpDamage(
+                UnitSim victim,
+                int postTeleportDistance,
+                int effectiveVictimNodeId,
+                Dictionary<long, UnitSim> players,
+                BoardGraph board,
+                int curLayoutGen,
+                object hpObjRaw,
+                out string detail)
+            {
+                if (!TryParseAndValidateSkillHpHeader(
+                    hpObjRaw, victim,
+                    out int preHp, out int auditMaxHp, out int nextHp, out int changeHp, out int realChangeHp,
+                    out bool hasRealFields, out int effectiveLoss, out bool hasRawMaxHp, out _,
+                    out var earlyOutcome, out detail))
+                {
+                    return earlyOutcome;
+                }
+
+                var bsum = victim.BuffMap.BuildSummary();
+                bool hasInvuln = victim.BuffIds.Contains(MonsterDiceModel.BuffIdSkillDamageInvuln_107) || bsum.HasSkillDamageInvuln;
+                bool hasMapMinusTwo = bsum.HasMapDamageMinusTwoBuff;
+                bool hasWhetstone = bsum.HasWhetstoneLowHpBuff;
+                bool hasWhetstoneActive = bsum.HasWhetstoneActiveBuff;
+                bool hasNancyFirewall = bsum.HasNancyFirewallBuff;
+                bool hasNancyPassive = bsum.HasNancyPvePassiveBuff;
+                bool hasPlusOneVuln = bsum.HasSkillDamageVuln;
+                bool hasTrueCulprit = victim.BuffIds.Contains(MonsterDiceModel.BuffIdTrueCulpritVulnPlusTwo_1067) || bsum.IsTrueCulprit;
+                bool hasKnownMaxHpForAudit = hasRawMaxHp || victim.MaxHp > 0;
+                ComputeExtraSkillDamageModifiers(victim, effectiveVictimNodeId, players, board, curLayoutGen, out int extraFlatRed, out int vulnStacks);
+
+                // R5-H9 + R6-H5 + v1.3 empirical parity: Crane teleports victim to Born FIRST, then deals 2 dmg,
+                // so Nancy 1201202+1201301 checks POST-teleport distance > 2!
+                MonsterDiceModel.GetFeasibleSkillDamageBounds(
+                    baseDamage: MonsterDiceModel.CraneTeleportDamage,
+                    hasCompleteBuffInventory: victim.BuffMap.HasCompleteInventory,
+                    hasActiveShield1071101: hasInvuln,
+                    hasMapMinusTwo8000001: hasMapMinusTwo,
+                    hasUnconditionalMinusOne: false,
+                    hasWhetstone50082: hasWhetstone,
+                    hasWhetstoneActive5008202: hasWhetstoneActive,
+                    preHpMin: preHp,
+                    preHpMax: preHp,
+                    maxHp: hasKnownMaxHpForAudit ? auditMaxHp : 0,
+                    hasNancyFirewall1201202: hasNancyFirewall,
+                    hasNancyPassive1201301: hasNancyPassive,
+                    distanceSteps: postTeleportDistance >= 0 && postTeleportDistance < int.MaxValue ? postTeleportDistance : -1,
+                    hasVulnPlusOne2000801: hasPlusOneVuln,
+                    hasTrueCulpritPlusTwo10671302: hasTrueCulprit,
+                    allowUnobservedTrueCulprit: _mapId == 82016 && !victim.BuffMap.HasCompleteInventory,
+                    allowUnobservedMapMinusTwo: _mapId == 82017 && !victim.BuffMap.HasCompleteInventory,
+                    extraFlatReduction: extraFlatRed,
+                    vulnPlusOneStacks: vulnStacks,
+                    out int expectedMinDmg,
+                    out int expectedMaxDmg);
+
+                return ValidateSkillHpReceiptAgainstBounds(
+                    hasInvuln, expectedMinDmg, expectedMaxDmg, preHp, nextHp, effectiveLoss, changeHp, realChangeHp, hasRealFields, out detail);
             }
 
             public void OnAttrEffectsBeforeApply(
@@ -1238,6 +1403,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 // R4-H11: Compare Cause.Id at full 64-bit width (NEVER truncate to 32-bit int)!
                 try { if (attr.Cause != null) rawCauseId = (long)attr.Cause.Id; } catch { }
                 try { casterId = (long)attr.PlayerId; } catch { }
+                OnDirectDamageAttrEffectsBeforeApply(attr, rawCauseId, casterId, board, players, monsters, curLayoutGen);
 
                 // R1-M17 + R3-H5: Capture pre-batch AddMove baselines AND active Swallow 10430101 UIDs BEFORE Pass 0
                 // runs so a same-batch Replace (Remove old UID + Add new UID + net AM +0) sees PreHadActive1043 == true!
@@ -1945,7 +2111,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                                     players.TryGetValue(hpPid, out var hpP) &&
                                     hpP.LayoutGeneration == curLayoutGen)
                                 {
-                                    var outcome = TryAuditCraneHpDamage(hpP, expCraneVic.PreDist, (object)hpObj, out string dmgDetail);
+                                    int postTpNode = hpP.BornNodeId >= 0
+                                        ? hpP.BornNodeId
+                                        : (_turnObservedCraneTpDest.TryGetValue(hpPid, out var obsTp) ? obsTp.Dest : -1);
+                                    int postTpDist = (postTpNode >= 0 && board.Contains(postTpNode) && board.Contains(caster.NodeId))
+                                        ? board.ComputeShortestPathsTo(postTpNode).GetDistance(caster.NodeId)
+                                        : -1;
+                                    var outcome = TryAuditCraneHpDamage(hpP, postTpDist, postTpNode >= 0 ? postTpNode : hpP.NodeId, players, board, curLayoutGen, (object)hpObj, out string dmgDetail);
                                     // R3-H6: Reject duplicate damage receipts (e.g. 10->8->6) from ONE cast against ONE victim!
                                     if (_turnObservedCraneHpOutcome.TryGetValue(hpPid, out var prev))
                                     {
@@ -1973,7 +2145,11 @@ namespace MonsterPathPredictor.ReplayCertifier
                             else if (players.TryGetValue(hpPid, out var hpPOut) && hpPOut.LayoutGeneration == curLayoutGen)
                             {
                                 int preD = board.Contains(hpPOut.NodeId) ? board.ComputeShortestPathsTo(hpPOut.NodeId).GetDistance(caster.NodeId) : int.MaxValue;
-                                var outOutcome = TryAuditCraneHpDamage(hpPOut, preD, (object)hpObj, out string outDetail);
+                                int postTpNodeOut = hpPOut.BornNodeId;
+                                int postTpDistOut = (postTpNodeOut >= 0 && board.Contains(postTpNodeOut) && board.Contains(caster.NodeId))
+                                    ? board.ComputeShortestPathsTo(postTpNodeOut).GetDistance(caster.NodeId)
+                                    : -1;
+                                var outOutcome = TryAuditCraneHpDamage(hpPOut, postTpDistOut, postTpNodeOut >= 0 ? postTpNodeOut : hpPOut.NodeId, players, board, curLayoutGen, (object)hpObj, out string outDetail);
                                 if (preD > MonsterDiceModel.CraneTeleportRange || outOutcome == CraneDamageAuditOutcome.Mismatch)
                                     _summary.MechanicAudit.Mechanics["crane1045"].RecordMismatch($"{_replayId} R{_curRound} 1045 out-of-turn damage mismatch p={hpPid} preD={preD} ({outDetail})");
                                 else if (eff.Place?.Place == null)
@@ -2039,6 +2215,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     _summary.MechanicAudit.Mechanics["specialStopsHero"].RecordUnresolved();
                 }
                 _openOptionalStopOpportunityByPlayer.Remove(actorId);
+                OnDirectDamageThrowDice(actorId, monsters);
 
                 if (_pendingPhoenixCrossMonsterId == actorId)
                 {
@@ -2319,6 +2496,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
             }
 
+            private static string ForcedStopSubMatchKey(TileStopFlags flags)
+            {
+                if ((flags & TileStopFlags.ForcedReinforcedRoadblock) != 0) return "reinforcedRoadblockForcedStop";
+                if ((flags & TileStopFlags.ForcedRoadblock) != 0) return "roadblockForcedStop";
+                if ((flags & TileStopFlags.ForcedImmortalBrew) != 0) return "immortalBrewForcedStop";
+                if ((flags & TileStopFlags.ForcedGourdDrink) != 0) return "gourdDrinkForcedStop";
+                return "roadblockForcedStop";
+            }
+
             public void OnMove(
                 long actorId,
                 int[] nodeIds,
@@ -2328,6 +2514,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 int curLayoutGen)
             {
                 if (nodeIds == null) return;
+                OnDirectDamageMove(actorId, nodeIds, isEnd, players, monsters, curLayoutGen);
 
                 // 1. Non-attacking & friendly (MonsterType=30) monsters: require an actual encounter with a living, combat-eligible player tile (R1-M19 / R2-M14 / R6-H10)
                 if (actorId == _turnActorId && monsters.TryGetValue(actorId, out var m) &&
@@ -2388,11 +2575,11 @@ namespace MonsterPathPredictor.ReplayCertifier
                             {
                                 counter.RecordUnresolved();
                             }
-                            else if (!floating && _roadblockNodes.Contains(pendingRbTile))
+                            else if (!floating && _roadblockNodes.ContainsKey(pendingRbTile))
                             {
                                 counter.RecordMismatch($"{_replayId} R{_curRound} non-floating h={p.HeroId} continued past roadblock tile={pendingRbTile} across split packets!");
                             }
-                            else if (floating && _roadblockNodes.Contains(pendingRbTile))
+                            else if (floating && _roadblockNodes.ContainsKey(pendingRbTile))
                             {
                                 counter.RecordMatch("roadblockFloatingBypass");
                             }
@@ -2400,10 +2587,18 @@ namespace MonsterPathPredictor.ReplayCertifier
                         else if (isEnd)
                         {
                             _pendingRoadblockStopTileByPlayer.Remove(actorId);
-                            if (p.NodeId == pendingRbTile && _roadblockNodes.Contains(pendingRbTile))
-                                counter.RecordMatch("roadblockForcedStop");
+                            if (p.NodeId == pendingRbTile && _roadblockNodes.ContainsKey(pendingRbTile))
+                            {
+                                // V13-R1-M22: Award forced-stop credit ONLY when frozen remaining budget proved >= 1 interrupted edge!
+                                if (pendingRb.HasKnownRemaining && pendingRb.RemainingAfter > 0)
+                                    counter.RecordMatch(ForcedStopSubMatchKey(pendingRb.ForcedFlags));
+                                else if (!pendingRb.HasKnownRemaining)
+                                    counter.RecordUnresolved();
+                            }
                             else
+                            {
                                 counter.RecordUnresolved();
+                            }
                         }
                     }
                 }
@@ -2436,7 +2631,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         {
                             for (int i = pStartIdx; i < nodeIds.Length; i++)
                             {
-                                if (_roadblockNodes.Contains(nodeIds[i]))
+                                if (_roadblockNodes.ContainsKey(nodeIds[i]))
                                 {
                                     counter.RecordUnresolved();
                                     break;
@@ -2461,10 +2656,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 if (_roadblockNodes.Count == 0) return;
 
+                int stepsToTile = 0;
+                int prevStepTile = p.NodeId;
                 for (int i = pStartIdx; i < nodeIds.Length; i++)
                 {
                     int tile = nodeIds[i];
-                    if (!_roadblockNodes.Contains(tile)) continue;
+                    if (tile != prevStepTile) { stepsToTile++; prevStepTile = tile; }
+                    if (!_roadblockNodes.TryGetValue(tile, out var forcedFlags)) continue;
                     bool isLastInPacket = (i == nodeIds.Length - 1);
                     if (!floating)
                     {
@@ -2474,12 +2672,25 @@ namespace MonsterPathPredictor.ReplayCertifier
                         }
                         else if (isEnd)
                         {
-                            counter.RecordMatch("roadblockForcedStop");
+                            // Codex #8 + V13-R1-M22: Require positively known remaining steps > stepsToTile
+                            // before crediting forced stopping (natural final step is no-op; unknown budget is Unresolved)!
+                            bool hasKnownBudget = p.RemainingRollSteps > 0;
+                            int remainingAfter = hasKnownBudget ? (p.RemainingRollSteps - stepsToTile) : -1;
+                            if (hasKnownBudget && remainingAfter <= 0)
+                                break;
+                            if (!hasKnownBudget)
+                            {
+                                counter.RecordUnresolved();
+                                break;
+                            }
+                            counter.RecordMatch(ForcedStopSubMatchKey(forcedFlags));
                         }
                         else
                         {
-                            // Wait for next packet or turn end before certifying forced stop (R1-M19 / R4-M11).
-                            _pendingRoadblockStopTileByPlayer[actorId] = (tile, p.Incarnation);
+                            // Wait for next packet or turn end before certifying forced stop (R1-M19 / R4-M11 / V13-R1-M22).
+                            bool hasKnownBudget = p.RemainingRollSteps > 0;
+                            int remainingAfter = hasKnownBudget ? (p.RemainingRollSteps - stepsToTile) : -1;
+                            _pendingRoadblockStopTileByPlayer[actorId] = (tile, p.Incarnation, forcedFlags, hasKnownBudget, remainingAfter);
                         }
                     }
                     else if (!isLastInPacket)

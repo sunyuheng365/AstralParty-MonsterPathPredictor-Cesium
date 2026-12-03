@@ -26,6 +26,7 @@ namespace MonsterPathPredictor.Core
             public int SkillId;
             public int BaseRemaining;
             public int BaseRound;
+            public int CastRound;
             public long LastAppliedSeq;
             public int IncarnationToken;
             public bool Known;
@@ -58,6 +59,38 @@ namespace MonsterPathPredictor.Core
             _overflowedUnknownUnits.Clear();
             _lastFullSnapshotSeq = 0;
             _wildcardOverflowMaxLostSeq = 0;
+        }
+
+        /// <summary>
+        /// V13-R1-M13: Drops only pre-snapshot entries cast in <paramref name="snapshotRound"/> (or later) before
+        /// an omitted-key snapshot of <paramref name="snapshotRound"/>, preserving earlier-round casts (e.g. R5 -> R6
+        /// Pirate CD 3 -> 2 -> 2 even when another unit rolls or mutates in R6 before the first forward R6 1113).
+        /// </summary>
+        internal void InvalidatePreSnapshotEntriesAtOrAfterRound(
+            int snapshotRound,
+            long cutoffSeq,
+            HashSet<long> explicitSnapshotKnownUnitIds = null)
+        {
+            if (snapshotRound <= 0 || _entries.Count == 0) return;
+            List<long> toRemove = null;
+            foreach (var kv in _entries)
+            {
+                var e = kv.Value;
+                // V13-R1-M13: Do not wipe a same-round cast entry BEFORE ReplaceFromFullSnapshotDetailed when the
+                // incoming snapshot explicitly confirms that monster's CD, so the explicit replacement inherits
+                // CastRound = snapshotRound and can still be invalidated by a later pre-cast rewind snapshot!
+                if (explicitSnapshotKnownUnitIds != null && explicitSnapshotKnownUnitIds.Contains(kv.Key))
+                    continue;
+                if (e != null && e.CastRound >= snapshotRound && (cutoffSeq <= 0 || e.LastAppliedSeq <= cutoffSeq))
+                {
+                    if (toRemove == null) toRemove = new List<long>(4);
+                    toRemove.Add(kv.Key);
+                }
+            }
+            if (toRemove != null)
+            {
+                for (int i = 0; i < toRemove.Count; i++) _entries.Remove(toRemove[i]);
+            }
         }
 
         public void MarkQueueOverflow()
@@ -120,31 +153,112 @@ namespace MonsterPathPredictor.Core
 
         /// <summary>
         /// Authoritatively replaces all tracked monster cooldowns from a full snapshot (<c>1003</c>/<c>1113</c>).
+        /// For heroes whose snapshots omit their cooldown key (e.g. 1004 海盗王嘎呜, Codex #7), preserves an
+        /// uninterrupted prior observed cooldown for the same monster and hero unless round regressed or overflowed.
         /// </summary>
         public void ReplaceFromFullSnapshot(
             long snapshotSeq,
             int snapshotRound,
             IReadOnlyList<(long MonsterId, int HeroId, int SkillId, int RemainingCd, bool Known)> snapshotMonsters)
         {
+            if (snapshotMonsters == null)
+            {
+                ReplaceFromFullSnapshotDetailed(snapshotSeq, snapshotRound, null);
+                return;
+            }
+            var upgraded = new List<(long MonsterId, int HeroId, int SkillId, int RemainingCd, bool Known, SnapshotSkillCdPayloadKind PayloadKind, bool SameIncarnation)>(snapshotMonsters.Count);
+            for (int i = 0; i < snapshotMonsters.Count; i++)
+            {
+                var sm = snapshotMonsters[i];
+                var kind = sm.Known
+                    ? SnapshotSkillCdPayloadKind.ExplicitKnown
+                    : (MonsterDiceModel.OmitsSnapshotSkillCdKey(sm.HeroId) ? SnapshotSkillCdPayloadKind.MissingKey : SnapshotSkillCdPayloadKind.ExplicitSentinel);
+                upgraded.Add((sm.MonsterId, sm.HeroId, sm.SkillId, sm.RemainingCd, sm.Known, kind, true));
+            }
+            ReplaceFromFullSnapshotDetailed(snapshotSeq, snapshotRound, upgraded);
+        }
+
+        /// <summary>
+        /// V13-R1-M13: PayloadKind- and incarnation-aware full snapshot replacement (distinct method name so
+        /// <c>ReplaceFromFullSnapshot(seq, round, null)</c> remains source-compatible with v1.2.0 without CS0121!).
+        /// Preserves prior cast CD ONLY on a genuine omitted-key payload (<see cref="SnapshotSkillCdPayloadKind.MissingKey"/>)
+        /// for a forward same-incarnation transition (NEVER on <see cref="SnapshotSkillCdPayloadKind.ExplicitSentinel"/>)!
+        /// </summary>
+        public void ReplaceFromFullSnapshotDetailed(
+            long snapshotSeq,
+            int snapshotRound,
+            IReadOnlyList<(long MonsterId, int HeroId, int SkillId, int RemainingCd, bool Known, SnapshotSkillCdPayloadKind PayloadKind, bool SameIncarnation)> snapshotMonsters)
+        {
             if (snapshotSeq > 0 && snapshotSeq < _lastFullSnapshotSeq) return;
+            int normRound = NormalizeRound(snapshotRound);
+            Dictionary<long, Entry> preservedForOmittedKey = null;
+            if (snapshotMonsters != null && _entries.Count > 0)
+            {
+                for (int i = 0; i < snapshotMonsters.Count; i++)
+                {
+                    var sm = snapshotMonsters[i];
+                    if (sm.MonsterId <= 0 || sm.Known || !sm.SameIncarnation ||
+                        sm.PayloadKind != SnapshotSkillCdPayloadKind.MissingKey ||
+                        !MonsterDiceModel.OmitsSnapshotSkillCdKey(sm.HeroId))
+                    {
+                        continue;
+                    }
+                    if (!IsUnitOverflowedUnknown(sm.MonsterId) &&
+                        _entries.TryGetValue(sm.MonsterId, out var prev) &&
+                        prev != null && prev.Known && prev.HeroId == sm.HeroId &&
+                        prev.BaseRemaining >= 0 && prev.BaseRound <= normRound)
+                    {
+                        if (preservedForOmittedKey == null) preservedForOmittedKey = new Dictionary<long, Entry>(2);
+                        preservedForOmittedKey[sm.MonsterId] = prev;
+                    }
+                }
+            }
+
+            var prevCastRoundByMonster = _entries.Count > 0 ? new Dictionary<long, (int CastRound, int ExpectedAtSnap)>(_entries.Count) : null;
+            if (prevCastRoundByMonster != null)
+            {
+                foreach (var kv in _entries)
+                {
+                    var prev = kv.Value;
+                    if (prev != null && prev.Known && prev.CastRound > 0 && prev.CastRound <= normRound)
+                    {
+                        int expectedAtSnap = Math.Max(0, prev.BaseRemaining - Math.Max(0, normRound - prev.BaseRound));
+                        if (expectedAtSnap > 0) prevCastRoundByMonster[kv.Key] = (prev.CastRound, expectedAtSnap);
+                    }
+                }
+            }
+
             _lastFullSnapshotSeq = snapshotSeq;
             _wildcardOverflowMaxLostSeq = 0;
             _overflowedUnknownUnits.Clear();
             _entries.Clear();
 
             if (snapshotMonsters == null) return;
-            int normRound = NormalizeRound(snapshotRound);
             for (int i = 0; i < snapshotMonsters.Count; i++)
             {
                 var sm = snapshotMonsters[i];
                 if (sm.MonsterId <= 0) continue;
                 bool valid = sm.Known && sm.RemainingCd >= 0 && sm.RemainingCd <= MaxPlausibleCooldown;
+                if (!valid && preservedForOmittedKey != null && preservedForOmittedKey.TryGetValue(sm.MonsterId, out var keep))
+                {
+                    keep.LastAppliedSeq = snapshotSeq;
+                    _entries[sm.MonsterId] = keep;
+                    continue;
+                }
+                int inheritedCastRound = 0;
+                if (valid && sm.SameIncarnation && sm.RemainingCd > 0 && prevCastRoundByMonster != null &&
+                    prevCastRoundByMonster.TryGetValue(sm.MonsterId, out var pcr) &&
+                    sm.RemainingCd == pcr.ExpectedAtSnap)
+                {
+                    inheritedCastRound = pcr.CastRound;
+                }
                 _entries[sm.MonsterId] = new Entry
                 {
                     HeroId = sm.HeroId,
                     SkillId = sm.SkillId > 0 ? sm.SkillId : MonsterDiceModel.GetModeledActiveSkillId(sm.HeroId),
                     BaseRemaining = valid ? sm.RemainingCd : -1,
                     BaseRound = normRound,
+                    CastRound = inheritedCastRound,
                     LastAppliedSeq = snapshotSeq,
                     IncarnationToken = 1,
                     Known = valid
@@ -245,11 +359,13 @@ namespace MonsterPathPredictor.Core
             if (isSentinel || appliedCd >= SentinelCooldownThreshold)
             {
                 // R1-M8: Sentinel cooldown (e.g. 98) means remaining CD is unknown; mark unknown instead of guessing default!
+                int normCastRound = NormalizeRound(round);
                 if (_entries.TryGetValue(monsterId, out var sEntry))
                 {
                     if (eventSeq > 0 && sEntry.LastAppliedSeq >= eventSeq) return false;
                     sEntry.BaseRemaining = -1;
-                    sEntry.BaseRound = NormalizeRound(round);
+                    sEntry.BaseRound = normCastRound;
+                    sEntry.CastRound = normCastRound;
                     sEntry.LastAppliedSeq = eventSeq;
                     sEntry.Known = false;
                 }
@@ -260,7 +376,8 @@ namespace MonsterPathPredictor.Core
                         HeroId = heroId,
                         SkillId = expectedSkill > 0 ? expectedSkill : castSkillId,
                         BaseRemaining = -1,
-                        BaseRound = NormalizeRound(round),
+                        BaseRound = normCastRound,
+                        CastRound = normCastRound,
                         LastAppliedSeq = eventSeq,
                         IncarnationToken = 1,
                         Known = false
@@ -276,13 +393,15 @@ namespace MonsterPathPredictor.Core
             }
             if (resolvedCd <= 0 || resolvedCd > MaxPlausibleCooldown) return false;
 
+            int castNormRound = NormalizeRound(round);
             if (_entries.TryGetValue(monsterId, out var existing))
             {
                 if (eventSeq > 0 && existing.LastAppliedSeq >= eventSeq) return false;
                 existing.HeroId = heroId > 0 ? heroId : existing.HeroId;
                 existing.SkillId = expectedSkill > 0 ? expectedSkill : (castSkillId > 0 ? castSkillId : existing.SkillId);
                 existing.BaseRemaining = resolvedCd;
-                existing.BaseRound = NormalizeRound(round);
+                existing.BaseRound = castNormRound;
+                existing.CastRound = castNormRound;
                 existing.LastAppliedSeq = eventSeq;
                 existing.Known = true;
                 return true;
@@ -293,7 +412,8 @@ namespace MonsterPathPredictor.Core
                 HeroId = heroId,
                 SkillId = expectedSkill > 0 ? expectedSkill : castSkillId,
                 BaseRemaining = resolvedCd,
-                BaseRound = NormalizeRound(round),
+                BaseRound = castNormRound,
+                CastRound = castNormRound,
                 LastAppliedSeq = eventSeq,
                 IncarnationToken = 1,
                 Known = true
@@ -394,7 +514,14 @@ namespace MonsterPathPredictor.Core
             if (skillId <= 0) return SnapshotSkillCdPayloadKind.NotModeled;
             if (skillCds == null || skillCds.Count == 0 || !skillCds.TryGetValue(skillId, out int raw))
             {
-                // Server omits key once cooldown reaches 0.
+                // Codex #7: Heroes like 1004 (海盗王嘎呜) omit their cooldown key from snapshots even while on CD.
+                if (MonsterDiceModel.OmitsSnapshotSkillCdKey(heroId))
+                {
+                    remaining = -1;
+                    known = false;
+                    return SnapshotSkillCdPayloadKind.MissingKey;
+                }
+                // Standard heroes omit the key once cooldown reaches 0.
                 remaining = 0;
                 known = true;
                 return SnapshotSkillCdPayloadKind.MissingKey;
@@ -447,8 +574,24 @@ namespace MonsterPathPredictor.Core
         {
             appliedCd = -1;
             isSentinel = true;
-            if (skillId <= 0 || skillCds == null || !skillCds.TryGetValue(skillId, out int raw))
+            if (skillId <= 0)
                 return;
+            if (skillCds == null || !skillCds.TryGetValue(skillId, out int raw))
+            {
+                // Codex #7: Heroes like 1004 (海盗王嘎呜) omit SkillCds on BOTH snapshots AND 5056 casts;
+                // use their verified constant cooldown (3) when key is absent!
+                int heroId = MonsterDiceModel.ResolveHeroIdForActiveSkill(skillId, 0);
+                if (heroId > 0 && MonsterDiceModel.OmitsSnapshotSkillCdKey(heroId))
+                {
+                    int defCd = MonsterDiceModel.GetDefaultModeledSkillCooldown(heroId);
+                    if (defCd > 0 && defCd <= MaxPlausibleCooldown)
+                    {
+                        appliedCd = defCd;
+                        isSentinel = false;
+                    }
+                }
+                return;
+            }
             appliedCd = raw;
             if (raw > 0 && raw <= MaxPlausibleCooldown && raw < SentinelCooldownThreshold)
             {

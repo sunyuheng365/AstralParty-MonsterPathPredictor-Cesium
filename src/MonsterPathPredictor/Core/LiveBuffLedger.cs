@@ -26,7 +26,7 @@ namespace MonsterPathPredictor.Core
             BuffId = buffId;
             Progress = progress;
             SourceSkillId = sourceSkillId;
-            HasExplicitKey = hasExplicitKey || uniqueId != 0;
+            HasExplicitKey = hasExplicitKey;
         }
     }
 
@@ -59,7 +59,17 @@ namespace MonsterPathPredictor.Core
         public bool HasSkillDamageMinusOne { get; }
         public bool HasSkillDamageVuln { get; }
         public bool HasWhetstoneLowHpBuff { get; }
+        public bool HasWhetstoneActiveBuff { get; }
         public bool HasNancyFirewallCloseRangeBuff { get; }
+        public bool HasNancyFirewallBuff { get; }
+        public bool HasNancyPvePassiveBuff { get; }
+        public bool HasMapDamageMinusTwoBuff { get; }
+        public bool HasGawuAttentionBuff { get; }
+        public bool HasRemoldBuff { get; }
+        public bool HasGawuHighDiffPassiveBuff { get; }
+        public int SkillDamageVulnStacks { get; }
+        public int SkillDamageFlatReduction { get; }
+        public bool HasPartner306ReduceBuff { get; }
 
         /// <summary>
         /// Preserved 9-argument constructor for binary compatibility with precompiled consumers.
@@ -180,7 +190,14 @@ namespace MonsterPathPredictor.Core
             HasSkillDamageMinusOne = hasSkillDamageMinusOne;
             HasSkillDamageVuln = hasSkillDamageVuln;
             HasWhetstoneLowHpBuff = false;
+            HasWhetstoneActiveBuff = false;
             HasNancyFirewallCloseRangeBuff = false;
+            HasNancyFirewallBuff = false;
+            HasNancyPvePassiveBuff = false;
+            HasMapDamageMinusTwoBuff = false;
+            HasGawuAttentionBuff = false;
+            HasRemoldBuff = false;
+            HasGawuHighDiffPassiveBuff = false;
         }
 
         internal LiveBuffSummary(
@@ -206,7 +223,17 @@ namespace MonsterPathPredictor.Core
             bool hasSkillDamageMinusOne,
             bool hasSkillDamageVuln,
             bool hasWhetstoneLowHpBuff,
-            bool hasNancyFirewallCloseRangeBuff)
+            bool hasNancyFirewallCloseRangeBuff,
+            bool hasWhetstoneActiveBuff = false,
+            bool hasNancyFirewallBuff = false,
+            bool hasNancyPvePassiveBuff = false,
+            bool hasMapDamageMinusTwoBuff = false,
+            bool hasGawuAttentionBuff = false,
+            bool hasRemoldBuff = false,
+            bool hasGawuHighDiffPassiveBuff = false,
+            int skillDamageVulnStacks = 0,
+            int skillDamageFlatReduction = 0,
+            bool hasPartner306ReduceBuff = false)
             : this(
                 hasConfirmedData,
                 hasProblemStudent,
@@ -231,7 +258,17 @@ namespace MonsterPathPredictor.Core
                 hasSkillDamageVuln)
         {
             HasWhetstoneLowHpBuff = hasWhetstoneLowHpBuff;
+            HasWhetstoneActiveBuff = hasWhetstoneActiveBuff;
             HasNancyFirewallCloseRangeBuff = hasNancyFirewallCloseRangeBuff;
+            HasNancyFirewallBuff = hasNancyFirewallBuff;
+            HasNancyPvePassiveBuff = hasNancyPvePassiveBuff;
+            HasMapDamageMinusTwoBuff = hasMapDamageMinusTwoBuff;
+            HasGawuAttentionBuff = hasGawuAttentionBuff;
+            HasRemoldBuff = hasRemoldBuff;
+            HasGawuHighDiffPassiveBuff = hasGawuHighDiffPassiveBuff;
+            SkillDamageVulnStacks = skillDamageVulnStacks > 0 ? skillDamageVulnStacks : (hasSkillDamageVuln ? 1 : 0);
+            SkillDamageFlatReduction = skillDamageFlatReduction > 0 ? skillDamageFlatReduction : 0;
+            HasPartner306ReduceBuff = hasPartner306ReduceBuff;
         }
     }
 
@@ -245,11 +282,13 @@ namespace MonsterPathPredictor.Core
         private readonly Dictionary<long, LiveBuffEntry> _byUniqueId = new Dictionary<long, LiveBuffEntry>();
         private readonly List<(int Op, List<LiveBuffEntry> Entries)> _pendingIncrementalOps = new List<(int, List<LiveBuffEntry>)>(8);
         private readonly HashSet<int> _explicitlyRemovedBuffIds = new HashSet<int>();
+        private readonly HashSet<int> _explicitlyChangedBuffIds = new HashSet<int>();
         private long _syntheticKeyCounter = -1;
         private bool _hasConfirmedState;
         private bool _hasCompleteInventory;
         private bool _wardenRevealedLatched;
         private bool _hasObservedProtocolOps;
+        private LiveBuffEntry? _pendingAlanaShieldAttention;
 
         public bool HasConfirmedState => _hasConfirmedState;
         public bool HasCompleteInventory => _hasCompleteInventory;
@@ -258,16 +297,39 @@ namespace MonsterPathPredictor.Core
         public int Count => _byUniqueId.Count;
 
         public bool WasBuffExplicitlyRemoved(int buffId) => _explicitlyRemovedBuffIds.Contains(buffId);
+        public bool WasBuffExplicitlyChangedOrRemoved(int buffId) => _explicitlyRemovedBuffIds.Contains(buffId) || _explicitlyChangedBuffIds.Contains(buffId);
 
         public void ClearAll()
         {
             _byUniqueId.Clear();
             _pendingIncrementalOps.Clear();
             _explicitlyRemovedBuffIds.Clear();
+            _explicitlyChangedBuffIds.Clear();
             _hasConfirmedState = false;
             _hasCompleteInventory = false;
             _wardenRevealedLatched = false;
             _hasObservedProtocolOps = false;
+            _pendingAlanaShieldAttention = null;
+        }
+
+        internal LiveBuffMap Clone()
+        {
+            var copy = new LiveBuffMap();
+            foreach (var kv in _byUniqueId) copy._byUniqueId[kv.Key] = kv.Value;
+            for (int i = 0; i < _pendingIncrementalOps.Count; i++)
+            {
+                var item = _pendingIncrementalOps[i];
+                copy._pendingIncrementalOps.Add((item.Op, new List<LiveBuffEntry>(item.Entries)));
+            }
+            foreach (int r in _explicitlyRemovedBuffIds) copy._explicitlyRemovedBuffIds.Add(r);
+            foreach (int c in _explicitlyChangedBuffIds) copy._explicitlyChangedBuffIds.Add(c);
+            copy._syntheticKeyCounter = _syntheticKeyCounter;
+            copy._hasConfirmedState = _hasConfirmedState;
+            copy._hasCompleteInventory = _hasCompleteInventory;
+            copy._wardenRevealedLatched = _wardenRevealedLatched;
+            copy._hasObservedProtocolOps = _hasObservedProtocolOps;
+            copy._pendingAlanaShieldAttention = _pendingAlanaShieldAttention;
+            return copy;
         }
 
         public void ApplyFullReplace(IReadOnlyList<LiveBuffEntry> entries)
@@ -275,9 +337,11 @@ namespace MonsterPathPredictor.Core
             _byUniqueId.Clear();
             _pendingIncrementalOps.Clear();
             _explicitlyRemovedBuffIds.Clear();
+            _explicitlyChangedBuffIds.Clear();
             _hasConfirmedState = true;
             _hasCompleteInventory = true;
             _hasObservedProtocolOps = false;
+            _pendingAlanaShieldAttention = null;
             if (entries == null) return;
             for (int i = 0; i < entries.Count; i++)
             {
@@ -311,17 +375,68 @@ namespace MonsterPathPredictor.Core
             }
             _pendingIncrementalOps.Clear();
             _explicitlyRemovedBuffIds.Clear();
+            _explicitlyChangedBuffIds.Clear();
+        }
+
+        public void ExpirePendingAlanaShieldAttention()
+        {
+            _pendingAlanaShieldAttention = null;
         }
 
         public void ApplyOperation(int op, IReadOnlyList<LiveBuffEntry> entries)
         {
+            ApplyOperation(op, entries, causeId: 0);
+        }
+
+        public void ApplyOperation(int op, IReadOnlyList<LiveBuffEntry> entries, long causeId)
+        {
             if (op == 0)
             {
+                // Empirically verified server wire quirk (4/4 across 1,800 replays): when 107301 (CollectorBear)
+                // hits a player protected by 1071101 (Alana shield), frame N inserts 10711103 and frame N+1 emits
+                // an unattributed (cause=0) stale Op=0 buff list clearing 1071101 that omits the just-inserted
+                // 10711103 UID even though the server keeps 10711103 alive until 1071 consumes/deletes it.
+                // V13-R1-M10: Scope preservation strictly to the immediate causeId==0 shield-cleanup Op=0 when incoming
+                // has NO shield & NO 10711103, and consume/expire the pending latch unconditionally!
+                LiveBuffEntry? preserveAttn = null;
+                if (causeId == 0 && _pendingAlanaShieldAttention.HasValue && ContainsBuff(MonsterDiceModel.BuffIdSkillDamageInvuln_107))
+                {
+                    bool incomingHasShield = false;
+                    bool incomingHasAnyAttn = false;
+                    var pending = _pendingAlanaShieldAttention.Value;
+                    if (entries != null)
+                    {
+                        for (int i = 0; i < entries.Count; i++)
+                        {
+                            if (entries[i].BuffId == MonsterDiceModel.BuffIdSkillDamageInvuln_107) incomingHasShield = true;
+                            if (entries[i].BuffId == MonsterDiceModel.BuffIdGawuAttention_10711103) incomingHasAnyAttn = true;
+                        }
+                    }
+                    if (!incomingHasShield && !incomingHasAnyAttn)
+                        preserveAttn = pending;
+                }
+                _pendingAlanaShieldAttention = null;
                 ApplyFullReplace(entries);
+                if (preserveAttn.HasValue) PutEntry(preserveAttn.Value);
                 _hasObservedProtocolOps = true;
                 return;
             }
             if (entries == null) return;
+            // V13-R1-M10: Any intervening buff operation that is NOT a fresh Bear 107301 insert under active 1071101
+            // expires the pending single-frame shield-cleanup preservation latch so later cause=0 Op=0 never resurrects!
+            LiveBuffEntry? newlyArmedAlanaAttn = null;
+            if (op == 1 && ContainsBuff(MonsterDiceModel.BuffIdSkillDamageInvuln_107))
+            {
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    if (entries[i].BuffId == MonsterDiceModel.BuffIdGawuAttention_10711103 &&
+                        entries[i].SourceSkillId == MonsterDiceModel.SkillIdCollectorBear_107301)
+                    {
+                        newlyArmedAlanaAttn = entries[i];
+                    }
+                }
+            }
+            _pendingAlanaShieldAttention = newlyArmedAlanaAttn;
             _hasConfirmedState = true;
             _hasObservedProtocolOps = true;
             ApplyIncrementalEntries(op, entries, recordPending: !_hasCompleteInventory);
@@ -437,11 +552,12 @@ namespace MonsterPathPredictor.Core
                 }
                 else if (op == 3)
                 {
+                    if (recordPending && e.BuffId > 0) _explicitlyChangedBuffIds.Add(e.BuffId);
                     // Shipped BuffContainer.ChangeBuff requires _buffDict.ContainsKey(Buff.UniqueId) before assignment.
                     // Never invent an entry or latch reveal for an unconfirmed key; honor explicit key 0 ONLY when
                     // key 0 is genuinely present in _byUniqueId!
-                    bool hasKey = e.HasExplicitKey || e.UniqueId != 0;
-                    if (!hasKey || !_byUniqueId.ContainsKey(e.UniqueId)) continue;
+                    bool hasKey = e.HasExplicitKey || e.UniqueId > 0;
+                    if (!hasKey || !_byUniqueId.TryGetValue(e.UniqueId, out var existingEntry) || !existingEntry.HasExplicitKey) continue;
                     if (e.BuffId > 0) _explicitlyRemovedBuffIds.Remove(e.BuffId);
                     PutEntry(e);
                 }
@@ -451,8 +567,30 @@ namespace MonsterPathPredictor.Core
         private void PutEntry(LiveBuffEntry e)
         {
             if (e.BuffId <= 0) return;
-            bool explicitKey = e.HasExplicitKey || e.UniqueId != 0;
-            long key = explicitKey ? e.UniqueId : (_syntheticKeyCounter--);
+            // V13-R1-M11: Never treat restored negative synthetic keys (HasExplicitKey == false, UniqueId < 0)
+            // as explicit server UIDs, and always keep _syntheticKeyCounter strictly below all keys so unkeyed
+            // incremental additions can NEVER collide with or overwrite baseline synthetic entries!
+            bool explicitKey = e.HasExplicitKey || e.UniqueId > 0;
+            long key;
+            if (explicitKey)
+            {
+                key = e.UniqueId;
+                if (key <= _syntheticKeyCounter) _syntheticKeyCounter = key - 1;
+                // V13-R1-M11: Never allow an explicit key (even negative, e.g. -1) to overwrite an existing
+                // unkeyed synthetic entry occupying that slot — relocate the anonymous entry first!
+                if (_byUniqueId.TryGetValue(key, out var colliding) && !colliding.HasExplicitKey)
+                {
+                    long relocatedKey;
+                    do { relocatedKey = _syntheticKeyCounter--; }
+                    while (relocatedKey == key || _byUniqueId.ContainsKey(relocatedKey));
+                    _byUniqueId[relocatedKey] = new LiveBuffEntry(relocatedKey, colliding.BuffId, colliding.Progress, colliding.SourceSkillId, hasExplicitKey: false);
+                }
+            }
+            else
+            {
+                do { key = _syntheticKeyCounter--; }
+                while (_byUniqueId.ContainsKey(key));
+            }
             _byUniqueId[key] = new LiveBuffEntry(key, e.BuffId, e.Progress, e.SourceSkillId, hasExplicitKey: explicitKey);
             if (e.BuffId == 10671303 || (e.BuffId == 10671301 && e.Progress > 0))
             {
@@ -462,9 +600,14 @@ namespace MonsterPathPredictor.Core
 
         private void RemoveEntry(LiveBuffEntry e)
         {
-            if (e.HasExplicitKey || e.UniqueId != 0)
+            if (e.HasExplicitKey || e.UniqueId > 0)
             {
-                _byUniqueId.Remove(e.UniqueId);
+                // V13-R1-M11: Keyed removal must NEVER delete an anonymous synthetic entry (HasExplicitKey == false)
+                // whose internal negative storage key happens to collide with e.UniqueId (e.g. -1)!
+                if (_byUniqueId.TryGetValue(e.UniqueId, out var existingEntry) && existingEntry.HasExplicitKey)
+                {
+                    _byUniqueId.Remove(e.UniqueId);
+                }
                 return;
             }
             // Fallback when UniqueId is unavailable: remove a single matching BuffId instance.
@@ -496,6 +639,46 @@ namespace MonsterPathPredictor.Core
             return uniqueId > 0 && _byUniqueId.ContainsKey(uniqueId);
         }
 
+        internal bool ContainsExplicitKey(long uniqueId)
+        {
+            return _byUniqueId.TryGetValue(uniqueId, out var e) && e.HasExplicitKey;
+        }
+
+        public List<LiveBuffEntry> SnapshotEntries()
+        {
+            var list = new List<LiveBuffEntry>(_byUniqueId.Count);
+            foreach (var kv in _byUniqueId)
+            {
+                var v = kv.Value;
+                list.Add(v.HasExplicitKey
+                    ? v
+                    : new LiveBuffEntry(0L, v.BuffId, v.Progress, v.SourceSkillId, hasExplicitKey: false));
+            }
+            return list;
+        }
+
+        /// <summary>
+        /// V13-R1-M11: Replays this partial ledger's UID-level incremental operations (Op 1/2/3) over a cached
+        /// baseline buff list before summarizing, so removing one buff (e.g. 5006001) preserves unrelated cached
+        /// buffs (e.g. 5007002) and exact remaining stacks.
+        /// </summary>
+        public LiveBuffSummary BuildMergedSummaryOverBaseline(
+            IReadOnlyList<LiveBuffEntry> baselineEntries,
+            HashSet<int> excludedIds,
+            out bool hasExcluded)
+        {
+            var merged = new LiveBuffMap();
+            merged.ApplyFullReplace(baselineEntries);
+            for (int i = 0; i < _pendingIncrementalOps.Count; i++)
+            {
+                var (op, ops) = _pendingIncrementalOps[i];
+                merged.ApplyIncrementalEntries(op, ops, recordPending: false);
+            }
+            merged._hasCompleteInventory = false;
+            hasExcluded = merged.HasAnyExcludedBuff(excludedIds);
+            return merged.BuildSummary();
+        }
+
         public int CountBuffInstances(int buffId)
         {
             int count = 0;
@@ -506,11 +689,21 @@ namespace MonsterPathPredictor.Core
             return count;
         }
 
+        public int SumBuffProgress(int buffId)
+        {
+            int total = 0;
+            foreach (var kv in _byUniqueId)
+            {
+                if (kv.Value.BuffId == buffId && kv.Value.Progress > 0) total += kv.Value.Progress;
+            }
+            return total;
+        }
+
         public bool TryFindBuffUniqueId(int buffId, out long uniqueId)
         {
             foreach (var kv in _byUniqueId)
             {
-                if (kv.Value.BuffId == buffId && kv.Key > 0)
+                if (kv.Value.BuffId == buffId && kv.Value.HasExplicitKey)
                 {
                     uniqueId = kv.Key;
                     return true;
@@ -556,8 +749,18 @@ namespace MonsterPathPredictor.Core
             bool skillDmgMinusOne = false;
             bool skillDmgVuln = false;
             bool whetstoneLowHp = false;
+            bool whetstoneActive = false;
             bool nancyFirewall = false;
             bool nancyPvePassive = false;
+            bool mapMinusTwo = false;
+            bool gawuAttention = false;
+            bool remoldMark = false;
+            bool gawuHighDiffPassive = false;
+            int vulnStacks = 0;
+            bool hasRelicMinusOne = false;
+            bool hasHero106VirtualLowHp = false;
+            int relicShield50060Stacks = 0;
+            bool hasPartner306Reduce = false;
 
             foreach (var kv in _byUniqueId)
             {
@@ -567,10 +770,24 @@ namespace MonsterPathPredictor.Core
                 {
                     skillDmgMinusOne = true;
                     if (b.BuffId == MonsterDiceModel.BuffIdWhetstoneLowHpMinusOne_50082) whetstoneLowHp = true;
+                    else if (b.BuffId == MonsterDiceModel.BuffIdWhetstoneActiveMinusOne_50082) whetstoneActive = true;
                     else if (b.BuffId == MonsterDiceModel.BuffIdNancyFirewall_120) nancyFirewall = true;
                 }
-                else if (MonsterDiceModel.IsSkillDamagePlusOneVulnBuff(b.BuffId)) skillDmgVuln = true;
+                else if (MonsterDiceModel.IsSkillDamagePlusOneVulnBuff(b.BuffId))
+                {
+                    skillDmgVuln = true;
+                    vulnStacks++;
+                }
                 else if (b.BuffId == MonsterDiceModel.BuffIdNancyPvePassive_120) nancyPvePassive = true;
+                else if (b.BuffId == MonsterDiceModel.BuffIdMapShieldMinusTwo_8000001) mapMinusTwo = true;
+                else if (b.BuffId == MonsterDiceModel.BuffIdGawuAttention_10711103) gawuAttention = true;
+                else if (b.BuffId == MonsterDiceModel.BuffIdRemold_10009) remoldMark = true;
+                else if (b.BuffId == MonsterDiceModel.BuffIdGawuHighDiffPassive_10711301) gawuHighDiffPassive = true;
+                else if (b.BuffId == MonsterDiceModel.BuffIdRelicMinusOne_5007002) hasRelicMinusOne = true;
+                else if (b.BuffId == MonsterDiceModel.BuffIdHero106VirtualLowHp_1060102) hasHero106VirtualLowHp = true;
+                else if (b.BuffId == MonsterDiceModel.BuffIdRelicShieldMinusTwoPerStack_5006001 && b.Progress > 0)
+                    relicShield50060Stacks += b.Progress;
+                else if (b.BuffId == MonsterDiceModel.BuffIdPartner306Reduce_3061301) hasPartner306Reduce = true;
                 switch (b.BuffId)
                 {
                     case 2101001: ps = true; break;
@@ -618,12 +835,23 @@ namespace MonsterPathPredictor.Core
                 }
             }
             if (wardenRev) _wardenRevealedLatched = true;
-            bool firewallCloseRange = nancyFirewall && (nancyPvePassive || !_hasCompleteInventory);
+            bool effectiveWhetstoneActive = whetstoneActive || (whetstoneLowHp && hasHero106VirtualLowHp);
+            // V13-R1-M8: Project raw firewall flag (1201202) independently so firewall-only complete inventories
+            // are preserved for MonsterDiceModel.GetFeasibleSkillDamageBounds!
+            bool firewallCloseRange = nancyFirewall;
+            int flatRed = (hasRelicMinusOne ? 1 : 0) + relicShield50060Stacks * 2;
             return new LiveBuffSummary(true, ps, md, tc, stealth, wardenRev, crimeProg, taunt, tauntSkill,
                 fixed4, fixed3, imm1031, imm1032, unlock1032, hasCompleteInventory: _hasCompleteInventory,
                 hasSwallowHasteBuff: swallowHaste, hasLonelyHasteBuff: lonelyHaste, hasFloatingRoadblockPass: floatingPass,
                 hasSkillDamageInvuln: skillDmgInvuln, hasSkillDamageMinusOne: skillDmgMinusOne, hasSkillDamageVuln: skillDmgVuln,
-                hasWhetstoneLowHpBuff: whetstoneLowHp, hasNancyFirewallCloseRangeBuff: firewallCloseRange);
+                hasWhetstoneLowHpBuff: whetstoneLowHp, hasNancyFirewallCloseRangeBuff: firewallCloseRange,
+                hasWhetstoneActiveBuff: effectiveWhetstoneActive, hasNancyFirewallBuff: nancyFirewall,
+                hasNancyPvePassiveBuff: nancyPvePassive, hasMapDamageMinusTwoBuff: mapMinusTwo,
+                hasGawuAttentionBuff: gawuAttention, hasRemoldBuff: remoldMark,
+                hasGawuHighDiffPassiveBuff: gawuHighDiffPassive,
+                skillDamageVulnStacks: vulnStacks,
+                skillDamageFlatReduction: flatRed,
+                hasPartner306ReduceBuff: hasPartner306Reduce);
         }
     }
 

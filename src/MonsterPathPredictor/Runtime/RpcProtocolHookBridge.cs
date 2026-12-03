@@ -27,6 +27,7 @@ namespace MonsterPathPredictor.Runtime
         public event Action<BossSleepS2C> BossSleepReceived;
         public event Action<MapEventS2C> MapEventReceived;
         public event Action<LandBuffsS2C> LandBuffsReceived;
+        public event Action<LandTypeChangeS2C> LandTypeChangeReceived;
         public event Action<StopOrContinueS2C> StopOrContinueReceived;
         public event Action<party.model.Room> FullRoomSnapshotReceived;
         public event Action<party.model.Room> ReplaySnapshotReceived;
@@ -288,6 +289,7 @@ namespace MonsterPathPredictor.Runtime
         private readonly Slot<BossSleepS2CRPC.OnBossSleepS2CServerDelegate> _bossSleep = new Slot<BossSleepS2CRPC.OnBossSleepS2CServerDelegate>();
         private readonly Slot<MapEventS2CRPC.OnMapEventS2CServerDelegate> _mapEvent = new Slot<MapEventS2CRPC.OnMapEventS2CServerDelegate>();
         private readonly Slot<LandBuffsS2CRPC.OnLandBuffsS2CServerDelegate> _landBuffs = new Slot<LandBuffsS2CRPC.OnLandBuffsS2CServerDelegate>();
+        private readonly Slot<LandTypeChangeS2CRPC.OnLandTypeChangeS2CServerDelegate> _landTypeChange = new Slot<LandTypeChangeS2CRPC.OnLandTypeChangeS2CServerDelegate>();
         private readonly Slot<StopOrContinueS2CRPC.OnStopOrContinueS2CServerDelegate> _stopOrContinue = new Slot<StopOrContinueS2CRPC.OnStopOrContinueS2CServerDelegate>();
         private readonly Slot<RunningGameS2CRPC.OnRunningGameS2CServerDelegate> _runningGame = new Slot<RunningGameS2CRPC.OnRunningGameS2CServerDelegate>();
         private readonly Slot<SyncRoomS2CRPC.OnSyncRoomS2CServerDelegate> _syncRoom = new Slot<SyncRoomS2CRPC.OnSyncRoomS2CServerDelegate>();
@@ -373,6 +375,11 @@ namespace MonsterPathPredictor.Runtime
                 else if (!_landBuffs.IsAlreadyInstalled(landBuffsOwner, landBuffsOwner.OnLandBuffsS2CServerCallBackAsync))
                     InstallLandBuffs(landBuffsOwner);
 
+                var landTypeOwner = rpc.LandTypeChangeS2C;
+                if (landTypeOwner == null) _landTypeChange.DetachAllManaged();
+                else if (!_landTypeChange.IsAlreadyInstalled(landTypeOwner, landTypeOwner.OnLandTypeChangeS2CServerCallBackAsync))
+                    InstallLandTypeChange(landTypeOwner);
+
                 var stopOrContinueOwner = rpc.StopOrContinueS2C;
                 if (stopOrContinueOwner == null) _stopOrContinue.DetachAllManaged();
                 else if (!_stopOrContinue.IsAlreadyInstalled(stopOrContinueOwner, stopOrContinueOwner.OnStopOrContinueS2CServerCallBackAsync))
@@ -418,6 +425,7 @@ namespace MonsterPathPredictor.Runtime
             _bossSleep.DetachAllManaged();
             _mapEvent.DetachAllManaged();
             _landBuffs.DetachAllManaged();
+            _landTypeChange.DetachAllManaged();
             _stopOrContinue.DetachAllManaged();
             _runningGame.DetachAllManaged();
             _syncRoom.DetachAllManaged();
@@ -469,6 +477,10 @@ namespace MonsterPathPredictor.Runtime
             _landBuffs.EnsureManaged(owner, () => owner.OnLandBuffsS2CServerCallBackAsync, w => owner.OnLandBuffsS2CServerCallBackAsync = w,
                 orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(LandBuffsReceived, m); return orig(m, err, d); });
 
+        private void InstallLandTypeChange(LandTypeChangeS2CRPC owner) =>
+            _landTypeChange.EnsureManaged(owner, () => owner.OnLandTypeChangeS2CServerCallBackAsync, w => owner.OnLandTypeChangeS2CServerCallBackAsync = w,
+                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(LandTypeChangeReceived, m); return orig(m, err, d); });
+
         private void InstallStopOrContinue(StopOrContinueS2CRPC owner) =>
             _stopOrContinue.EnsureManaged(owner, () => owner.OnStopOrContinueS2CServerCallBackAsync, w => owner.OnStopOrContinueS2CServerCallBackAsync = w,
                 orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(StopOrContinueReceived, m); return orig(m, err, d); });
@@ -505,6 +517,7 @@ namespace MonsterPathPredictor.Runtime
                 _bossSleep.RestoreAll();
                 _mapEvent.RestoreAll();
                 _landBuffs.RestoreAll();
+                _landTypeChange.RestoreAll();
                 _stopOrContinue.RestoreAll();
                 _runningGame.RestoreAll();
                 _syncRoom.RestoreAll();

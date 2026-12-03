@@ -15,7 +15,7 @@ namespace MonsterPathPredictor.Runtime
         private struct LandBuffNodeDelta
         {
             public int NodeId;
-            public bool HasForcedRoadblock;
+            public TileStopFlags ForcedStopFlags;
         }
 
         private sealed class LandBuffUpdateRecord
@@ -250,6 +250,8 @@ namespace MonsterPathPredictor.Runtime
         private readonly LonelyHasteTracker _lonelyHasteTracker = new LonelyHasteTracker();
         private readonly Dictionary<long, SnapshotMonsterIdentity> _snapshotMonsterIdentityByUnit =
             new Dictionary<long, SnapshotMonsterIdentity>(16);
+        private readonly Dictionary<long, (int HeroId, int MonsterIndex, int UniqueNum)> _lastMonsterIncarnationByUnit =
+            new Dictionary<long, (int, int, int)>(16);
         private readonly StreamOverflowStore _skillQueueOverflows = new StreamOverflowStore();
         private readonly StreamOverflowStore _landBuffQueueOverflows = new StreamOverflowStore();
         private readonly StreamOverflowStore _turnQueueOverflows = new StreamOverflowStore();
@@ -270,10 +272,10 @@ namespace MonsterPathPredictor.Runtime
         private readonly Queue<LandBuffUpdateRecord> _landBuffUpdateQueue = new Queue<LandBuffUpdateRecord>(16);
         private readonly List<LandBuffUpdateRecord> _drainLandBuffsBuf = new List<LandBuffUpdateRecord>(16);
         private readonly List<LandBuffUpdateRecord> _parkedOtherMatchLandBuffs = new List<LandBuffUpdateRecord>(8);
-        private readonly Dictionary<int, bool> _protocolRoadblockByLand = new Dictionary<int, bool>(16);
+        private readonly Dictionary<int, TileStopFlags> _protocolRoadblockByLand = new Dictionary<int, TileStopFlags>(16);
         private bool _hasProtocolLandBuffBaseline;
         private int _protocolLandBuffLayoutGen = -1;
-        private readonly Dictionary<int, bool> _pendingSnapshotRoadblockByLand = new Dictionary<int, bool>(16);
+        private readonly Dictionary<int, TileStopFlags> _pendingSnapshotRoadblockByLand = new Dictionary<int, TileStopFlags>(16);
         private bool _hasPendingSnapshotRoadblockBaseline;
         private bool _protocolRoadblockPendingBoardAck;
         private int _protocolRoadblockPendingMapIndex = -1;
@@ -315,6 +317,7 @@ namespace MonsterPathPredictor.Runtime
             _skillCooldownTracker.Reset();
             _lonelyHasteTracker.Reset();
             _snapshotMonsterIdentityByUnit.Clear();
+            _lastMonsterIncarnationByUnit.Clear();
             _unkeyedCastInfoByMonster.Clear();
             _lastKeyedCastByMonster.Clear();
             _cooldownIncarnationCounter = 1;
@@ -355,20 +358,56 @@ namespace MonsterPathPredictor.Runtime
                 _movePromptQueue.Clear();
             }
             _lastAppliedRoundEventSeq = 0;
+            ResetV13State();
         }
 
-        private void InvalidateV12StateAtSnapshotBoundary(long resetSeq, bool isInferredReconnect)
+        private void InvalidateV12StateAtSnapshotBoundary(
+            long resetSeq,
+            bool isInferredReconnect,
+            bool clearContinuousIncarnationState = true,
+            bool preserveCdForFollowingFullSnapshot = false,
+            int snapshotRound = -1,
+            bool isReplaySnapshotSeek = false,
+            bool isSameRoundReplaySeek = false,
+            List<SnapshotMonsterExpectation> snapshotMonsters = null)
         {
             // Shared boundary for queued snapshots, interactive replay seeks without 1113, and inferred reconnects
             // so stale cooldowns, roadblocks, recent skills, and move prompts NEVER leak across a seek or reconnect!
-            _skillCooldownTracker.Reset();
+            // V13-R1-M13: Do NOT wipe _skillCooldownTracker before ApplySnapshotV12State's ReplaceFromFullSnapshot
+            // on a continuous forward or same-round 1113 snapshot, so omitted-key Pirate 1004 CDs from prior rounds
+            // survive repeated R6 snapshots while any same-round casts in snapshotRound are dropped!
+            if (!preserveCdForFollowingFullSnapshot)
+            {
+                _skillCooldownTracker.Reset();
+                _lastMonsterIncarnationByUnit.Clear();
+            }
+            else if (isReplaySnapshotSeek && snapshotRound > 0)
+            {
+                HashSet<long> explicitKnownUnits = null;
+                if (snapshotMonsters != null)
+                {
+                    for (int i = 0; i < snapshotMonsters.Count; i++)
+                    {
+                        var sm = snapshotMonsters[i];
+                        if (sm.UnitId > 0 && sm.ActiveSkillCdKnown)
+                        {
+                            if (explicitKnownUnits == null) explicitKnownUnits = new HashSet<long>();
+                            explicitKnownUnits.Add(sm.UnitId);
+                        }
+                    }
+                }
+                _skillCooldownTracker.InvalidatePreSnapshotEntriesAtOrAfterRound(snapshotRound, resetSeq, explicitKnownUnits);
+            }
             _lonelyHasteTracker.Reset();
             _snapshotMonsterIdentityByUnit.Clear();
+            _knownMonsterHeroIdByUnit.Clear();
             _unkeyedCastInfoByMonster.Clear();
             _lastKeyedCastByMonster.Clear();
             _protocolRoadblockByLand.Clear();
             _hasProtocolLandBuffBaseline = false;
-            _protocolLandBuffLayoutGen = AtomicRead(ref _layoutGeneration);
+            int curLayoutGen = AtomicRead(ref _layoutGeneration);
+            _protocolLandBuffLayoutGen = curLayoutGen;
+            InvalidateV13StateAtSnapshotBoundary(resetSeq, curLayoutGen, clearContinuousIncarnationState, snapshotRound, isReplaySnapshotSeek, isSameRoundReplaySeek, snapshotMonsters);
             _pendingSnapshotRoadblockByLand.Clear();
             _hasPendingSnapshotRoadblockBaseline = false;
             _protocolRoadblockPendingBoardAck = false;
@@ -546,15 +585,15 @@ namespace MonsterPathPredictor.Runtime
                     for (int ni = 0; ni < rec.Nodes.Count; ni++)
                     {
                         var delta = rec.Nodes[ni];
-                        bool hadProtoEntry = _protocolRoadblockByLand.TryGetValue(delta.NodeId, out bool prevVal);
-                        bool prevProtoHas = hadProtoEntry && prevVal;
-                        bool prevTileStopHas = _tileStopMap.TryGetValue(delta.NodeId, out var prevFlags) &&
-                                               (prevFlags & TileStopFlags.ForcedRoadblock) != 0;
-                        // R3-M9: Compare effective state (including live fallback when no protocol baseline exists)
-                        // so an explicit 1013 clear overriding a live roadblock ALWAYS advances _appliedStateRevision!
-                        bool prevEffectiveHas = hadProtoEntry ? prevProtoHas : (!_hasProtocolLandBuffBaseline && prevTileStopHas);
-                        _protocolRoadblockByLand[delta.NodeId] = delta.HasForcedRoadblock;
-                        if (prevEffectiveHas != delta.HasForcedRoadblock || (!hadProtoEntry && !_hasProtocolLandBuffBaseline))
+                        bool hadProtoEntry = _protocolRoadblockByLand.TryGetValue(delta.NodeId, out var prevVal);
+                        var prevTileStopFlags = _tileStopMap.TryGetValue(delta.NodeId, out var prevFlags)
+                            ? (prevFlags & TileStopFlags.ForcedStopAnyMask)
+                            : TileStopFlags.None;
+                        // R3-M9 + v1.3: Compare effective forced-stop flags (preserving distinct roadblock / reinforced / gourd / brew bits)
+                        // so an explicit 1013 clear or type change ALWAYS advances _appliedStateRevision!
+                        var prevEffectiveFlags = hadProtoEntry ? prevVal : (!_hasProtocolLandBuffBaseline ? prevTileStopFlags : TileStopFlags.None);
+                        _protocolRoadblockByLand[delta.NodeId] = delta.ForcedStopFlags;
+                        if (prevEffectiveFlags != delta.ForcedStopFlags || (!hadProtoEntry && !_hasProtocolLandBuffBaseline))
                             anyEffectiveStateChange = true;
                     }
                 }
@@ -778,6 +817,7 @@ namespace MonsterPathPredictor.Runtime
             _skillCooldownTracker.Reset();
             _lonelyHasteTracker.Reset();
             _snapshotMonsterIdentityByUnit.Clear();
+            _lastMonsterIncarnationByUnit.Clear();
             _unkeyedCastInfoByMonster.Clear();
             _lastKeyedCastByMonster.Clear();
             _currentDifficulty = -1;
@@ -794,6 +834,7 @@ namespace MonsterPathPredictor.Runtime
             _activeMovePrompt = default;
             _activeMovePromptRevision++;
             _supersededUnreceiptedStopPromptsByPlayer.Clear();
+            ResetV13State();
             _appliedStateRevision++;
         }
 
@@ -814,6 +855,7 @@ namespace MonsterPathPredictor.Runtime
 
         private void ConfirmPendingSnapshotRoadblocksForBoard(int curLayoutGen)
         {
+            ConfirmPendingSnapshotLandTypesForBoard(curLayoutGen);
             if (!_protocolRoadblockPendingBoardAck) return;
             // R3-M10 + R4-M8: Promote isolated pending-map snapshot roadblocks ONLY when board acknowledgement
             // positively identifies that exact map (never consume while _capturedMapIndex < 0!).
@@ -859,6 +901,7 @@ namespace MonsterPathPredictor.Runtime
             _tileStopMap.Clear();
             _bornLandBySlot.Clear();
             _tileStopRevision++;
+            OnV13BoardTopologyChanged(newLayoutGen);
             LandingChoiceReader.ClearCache();
             // R5-M7: Preserve same-match unreceipted stop-prompt tracking across board topology changes so a
             // delayed unnumbered 5078 from a pre-transition stop prompt can NEVER clear a newer prompt!
@@ -885,20 +928,19 @@ namespace MonsterPathPredictor.Runtime
             {
                 var wrap = msg.Buffs[i];
                 if (wrap == null || wrap.NodeId < 0) continue;
-                bool hasRoadblock = false;
+                TileStopFlags forcedFlags = TileStopFlags.None;
                 if (wrap.BuffArr != null && wrap.BuffArr.Buffs != null)
                 {
                     foreach (var kv in wrap.BuffArr.Buffs)
                     {
                         var b = kv.Value;
-                        if (b != null && MonsterDiceModel.IsForcedRoadblockLandBuff(b.BuffId))
+                        if (b != null)
                         {
-                            hasRoadblock = true;
-                            break;
+                            forcedFlags |= MonsterDiceModel.ClassifyForcedStopLandBuff(b.BuffId);
                         }
                     }
                 }
-                deltas.Add(new LandBuffNodeDelta { NodeId = wrap.NodeId, HasForcedRoadblock = hasRoadblock });
+                deltas.Add(new LandBuffNodeDelta { NodeId = wrap.NodeId, ForcedStopFlags = forcedFlags });
             }
             if (deltas.Count == 0) return;
 
@@ -976,10 +1018,9 @@ namespace MonsterPathPredictor.Runtime
             catch { return; }
             if (msg == null || !msg.UseSkill || msg.PlayerId <= 0 || msg.SkillId <= 0) return;
 
-            int heroId = 0;
-            if (msg.SkillId == MonsterDiceModel.SkillIdSwallowHaste_104301) heroId = MonsterDiceModel.HeroIdSwallow_1043;
-            else if (msg.SkillId == MonsterDiceModel.SkillIdCraneTeleport_104501) heroId = MonsterDiceModel.HeroIdCrane_1045;
-            if (heroId <= 0) return;
+            // V13-R1-M15: Queue raw (CasterPlayerId, SkillId) without reading unsynchronized _memories on callback thread;
+            // shared skill IDs (e.g. 103701 for 1038/1039) resolve against the drained incarnation during RecordV12SkillCast!
+            if (!MonsterDiceModel.IsModeledActiveSkillId(msg.SkillId)) return;
 
             bool hasKeyed = true;
             MonsterSkillCooldownTracker.ExtractCastSkillCd(msg.SkillId, msg.SkillCds, out int appliedCd, out bool isSentinel);
@@ -1171,19 +1212,18 @@ namespace MonsterPathPredictor.Runtime
                 int nodeId = kv.Key;
                 var arr = kv.Value;
                 if (nodeId < 0 || arr == null || arr.Buffs == null) continue;
-                bool hasRoadblock = false;
+                TileStopFlags forcedFlags = TileStopFlags.None;
                 foreach (var bkv in arr.Buffs)
                 {
                     var b = bkv.Value;
-                    if (b != null && MonsterDiceModel.IsForcedRoadblockLandBuff(b.BuffId))
+                    if (b != null)
                     {
-                        hasRoadblock = true;
-                        break;
+                        forcedFlags |= MonsterDiceModel.ClassifyForcedStopLandBuff(b.BuffId);
                     }
                 }
-                if (hasRoadblock)
+                if (forcedFlags != TileStopFlags.None)
                 {
-                    nodes.Add(new LandBuffNodeDelta { NodeId = nodeId, HasForcedRoadblock = true });
+                    nodes.Add(new LandBuffNodeDelta { NodeId = nodeId, ForcedStopFlags = forcedFlags });
                 }
             }
             return nodes;
@@ -1196,8 +1236,10 @@ namespace MonsterPathPredictor.Runtime
             bool isInferredReconnect,
             List<SnapshotMonsterExpectation> snapshotMonsters,
             List<LandBuffNodeDelta> snapshotRoadblocks,
+            out HashSet<long> changedIncarnationUnitIds,
             int snapshotMapIndex = -1)
         {
+            changedIncarnationUnitIds = null;
             if (snapshotDifficulty >= 0)
             {
                 _currentDifficulty = snapshotDifficulty;
@@ -1205,9 +1247,11 @@ namespace MonsterPathPredictor.Runtime
             if (!isInferredReconnect)
             {
                 int effRound = snapshotRound > 0 ? snapshotRound : Math.Max(1, _roundTracker.EffectiveRoundNumber);
-                var cdRows = new List<(long MonsterId, int HeroId, int SkillId, int RemainingCd, bool Known)>(
+                var cdRows = new List<(long MonsterId, int HeroId, int SkillId, int RemainingCd, bool Known, MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind PayloadKind, bool SameIncarnation)>(
                     snapshotMonsters != null ? snapshotMonsters.Count : 0);
                 var lonelyRows = new List<(long MonsterId, long PassiveBuffUid, bool HasLonelyHasteBuff)>(2);
+                var nextIncarnations = new Dictionary<long, (int HeroId, int MonsterIndex, int UniqueNum)>(
+                    snapshotMonsters != null ? snapshotMonsters.Count : 0);
                 _snapshotMonsterIdentityByUnit.Clear();
                 _unkeyedCastInfoByMonster.Clear();
                 _lastKeyedCastByMonster.Clear();
@@ -1216,8 +1260,23 @@ namespace MonsterPathPredictor.Runtime
                     for (int i = 0; i < snapshotMonsters.Count; i++)
                     {
                         var sm = snapshotMonsters[i];
+                        bool sameIncarnation = true;
                         if (sm.UnitId > 0)
                         {
+                            if (_lastMonsterIncarnationByUnit.TryGetValue(sm.UnitId, out var prevInc))
+                            {
+                                bool heroMatches = prevInc.HeroId <= 0 || sm.HeroId <= 0 || prevInc.HeroId == sm.HeroId;
+                                bool uniqueMatches = (prevInc.UniqueNum <= 0 && sm.UniqueNum <= 0) || prevInc.UniqueNum == sm.UniqueNum;
+                                bool indexMatches = (prevInc.MonsterIndex <= 0 && sm.MonsterIndex <= 0) || prevInc.MonsterIndex == sm.MonsterIndex;
+                                sameIncarnation = heroMatches && uniqueMatches && indexMatches;
+                                if (!sameIncarnation)
+                                {
+                                    if (changedIncarnationUnitIds == null) changedIncarnationUnitIds = new HashSet<long>();
+                                    changedIncarnationUnitIds.Add(sm.UnitId);
+                                }
+                            }
+                            if (sm.HeroId > 0) _knownMonsterHeroIdByUnit[sm.UnitId] = sm.HeroId;
+                            nextIncarnations[sm.UnitId] = (sm.HeroId, sm.MonsterIndex, sm.UniqueNum);
                             _snapshotMonsterIdentityByUnit[sm.UnitId] = new SnapshotMonsterIdentity
                             {
                                 HeroId = sm.HeroId,
@@ -1234,7 +1293,7 @@ namespace MonsterPathPredictor.Runtime
                         int skillId = MonsterDiceModel.GetModeledActiveSkillId(sm.HeroId);
                         if (skillId > 0)
                         {
-                            cdRows.Add((sm.UnitId, sm.HeroId, skillId, sm.ActiveSkillCdRemaining, sm.ActiveSkillCdKnown));
+                            cdRows.Add((sm.UnitId, sm.HeroId, skillId, sm.ActiveSkillCdRemaining, sm.ActiveSkillCdKnown, sm.ActiveSkillCdPayloadKind, sameIncarnation));
                         }
                         if (sm.HeroId == MonsterDiceModel.HeroIdLonelyBoss_1048)
                         {
@@ -1242,7 +1301,9 @@ namespace MonsterPathPredictor.Runtime
                         }
                     }
                 }
-                _skillCooldownTracker.ReplaceFromFullSnapshot(resetSeq, effRound, cdRows);
+                _lastMonsterIncarnationByUnit.Clear();
+                foreach (var kv in nextIncarnations) _lastMonsterIncarnationByUnit[kv.Key] = kv.Value;
+                _skillCooldownTracker.ReplaceFromFullSnapshotDetailed(resetSeq, effRound, cdRows);
                 _lonelyHasteTracker.ReplaceFromFullSnapshot(resetSeq, lonelyRows);
                 if (snapshotMonsters != null)
                 {
@@ -1267,8 +1328,8 @@ namespace MonsterPathPredictor.Runtime
                         _pendingSnapshotRoadblockByLand.Clear();
                         for (int i = 0; i < snapshotRoadblocks.Count; i++)
                         {
-                            if (snapshotRoadblocks[i].HasForcedRoadblock)
-                                _pendingSnapshotRoadblockByLand[snapshotRoadblocks[i].NodeId] = true;
+                            if (snapshotRoadblocks[i].ForcedStopFlags != TileStopFlags.None)
+                                _pendingSnapshotRoadblockByLand[snapshotRoadblocks[i].NodeId] = snapshotRoadblocks[i].ForcedStopFlags;
                         }
                         _hasPendingSnapshotRoadblockBaseline = true;
                         _protocolRoadblockPendingBoardAck = true;
@@ -1283,8 +1344,8 @@ namespace MonsterPathPredictor.Runtime
                         _protocolRoadblockByLand.Clear();
                         for (int i = 0; i < snapshotRoadblocks.Count; i++)
                         {
-                            if (snapshotRoadblocks[i].HasForcedRoadblock)
-                                _protocolRoadblockByLand[snapshotRoadblocks[i].NodeId] = true;
+                            if (snapshotRoadblocks[i].ForcedStopFlags != TileStopFlags.None)
+                                _protocolRoadblockByLand[snapshotRoadblocks[i].NodeId] = snapshotRoadblocks[i].ForcedStopFlags;
                         }
                         _hasProtocolLandBuffBaseline = true;
                         _protocolLandBuffLayoutGen = AtomicRead(ref _layoutGeneration);
@@ -1426,6 +1487,8 @@ namespace MonsterPathPredictor.Runtime
                 return;
             }
             _snapshotMonsterIdentityByUnit.Remove(unitId);
+            if (heroId > 0) _knownMonsterHeroIdByUnit[unitId] = heroId;
+            _lastMonsterIncarnationByUnit[unitId] = (heroId, monsterIndex, uniqueNum);
             _unkeyedCastInfoByMonster.Remove(unitId);
             _lastKeyedCastByMonster.Remove(unitId);
 
@@ -1445,15 +1508,18 @@ namespace MonsterPathPredictor.Runtime
             _appliedStateRevision++;
         }
 
-        private void RecordV12MonsterDisappear(long unitId)
+        private void RecordV12MonsterDisappear(long unitId, long cutoffSeq = -1)
         {
             if (unitId > 0)
             {
                 _snapshotMonsterIdentityByUnit.Remove(unitId);
+                _knownMonsterHeroIdByUnit.Remove(unitId);
+                _lastMonsterIncarnationByUnit.Remove(unitId);
                 _unkeyedCastInfoByMonster.Remove(unitId);
                 _lastKeyedCastByMonster.Remove(unitId);
                 _skillCooldownTracker.Remove(unitId);
                 _lonelyHasteTracker.Remove(unitId);
+                ClearV13UnitState(unitId, cutoffSeq);
                 _appliedStateRevision++;
             }
         }
@@ -1569,10 +1635,11 @@ namespace MonsterPathPredictor.Runtime
             // R1-H6: Enforce unified _lastFullSnapshotResetSeq cutoff (covering BOTH explicit snapshots AND inferred reconnects)!
             if (_lastFullSnapshotResetSeq > 0 && sk.EventSeq > 0 && sk.EventSeq <= _lastFullSnapshotResetSeq)
                 return false;
-            int heroId = 0;
-            if (sk.SkillId == MonsterDiceModel.SkillIdSwallowHaste_104301) heroId = MonsterDiceModel.HeroIdSwallow_1043;
-            else if (sk.SkillId == MonsterDiceModel.SkillIdCraneTeleport_104501) heroId = MonsterDiceModel.HeroIdCrane_1045;
-            if (heroId <= 0) return false;
+            if (!MonsterDiceModel.IsModeledActiveSkillId(sk.SkillId)) return false;
+            int cachedHeroId = ResolveCachedMonsterHeroId(sk.CasterPlayerId);
+            int heroId = MonsterDiceModel.ResolveHeroIdForActiveSkill(sk.SkillId, cachedHeroId);
+            // V13-R1-M15: Reject any skill incompatible with the identified caster hero before mutating cooldown!
+            if (heroId <= 0 || (cachedHeroId > 0 && cachedHeroId != heroId)) return false;
 
             int round = resolvedRound > 0
                 ? resolvedRound
@@ -1724,6 +1791,11 @@ namespace MonsterPathPredictor.Runtime
                 int liveDiff = TryReadLiveDifficulty();
                 if (liveDiff >= 0) _currentDifficulty = liveDiff;
             }
+            if (_currentMapId <= 0)
+            {
+                int liveMapId = TryReadLiveMapId();
+                if (liveMapId > 0) _currentMapId = liveMapId;
+            }
 
             // Build current special-stop map (FillingStation, Born, ForcedRoadblock) and slot->Born map (R3-M6).
             var nextStops = new Dictionary<int, TileStopFlags>(32);
@@ -1768,8 +1840,11 @@ namespace MonsterPathPredictor.Runtime
             catch { }
             _bornLandBySlot = nextBornBySlot;
 
-            // Start from live SummonLogic roadblocks when no full 1003/1113 baseline has arrived yet,
-            // then overlay authoritative protocol 1013/1003 per-node entries (true adds, false clears).
+            // Overlay dynamic player-created FillingStations / LandTypeChange overrides (1040 / 1119 / Room.LandTypeOverride).
+            OverlayProtocolLandTypesIntoTileStops(nextStops, board, curLayoutGen);
+
+            // Start from live SummonLogic forced-stop land buffs when no full 1003/1113 baseline has arrived yet,
+            // then overlay authoritative protocol 1013/1003 per-node forced-stop flags.
             if (!_hasProtocolLandBuffBaseline && battle != null && battle.summon != null && SummonLogicLandDictField != null)
             {
                 try
@@ -1782,10 +1857,11 @@ namespace MonsterPathPredictor.Runtime
                             var data = kv.Value;
                             if (data == null || data.LandId < 0 || data.buffData == null) continue;
                             if (board != null && !board.Contains(data.LandId)) continue;
-                            if (MonsterDiceModel.IsForcedRoadblockLandBuff(data.buffData.BuffId))
+                            var forcedFlag = MonsterDiceModel.ClassifyForcedStopLandBuff(data.buffData.BuffId);
+                            if (forcedFlag != TileStopFlags.None)
                             {
                                 nextStops.TryGetValue(data.LandId, out var existing);
-                                nextStops[data.LandId] = existing | TileStopFlags.ForcedRoadblock;
+                                nextStops[data.LandId] = existing | forcedFlag;
                             }
                         }
                     }
@@ -1799,16 +1875,10 @@ namespace MonsterPathPredictor.Runtime
                 {
                     if (board != null && !board.Contains(kv.Key)) continue;
                     nextStops.TryGetValue(kv.Key, out var existing);
-                    if (kv.Value)
-                    {
-                        nextStops[kv.Key] = existing | TileStopFlags.ForcedRoadblock;
-                    }
-                    else
-                    {
-                        var cleared = existing & ~TileStopFlags.ForcedRoadblock;
-                        if (cleared == TileStopFlags.None) nextStops.Remove(kv.Key);
-                        else nextStops[kv.Key] = cleared;
-                    }
+                    var cleared = existing & ~TileStopFlags.ForcedStopAnyMask;
+                    var combined = cleared | (kv.Value & TileStopFlags.ForcedStopAnyMask);
+                    if (combined == TileStopFlags.None) nextStops.Remove(kv.Key);
+                    else nextStops[kv.Key] = combined;
                 }
             }
 

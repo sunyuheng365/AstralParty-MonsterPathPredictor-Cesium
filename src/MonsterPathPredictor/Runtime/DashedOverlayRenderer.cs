@@ -1519,11 +1519,17 @@ namespace MonsterPathPredictor.Runtime
                     ? (summary.CraneTeleportLethalRisk ? "鹤传可能致死?" : "鹤传?")
                     : string.Empty);
 
+            string directShort = FormatCompactDirectDamageShort(summary, !string.IsNullOrEmpty(craneShort));
+            string hazardParts = string.Empty;
+            if (!string.IsNullOrEmpty(craneShort)) hazardParts = craneShort;
+            if (!string.IsNullOrEmpty(directShort))
+                hazardParts = string.IsNullOrEmpty(hazardParts) ? directShort : (hazardParts + " " + directShort);
+
             if (summary.IsSafe)
                 return prefix + "安全" + star;
             if (summary.HasAnyPositiveSupport)
             {
-                string craneSuffix = !string.IsNullOrEmpty(craneShort) ? (" " + craneShort) : string.Empty;
+                string hazardSuffix = !string.IsNullOrEmpty(hazardParts) ? (" " + hazardParts) : string.Empty;
                 // D4-H7 / D4-H8: Surface the lower bound range whenever earlier combat reduction,
                 // earlier stacked defender counter-kill, or unresolved monster state lowers the minimum!
                 bool hasLowerBoundUncertainty =
@@ -1538,16 +1544,52 @@ namespace MonsterPathPredictor.Runtime
                         summary.MinAnyAttackProbability, summary.MinAnyAttackHasPositiveSupport, isExactCertain: false);
                     string maxStr = LandingThreatPredictor.FormatProbabilityPercent2(
                         summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.BaselineAnyAttackIsExactCertain);
-                    return prefix + minStr + "~" + maxStr + "*" + craneSuffix;
+                    return prefix + minStr + "~" + maxStr + "*" + hazardSuffix;
                 }
                 return prefix + LandingThreatPredictor.FormatProbabilityPercent2(
-                    summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.IsAnyAttackExactCertain) + star + craneSuffix;
+                    summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.IsAnyAttackExactCertain) + star + hazardSuffix;
             }
-            if (!string.IsNullOrEmpty(craneShort))
-                return prefix + craneShort + star;
+            if (!string.IsNullOrEmpty(hazardParts))
+                return prefix + hazardParts + star;
             if (summary.HasConditionalTeammateKoRisk)
                 return prefix + "*条件风险";
             return prefix + "待确认";
+        }
+
+        private static string FormatCompactDirectDamageShort(LandingTileThreatSummary summary, bool hasCraneShort)
+        {
+            if (summary == null || !summary.HasAnyDirectDamage) return string.Empty;
+            bool hasNonCraneEntry = false;
+            if (summary.DirectDamageEntries != null)
+            {
+                for (int i = 0; i < summary.DirectDamageEntries.Count; i++)
+                {
+                    if (summary.DirectDamageEntries[i].HeroId != MonsterDiceModel.HeroIdCrane_1045)
+                    {
+                        hasNonCraneEntry = true;
+                        break;
+                    }
+                }
+            }
+            if (!hasNonCraneEntry && hasCraneShort) return string.Empty;
+            if (summary.DirectDamageLethalCertain) return "直伤致死!";
+            if (summary.DirectDamageLethalRisk) return summary.HasUncertainDirectDamage ? "直伤可能致死?" : "直伤可能致死!";
+            if (summary.TotalDirectDamageMax > 0)
+            {
+                if (summary.TotalDirectDamageMin == summary.TotalDirectDamageMax && !summary.HasUncertainDirectDamage)
+                    return "直伤" + summary.TotalDirectDamageMin + "!";
+                return "直伤" + summary.TotalDirectDamageMin + "~" + summary.TotalDirectDamageMax +
+                       (summary.HasUncertainDirectDamage ? "?" : "!");
+            }
+            if (summary.DirectDamageEntries != null)
+            {
+                for (int i = 0; i < summary.DirectDamageEntries.Count; i++)
+                {
+                    if (summary.DirectDamageEntries[i].AppliesAttentionMark)
+                        return "挂关注";
+                }
+            }
+            return summary.HasUncertainDirectDamage ? "直伤?" : string.Empty;
         }
 
         private static string FormatCompactTeammateSeatTag(string actorDisplayLabel)
@@ -1572,12 +1614,12 @@ namespace MonsterPathPredictor.Runtime
             {
                 if (summary.WillBeTeleportedByCrane)
                 {
-                    if (summary.CraneTeleportLethalCertain)
+                    if (summary.CraneTeleportLethalCertain || summary.DirectDamageLethalCertain)
                     {
                         list.Add("[" + tag + "]" + spacedSeat + " 鹤传致死!");
                         list.Add("[" + tag + "]" + compactSeat + "致死!");
                     }
-                    else if (summary.CraneTeleportLethalRisk)
+                    else if (summary.CraneTeleportLethalRisk || summary.DirectDamageLethalRisk)
                     {
                         list.Add("[" + tag + "]" + spacedSeat + " 鹤传可能致死!");
                         list.Add("[" + tag + "]" + compactSeat + "可能致死!");
@@ -1587,6 +1629,16 @@ namespace MonsterPathPredictor.Runtime
                         list.Add("[" + tag + "]" + spacedSeat + " 鹤传!");
                         list.Add("[" + tag + "]" + compactSeat + "鹤!");
                     }
+                }
+                else if (summary.DirectDamageLethalCertain)
+                {
+                    list.Add("[" + tag + "]" + spacedSeat + " 直伤致死!");
+                    list.Add("[" + tag + "]" + compactSeat + "致死!");
+                }
+                else if (summary.DirectDamageLethalRisk)
+                {
+                    list.Add("[" + tag + "]" + spacedSeat + " 直伤可能致死!");
+                    list.Add("[" + tag + "]" + compactSeat + "可能致死!");
                 }
                 else if (summary.CraneTeleportUncertain)
                 {
@@ -1600,6 +1652,10 @@ namespace MonsterPathPredictor.Runtime
                         list.Add("[" + tag + "]" + spacedSeat + " 鹤传?");
                         list.Add("[" + tag + "]" + compactSeat + "鹤?");
                     }
+                }
+                else if (summary.HasAnyDirectDamage && summary.TotalDirectDamageMax > 0)
+                {
+                    list.Add("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMax + (summary.HasUncertainDirectDamage ? "?" : "!"));
                 }
                 else if (summary.Severity == LandingThreatSeverity.High)
                 {

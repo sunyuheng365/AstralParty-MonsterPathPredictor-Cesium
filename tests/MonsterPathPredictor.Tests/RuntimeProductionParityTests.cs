@@ -2155,8 +2155,8 @@ namespace MonsterPathPredictor.Tests
             Invoke(tracker, "OnLandBuffsNotify", lbMsg);
             Assert.True((bool)Invoke(tracker, "HasQueuedRouteMutationEvents", false));
             Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
-            var rbMap = GetField<Dictionary<int, bool>>(tracker, "_protocolRoadblockByLand");
-            Assert.True(rbMap.TryGetValue(4, out bool isRb) && isRb);
+            var rbMap = GetField<Dictionary<int, TileStopFlags>>(tracker, "_protocolRoadblockByLand");
+            Assert.True(rbMap.TryGetValue(4, out var rbFlags) && (rbFlags & TileStopFlags.ForcedRoadblock) != 0);
 
             byte[] ToBytes(Google.Protobuf.IMessage msg)
             {
@@ -2365,9 +2365,9 @@ namespace MonsterPathPredictor.Tests
 
             // R2-M19 + R4-M8: Snapshot for new layout (MapIndex=1, roadblock at 5) received BEFORE board discovery
             // stays isolated in _pendingSnapshotRoadblockByLand and promotes into _protocolRoadblockByLand when MapIndex=1 loads!
-            var pendingRb = GetField<Dictionary<int, bool>>(tracker, "_pendingSnapshotRoadblockByLand");
-            var protoRb = GetField<Dictionary<int, bool>>(tracker, "_protocolRoadblockByLand");
-            Assert.True(pendingRb.TryGetValue(5, out bool rbBefore) && rbBefore);
+            var pendingRb = GetField<Dictionary<int, TileStopFlags>>(tracker, "_pendingSnapshotRoadblockByLand");
+            var protoRb = GetField<Dictionary<int, TileStopFlags>>(tracker, "_protocolRoadblockByLand");
+            Assert.True(pendingRb.TryGetValue(5, out var rbBefore) && (rbBefore & TileStopFlags.ForcedRoadblock) != 0);
             var newBoard = new BoardGraph(new[]
             {
                 new LandNodeSnapshot(0, new[] { 1 }),
@@ -2376,7 +2376,7 @@ namespace MonsterPathPredictor.Tests
             });
             typeof(MonsterStateTracker).GetField("_capturedMapIndex", AnyInstance).SetValue(tracker, 1);
             tracker.NotifyBoardTopologyChanged(newBoard);
-            Assert.True(protoRb.TryGetValue(5, out bool rbAfter) && rbAfter);
+            Assert.True(protoRb.TryGetValue(5, out var rbAfter) && (rbAfter & TileStopFlags.ForcedRoadblock) != 0);
 
             // R2-M1: Wire 5056 with keyed CD=4 -> known CD=4; sentinel 98 -> unknown; unkeyed OnSkillUsed without live CD -> retains unknown!
             var uec4 = new UseEffectCardS2C { PlayerId = 845, UseSkill = true, SkillId = 104501 };
@@ -2649,7 +2649,7 @@ namespace MonsterPathPredictor.Tests
 
             // R3-M9: Live fallback supplies roadblock 5 (empty protocol map), then 1013 explicitly clears block 5 -> _appliedStateRevision MUST advance!
             typeof(MonsterStateTracker).GetField("_hasProtocolLandBuffBaseline", AnyInstance).SetValue(tracker, false);
-            var protoRb = GetField<Dictionary<int, bool>>(tracker, "_protocolRoadblockByLand");
+            var protoRb = GetField<Dictionary<int, TileStopFlags>>(tracker, "_protocolRoadblockByLand");
             protoRb.Clear();
             var stopMap = GetField<Dictionary<int, TileStopFlags>>(tracker, "_tileStopMap");
             stopMap[5] = TileStopFlags.ForcedRoadblock;
@@ -2676,7 +2676,7 @@ namespace MonsterPathPredictor.Tests
             var map1Board = new BoardGraph(new[] { new LandNodeSnapshot(0, new[] { 5 }), new LandNodeSnapshot(5, new[] { 0 }) });
             tracker.NotifyBoardTopologyChanged(map1Board);
             Assert.False((bool)typeof(MonsterStateTracker).GetField("_protocolRoadblockPendingBoardAck", AnyInstance).GetValue(tracker));
-            Assert.True(protoRb.TryGetValue(5, out bool rbMap1) && rbMap1);
+            Assert.True(protoRb.TryGetValue(5, out var rbMap1) && (rbMap1 & TileStopFlags.ForcedRoadblock) != 0);
         }
 
         [Fact]
@@ -2762,8 +2762,8 @@ namespace MonsterPathPredictor.Tests
             Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
             typeof(MonsterStateTracker).GetField("_capturedMapIndex", AnyInstance).SetValue(tracker, 1);
             tracker.NotifyBoardTopologyChanged(new BoardGraph(new[] { new LandNodeSnapshot(0, new[] { 5 }), new LandNodeSnapshot(5, new[] { 0 }) }));
-            var protoRb = GetField<Dictionary<int, bool>>(tracker, "_protocolRoadblockByLand");
-            Assert.True(protoRb.TryGetValue(5, out bool map1HasRb5) && map1HasRb5, "R4-M8: Map-0 delta must NOT clear pending map-1 roadblock!");
+            var protoRb = GetField<Dictionary<int, TileStopFlags>>(tracker, "_protocolRoadblockByLand");
+            Assert.True(protoRb.TryGetValue(5, out var map1Rb5) && (map1Rb5 & TileStopFlags.ForcedRoadblock) != 0, "R4-M8: Map-0 delta must NOT clear pending map-1 roadblock!");
 
             // R4-L4: Room-indexed O(1) store keeps distinct rooms isolated without nested scans, folds >8 units per room
             // into one wildcard, and retires prior rooms cleanly on match lifecycle transition!
@@ -2978,18 +2978,1016 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(10L, tracker.CurrentMovePrompt.ActorPlayerId);
             Assert.Equal(143L, tracker.CurrentMovePrompt.ActionSn);
 
-            // R6-M3: Partial roster merge into incomplete inventory with known -1 reduction clears 3-HP Crane lethality!
+            // R6-M3 + V13-R1-M8: Partial roster merge into incomplete inventory with known -1 reduction on Garden (82015)
+            // caps single Crane hit at 3 (2 - 1 + 2 unobserved 2000801), clearing 4-HP Crane lethality!
             Invoke(ctrl, "MergePartialPlayerUpdates", new List<TrackedPlayer>
             {
                 new TrackedPlayer
                 {
-                    PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 1, Hp = 3, HasHp = true,
+                    PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 1, Hp = 4, HasHp = true,
                     IsAlive = true, IsTargetable = true, CanBeAttacked = false,
                     HasCompleteBuffInventory = false, HasSkillDamageInvuln = false, HasSkillDamageMinusOne = true, HasSkillDamageVuln = false
                 }
             });
-            var evalM3 = LandingThreatPredictor.EvaluateCandidate(lineBoard, new[] { readyCrane }, roster, 1, 1, context: new LandingEvaluationContext { Difficulty = 2 });
+            var evalM3 = LandingThreatPredictor.EvaluateCandidate(lineBoard, new[] { readyCrane }, roster, 1, 1, context: new LandingEvaluationContext { Difficulty = 2, MapId = 82015 });
             Assert.False(evalM3.CraneTeleportLethalRisk);
+        }
+
+        [Fact]
+        public void Production_V13_RuntimeExtensions_SpecialStops_DynamicLandTypes_TeammateSteps_Azusa_Badges()
+        {
+            var tracker = CreateActiveTracker();
+            var lineBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1 }),
+                new LandNodeSnapshot(1, new[] { 0, 2 }),
+                new LandNodeSnapshot(2, new[] { 1, 3 }),
+                new LandNodeSnapshot(3, new[] { 2, 4 }),
+                new LandNodeSnapshot(4, new[] { 3, 5 }),
+                new LandNodeSnapshot(5, new[] { 4 })
+            });
+            tracker.NotifyBoardTopologyChanged(lineBoard);
+
+            static byte[] ToBytes(Google.Protobuf.IMessage msg)
+            {
+                using var ms = new System.IO.MemoryStream();
+                using (var cos = new Google.Protobuf.CodedOutputStream(ms, leaveOpen: true))
+                    msg.WriteTo(cos);
+                return ms.ToArray();
+            }
+
+            // 1. Distinct forced-stop land buffs (210001, 210101, 1301204, 1301206) preserve exact TileStopFlags!
+            var lb = new LandBuffsS2C();
+            void AddLandBuff(int nodeId, int buffId)
+            {
+                var w = new LandBuffsS2C.Types.LandBuffsWrap { NodeId = nodeId, BuffArr = new BuffArray() };
+                w.BuffArr.Buffs[1] = new Buff { UniqueId = nodeId + 100, BuffId = buffId };
+                lb.Buffs.Add(w);
+            }
+            AddLandBuff(1, MonsterDiceModel.BuffIdRoadblock_210001);
+            AddLandBuff(2, MonsterDiceModel.BuffIdReinforcedRoadblock_210101);
+            AddLandBuff(3, MonsterDiceModel.BuffIdGourdDrink_1301204);
+            AddLandBuff(4, MonsterDiceModel.BuffIdImmortalBrew_1301206);
+            Invoke(tracker, "OnLandBuffsNotify", lb);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var protoRb = GetField<Dictionary<int, TileStopFlags>>(tracker, "_protocolRoadblockByLand");
+            Assert.Equal(TileStopFlags.ForcedRoadblock, protoRb[1]);
+            Assert.Equal(TileStopFlags.ForcedReinforcedRoadblock, protoRb[2]);
+            Assert.Equal(TileStopFlags.ForcedGourdDrink, protoRb[3]);
+            Assert.Equal(TileStopFlags.ForcedImmortalBrew, protoRb[4]);
+
+            // 2. Dynamic FillingStation creation & reversion via 1119 LandTypeChangeS2C + 1040 eff.LandTypeChange
+            int curLayoutGen = tracker.CurrentLayoutGeneration;
+            Invoke(tracker, "OnLandTypeChangeNotify", new LandTypeChangeS2C { NodeId = 5, OldLandType = 0, NewLandType = (int)LandType.FillingStation });
+            var stops = new Dictionary<int, TileStopFlags>();
+            Invoke(tracker, "OverlayProtocolLandTypesIntoTileStops", stops, lineBoard, curLayoutGen);
+            Assert.True((stops[5] & TileStopFlags.OptionalFillingStation) != 0);
+            var revertAttr = new UpdateHeroAttrS2C { PlayerId = 10 };
+            revertAttr.EffectDatas.Add(new HeroAttrEffect
+            {
+                PlayerId = 10,
+                LandTypeChange = new LandTypeChangeS2C { NodeId = 5, OldLandType = (int)LandType.FillingStation, NewLandType = 0 }
+            });
+            Invoke(tracker, "OnHeroAttrUpdated", revertAttr);
+            stops.Clear();
+            Invoke(tracker, "OverlayProtocolLandTypesIntoTileStops", stops, lineBoard, curLayoutGen);
+            Assert.False(stops.ContainsKey(5));
+
+            // 3. Teammate protocol remaining steps (5022.MovePoint minus 5028 edges, retransmit dedup, End & displacement clear)
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 20, MovePoint = 5 });
+            Assert.True(tracker.TryGetProtocolRemainingSteps(20, curLayoutGen, out int rem5) && rem5 == 5);
+            var mv1 = new MoveS2C { PlayerId = 20, End = false };
+            mv1.NodeIds.Add(0); mv1.NodeIds.Add(1); mv1.NodeIds.Add(2);
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5028, PlayerId = 20, Data = ToBytes(mv1) });
+            Assert.True(tracker.TryGetProtocolRemainingSteps(20, curLayoutGen, out int rem3) && rem3 == 3);
+            // Duplicate retransmission must NOT double-subtract!
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5028, PlayerId = 20, Data = ToBytes(mv1) });
+            Assert.True(tracker.TryGetProtocolRemainingSteps(20, curLayoutGen, out int rem3Again) && rem3Again == 3);
+            // Displacement (1040 eff.Place) invalidates step counter!
+            var placeProp = typeof(HeroPlaceChangeS2C).GetProperty("Place");
+            var placeInst = Activator.CreateInstance(placeProp.PropertyType);
+            placeProp.PropertyType.GetProperty("NodeId").SetValue(placeInst, 4);
+            var hpc = new HeroPlaceChangeS2C();
+            placeProp.SetValue(hpc, placeInst);
+            var placeAttr = new UpdateHeroAttrS2C { PlayerId = 99 };
+            placeAttr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 20, Place = hpc });
+            Invoke(tracker, "OnHeroAttrUpdated", placeAttr);
+            Assert.False(tracker.TryGetProtocolRemainingSteps(20, curLayoutGen, out _));
+
+            // 4. Azusa 1026 single-hit > 20 disable rule (20 safe, 11+10 safe, 21 disables across RoundStart + 1113 until 1026 rolls 5022!)
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 4 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            void HitAzusa(int dmg)
+            {
+                var hpAttr = new UpdateHeroAttrS2C { PlayerId = 10 };
+                hpAttr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 926, Hp = new HeroHpChangeS2C { PlayerId = 926, ChangeHp = -dmg, RealChangeHp = -dmg } });
+                Invoke(tracker, "OnHeroAttrUpdated", hpAttr);
+            }
+            HitAzusa(20);
+            Assert.False((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            HitAzusa(11);
+            HitAzusa(10);
+            Assert.False((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            HitAzusa(21);
+            Assert.True((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            // Must survive RoundStart into R5, remain active during 926's turn, and clear ONLY when 926's turn ENDS!
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 5 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 926 });
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 926, MovePoint = 4 });
+            // Empirical server rule (89/89 across 1,800 replays, 0 exceptions):
+            // 1) A >20 hit DURING 926's own turn (battle counterattack) is cleared when 926's own turn ends (3/3 cast next turn).
+            HitAzusa(25);
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 20 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            // 2) A >20 hit DURING another actor's turn AFTER 926's turn (cross-round) persists across RoundStart (4/4 disabled) and clears when 926's next turn ends!
+            HitAzusa(25);
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 6 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 926 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 20 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+
+            // 4b. 1038/1039 Remold state tracked via Hero.ModityNum + 1040 eff.ModifyNum
+            var modAttr = new UpdateHeroAttrS2C { PlayerId = 10 };
+            modAttr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 20, ModifyNum = new HeroModifyNumChangeS2C { PlayerId = 20, CurrNum = 2 } });
+            Invoke(tracker, "OnHeroAttrUpdated", modAttr);
+            var modDict = GetField<Dictionary<long, (int Value, long Seq)>>(tracker, "_protocolModityNumByPlayer");
+            Assert.True(modDict.TryGetValue(20L, out var modVal) && modVal.Value == 2);
+
+            // 5. Pirate King 100401 cast via 5056 with empty SkillCds sets strict CD=3 (at current round 6)!
+            var uec1004 = new UseEffectCardS2C { PlayerId = 904, UseSkill = true, SkillId = MonsterDiceModel.SkillIdPirateShot_100401 };
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 904, Data = ToBytes(uec1004) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var cdTracker = GetField<MonsterSkillCooldownTracker>(tracker, "_skillCooldownTracker");
+            Assert.True(cdTracker.TryGetRemaining(904, 6, out int cd1004) && cd1004 == 3);
+
+            // 6. Compact HUD badge & fallback formatting for direct-damage lethal and teammate labels!
+            var pTeammate = new TrackedPlayer
+            {
+                PlayerId = 20, Slot = 1, Name = "P2", LandId = 4, BornLandId = 0, Hp = 3, MaxHp = 10, HasHp = true,
+                IsAlive = true, IsTargetable = true, IsSkillTargetable = true, CanBeAttacked = true, HasCompleteBuffInventory = true
+            };
+            var loudmouth = new MonsterState
+            {
+                MonsterId = 831, HeroId = MonsterDiceModel.HeroIdLoudmouth_1031, Name = "大嗓门", DisplayName = "大嗓门",
+                CurrentLandId = 2, Hp = 20, MaxHp = 20, HasHp = true, DiceMode = MonsterDiceMode.ImmovableZero,
+                ActiveSkillCooldownRemaining = 0, ActiveSkillCooldownKnown = true, HasCompleteBuffInventory = true, ActionOrderRank = 1
+            };
+            var tmSummary = LandingThreatPredictor.EvaluateCandidate(
+                lineBoard, new[] { loudmouth }, new[] { pTeammate }, 20, candidateLandId: 4,
+                context: new LandingEvaluationContext
+                {
+                    IsTeammateActor = true,
+                    ActorDisplayLabel = "P2",
+                    CandidateSpecs = new[] { new LandingCandidateSpec(4, LandingCandidateKind.ForcedReinforcedRoadblock) }
+                });
+            string badge = DashedOverlayRenderer.FormatCompactTileBadge(1, tmSummary);
+            Assert.Contains("【队友 P2】", badge);
+            Assert.Contains("强路", badge);
+            Assert.Contains("直伤2!", badge);
+
+            pTeammate.Hp = 2;
+            var tmLethal = LandingThreatPredictor.EvaluateCandidate(
+                lineBoard, new[] { loudmouth }, new[] { pTeammate }, 20, candidateLandId: 4,
+                context: new LandingEvaluationContext { IsTeammateActor = true, ActorDisplayLabel = "P2" });
+            Assert.Contains("直伤致死!", DashedOverlayRenderer.FormatCompactTileBadge(1, tmLethal));
+            Assert.Contains("[1] P2 直伤致死!", DashedOverlayRenderer.BuildCompactBadgeFallbacks(1, tmLethal));
+        }
+
+        [Fact]
+        public void Production_V13_R1_BatchD_RuntimeSequencing_Seek_Cd_PartialBuff_M12_M15_M17_M18_M19()
+        {
+            var tracker = CreateActiveTracker();
+            var lineBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1 }),
+                new LandNodeSnapshot(1, new[] { 0, 2 }),
+                new LandNodeSnapshot(2, new[] { 1, 3 }),
+                new LandNodeSnapshot(3, new[] { 2, 4 }),
+                new LandNodeSnapshot(4, new[] { 3, 5 }),
+                new LandNodeSnapshot(5, new[] { 4, 6 }),
+                new LandNodeSnapshot(6, new[] { 5, 7 }),
+                new LandNodeSnapshot(7, new[] { 6, 8 }),
+                new LandNodeSnapshot(8, new[] { 7 })
+            });
+            tracker.NotifyBoardTopologyChanged(lineBoard);
+            int curLayoutGen = GetField<int>(tracker, "_layoutGeneration");
+            SetField(tracker, "_capturedMapIndex", 1);
+
+            static byte[] ToBytes(Google.Protobuf.IMessage msg)
+            {
+                var buf = new byte[msg.CalculateSize()];
+                using (var cos = new Google.Protobuf.CodedOutputStream(buf)) msg.WriteTo(cos);
+                return buf;
+            }
+
+            // H9: Older queued 1113 (ModityNum=0, Cards=4, LandType=None) drained AFTER newer 1040 (ModityNum=1, Cards=2, FillingStation)
+            // MUST NOT erase the newer protocol deltas!
+            var oldRoom = new Room { Id = 777, StartTime = 888, Round = 5, MapIndex = 1, State = Room.Types.State.Running };
+            var oldPlayer = new Player { Id = 20, Hero = new Hero { ModityNum = 0 } };
+            oldPlayer.Hero.Cards.Add(new CardInfo { CardId = 1 });
+            oldPlayer.Hero.Cards.Add(new CardInfo { CardId = 2 });
+            oldPlayer.Hero.Cards.Add(new CardInfo { CardId = 3 });
+            oldPlayer.Hero.Cards.Add(new CardInfo { CardId = 4 });
+            oldRoom.Players.Add(oldPlayer);
+            oldRoom.LandTypeOverride[5] = (int)LandType.None;
+            Invoke(tracker, "OnFullRoomSnapshotNotify", oldRoom);
+
+            var newerAttr = new UpdateHeroAttrS2C { PlayerId = 10 };
+            var cardChg = new HeroCardChangeS2C { PlayerId = 20 }; // M18: Card.PlayerId=20 while outer eff.PlayerId=0!
+            cardChg.Cards.Add(new CardInfo { CardId = 101 });
+            cardChg.Cards.Add(new CardInfo { CardId = 102 });
+            newerAttr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 0, Card = cardChg });
+            newerAttr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 20, ModifyNum = new HeroModifyNumChangeS2C { PlayerId = 20, CurrNum = 1 } });
+            newerAttr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 0, LandTypeChange = new LandTypeChangeS2C { NodeId = 5, NewLandType = (int)LandType.FillingStation } });
+            Invoke(tracker, "OnHeroAttrUpdated", newerAttr);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+
+            var modDict = GetField<Dictionary<long, (int Value, long Seq)>>(tracker, "_protocolModityNumByPlayer");
+            var cardDict = GetField<Dictionary<long, (int Value, long Seq)>>(tracker, "_protocolHandCardsByPlayer");
+            Assert.True(modDict.TryGetValue(20L, out var modEntry) && modEntry.Value == 1);
+            Assert.True(cardDict.TryGetValue(20L, out var cardEntry) && cardEntry.Value == 2); // Also verifies M18!
+            Assert.False(cardDict.ContainsKey(10L)); // Caster 10 was NOT overwritten!
+            var stops = new Dictionary<int, TileStopFlags>();
+            Invoke(tracker, "OverlayProtocolLandTypesIntoTileStops", stops, lineBoard, curLayoutGen);
+            Assert.True(stops.TryGetValue(5, out var f5) && (f5 & TileStopFlags.OptionalFillingStation) != 0);
+
+            // M13 (Runtime): Pirate 1004 casts 100401 at round 5 (CD=3), then continuous forward round-6 1113 omitting CD key
+            // MUST preserve CD=2 instead of wiping _skillCooldownTracker!
+            var uec1004 = new UseEffectCardS2C { PlayerId = 904, UseSkill = true, SkillId = MonsterDiceModel.SkillIdPirateShot_100401 };
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 904, Data = ToBytes(uec1004) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var cdTracker = GetField<MonsterSkillCooldownTracker>(tracker, "_skillCooldownTracker");
+            Assert.True(cdTracker.TryGetRemaining(904, 5, out int cdR5) && cdR5 == 3);
+
+            var r6Room = new Room { Id = 777, StartTime = 888, Round = 6, MapIndex = 1, State = Room.Types.State.Running };
+            r6Room.Monsters.Add(new Player { Id = 904, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss } });
+            Invoke(tracker, "OnFullRoomSnapshotNotify", r6Room);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(904, 6, out int cdR6) && cdR6 == 2);
+
+            // H10 (Runtime): Round-6 Azusa >20 hit + live ATK=7 MUST be cleared on backward seek 1113 to round 3!
+            var azusaAttr = new UpdateHeroAttrS2C { PlayerId = 10 };
+            azusaAttr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 926, Hp = new HeroHpChangeS2C { PlayerId = 926, ChangeHp = -25, RealChangeHp = -25 } });
+            azusaAttr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 916, Atk = new HeroAtkChangeS2C { PlayerId = 916, CurrAtk = 7 } });
+            Invoke(tracker, "OnHeroAttrUpdated", azusaAttr);
+            Assert.True((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            var atkDict = GetField<Dictionary<long, (int Value, long Seq)>>(tracker, "_protocolLiveAtkByMonster");
+            Assert.True(atkDict.TryGetValue(916L, out var atkBefore) && atkBefore.Value == 7);
+
+            var r3SeekRoom = new Room { Id = 777, StartTime = 888, Round = 3, MapIndex = 1, State = Room.Types.State.Running };
+            Invoke(tracker, "OnFullRoomSnapshotNotify", r3SeekRoom);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            Assert.False(atkDict.ContainsKey(916L));
+
+            // M19: Dice-only Azusa 1026 turn (5022 without ActionStart) registers active actor & clears disable latch on next turn!
+            var azusaHit = new UpdateHeroAttrS2C { PlayerId = 10 };
+            azusaHit.EffectDatas.Add(new HeroAttrEffect { PlayerId = 926, Hp = new HeroHpChangeS2C { PlayerId = 926, ChangeHp = -22, RealChangeHp = -22 } });
+            Invoke(tracker, "OnHeroAttrUpdated", azusaHit);
+            Assert.True((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 926, MovePoint = 3 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 20 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+
+            // M12: Snapshot advertising MapIndex=2 with LandTypeOverride[3]=FillingStation BEFORE board switches
+            // MUST NOT pollute outgoing MapIndex=1, and MUST promote once MapIndex=2 validates!
+            var nextMapRoom = new Room { Id = 777, StartTime = 888, Round = 7, MapIndex = 2, State = Room.Types.State.Running };
+            nextMapRoom.LandTypeOverride[3] = (int)LandType.FillingStation;
+            Invoke(tracker, "OnFullRoomSnapshotNotify", nextMapRoom);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            stops.Clear();
+            Invoke(tracker, "OverlayProtocolLandTypesIntoTileStops", stops, lineBoard, curLayoutGen);
+            Assert.False(stops.ContainsKey(3)); // Outgoing MapIndex=1 stays clean!
+            SetField(tracker, "_capturedMapIndex", 2);
+            tracker.NotifyBoardTopologyChanged(lineBoard);
+            int map2Gen = GetField<int>(tracker, "_layoutGeneration");
+            stops.Clear();
+            Invoke(tracker, "OverlayProtocolLandTypesIntoTileStops", stops, lineBoard, map2Gen);
+            Assert.True(stops.TryGetValue(3, out var f3) && (f3 & TileStopFlags.OptionalFillingStation) != 0);
+
+            // M17: Unknown origin on 5022 preserves -1 so [7,8] consumes 1 edge (NOT 2), duplicate 5022 does not reinstate budget,
+            // and duplicate RoundStart(7) does not wipe teammate remaining steps!
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 20, MovePoint = 5 });
+            var mv78 = new MoveS2C { PlayerId = 20, End = false };
+            mv78.NodeIds.Add(7); mv78.NodeIds.Add(8);
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5028, PlayerId = 20, Data = ToBytes(mv78) });
+            Assert.True(tracker.TryGetProtocolRemainingSteps(20, map2Gen, out int rem4) && rem4 == 4);
+            // Duplicate 5022 must NOT reinstate budget back to 5!
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 20, MovePoint = 5 });
+            Assert.True(tracker.TryGetProtocolRemainingSteps(20, map2Gen, out int still4) && still4 == 4);
+            // Duplicate RoundStart(7) must NOT clear remaining steps!
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 7 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(tracker.TryGetProtocolRemainingSteps(20, map2Gen, out int afterDupRound) && afterDupRound == 4);
+
+            // M15: Raw 5056 for shared skill 103701 queued right after a queued 1018 spawn of 1039 (before drain)
+            // MUST NOT be dropped on callback and MUST resolve 1039 CD during drain!
+            var spawnMsg = new MonsterRefreshS2C
+            {
+                Monster = new Player
+                {
+                    Id = 939,
+                    Hero = new Hero { HeroId = MonsterDiceModel.HeroIdChaos_1039, Hp = 50, MaxHp = 50, NodeId = 2, MonsterType = Hero.Types.MonsterType.PveMonster }
+                }
+            };
+            Invoke(tracker, "OnMonsterRefreshNotify", spawnMsg);
+            var uec1037 = new UseEffectCardS2C { PlayerId = 939, UseSkill = true, SkillId = MonsterDiceModel.SkillIdHomunculusDrain_103701 };
+            uec1037.SkillCds[MonsterDiceModel.SkillIdHomunculusDrain_103701] = 2;
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 939, Data = ToBytes(uec1037) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(939, 7, out int cd1039) && cd1039 == 2);
+
+            // M11: Partial LiveBuffMap explicit Op=2 removal marks buff removed so cache merge does NOT resurrect it!
+            var partialMap = new LiveBuffMap();
+            partialMap.ApplyOperation(2, new[] { new LiveBuffEntry(10, MonsterDiceModel.BuffIdSkillDamageInvuln_107, 1, 0) });
+            Assert.True(partialMap.WasBuffExplicitlyRemoved(MonsterDiceModel.BuffIdSkillDamageInvuln_107));
+            partialMap.ApplyOperation(3, new[] { new LiveBuffEntry(20, MonsterDiceModel.BuffIdRelicShieldMinusTwoPerStack_5006001, 1, 0) });
+            Assert.True(partialMap.WasBuffExplicitlyChangedOrRemoved(MonsterDiceModel.BuffIdRelicShieldMinusTwoPerStack_5006001));
+        }
+
+        [Fact]
+        public void Production_V13_R1_Recheck_Batch3_AllRuntimeCounterexamples()
+        {
+            var tracker = CreateActiveTracker();
+            SetField(tracker, "_matchRoomId", 901L);
+            SetField(tracker, "_matchStartTime", 902L);
+            SetField(tracker, "_matchGeneration", 1);
+            SetField(tracker, "_capturedMapIndex", 1);
+
+            var lineBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1 }),
+                new LandNodeSnapshot(1, new[] { 0, 2 }),
+                new LandNodeSnapshot(2, new[] { 1, 3 }),
+                new LandNodeSnapshot(3, new[] { 2, 4 }),
+                new LandNodeSnapshot(4, new[] { 3, 5 }),
+                new LandNodeSnapshot(5, new[] { 4, 6 }),
+                new LandNodeSnapshot(6, new[] { 5, 7 }),
+                new LandNodeSnapshot(7, new[] { 6, 8 }),
+                new LandNodeSnapshot(8, new[] { 7 })
+            });
+            tracker.NotifyBoardTopologyChanged(lineBoard);
+            int curLayoutGen = GetField<int>(tracker, "_layoutGeneration");
+
+            static byte[] ToBytes(Google.Protobuf.IMessage msg)
+            {
+                var buf = new byte[msg.CalculateSize()];
+                using (var cos = new Google.Protobuf.CodedOutputStream(buf)) msg.WriteTo(cos);
+                return buf;
+            }
+
+            // H9: Actual 1113 handler (OnReplaySnapshotNotify) with ModityNum=0 followed by 1040 CurrNum=1 BEFORE drain
+            // MUST preserve ModityNum=1 after drain!
+            var r5Replay = new Room { Id = 901, StartTime = 902, Round = 5, MapIndex = 1, State = Room.Types.State.Running };
+            r5Replay.Players.Add(new Player { Id = 20, Hero = new Hero { ModityNum = 0 } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r5Replay);
+            var modAttr = new UpdateHeroAttrS2C { PlayerId = 10 };
+            modAttr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 20, ModifyNum = new HeroModifyNumChangeS2C { PlayerId = 20, CurrNum = 1 } });
+            Invoke(tracker, "OnHeroAttrUpdated", modAttr);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var modDict = GetField<Dictionary<long, (int Value, long Seq)>>(tracker, "_protocolModityNumByPlayer");
+            Assert.True(modDict.TryGetValue(20L, out var modV) && modV.Value == 1);
+
+            // M8 (runtime): LiveBuffMap complete inventory with ONLY Nancy firewall 1201202 preserves raw firewall flag!
+            var nancyFwOnly = new LiveBuffMap();
+            nancyFwOnly.ApplyOperation(0, new[] { new LiveBuffEntry(1, MonsterDiceModel.BuffIdNancyFirewall_120, 1, 0, hasExplicitKey: true) });
+            var nancySum = nancyFwOnly.BuildSummary();
+            Assert.True(nancySum.HasCompleteInventory);
+            Assert.True(nancySum.HasNancyFirewallBuff);
+            Assert.True(nancySum.HasNancyFirewallCloseRangeBuff);
+            Assert.False(nancySum.HasNancyPvePassiveBuff);
+
+            // M10: Alana shield cleanup Op=0 exception expires on any intervening unrelated Op!
+            var alanaMap = new LiveBuffMap();
+            alanaMap.ApplyOperation(0, new[] { new LiveBuffEntry(1, MonsterDiceModel.BuffIdSkillDamageInvuln_107, 1, 0, hasExplicitKey: true) });
+            alanaMap.ApplyOperation(1, new[] { new LiveBuffEntry(2, MonsterDiceModel.BuffIdGawuAttention_10711103, 1, MonsterDiceModel.SkillIdCollectorBear_107301, hasExplicitKey: true) });
+            // Intervening unrelated buff op expires the single-frame shield cleanup latch!
+            alanaMap.ApplyOperation(1, new[] { new LiveBuffEntry(3, 999999, 1, 0, hasExplicitKey: true) });
+            alanaMap.ApplyOperation(0, Array.Empty<LiveBuffEntry>(), causeId: 0);
+            Assert.False(alanaMap.BuildSummary().HasGawuAttentionBuff);
+
+            // Immediate cause=0 shield cleanup Op=0 (no intervening op) still preserves 10711103:
+            var alanaImmediate = new LiveBuffMap();
+            alanaImmediate.ApplyOperation(0, new[] { new LiveBuffEntry(1, MonsterDiceModel.BuffIdSkillDamageInvuln_107, 1, 0, hasExplicitKey: true) });
+            alanaImmediate.ApplyOperation(1, new[] { new LiveBuffEntry(2, MonsterDiceModel.BuffIdGawuAttention_10711103, 1, MonsterDiceModel.SkillIdCollectorBear_107301, hasExplicitKey: true) });
+            alanaImmediate.ApplyOperation(0, Array.Empty<LiveBuffEntry>(), causeId: 0);
+            Assert.True(alanaImmediate.BuildSummary().HasGawuAttentionBuff);
+
+            // M11: UID-level partial removal of 5006001 over cached baseline (5006001 + 5007002) MUST preserve 5007002 (-1)!
+            var baseEntries = new[]
+            {
+                new LiveBuffEntry(10, MonsterDiceModel.BuffIdRelicShieldMinusTwoPerStack_5006001, 1, 0, hasExplicitKey: true),
+                new LiveBuffEntry(20, MonsterDiceModel.BuffIdRelicMinusOne_5007002, 1, 0, hasExplicitKey: true)
+            };
+            var partialRm = new LiveBuffMap();
+            partialRm.ApplyOperation(2, new[] { new LiveBuffEntry(10, MonsterDiceModel.BuffIdRelicShieldMinusTwoPerStack_5006001, 1, 0, hasExplicitKey: true) });
+            var mergedM11 = partialRm.BuildMergedSummaryOverBaseline(baseEntries, null, out _);
+            Assert.Equal(1, mergedM11.SkillDamageFlatReduction);
+
+            // M9 & M11 (end-to-end via BuildTrackedPlayer):
+            // 1. Positive numeric ModityNum cached on frame 1 MUST NOT be overwritten to false on frame 2 when a
+            //    complete buff ledger without buff 10381201 is read while numeric ModityNum is unread.
+            // 2. Frame 1 complete buff ledger with 5006001+5007002 followed by frame 2 partial ledger removing only
+            //    5006001 MUST preserve 5007002 (-1) through BuildTrackedPlayer!
+            var m9Tracker = CreateActiveTracker();
+            m9Tracker.NotifyBoardTopologyChanged(lineBoard);
+            var buildMethod = typeof(MonsterStateTracker).GetMethod("BuildTrackedPlayer", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(buildMethod);
+            var pdM9 = (GameLogic.BattlePlayerData)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.BattlePlayerData));
+            var rpM9 = (GameLogic.RoomPlayer)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.RoomPlayer));
+            var propM9 = (global::Core.Unit.BattleProperty)RuntimeHelpers.GetUninitializedObject(typeof(global::Core.Unit.BattleProperty));
+            SetField(propM9, "HP", new Tools.ReadOnlyReactiveProperty<int>(10));
+            rpM9.Property = propM9;
+            pdM9.player = rpM9;
+            rpM9.NodeId = 2;
+            rpM9.characterType = CharacterType.Hero;
+            var heroM9 = new party.model.Hero { HeroId = 1, Hp = 10, MaxHp = 10, NodeId = 2, ModityNum = 2 };
+            SetField(rpM9, "serverPlayer", new party.model.Player { Id = 601, Slot = 0, Nick = "M9", Hero = heroM9 });
+            var ledgersM9 = GetField<Dictionary<long, LiveBuffMap>>(m9Tracker, "_unitBuffLedgers");
+            var completeBoth = new LiveBuffMap();
+            completeBoth.ApplyOperation(0, baseEntries);
+            ledgersM9[601L] = completeBoth;
+            var tpM9Frame1 = (TrackedPlayer)buildMethod.Invoke(m9Tracker, new object[] { pdM9, lineBoard, new PredictorSettings(), false, false, false });
+            Assert.True(tpM9Frame1.HasModityNum && tpM9Frame1.HasRemoldMark);
+            Assert.Equal(3, tpM9Frame1.SkillDamageExtraFlatReduction);
+            // Frame 2: numeric field unread (Hero == null) AND ledger is partial removing only 5006001!
+            SetField(rpM9, "serverPlayer", new party.model.Player { Id = 601, Slot = 0, Nick = "M9", Hero = null });
+            ledgersM9[601L] = partialRm;
+            var tpM9Frame2 = (TrackedPlayer)buildMethod.Invoke(m9Tracker, new object[] { pdM9, lineBoard, new PredictorSettings(), false, false, false });
+            Assert.True(tpM9Frame2.HasModityNum && tpM9Frame2.HasRemoldMark);
+            Assert.Equal(1, tpM9Frame2.SkillDamageExtraFlatReduction);
+            // Frame 3: complete empty buff ledger without 10381201 while Hero == null MUST STILL keep cached ModityNum!
+            var completeEmpty = new LiveBuffMap();
+            completeEmpty.ApplyOperation(0, Array.Empty<LiveBuffEntry>());
+            ledgersM9[601L] = completeEmpty;
+            var tpM9Frame3 = (TrackedPlayer)buildMethod.Invoke(m9Tracker, new object[] { pdM9, lineBoard, new PredictorSettings(), false, false, false });
+            Assert.True(tpM9Frame3.HasModityNum && tpM9Frame3.HasRemoldMark);
+
+            // M13: Forward Round 5 -> Round 6 via actual OnReplaySnapshotNotify preserves Pirate CD=2,
+            // ExplicitSentinel clears to unknown, and incarnation change (UniqueNum 1->2) clears to unknown!
+            var uec1004 = new UseEffectCardS2C { PlayerId = 904, UseSkill = true, SkillId = MonsterDiceModel.SkillIdPirateShot_100401 };
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 904, Data = ToBytes(uec1004) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var cdTracker = GetField<MonsterSkillCooldownTracker>(tracker, "_skillCooldownTracker");
+            Assert.True(cdTracker.TryGetRemaining(904, 5, out int r5Cd) && r5Cd == 3);
+
+            var r6Replay = new Room { Id = 901, StartTime = 902, Round = 6, MapIndex = 1, State = Room.Types.State.Running };
+            r6Replay.Monsters.Add(new Player { Id = 904, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 1, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r6Replay);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(904, 6, out int r6Cd) && r6Cd == 2);
+
+            // ExplicitSentinel on Pirate 1004 in Round 7 MUST NOT preserve prior CD!
+            var r7Sentinel = new Room { Id = 901, StartTime = 902, Round = 7, MapIndex = 1, State = Room.Types.State.Running };
+            var hSent = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 1, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss };
+            hSent.SkillCds[MonsterDiceModel.SkillIdPirateShot_100401] = 10000;
+            r7Sentinel.Monsters.Add(new Player { Id = 904, Hero = hSent });
+            Invoke(tracker, "OnReplaySnapshotNotify", r7Sentinel);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.TryGetRemaining(904, 7, out _));
+
+            // Re-cast at Round 7 (CD=3), then Round 8 with NEW UniqueNum=2 omitting key MUST NOT preserve prior incarnation's CD!
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 904, Data = ToBytes(uec1004) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(904, 7, out int r7Cd) && r7Cd == 3);
+            var r8NewInc = new Room { Id = 901, StartTime = 902, Round = 8, MapIndex = 1, State = Room.Types.State.Running };
+            r8NewInc.Monsters.Add(new Player { Id = 904, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 2, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r8NewInc);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.TryGetRemaining(904, 8, out _));
+
+            // M15: Known hero 1039 receiving incompatible unique skill 100401 MUST be rejected without mutating CD!
+            var spawn1039 = new MonsterRefreshS2C
+            {
+                Monster = new Player { Id = 939, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdChaos_1039, Hp = 50, MaxHp = 50, NodeId = 2, MonsterType = Hero.Types.MonsterType.PveMonster } }
+            };
+            Invoke(tracker, "OnMonsterRefreshNotify", spawn1039);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(939, 8, out int cdBeforeWrong) && cdBeforeWrong == 0);
+            var wrongSkill = new UseEffectCardS2C { PlayerId = 939, UseSkill = true, SkillId = MonsterDiceModel.SkillIdPirateShot_100401 };
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 939, Data = ToBytes(wrongSkill) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(939, 8, out int cdAfterWrong) && cdAfterWrong == 0);
+
+            // M12: Staged map 2 with tile 3 = FillingStation followed by 1119 None BEFORE map 2 validates
+            // MUST route the reversion into map 2 so tile 3 is NOT FillingStation after promotion!
+            var map2Snap = new Room { Id = 901, StartTime = 902, Round = 9, MapIndex = 2, State = Room.Types.State.Running };
+            map2Snap.LandTypeOverride[3] = (int)LandType.FillingStation;
+            Invoke(tracker, "OnReplaySnapshotNotify", map2Snap);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnLandTypeChangeNotify", new LandTypeChangeS2C { NodeId = 3, NewLandType = (int)LandType.None });
+            SetField(tracker, "_capturedMapIndex", 2);
+            tracker.NotifyBoardTopologyChanged(lineBoard);
+            int map2Gen = GetField<int>(tracker, "_layoutGeneration");
+            var stops = new Dictionary<int, TileStopFlags>();
+            Invoke(tracker, "OverlayProtocolLandTypesIntoTileStops", stops, lineBoard, map2Gen);
+            Assert.False(stops.TryGetValue(3, out var f3) && (f3 & TileStopFlags.OptionalFillingStation) != 0);
+
+            // M17: Complete a 2-step roll (exhausted + End=true) and retransmit 5022 -> budget MUST stay absent!
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 20, MovePoint = 2 });
+            var mvDone = new MoveS2C { PlayerId = 20, End = false };
+            mvDone.NodeIds.Add(1); mvDone.NodeIds.Add(2); mvDone.NodeIds.Add(3);
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5028, PlayerId = 20, Data = ToBytes(mvDone) });
+            var mvEnd = new MoveS2C { PlayerId = 20, End = true };
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5028, PlayerId = 20, Data = ToBytes(mvEnd) });
+            Assert.False(tracker.TryGetProtocolRemainingSteps(20, map2Gen, out _));
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 20, MovePoint = 2 });
+            Assert.False(tracker.TryGetProtocolRemainingSteps(20, map2Gen, out _));
+
+            // M19: Hit Azusa >20, queue another actor's ActionStart(20) AND Azusa's dice-only turn(926) BEFORE drain ->
+            // Azusa's latch MUST remain true BOTH before and after drain, and clear once when a subsequent turn starts!
+            var azusaHit = new UpdateHeroAttrS2C { PlayerId = 10 };
+            azusaHit.EffectDatas.Add(new HeroAttrEffect { PlayerId = 926, Hp = new HeroHpChangeS2C { PlayerId = 926, ChangeHp = -25, RealChangeHp = -25 } });
+            Invoke(tracker, "OnHeroAttrUpdated", azusaHit);
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 20 });
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 926, MovePoint = 3 });
+            Assert.True((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 30 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+        }
+
+        [Fact]
+        public void Production_V13_R1_Recheck2_WaveC_AllRuntimeCounterexamples()
+        {
+            var tracker = CreateActiveTracker();
+            SetField(tracker, "_matchRoomId", 801L);
+            SetField(tracker, "_matchStartTime", 802L);
+            SetField(tracker, "_matchGeneration", 1);
+            var lineBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1 }),
+                new LandNodeSnapshot(1, new[] { 0, 2 }),
+                new LandNodeSnapshot(2, new[] { 1, 3 }),
+                new LandNodeSnapshot(3, new[] { 2 })
+            });
+            SetField(tracker, "_capturedMapIndex", 1);
+            tracker.NotifyBoardTopologyChanged(lineBoard);
+
+            static byte[] ToBytes(Google.Protobuf.IMessage msg)
+            {
+                var buf = new byte[msg.CalculateSize()];
+                using (var cos = new Google.Protobuf.CodedOutputStream(buf)) msg.WriteTo(cos);
+                return buf;
+            }
+
+            // H9: Start with Firecracker 904 -> BEFORE one drain: 1040 Disappear(904), 1113 restoring 904 with new UniqueNum, 1040 CurrAtk=7 -> ATK 7 survives drain!
+            var initRoom = new Room { Id = 801, StartTime = 802, Round = 1, MapIndex = 1, State = Room.Types.State.Running };
+            initRoom.Monsters.Add(new Player { Id = 904, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdFirecracker_1016, UniqueNum = 1, Hp = 50, MaxHp = 50, MonsterType = Hero.Types.MonsterType.PveMonster } });
+            Invoke(tracker, "OnReplaySnapshotNotify", initRoom);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+
+            var disAttr = new UpdateHeroAttrS2C { PlayerId = 904 };
+            disAttr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 904, Disappear = new HeroDisappearS2C { PlayerId = 904 } });
+            Invoke(tracker, "OnHeroAttrUpdated", disAttr);
+            var restoreRoom = new Room { Id = 801, StartTime = 802, Round = 2, MapIndex = 1, State = Room.Types.State.Running };
+            restoreRoom.Monsters.Add(new Player { Id = 904, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdFirecracker_1016, UniqueNum = 2, Hp = 50, MaxHp = 50, MonsterType = Hero.Types.MonsterType.PveMonster } });
+            Invoke(tracker, "OnReplaySnapshotNotify", restoreRoom);
+            var atk7 = new UpdateHeroAttrS2C { PlayerId = 904 };
+            atk7.EffectDatas.Add(new HeroAttrEffect { PlayerId = 904, Atk = new HeroAtkChangeS2C { PlayerId = 904, CurrAtk = 7 } });
+            Invoke(tracker, "OnHeroAttrUpdated", atk7);
+            var atkDict = GetField<Dictionary<long, (int Value, long Seq)>>(tracker, "_protocolLiveAtkByMonster");
+            Assert.True(atkDict.TryGetValue(904L, out var preDrainAtk) && preDrainAtk.Value == 7);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(atkDict.TryGetValue(904L, out var postDrainAtk) && postDrainAtk.Value == 7);
+
+            // H10b: Forward snapshot changing UniqueNum (2 -> 3) while reusing UnitId 904 & HeroId 1016 clears old ATK 7!
+            var newIncRoom = new Room { Id = 801, StartTime = 802, Round = 3, MapIndex = 1, State = Room.Types.State.Running };
+            newIncRoom.Monsters.Add(new Player { Id = 904, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdFirecracker_1016, UniqueNum = 3, Hp = 50, MaxHp = 50, MonsterType = Hero.Types.MonsterType.PveMonster } });
+            Invoke(tracker, "OnReplaySnapshotNotify", newIncRoom);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(atkDict.ContainsKey(904L));
+
+            // M10: P20 gets shield 1071101 + Bear mark 10711103; start P21, unrelated buff op to P21, next round, then P20 empty cause=0 Op=0 -> mark MUST NOT reappear!
+            var p20Shield = new UpdateHeroAttrS2C { PlayerId = 20 };
+            var sbOp0 = new HeroBuffChangeS2C { PlayerId = 20, Op = (HeroBuffChangeS2C.Types.Oper)0 };
+            sbOp0.Buffs[1] = new Buff { UniqueId = 1, BuffId = MonsterDiceModel.BuffIdSkillDamageInvuln_107, Progress = 1 };
+            p20Shield.EffectDatas.Add(new HeroAttrEffect { PlayerId = 20, Buff = sbOp0 });
+            Invoke(tracker, "OnHeroAttrUpdated", p20Shield);
+            var bearBuff = new Buff
+            {
+                UniqueId = 2,
+                BuffId = MonsterDiceModel.BuffIdGawuAttention_10711103,
+                Progress = 1
+            };
+            var srcProp = typeof(Buff).GetProperty("Source");
+            var srcObj = Activator.CreateInstance(srcProp.PropertyType);
+            srcProp.PropertyType.GetProperty("Id").SetValue(srcObj, MonsterDiceModel.SkillIdCollectorBear_107301);
+            srcProp.SetValue(bearBuff, srcObj);
+            var p20Mark = new UpdateHeroAttrS2C { PlayerId = 973 };
+            p20Mark.EffectDatas.Add(new HeroAttrEffect
+            {
+                PlayerId = 20,
+                Buff = new HeroBuffChangeS2C
+                {
+                    PlayerId = 20,
+                    Op = HeroBuffChangeS2C.Types.Oper.Insert,
+                    Buff = bearBuff
+                }
+            });
+            Invoke(tracker, "OnHeroAttrUpdated", p20Mark);
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 21 });
+            var p21Buff = new UpdateHeroAttrS2C { PlayerId = 21 };
+            p21Buff.EffectDatas.Add(new HeroAttrEffect
+            {
+                PlayerId = 21,
+                Buff = new HeroBuffChangeS2C { PlayerId = 21, Op = HeroBuffChangeS2C.Types.Oper.Insert, Buff = new Buff { UniqueId = 3, BuffId = 999999, Progress = 1 } }
+            });
+            Invoke(tracker, "OnHeroAttrUpdated", p21Buff);
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 4 });
+            var p20Empty = new UpdateHeroAttrS2C { PlayerId = 20 };
+            p20Empty.EffectDatas.Add(new HeroAttrEffect { PlayerId = 20, Buff = new HeroBuffChangeS2C { PlayerId = 20, Op = (HeroBuffChangeS2C.Types.Oper)0 } });
+            Invoke(tracker, "OnHeroAttrUpdated", p20Empty);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var ledgers = GetField<Dictionary<long, LiveBuffMap>>(tracker, "_unitBuffLedgers");
+            Assert.False(ledgers[20L].BuildSummary().HasGawuAttentionBuff);
+
+            // M11: Full-replace ledger with unkeyed 5007002, add unkeyed 5006001 in partial ledger -> merge over SnapshotEntries() gives reduction 3!
+            var baseUnkeyed = new LiveBuffMap();
+            baseUnkeyed.ApplyOperation(0, new[] { new LiveBuffEntry(0, MonsterDiceModel.BuffIdRelicMinusOne_5007002, 1, 0, hasExplicitKey: false) });
+            var partUnkeyed = new LiveBuffMap();
+            partUnkeyed.ApplyOperation(1, new[] { new LiveBuffEntry(0, MonsterDiceModel.BuffIdRelicShieldMinusTwoPerStack_5006001, 1, 0, hasExplicitKey: false) });
+            var mergedUnkeyed = partUnkeyed.BuildMergedSummaryOverBaseline(baseUnkeyed.SnapshotEntries(), null, out _);
+            Assert.Equal(3, mergedUnkeyed.SkillDamageFlatReduction);
+
+            // M12: Map 1 validated -> stage map 2 -> 1113 returning to map 1 (tile 1 FillingStation) -> 1119 None on tile 1 before drain -> None wins!
+            var stageMap2 = new Room { Id = 801, StartTime = 802, Round = 5, MapIndex = 2, State = Room.Types.State.Running };
+            stageMap2.LandTypeOverride[2] = (int)LandType.FillingStation;
+            Invoke(tracker, "OnReplaySnapshotNotify", stageMap2);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var retMap1 = new Room { Id = 801, StartTime = 802, Round = 6, MapIndex = 1, State = Room.Types.State.Running };
+            retMap1.LandTypeOverride[1] = (int)LandType.FillingStation;
+            Invoke(tracker, "OnReplaySnapshotNotify", retMap1);
+            Invoke(tracker, "OnLandTypeChangeNotify", new LandTypeChangeS2C { NodeId = 1, NewLandType = (int)LandType.None });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            int map1Gen = GetField<int>(tracker, "_layoutGeneration");
+            var stopsM12 = new Dictionary<int, TileStopFlags>();
+            Invoke(tracker, "OverlayProtocolLandTypesIntoTileStops", stopsM12, lineBoard, map1Gen);
+            Assert.False(stopsM12.TryGetValue(1, out var f1) && (f1 & TileStopFlags.OptionalFillingStation) != 0);
+
+            // M13: Round 5 snapshot with Pirate omitted unknown CD -> cast 100401 (CD 3) -> replay same Round 5 1113 -> CD returns to unknown!
+            var r5Pirate = new Room { Id = 801, StartTime = 802, Round = 7, MapIndex = 1, State = Room.Types.State.Running };
+            r5Pirate.Monsters.Add(new Player { Id = 905, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 10, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r5Pirate);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var cdTracker = GetField<MonsterSkillCooldownTracker>(tracker, "_skillCooldownTracker");
+            Assert.False(cdTracker.TryGetRemaining(905, 7, out _));
+            var cast1004 = new UseEffectCardS2C { PlayerId = 905, UseSkill = true, SkillId = MonsterDiceModel.SkillIdPirateShot_100401 };
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 905, Data = ToBytes(cast1004) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(905, 7, out int cd7) && cd7 == 3);
+            Invoke(tracker, "OnReplaySnapshotNotify", r5Pirate);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.TryGetRemaining(905, 7, out _));
+
+            // M17: Start P20, roll 2, consume with 5028 End=true, retransmit SAME P20 1026 and 5022(2) -> budget stays absent!
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 20 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 20, MovePoint = 2 });
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5028, PlayerId = 20, Data = ToBytes(new MoveS2C { PlayerId = 20, End = true }) });
+            Assert.False(tracker.TryGetProtocolRemainingSteps(20, map1Gen, out _));
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 20 });
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 20, MovePoint = 2 });
+            Assert.False(tracker.TryGetProtocolRemainingSteps(20, map1Gen, out _));
+
+            // M17 (Recheck #3): P21 takes a dice-only turn -> clears P20's tombstone -> P20's next genuine roll of 2 restores budget 2!
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 21, MovePoint = 3 });
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 20, MovePoint = 2 });
+            Assert.True(tracker.TryGetProtocolRemainingSteps(20, map1Gen, out int remP20New) && remP20New == 2);
+
+            // M10 (Recheck #3): Queue P20 shield + Bear mark + P21 ActionStart -> Drain -> then P20 empty cause=0 Op=0 -> mark MUST NOT reappear!
+            var p20Sh2 = new UpdateHeroAttrS2C { PlayerId = 20 };
+            var sh2Op0 = new HeroBuffChangeS2C { PlayerId = 20, Op = (HeroBuffChangeS2C.Types.Oper)0 };
+            sh2Op0.Buffs[11] = new Buff { UniqueId = 11, BuffId = MonsterDiceModel.BuffIdSkillDamageInvuln_107, Progress = 1 };
+            p20Sh2.EffectDatas.Add(new HeroAttrEffect { PlayerId = 20, Buff = sh2Op0 });
+            Invoke(tracker, "OnHeroAttrUpdated", p20Sh2);
+            Invoke(tracker, "OnHeroAttrUpdated", p20Mark);
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 21 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnHeroAttrUpdated", p20Empty);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(ledgers[20L].BuildSummary().HasGawuAttentionBuff);
+
+            // M11 (Recheck #3): SnapshotEntries() of unkeyed 5007002 has HasExplicitKey == false, and keyed Op=3 for -1 MUST NOT mutate it!
+            var snapUnkeyed = baseUnkeyed.SnapshotEntries();
+            Assert.Single(snapUnkeyed);
+            Assert.False(snapUnkeyed[0].HasExplicitKey);
+            baseUnkeyed.ApplyOperation(3, new[] { new LiveBuffEntry(-1L, 999999, 5, 0, hasExplicitKey: true) });
+            Assert.Equal(1, baseUnkeyed.BuildSummary().SkillDamageFlatReduction);
+
+            // M13 (Recheck #3): Cast Pirate in R5 -> drain 1015(6) -> first forward 1113(6) same incarnation omitted CD -> reads 3 -> 2 -> 2!
+            var r5P = new Room { Id = 801, StartTime = 802, Round = 10, MapIndex = 1, State = Room.Types.State.Running };
+            r5P.Monsters.Add(new Player { Id = 906, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 50, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r5P);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var cast906 = new UseEffectCardS2C { PlayerId = 906, UseSkill = true, SkillId = MonsterDiceModel.SkillIdPirateShot_100401 };
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 906, Data = ToBytes(cast906) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 10, out int cd10) && cd10 == 3);
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 11 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 11, out int cd11Pre) && cd11Pre == 2);
+            var r6P = new Room { Id = 801, StartTime = 802, Round = 11, MapIndex = 1, State = Room.Types.State.Running };
+            r6P.Monsters.Add(new Player { Id = 906, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 50, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r6P);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 11, out int cd11Post) && cd11Post == 2);
+
+            // M11 (Recheck #4): Keyed Op=2(-1) MUST NOT delete anonymous 5007002, and keyed Op=1(-1) MUST relocate it!
+            baseUnkeyed.ApplyOperation(2, new[] { new LiveBuffEntry(-1L, 0, 0, 0, hasExplicitKey: true) });
+            Assert.Equal(1, baseUnkeyed.BuildSummary().SkillDamageFlatReduction);
+            baseUnkeyed.ApplyOperation(1, new[] { new LiveBuffEntry(-1L, 999999, 1, 0, hasExplicitKey: true) });
+            Assert.Equal(1, baseUnkeyed.BuildSummary().SkillDamageFlatReduction);
+
+            // M17 (Recheck #4): P20 rolls 2 + End=true -> P21 dice-only turn with MovePoint=0 -> P20 rolls 2 -> budget restored to 2!
+            int curLayoutGen = (int)typeof(MonsterStateTracker).GetField("_layoutGeneration", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(tracker);
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 20, MovePoint = 2 });
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5028, PlayerId = 20, Data = ToBytes(new MoveS2C { PlayerId = 20, End = true }) });
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 21, MovePoint = 0 });
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 20, MovePoint = 2 });
+            Assert.True(tracker.TryGetProtocolRemainingSteps(20L, curLayoutGen, out int remAfterZeroRoll) && remAfterZeroRoll == 2);
+
+            // H10 (Recheck #4): Enter R12 via 1015 -> mutate Firecracker ATK=7 -> restore via FIRST R12 1113 (ATK=1) -> stale ATK=7 MUST clear!
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 12 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var fcAtk7 = new UpdateHeroAttrS2C { PlayerId = 916 };
+            fcAtk7.EffectDatas.Add(new HeroAttrEffect { PlayerId = 916, Atk = new HeroAtkChangeS2C { PlayerId = 916, CurrAtk = 7 } });
+            Invoke(tracker, "OnHeroAttrUpdated", fcAtk7);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var liveAtkMap = GetField<Dictionary<long, (int Value, long Seq)>>(tracker, "_protocolLiveAtkByMonster");
+            Assert.True(liveAtkMap.TryGetValue(916L, out var preFcAtk) && preFcAtk.Value == 7);
+            var r12Rewind = new Room { Id = 801, StartTime = 802, Round = 12, MapIndex = 1, State = Room.Types.State.Running };
+            r12Rewind.Monsters.Add(new Player { Id = 916, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdFirecracker_1016, UniqueNum = 60, Hp = 50, MaxHp = 50 } });
+            r12Rewind.Monsters.Add(new Player { Id = 906, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 50, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r12Rewind);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(liveAtkMap.ContainsKey(916L));
+
+            // M13 (Recheck #4): Enter R13 via 1015 -> Pirate casts 100401 (CD=3) -> restore pre-cast via FIRST R13 1113 -> CD MUST return to unknown!
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 13 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 906, Data = ToBytes(cast906) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 13, out int cd13Pre) && cd13Pre == 3);
+            var r13Rewind = new Room { Id = 801, StartTime = 802, Round = 13, MapIndex = 1, State = Room.Types.State.Running };
+            r13Rewind.Monsters.Add(new Player { Id = 906, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 50, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r13Rewind);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.TryGetRemaining(906, 13, out _));
+
+            // H10 (Recheck #5): Enter R14 via 1015 -> Firecracker ATK=7 -> queue first R14 1113 -> queue 64 unrelated 1040s before drain -> ATK=7 MUST still clear!
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 14 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnHeroAttrUpdated", fcAtk7);
+            var r14Rewind = new Room { Id = 801, StartTime = 802, Round = 14, MapIndex = 1, State = Room.Types.State.Running };
+            r14Rewind.Monsters.Add(new Player { Id = 916, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdFirecracker_1016, UniqueNum = 60, Hp = 50, MaxHp = 50 } });
+            r14Rewind.Monsters.Add(new Player { Id = 906, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 50, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r14Rewind);
+            for (int u = 0; u < 64; u++)
+            {
+                var unr = new UpdateHeroAttrS2C { PlayerId = 20 };
+                unr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 20, Gold = new HeroGoldChangeS2C { PlayerId = 20, CurrGold = u } });
+                Invoke(tracker, "OnHeroAttrUpdated", unr);
+            }
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(liveAtkMap.ContainsKey(916L));
+
+            // M13 (Recheck #5): Pirate casts in R14 (CD=3) -> 1015(15) (CD=2) -> unrelated P21 rolls MovePoint=0 -> first forward R15 1113 -> CD MUST remain 2 (3->2->2->2)!
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 906, Data = ToBytes(cast906) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 14, out int cd14Cast) && cd14Cast == 3);
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 15 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 15, out int cd15PreRoll) && cd15PreRoll == 2);
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 21, MovePoint = 0 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 15, out int cd15PostRoll) && cd15PostRoll == 2);
+            var r15Fwd = new Room { Id = 801, StartTime = 802, Round = 15, MapIndex = 1, State = Room.Types.State.Running };
+            r15Fwd.Monsters.Add(new Player { Id = 906, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 50, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r15Fwd);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 15, out int cd15PostSnap) && cd15PostSnap == 2);
+
+            // M13 (Recheck #6): Deliver the SAME R15 snapshot a SECOND time -> R14 Pirate cast STILL postdated -> reads 3->2->2->2!
+            Invoke(tracker, "OnReplaySnapshotNotify", r15Fwd);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 15, out int cd15PostSecondSnap) && cd15PostSecondSnap == 2);
+
+            // H10 (Recheck #6): Enter R16 via 1015 -> during P20's turn, 25-dmg hit drops Azusa 100->75 HP ->
+            // FIRST forward R16 1113 still showing 75 HP MUST preserve disable latch; rewind R16 1113 restoring 100 HP MUST clear it!
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 16 });
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 20 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var azHit25 = new UpdateHeroAttrS2C { PlayerId = 20 };
+            azHit25.EffectDatas.Add(new HeroAttrEffect
+            {
+                PlayerId = 926,
+                Hp = new HeroHpChangeS2C { PlayerId = 926, ChangeHp = -25, RealChangeHp = -25, CurrHp = 75, RealHp = 75, MaxHp = 100 }
+            });
+            Invoke(tracker, "OnHeroAttrUpdated", azHit25);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            var r16FwdAz = new Room { Id = 801, StartTime = 802, Round = 16, MapIndex = 1, State = Room.Types.State.Running };
+            r16FwdAz.Monsters.Add(new Player { Id = 926, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdDreamAzusa_1026, UniqueNum = 70, Hp = 75, MaxHp = 100 } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r16FwdAz);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            var r16RewindAz = new Room { Id = 801, StartTime = 802, Round = 16, MapIndex = 1, State = Room.Types.State.Running };
+            r16RewindAz.Monsters.Add(new Player { Id = 926, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdDreamAzusa_1026, UniqueNum = 70, Hp = 100, MaxHp = 100 } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r16RewindAz);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+
+            // H10 (Recheck #7): Azusa disable latch causality MUST be invariant to queue-drain timing!
+            // Hit 100->75, queue forward R17 1113 (75 HP), then hit 75->70 BEFORE draining -> latch stays true in both drain orders!
+            foreach (bool drainBeforeSecondHit in new[] { true, false })
+            {
+                int rTest = drainBeforeSecondHit ? 17 : 18;
+                Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = rTest });
+                Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 20 });
+                Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+                Invoke(tracker, "OnHeroAttrUpdated", azHit25);
+                var fwdSnap = new Room { Id = 801, StartTime = 802, Round = rTest, MapIndex = 1, State = Room.Types.State.Running };
+                fwdSnap.Monsters.Add(new Player { Id = 926, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdDreamAzusa_1026, UniqueNum = 70, Hp = 75, MaxHp = 100 } });
+                Invoke(tracker, "OnReplaySnapshotNotify", fwdSnap);
+                if (drainBeforeSecondHit)
+                    Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+                var azHit5 = new UpdateHeroAttrS2C { PlayerId = 20 };
+                azHit5.EffectDatas.Add(new HeroAttrEffect
+                {
+                    PlayerId = 926,
+                    Hp = new HeroHpChangeS2C { PlayerId = 926, ChangeHp = -5, RealChangeHp = -5, CurrHp = 70, RealHp = 70, MaxHp = 100 }
+                });
+                Invoke(tracker, "OnHeroAttrUpdated", azHit5);
+                Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+                Assert.True((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026),
+                    $"H10 drain-timing mismatch (drainBeforeSecondHit={drainBeforeSecondHit})");
+                // Rewind snapshot showing 100 HP still clears it cleanly:
+                var rewSnap = new Room { Id = 801, StartTime = 802, Round = rTest, MapIndex = 1, State = Room.Types.State.Running };
+                rewSnap.Monsters.Add(new Player { Id = 926, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdDreamAzusa_1026, UniqueNum = 70, Hp = 100, MaxHp = 100 } });
+                Invoke(tracker, "OnReplaySnapshotNotify", rewSnap);
+                Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+                Assert.False((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            }
+
+            // M13 (Recheck #7): Cast Pirate in R19 -> R20 explicit CD=2 snapshot -> R20 omitted-key snapshot -> MUST read 3->2->2->2!
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 19 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 906, Data = ToBytes(cast906) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 19, out int cd19) && cd19 == 3);
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 20 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 20, out int cd20Pre) && cd20Pre == 2);
+            var r20ConfirmHero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 50, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss };
+            r20ConfirmHero.SkillCds[MonsterDiceModel.SkillIdPirateShot_100401] = 2;
+            var r20Confirm = new Room { Id = 801, StartTime = 802, Round = 20, MapIndex = 1, State = Room.Types.State.Running };
+            r20Confirm.Monsters.Add(new Player { Id = 906, Hero = r20ConfirmHero });
+            Invoke(tracker, "OnReplaySnapshotNotify", r20Confirm);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 20, out int cd20Confirmed) && cd20Confirmed == 2);
+            var r20Omit = new Room { Id = 801, StartTime = 802, Round = 20, MapIndex = 1, State = Room.Types.State.Running };
+            r20Omit.Monsters.Add(new Player { Id = 906, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 50, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r20Omit);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 20, out int cd20AfterOmit) && cd20AfterOmit == 2);
+
+            // M13 (Recheck #8): Pre-cast R22 Pirate omitted-key snapshot reads CD=0 (aged from R19 cast) -> cast in
+            // R22 -> explicit R22 snapshot confirms CD=3 (twice) -> restoring identical pre-cast omitted-key R22
+            // snapshot MUST NOT remain stuck at CD=3; and forward R23 after R22 explicit confirm still reads 2!
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 22 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var r22PreCastOmit = new Room { Id = 801, StartTime = 802, Round = 22, MapIndex = 1, State = Room.Types.State.Running };
+            r22PreCastOmit.Monsters.Add(new Player { Id = 906, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 50, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r22PreCastOmit);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 22, out int cd22Pre) && cd22Pre == 0);
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 906, Data = ToBytes(cast906) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 22, out int cd22Cast) && cd22Cast == 3);
+            var r22ConfirmHero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 50, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss };
+            r22ConfirmHero.SkillCds[MonsterDiceModel.SkillIdPirateShot_100401] = 3;
+            var r22Confirm = new Room { Id = 801, StartTime = 802, Round = 22, MapIndex = 1, State = Room.Types.State.Running };
+            r22Confirm.Monsters.Add(new Player { Id = 906, Hero = r22ConfirmHero });
+            Invoke(tracker, "OnReplaySnapshotNotify", r22Confirm);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 22, out int cd22Confirmed1) && cd22Confirmed1 == 3);
+            Invoke(tracker, "OnReplaySnapshotNotify", r22Confirm);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 22, out int cd22Confirmed2) && cd22Confirmed2 == 3);
+            Invoke(tracker, "OnReplaySnapshotNotify", r22PreCastOmit);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.TryGetRemaining(906, 22, out _));
+            // Also verify forward R23 preservation after R22 cast + R22 explicit confirm:
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 906, Data = ToBytes(cast906) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnReplaySnapshotNotify", r22Confirm);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 23 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var r23FwdOmit = new Room { Id = 801, StartTime = 802, Round = 23, MapIndex = 1, State = Room.Types.State.Running };
+            r23FwdOmit.Monsters.Add(new Player { Id = 906, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 50, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r23FwdOmit);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 23, out int cd23Fwd) && cd23Fwd == 2);
+
+            // H10 (Recheck #8): After 100->75 hit, enqueue forward 75-HP snapshot, then 16 separate 1-dmg updates
+            // (75->59) BEFORE draining. Azusa MUST remain disabled regardless of drain timing (no 16-sample eviction!).
+            foreach (bool drainImmediate in new[] { true, false })
+            {
+                int rTest = drainImmediate ? 24 : 25;
+                Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = rTest });
+                Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 20 });
+                Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+                Invoke(tracker, "OnHeroAttrUpdated", azHit25);
+                var fwd75 = new Room { Id = 801, StartTime = 802, Round = rTest, MapIndex = 1, State = Room.Types.State.Running };
+                fwd75.Monsters.Add(new Player { Id = 926, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdDreamAzusa_1026, UniqueNum = 70, Hp = 75, MaxHp = 100 } });
+                Invoke(tracker, "OnReplaySnapshotNotify", fwd75);
+                if (drainImmediate)
+                    Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+                for (int k = 1; k <= 16; k++)
+                {
+                    int postHp = 75 - k;
+                    var hit1 = new UpdateHeroAttrS2C { PlayerId = 20 };
+                    hit1.EffectDatas.Add(new HeroAttrEffect
+                    {
+                        PlayerId = 926,
+                        Hp = new HeroHpChangeS2C { PlayerId = 926, ChangeHp = -1, RealChangeHp = -1, CurrHp = postHp, RealHp = postHp, MaxHp = 100 }
+                    });
+                    Invoke(tracker, "OnHeroAttrUpdated", hit1);
+                }
+                Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+                Assert.True((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026),
+                    $"H10 16-hit drain-timing mismatch (drainImmediate={drainImmediate})");
+                // Rewind snapshot restoring 100 HP MUST still clear the disable latch:
+                var rew100 = new Room { Id = 801, StartTime = 802, Round = rTest, MapIndex = 1, State = Room.Types.State.Running };
+                rew100.Monsters.Add(new Player { Id = 926, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdDreamAzusa_1026, UniqueNum = 70, Hp = 100, MaxHp = 100 } });
+                Invoke(tracker, "OnReplaySnapshotNotify", rew100);
+                Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+                Assert.False((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            }
+
+            // H10 (Recheck #9): Hit Azusa 100->75, save 75-HP snapshot, hit 75->74, restore 75-HP snapshot -> MUST
+            // stay disabled (disabling hit still belongs to restored 75-HP state); restoring 100-HP clears it!
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 26 });
+            Invoke(tracker, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 20 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnHeroAttrUpdated", azHit25);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var r26Snap75 = new Room { Id = 801, StartTime = 802, Round = 26, MapIndex = 1, State = Room.Types.State.Running };
+            r26Snap75.Monsters.Add(new Player { Id = 926, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdDreamAzusa_1026, UniqueNum = 70, Hp = 75, MaxHp = 100 } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r26Snap75);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            var hit75to74 = new UpdateHeroAttrS2C { PlayerId = 20 };
+            hit75to74.EffectDatas.Add(new HeroAttrEffect
+            {
+                PlayerId = 926,
+                Hp = new HeroHpChangeS2C { PlayerId = 926, ChangeHp = -1, RealChangeHp = -1, CurrHp = 74, RealHp = 74, MaxHp = 100 }
+            });
+            Invoke(tracker, "OnHeroAttrUpdated", hit75to74);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnReplaySnapshotNotify", r26Snap75);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+            var r26Snap100 = new Room { Id = 801, StartTime = 802, Round = 26, MapIndex = 1, State = Room.Types.State.Running };
+            r26Snap100.Monsters.Add(new Player { Id = 926, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdDreamAzusa_1026, UniqueNum = 70, Hp = 100, MaxHp = 100 } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r26Snap100);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False((bool)Invoke(tracker, "IsAzusa1026DisabledThisRound", 926L, MonsterDiceModel.HeroIdDreamAzusa_1026));
+
+            // M13 (Recheck #9): Queue Pirate 5056 cast AND same-round explicit CD=3 confirmation BEFORE one drain,
+            // then restore pre-cast omitted-key snapshot -> CD MUST clear to unknown (drain-timing invariant)!
+            Invoke(tracker, "OnRoundStartNotify", new RoundStartS2C { Round = 27 });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var r27PreOmit = new Room { Id = 801, StartTime = 802, Round = 27, MapIndex = 1, State = Room.Types.State.Running };
+            r27PreOmit.Monsters.Add(new Player { Id = 906, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 50, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss } });
+            Invoke(tracker, "OnReplaySnapshotNotify", r27PreOmit);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 906, Data = ToBytes(cast906) });
+            var r27ConfirmHero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 50, Hp = 100, MaxHp = 100, MonsterType = Hero.Types.MonsterType.PveBoss };
+            r27ConfirmHero.SkillCds[MonsterDiceModel.SkillIdPirateShot_100401] = 3;
+            var r27Confirm = new Room { Id = 801, StartTime = 802, Round = 27, MapIndex = 1, State = Room.Types.State.Running };
+            r27Confirm.Monsters.Add(new Player { Id = 906, Hero = r27ConfirmHero });
+            Invoke(tracker, "OnReplaySnapshotNotify", r27Confirm);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(906, 27, out int cd27Conf) && cd27Conf == 3);
+            Invoke(tracker, "OnReplaySnapshotNotify", r27PreOmit);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.TryGetRemaining(906, 27, out _));
         }
     }
 }

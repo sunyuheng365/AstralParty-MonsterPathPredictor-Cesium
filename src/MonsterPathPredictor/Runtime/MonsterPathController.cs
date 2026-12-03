@@ -1385,16 +1385,25 @@ namespace MonsterPathPredictor.Runtime
                 _landingThreatCache.Clear();
                 return null;
             }
+            var curPrompt = _tracker.CurrentMovePrompt;
+            int curLayoutGen = _tracker.CurrentLayoutGeneration;
+            int protoRemainingSteps = -1;
+            if (curPrompt.IsActive && curPrompt.ActorPlayerId > 0 &&
+                _tracker.TryGetProtocolRemainingSteps(curPrompt.ActorPlayerId, curLayoutGen, out int remSteps))
+            {
+                protoRemainingSteps = remSteps;
+            }
             if (!LandingChoiceReader.TryReadActiveLandingChoice(
                 _board,
                 battle,
                 _tracker.LocalPlayerId,
                 _players,
-                _tracker.CurrentMovePrompt,
-                _tracker.CurrentLayoutGeneration,
+                curPrompt,
+                curLayoutGen,
                 _tracker.TileStopMap,
                 _tracker.TileStopRevision,
-                _activeLandingChoiceBuf))
+                _activeLandingChoiceBuf,
+                protoRemainingSteps))
             {
                 _landingThreatCache.Clear();
                 return null;
@@ -1405,6 +1414,7 @@ namespace MonsterPathPredictor.Runtime
                 _landingCandidateBuf.Add(_activeLandingChoiceBuf.CandidateSpecs[i].LandId);
             }
             _landingEvalContext.Difficulty = _tracker.CurrentDifficulty;
+            _landingEvalContext.MapId = _tracker.CurrentMapId;
             _landingEvalContext.IsTeammateActor = _activeLandingChoiceBuf.IsTeammate;
             _landingEvalContext.ActorDisplayLabel = _activeLandingChoiceBuf.ActorDisplayLabel;
             _landingEvalContext.CandidateSpecs = _activeLandingChoiceBuf.CandidateSpecs;

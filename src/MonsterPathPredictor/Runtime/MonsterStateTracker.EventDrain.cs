@@ -515,10 +515,19 @@ namespace MonsterPathPredictor.Runtime
                             AtomicWrite(ref _lastAppliedRoundEventSeq, ev.Seq);
                         // R2-M18: Record EffectiveRoundNumber so provisional N+1 and confirmed N+1 resolve identically!
                         _roundTimelineThisDrain.Add((ev.Seq, Math.Max(1, _roundTracker.EffectiveRoundNumber)));
-                        // R1-M11: Clear move prompt on ACCEPTED round advance (both 1015 and 1117), never on duplicate 1015!
+                        // R1-M11 + V13-R1-M17 + M19 + H10/M13: Clear move prompts/steps, advance Azusa turn boundary, and record round-advance seq!
                         if (_roundTracker.LastObservedRound != prevAcceptedRound && ev.Seq > _latestAcceptedTurnOrRoundBoundarySeq)
                         {
                             _latestAcceptedTurnOrRoundBoundarySeq = ev.Seq;
+                            _lastAcceptedRoundAdvanceRound = _roundTracker.LastObservedRound;
+                            _lastAcceptedRoundAdvanceSeq = ev.Seq;
+                            if (ev.Seq > 0) _v13TurnOrRoundBoundarySeqsThisDrain.Add(ev.Seq);
+                            ExpirePendingAlanaShieldAttentionAllUnits();
+                            lock (_eventOrderLock)
+                            {
+                                ClearV13MoveStepsBeforeSeqLocked(ev.Seq);
+                                OnV13TurnTransitionLocked(0, ev.Seq, ev.MatchRoomId, ev.MatchStartTime, ev.MatchGeneration);
+                            }
                         }
                     }
                     else if (ev.Kind == 1 && ev.ActorId > 0)
@@ -542,13 +551,20 @@ namespace MonsterPathPredictor.Runtime
                             _pendingExplicitActionReset = true;
                             _pendingDiceByOwner.Remove(prevActor);
                             _currentTurnOwnerStartDiceSeq = 0;
-                            // R10-H2 + R1-M11: Retire prior-turn deferred 1096 bundles & stale move prompts at accepted 1026!
+                            // R10-H2 + R1-M11 + V13-R1-M17 + M19: Retire prior-turn deferred 1096 bundles, stale move steps, and Azusa latch at accepted 1026!
                             if (ev.Seq > 0)
                             {
                                 _acceptedActionStartSeqsThisDrain.Add(ev.Seq);
+                                _v13TurnOrRoundBoundarySeqsThisDrain.Add(ev.Seq);
+                                ExpirePendingAlanaShieldAttentionAllUnits();
                                 if (ev.Seq > _lastAcceptedActionStartSeq) _lastAcceptedActionStartSeq = ev.Seq;
                                 if (ev.Seq > _latestAcceptedTurnOrRoundBoundarySeq) _latestAcceptedTurnOrRoundBoundarySeq = ev.Seq;
                                 RetireSkillMoveBundlesBeforeActionStart(ev.Seq, checkDrainSkillMovesForEarlierFlush: true);
+                                lock (_eventOrderLock)
+                                {
+                                    ClearV13MoveStepsBeforeSeqLocked(ev.Seq, keepActorId: ev.ActorId);
+                                    OnV13TurnTransitionLocked(ev.ActorId, ev.Seq, ev.MatchRoomId, ev.MatchStartTime, ev.MatchGeneration);
+                                }
                             }
                         }
                     }
@@ -556,6 +572,19 @@ namespace MonsterPathPredictor.Runtime
                     {
                         _hasSeenFreshFullSnapshot = true;
                         _appliedStateRevision++;
+                    }
+                    else if (ev.Kind == 4 && ev.ActorId > 0)
+                    {
+                        bool actorChanged = _azusa1026ActiveTurnActorId > 0 && _azusa1026ActiveTurnActorId != ev.ActorId;
+                        if (actorChanged)
+                        {
+                            if (ev.Seq > 0) _v13TurnOrRoundBoundarySeqsThisDrain.Add(ev.Seq);
+                            ExpirePendingAlanaShieldAttentionAllUnits();
+                        }
+                        lock (_eventOrderLock)
+                        {
+                            OnV13TurnTransitionLocked(ev.ActorId, ev.Seq, ev.MatchRoomId, ev.MatchStartTime, ev.MatchGeneration);
+                        }
                     }
                     continue;
                 }
@@ -578,6 +607,23 @@ namespace MonsterPathPredictor.Runtime
                 appliedAnyPresence = true;
                 if (pe.Kind == PresenceEventKind.FullSnapshotReset)
                 {
+                    // V13-R1-M13: Apply any matching-room queued skill casts strictly preceding this snapshot
+                    // (EventSeq <= pe.Seq and > _lastFullSnapshotResetSeq) BEFORE ReplaceFromFullSnapshotDetailed
+                    // so a same-round cast + explicit CD confirmation queued before a single drain inherits CastRound
+                    // identically to draining between them!
+                    for (int sci = 0; sci < _drainSkillCastsBuf.Count; sci++)
+                    {
+                        var sk = _drainSkillCastsBuf[sci];
+                        if (sk == null) continue;
+                        if (!IsMatchingEventStamp(sk.MatchRoomId, sk.MatchStartTime, sk.MatchGeneration)) continue;
+                        if (sk.EventSeq <= 0 || sk.EventSeq > pe.Seq) continue;
+                        if (_lastFullSnapshotResetSeq > 0 && sk.EventSeq <= _lastFullSnapshotResetSeq) continue;
+                        int preSnapRound = ResolveRoundAtEventSeq(sk.EventSeq, sk.CapturedRound);
+                        RecordV12SkillCast(sk, preSnapRound);
+                    }
+                    int prevRoundBeforeSnap = _roundTracker.LastObservedRound;
+                    bool isBackwardRoundSnap = pe.SnapshotRound > 0 && prevRoundBeforeSnap > 0 && pe.SnapshotRound < prevRoundBeforeSnap;
+                    bool clearContinuousV13 = isBackwardRoundSnap;
                     _reconnectReconciler.OnFullSnapshotRpcApplied();
                     ResetOccurrenceScopedStateOnFullSnapshot(
                         pe.Seq,
@@ -596,7 +642,19 @@ namespace MonsterPathPredictor.Runtime
                         isInferredReconnect: false,
                         pe.SnapshotMonsters,
                         pe.SnapshotRoadblocks,
+                        out HashSet<long> changedIncarnationUnitIds,
                         pe.SnapshotMapIndex);
+                    ApplySnapshotV13State(
+                        pe.Seq,
+                        pe.SnapshotMapId,
+                        pe.SnapshotMapIndex,
+                        clearContinuousV13,
+                        pe.SnapshotLandTypeOverrides,
+                        pe.SnapshotHandCards,
+                        pe.SnapshotModityNums,
+                        pe.SnapshotMonsters,
+                        AtomicRead(ref _layoutGeneration),
+                        changedIncarnationUnitIds);
                     _roundTimelineThisDrain.Add((pe.Seq, Math.Max(1, _roundTracker.EffectiveRoundNumber)));
                     if (pe.Seq > _latestAcceptedTurnOrRoundBoundarySeq)
                         _latestAcceptedTurnOrRoundBoundarySeq = pe.Seq;
@@ -746,7 +804,7 @@ namespace MonsterPathPredictor.Runtime
             CapturePreRetirementFlushedBundle(unitId, disCutoff);
             _incarnationGate.RecordIncarnationClosed(unitId, disCutoff);
             _presenceLedger.MarkDisappeared(unitId);
-            RecordV12MonsterDisappear(unitId);
+            RecordV12MonsterDisappear(unitId, disCutoff);
             _retiredLethalMonsterByUnit.Remove(unitId);
             ClearUnitIncarnationState(unitId, preserveRetiredSpawnFingerprint: true, retirementCutoffSeq: disCutoff);
             if (_memories.ContainsKey(unitId) || _rosterAliveMonsterIds.Contains(unitId))
@@ -920,6 +978,7 @@ namespace MonsterPathPredictor.Runtime
             _snapshottedConsumedTilesBuf.Clear();
             _closedUnitCutoffsThisDrain.Clear();
             _acceptedActionStartSeqsThisDrain.Clear();
+            _v13TurnOrRoundBoundarySeqsThisDrain.Clear();
             _roundTimelineThisDrain.Clear();
             _roundTimelineThisDrain.Add((0L, Math.Max(1, _roundTracker.EffectiveRoundNumber)));
 
@@ -933,6 +992,7 @@ namespace MonsterPathPredictor.Runtime
                 if (seqWatermark > _lastDrainedPresenceSeq) _lastDrainedPresenceSeq = seqWatermark;
                 SnapshotConsumedSkillMoveTilesLocked(seqWatermark);
                 while (_protocolTurnQueue.Count > 0) _drainTurnsBuf.Add(_protocolTurnQueue.Dequeue());
+                while (_v13DiceTurnQueue.Count > 0) _drainTurnsBuf.Add(_v13DiceTurnQueue.Dequeue());
                 if (_presenceEventQueue.Count > 0)
                 {
                     for (int i = 0; i < _presenceEventQueue.Count; i++) _drainPresenceBuf.Add(_presenceEventQueue[i]);
@@ -1017,6 +1077,7 @@ namespace MonsterPathPredictor.Runtime
             ApplyDrainedAttrEvents();
             _closedUnitCutoffsThisDrain.Clear();
             _acceptedActionStartSeqsThisDrain.Clear();
+            _v13TurnOrRoundBoundarySeqsThisDrain.Clear();
             _roundTimelineThisDrain.Clear();
             _roundTimelineThisDrain.Add((0L, Math.Max(1, _roundTracker.EffectiveRoundNumber)));
         }
@@ -1543,6 +1604,7 @@ namespace MonsterPathPredictor.Runtime
                 _drainCombatsForMarksBuf.Sort((a, b) => a.EventSeq.CompareTo(b.EventSeq));
             }
             int ai = 0, ci = 0;
+            long prevBuffAttrSeq = 0;
             while (ai < _drainAttrsBuf.Count || ci < _drainCombatsForMarksBuf.Count)
             {
                 long nextAttrSeq = ai < _drainAttrsBuf.Count
@@ -1735,12 +1797,34 @@ namespace MonsterPathPredictor.Runtime
                 }
                 if (la.HasBuff)
                 {
+                    // V13-R1-M10: Expire any pending single-frame Alana shield-cleanup preservation latch if a
+                    // turn/round boundary or another unit's buff op intervened before this buff op!
+                    if (la.Seq > prevBuffAttrSeq)
+                    {
+                        if (prevBuffAttrSeq > 0)
+                        {
+                            for (int bi = 0; bi < _v13TurnOrRoundBoundarySeqsThisDrain.Count; bi++)
+                            {
+                                long bSeq = _v13TurnOrRoundBoundarySeqsThisDrain[bi];
+                                if (bSeq > prevBuffAttrSeq && bSeq < la.Seq)
+                                {
+                                    ExpirePendingAlanaShieldAttentionAllUnits();
+                                    break;
+                                }
+                            }
+                        }
+                        ExpirePendingAlanaShieldAttentionAllUnits(exceptUnitId: uid);
+                    }
                     if (!_unitBuffLedgers.TryGetValue(uid, out var map))
                     {
                         map = new LiveBuffMap();
                         _unitBuffLedgers[uid] = map;
                     }
-                    map.ApplyOperation(la.BuffOp, la.BuffEntries);
+                    map.ApplyOperation(la.BuffOp, la.BuffEntries, la.BuffCauseId);
+                    if (la.Seq > prevBuffAttrSeq)
+                    {
+                        prevBuffAttrSeq = la.Seq;
+                    }
                     if (la.BuffOp == 0 && (!_lastFullBuffOpSeqByUnit.TryGetValue(uid, out long prevFullSeq) || la.Seq > prevFullSeq))
                     {
                         _lastFullBuffOpSeqByUnit[uid] = la.Seq;
@@ -1754,6 +1838,19 @@ namespace MonsterPathPredictor.Runtime
                     if (map.WardenRevealedLatched && _memories.TryGetValue(uid, out var wMem))
                     {
                         wMem.WardenRevealedLatched = true;
+                    }
+                }
+            }
+            // V13-R1-M10: If a turn/round boundary arrived AFTER the last buff op in this drain (e.g. P20 shield +
+            // Bear mark followed by P21 ActionStart before Drain), expire any armed Alana latch before discarding boundaries!
+            if (prevBuffAttrSeq > 0)
+            {
+                for (int bi = 0; bi < _v13TurnOrRoundBoundarySeqsThisDrain.Count; bi++)
+                {
+                    if (_v13TurnOrRoundBoundarySeqsThisDrain[bi] > prevBuffAttrSeq)
+                    {
+                        ExpirePendingAlanaShieldAttentionAllUnits();
+                        break;
                     }
                 }
             }

@@ -42,6 +42,14 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
         }
 
+        private sealed class TurnMonsterHintHistory
+        {
+            public bool PreTurnExisted;
+            public bool PreTurnHasAtk;
+            public bool PreTurnAzusaDisabled;
+            public HashSet<int> PriorAtks;
+        }
+
         private sealed class UnitSim
         {
             public long Id;
@@ -65,6 +73,13 @@ namespace MonsterPathPredictor.ReplayCertifier
             public int[] FrontNodeIds = Array.Empty<int>();
             public int Hp;
             public int MaxHp;
+            public int LiveAttack = -1;
+            public bool HasLiveAttack;
+            public int HandCardCount = -1;
+            public bool HasHandCardCount;
+            public int ModityNum;
+            public bool AzusaNextTurnDisabled;
+            public int RemainingRollSteps = -1;
             public int ExtraAddMove;
             public int Gold;
             public int CrimeNum;
@@ -161,8 +176,42 @@ namespace MonsterPathPredictor.ReplayCertifier
             var pendingMoveEffects = new Dictionary<long, PendingMoveEffectBundle>();
             var battleRegistry = new CombatBattleRegistry();
             var auditor = new ReplayMechanicAuditor(replayId, summary);
-            IReadOnlyDictionary<int, int> curLandTypes = null;
+            Dictionary<int, int> curLandTypes = null;
+            Dictionary<int, int> BuildMutableLandTypes(int targetMapId, int targetMapIndex, dynamic snapRoom = null)
+            {
+                var dict = new Dictionary<int, int>();
+                if (catalog.TryGetLandTypes(targetMapId, targetMapIndex, out var baseLt) && baseLt != null)
+                {
+                    foreach (var kv in baseLt) dict[kv.Key] = kv.Value;
+                }
+                if (snapRoom != null)
+                {
+                    try
+                    {
+                        if (snapRoom.LandTypeOverride != null)
+                        {
+                            foreach (dynamic kv in (IEnumerable)snapRoom.LandTypeOverride)
+                            {
+                                int nid = Convert.ToInt32(kv.Key);
+                                int ltv = Convert.ToInt32(kv.Value);
+                                if (nid >= 0) dict[nid] = ltv;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                return dict;
+            }
             long curTurnActor = 0;
+            bool curTurnOpenedBy1026 = false;
+            bool curTurnReceivedDice = false;
+            int curTurnInitialMovePoint = -1;
+            bool curTurnMoveEnded = false;
+            int lastSnapshotRound = 0;
+            var hintMutatedMonsterIdsDuringCurTurn = new Dictionary<long, TurnMonsterHintHistory>();
+            var actedActorsThisRound = new HashSet<long>();
+            var snapshotActorsSeenThisRound = new HashSet<long>();
+            var checkpointHintsByKey = new Dictionary<(int Round, long ActorId), Dictionary<long, (int HeroId, int Incarnation, int LiveAttack, bool HasLiveAttack, bool AzusaDisabled)>>();
             bool unknownLayout = false;
             bool parseError = false;
             bool decodeFailed = false;
@@ -186,6 +235,48 @@ namespace MonsterPathPredictor.ReplayCertifier
                 thiefStoleOnTile = false;
                 thiefStoleTile = -1;
                 thiefStoleLayoutIdx = -1;
+            }
+
+            static Dictionary<long, (int LiveAttack, bool HasLiveAttack, bool AzusaDisabled)> SnapshotMonsterRuntimeHints(Dictionary<long, UnitSim> map)
+            {
+                var snap = new Dictionary<long, (int, bool, bool)>(map.Count);
+                foreach (var kv in map)
+                {
+                    var u = kv.Value;
+                    snap[kv.Key] = (u.LiveAttack, u.HasLiveAttack, u.AzusaNextTurnDisabled);
+                }
+                return snap;
+            }
+
+            void ClearAllPlayerRemainingRollSteps(long keepPlayerId = 0)
+            {
+                foreach (var pl in players.Values)
+                {
+                    if (keepPlayerId > 0 && pl.Id == keepPlayerId) continue;
+                    pl.RemainingRollSteps = -1;
+                }
+            }
+
+            void ExpirePendingAlanaShieldAttentionAllUnits()
+            {
+                foreach (var pl in players.Values) pl.BuffMap.ExpirePendingAlanaShieldAttention();
+                foreach (var mo in monsters.Values) mo.BuffMap.ExpirePendingAlanaShieldAttention();
+            }
+
+            void ClearAzusaDisableIfTurnEnded()
+            {
+                // Empirical server ground truth (verified 89/89 across 1,800 replays, 0 exceptions):
+                // Passive 10261101 fires a 1040 BUFF Update at the end of EVERY Azusa turn that unconditionally
+                // clears the disable latch, including >20 counterattack hits taken during Azusa's own turn
+                // (1788713327156144 R5->R6, 1790173029549006 R11->R12, 1795087707901953 R7->R8: 3/3 cast).
+                // Any >20 hit on another actor's turn (same-round 82/82 + cross-round 4/4) persists until Azusa's
+                // next turn ends (86/86 disabled).
+                if (curTurnActorValid && curTurnActor != 0 &&
+                    monsters.TryGetValue(curTurnActor, out var prevAz) &&
+                    prevAz.HeroId == MonsterDiceModel.HeroIdDreamAzusa_1026)
+                {
+                    prevAz.AzusaNextTurnDisabled = false;
+                }
             }
 
             void SyncTileScopedTurnFlags()
@@ -232,7 +323,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 mapIndex = newIdx;
                 board = nb;
-                catalog.TryGetLandTypes(mapId, mapIndex, out curLandTypes);
+                curLandTypes = BuildMutableLandTypes(mapId, mapIndex);
                 curLayoutGen++;
                 auditor.OnLayoutChanged();
                 turnStartLandId = -1;
@@ -257,7 +348,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 return true;
             }
 
-            void SyncRoom(dynamic room, bool preservePendingEffects = false, bool preserveDisplacementHops = false, bool isInitial1003 = false)
+            void SyncRoom(dynamic room, bool preservePendingEffects = false, bool preserveDisplacementHops = false, bool isInitial1003 = false, bool preserveLiveRuntimeHints = true, HashSet<long> excludedLiveHintMonsterIds = null)
             {
                 int snapMapId = (int)room.MapId;
                 if (mapId != 0 && snapMapId != 0 && snapMapId != mapId)
@@ -274,7 +365,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         bool hadBoard = board != null;
                         mapIndex = newIdx;
                         board = nb;
-                        catalog.TryGetLandTypes(mapId, mapIndex, out curLandTypes);
+                        curLandTypes = BuildMutableLandTypes(mapId, mapIndex, room);
                         if (hadBoard) curLayoutGen++;
                     }
                     else { unknownLayout = true; return; }
@@ -284,13 +375,17 @@ namespace MonsterPathPredictor.ReplayCertifier
                     startedOnFork = false;
                     spawnedAtTile.Clear();
                 }
+                else
+                {
+                    curLandTypes = BuildMutableLandTypes(mapId, mapIndex, room);
+                }
                 snapshotGen++;
                 bool preserveSameLayoutEffects = preservePendingEffects && !layoutChanged;
                 bool preserveSameLayoutHops = preserveDisplacementHops && !layoutChanged;
                 if (!preserveSameLayoutEffects) pendingMoveEffects.Clear();
                 var prevPlayerMeta = new Dictionary<long, (int HeroId, int Incarnation, List<(int From, int To)> Hops, int PreBack, int PreLanding)>();
                 var prevValidatedBornByPlayer = new Dictionary<long, int>();
-                var prevMonsterMeta = new Dictionary<long, (int HeroId, int Incarnation, bool WardenRevealed, BossTargetLockState BossLock, List<(int From, int To)> Hops, SkillMoveKind Kind, int Land, int PushDir, int PushFrom, long SpawnHash, int SpawnNodeId, int SpawnBackNodeId, int SpawnHp, int SpawnMaxHp, int[] SpawnFrontNodeIds, int MonsterIndex, int UniqueNum)>();
+                var prevMonsterMeta = new Dictionary<long, (int HeroId, int Incarnation, bool WardenRevealed, BossTargetLockState BossLock, List<(int From, int To)> Hops, SkillMoveKind Kind, int Land, int PushDir, int PushFrom, long SpawnHash, int SpawnNodeId, int SpawnBackNodeId, int SpawnHp, int SpawnMaxHp, int[] SpawnFrontNodeIds, int MonsterIndex, int UniqueNum, int LiveAttack, bool HasLiveAttack, bool AzusaNextTurnDisabled)>();
                 foreach (var kv in players)
                 {
                     var hops = (!layoutChanged && preserveSameLayoutHops && kv.Value.PendingDisplacementHops.Count > 0)
@@ -315,7 +410,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                         hops, kind, land, pushDir, pushFrom,
                         kv.Value.SpawnPayloadHash, kv.Value.SpawnNodeId, kv.Value.SpawnBackNodeId,
                         kv.Value.SpawnHp, kv.Value.SpawnMaxHp, kv.Value.SpawnFrontNodeIds,
-                        kv.Value.MonsterIndex, kv.Value.UniqueNum);
+                        kv.Value.MonsterIndex, kv.Value.UniqueNum,
+                        kv.Value.LiveAttack, kv.Value.HasLiveAttack, kv.Value.AzusaNextTurnDisabled);
                 }
                 players.Clear();
                 monsters.Clear();
@@ -369,10 +465,21 @@ namespace MonsterPathPredictor.ReplayCertifier
                             ValidateUnitPlacement(u, "SyncRoom.Monster");
                             if (sameInc)
                             {
-                                // R7-H4 + R8-H2 + R8-H4 + R10-H1: Preserve Warden reveal, BossTargetLockState,
-                                // original spawn fingerprint/fields, and same-HeroId displacement/skill tags
-                                // strictly across the SAME incarnation (matching HeroId).
+                                // R7-H4 + R8-H2 + R8-H4 + R10-H1 + v1.3 + V13-R1-H10: Preserve Warden reveal, BossTargetLockState,
+                                // original spawn fingerprint/fields, same-HeroId displacement/skill tags, and (strictly on
+                                // continuous forward snapshots!) round-scaled LiveAttack and 1026 next-turn disable!
                                 if (mm.WardenRevealed) u.WardenRevealed = true;
+                                bool allowHintsForThisMonster = preserveLiveRuntimeHints &&
+                                    (excludedLiveHintMonsterIds == null || !excludedLiveHintMonsterIds.Contains(mid));
+                                if (allowHintsForThisMonster && mm.HasLiveAttack)
+                                {
+                                    u.LiveAttack = mm.LiveAttack;
+                                    u.HasLiveAttack = true;
+                                }
+                                if (allowHintsForThisMonster && mm.AzusaNextTurnDisabled)
+                                {
+                                    u.AzusaNextTurnDisabled = true;
+                                }
                                 u.BossLock = mm.BossLock;
                                 // R4-M9: Retain newly learned non-default identity fields (e.g. 0->77) instead of overwriting
                                 // them with stale zero values, and refresh SpawnPayloadHash when identity was learned!
@@ -465,13 +572,20 @@ namespace MonsterPathPredictor.ReplayCertifier
                         return summary;
                     }
                     if (!catalog.TryGetGraph(mapId, mapIndex, out board)) { unknownLayout = true; break; }
-                    catalog.TryGetLandTypes(mapId, mapIndex, out curLandTypes);
+                    curLandTypes = BuildMutableLandTypes(mapId, mapIndex, running.Room);
 
                     mapStat = new MapStats();
                     summary.ByMap[mapId] = mapStat;
                     SyncRoom(running.Room, isInitial1003: true);
                     if (unknownLayout) break;
                     curRound = (int)running.Room.Round;
+                    lastSnapshotRound = curRound;
+                    snapshotActorsSeenThisRound.Clear();
+                    hintMutatedMonsterIdsDuringCurTurn.Clear();
+                    var initCp = new Dictionary<long, (int HeroId, int Incarnation, int LiveAttack, bool HasLiveAttack, bool AzusaDisabled)>();
+                    foreach (var kvM in monsters)
+                        initCp[kvM.Key] = (kvM.Value.HeroId, kvM.Value.Incarnation, kvM.Value.LiveAttack, kvM.Value.HasLiveAttack, kvM.Value.AzusaNextTurnDisabled);
+                    checkpointHintsByKey[(curRound, 0L)] = initCp;
                     auditor.OnRoomSnapshot(running.Room, mapId, curRound, isInitial1003: true, monsters: monsters);
                     lifecycle = StreamLifecycleState.Running;
                     continue;
@@ -547,10 +661,20 @@ namespace MonsterPathPredictor.ReplayCertifier
                     int nextRound = (int)rMsg.Round;
                     if (ReplayBoundaryRules.ShouldAcceptExplicitRoundAdvance(curRound, nextRound))
                     {
+                        ClearAzusaDisableIfTurnEnded();
+                        ClearAllPlayerRemainingRollSteps();
+                        ExpirePendingAlanaShieldAttentionAllUnits();
                         curRound = nextRound;
+                        actedActorsThisRound.Clear();
+                        snapshotActorsSeenThisRound.Clear();
+                        hintMutatedMonsterIdsDuringCurTurn.Clear();
                         auditor.OnRoundChanged(curRound);
                         curTurnActorValid = false;
                         actorAwaitingFirstDice = false;
+                        curTurnOpenedBy1026 = false;
+                        curTurnReceivedDice = false;
+                        curTurnInitialMovePoint = -1;
+                        curTurnMoveEnded = false;
                         ClearTileScopedTurnFlags();
                     }
                 }
@@ -568,11 +692,32 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     if (actActor != 0)
                     {
+                        // V13-R1-M22: Ignore duplicate retransmitted 1026 for the SAME active actor mid-turn
+                        // (before movement has ended) so a retransmitted 1026 + 5022 cannot reset RemainingRollSteps!
+                        if (curTurnActorValid && curTurnActor == actActor && !curTurnMoveEnded &&
+                            (curTurnReceivedDice || actorAwaitingFirstDice))
+                        {
+                            continue;
+                        }
+                        ClearAzusaDisableIfTurnEnded();
+                        // V13-R1-M22 + M10: Never carry an earlier turn's RemainingRollSteps or Alana shield latch across turns!
+                        if (!curTurnActorValid || curTurnActor != actActor)
+                        {
+                            ClearAllPlayerRemainingRollSteps();
+                            ExpirePendingAlanaShieldAttentionAllUnits();
+                        }
+                        if (curTurnActorValid && curTurnActor != 0 && curTurnActor != actActor)
+                            actedActorsThisRound.Add(curTurnActor);
                         pendingMoveEffects.Clear();
                         turnSeq++;
                         curTurnActor = actActor;
                         curTurnActorValid = true;
                         actorAwaitingFirstDice = true;
+                        curTurnOpenedBy1026 = true;
+                        curTurnReceivedDice = false;
+                        curTurnInitialMovePoint = -1;
+                        curTurnMoveEnded = false;
+                        hintMutatedMonsterIdsDuringCurTurn.Clear();
                         stepped = launchedFightTurn = thiefStoleTurn = playerSteppedThisTurn = false;
                         curTurnForceDir = false;
                         ClearTileScopedTurnFlags();
@@ -619,7 +764,206 @@ namespace MonsterPathPredictor.ReplayCertifier
                             prevActorIncarnation = prevPl.Incarnation;
                         }
                     }
-                    SyncRoom(snap.Room, preservePendingEffects: tentativeSameTurn, preserveDisplacementHops: !isTurnSwitch);
+                    bool isBackwardSeek =
+                        (snapRound > 0 && curRound > 0 && snapRound < curRound) ||
+                        (snapRound > 0 && lastSnapshotRound > 0 && snapRound < lastSnapshotRound);
+                    // V13-R1-H10 + H11: Recognize same-round rewinds against EITHER lastSnapshotRound OR curRound
+                    // (including rewinding an active direct-damage monster back to the start of its OWN turn via the
+                    // first R6 1113, e.g. Firecracker restoring victim HP!) so any open direct-damage turn is aborted
+                    // cleanly as Unresolved and future ATK/Azusa hints are NOT preserved!
+                    bool snapRestoredPlayerHpOrShield = false;
+                    try
+                    {
+                        if (snap.Room.Players != null)
+                        {
+                            foreach (dynamic sp in (IEnumerable)snap.Room.Players)
+                            {
+                                if (sp?.Hero == null) continue;
+                                long spid = (long)sp.Id;
+                                int sHp = (int)sp.Hero.Hp;
+                                if (players.TryGetValue(spid, out var curP))
+                                {
+                                    if (curP.Hp >= 0 && sHp > curP.Hp)
+                                    {
+                                        snapRestoredPlayerHpOrShield = true;
+                                        break;
+                                    }
+                                    if (!curP.BuffIds.Contains(MonsterDiceModel.BuffIdSkillDamageInvuln_107) &&
+                                        !curP.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdSkillDamageInvuln_107) &&
+                                        sp.Hero.Buffs != null)
+                                    {
+                                        foreach (dynamic sbkv in (IEnumerable)sp.Hero.Buffs)
+                                        {
+                                            dynamic sbv = null;
+                                            try { sbv = sbkv.Value; } catch { sbv = sbkv; }
+                                            if (sbv != null && (int)sbv.BuffId == MonsterDiceModel.BuffIdSkillDamageInvuln_107)
+                                            {
+                                                snapRestoredPlayerHpOrShield = true;
+                                                break;
+                                            }
+                                        }
+                                        if (snapRestoredPlayerHpOrShield) break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                    bool snapRegressedMonsterHint = false;
+                    HashSet<long> regressedHintIds = null;
+                    if (hintMutatedMonsterIdsDuringCurTurn.Count > 0)
+                    {
+                        try
+                        {
+                            var snapMonstersById = new Dictionary<long, dynamic>();
+                            if (snap.Room.Monsters != null)
+                            {
+                                foreach (dynamic sm in (IEnumerable)snap.Room.Monsters)
+                                {
+                                    if (sm?.Hero != null) snapMonstersById[(long)sm.Id] = sm;
+                                }
+                            }
+                            foreach (var hkv in hintMutatedMonsterIdsDuringCurTurn)
+                            {
+                                long hmid = hkv.Key;
+                                var preMut = hkv.Value;
+                                if (!monsters.TryGetValue(hmid, out var curM)) continue;
+                                bool regressed = false;
+                                if (!snapMonstersById.TryGetValue(hmid, out dynamic sm))
+                                {
+                                    // A monster that already existed before this turn disappearing in 1113 died/despawned
+                                    // (forward progress!), NOT a rewind! Only treat absence as rewind if it wasn't present before.
+                                    if (!preMut.PreTurnExisted)
+                                        regressed = true;
+                                }
+                                else
+                                {
+                                    int snapAtk = 0;
+                                    bool hasSnapAtk = false;
+                                    int baseAtk = 0;
+                                    try { baseAtk = (int)sm.Hero.Attack; } catch { }
+                                    if (baseAtk > 0)
+                                    {
+                                        int sumAtkAdd = 0;
+                                        try
+                                        {
+                                            if (sm.Hero.AdditionAttrs != null)
+                                            {
+                                                foreach (dynamic akv in (IEnumerable)sm.Hero.AdditionAttrs)
+                                                {
+                                                    if (akv?.Value != null)
+                                                    {
+                                                        try { sumAtkAdd += (int)akv.Value.Attack; } catch { }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        catch { }
+                                        snapAtk = Math.Max(0, baseAtk + sumAtkAdd);
+                                        hasSnapAtk = true;
+                                    }
+                                    int snapHp = 0;
+                                    try { snapHp = (int)sm.Hero.Hp; } catch { }
+                                    // V13-R1-H10 + H11: Distinguish genuine ATK rewind (snapshot actually restored ANY
+                                    // earlier ATK observed during this turn, e.g. 1 -> 4 -> 7 -> 4 or -> 1) from static
+                                    // base Hero.Attack on unrelated map-scaled monsters whose live ATK already differed
+                                    // from base Hero.Attack (e.g. 82010 F1018 buff expiry)!
+                                    if (curM.HasLiveAttack && hasSnapAtk && snapAtk != curM.LiveAttack &&
+                                        (!preMut.PreTurnHasAtk ||
+                                         (preMut.PriorAtks != null && preMut.PriorAtks.Contains(snapAtk))))
+                                    {
+                                        regressed = true;
+                                    }
+                                    if (curM.HeroId == MonsterDiceModel.HeroIdDreamAzusa_1026 && curM.AzusaNextTurnDisabled &&
+                                        !preMut.PreTurnAzusaDisabled && curM.Hp >= 0 && snapHp > curM.Hp)
+                                    {
+                                        regressed = true;
+                                    }
+                                }
+                                if (regressed)
+                                {
+                                    snapRegressedMonsterHint = true;
+                                    regressedHintIds ??= new HashSet<long>();
+                                    regressedHintIds.Add(hmid);
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                    // V13-R1-H11: Rewind classification MUST depend on actual state regression (restored player HP/shield,
+                    // regressed monster ATK/Azusa HP, or jumping back to a DIFFERENT earlier actor), and MUST handle
+                    // PlayerId == 0 same-round snapshots that carry curTurnActor forward (tentativeSameTurn).
+                    // A forward relocation 1113 or duplicate identical forward 1113 for the SAME active actor with zero
+                    // state regression MUST NOT classify as a rewind or swallow an open Gate 5 direct-damage audit!
+                    bool sameActorSnap =
+                        curTurnActorValid &&
+                        curTurnActor != 0 &&
+                        (snapActor == curTurnActor || (snapActor == 0 && tentativeSameTurn));
+                    bool isSameActorStateRewind =
+                        !isBackwardSeek &&
+                        snapRound > 0 &&
+                        snapRound == curRound &&
+                        sameActorSnap &&
+                        ((snapRestoredPlayerHpOrShield && auditor.HasObservedDirectDamageProgressForActor(curTurnActor)) ||
+                         snapRegressedMonsterHint);
+                    bool isDifferentEarlierActorRewind =
+                        !isBackwardSeek &&
+                        snapRound > 0 &&
+                        snapActor != 0 &&
+                        (!curTurnActorValid || snapActor != curTurnActor) &&
+                        ((snapRound == lastSnapshotRound && snapshotActorsSeenThisRound.Contains(snapActor)) ||
+                         (snapRound == curRound && actedActorsThisRound.Contains(snapActor)));
+                    bool isSameRoundRewind = isDifferentEarlierActorRewind || isSameActorStateRewind;
+                    bool isAnySeek = isBackwardSeek || isSameRoundRewind;
+                    bool preserveLiveHints = !isAnySeek && snapRound >= lastSnapshotRound;
+                    HashSet<long> excludedHintIds =
+                        (preserveLiveHints && sameActorSnap && regressedHintIds != null && regressedHintIds.Count > 0)
+                            ? regressedHintIds
+                            : null;
+                    // V13-R1-M19: A forward 1113 handoff away from Azusa (snapActor != curTurnActor or new round)
+                    // ends Azusa's own turn just like 1026/1015, clearing her passive 10261101 disable latch before SyncRoom!
+                    if (!isAnySeek && isTurnSwitch)
+                    {
+                        ClearAzusaDisableIfTurnEnded();
+                    }
+                    SyncRoom(snap.Room, preservePendingEffects: tentativeSameTurn && !isAnySeek, preserveDisplacementHops: !isTurnSwitch && !isAnySeek, preserveLiveRuntimeHints: preserveLiveHints, excludedLiveHintMonsterIds: excludedHintIds);
+                    if (isTurnSwitch || isBackwardSeek || isDifferentEarlierActorRewind)
+                    {
+                        hintMutatedMonsterIdsDuringCurTurn.Clear();
+                    }
+                    else if (isSameActorStateRewind && regressedHintIds != null)
+                    {
+                        // V13-R1-H11: Keep earlier prior ATKs across a same-actor rewind (e.g. 1->4->7, rewind to 4,
+                        // then rewind to 1!) while removing the restored ATK itself so a duplicate 4 is not a rewind!
+                        foreach (long rhid in regressedHintIds)
+                        {
+                            if (hintMutatedMonsterIdsDuringCurTurn.TryGetValue(rhid, out var rh) &&
+                                monsters.TryGetValue(rhid, out var rm) && rm.HasLiveAttack)
+                            {
+                                rh.PriorAtks?.Remove(rm.LiveAttack);
+                            }
+                        }
+                    }
+                    if (!preserveLiveHints && checkpointHintsByKey.TryGetValue((snapRound, snapActor), out var savedCp))
+                    {
+                        foreach (var kvM in monsters)
+                        {
+                            // Do not overwrite an explicitly regressed monster (e.g. ATK 7 -> 1 or 7 -> 4) with a
+                            // post-mutation checkpoint saved earlier in the same turn!
+                            if (isSameActorStateRewind && regressedHintIds != null && regressedHintIds.Contains(kvM.Key))
+                                continue;
+                            if (savedCp.TryGetValue(kvM.Key, out var cp) &&
+                                cp.HeroId == kvM.Value.HeroId && cp.Incarnation == kvM.Value.Incarnation)
+                            {
+                                if (cp.HasLiveAttack)
+                                {
+                                    kvM.Value.LiveAttack = cp.LiveAttack;
+                                    kvM.Value.HasLiveAttack = true;
+                                }
+                                kvM.Value.AzusaNextTurnDisabled = cp.AzusaDisabled;
+                            }
+                        }
+                    }
                     if (unknownLayout || decodeFailed) break;
                     if (snapActor != 0 && !registeredRoomIds.Contains(snapActor))
                     {
@@ -664,7 +1008,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     bool sameActorIdentity = (prevActorHeroId == 0 && nextActorHeroId == 0) ||
                                              (prevActorHeroId == nextActorHeroId && prevActorIncarnation == nextActorIncarnation);
-                    bool sameOngoingTurn = tentativeSameTurn && nextActorValid && effectiveSnapActor == curTurnActor && sameActorIdentity;
+                    bool sameOngoingTurn = tentativeSameTurn && !isAnySeek && nextActorValid && effectiveSnapActor == curTurnActor && sameActorIdentity;
+                    if (!sameOngoingTurn || isAnySeek)
+                    {
+                        ClearAllPlayerRemainingRollSteps();
+                        ExpirePendingAlanaShieldAttentionAllUnits();
+                    }
                     auditor.OnRoomSnapshot(
                         snap.Room,
                         mapId,
@@ -677,14 +1026,35 @@ namespace MonsterPathPredictor.ReplayCertifier
                         board: board,
                         players: players,
                         curLayoutGen: curLayoutGen,
-                        replacedSameActorId: !sameOngoingTurn && effectiveSnapActor != 0 && effectiveSnapActor == curTurnActor);
+                        replacedSameActorId: !sameOngoingTurn && effectiveSnapActor != 0 && effectiveSnapActor == curTurnActor,
+                        isBackwardSeek: isAnySeek);
+                    if (snapRound != curRound) actedActorsThisRound.Clear();
+                    else if (curTurnActorValid && curTurnActor != 0 && effectiveSnapActor != curTurnActor)
+                        actedActorsThisRound.Add(curTurnActor);
+                    if (snapRound != lastSnapshotRound) snapshotActorsSeenThisRound.Clear();
+                    lastSnapshotRound = snapRound;
+                    if (snapActor != 0) snapshotActorsSeenThisRound.Add(snapActor);
+                    if (!checkpointHintsByKey.ContainsKey((snapRound, snapActor)))
+                    {
+                        var cpSnap = new Dictionary<long, (int HeroId, int Incarnation, int LiveAttack, bool HasLiveAttack, bool AzusaDisabled)>();
+                        foreach (var kvM in monsters)
+                            cpSnap[kvM.Key] = (kvM.Value.HeroId, kvM.Value.Incarnation, kvM.Value.LiveAttack, kvM.Value.HasLiveAttack, kvM.Value.AzusaNextTurnDisabled);
+                        checkpointHintsByKey[(snapRound, snapActor)] = cpSnap;
+                    }
+                    bool keepHistoryForChainedRewind = isSameActorStateRewind && nextActorValid && effectiveSnapActor == curTurnActor && sameActorIdentity;
+                    if (!sameOngoingTurn && !keepHistoryForChainedRewind)
+                        hintMutatedMonsterIdsDuringCurTurn.Clear();
                     curRound = snapRound;
                     curTurnActor = effectiveSnapActor;
                     curTurnActorValid = nextActorValid;
                     if (!sameOngoingTurn)
                     {
                         if (curTurnActorValid && curTurnActor != 0) turnSeq++;
-                        actorAwaitingFirstDice = false;
+                        actorAwaitingFirstDice = isAnySeek && curTurnActorValid && curTurnActor != 0;
+                        curTurnOpenedBy1026 = false;
+                        curTurnReceivedDice = false;
+                        curTurnInitialMovePoint = -1;
+                        curTurnMoveEnded = false;
                         stepped = foughtOnTile = launchedFightTurn = thiefStoleOnTile = thiefStoleTurn = false;
                         curTurnForceDir = playerSteppedThisTurn = false;
                         foughtTile = foughtLayoutIdx = thiefStoleTile = thiefStoleLayoutIdx = -1;
@@ -829,17 +1199,41 @@ namespace MonsterPathPredictor.ReplayCertifier
                         decodeFailed = true;
                         break;
                     }
-                    if (players.TryGetValue(actorId, out var dicePlayer)) dicePlayer.PendingDisplacementHops.Clear();
-                    if (monsters.TryGetValue(actorId, out var diceMonster)) diceMonster.PendingDisplacementHops.Clear();
+                    int mpVal = -1;
+                    try { int mvpt = (int)td.MovePoint; if (mvpt > 0) mpVal = mvpt; } catch { }
                     bool forceDir = false;
                     try { forceDir = (bool)td.ForceDir; } catch { }
 
-                    // R8-H1 + R9-H5: Coalesce the first owned 5022 following 1026 ActionStart without wiping
-                    // pre-dice turnStartLandId, boss clear, combat flags, or same-turn pending 1096 effects!
+                    // R8-H1 + R9-H5 + V13-R1-H11 + V13-R1-M22:
+                    // Deduplicate a retransmitted same-actor 5022 within the same accepted turn BEFORE mutating
+                    // RemainingRollSteps or opening a fake dice-only turn that would prematurely close _ddTurn!
                     bool coalesceFirstOwnedRoll = curTurnActorValid && curTurnActor == actorId && actorAwaitingFirstDice;
+                    bool sameMovePoint = (mpVal <= 0 && curTurnInitialMovePoint <= 0) ||
+                                         (mpVal > 0 && curTurnInitialMovePoint == mpVal) ||
+                                         (mpVal <= 0 && curTurnOpenedBy1026);
+                    bool actorHasNotStepped = players.ContainsKey(actorId) ? !playerSteppedThisTurn : !stepped;
+                    bool isDuplicateRetransmittedRoll =
+                        curTurnActorValid && curTurnActor == actorId && !actorAwaitingFirstDice && curTurnReceivedDice &&
+                        sameMovePoint &&
+                        (curTurnOpenedBy1026 || actorHasNotStepped || (!curTurnMoveEnded && mpVal > 0));
+                    if (isDuplicateRetransmittedRoll)
+                    {
+                        continue;
+                    }
+
+                    if (players.TryGetValue(actorId, out var dicePlayer))
+                    {
+                        dicePlayer.PendingDisplacementHops.Clear();
+                        dicePlayer.RemainingRollSteps = mpVal;
+                    }
+                    if (monsters.TryGetValue(actorId, out var diceMonster)) diceMonster.PendingDisplacementHops.Clear();
+
                     if (coalesceFirstOwnedRoll)
                     {
                         actorAwaitingFirstDice = false;
+                        curTurnReceivedDice = true;
+                        curTurnInitialMovePoint = mpVal;
+                        curTurnMoveEnded = false;
                         curTurnForceDir = forceDir;
                         if (pendingMoveEffects.Count > 0)
                         {
@@ -866,12 +1260,22 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     else
                     {
+                        ClearAzusaDisableIfTurnEnded();
+                        ClearAllPlayerRemainingRollSteps(keepPlayerId: actorId);
+                        ExpirePendingAlanaShieldAttentionAllUnits();
+                        if (curTurnActorValid && curTurnActor != 0 && curTurnActor != actorId)
+                            actedActorsThisRound.Add(curTurnActor);
                         // New turn or extra-turn roll: discard unreached deferred 1096 effects from prior turn.
                         pendingMoveEffects.Clear();
                         turnSeq++;
                         curTurnActor = actorId;
                         curTurnActorValid = true;
                         actorAwaitingFirstDice = false;
+                        curTurnOpenedBy1026 = false;
+                        curTurnReceivedDice = true;
+                        curTurnInitialMovePoint = mpVal;
+                        curTurnMoveEnded = false;
+                        hintMutatedMonsterIdsDuringCurTurn.Clear();
                         stepped = launchedFightTurn = thiefStoleTurn = playerSteppedThisTurn = false;
                         curTurnForceDir = forceDir;
                         ClearTileScopedTurnFlags();
@@ -906,8 +1310,45 @@ namespace MonsterPathPredictor.ReplayCertifier
                             if (mic != null && !TrySwitchMapLayout((int)mic.MapId, (int)mic.NewIndex)) break;
                         }
                     }
+                    var preHints = SnapshotMonsterRuntimeHints(monsters);
+                    var intraPacketPriorAtks = new Dictionary<long, List<int>>(2);
                     auditor.OnAttrEffectsBeforeApply(attr, board, players, monsters, curLayoutGen);
-                    bool stole = ApplyAttr(attr, board, players, monsters, false, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool curActorLeftTile);
+                    bool stole = ApplyAttr(attr, board, players, monsters, false, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool curActorLeftTile, curLandTypes, curRound, intraPacketPriorAtks);
+                    foreach (var kvM in monsters)
+                    {
+                        var u = kvM.Value;
+                        bool hadPre = preHints.TryGetValue(kvM.Key, out var ph);
+                        bool hasIntraAtks = intraPacketPriorAtks.TryGetValue(kvM.Key, out var intraList) && intraList.Count > 0;
+                        if (!hadPre ||
+                            hasIntraAtks ||
+                            ph.LiveAttack != u.LiveAttack ||
+                            ph.HasLiveAttack != u.HasLiveAttack ||
+                            ph.AzusaDisabled != u.AzusaNextTurnDisabled)
+                        {
+                            if (!hintMutatedMonsterIdsDuringCurTurn.TryGetValue(kvM.Key, out var hist))
+                            {
+                                hist = new TurnMonsterHintHistory
+                                {
+                                    PreTurnExisted = hadPre,
+                                    PreTurnHasAtk = hadPre && ph.HasLiveAttack,
+                                    PreTurnAzusaDisabled = hadPre && ph.AzusaDisabled
+                                };
+                                hintMutatedMonsterIdsDuringCurTurn[kvM.Key] = hist;
+                            }
+                            if (hasIntraAtks)
+                            {
+                                hist.PriorAtks ??= new HashSet<int>();
+                                for (int ia = 0; ia < intraList.Count; ia++)
+                                {
+                                    if (intraList[ia] != u.LiveAttack) hist.PriorAtks.Add(intraList[ia]);
+                                }
+                            }
+                            if (hadPre && ph.HasLiveAttack && ph.LiveAttack != u.LiveAttack)
+                            {
+                                (hist.PriorAtks ??= new HashSet<int>()).Add(ph.LiveAttack);
+                            }
+                        }
+                    }
                     if (curActorLeftTile) ClearTileScopedTurnFlags();
                     if (stole)
                     {
@@ -968,7 +1409,7 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                         if (hasAnyMapKeys && pendingMoveEffects.Count > 0)
                         {
-                            FlushAllPendingMoveEffects(pendingMoveEffects, board, players, monsters, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool flushLeft);
+                            FlushAllPendingMoveEffects(pendingMoveEffects, board, players, monsters, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool flushLeft, curLandTypes, curRound);
                             if (flushLeft) ClearTileScopedTurnFlags();
                         }
 
@@ -992,7 +1433,7 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                         for (int i = 0; i < immediateAttrs.Count; i++)
                         {
-                            ApplyAttr(immediateAttrs[i], board, players, monsters, true, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool immLeft);
+                            ApplyAttr(immediateAttrs[i], board, players, monsters, true, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool immLeft, curLandTypes, curRound);
                             if (immLeft) ClearTileScopedTurnFlags();
                         }
 
@@ -1003,7 +1444,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             while (ReplayBoundaryRules.IsUnitOnCurrentLayout(moverUnit.LayoutGeneration, curLayoutGen))
                             {
                                 int beforeNode = moverUnit.NodeId;
-                                bool consumed = ConsumePendingMoveEffects(moverUnit, moverUnit.NodeId, board, pendingMoveEffects, players, monsters, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool chainedLeft);
+                                bool consumed = ConsumePendingMoveEffects(moverUnit, moverUnit.NodeId, board, pendingMoveEffects, players, monsters, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool chainedLeft, auditor, curLandTypes, curRound);
                                 if (chainedLeft) ClearTileScopedTurnFlags();
                                 if (!consumed || moverUnit.NodeId == beforeNode) break;
                             }
@@ -1106,13 +1547,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                         int[] mvNodes = ToIntArray((IEnumerable)mv.NodeIds);
                         bool mvEnd = false;
                         try { mvEnd = (bool)mv.End; } catch { }
+                        if (mvEnd && curTurnActorValid && mvPid == curTurnActor) curTurnMoveEnded = true;
                         auditor.OnMove(mvPid, mvNodes, mvEnd, players, monsters, curLayoutGen);
                     }
                     catch { }
                     if (!HandleMove(mv, replayId, mapId, curRound, fi, board, curLayoutGen, players, monsters, spawnedAtTile, pendingMoveEffects,
                             curTurnActor, curTurnActorValid, turnSeq, ref eventOrderSeq, curTurnForceDir, ref playerSteppedThisTurn,
                             startedOnFork, turnStartLandId, ref stepped, ref foughtOnTile, launchedFightTurn, ref thiefStoleOnTile, thiefStoleTurn,
-                            mapStat, summary))
+                            mapStat, summary, auditor, curLandTypes))
                     {
                         decodeFailed = true;
                         break;
@@ -1139,6 +1581,40 @@ namespace MonsterPathPredictor.ReplayCertifier
                     dynamic sc = decoder.TryDecode("party.protocol.StopOrContinueS2C", bytes, fOff, fLen);
                     if (sc != null) auditor.OnStopOrContinueS2C(sc, players, curLandTypes, curLayoutGen);
                     else auditor.OnAuditFrameDecodeFailure(cmd);
+                }
+                else if (cmd == 1043)
+                {
+                    dynamic bs = decoder.TryDecode("party.protocol.BossSleepS2C", bytes, fOff, fLen);
+                    if (bs != null) auditor.OnBossSleepS2C(bs);
+                    else auditor.OnAuditFrameDecodeFailure(cmd);
+                }
+                else if (cmd == 1055)
+                {
+                    dynamic me = decoder.TryDecode("party.protocol.MapEventS2C", bytes, fOff, fLen);
+                    if (me != null) auditor.OnMapEventS2C(me);
+                    else auditor.OnAuditFrameDecodeFailure(cmd);
+                }
+                else if (cmd == 1119)
+                {
+                    dynamic ltc = decoder.TryDecode("party.protocol.LandTypeChangeS2C", bytes, fOff, fLen);
+                    if (ltc != null)
+                    {
+                        try
+                        {
+                            int nid = (int)ltc.NodeId;
+                            int nlt = (int)ltc.NewLandType;
+                            if (nid >= 0)
+                            {
+                                curLandTypes ??= new Dictionary<int, int>();
+                                curLandTypes[nid] = nlt;
+                            }
+                        }
+                        catch { }
+                    }
+                    else
+                    {
+                        auditor.OnAuditFrameDecodeFailure(cmd);
+                    }
                 }
             }
 

@@ -2611,5 +2611,266 @@ namespace MonsterPathPredictor.Core
             rd = den / gOut;
             return true;
         }
+
+        public readonly struct PassThroughJointOutcome
+        {
+            public readonly int ActorHits;
+            public readonly uint TeammateHitMask;
+            public readonly double Probability;
+            public readonly int[] StepTiles;
+
+            public PassThroughJointOutcome(int actorHits, uint teammateHitMask, double probability)
+                : this(actorHits, teammateHitMask, probability, Array.Empty<int>())
+            {
+            }
+
+            public PassThroughJointOutcome(int actorHits, uint teammateHitMask, double probability, int[] stepTiles)
+            {
+                ActorHits = actorHits;
+                TeammateHitMask = teammateHitMask;
+                Probability = probability;
+                StepTiles = stepTiles ?? Array.Empty<int>();
+            }
+        }
+
+        public sealed class PassThroughEvaluation
+        {
+            public static readonly PassThroughEvaluation Empty = new PassThroughEvaluation(
+                0.0, false, 0, 0, Array.Empty<PassThroughJointOutcome>());
+
+            public double ActorHitProbability { get; }
+            public bool ActorIsExactCertain { get; }
+            public int ActorMinHits { get; }
+            public int ActorMaxHits { get; }
+            public IReadOnlyList<PassThroughJointOutcome> JointOutcomes { get; }
+
+            public PassThroughEvaluation(
+                double actorHitProbability,
+                bool actorIsExactCertain,
+                int actorMinHits,
+                int actorMaxHits,
+                IReadOnlyList<PassThroughJointOutcome> jointOutcomes)
+            {
+                ActorHitProbability = actorHitProbability;
+                ActorIsExactCertain = actorIsExactCertain;
+                ActorMinHits = actorMinHits;
+                ActorMaxHits = actorMaxHits;
+                JointOutcomes = jointOutcomes ?? Array.Empty<PassThroughJointOutcome>();
+            }
+        }
+
+        /// <summary>
+        /// Exact fixed-step pass-through traversal query for passive traversal-damage monsters such as
+        /// 1040 (糖果皮纳塔, Fixed 4 steps, skill 104011): never hits step 0 (verified 0/95), hits EVERY living
+        /// skill-targetable player on steps 1..steps (verified 190/190), does not stop for movement combat,
+        /// and preserves exact fork probabilities and joint actor/teammate hit correlations (Codex #6).
+        /// </summary>
+        public static PassThroughEvaluation ComputePassThroughForLanding(
+            BoardGraph board,
+            MonsterState monster,
+            IReadOnlyList<TrackedPlayer> players,
+            long actorPlayerId,
+            int actorLandId,
+            IReadOnlyList<TrackedPlayer> trackedTeammates,
+            IReadOnlyList<int> teammateEffectiveLands,
+            int fixedSteps = 4)
+        {
+            if (board == null || monster == null || players == null || fixedSteps <= 0)
+                return PassThroughEvaluation.Empty;
+            if (!board.Contains(monster.CurrentLandId))
+                return PassThroughEvaluation.Empty;
+
+            var trackablePlayers = FilterTrackablePlayers(board, players);
+            var activePlayers = FilterEffectivePlayers(monster, trackablePlayers);
+            var shortestPathCache = new Dictionary<int, ShortestPathField>();
+            var walkOptions = new PlanOptions
+            {
+                MaxSteps = fixedSteps,
+                MinBranchProbability = 0.0,
+                SimulateCombatOnFork = false,
+                PostCombatMode = PostCombatMode.ContinueByGuide
+            };
+
+            var teammateMaskByLand = new Dictionary<int, uint>(4);
+            if (trackedTeammates != null && teammateEffectiveLands != null)
+            {
+                int cnt = Math.Min(trackedTeammates.Count, Math.Min(teammateEffectiveLands.Count, 30));
+                for (int ti = 0; ti < cnt; ti++)
+                {
+                    var tm = trackedTeammates[ti];
+                    int tLand = teammateEffectiveLands[ti];
+                    if (tm == null || !tm.IsAlive || tm.IsConfirmedAbsent || tm.IsPresenceQuarantined || !tm.IsSkillTargetable) continue;
+                    if (!board.Contains(tLand)) continue;
+                    teammateMaskByLand.TryGetValue(tLand, out uint curMask);
+                    teammateMaskByLand[tLand] = curMask | (1u << ti);
+                }
+            }
+
+            bool actorEligible = false;
+            if (actorPlayerId != 0 && board.Contains(actorLandId))
+            {
+                for (int pi = 0; pi < players.Count; pi++)
+                {
+                    var p = players[pi];
+                    if (p != null && p.PlayerId == actorPlayerId)
+                    {
+                        actorEligible = p.IsAlive && !p.IsConfirmedAbsent && !p.IsPresenceQuarantined && p.IsSkillTargetable;
+                        break;
+                    }
+                }
+            }
+
+            // V13-R1-M4 + Recheck: Preserve ordered per-step tiles for ANY fixedSteps >= 1 (no 4-step truncation!)
+            // so revisited tiles apply multiple hits and step-order survival is evaluated at the exact step of impact.
+            var startRoute = new StepRouteKey(Array.Empty<int>());
+            var current = new Dictionary<PassThroughWalkStateKey, double>(8)
+            {
+                [new PassThroughWalkStateKey(monster.CurrentLandId, monster.FromLandId, startRoute)] = 1.0
+            };
+
+            for (int step = 0; step < fixedSteps && current.Count > 0; step++)
+            {
+                var next = new Dictionary<PassThroughWalkStateKey, double>(current.Count * 2);
+                foreach (var kv in current)
+                {
+                    var st = kv.Key;
+                    double prob = kv.Value;
+                    if (prob <= 0.0) continue;
+
+                    StepOutcome outcome = step == 0
+                        ? DecideFirstStep(board, monster, players, trackablePlayers, activePlayers, 0L, false, false, shortestPathCache, PostCombatMode.ContinueByGuide)
+                        : DecideMidWalkStep(board, monster, st.LandId, st.FromLandId, players, trackablePlayers, activePlayers,
+                            combatHappenedOnThisTile: false, isAfterCombat: false, clearedMarkLandId: -1,
+                            0L, false, shortestPathCache, walkOptions);
+
+                    if (outcome.Transitions == null || outcome.Transitions.Count == 0)
+                    {
+                        if (next.TryGetValue(st, out double ep)) next[st] = ep + prob;
+                        else next[st] = prob;
+                        continue;
+                    }
+
+                    for (int i = 0; i < outcome.Transitions.Count; i++)
+                    {
+                        var tr = outcome.Transitions[i];
+                        if (tr.Prob <= 0.0) continue;
+                        int nxtLand = tr.NextLandId;
+                        var nRoute = st.Route.Append(nxtLand);
+                        var nKey = new PassThroughWalkStateKey(nxtLand, st.LandId, nRoute);
+                        double np = prob * tr.Prob;
+                        if (next.TryGetValue(nKey, out double ex)) next[nKey] = ex + np;
+                        else next[nKey] = np;
+                    }
+                }
+                current = next;
+            }
+
+            if (current.Count == 0) return PassThroughEvaluation.Empty;
+
+            var byRoute = new Dictionary<StepRouteKey, double>(8);
+            foreach (var kv in current)
+            {
+                if (kv.Value <= 0.0) continue;
+                var rk = kv.Key.Route;
+                if (byRoute.TryGetValue(rk, out double ex)) byRoute[rk] = ex + kv.Value;
+                else byRoute[rk] = kv.Value;
+            }
+
+            double hitProb = 0.0;
+            int minHits = int.MaxValue;
+            int maxHits = 0;
+            var joint = new List<PassThroughJointOutcome>(byRoute.Count);
+            foreach (var kv in byRoute)
+            {
+                double p = kv.Value;
+                if (p <= 0.0) continue;
+                var tiles = kv.Key.Tiles;
+
+                int ah = 0;
+                uint tm = 0u;
+                for (int si = 0; si < tiles.Length; si++)
+                {
+                    int t = tiles[si];
+                    if (actorEligible && t == actorLandId) ah++;
+                    if (teammateMaskByLand.TryGetValue(t, out uint hitBits)) tm |= hitBits;
+                }
+                if (ah > 0) hitProb += p;
+                if (ah < minHits) minHits = ah;
+                if (ah > maxHits) maxHits = ah;
+                joint.Add(new PassThroughJointOutcome(ah, tm, Math.Min(1.0, p), tiles));
+            }
+            if (minHits == int.MaxValue) minHits = 0;
+            if (hitProb > 1.0) hitProb = 1.0;
+
+            return new PassThroughEvaluation(hitProb, minHits >= 1, minHits, maxHits, joint);
+        }
+
+        private readonly struct StepRouteKey : IEquatable<StepRouteKey>
+        {
+            public readonly int[] Tiles;
+            private readonly int _hash;
+
+            public StepRouteKey(int[] tiles)
+            {
+                Tiles = tiles ?? Array.Empty<int>();
+                unchecked
+                {
+                    int h = 17;
+                    for (int i = 0; i < Tiles.Length; i++) h = (h * 31) ^ Tiles[i];
+                    _hash = h;
+                }
+            }
+
+            public StepRouteKey Append(int tile)
+            {
+                var next = new int[Tiles.Length + 1];
+                if (Tiles.Length > 0) Array.Copy(Tiles, next, Tiles.Length);
+                next[Tiles.Length] = tile;
+                return new StepRouteKey(next);
+            }
+
+            public bool Equals(StepRouteKey other)
+            {
+                if (_hash != other._hash || Tiles.Length != other.Tiles.Length) return false;
+                for (int i = 0; i < Tiles.Length; i++)
+                {
+                    if (Tiles[i] != other.Tiles[i]) return false;
+                }
+                return true;
+            }
+
+            public override bool Equals(object obj) => obj is StepRouteKey other && Equals(other);
+            public override int GetHashCode() => _hash;
+        }
+
+        private readonly struct PassThroughWalkStateKey : IEquatable<PassThroughWalkStateKey>
+        {
+            public readonly int LandId;
+            public readonly int FromLandId;
+            public readonly StepRouteKey Route;
+
+            public PassThroughWalkStateKey(int landId, int fromLandId, StepRouteKey route)
+            {
+                LandId = landId;
+                FromLandId = fromLandId;
+                Route = route;
+            }
+
+            public bool Equals(PassThroughWalkStateKey other)
+                => LandId == other.LandId && FromLandId == other.FromLandId && Route.Equals(other.Route);
+
+            public override bool Equals(object obj) => obj is PassThroughWalkStateKey other && Equals(other);
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int h = LandId;
+                    h = (h * 397) ^ FromLandId;
+                    h = (h * 397) ^ Route.GetHashCode();
+                    return h;
+                }
+            }
+        }
     }
 }

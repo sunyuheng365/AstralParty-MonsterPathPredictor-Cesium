@@ -139,8 +139,16 @@ namespace MonsterPathPredictor.Runtime
                 bool hasSkillDamageInvuln = false;
                 bool hasSkillDamageMinusOne = false;
                 bool hasWhetstoneLowHpBuff = false;
+                bool hasWhetstoneActiveBuff = false;
                 bool hasNancyFirewallCloseRangeBuff = false;
+                bool hasNancyPvePassiveBuff = false;
+                bool hasMapDamageMinusTwo = false;
+                bool hasGawuAttentionMark = false;
+                bool hasRemoldMark = false;
                 bool hasSkillDamageVuln = false;
+                int skillDamageVulnStacks = 0;
+                int skillDamageExtraFlatReduction = 0;
+                bool hasPartner306ReduceBuff = false;
                 bool hasCompleteBuffInventory = false;
                 bool hasExcludedBuff = false;
                 int crimeFromBuff = 0;
@@ -169,10 +177,19 @@ namespace MonsterPathPredictor.Runtime
                     hasSkillDamageInvuln = summary.HasSkillDamageInvuln;
                     hasSkillDamageMinusOne = summary.HasSkillDamageMinusOne;
                     hasWhetstoneLowHpBuff = summary.HasWhetstoneLowHpBuff;
+                    hasWhetstoneActiveBuff = summary.HasWhetstoneActiveBuff;
                     hasNancyFirewallCloseRangeBuff = summary.HasNancyFirewallCloseRangeBuff;
+                    hasNancyPvePassiveBuff = summary.HasNancyPvePassiveBuff;
+                    hasMapDamageMinusTwo = summary.HasMapDamageMinusTwoBuff;
+                    hasGawuAttentionMark = summary.HasGawuAttentionBuff;
+                    hasRemoldMark = summary.HasRemoldBuff;
                     hasSkillDamageVuln = summary.HasSkillDamageVuln;
+                    skillDamageVulnStacks = summary.SkillDamageVulnStacks;
+                    skillDamageExtraFlatReduction = summary.SkillDamageFlatReduction;
+                    hasPartner306ReduceBuff = summary.HasPartner306ReduceBuff;
                     crimeFromBuff = summary.CrimeBuffProgress;
                     hasExcludedBuff = ledger.HasAnyExcludedBuff(settings != null ? settings.ExcludedPlayerBuffIds : null);
+                    if (hasCompleteBuffInventory) cache.CachedBuffEntries = ledger.SnapshotEntries();
                 }
                 else
                 {
@@ -216,46 +233,124 @@ namespace MonsterPathPredictor.Runtime
                         hasSkillDamageInvuln = summary.HasSkillDamageInvuln;
                         hasSkillDamageMinusOne = summary.HasSkillDamageMinusOne;
                         hasWhetstoneLowHpBuff = summary.HasWhetstoneLowHpBuff;
+                        hasWhetstoneActiveBuff = summary.HasWhetstoneActiveBuff;
                         hasNancyFirewallCloseRangeBuff = summary.HasNancyFirewallCloseRangeBuff;
+                        hasNancyPvePassiveBuff = summary.HasNancyPvePassiveBuff;
+                        hasMapDamageMinusTwo = summary.HasMapDamageMinusTwoBuff;
+                        hasGawuAttentionMark = summary.HasGawuAttentionBuff;
+                        hasRemoldMark = summary.HasRemoldBuff;
                         hasSkillDamageVuln = summary.HasSkillDamageVuln;
+                        skillDamageVulnStacks = summary.SkillDamageVulnStacks;
+                        skillDamageExtraFlatReduction = summary.SkillDamageFlatReduction;
+                        hasPartner306ReduceBuff = summary.HasPartner306ReduceBuff;
                         crimeFromBuff = summary.CrimeBuffProgress;
                         hasExcludedBuff = evLedger.HasAnyExcludedBuff(settings != null ? settings.ExcludedPlayerBuffIds : null);
+                        if (!awaitingHeroReplacement) cache.CachedBuffEntries = evLedger.SnapshotEntries();
                     }
                     else if (_unitBuffLedgers.TryGetValue(p.Id, out var partialLedger) && partialLedger.HasConfirmedState)
                     {
-                        // Incomplete incremental-only ledger: apply positive additions without inferring absence
-                        // of unrelated cached snapshot buffs!
-                        var summary = partialLedger.BuildSummary();
-                        bool partialExcluded = partialLedger.HasAnyExcludedBuff(settings != null ? settings.ExcludedPlayerBuffIds : null);
-                        if (cache.HasBuffRead)
+                        // V13-R1-M11: When a cached UID buff list is available, replay UID-level Op=1/2/3 directly
+                        // over the baseline so removing 5006001 preserves unrelated cached 5007002 reductions!
+                        if (cache.HasBuffRead && cache.CachedBuffEntries != null)
                         {
-                            hasExcludedBuff = cache.HasExcludedBuff || partialExcluded;
-                            hasProblemStudent = cache.HasProblemStudentMark || summary.HasProblemStudent;
-                            hasMandarinDuck = cache.HasMandarinDuckMark || summary.HasMandarinDuck;
-                            hasUnchallengeableStealth = !cache.CanBeAttacked || summary.HasUnchallengeableStealth;
-                            hasFloatingRoadblockPass = cache.IgnoresRoadblocks || summary.HasFloatingRoadblockPass;
-                            hasSkillDamageInvuln = cache.HasSkillDamageInvuln || summary.HasSkillDamageInvuln;
-                            hasSkillDamageMinusOne = cache.HasSkillDamageMinusOne || summary.HasSkillDamageMinusOne;
-                            hasWhetstoneLowHpBuff = cache.HasWhetstoneLowHpBuff || summary.HasWhetstoneLowHpBuff;
-                            hasNancyFirewallCloseRangeBuff = cache.HasNancyFirewallCloseRangeBuff || summary.HasNancyFirewallCloseRangeBuff;
-                            hasSkillDamageVuln = cache.HasSkillDamageVuln || summary.HasSkillDamageVuln;
-                            isTrueCulprit = cache.IsTrueCulprit || summary.IsTrueCulprit;
-                            crimeFromBuff = summary.CrimeBuffProgress;
-                        }
-                        else
-                        {
-                            hasExcludedBuff = partialExcluded;
+                            var summary = partialLedger.BuildMergedSummaryOverBaseline(
+                                cache.CachedBuffEntries,
+                                settings != null ? settings.ExcludedPlayerBuffIds : null,
+                                out hasExcludedBuff);
                             hasProblemStudent = summary.HasProblemStudent;
                             hasMandarinDuck = summary.HasMandarinDuck;
+                            isTrueCulprit = summary.IsTrueCulprit;
                             hasUnchallengeableStealth = summary.HasUnchallengeableStealth;
                             hasFloatingRoadblockPass = summary.HasFloatingRoadblockPass;
                             hasSkillDamageInvuln = summary.HasSkillDamageInvuln;
                             hasSkillDamageMinusOne = summary.HasSkillDamageMinusOne;
                             hasWhetstoneLowHpBuff = summary.HasWhetstoneLowHpBuff;
+                            hasWhetstoneActiveBuff = summary.HasWhetstoneActiveBuff;
                             hasNancyFirewallCloseRangeBuff = summary.HasNancyFirewallCloseRangeBuff;
+                            hasNancyPvePassiveBuff = summary.HasNancyPvePassiveBuff;
+                            hasMapDamageMinusTwo = summary.HasMapDamageMinusTwoBuff;
+                            hasGawuAttentionMark = summary.HasGawuAttentionBuff;
+                            hasRemoldMark = summary.HasRemoldBuff;
                             hasSkillDamageVuln = summary.HasSkillDamageVuln;
-                            isTrueCulprit = summary.IsTrueCulprit;
+                            skillDamageVulnStacks = summary.SkillDamageVulnStacks;
+                            skillDamageExtraFlatReduction = summary.SkillDamageFlatReduction;
+                            hasPartner306ReduceBuff = summary.HasPartner306ReduceBuff;
                             crimeFromBuff = summary.CrimeBuffProgress;
+                        }
+                        else
+                        {
+                            var summary = partialLedger.BuildSummary();
+                            bool partialExcluded = partialLedger.HasAnyExcludedBuff(settings != null ? settings.ExcludedPlayerBuffIds : null);
+                            if (cache.HasBuffRead)
+                            {
+                                bool Rm(int id) => partialLedger.WasBuffExplicitlyRemoved(id);
+                                bool ChgOrRm(int id) => partialLedger.WasBuffExplicitlyChangedOrRemoved(id);
+                                bool anyExcludedRm = false;
+                                if (settings != null && settings.ExcludedPlayerBuffIds != null)
+                                {
+                                    foreach (int exId in settings.ExcludedPlayerBuffIds)
+                                        if (Rm(exId)) { anyExcludedRm = true; break; }
+                                }
+                                hasExcludedBuff = partialExcluded || (cache.HasExcludedBuff && !anyExcludedRm);
+                                hasProblemStudent = summary.HasProblemStudent || (cache.HasProblemStudentMark && !Rm(2101001));
+                                hasMandarinDuck = summary.HasMandarinDuck || (cache.HasMandarinDuckMark && !Rm(10470101));
+                                hasUnchallengeableStealth = summary.HasUnchallengeableStealth || (!cache.CanBeAttacked && !Rm(1270202));
+                                hasFloatingRoadblockPass = summary.HasFloatingRoadblockPass || (cache.IgnoresRoadblocks && !Rm(MonsterDiceModel.BuffIdFloatingPass_305));
+                                hasSkillDamageInvuln = summary.HasSkillDamageInvuln || (cache.HasSkillDamageInvuln && !Rm(MonsterDiceModel.BuffIdSkillDamageInvuln_107));
+                                hasWhetstoneLowHpBuff = summary.HasWhetstoneLowHpBuff || (cache.HasWhetstoneLowHpBuff && !Rm(MonsterDiceModel.BuffIdWhetstoneLowHpMinusOne_50082));
+                                hasWhetstoneActiveBuff = summary.HasWhetstoneActiveBuff ||
+                                    (cache.HasWhetstoneActiveBuff &&
+                                     !Rm(MonsterDiceModel.BuffIdWhetstoneActiveMinusOne_50082) &&
+                                     !Rm(MonsterDiceModel.BuffIdWhetstoneLowHpMinusOne_50082) &&
+                                     !Rm(MonsterDiceModel.BuffIdHero106VirtualLowHp_1060102));
+                                hasNancyFirewallCloseRangeBuff = summary.HasNancyFirewallCloseRangeBuff || (cache.HasNancyFirewallCloseRangeBuff && !Rm(MonsterDiceModel.BuffIdNancyFirewall_120));
+                                hasNancyPvePassiveBuff = summary.HasNancyPvePassiveBuff || (cache.HasNancyPvePassiveBuff && !Rm(MonsterDiceModel.BuffIdNancyPvePassive_120));
+                                bool anyMinusOneRm = Rm(MonsterDiceModel.BuffIdWhetstoneLowHpMinusOne_50082) ||
+                                                     Rm(MonsterDiceModel.BuffIdWhetstoneActiveMinusOne_50082) ||
+                                                     Rm(MonsterDiceModel.BuffIdNancyFirewall_120);
+                                hasSkillDamageMinusOne = summary.HasSkillDamageMinusOne ||
+                                                         hasWhetstoneLowHpBuff || hasWhetstoneActiveBuff || hasNancyFirewallCloseRangeBuff ||
+                                                         (cache.HasSkillDamageMinusOne && !anyMinusOneRm);
+                                hasMapDamageMinusTwo = summary.HasMapDamageMinusTwoBuff || (cache.HasMapDamageMinusTwo && !Rm(MonsterDiceModel.BuffIdMapShieldMinusTwo_8000001));
+                                hasGawuAttentionMark = summary.HasGawuAttentionBuff || (cache.HasGawuAttentionMark && !Rm(MonsterDiceModel.BuffIdGawuAttention_10711103));
+                                hasRemoldMark = summary.HasRemoldBuff || (cache.HasRemoldMark && !Rm(10381201));
+                                bool vulnTouched = ChgOrRm(MonsterDiceModel.BuffIdBerserkVulnPlusOne_20008);
+                                hasSkillDamageVuln = summary.HasSkillDamageVuln || (cache.HasSkillDamageVuln && !vulnTouched);
+                                skillDamageVulnStacks = vulnTouched
+                                    ? summary.SkillDamageVulnStacks
+                                    : Math.Max(cache.SkillDamageVulnStacks, summary.SkillDamageVulnStacks);
+                                bool flatRedTouched = ChgOrRm(MonsterDiceModel.BuffIdRelicShieldMinusTwoPerStack_5006001) ||
+                                                      ChgOrRm(MonsterDiceModel.BuffIdRelicMinusOne_5007002);
+                                skillDamageExtraFlatReduction = flatRedTouched
+                                    ? summary.SkillDamageFlatReduction
+                                    : Math.Max(cache.SkillDamageExtraFlatReduction, summary.SkillDamageFlatReduction);
+                                hasPartner306ReduceBuff = summary.HasPartner306ReduceBuff || (cache.HasPartner306ReduceBuff && !Rm(MonsterDiceModel.BuffIdPartner306Reduce_3061301));
+                                isTrueCulprit = summary.IsTrueCulprit || (cache.IsTrueCulprit && !Rm(MonsterDiceModel.BuffIdTrueCulpritVulnPlusTwo_1067));
+                                crimeFromBuff = summary.CrimeBuffProgress;
+                            }
+                            else
+                            {
+                                hasExcludedBuff = partialExcluded;
+                                hasProblemStudent = summary.HasProblemStudent;
+                                hasMandarinDuck = summary.HasMandarinDuck;
+                                hasUnchallengeableStealth = summary.HasUnchallengeableStealth;
+                                hasFloatingRoadblockPass = summary.HasFloatingRoadblockPass;
+                                hasSkillDamageInvuln = summary.HasSkillDamageInvuln;
+                                hasSkillDamageMinusOne = summary.HasSkillDamageMinusOne;
+                                hasWhetstoneLowHpBuff = summary.HasWhetstoneLowHpBuff;
+                                hasWhetstoneActiveBuff = summary.HasWhetstoneActiveBuff;
+                                hasNancyFirewallCloseRangeBuff = summary.HasNancyFirewallCloseRangeBuff;
+                                hasNancyPvePassiveBuff = summary.HasNancyPvePassiveBuff;
+                                hasMapDamageMinusTwo = summary.HasMapDamageMinusTwoBuff;
+                                hasGawuAttentionMark = summary.HasGawuAttentionBuff;
+                                hasRemoldMark = summary.HasRemoldBuff;
+                                hasSkillDamageVuln = summary.HasSkillDamageVuln;
+                                skillDamageVulnStacks = summary.SkillDamageVulnStacks;
+                                skillDamageExtraFlatReduction = summary.SkillDamageFlatReduction;
+                                hasPartner306ReduceBuff = summary.HasPartner306ReduceBuff;
+                                isTrueCulprit = summary.IsTrueCulprit;
+                                crimeFromBuff = summary.CrimeBuffProgress;
+                            }
                         }
                     }
                 }
@@ -273,8 +368,16 @@ namespace MonsterPathPredictor.Runtime
                     cache.HasSkillDamageInvuln = hasSkillDamageInvuln;
                     cache.HasSkillDamageMinusOne = hasSkillDamageMinusOne;
                     cache.HasWhetstoneLowHpBuff = hasWhetstoneLowHpBuff;
+                    cache.HasWhetstoneActiveBuff = hasWhetstoneActiveBuff;
                     cache.HasNancyFirewallCloseRangeBuff = hasNancyFirewallCloseRangeBuff;
+                    cache.HasNancyPvePassiveBuff = hasNancyPvePassiveBuff;
+                    cache.HasMapDamageMinusTwo = hasMapDamageMinusTwo;
+                    cache.HasGawuAttentionMark = hasGawuAttentionMark;
+                    cache.HasRemoldMark = hasRemoldMark;
                     cache.HasSkillDamageVuln = hasSkillDamageVuln;
+                    cache.SkillDamageVulnStacks = skillDamageVulnStacks;
+                    cache.SkillDamageExtraFlatReduction = skillDamageExtraFlatReduction;
+                    cache.HasPartner306ReduceBuff = hasPartner306ReduceBuff;
                     cache.IsTrueCulprit = isTrueCulprit;
                 }
                 else if (!anyBuffSourceRead && cache.HasBuffRead && !(_unitBuffLedgers.TryGetValue(p.Id, out var pChk) && pChk.HasConfirmedState))
@@ -288,8 +391,16 @@ namespace MonsterPathPredictor.Runtime
                     hasSkillDamageInvuln = cache.HasSkillDamageInvuln;
                     hasSkillDamageMinusOne = cache.HasSkillDamageMinusOne;
                     hasWhetstoneLowHpBuff = cache.HasWhetstoneLowHpBuff;
+                    hasWhetstoneActiveBuff = cache.HasWhetstoneActiveBuff;
                     hasNancyFirewallCloseRangeBuff = cache.HasNancyFirewallCloseRangeBuff;
+                    hasNancyPvePassiveBuff = cache.HasNancyPvePassiveBuff;
+                    hasMapDamageMinusTwo = cache.HasMapDamageMinusTwo;
+                    hasGawuAttentionMark = cache.HasGawuAttentionMark;
+                    hasRemoldMark = cache.HasRemoldMark;
                     hasSkillDamageVuln = cache.HasSkillDamageVuln;
+                    skillDamageVulnStacks = cache.SkillDamageVulnStacks;
+                    skillDamageExtraFlatReduction = cache.SkillDamageExtraFlatReduction;
+                    hasPartner306ReduceBuff = cache.HasPartner306ReduceBuff;
                     isTrueCulprit = cache.IsTrueCulprit;
                 }
 
@@ -406,31 +517,103 @@ namespace MonsterPathPredictor.Runtime
                     playerHasMaxHp = true;
                 }
 
+                int handCardCount = -1;
+                bool hasHandCardCount = !awaitingHeroReplacement && TryReadPlayerHandCardCount(pd, p.Id, p, out handCardCount);
+                if (hasHandCardCount && !awaitingHeroReplacement)
+                {
+                    cache.HandCardCount = handCardCount;
+                    cache.HasHandCardCount = true;
+                }
+                else if (!hasHandCardCount && cache.HasHandCardCount)
+                {
+                    handCardCount = cache.HandCardCount;
+                    hasHandCardCount = true;
+                }
+
+                int heroId = 0;
+                try
+                {
+                    if (p.Hero != null && p.Hero.HeroId > 0) heroId = p.Hero.HeroId;
+                }
+                catch { }
+                if (heroId > 0 && !awaitingHeroReplacement)
+                {
+                    cache.HeroId = heroId;
+                }
+                else if (heroId <= 0 && cache.HeroId > 0)
+                {
+                    heroId = cache.HeroId;
+                }
+
+                // Empirically verified on 160 map-82014 replays (1,789/1,789 = 100%): 1038/1039 Remold state is
+                // Hero.ModityNum > 0 (updated by 1040 eff.ModifyNum), NOT buff 10009!
+                // V13-R1-M9: Store cached numeric ModityNum separately from buff-derived HasRemoldMark so a complete
+                // buff read without buff 10381201 NEVER overwrites a cached positive numeric ModityNum!
+                bool hasModityNum = false;
+                if (!awaitingHeroReplacement && TryReadPlayerModityNum(p.Id, p, out int modityNum))
+                {
+                    hasRemoldMark = modityNum > 0;
+                    hasModityNum = true;
+                    cache.CachedModityNumPositive = hasRemoldMark;
+                    cache.HasModityNum = true;
+                }
+                else if (cache.HasModityNum)
+                {
+                    hasRemoldMark = cache.CachedModityNumPositive;
+                    hasModityNum = true;
+                }
+                else
+                {
+                    hasRemoldMark = false;
+                    hasModityNum = false;
+                }
+
                 bool effectiveUnconditionalMinusOne =
-                    hasWhetstoneLowHpBuff && playerHasHp && playerHasMaxHp &&
-                    playerHp > 0 && playerMaxHp > 0 && (long)playerHp * 2L < playerMaxHp;
+                    hasWhetstoneActiveBuff ||
+                    (hasWhetstoneLowHpBuff && playerHasHp && playerHasMaxHp &&
+                     playerHp > 0 && playerMaxHp > 0 && (long)playerHp * 2L <= playerMaxHp);
                 bool effectiveConditionalMinusOne =
                     !effectiveUnconditionalMinusOne &&
                     (hasNancyFirewallCloseRangeBuff ||
+                     hasNancyPvePassiveBuff ||
                      (hasWhetstoneLowHpBuff && (!playerHasHp || !playerHasMaxHp || playerMaxHp <= 0)));
 
                 return new TrackedPlayer
                 {
                     PlayerId = p.Id,
+                    HeroId = heroId,
                     Slot = slot,
                     Name = nick,
                     LandId = landId,
                     BornLandId = bornLandId,
                     Hp = playerHp,
+                    MaxHp = playerMaxHp,
                     HasHp = playerHasHp,
+                    HandCardCount = hasHandCardCount ? handCardCount : -1,
+                    HasHandCardCount = hasHandCardCount,
                     IgnoresRoadblocks = hasFloatingRoadblockPass,
                     HasCompleteBuffInventory = hasCompleteBuffInventory && !_buffOverflowPendingReseedByUnit.ContainsKey(p.Id),
                     HasSkillDamageInvuln = hasSkillDamageInvuln,
                     HasSkillDamageMinusOne = effectiveUnconditionalMinusOne,
                     HasSkillDamageMinusOneConditional = effectiveConditionalMinusOne,
                     HasSkillDamageVuln = hasSkillDamageVuln,
+                    SkillDamageVulnStacks = skillDamageVulnStacks,
+                    SkillDamageExtraFlatReduction = skillDamageExtraFlatReduction,
+                    HasPartner306ReduceBuff = hasPartner306ReduceBuff,
+                    HasTrueCulpritMark = isTrueCulprit,
+                    HasMapDamageMinusTwo = hasMapDamageMinusTwo,
+                    HasWhetstoneBuff = hasWhetstoneLowHpBuff,
+                    HasWhetstoneActiveBuff = hasWhetstoneActiveBuff,
+                    HasNancyFirewallBuff = hasNancyFirewallCloseRangeBuff,
+                    HasNancyPvePassiveBuff = hasNancyPvePassiveBuff,
+                    HasGawuAttentionMark = hasGawuAttentionMark,
+                    HasRemoldMark = hasRemoldMark,
+                    HasModityNum = hasModityNum,
                     IsAlive = !dead,
                     IsTargetable = !effectiveNotSelect && !quarantined && !confirmedAbsent,
+                    // Codex #3: Skill targeting excludes raw NotSelect/quarantine/absence ONLY (independent of
+                    // user-configured excludedPlayerBuffIds AND 1270202 unchallengeable stealth!).
+                    IsSkillTargetable = !rawNotSelect && !quarantined && !confirmedAbsent,
                     // User-configured excludedPlayerBuffIds only excludes pursuit (IsTargetable),
                     // whereas genuine raw NotSelect and unchallengeable stealth exclude combat contact (D1-H3).
                     CanBeAttacked = !rawNotSelect && !hasUnchallengeableStealth && !quarantined && !confirmedAbsent,

@@ -47,7 +47,7 @@ namespace MonsterPathPredictor.Tests
             };
         }
 
-        private static MonsterState MakeMonster(long id, string name, int landId, int fromLandId, int heroId = 1073)
+        private static MonsterState MakeMonster(long id, string name, int landId, int fromLandId, int heroId = 1002)
         {
             return new MonsterState
             {

@@ -59,6 +59,7 @@ namespace MonsterPathPredictor.Core
             }
 
             int difficulty = context != null ? context.Difficulty : -1;
+            int mapId = context != null ? context.MapId : -1;
             bool isTeammateActor = context != null && context.IsTeammateActor;
             string actorLabel = context != null ? (context.ActorDisplayLabel ?? string.Empty) : string.Empty;
 
@@ -89,7 +90,8 @@ namespace MonsterPathPredictor.Core
                     difficulty,
                     isTeammateActor,
                     actorLabel,
-                    tileStops);
+                    tileStops,
+                    mapId);
                 results.Add(summary);
             }
 
@@ -136,6 +138,7 @@ namespace MonsterPathPredictor.Core
                 effectiveContext = new LandingEvaluationContext
                 {
                     Difficulty = context.Difficulty,
+                    MapId = context.MapId,
                     IsTeammateActor = context.IsTeammateActor,
                     ActorDisplayLabel = context.ActorDisplayLabel,
                     CandidateSpecs = new[] { matched },
@@ -288,12 +291,13 @@ namespace MonsterPathPredictor.Core
                     bool canOffBoardCombat = m.InitiatesMovementCombat &&
                                              MonsterDiceModel.CanInitiateMovementCombat(m.HeroId, m.IsNormalAggressive, m.IsThief, m.DiceMode);
                     bool canOffBoardSkill = false;
-                    if (MonsterDiceModel.HasUpcomingModeledActiveSkill(m.HeroId))
+                    if (m.HeroId == MonsterDiceModel.HeroIdSwallow_1043)
                     {
-                        var cert = m.HeroId == MonsterDiceModel.HeroIdSwallow_1043
-                            ? LandingThreatSkillSimulator.ResolveSwallowCastCertainty(m, difficulty)
-                            : LandingThreatSkillSimulator.ResolveCraneCastCertainty(m, difficulty);
-                        canOffBoardSkill = cert != SkillCastCertainty.WillNotCast;
+                        canOffBoardSkill = LandingThreatSkillSimulator.ResolveSwallowCastCertainty(m, difficulty) != SkillCastCertainty.WillNotCast;
+                    }
+                    else if (MonsterDiceModel.HasModeledDirectDamageAbility(m.HeroId))
+                    {
+                        canOffBoardSkill = LandingDirectDamageSimulator.ResolveDirectDamageCastCertainty(m, difficulty) != SkillCastCertainty.WillNotCast;
                     }
                     if (canOffBoardSkill || canOffBoardCombat)
                     {
@@ -330,7 +334,8 @@ namespace MonsterPathPredictor.Core
             if (m.IsDormantSleeping) return;
             bool canCombat = m.InitiatesMovementCombat &&
                              MonsterDiceModel.CanInitiateMovementCombat(m.HeroId, m.IsNormalAggressive, m.IsThief, m.DiceMode);
-            bool hasModeledSkill = MonsterDiceModel.HasUpcomingModeledActiveSkill(m.HeroId);
+            bool hasModeledSkill = MonsterDiceModel.HasUpcomingModeledActiveSkill(m.HeroId) ||
+                                   MonsterDiceModel.HasModeledDirectDamageAbility(m.HeroId);
             if (!canCombat && !hasModeledSkill) return;
 
             var dist = MonsterDiceModel.GetDistribution(m);
@@ -351,7 +356,11 @@ namespace MonsterPathPredictor.Core
             if (a == null || b == null) return false;
             bool aAlive = !a.HasHp || a.Hp > 0;
             bool bAlive = !b.HasHp || b.Hp > 0;
-            bool phoenixHpChanged = (a.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 || b.HeroId == MonsterDiceModel.HeroIdPhoenix_1053) &&
+            bool hpSensitive = a.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 ||
+                               b.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 ||
+                               a.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 ||
+                               b.HeroId == MonsterDiceModel.HeroIdGawuKid_1071;
+            bool phoenixHpChanged = hpSensitive &&
                                     (a.HasHp != b.HasHp || a.Hp != b.Hp || a.MaxHp != b.MaxHp);
             string nameA = !string.IsNullOrEmpty(a.DisplayName) ? a.DisplayName : (a.Name ?? string.Empty);
             string nameB = !string.IsNullOrEmpty(b.DisplayName) ? b.DisplayName : (b.Name ?? string.Empty);
@@ -390,7 +399,11 @@ namespace MonsterPathPredictor.Core
                 a.HasLonelyHasteKnown != b.HasLonelyHasteKnown ||
                 a.HasCompleteBuffInventory != b.HasCompleteBuffInventory ||
                 a.ActiveSkillCooldownRemaining != b.ActiveSkillCooldownRemaining ||
-                a.ActiveSkillCooldownKnown != b.ActiveSkillCooldownKnown)
+                a.ActiveSkillCooldownKnown != b.ActiveSkillCooldownKnown ||
+                a.HasLiveAttack != b.HasLiveAttack ||
+                a.LiveAttack != b.LiveAttack ||
+                a.Has1071HighDiffPassive != b.Has1071HighDiffPassive ||
+                a.ActiveSkillDisabledThisRound != b.ActiveSkillDisabledThisRound)
             {
                 return false;
             }
@@ -435,6 +448,10 @@ namespace MonsterPathPredictor.Core
                 HasCompleteBuffInventory = src.HasCompleteBuffInventory,
                 ActiveSkillCooldownRemaining = src.ActiveSkillCooldownRemaining,
                 ActiveSkillCooldownKnown = src.ActiveSkillCooldownKnown,
+                LiveAttack = src.LiveAttack,
+                HasLiveAttack = src.HasLiveAttack,
+                Has1071HighDiffPassive = src.Has1071HighDiffPassive,
+                ActiveSkillDisabledThisRound = src.ActiveSkillDisabledThisRound,
                 ActionWeight = src.ActionWeight,
                 SpawnSequence = src.SpawnSequence,
                 NameOrdinal = src.NameOrdinal,
@@ -535,7 +552,7 @@ namespace MonsterPathPredictor.Core
             return CompareOutcomeStrength(candidate, reference) < 0;
         }
 
-        private static TrackedPlayer ClonePlayerAtLand(TrackedPlayer p, int landId, bool isAliveOverride, int? bornLandOverride = null)
+        private static TrackedPlayer ClonePlayerAtLand(TrackedPlayer p, int landId, bool isAliveOverride, int? bornLandOverride = null, int? hpOverride = null)
         {
             return new TrackedPlayer
             {
@@ -544,17 +561,34 @@ namespace MonsterPathPredictor.Core
                 Name = p.Name,
                 LandId = landId,
                 BornLandId = bornLandOverride.HasValue ? bornLandOverride.Value : p.BornLandId,
-                Hp = p.Hp,
+                Hp = hpOverride.HasValue ? hpOverride.Value : p.Hp,
+                MaxHp = p.MaxHp,
                 HasHp = p.HasHp,
+                HandCardCount = p.HandCardCount,
+                HasHandCardCount = p.HasHandCardCount,
                 IgnoresRoadblocks = p.IgnoresRoadblocks,
                 HasCompleteBuffInventory = p.HasCompleteBuffInventory,
                 HasSkillDamageInvuln = p.HasSkillDamageInvuln,
                 HasSkillDamageMinusOne = p.HasSkillDamageMinusOne,
                 HasSkillDamageMinusOneConditional = p.HasSkillDamageMinusOneConditional,
                 HasSkillDamageVuln = p.HasSkillDamageVuln,
+                HasTrueCulpritMark = p.HasTrueCulpritMark,
+                HasMapDamageMinusTwo = p.HasMapDamageMinusTwo,
+                HasWhetstoneBuff = p.HasWhetstoneBuff,
+                HasWhetstoneActiveBuff = p.HasWhetstoneActiveBuff,
+                HasNancyFirewallBuff = p.HasNancyFirewallBuff,
+                HasNancyPvePassiveBuff = p.HasNancyPvePassiveBuff,
+                HasGawuAttentionMark = p.HasGawuAttentionMark,
+                HasRemoldMark = p.HasRemoldMark,
+                HasModityNum = p.HasModityNum,
+                HeroId = p.HeroId,
+                SkillDamageVulnStacks = p.SkillDamageVulnStacks,
+                SkillDamageExtraFlatReduction = p.SkillDamageExtraFlatReduction,
+                HasPartner306ReduceBuff = p.HasPartner306ReduceBuff,
                 IsAlive = isAliveOverride,
                 IsConfirmedAbsent = p.IsConfirmedAbsent,
                 IsTargetable = p.IsTargetable,
+                IsSkillTargetable = p.IsSkillTargetable,
                 CanBeAttacked = p.CanBeAttacked,
                 Gold = p.Gold,
                 CrimeNum = p.CrimeNum,
@@ -736,11 +770,92 @@ namespace MonsterPathPredictor.Core
                     return "起始点";
                 case LandingCandidateKind.ForcedRoadblock:
                     return "路障";
+                case LandingCandidateKind.ForcedReinforcedRoadblock:
+                    return "强化路障";
+                case LandingCandidateKind.ForcedGourdDrink:
+                    return "葫芦饮";
+                case LandingCandidateKind.ForcedImmortalBrew:
+                    return "仙酿";
                 case LandingCandidateKind.CurrentStopPrompt:
                     return "当前停留";
                 default:
                     return string.Empty;
             }
+        }
+
+        public static string FormatDirectDamageLine(LandingDirectDamageEntry dd)
+        {
+            if (dd == null) return string.Empty;
+            string name = !string.IsNullOrEmpty(dd.MonsterName) ? dd.MonsterName : "怪物";
+            string dmgStr = dd.MinDamage == dd.MaxDamage
+                ? dd.MinDamage.ToString(CultureInfo.InvariantCulture) + "伤"
+                : dd.MinDamage.ToString(CultureInfo.InvariantCulture) + "~" + dd.MaxDamage.ToString(CultureInfo.InvariantCulture) + "伤";
+            string verb = dd.IsPassThrough ? "经过直伤 " : "技能直伤 ";
+            string probStr = dd.IsPassThrough && dd.HitProbability < 1.0 - 1e-12
+                ? (" " + FormatProbabilityPercent2(dd.HitProbability, hasPositiveSupport: dd.HitProbability > 0.0, isExactCertain: dd.IsCertain))
+                : string.Empty;
+            string uncTag = dd.IsUncertain ? "（可能）" : string.Empty;
+            string condStr = !string.IsNullOrEmpty(dd.ConditionNote) ? ("（" + dd.ConditionNote + "）") : string.Empty;
+            return "!" + name + " " + verb + dmgStr + probStr + uncTag + condStr;
+        }
+
+        private static string FormatDirectDamageSummaryLine(LandingTileThreatSummary summary)
+        {
+            if (summary == null || !summary.HasAnyDirectDamage) return string.Empty;
+            int nonCraneCount = 0;
+            for (int i = 0; i < summary.DirectDamageEntries.Count; i++)
+            {
+                if (summary.DirectDamageEntries[i].HeroId != MonsterDiceModel.HeroIdCrane_1045) nonCraneCount++;
+            }
+            if (nonCraneCount == 0 && !string.IsNullOrEmpty(summary.CraneTeleportNote)) return string.Empty;
+            string dmgStr = summary.TotalDirectDamageMin == summary.TotalDirectDamageMax
+                ? summary.TotalDirectDamageMin.ToString(CultureInfo.InvariantCulture) + "点"
+                : summary.TotalDirectDamageMin.ToString(CultureInfo.InvariantCulture) + "~" + summary.TotalDirectDamageMax.ToString(CultureInfo.InvariantCulture) + "点";
+            string lethalStr = summary.DirectDamageLethalCertain
+                ? "（致死!）"
+                : (summary.DirectDamageLethalRisk ? "（可能致死!）" : string.Empty);
+            return "技能直伤合计：" + dmgStr + lethalStr;
+        }
+
+        private static List<string> GetDirectDamageDisplayLines(LandingTileThreatSummary summary)
+        {
+            var ddLines = new List<string>();
+            if (summary == null) return ddLines;
+            for (int i = 0; i < summary.DirectDamageEntries.Count; i++)
+            {
+                var dd = summary.DirectDamageEntries[i];
+                if (dd.HeroId == MonsterDiceModel.HeroIdCrane_1045 && !string.IsNullOrEmpty(summary.CraneTeleportNote))
+                    continue;
+                ddLines.Add(FormatDirectDamageLine(dd));
+            }
+            return ddLines;
+        }
+
+        private static bool ShouldShowDirectDamageSummaryLine(LandingTileThreatSummary summary, int visibleDirectDamageLineCount, out string summaryLine)
+        {
+            summaryLine = FormatDirectDamageSummaryLine(summary);
+            return !string.IsNullOrEmpty(summaryLine) &&
+                   (visibleDirectDamageLineCount >= 2 || summary.DirectDamageLethalRisk || summary.DirectDamageLethalCertain);
+        }
+
+        public static List<string> GetAllThreatLines(LandingTileThreatSummary summary)
+        {
+            var lines = new List<string>();
+            if (summary == null) return lines;
+            var ddLines = GetDirectDamageDisplayLines(summary);
+            for (int i = 0; i < ddLines.Count; i++)
+            {
+                lines.Add(ddLines[i]);
+            }
+            for (int i = 0; i < summary.Entries.Count; i++)
+            {
+                lines.Add(FormatThreatLine(i + 1, summary.Entries[i]));
+            }
+            for (int i = 0; i < summary.ConditionalThreats.Count; i++)
+            {
+                lines.Add(FormatConditionalThreatLine(summary.ConditionalThreats[i]));
+            }
+            return lines;
         }
 
         public static string FormatCandidateHeader(LandingTileThreatSummary summary)
@@ -758,21 +873,6 @@ namespace MonsterPathPredictor.Core
                 sb.Append('【').Append(kindTag).Append('】');
             }
             return sb.ToString();
-        }
-
-        public static List<string> GetAllThreatLines(LandingTileThreatSummary summary)
-        {
-            var lines = new List<string>();
-            if (summary == null) return lines;
-            for (int i = 0; i < summary.Entries.Count; i++)
-            {
-                lines.Add(FormatThreatLine(i + 1, summary.Entries[i]));
-            }
-            for (int i = 0; i < summary.ConditionalThreats.Count; i++)
-            {
-                lines.Add(FormatConditionalThreatLine(summary.ConditionalThreats[i]));
-            }
-            return lines;
         }
 
         public static string FormatCardText(LandingTileThreatSummary summary, int maxDisplayEntries = DefaultMaxDisplayEntries)
@@ -802,33 +902,37 @@ namespace MonsterPathPredictor.Core
                 hasLines = true;
             }
 
-            if (summary.Entries.Count > 0)
-            {
-                int limit = maxDisplayEntries <= 0 ? summary.Entries.Count : Math.Min(maxDisplayEntries, summary.Entries.Count);
-                for (int i = 0; i < limit; i++)
-                {
-                    if (hasLines) sb.Append('\n');
-                    sb.Append(FormatThreatLine(i + 1, summary.Entries[i]));
-                    hasLines = true;
-                }
-                if (summary.Entries.Count > limit)
-                {
-                    sb.Append("\n...另有 ")
-                      .Append((summary.Entries.Count - limit).ToString(CultureInfo.InvariantCulture))
-                      .Append(" 项威胁（共 ")
-                      .Append(summary.Entries.Count.ToString(CultureInfo.InvariantCulture))
-                      .Append(" 项）");
-                }
-                if (summary.Entries.Count >= 2)
-                {
-                    sb.Append('\n').Append(FormatCombinedSummaryLine(summary));
-                }
-            }
-
-            for (int i = 0; i < summary.ConditionalThreats.Count; i++)
+            // V13-R1-L2: Apply maxDisplayEntries to the exact same unified detail list used by FormatCardPage
+            // (direct-damage + movement + conditional rows together), keeping lethal/total summary footers separate!
+            var ddLines = GetDirectDamageDisplayLines(summary);
+            var allDetailLines = GetAllThreatLines(summary);
+            int totalDetailCount = allDetailLines.Count;
+            int shownDetails = maxDisplayEntries <= 0 ? totalDetailCount : Math.Min(maxDisplayEntries, totalDetailCount);
+            for (int i = 0; i < shownDetails; i++)
             {
                 if (hasLines) sb.Append('\n');
-                sb.Append(FormatConditionalThreatLine(summary.ConditionalThreats[i]));
+                sb.Append(allDetailLines[i]);
+                hasLines = true;
+            }
+            if (totalDetailCount > shownDetails)
+            {
+                sb.Append("\n...另有 ")
+                  .Append((totalDetailCount - shownDetails).ToString(CultureInfo.InvariantCulture))
+                  .Append(" 项威胁（共 ")
+                  .Append(totalDetailCount.ToString(CultureInfo.InvariantCulture))
+                  .Append(" 项）");
+                hasLines = true;
+            }
+
+            if (ShouldShowDirectDamageSummaryLine(summary, ddLines.Count, out string ddSumLine))
+            {
+                if (hasLines) sb.Append('\n');
+                sb.Append(ddSumLine);
+                hasLines = true;
+            }
+            if (summary.Entries.Count >= 2)
+            {
+                sb.Append('\n').Append(FormatCombinedSummaryLine(summary));
                 hasLines = true;
             }
 
@@ -842,7 +946,8 @@ namespace MonsterPathPredictor.Core
             if (summary.HasUnresolvedThreats)
             {
                 if (hasLines) sb.Append('\n');
-                sb.Append(summary.Entries.Count == 0 && summary.ConditionalThreats.Count == 0 && string.IsNullOrEmpty(summary.CraneTeleportNote)
+                sb.Append(summary.Entries.Count == 0 && summary.ConditionalThreats.Count == 0 &&
+                          string.IsNullOrEmpty(summary.CraneTeleportNote) && !summary.HasAnyDirectDamage
                     ? "状态待确认（存在未就绪/超程怪物）"
                     : "*存在未就绪或超程怪物，结果待确认");
                 hasLines = true;
@@ -868,6 +973,7 @@ namespace MonsterPathPredictor.Core
             int pageSize,
             out int totalPages)
         {
+            var ddLines = GetDirectDamageDisplayLines(summary);
             var allLines = GetAllThreatLines(summary);
             int size = Math.Max(1, pageSize);
             totalPages = allLines.Count == 0 ? 1 : ((allLines.Count + size - 1) / size);
@@ -904,6 +1010,11 @@ namespace MonsterPathPredictor.Core
                   .Append('/')
                   .Append(totalPages.ToString(CultureInfo.InvariantCulture))
                   .Append(" 页");
+            }
+            // V13-R1-L2: Preserve combined direct-damage total/lethality footer in paginated cards too!
+            if (ShouldShowDirectDamageSummaryLine(summary, ddLines.Count, out string ddSumLine))
+            {
+                sb.Append('\n').Append(ddSumLine);
             }
             if (summary.Entries.Count >= 2)
             {
@@ -981,7 +1092,7 @@ namespace MonsterPathPredictor.Core
         private static LandingTileThreatSummary WithFormattedCard(LandingTileThreatSummary s, int maxDisplayEntries)
         {
             string formatted = FormatCardText(s, maxDisplayEntries);
-            string full = (maxDisplayEntries <= 0 || s.Entries.Count <= maxDisplayEntries)
+            string full = (maxDisplayEntries <= 0 || GetAllThreatLines(s).Count <= maxDisplayEntries)
                 ? formatted
                 : FormatCardText(s, maxDisplayEntries: 0);
             return new LandingTileThreatSummary(
@@ -1008,7 +1119,15 @@ namespace MonsterPathPredictor.Core
                 s.CraneTeleportUncertain,
                 s.CraneTeleportLethalRisk,
                 s.CraneTeleportNote,
-                s.CraneTeleportLethalCertain);
+                s.CraneTeleportLethalCertain,
+                s.DirectDamageEntries,
+                s.TotalDirectDamageMin,
+                s.TotalDirectDamageMax,
+                s.HasAnyDirectDamage,
+                s.HasCertainDirectDamage,
+                s.HasUncertainDirectDamage,
+                s.DirectDamageLethalRisk,
+                s.DirectDamageLethalCertain);
         }
 
         /// <summary>Binary-compatible v1.1.6 forwarding overload (R1-L5).</summary>
@@ -1044,6 +1163,7 @@ namespace MonsterPathPredictor.Core
         {
             var sb = new StringBuilder(384);
             int difficulty = context != null ? context.Difficulty : -1;
+            int mapId = context != null ? context.MapId : -1;
             bool isTeammate = context != null && context.IsTeammateActor;
             string actorLabel = context != null ? (context.ActorDisplayLabel ?? string.Empty) : string.Empty;
             var specs = ResolveCandidateSpecs(candidateLandIds, context);
@@ -1053,6 +1173,7 @@ namespace MonsterPathPredictor.Core
               .Append(maxDisplayEntries).Append('|')
               .Append(threatRosterIncomplete ? '1' : '0').Append('|')
               .Append(difficulty).Append('|')
+              .Append(mapId).Append('|')
               .Append(isTeammate ? '1' : '0').Append('|')
               .Append(actorLabel.Length).Append(':').Append(actorLabel).Append('|');
 
@@ -1093,15 +1214,31 @@ namespace MonsterPathPredictor.Core
                       .Append(p.BornLandId).Append(':')
                       .Append(p.HasHp ? '1' : '0').Append(':')
                       .Append(p.HasHp ? p.Hp : -1).Append(':')
+                      .Append(p.MaxHp).Append(':')
+                      .Append(p.HasHandCardCount ? p.HandCardCount : -1).Append(':')
                       .Append(p.IgnoresRoadblocks ? '1' : '0')
                       .Append(p.HasCompleteBuffInventory ? '1' : '0')
                       .Append(p.HasSkillDamageInvuln ? '1' : '0')
                       .Append(p.HasSkillDamageMinusOne ? '1' : '0')
                       .Append(p.HasSkillDamageMinusOneConditional ? '1' : '0')
                       .Append(p.HasSkillDamageVuln ? '1' : '0')
+                      .Append(p.HasTrueCulpritMark ? '1' : '0')
+                      .Append(p.HasMapDamageMinusTwo ? '1' : '0')
+                      .Append(p.HasWhetstoneBuff ? '1' : '0')
+                      .Append(p.HasWhetstoneActiveBuff ? '1' : '0')
+                      .Append(p.HasNancyFirewallBuff ? '1' : '0')
+                      .Append(p.HasNancyPvePassiveBuff ? '1' : '0')
+                      .Append(p.HasGawuAttentionMark ? '1' : '0')
+                      .Append(p.HasRemoldMark ? '1' : '0')
+                      .Append(p.HasModityNum ? '1' : '0')
+                      .Append(':').Append(p.HeroId)
+                      .Append(':').Append(p.SkillDamageVulnStacks)
+                      .Append(':').Append(p.SkillDamageExtraFlatReduction)
+                      .Append(p.HasPartner306ReduceBuff ? '1' : '0')
                       .Append(p.IsAlive ? '1' : '0')
                       .Append(p.IsConfirmedAbsent ? '1' : '0')
                       .Append(p.IsTargetable ? '1' : '0')
+                      .Append(p.IsSkillTargetable ? '1' : '0')
                       .Append(p.CanBeAttacked ? '1' : '0')
                       .Append(p.IsPresenceQuarantined ? '1' : '0')
                       .Append(p.HasProblemStudentMark ? '1' : '0')
@@ -1146,8 +1283,12 @@ namespace MonsterPathPredictor.Core
                       .Append(m.HasLonelyHasteKnown ? '1' : '0')
                       .Append(m.HasCompleteBuffInventory ? '1' : '0')
                       .Append(m.ActiveSkillCooldownKnown ? '1' : '0').Append(':')
-                      .Append(m.ActiveSkillCooldownRemaining).Append(':');
-                    if (m.HeroId == MonsterDiceModel.HeroIdPhoenix_1053)
+                      .Append(m.ActiveSkillCooldownRemaining).Append(':')
+                      .Append(m.HasLiveAttack ? '1' : '0').Append(':')
+                      .Append(m.LiveAttack).Append(':')
+                      .Append(m.Has1071HighDiffPassive ? '1' : '0')
+                      .Append(m.ActiveSkillDisabledThisRound ? '1' : '0').Append(':');
+                    if (m.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 || m.HeroId == MonsterDiceModel.HeroIdGawuKid_1071)
                     {
                         sb.Append(m.HasHp ? '1' : '0').Append(':').Append(m.Hp).Append(':').Append(m.MaxHp).Append(':');
                     }

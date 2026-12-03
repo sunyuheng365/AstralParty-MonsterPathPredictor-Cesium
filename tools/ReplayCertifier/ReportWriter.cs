@@ -23,6 +23,7 @@ namespace MonsterPathPredictor.ReplayCertifier
         public long MinThiefSamples { get; set; } = 10;
         public int MinCalibratedBins { get; set; } = 1;
         public double MaxDownloadFailRatio { get; set; } = 0.02;
+        public bool RequireAllGates { get; set; } = false;
     }
 
     public sealed class CalibrationBinRow
@@ -45,12 +46,23 @@ namespace MonsterPathPredictor.ReplayCertifier
         public GateStatus ThiefGate { get; set; }
         public GateStatus CalibrationGate { get; set; }
         public GateStatus MechanicGate { get; set; }
-        public bool Passed =>
+        public GateStatus DirectDamageGate { get; set; }
+        public bool RequireAllGates { get; set; }
+        public bool AllGatesPassed =>
             CoverageGate == GateStatus.Pass &&
             AggroGate == GateStatus.Pass &&
             ThiefGate == GateStatus.Pass &&
             CalibrationGate == GateStatus.Pass &&
-            MechanicGate != GateStatus.Fail;
+            MechanicGate == GateStatus.Pass &&
+            DirectDamageGate == GateStatus.Pass;
+        public bool Passed => RequireAllGates
+            ? AllGatesPassed
+            : (CoverageGate == GateStatus.Pass &&
+               AggroGate == GateStatus.Pass &&
+               ThiefGate == GateStatus.Pass &&
+               CalibrationGate == GateStatus.Pass &&
+               MechanicGate != GateStatus.Fail &&
+               DirectDamageGate != GateStatus.Fail);
 
         public long AggroDetTotal { get; set; }
         public long AggroDetHits { get; set; }
@@ -199,7 +211,51 @@ namespace MonsterPathPredictor.ReplayCertifier
                 ? GateStatus.Fail
                 : (hasEffectLevelMechanicCoverage ? GateStatus.Pass : GateStatus.InsufficientSample);
 
+            long ddMismatches = s.DirectDamageAudit?.TotalMismatches ?? 0L;
+            bool hasDirectDamageCoverage = HasRequiredDirectDamageCoverage(s.DirectDamageAudit);
+            eval.DirectDamageGate = !thresholdsValid || ddMismatches > 0
+                ? GateStatus.Fail
+                : (hasDirectDamageCoverage ? GateStatus.Pass : GateStatus.InsufficientSample);
+            eval.RequireAllGates = t.RequireAllGates;
+
             return eval;
+        }
+
+        private static bool HasDirectDamageSubMatch(DirectDamageAuditSummary audit, string skillKey, string subKey)
+        {
+            if (audit?.Skills == null) return false;
+            if (!audit.Skills.TryGetValue(skillKey, out var counter) || counter?.SubMatches == null) return false;
+            return counter.SubMatches.TryGetValue(subKey, out long count) && count > 0;
+        }
+
+        private static bool HasRequiredDirectDamageCoverage(DirectDamageAuditSummary audit)
+        {
+            if (audit?.Skills == null || audit.Skills.Count == 0) return false;
+            // V13-R1-M23: Require positive observations across all 12 skills AND all critical conditional branches
+            // (including Gawu 107113 <=60% HP unconditional 3-dmg and high-HP unmarked negative branch).
+            return HasDirectDamageSubMatch(audit, "pirate1004", "hitMatch") &&
+                   HasDirectDamageSubMatch(audit, "pirate1004", "negSleepOrCd") &&
+                   HasDirectDamageSubMatch(audit, "halberd1010", "hitMatch") &&
+                   HasDirectDamageSubMatch(audit, "firecracker1016", "hitMatch") &&
+                   HasDirectDamageSubMatch(audit, "jelly1022", "hitMatch") &&
+                   HasDirectDamageSubMatch(audit, "jelly1022", "negInRange5Safe") &&
+                   HasDirectDamageSubMatch(audit, "azusa1026", "hitMatch") &&
+                   HasDirectDamageSubMatch(audit, "azusa1026", "negHighHandOrDisabled") &&
+                   HasDirectDamageSubMatch(audit, "loudmouth1031", "hitMatch") &&
+                   HasDirectDamageSubMatch(audit, "omen1038", "hitMatch") &&
+                   HasDirectDamageSubMatch(audit, "omen1038", "negDiff0NoCast") &&
+                   HasDirectDamageSubMatch(audit, "omen1038", "negNoRemoldTarget") &&
+                   HasDirectDamageSubMatch(audit, "chaos1039", "hitMatch") &&
+                   HasDirectDamageSubMatch(audit, "chaos1039", "negNoRemoldTarget") &&
+                   HasDirectDamageSubMatch(audit, "pinata1040", "hitMatch") &&
+                   HasDirectDamageSubMatch(audit, "pinata1040", "negStep0Safe") &&
+                   HasDirectDamageSubMatch(audit, "gawu1071", "hitMarked") &&
+                   HasDirectDamageSubMatch(audit, "gawu1071", "hitUncondLowHp") &&
+                   HasDirectDamageSubMatch(audit, "gawu1071", "negHighHpUnmarked") &&
+                   HasDirectDamageSubMatch(audit, "gawu1071", "negUnmarkedOrRange") &&
+                   HasDirectDamageSubMatch(audit, "dino1072", "hitMatch") &&
+                   HasDirectDamageSubMatch(audit, "bear1073", "hitMatch") &&
+                   HasDirectDamageSubMatch(audit, "bear1073", "negCd");
         }
 
         private static bool HasSubMatch(MechanicAuditSummary audit, string mechanicKey, string subKey)
@@ -212,6 +268,7 @@ namespace MonsterPathPredictor.ReplayCertifier
         private static bool HasRequiredMechanicEffectCoverage(MechanicAuditSummary audit)
         {
             if (audit?.Mechanics == null || audit.Mechanics.Count == 0) return false;
+            // V13-R1-M23: Require positive coverage for ALL 4 forced-stop tile buffs + floating bypass + FillingStation + OwnBorn!
             return HasSubMatch(audit, "swallow1043", "hasteReceipt") &&
                    HasSubMatch(audit, "crane1045", "tpAndDamage") &&
                    HasSubMatch(audit, "lonely1048", "grant") &&
@@ -219,6 +276,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                    HasSubMatch(audit, "phoenix1053", "halfHpCrossing") &&
                    HasSubMatch(audit, "nonAttackingMonsters", "playerTileEncounter") &&
                    HasSubMatch(audit, "specialStopsHero", "roadblockForcedStop") &&
+                   HasSubMatch(audit, "specialStopsHero", "reinforcedRoadblockForcedStop") &&
+                   HasSubMatch(audit, "specialStopsHero", "gourdDrinkForcedStop") &&
+                   HasSubMatch(audit, "specialStopsHero", "immortalBrewForcedStop") &&
+                   HasSubMatch(audit, "specialStopsHero", "roadblockFloatingBypass") &&
                    HasSubMatch(audit, "specialStopsHero", "fillingStationStop") &&
                    HasSubMatch(audit, "specialStopsHero", "ownBornStop");
         }
@@ -946,6 +1007,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     generatedAtUtc = DateTime.UtcNow.ToString("O"),
                     passed,
+                    allGatesPassed = eval.AllGatesPassed,
+                    requireAllGates = eval.RequireAllGates,
                     elapsedSeconds = Math.Round(elapsedSec, 2),
                     replays = new
                     {
@@ -973,6 +1036,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                         thiefGate = FormatGate(eval.ThiefGate),
                         calibGate = FormatGate(eval.CalibrationGate),
                         mechanicGate = FormatGate(eval.MechanicGate),
+                        directDamageGate = FormatGate(eval.DirectDamageGate),
+                        allGatesPassed = eval.AllGatesPassed,
+                        requireAllGates = eval.RequireAllGates,
                         minDetAcc = t.MinDetAccuracy,
                         minThiefAcc = t.MinThiefAccuracy,
                         maxAbsZ = t.MaxAbsZ,
@@ -1019,6 +1085,22 @@ namespace MonsterPathPredictor.ReplayCertifier
                             subMatches = m.SubMatches,
                             samples = m.Samples.Take(15)
                         })
+                    },
+                    directDamageAudit = new
+                    {
+                        totalMismatches = s.DirectDamageAudit.TotalMismatches,
+                        skills = s.DirectDamageAudit.Skills.Values.Select(m => new
+                        {
+                            key = m.Key,
+                            name = m.Name,
+                            opportunities = m.Opportunities,
+                            observations = m.Observations,
+                            matches = m.Matches,
+                            mismatches = m.Mismatches,
+                            unresolved = m.Unresolved,
+                            subMatches = m.SubMatches,
+                            samples = m.Samples.Take(15)
+                        })
                     }
                 };
                 jsonContent = JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true });
@@ -1035,6 +1117,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 sb.AppendLine($"- **Thief 100%-Deterministic Accuracy**: **{thiefB.DetHits:N0} / {thiefB.DetTotal:N0} = {FormatAccuracy(thiefB.DetHits, thiefB.DetTotal)}** (multi-branch: {thiefB.ProbTotal:N0})");
                 sb.AppendLine($"- **Probabilistic Multi-Branch Calibration**: {aggroProbTotal:N0} forks, {eval.EvaluatedBins} bins, max `|z| = {worstZ:F2}`");
                 sb.AppendLine($"- **Mechanic Audit Gate**: `{FormatGate(eval.MechanicGate)}` (mismatches: {s.MechanicAudit.TotalMismatches:N0})");
+                sb.AppendLine($"- **Direct Damage Audit Gate**: `{FormatGate(eval.DirectDamageGate)}` (mismatches: {s.DirectDamageAudit.TotalMismatches:N0})");
+                sb.AppendLine($"- **Strict All-6-Gates Pass**: `{(eval.AllGatesPassed ? "PASS" : "NOT_ALL_PASSED")}` (requireAllGates={eval.RequireAllGates})");
                 sb.AppendLine();
                 sb.AppendLine("| Bucket | Total | Det Hits / Total | Accuracy | Multi-Branch |");
                 sb.AppendLine("| --- | ---: | ---: | ---: | ---: |");
@@ -1100,6 +1184,33 @@ namespace MonsterPathPredictor.ReplayCertifier
                         }
                     }
                 }
+                if (s.DirectDamageAudit.Skills.Count > 0)
+                {
+                    sb.AppendLine();
+                    sb.AppendLine("| Direct-Damage Skill | Opportunities | Observations | Matches | Mismatches | Unresolved | Effect Breakdown |");
+                    sb.AppendLine("| --- | ---: | ---: | ---: | ---: | ---: | --- |");
+                    foreach (var m in s.DirectDamageAudit.Skills.Values)
+                    {
+                        string subBreakdown = (m.SubMatches != null && m.SubMatches.Count > 0)
+                            ? string.Join(", ", m.SubMatches.OrderBy(k => k.Key, StringComparer.Ordinal).Select(k => $"{k.Key}={k.Value:N0}"))
+                            : "—";
+                        sb.AppendLine($"| {m.Name} | {m.Opportunities:N0} | {m.Observations:N0} | {m.Matches:N0} | {m.Mismatches:N0} | {m.Unresolved:N0} | {subBreakdown} |");
+                    }
+                    var failedDd = s.DirectDamageAudit.Skills.Values.Where(m => m.Mismatches > 0 && m.Samples.Count > 0).ToList();
+                    if (failedDd.Count > 0)
+                    {
+                        sb.AppendLine();
+                        sb.AppendLine("## Direct-Damage Mismatch Samples");
+                        foreach (var m in failedDd)
+                        {
+                            sb.AppendLine($"- **{m.Name}** (`{m.Key}`, {m.Mismatches:N0} mismatches):");
+                            foreach (var sample in m.Samples.Take(15))
+                            {
+                                sb.AppendLine($"  - `{sample}`");
+                            }
+                        }
+                    }
+                }
                 mdContent = sb.ToString();
             }
 
@@ -1124,6 +1235,10 @@ namespace MonsterPathPredictor.ReplayCertifier
             long mechObs = s.MechanicAudit.Mechanics.Values.Sum(m => m.Observations);
             int mechCovered = s.MechanicAudit.Mechanics.Values.Count(m => m.Observations > 0);
             Console.WriteLine($"  [GATE 4] Mechanic Audit      : {mechCovered}/{s.MechanicAudit.Mechanics.Count} mechanics covered, obs={mechObs:N0}, mismatches={s.MechanicAudit.TotalMismatches:N0} => {FormatGate(eval.MechanicGate)}");
+            long ddObs = s.DirectDamageAudit.Skills.Values.Sum(m => m.Observations);
+            int ddCovered = s.DirectDamageAudit.Skills.Values.Count(m => m.Observations > 0);
+            Console.WriteLine($"  [GATE 5] Direct Damage Audit : {ddCovered}/{s.DirectDamageAudit.Skills.Count} skills covered, obs={ddObs:N0}, mismatches={s.DirectDamageAudit.TotalMismatches:N0} => {FormatGate(eval.DirectDamageGate)}");
+            Console.WriteLine($"  [ALL 6 ] Strict All-Gates    : {(eval.AllGatesPassed ? "PASS" : "NOT_ALL_PASSED")} (requireAllGates={eval.RequireAllGates})");
             Console.WriteLine("-------------------------------------------------------------------------");
 
             Console.WriteLine("\n=== PER-MAP BREAKDOWN ===");
@@ -1172,6 +1287,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (mc.Mismatches == 0) continue;
                 Console.WriteLine($"--- Mechanic {mc.Key} ({mc.Name}, mismatches={mc.Mismatches}, showing up to {mc.Samples.Count}) ---");
                 foreach (var ms in mc.Samples.Take(12)) Console.WriteLine("  " + ms);
+            }
+            foreach (var dc in s.DirectDamageAudit.Skills.Values)
+            {
+                if (dc.Mismatches == 0) continue;
+                Console.WriteLine($"--- DirectDamage {dc.Key} ({dc.Name}, mismatches={dc.Mismatches}, showing up to {dc.Samples.Count}) ---");
+                foreach (var ms in dc.Samples.Take(12)) Console.WriteLine("  " + ms);
             }
 
             if (!string.IsNullOrWhiteSpace(jsonOut)) Console.WriteLine($"\nWrote JSON report: {jsonOut}");

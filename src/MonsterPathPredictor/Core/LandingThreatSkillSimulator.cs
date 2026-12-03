@@ -440,6 +440,28 @@ namespace MonsterPathPredictor.Core
             int currentReachableStateCount = 1,
             IReadOnlyList<int> knownBornTiles = null)
         {
+            return EvaluatePreRollBranchesWithPreStepActor(
+                board, orderedMonsters, monsterIdx, state, actor, actorCandidateLandId,
+                trackedTeammates, allHypotheticalPlayers, difficulty, currentReachableStateCount,
+                knownBornTiles, preStepActorMaxHp: -1, preStepActorHasHp: false, preStepActorMayHaveShield: true);
+        }
+
+        internal static List<TurnPreRollBranch> EvaluatePreRollBranchesWithPreStepActor(
+            BoardGraph board,
+            IReadOnlyList<MonsterState> orderedMonsters,
+            int monsterIdx,
+            SkillSimulationState state,
+            TrackedPlayer actor,
+            int actorCandidateLandId,
+            IReadOnlyList<TrackedPlayer> trackedTeammates,
+            IReadOnlyList<TrackedPlayer> allHypotheticalPlayers,
+            int difficulty,
+            int currentReachableStateCount,
+            IReadOnlyList<int> knownBornTiles,
+            int preStepActorMaxHp,
+            bool preStepActorHasHp,
+            bool preStepActorMayHaveShield)
+        {
             var branches = new List<TurnPreRollBranch>(2);
             bool certSwallow = state.HasSwallowAddedFor(monsterIdx);
             bool uncSwallow = !certSwallow && state.HasUncertainSwallowFor(monsterIdx);
@@ -453,12 +475,14 @@ namespace MonsterPathPredictor.Core
                     branches, board, orderedMonsters, monsterIdx, retiredState, actor, actorCandidateLandId,
                     trackedTeammates, allHypotheticalPlayers, difficulty, currentReachableStateCount,
                     gainedSwallow: false, forceUnresolved: true, allowPrimary: true, inheritedSwallowCause: "前序增益状态待确认",
-                    knownBornTiles: knownBornTiles);
+                    knownBornTiles: knownBornTiles, preStepActorMaxHp: preStepActorMaxHp,
+                    preStepActorHasHp: preStepActorHasHp, preStepActorMayHaveShield: preStepActorMayHaveShield);
                 EvaluatePreRollForSwallowFlag(
                     branches, board, orderedMonsters, monsterIdx, retiredState, actor, actorCandidateLandId,
                     trackedTeammates, allHypotheticalPlayers, difficulty, currentReachableStateCount,
                     gainedSwallow: true, forceUnresolved: true, allowPrimary: false, inheritedSwallowCause: "迎宾燕加速触发",
-                    knownBornTiles: knownBornTiles);
+                    knownBornTiles: knownBornTiles, preStepActorMaxHp: preStepActorMaxHp,
+                    preStepActorHasHp: preStepActorHasHp, preStepActorMayHaveShield: preStepActorMayHaveShield);
                 return branches;
             }
 
@@ -466,7 +490,8 @@ namespace MonsterPathPredictor.Core
                 branches, board, orderedMonsters, monsterIdx, retiredState, actor, actorCandidateLandId,
                 trackedTeammates, allHypotheticalPlayers, difficulty, currentReachableStateCount,
                 gainedSwallow: certSwallow, forceUnresolved: false, allowPrimary: true, inheritedSwallowCause: null,
-                knownBornTiles: knownBornTiles);
+                knownBornTiles: knownBornTiles, preStepActorMaxHp: preStepActorMaxHp,
+                preStepActorHasHp: preStepActorHasHp, preStepActorMayHaveShield: preStepActorMayHaveShield);
             return branches;
         }
 
@@ -486,7 +511,10 @@ namespace MonsterPathPredictor.Core
             bool forceUnresolved,
             bool allowPrimary,
             string inheritedSwallowCause,
-            IReadOnlyList<int> knownBornTiles)
+            IReadOnlyList<int> knownBornTiles,
+            int preStepActorMaxHp,
+            bool preStepActorHasHp,
+            bool preStepActorMayHaveShield)
         {
             var m = orderedMonsters[monsterIdx];
             string displayName = !string.IsNullOrEmpty(m.DisplayName)
@@ -609,10 +637,68 @@ namespace MonsterPathPredictor.Core
                 }
 
                 int maxActorDmgPerStrike = MonsterDiceModel.GetMaxFeasibleCraneDamagePerStrike(actor);
+                // V13-R1-H1: Use exact cumulative pre-step actor HP & shield bounds from LandingDirectDamageSimulator
+                // (already reflecting landing brew heal AND all earlier direct-damage skills such as Loudmouth!).
+                bool hasEffectiveActorHp = preStepActorHasHp || (actor != null && actor.HasHp);
+                int actorEffHp = preStepActorHasHp
+                    ? preStepActorMaxHp
+                    : (actor != null && actor.HasHp ? actor.Hp : 0);
+                bool actorMayHaveShield = preStepActorHasHp
+                    ? preStepActorMayHaveShield
+                    : (actor == null || actor.HasSkillDamageInvuln || !actor.HasCompleteBuffInventory);
+                int ComputeGuaranteedMinCraneDmg(int postTeleportDist)
+                {
+                    if (actor == null || !hasEffectiveActorHp || !actor.HasCompleteBuffInventory || actorMayHaveShield)
+                        return 0;
+                    bool hasUncondMinus = actor.HasSkillDamageMinusOne &&
+                                          !actor.HasWhetstoneBuff &&
+                                          !actor.HasWhetstoneActiveBuff &&
+                                          !actor.HasNancyFirewallBuff;
+                    int baseExtra = actor.SkillDamageExtraFlatReduction > 0 ? actor.SkillDamageExtraFlatReduction : 0;
+                    int extraMax = baseExtra + (actor.HasPartner306ReduceBuff ? 1 : 0);
+                    int vulnStacks = actor.SkillDamageVulnStacks > 0 ? actor.SkillDamageVulnStacks : (actor.HasSkillDamageVuln ? 1 : 0);
+                    MonsterDiceModel.GetFeasibleSkillDamageBounds(
+                        MonsterDiceModel.CraneTeleportDamage,
+                        hasCompleteBuffInventory: true,
+                        hasActiveShield1071101: false,
+                        hasMapMinusTwo8000001: actor.HasMapDamageMinusTwo,
+                        hasUnconditionalMinusOne: hasUncondMinus,
+                        hasWhetstone50082: actor.HasWhetstoneBuff,
+                        hasWhetstoneActive5008202: actor.HasWhetstoneActiveBuff,
+                        preHpMin: actorEffHp,
+                        preHpMax: actorEffHp,
+                        maxHp: actor.MaxHp,
+                        hasNancyFirewall1201202: actor.HasNancyFirewallBuff,
+                        hasNancyPassive1201301: actor.HasNancyPvePassiveBuff,
+                        distanceSteps: postTeleportDist,
+                        hasVulnPlusOne2000801: actor.HasSkillDamageVuln,
+                        hasTrueCulpritPlusTwo10671302: actor.HasTrueCulpritMark,
+                        allowUnobservedTrueCulprit: false,
+                        allowUnobservedMapMinusTwo: false,
+                        extraFlatReductionMin: baseExtra,
+                        extraFlatReductionMax: extraMax,
+                        vulnPlusOneStacks: vulnStacks,
+                        out int minDmg,
+                        out _);
+                    return minDmg;
+                }
                 const bool actorLethalCertain = false;
+
+                // V13-R1-H1: When preStepActorHasHp is supplied, actorEffHp is ALREADY remaining HP immediately
+                // before THIS Crane acts (post-brew-heal, post-Loudmouth, post-earlier-Cranes), so THIS Crane deals
+                // 1 strike — NEVER multiply again by cumulative postActorStrikesCertain (which double-counts Crane #1)!
+                int priorMinCraneDmg = ComputeGuaranteedMinCraneDmg(-1);
+                int branchPreActorHp = actorEffHp;
+                if (preStepActorHasHp && actor != null && actor.HasHp && !actor.HasSkillDamageInvuln &&
+                    state.ActorCraneStrikes > 0 && priorMinCraneDmg > 0)
+                {
+                    int stateTightHp = Math.Max(0, actor.Hp - state.ActorCraneStrikes * priorMinCraneDmg);
+                    if (stateTightHp < branchPreActorHp) branchPreActorHp = stateTightHp;
+                }
 
                 if (craneUnplaced)
                 {
+                    int unplacedMinActorDmg = priorMinCraneDmg;
                     // R5-H1 + R5-M1: Enumerate the distinct victim subsets realizable from a single valid board tile
                     // so an unplaced Crane NEVER forces disjoint players to move together when a single-victim tile exists!
                     var victimMasks = CollectUnplacedCraneVictimMasks(
@@ -625,8 +711,8 @@ namespace MonsterPathPredictor.Core
                         if ((victimMasks[vi] & 1u) != 0u)
                         {
                             anyMaskHitsActor = true;
-                            int nextHits = state.ActorCraneStrikes + 1;
-                            if (maxActorDmgPerStrike > 0 && (actor == null || !actor.HasHp || actor.Hp <= (long)nextHits * maxActorDmgPerStrike))
+                            long strikeMult = preStepActorHasHp ? 1L : (long)(state.ActorCraneStrikes + 1);
+                            if (maxActorDmgPerStrike > 0 && (actor == null || !actor.HasHp || branchPreActorHp <= strikeMult * maxActorDmgPerStrike))
                                 anyMaskLethal = true;
                         }
                     }
@@ -661,8 +747,16 @@ namespace MonsterPathPredictor.Core
                             out bool maskActorHit, out bool maskActorBornMissing,
                             out ushort maskActorStrikes, out ulong maskTmStrikes,
                             out uint maskKoTeammates, out bool maskAnyBornMissing, out bool maskPosChange);
+                        long maskStrikeMult = preStepActorHasHp ? 1L : (long)maskActorStrikes;
                         bool maskLethal = maskActorHit && maxActorDmgPerStrike > 0 &&
-                            (actor == null || !actor.HasHp || actor.Hp <= (long)maskActorStrikes * maxActorDmgPerStrike);
+                            (actor == null || !actor.HasHp || branchPreActorHp <= maskStrikeMult * maxActorDmgPerStrike);
+                        bool maskActorGuaranteedDead = maskActorHit && unplacedMinActorDmg > 0 &&
+                            actor != null && actor.HasHp && branchPreActorHp <= maskStrikeMult * unplacedMinActorDmg;
+                        // V13-R1-H1: A Crane placement mask that GUARANTEED-KILLS the actor cannot survive to face
+                        // subsequent movement combat — skip emitting detached blocker-KO movement branches when a surviving
+                        // branch already exists (or suppress blocker KO subsets if this is the only branch)!
+                        if (maskActorGuaranteedDead && (emittedPrimary || vi + 1 < victimMasks.Count))
+                            continue;
                         var maskPost = new SkillSimulationState(
                             state.AliveTeammatesMask, maskTpBits, state.SwallowCertainFuture, state.SwallowUncertainFuture,
                             maskActorStrikes, maskTmStrikes, maskUnknownTmBits,
@@ -675,11 +769,11 @@ namespace MonsterPathPredictor.Core
                             ? "铜盏仙鹤位置待确认"
                             : (inheritedSwallowCause ?? "铜盏仙鹤位置待确认");
                         AddCranePostCastBranches(
-                            branches, maskPost, maskKoTeammates, trackedTeammates,
+                            branches, maskPost, maskActorGuaranteedDead ? 0u : maskKoTeammates, trackedTeammates,
                             dist, maskActorLandAfter,
                             actorStruck: singleGuaranteedMask && maskActorHit,
                             actorTeleportUncertain: !singleGuaranteedMask && maskActorHit,
-                            lethalRisk: maskLethal, lethalCertain: false,
+                            lethalRisk: maskLethal, lethalCertain: singleGuaranteedMask && maskActorGuaranteedDead,
                             hasUnresolvedPreRoll: !singleGuaranteedMask || forceUnresolved || maskActorBornMissing || maskAnyBornMissing,
                             isPrimaryCast: isMaskPrimary, maskProv, maskActorHit ? displayName : string.Empty,
                             branchCauseLabel: maskCause);
@@ -695,10 +789,20 @@ namespace MonsterPathPredictor.Core
                     out ushort postActorUnplacedStrikes, out int[] postUnknownBornCraneTiles, out ulong postTmStrikes,
                     out uint koCandidateTeammateBits, out bool anyBornMissing, out bool anyEffectivePositionChange);
 
-                long actorMaxCumDmg = (long)postActorStrikesMaxRisk * maxActorDmgPerStrike;
+                int placedPostDist = (actor != null && actor.BornLandId >= 0 && board.Contains(actor.BornLandId))
+                    ? DirectedDistance(board, m.CurrentLandId, actor.BornLandId)
+                    : -1;
+                if (placedPostDist == int.MaxValue) placedPostDist = -1;
+                int placedMinActorDmg = ComputeGuaranteedMinCraneDmg(placedPostDist);
+                long placedGuarMult = preStepActorHasHp ? 1L : (long)postActorStrikesCertain;
+                long placedRiskMult = preStepActorHasHp ? 1L : (long)postActorStrikesMaxRisk;
+                bool castGuaranteedKillsActor = actorStruckCertain && placedMinActorDmg > 0 &&
+                    actor != null && actor.HasHp && branchPreActorHp <= placedGuarMult * placedMinActorDmg;
+
+                long actorMaxCumDmg = placedRiskMult * maxActorDmgPerStrike;
                 bool actorAnyStrikePossible = actorStruckCertain || actorStruckUncertain;
                 bool actorLethalRisk = actorAnyStrikePossible && maxActorDmgPerStrike > 0 &&
-                    (actor == null || !actor.HasHp || actor.Hp <= actorMaxCumDmg);
+                    (actor == null || !actor.HasHp || branchPreActorHp <= actorMaxCumDmg);
                 bool craneChangedPositionOrInterception =
                     anyEffectivePositionChange ||
                     postUnknownTmBits != state.UnknownTeleportTeammatesBits ||
@@ -718,11 +822,11 @@ namespace MonsterPathPredictor.Core
                     int actorLandAfter = ResolvePlayerEffectiveLand(board, actor, actorCandidateLandId, postCast.IsActorTeleported);
                     string prov = BuildProvenance(gainedSwallow, 0, false, postCast.IsActorTeleported || postCast.IsActorTeleportDestinationUnknown);
                     AddCranePostCastBranches(
-                        branches, postCast, koCandidateTeammateBits, trackedTeammates,
+                        branches, postCast, castGuaranteedKillsActor ? 0u : koCandidateTeammateBits, trackedTeammates,
                         dist, actorLandAfter,
                         actorStruck: actorStruckCertain,
                         actorTeleportUncertain: actorStruckUncertain,
-                        lethalRisk: actorLethalRisk, lethalCertain: actorLethalCertain,
+                        lethalRisk: actorLethalRisk, lethalCertain: castGuaranteedKillsActor || actorLethalCertain,
                         hasUnresolvedPreRoll: forceUnresolved || actorBornMissing || anyBornMissing || actorStruckUncertain,
                         isPrimaryCast: allowPrimary, prov, actorAnyStrikePossible ? displayName : string.Empty,
                         branchCauseLabel: craneCause);
@@ -744,6 +848,11 @@ namespace MonsterPathPredictor.Core
                         actorTeleportLethalCertain: false,
                         // R5-L1: Primary baseline of an uncertain Crane is ALREADY no-cast; preserve inherited cause!
                         branchCauseLabel: inheritedSwallowCause));
+
+                    // V13-R1-H1: If casting Crane GUARANTEES actor death (e.g. 2-HP actor in range <= 3), the cast branch
+                    // CANNOT survive to face subsequent movement combat — do NOT emit post-cast blocker-KO movement branches!
+                    if (castGuaranteedKillsActor)
+                        return;
 
                     var postCast = new SkillSimulationState(
                         state.AliveTeammatesMask, postTpBits, state.SwallowCertainFuture, state.SwallowUncertainFuture,
@@ -1549,10 +1658,25 @@ namespace MonsterPathPredictor.Core
         {
             if (m != null)
             {
-                if (m.HeroId == MonsterDiceModel.HeroIdSwallow_1043) return "迎宾燕";
-                if (m.HeroId == MonsterDiceModel.HeroIdCrane_1045) return "铜盏仙鹤";
-                if (m.HeroId == MonsterDiceModel.HeroIdLonelyBoss_1048) return "姬梦枫（鸳鸯意识）";
-                if (m.HeroId == MonsterDiceModel.HeroIdPhoenix_1053) return "失控凤凰";
+                switch (m.HeroId)
+                {
+                    case MonsterDiceModel.HeroIdPirateBoss_1004: return "海盗王嘎呜";
+                    case MonsterDiceModel.HeroIdHalberd_1010: return "长戟灵体";
+                    case MonsterDiceModel.HeroIdFirecracker_1016: return "爆竹呱呱";
+                    case MonsterDiceModel.HeroIdJellyMage_1022: return "果冻巫师";
+                    case MonsterDiceModel.HeroIdDreamAzusa_1026: return "天川真梦梓";
+                    case MonsterDiceModel.HeroIdLoudmouth_1031: return "大嗓门";
+                    case MonsterDiceModel.HeroIdOmen_1038: return "人工生命体—噩兆";
+                    case MonsterDiceModel.HeroIdChaos_1039: return "人工生命体—混乱";
+                    case MonsterDiceModel.HeroIdPinata_1040: return "糖果皮纳塔";
+                    case MonsterDiceModel.HeroIdSwallow_1043: return "迎宾燕";
+                    case MonsterDiceModel.HeroIdCrane_1045: return "铜盏仙鹤";
+                    case MonsterDiceModel.HeroIdLonelyBoss_1048: return "姬梦枫（鸳鸯意识）";
+                    case MonsterDiceModel.HeroIdPhoenix_1053: return "失控凤凰";
+                    case MonsterDiceModel.HeroIdGawuKid_1071: return "孩子王嘎呜";
+                    case MonsterDiceModel.HeroIdToyDino_1072: return "玩具恐龙";
+                    case MonsterDiceModel.HeroIdCollectorBear_1073: return "采集小熊";
+                }
                 if (m.NameOrdinal > 0) return "未知怪物 " + m.NameOrdinal;
             }
             return "未知怪物";

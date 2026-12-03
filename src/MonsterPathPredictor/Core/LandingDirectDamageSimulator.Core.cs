@@ -1,0 +1,494 @@
+using System;
+using System.Collections.Generic;
+
+namespace MonsterPathPredictor.Core
+{
+    internal static partial class LandingDirectDamageSimulator
+    {
+        public static DirectDamageSimulationContext CreateContext(
+            BoardGraph board,
+            TrackedPlayer actor,
+            int actorCandidateLandId,
+            LandingCandidateKind candidateKind,
+            IReadOnlyList<TrackedPlayer> trackedTeammates,
+            int difficulty,
+            int mapId,
+            IReadOnlyList<int> knownBornTiles)
+        {
+            int tmCount = trackedTeammates != null ? trackedTeammates.Count : 0;
+            var meta = new TrackedPlayer[1 + tmCount];
+            meta[0] = actor;
+            for (int i = 0; i < tmCount; i++) meta[1 + i] = trackedTeammates[i];
+
+            var ctx = new DirectDamageSimulationContext
+            {
+                Board = board,
+                PlayerMeta = meta,
+                Difficulty = difficulty,
+                MapId = mapId,
+                KnownBornTiles = knownBornTiles
+            };
+
+            var initPlayers = new DirectDamagePlayerSim[meta.Length];
+            int brewHeal = (!actor.IgnoresRoadblocks) ? LandingCandidateSpec.GetBrewHealAmount(candidateKind) : 0;
+            ctx.ActorBrewHealApplied = brewHeal;
+
+            for (int i = 0; i < meta.Length; i++)
+            {
+                var p = meta[i];
+                int effLand = i == 0 ? actorCandidateLandId : p.LandId;
+                int hpMin = p.HasHp ? Math.Max(0, p.Hp) : 1;
+                int hpMax = p.HasHp ? Math.Max(0, p.Hp) : int.MaxValue;
+                // V13-R1-M2: Never substitute unknown MaxHp (<=0) with current Hp, or Whetstone <=50% becomes falsely inactive!
+                int maxCap = p.MaxHp > 0 ? p.MaxHp : 0;
+                bool posUnknown = effLand < 0 || (board != null && !board.Contains(effLand));
+                if (i == 0 && brewHeal > 0 && p.HasHp)
+                {
+                    if (p.MaxHp > 0)
+                    {
+                        int healed = Math.Min(p.MaxHp, p.Hp + brewHeal);
+                        hpMin = healed;
+                        hpMax = healed;
+                    }
+                    else
+                    {
+                        // MaxHp unknown: brew heal can increase HP by 0..brewHeal (Codex #8)
+                        hpMin = p.Hp;
+                        hpMax = p.Hp + brewHeal;
+                    }
+                }
+                initPlayers[i] = new DirectDamagePlayerSim
+                {
+                    MinHp = hpMin,
+                    MaxHp = hpMax,
+                    MaxHpCap = maxCap,
+                    HasHp = p.HasHp,
+                    EffectiveLandId = effLand,
+                    // V13-R1-H7: Unplaced current tile is distinct from an unknown post-Crane Born tile!
+                    BornUnknown = false,
+                    UnknownCurrentTile = posUnknown,
+                    ShieldActive = p.HasSkillDamageInvuln,
+                    ShieldConsumed = false,
+                    ShieldPossibleUnobserved = !p.HasCompleteBuffInventory && !p.HasSkillDamageInvuln,
+                    HasGawuAttention = p.HasGawuAttentionMark,
+                    GawuAttentionUncertain = !p.HasCompleteBuffInventory && !p.HasGawuAttentionMark,
+                    HandMin = p.HasHandCardCount ? Math.Max(0, p.HandCardCount) : 0,
+                    HandMax = p.HasHandCardCount ? Math.Max(0, p.HandCardCount) : int.MaxValue,
+                    PossibleDead = p.HasHp && hpMin <= 0
+                };
+            }
+
+            ctx.InitialActorMinHp = actor.HasHp ? initPlayers[0].MinHp : 0;
+            ctx.Frontier.Add(new DirectDamageHistory
+            {
+                Players = initPlayers,
+                ActorCumMinDmg = 0,
+                ActorCumMaxDmg = 0,
+                ProbabilityWeight = 1.0,
+                HasUncertainty = false,
+                ActorAnyHit = false
+            });
+            return ctx;
+        }
+
+        /// <summary>
+        /// Widens teammate HP bounds after an earlier monster's movement combat could strike them (Codex #3),
+        /// preserving exact single-winner HP comparisons for all subsequent highest-HP direct-damage skills.
+        /// </summary>
+        public static void ApplyExternalCombatUncertainty(
+            DirectDamageSimulationContext ctx,
+            ulong possibleCombatVictimTeammateMask)
+        {
+            if (ctx == null || possibleCombatVictimTeammateMask == 0UL) return;
+            for (int hi = 0; hi < ctx.Frontier.Count; hi++)
+            {
+                var h = ctx.Frontier[hi];
+                for (int ti = 0; ti + 1 < h.Players.Length && ti < 63; ti++)
+                {
+                    if ((possibleCombatVictimTeammateMask & (1UL << ti)) == 0UL) continue;
+                    ref var ps = ref h.Players[1 + ti];
+                    if (ps.CanBeAlive)
+                    {
+                        // Movement combat can deal arbitrary damage (including KO -> MinHp=0) while leaving MaxHp unchanged.
+                        // V13-R1-H5: Mark PossibleDead even when HasHp==false so IsGuaranteedAlive never falsely returns true!
+                        ps.MinHp = 0;
+                        ps.PossibleDead = true;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Applies ONE skill direct-damage hit to player <paramref name="playerIdx"/> in <paramref name="ps"/>,
+        /// handling 1071101 single-hit shield consumption, dynamic 5008201 &lt;50% crossing, 8000001 -2,
+        /// Nancy 1201301 dist &gt; 2, 2000801 +1, 10671302 +2, and clamping (Codex #5).
+        /// </summary>
+        internal static void ResolvePartner306ReduceBounds(
+            DirectDamageSimulationContext ctx,
+            DirectDamageHistory h,
+            int playerIdx,
+            out int minReduce,
+            out int maxReduce,
+            MonsterState hitConditionCaster = null,
+            IReadOnlyCollection<int> hitConditionAllowedTiles = null)
+        {
+            minReduce = 0;
+            maxReduce = 0;
+            if (ctx == null || h == null || ctx.Board == null || playerIdx < 0 || playerIdx >= ctx.PlayerMeta.Length)
+                return;
+            var meta = ctx.PlayerMeta[playerIdx];
+            if (!meta.HasPartner306ReduceBuff) return;
+            var ps = h.Players[playerIdx];
+            bool filterSelfByCaster = hitConditionCaster != null &&
+                hitConditionCaster.CurrentLandId >= 0 &&
+                ctx.Board.Contains(hitConditionCaster.CurrentLandId) &&
+                hitConditionCaster.HeroId != MonsterDiceModel.HeroIdPirateBoss_1004 &&
+                hitConditionCaster.HeroId != MonsterDiceModel.HeroIdOmen_1038 &&
+                hitConditionCaster.HeroId != MonsterDiceModel.HeroIdChaos_1039 &&
+                hitConditionCaster.HeroId != MonsterDiceModel.HeroIdPinata_1040;
+            HashSet<int> allowedSelfSet = null;
+            if (hitConditionAllowedTiles != null && hitConditionAllowedTiles.Count > 0)
+            {
+                allowedSelfSet = hitConditionAllowedTiles as HashSet<int> ?? new HashSet<int>(hitConditionAllowedTiles);
+            }
+            IReadOnlyList<int> CollectFeasibleTiles(DirectDamagePlayerSim pSim, bool applyCasterRange, bool applyAllowedSet)
+            {
+                if (!pSim.HasPositionUnknown && pSim.EffectiveLandId >= 0 && ctx.Board.Contains(pSim.EffectiveLandId))
+                    return new[] { pSim.EffectiveLandId };
+                IReadOnlyList<int> raw;
+                if (pSim.BornUnknown && !pSim.UnknownCurrentTile && ctx.KnownBornTiles != null && ctx.KnownBornTiles.Count > 0)
+                {
+                    raw = ctx.KnownBornTiles;
+                }
+                else
+                {
+                    var all = new List<int>();
+                    foreach (var n in ctx.Board.ActiveNodes()) all.Add(n.Id);
+                    raw = all;
+                }
+                if (!applyCasterRange && !applyAllowedSet) return raw;
+                // V13-R1-H2: On the HIT branch of a ranged skill or Piñata route, a hidden victim MUST occupy
+                // a tile inside the caster's range / on the Piñata route — exclude off-range / off-route tiles!
+                var filtered = new List<int>(raw.Count);
+                for (int ri = 0; ri < raw.Count; ri++)
+                {
+                    int tid = raw[ri];
+                    if (applyAllowedSet && !allowedSelfSet.Contains(tid)) continue;
+                    if (applyCasterRange)
+                    {
+                        int d = LandingThreatSkillSimulator.DirectedDistance(ctx.Board, hitConditionCaster.CurrentLandId, tid);
+                        if (!MatchesHeroRange(hitConditionCaster.HeroId, d)) continue;
+                    }
+                    filtered.Add(tid);
+                }
+                return filtered.Count > 0 ? filtered : raw;
+            }
+            IReadOnlyList<int> selfTiles = null;
+            for (int ti = 0; ti < ctx.PlayerMeta.Length; ti++)
+            {
+                if (ti == playerIdx) continue;
+                if (ctx.PlayerMeta[ti].HeroId != MonsterDiceModel.HeroIdPartner306) continue;
+                var partner = h.Players[ti];
+                if (!partner.CanBeAlive) continue;
+                bool selfPosKnown = !ps.HasPositionUnknown && ps.EffectiveLandId >= 0 && ctx.Board.Contains(ps.EffectiveLandId);
+                bool partnerPosKnown = !partner.HasPositionUnknown && partner.EffectiveLandId >= 0 && ctx.Board.Contains(partner.EffectiveLandId);
+                if (selfPosKnown && partnerPosKnown)
+                {
+                    int d1 = LandingThreatSkillSimulator.DirectedDistance(ctx.Board, ps.EffectiveLandId, partner.EffectiveLandId);
+                    int d2 = LandingThreatSkillSimulator.DirectedDistance(ctx.Board, partner.EffectiveLandId, ps.EffectiveLandId);
+                    int minD = Math.Min(d1, d2);
+                    if (minD >= 0 && minD <= MonsterDiceModel.Partner306ReduceMaxRange)
+                    {
+                        maxReduce = 1;
+                        if (partner.IsGuaranteedAlive)
+                        {
+                            minReduce = 1;
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                // V13-R1-H2: Evaluate Partner 306 range <= 4 across exact feasible tiles (never assume out-of-range
+                // when every feasible tile on the board lies within reduction range, e.g. 4-tile cycles or Loudmouth/Piñata hit!).
+                if (selfTiles == null) selfTiles = CollectFeasibleTiles(ps, filterSelfByCaster, allowedSelfSet != null);
+                var partnerTiles = CollectFeasibleTiles(partner, false, false);
+                if (selfTiles.Count == 0 || partnerTiles.Count == 0)
+                {
+                    maxReduce = 1;
+                    continue;
+                }
+                bool anyIn = false, allIn = true;
+                for (int si = 0; si < selfTiles.Count; si++)
+                {
+                    int sTile = selfTiles[si];
+                    for (int pi = 0; pi < partnerTiles.Count; pi++)
+                    {
+                        int pTile = partnerTiles[pi];
+                        int d1 = LandingThreatSkillSimulator.DirectedDistance(ctx.Board, sTile, pTile);
+                        int d2 = LandingThreatSkillSimulator.DirectedDistance(ctx.Board, pTile, sTile);
+                        int minD = Math.Min(d1, d2);
+                        if (minD >= 0 && minD <= MonsterDiceModel.Partner306ReduceMaxRange) anyIn = true;
+                        else allIn = false;
+                        if (anyIn && !allIn) break;
+                    }
+                    if (anyIn && !allIn) break;
+                }
+                if (anyIn) maxReduce = 1;
+                if (anyIn && allIn && partner.IsGuaranteedAlive)
+                {
+                    minReduce = 1;
+                    return;
+                }
+            }
+        }
+
+        internal static void ApplySingleHitToPlayer(
+            TrackedPlayer meta,
+            ref DirectDamagePlayerSim ps,
+            int baseDamage,
+            int distanceSteps,
+            int mapId,
+            out int minDmg,
+            out int maxDmg,
+            int extraPartnerReduceMin = 0,
+            int extraPartnerReduceMax = 0)
+        {
+            ApplySingleHitToPlayerBounds(
+                meta, ref ps, baseDamage, baseDamage, distanceSteps, mapId,
+                out minDmg, out maxDmg, extraPartnerReduceMin, extraPartnerReduceMax);
+        }
+
+        internal static void ApplySingleHitToPlayerBounds(
+            TrackedPlayer meta,
+            ref DirectDamagePlayerSim ps,
+            int baseDamageMin,
+            int baseDamageMax,
+            int distanceSteps,
+            int mapId,
+            out int minDmg,
+            out int maxDmg,
+            int extraPartnerReduceMin = 0,
+            int extraPartnerReduceMax = 0,
+            bool unboundedUpper = false)
+        {
+            if (baseDamageMax <= 0 && !unboundedUpper)
+            {
+                minDmg = 0;
+                maxDmg = 0;
+                return;
+            }
+            int effBaseMin = baseDamageMin > 0 ? baseDamageMin : 0;
+            int effBaseMax = baseDamageMax >= effBaseMin ? baseDamageMax : effBaseMin;
+
+            if (ps.ShieldActive)
+            {
+                // 1071101 (阿兰娜圣盾): blocks this hit completely (0 dmg) and is consumed for subsequent hits!
+                ps.ShieldActive = false;
+                ps.ShieldConsumed = true;
+                minDmg = 0;
+                maxDmg = 0;
+                return;
+            }
+
+            bool allowUnobsTc = !meta.HasCompleteBuffInventory && (mapId <= 0 || mapId == 82016);
+            bool allowUnobsMapShield = !meta.HasCompleteBuffInventory && (mapId <= 0 || mapId == 82017);
+            bool hasUncondMinus = meta.HasSkillDamageMinusOne &&
+                                  !meta.HasWhetstoneBuff &&
+                                  !meta.HasWhetstoneActiveBuff &&
+                                  !meta.HasNancyFirewallBuff;
+            int baseExtraFlat = meta.SkillDamageExtraFlatReduction > 0 ? meta.SkillDamageExtraFlatReduction : 0;
+            int totalExtraFlatRedMin = baseExtraFlat + (extraPartnerReduceMin > 0 ? extraPartnerReduceMin : 0);
+            int totalExtraFlatRedMax = baseExtraFlat + Math.Max(extraPartnerReduceMin > 0 ? extraPartnerReduceMin : 0, extraPartnerReduceMax > 0 ? extraPartnerReduceMax : 0);
+            int vulnStacks = meta.SkillDamageVulnStacks > 0 ? meta.SkillDamageVulnStacks : (meta.HasSkillDamageVuln ? 1 : 0);
+
+            MonsterDiceModel.GetFeasibleSkillDamageBounds(
+                effBaseMin,
+                hasCompleteBuffInventory: meta.HasCompleteBuffInventory,
+                hasActiveShield1071101: false,
+                hasMapMinusTwo8000001: meta.HasMapDamageMinusTwo,
+                hasUnconditionalMinusOne: hasUncondMinus,
+                hasWhetstone50082: meta.HasWhetstoneBuff,
+                hasWhetstoneActive5008202: meta.HasWhetstoneActiveBuff,
+                preHpMin: ps.HasHp ? ps.MinHp : 0,
+                preHpMax: ps.HasHp ? ps.MaxHp : 0,
+                maxHp: ps.MaxHpCap,
+                hasNancyFirewall1201202: meta.HasNancyFirewallBuff,
+                hasNancyPassive1201301: meta.HasNancyPvePassiveBuff,
+                distanceSteps: distanceSteps,
+                hasVulnPlusOne2000801: meta.HasSkillDamageVuln,
+                hasTrueCulpritPlusTwo10671302: meta.HasTrueCulpritMark,
+                allowUnobservedTrueCulprit: allowUnobsTc,
+                allowUnobservedMapMinusTwo: allowUnobsMapShield,
+                extraFlatReductionMin: totalExtraFlatRedMin,
+                extraFlatReductionMax: totalExtraFlatRedMax,
+                vulnPlusOneStacks: vulnStacks,
+                out minDmg,
+                out maxDmg);
+
+            if (effBaseMax != effBaseMin)
+            {
+                MonsterDiceModel.GetFeasibleSkillDamageBounds(
+                    effBaseMax,
+                    hasCompleteBuffInventory: meta.HasCompleteBuffInventory,
+                    hasActiveShield1071101: false,
+                    hasMapMinusTwo8000001: meta.HasMapDamageMinusTwo,
+                    hasUnconditionalMinusOne: hasUncondMinus,
+                    hasWhetstone50082: meta.HasWhetstoneBuff,
+                    hasWhetstoneActive5008202: meta.HasWhetstoneActiveBuff,
+                    preHpMin: ps.HasHp ? ps.MinHp : 0,
+                    preHpMax: ps.HasHp ? ps.MaxHp : 0,
+                    maxHp: ps.MaxHpCap,
+                    hasNancyFirewall1201202: meta.HasNancyFirewallBuff,
+                    hasNancyPassive1201301: meta.HasNancyPvePassiveBuff,
+                    distanceSteps: distanceSteps,
+                    hasVulnPlusOne2000801: meta.HasSkillDamageVuln,
+                    hasTrueCulpritPlusTwo10671302: meta.HasTrueCulpritMark,
+                    allowUnobservedTrueCulprit: allowUnobsTc,
+                    allowUnobservedMapMinusTwo: allowUnobsMapShield,
+                    extraFlatReductionMin: totalExtraFlatRedMin,
+                    extraFlatReductionMax: totalExtraFlatRedMax,
+                    vulnPlusOneStacks: vulnStacks,
+                    out _,
+                    out maxDmg);
+            }
+
+            if (ps.ShieldConsumed && !meta.HasCompleteBuffInventory)
+            {
+                // V13-R1-M8: An incomplete buff inventory can legally carry arbitrary stacks of 5006001 (-2 per stack)
+                // alongside 5007002 (-1), Nancy (-1), Whetstone (-1), and Partner 306 (-1), so no positive damage
+                // floor can be guaranteed even after a single-hit 1071101 shield has been spent!
+                minDmg = 0;
+            }
+            else if (ps.ShieldPossibleUnobserved)
+            {
+                // V13-R1-M6: Folded complete-inventory histories can also carry an uncertain shield — preserve 0-dmg outcome!
+                minDmg = 0;
+                ps.ShieldPossibleUnobserved = false;
+                ps.ShieldConsumed = true;
+            }
+
+            if (ps.HasHp)
+            {
+                int nextMin = unboundedUpper ? 0 : (ps.MinHp - maxDmg);
+                int nextMax = ps.MaxHp - minDmg;
+                ps.MinHp = nextMin > 0 ? nextMin : 0;
+                ps.MaxHp = nextMax > 0 ? nextMax : 0;
+                if (ps.MinHp <= 0)
+                {
+                    ps.PossibleDead = true;
+                    if (maxDmg > 0 || unboundedUpper) ps.DirectDamagePossibleDead = true;
+                }
+            }
+            else if (maxDmg > 0 || unboundedUpper)
+            {
+                // V13-R1-H5: Direct damage on an unknown-HP living player can KO them (e.g. Partner 306)!
+                ps.PossibleDead = true;
+                ps.DirectDamagePossibleDead = true;
+            }
+        }
+
+        internal static void CompressFrontier(DirectDamageSimulationContext ctx, List<DirectDamageHistory> next)
+        {
+            ctx.Frontier.Clear();
+            if (next == null || next.Count == 0) return;
+
+            // 1. Exact state deduplication (merge identical player states + cumulative damage by summing prob weight).
+            var dedup = new List<DirectDamageHistory>(Math.Min(next.Count, DirectDamageSimulationContext.MaxFrontierHistories));
+            for (int i = 0; i < next.Count; i++)
+            {
+                var cand = next[i];
+                if (cand.ProbabilityWeight <= 0.0) continue;
+                bool merged = false;
+                for (int j = 0; j < dedup.Count; j++)
+                {
+                    if (AreHistoriesEqual(dedup[j], cand))
+                    {
+                        dedup[j].ProbabilityWeight += cand.ProbabilityWeight;
+                        dedup[j].HasUncertainty |= cand.HasUncertainty;
+                        dedup[j].ActorAnyHit |= cand.ActorAnyHit;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) dedup.Add(cand);
+            }
+
+            if (dedup.Count <= DirectDamageSimulationContext.MaxFrontierHistories)
+            {
+                ctx.Frontier.AddRange(dedup);
+                return;
+            }
+
+            // 2. Conservative bound-widening overflow fold (Codex #2): never fabricate certainty!
+            ctx.FrontierOverflowUnresolved = true;
+            dedup.Sort((a, b) => b.ProbabilityWeight.CompareTo(a.ProbabilityWeight));
+            int keep = DirectDamageSimulationContext.MaxFrontierHistories - 1;
+            for (int i = 0; i < keep; i++) ctx.Frontier.Add(dedup[i]);
+
+            var folded = dedup[keep].Clone();
+            folded.HasUncertainty = true;
+            for (int i = keep + 1; i < dedup.Count; i++)
+            {
+                var o = dedup[i];
+                folded.ProbabilityWeight += o.ProbabilityWeight;
+                folded.ActorCumMinDmg = Math.Min(folded.ActorCumMinDmg, o.ActorCumMinDmg);
+                folded.ActorCumMaxDmg = Math.Max(folded.ActorCumMaxDmg, o.ActorCumMaxDmg);
+                folded.ActorCraneCumMinDmg = Math.Min(folded.ActorCraneCumMinDmg, o.ActorCraneCumMinDmg);
+                folded.ActorCraneCumMaxDmg = Math.Max(folded.ActorCraneCumMaxDmg, o.ActorCraneCumMaxDmg);
+                folded.ActorAnyHit |= o.ActorAnyHit;
+                folded.ActorHasUnboundedDamage |= o.ActorHasUnboundedDamage;
+                folded.ActorCraneAnyHit |= o.ActorCraneAnyHit;
+                folded.ActorCranePossibleLethal |= o.ActorCranePossibleLethal;
+                folded.ActorCraneGuaranteedLethal &= o.ActorCraneGuaranteedLethal;
+                folded.PreStepTmDeadMask &= o.PreStepTmDeadMask;
+                for (int pi = 0; pi < folded.Players.Length; pi++)
+                {
+                    ref var dst = ref folded.Players[pi];
+                    var src = o.Players[pi];
+                    dst.MinHp = Math.Min(dst.MinHp, src.MinHp);
+                    dst.MaxHp = Math.Max(dst.MaxHp, src.MaxHp);
+                    if (dst.MaxHpCap != src.MaxHpCap) dst.MaxHpCap = 0;
+                    dst.PossibleDead |= src.PossibleDead;
+                    dst.DirectDamagePossibleDead |= src.DirectDamagePossibleDead;
+                    dst.UnknownCurrentTile |= src.UnknownCurrentTile;
+                    if (!dst.UnknownCurrentTile && dst.EffectiveLandId != src.EffectiveLandId)
+                        dst.UnknownCurrentTile = true;
+                    dst.BornUnknown |= src.BornUnknown;
+                    // V13-R1-M6: Symmetrically fold definite vs possible shield & attention marks!
+                    bool anyShield = dst.ShieldActive || dst.ShieldPossibleUnobserved || src.ShieldActive || src.ShieldPossibleUnobserved;
+                    bool bothShield = dst.ShieldActive && src.ShieldActive;
+                    dst.ShieldActive = bothShield;
+                    dst.ShieldPossibleUnobserved = anyShield && !bothShield;
+                    dst.ShieldConsumed = dst.ShieldConsumed && src.ShieldConsumed;
+                    bool anyAttn = dst.HasGawuAttention || dst.GawuAttentionUncertain || src.HasGawuAttention || src.GawuAttentionUncertain;
+                    bool bothAttn = dst.HasGawuAttention && src.HasGawuAttention;
+                    dst.HasGawuAttention = bothAttn;
+                    dst.GawuAttentionUncertain = anyAttn && !bothAttn;
+                    dst.HandMin = Math.Min(dst.HandMin, src.HandMin);
+                    dst.HandMax = Math.Max(dst.HandMax, src.HandMax);
+                }
+            }
+            ctx.Frontier.Add(folded);
+        }
+
+        private static bool AreHistoriesEqual(DirectDamageHistory a, DirectDamageHistory b)
+        {
+            if (a.ActorCumMinDmg != b.ActorCumMinDmg ||
+                a.ActorCumMaxDmg != b.ActorCumMaxDmg ||
+                a.ActorCraneCumMinDmg != b.ActorCraneCumMinDmg ||
+                a.ActorCraneCumMaxDmg != b.ActorCraneCumMaxDmg ||
+                a.ActorAnyHit != b.ActorAnyHit ||
+                a.ActorHasUnboundedDamage != b.ActorHasUnboundedDamage ||
+                a.ActorCraneAnyHit != b.ActorCraneAnyHit ||
+                a.ActorCranePossibleLethal != b.ActorCranePossibleLethal ||
+                a.ActorCraneGuaranteedLethal != b.ActorCraneGuaranteedLethal ||
+                a.Players.Length != b.Players.Length)
+                return false;
+            for (int i = 0; i < a.Players.Length; i++)
+            {
+                if (!a.Players[i].Equals(b.Players[i])) return false;
+            }
+            return true;
+        }
+    }
+}

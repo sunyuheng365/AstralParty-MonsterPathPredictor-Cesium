@@ -19,7 +19,10 @@ namespace MonsterPathPredictor.Core
         OptionalFillingStation = 1,
         OptionalOwnBorn = 2,
         ForcedRoadblock = 3,
-        CurrentStopPrompt = 4
+        CurrentStopPrompt = 4,
+        ForcedReinforcedRoadblock = 5,
+        ForcedGourdDrink = 6,
+        ForcedImmortalBrew = 7
     }
 
     [Flags]
@@ -28,7 +31,11 @@ namespace MonsterPathPredictor.Core
         None = 0,
         OptionalFillingStation = 1,
         BornTile = 2,
-        ForcedRoadblock = 4
+        ForcedRoadblock = 4,
+        ForcedReinforcedRoadblock = 8,
+        ForcedGourdDrink = 16,
+        ForcedImmortalBrew = 32,
+        ForcedStopAnyMask = ForcedRoadblock | ForcedReinforcedRoadblock | ForcedGourdDrink | ForcedImmortalBrew
     }
 
     public enum ActiveMovePromptKind
@@ -114,6 +121,9 @@ namespace MonsterPathPredictor.Core
                 case LandingCandidateKind.OptionalFillingStation: return "【保障点】";
                 case LandingCandidateKind.OptionalOwnBorn: return "【起始点】";
                 case LandingCandidateKind.ForcedRoadblock: return "【路障强停】";
+                case LandingCandidateKind.ForcedReinforcedRoadblock: return "【强化路障】";
+                case LandingCandidateKind.ForcedGourdDrink: return "【葫芦饮】";
+                case LandingCandidateKind.ForcedImmortalBrew: return "【仙酿】";
                 case LandingCandidateKind.CurrentStopPrompt: return "【停留当前格】";
                 default: return string.Empty;
             }
@@ -126,9 +136,36 @@ namespace MonsterPathPredictor.Core
                 case LandingCandidateKind.OptionalFillingStation: return "保障点";
                 case LandingCandidateKind.OptionalOwnBorn: return "起始点";
                 case LandingCandidateKind.ForcedRoadblock: return "路障";
+                case LandingCandidateKind.ForcedReinforcedRoadblock: return "强路";
+                case LandingCandidateKind.ForcedGourdDrink: return "葫芦";
+                case LandingCandidateKind.ForcedImmortalBrew: return "仙酿";
                 case LandingCandidateKind.CurrentStopPrompt: return "停留";
                 default: return string.Empty;
             }
+        }
+
+        public static bool IsForcedStopKind(LandingCandidateKind kind)
+        {
+            return kind == LandingCandidateKind.ForcedRoadblock ||
+                   kind == LandingCandidateKind.ForcedReinforcedRoadblock ||
+                   kind == LandingCandidateKind.ForcedGourdDrink ||
+                   kind == LandingCandidateKind.ForcedImmortalBrew;
+        }
+
+        public static int GetBrewHealAmount(LandingCandidateKind kind)
+        {
+            if (kind == LandingCandidateKind.ForcedGourdDrink) return MonsterDiceModel.GourdDrinkHealAmount;
+            if (kind == LandingCandidateKind.ForcedImmortalBrew) return MonsterDiceModel.ImmortalBrewHealAmount;
+            return 0;
+        }
+
+        public static LandingCandidateKind SelectHighestForcedStopKind(TileStopFlags flags)
+        {
+            if ((flags & TileStopFlags.ForcedReinforcedRoadblock) != 0) return LandingCandidateKind.ForcedReinforcedRoadblock;
+            if ((flags & TileStopFlags.ForcedRoadblock) != 0) return LandingCandidateKind.ForcedRoadblock;
+            if ((flags & TileStopFlags.ForcedImmortalBrew) != 0) return LandingCandidateKind.ForcedImmortalBrew;
+            if ((flags & TileStopFlags.ForcedGourdDrink) != 0) return LandingCandidateKind.ForcedGourdDrink;
+            return LandingCandidateKind.Terminal;
         }
 
         public bool Equals(LandingCandidateSpec other) => LandId == other.LandId && Kind == other.Kind;
@@ -137,7 +174,7 @@ namespace MonsterPathPredictor.Core
     }
 
     /// <summary>
-    /// Optional evaluation context supplying room difficulty, teammate-actor metadata, and per-tile stop kinds.
+    /// Optional evaluation context supplying room difficulty, map ID, teammate-actor metadata, and per-tile stop kinds.
     /// </summary>
     public sealed class LandingEvaluationContext
     {
@@ -145,6 +182,8 @@ namespace MonsterPathPredictor.Core
         /// Match difficulty (<c>Room.Difficulty</c>: 0=难度1 .. 4=难度5; -1 = unknown).
         /// </summary>
         public int Difficulty { get; set; } = -1;
+        /// <summary>Active map ID (e.g. 82016, 82017; -1 = unknown).</summary>
+        public int MapId { get; set; } = -1;
         public bool IsTeammateActor { get; set; }
         public string ActorDisplayLabel { get; set; } = string.Empty;
         public IReadOnlyList<LandingCandidateSpec> CandidateSpecs { get; set; }
@@ -416,6 +455,116 @@ namespace MonsterPathPredictor.Core
     }
 
     /// <summary>
+    /// Immutable direct-damage skill or pass-through hazard entry for one upcoming monster on a candidate landing tile.
+    /// </summary>
+    public sealed class LandingDirectDamageEntry
+    {
+        public long MonsterId { get; }
+        public string MonsterName { get; }
+        public int HeroId { get; }
+        public int SkillId { get; }
+        public int ActionOrderRank { get; }
+        public int DistanceSteps { get; }
+        public int MinDamage { get; }
+        public int MaxDamage { get; }
+        public double HitProbability { get; }
+        public double HitProbabilityMin { get; }
+        public double HitProbabilityMax { get; }
+        public bool HasExactHitProbability { get; }
+        public bool HasUnresolvedUpperBound { get; }
+        public bool IsCertain { get; }
+        public bool IsUncertain { get; }
+        public bool IsPassThrough { get; }
+        public bool AppliesAttentionMark { get; }
+        public bool IsUnconditionalLowHpGawu { get; }
+        public bool TeleportsToBorn { get; }
+        public string ConditionNote { get; }
+
+        public LandingDirectDamageEntry(
+            long monsterId,
+            string monsterName,
+            int heroId,
+            int skillId,
+            int actionOrderRank,
+            int distanceSteps,
+            int minDamage,
+            int maxDamage,
+            double hitProbability,
+            bool isCertain,
+            bool isUncertain,
+            bool isPassThrough = false,
+            bool appliesAttentionMark = false,
+            bool isUnconditionalLowHpGawu = false,
+            bool teleportsToBorn = false,
+            string conditionNote = null)
+            : this(
+                monsterId, monsterName, heroId, skillId, actionOrderRank, distanceSteps,
+                minDamage, maxDamage, hitProbability,
+                hitProbabilityMin: isUncertain ? 0.0 : hitProbability,
+                hitProbabilityMax: hitProbability,
+                hasExactHitProbability: !isUncertain,
+                hasUnresolvedUpperBound: false,
+                isCertain: isCertain,
+                isUncertain: isUncertain,
+                isPassThrough: isPassThrough,
+                appliesAttentionMark: appliesAttentionMark,
+                isUnconditionalLowHpGawu: isUnconditionalLowHpGawu,
+                teleportsToBorn: teleportsToBorn,
+                conditionNote: conditionNote)
+        {
+        }
+
+        public LandingDirectDamageEntry(
+            long monsterId,
+            string monsterName,
+            int heroId,
+            int skillId,
+            int actionOrderRank,
+            int distanceSteps,
+            int minDamage,
+            int maxDamage,
+            double hitProbability,
+            double hitProbabilityMin,
+            double hitProbabilityMax,
+            bool hasExactHitProbability,
+            bool hasUnresolvedUpperBound,
+            bool isCertain,
+            bool isUncertain,
+            bool isPassThrough = false,
+            bool appliesAttentionMark = false,
+            bool isUnconditionalLowHpGawu = false,
+            bool teleportsToBorn = false,
+            string conditionNote = null)
+        {
+            MonsterId = monsterId;
+            MonsterName = monsterName ?? string.Empty;
+            HeroId = heroId;
+            SkillId = skillId;
+            ActionOrderRank = actionOrderRank;
+            DistanceSteps = distanceSteps;
+            MinDamage = minDamage < 0 ? 0 : minDamage;
+            MaxDamage = maxDamage < MinDamage ? MinDamage : maxDamage;
+            double pMin = hitProbabilityMin < 0.0 ? 0.0 : (hitProbabilityMin > 1.0 ? 1.0 : hitProbabilityMin);
+            double pMax = hitProbabilityMax < pMin ? pMin : (hitProbabilityMax > 1.0 ? 1.0 : hitProbabilityMax);
+            HitProbabilityMin = pMin;
+            HitProbabilityMax = pMax;
+            HitProbability = hitProbability < 0.0 ? 0.0 : (hitProbability > 1.0 ? 1.0 : hitProbability);
+            HasExactHitProbability = hasExactHitProbability && !isUncertain && Math.Abs(pMax - pMin) <= 1e-12;
+            HasUnresolvedUpperBound = hasUnresolvedUpperBound;
+            IsCertain = isCertain && !isUncertain;
+            IsUncertain = isUncertain;
+            IsPassThrough = isPassThrough;
+            AppliesAttentionMark = appliesAttentionMark;
+            IsUnconditionalLowHpGawu = isUnconditionalLowHpGawu;
+            TeleportsToBorn = teleportsToBorn;
+            ConditionNote = conditionNote ?? string.Empty;
+        }
+
+        /// <summary>Internal ordered-monster index used to merge unkeyed MonsterId==0 entries cleanly across Born destinations (V13-R1-M7).</summary>
+        internal int SourceMonsterIndex { get; set; } = -1;
+    }
+
+    /// <summary>
     /// Immutable threat summary for one selectable post-dice landing tile.
     /// </summary>
     public sealed class LandingTileThreatSummary
@@ -423,6 +572,14 @@ namespace MonsterPathPredictor.Core
         public int CandidateLandId { get; }
         public IReadOnlyList<LandingMonsterThreatEntry> Entries { get; }
         public IReadOnlyList<LandingConditionalThreatEntry> ConditionalThreats { get; }
+        public IReadOnlyList<LandingDirectDamageEntry> DirectDamageEntries { get; }
+        public int TotalDirectDamageMin { get; }
+        public int TotalDirectDamageMax { get; }
+        public bool HasAnyDirectDamage { get; }
+        public bool HasCertainDirectDamage { get; }
+        public bool HasUncertainDirectDamage { get; }
+        public bool DirectDamageLethalRisk { get; }
+        public bool DirectDamageLethalCertain { get; }
         public double AnyAttackProbability { get; }
         /// <summary>Minimum combined attack probability across all reachable earlier-combat survivor histories (D3-H7).</summary>
         public double MinAnyAttackProbability { get; }
@@ -453,33 +610,51 @@ namespace MonsterPathPredictor.Core
             !HasConditionalTeammateKoRisk &&
             !HasUnresolvedThreats &&
             !WillBeTeleportedByCrane &&
-            !CraneTeleportUncertain;
+            !CraneTeleportUncertain &&
+            !HasAnyDirectDamage &&
+            !HasUncertainDirectDamage;
 
         public LandingThreatSeverity Severity
         {
             get
             {
+                bool anyLethalRisk = CraneTeleportLethalRisk || DirectDamageLethalRisk;
                 if (HasAnyPositiveSupport)
                 {
-                    if (IsAnyAttackExactCertain) return LandingThreatSeverity.High;
+                    if (IsAnyAttackExactCertain || anyLethalRisk) return LandingThreatSeverity.High;
                     // D3-H7 / D4-H7 / D4-H8: When earlier-combat KO, stacked-defender counter-kill, or
                     // unresolved attacker state can eliminate the hit (MinAnyAttackProbability == 0),
                     // reflect the conditional/upper-bound nature consistently across card, badge, and severity.
                     bool canDropToZero = MinAnyAttackProbability <= 0.0 && !MinAnyAttackHasPositiveSupport &&
                                          (HasEarlierCombatReduction || HasEarlierStackedDefender || HasUnresolvedThreats);
                     double effProb = canDropToZero ? AnyAttackProbability * 0.75 : AnyAttackProbability;
-                    if (effProb >= 0.80 || CraneTeleportLethalRisk) return LandingThreatSeverity.High;
-                    if (effProb >= 0.40 || WillBeTeleportedByCrane) return LandingThreatSeverity.Medium;
+                    if (effProb >= 0.80) return LandingThreatSeverity.High;
+                    if (effProb >= 0.40 || WillBeTeleportedByCrane || HasCertainDirectDamage) return LandingThreatSeverity.Medium;
                     return LandingThreatSeverity.Low;
                 }
-                if (CraneTeleportLethalRisk)
+                if (anyLethalRisk)
                 {
-                    // R1-M15: Preserve lethal risk elevation even when the crane cast itself is uncertain!
+                    // R1-M15: Preserve lethal risk elevation even when the cast itself is uncertain!
                     return LandingThreatSeverity.High;
                 }
-                if (WillBeTeleportedByCrane)
+                if (WillBeTeleportedByCrane || HasCertainDirectDamage)
                 {
-                    return LandingThreatSeverity.Medium;
+                    return (TotalDirectDamageMax >= 4 && HasCertainDirectDamage)
+                        ? LandingThreatSeverity.High
+                        : LandingThreatSeverity.Medium;
+                }
+                if (HasAnyDirectDamage)
+                {
+                    double maxDdProb = 0.0;
+                    for (int i = 0; i < DirectDamageEntries.Count; i++)
+                    {
+                        var de = DirectDamageEntries[i];
+                        if (de.MaxDamage <= 0 && !de.TeleportsToBorn && !de.AppliesAttentionMark) continue;
+                        if (de.HitProbability > maxDdProb)
+                            maxDdProb = de.HitProbability;
+                    }
+                    if (maxDdProb >= 0.80) return LandingThreatSeverity.Medium;
+                    return LandingThreatSeverity.Low;
                 }
                 if (HasConditionalTeammateKoRisk)
                 {
@@ -492,7 +667,7 @@ namespace MonsterPathPredictor.Core
                     if (maxCond >= 0.80) return LandingThreatSeverity.Medium;
                     return LandingThreatSeverity.Low;
                 }
-                if (HasUnresolvedThreats || CraneTeleportUncertain) return LandingThreatSeverity.Uncertain;
+                if (HasUnresolvedThreats || CraneTeleportUncertain || HasUncertainDirectDamage) return LandingThreatSeverity.Uncertain;
                 return LandingThreatSeverity.Safe;
             }
         }
@@ -526,6 +701,7 @@ namespace MonsterPathPredictor.Core
         {
         }
 
+        /// <summary>Binary- and reflection-compatible v1.2.0 constructor preserving exact optional parameter defaults (Codex #11).</summary>
         public LandingTileThreatSummary(
             int candidateLandId,
             IReadOnlyList<LandingMonsterThreatEntry> entries,
@@ -551,6 +727,52 @@ namespace MonsterPathPredictor.Core
             bool craneTeleportLethalRisk = false,
             string craneTeleportNote = null,
             bool craneTeleportLethalCertain = false)
+            : this(
+                candidateLandId, entries, conditionalThreats, anyAttackProbability, hasAnyPositiveSupport,
+                isAnyAttackExactCertain, hasEarlierStackedDefender, hasUnresolvedThreats, isConditionalOnCurrentStatus,
+                qualificationNote, formattedCardText, hasEarlierCombatReduction, fullCardText, minAnyAttackProbability,
+                minAnyAttackHasPositiveSupport, baselineAnyAttackIsExactCertain, candidateKind, isTeammateActor,
+                actorDisplayLabel, willBeTeleportedByCrane, craneTeleportUncertain, craneTeleportLethalRisk,
+                craneTeleportNote, craneTeleportLethalCertain,
+                directDamageEntries: null, totalDirectDamageMin: 0, totalDirectDamageMax: 0,
+                hasAnyDirectDamage: false, hasCertainDirectDamage: false, hasUncertainDirectDamage: false,
+                directDamageLethalRisk: false, directDamageLethalCertain: false)
+        {
+        }
+
+        public LandingTileThreatSummary(
+            int candidateLandId,
+            IReadOnlyList<LandingMonsterThreatEntry> entries,
+            IReadOnlyList<LandingConditionalThreatEntry> conditionalThreats,
+            double anyAttackProbability,
+            bool hasAnyPositiveSupport,
+            bool isAnyAttackExactCertain,
+            bool hasEarlierStackedDefender,
+            bool hasUnresolvedThreats,
+            bool isConditionalOnCurrentStatus,
+            string qualificationNote,
+            string formattedCardText,
+            bool hasEarlierCombatReduction,
+            string fullCardText,
+            double minAnyAttackProbability,
+            bool minAnyAttackHasPositiveSupport,
+            bool baselineAnyAttackIsExactCertain,
+            LandingCandidateKind candidateKind,
+            bool isTeammateActor,
+            string actorDisplayLabel,
+            bool willBeTeleportedByCrane,
+            bool craneTeleportUncertain,
+            bool craneTeleportLethalRisk,
+            string craneTeleportNote,
+            bool craneTeleportLethalCertain,
+            IReadOnlyList<LandingDirectDamageEntry> directDamageEntries,
+            int totalDirectDamageMin = 0,
+            int totalDirectDamageMax = 0,
+            bool hasAnyDirectDamage = false,
+            bool hasCertainDirectDamage = false,
+            bool hasUncertainDirectDamage = false,
+            bool directDamageLethalRisk = false,
+            bool directDamageLethalCertain = false)
         {
             CandidateLandId = candidateLandId;
 
@@ -575,6 +797,36 @@ namespace MonsterPathPredictor.Core
                 for (int i = 0; i < conditionalThreats.Count; i++) copy[i] = conditionalThreats[i];
                 ConditionalThreats = new ReadOnlyCollection<LandingConditionalThreatEntry>(copy);
             }
+
+            if (directDamageEntries == null || directDamageEntries.Count == 0)
+            {
+                DirectDamageEntries = Array.Empty<LandingDirectDamageEntry>();
+            }
+            else
+            {
+                var copy = new LandingDirectDamageEntry[directDamageEntries.Count];
+                for (int i = 0; i < directDamageEntries.Count; i++) copy[i] = directDamageEntries[i];
+                DirectDamageEntries = new ReadOnlyCollection<LandingDirectDamageEntry>(copy);
+            }
+
+            TotalDirectDamageMin = totalDirectDamageMin < 0 ? 0 : totalDirectDamageMin;
+            TotalDirectDamageMax = totalDirectDamageMax < TotalDirectDamageMin ? TotalDirectDamageMin : totalDirectDamageMax;
+            // V13-R1-L1: Guaranteed 0-damage informational receipts (no dmg, no teleport, no mark) must not elevate Safe tiles!
+            bool anyEntryEffect = false;
+            for (int i = 0; i < DirectDamageEntries.Count; i++)
+            {
+                var de = DirectDamageEntries[i];
+                if (de.MaxDamage > 0 || de.TeleportsToBorn || de.AppliesAttentionMark)
+                {
+                    anyEntryEffect = true;
+                    break;
+                }
+            }
+            HasAnyDirectDamage = hasAnyDirectDamage || TotalDirectDamageMax > 0 || anyEntryEffect;
+            HasCertainDirectDamage = hasCertainDirectDamage;
+            HasUncertainDirectDamage = hasUncertainDirectDamage;
+            DirectDamageLethalRisk = directDamageLethalRisk || directDamageLethalCertain;
+            DirectDamageLethalCertain = directDamageLethalCertain;
 
             AnyAttackProbability = anyAttackProbability;
             MinAnyAttackProbability = minAnyAttackProbability >= 0.0 ? minAnyAttackProbability : anyAttackProbability;
@@ -620,6 +872,7 @@ namespace MonsterPathPredictor.Core
         private int _lastMaxDisplayEntries;
         private bool _lastThreatRosterIncomplete;
         private int _lastDifficulty = -1;
+        private int _lastMapId = -1;
         private bool _lastIsTeammateActor;
         private string _lastActorDisplayLabel = string.Empty;
         private LandingCandidateSpec[] _lastCandidateSpecs = Array.Empty<LandingCandidateSpec>();
@@ -637,6 +890,7 @@ namespace MonsterPathPredictor.Core
             _lastMaxDisplayEntries = 0;
             _lastThreatRosterIncomplete = false;
             _lastDifficulty = -1;
+            _lastMapId = -1;
             _lastIsTeammateActor = false;
             _lastActorDisplayLabel = string.Empty;
             _lastCandidateSpecs = Array.Empty<LandingCandidateSpec>();
@@ -741,6 +995,7 @@ namespace MonsterPathPredictor.Core
             }
 
             int diff = context != null ? context.Difficulty : -1;
+            int mapId = context != null ? context.MapId : -1;
             bool isTeammate = context != null && context.IsTeammateActor;
             string actorLabel = context != null ? (context.ActorDisplayLabel ?? string.Empty) : string.Empty;
             var tileStops = context != null ? context.TileStops : null;
@@ -754,6 +1009,7 @@ namespace MonsterPathPredictor.Core
                 _lastMaxDisplayEntries == maxDisplayEntries &&
                 _lastThreatRosterIncomplete == threatRosterIncomplete &&
                 _lastDifficulty == diff &&
+                _lastMapId == mapId &&
                 _lastIsTeammateActor == isTeammate &&
                 string.Equals(_lastActorDisplayLabel, actorLabel, StringComparison.Ordinal) &&
                 SameCandidateSpecsOrIds(_lastCandidateSpecs, contextSpecs, candidateLandIds) &&
@@ -776,6 +1032,7 @@ namespace MonsterPathPredictor.Core
                 _lastMaxDisplayEntries = maxDisplayEntries;
                 _lastThreatRosterIncomplete = threatRosterIncomplete;
                 _lastDifficulty = diff;
+                _lastMapId = mapId;
                 _lastIsTeammateActor = isTeammate;
                 _lastActorDisplayLabel = actorLabel;
                 _lastCandidateSpecs = adoptedSpecs;
@@ -798,6 +1055,7 @@ namespace MonsterPathPredictor.Core
             _lastMaxDisplayEntries = maxDisplayEntries;
             _lastThreatRosterIncomplete = threatRosterIncomplete;
             _lastDifficulty = diff;
+            _lastMapId = mapId;
             _lastIsTeammateActor = isTeammate;
             _lastActorDisplayLabel = actorLabel;
             _lastCandidateSpecs = specCopy;

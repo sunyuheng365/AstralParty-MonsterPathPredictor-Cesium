@@ -262,6 +262,31 @@ namespace MonsterPathPredictor.Runtime
             long tileStopRevision,
             ActiveLandingChoice outChoice)
         {
+            return TryReadActiveLandingChoice(
+                board,
+                battle,
+                localPlayerId,
+                players,
+                activePrompt,
+                currentLayoutGen,
+                tileStops,
+                tileStopRevision,
+                outChoice,
+                protocolRemainingSteps: -1);
+        }
+
+        public static bool TryReadActiveLandingChoice(
+            BoardGraph board,
+            BattleLogic battle,
+            long localPlayerId,
+            IReadOnlyList<TrackedPlayer> players,
+            ActiveMovePrompt activePrompt,
+            int currentLayoutGen,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            long tileStopRevision,
+            ActiveLandingChoice outChoice,
+            int protocolRemainingSteps)
+        {
             if (outChoice == null) return false;
             outChoice.Clear();
             if (board == null || battle == null)
@@ -323,13 +348,13 @@ namespace MonsterPathPredictor.Runtime
                                          activePrompt.ActorPlayerId == curPlayerId &&
                                          activePrompt.LayoutGeneration == currentLayoutGen;
 
-                // Branch B: Active StopOrContinue (5077) prompt for local OR teammate (Codex #1).
+                // Branch B: Active StopOrContinue (5077) prompt for local OR teammate (Codex #1, #9).
                 if (hasMatchingPrompt && activePrompt.Kind == ActiveMovePromptKind.StopOrContinue)
                 {
                     return TryReadStopOrContinueChoice(
                         board, liveChar, curPlayerId, !isLocalActor, actorLabel,
                         activePrompt.ActionSn, tileStops, tileStopRevision,
-                        actorBornLandId, actorIgnoresRoadblocks, outChoice);
+                        actorBornLandId, actorIgnoresRoadblocks, protocolRemainingSteps, outChoice);
                 }
 
                 bool localSelectDir = isLocalActor &&
@@ -348,14 +373,30 @@ namespace MonsterPathPredictor.Runtime
                     return false;
                 }
 
-                if (!SimpleSingletonProvider<RoadLineManager>.hasInstance) { ClearResolvedCacheOnly(); return false; }
-                var roadMgr = SimpleSingletonProvider<RoadLineManager>.inst;
-                if (roadMgr == null) { ClearResolvedCacheOnly(); return false; }
-
-                var runningChar = RoadRunningCharField != null
+                // Codex #9: For teammate 5027 prompts, enter graph fallback BEFORE RoadLineManager presence,
+                // running-character identity, or search-path bailouts whenever RoadLineManager is not actively
+                // holding a fresh path search for that teammate!
+                RoadLineManager roadMgr = SimpleSingletonProvider<RoadLineManager>.hasInstance
+                    ? SimpleSingletonProvider<RoadLineManager>.inst
+                    : null;
+                Character runningChar = (roadMgr != null && RoadRunningCharField != null)
                     ? RoadRunningCharField.GetValue(roadMgr) as Character
                     : null;
-                if (!ReferenceEquals(runningChar, liveChar)) { ClearResolvedCacheOnly(); return false; }
+                List<RoadLineData> searchPaths = (roadMgr != null && ReferenceEquals(runningChar, liveChar) && RoadSearchPossiblePathsField != null)
+                    ? RoadSearchPossiblePathsField.GetValue(roadMgr) as List<RoadLineData>
+                    : null;
+
+                if (teammateMovePrompt &&
+                    (roadMgr == null || !ReferenceEquals(runningChar, liveChar) || searchPaths == null || searchPaths.Count == 0 ||
+                     runningChar.canStep <= 0 || (protocolRemainingSteps > 0 && runningChar.canStep != protocolRemainingSteps)))
+                {
+                    return TryReadTeammateMoveGraphFallback(
+                        board, liveChar, curPlayerId, actorLabel,
+                        activePrompt, tileStops, tileStopRevision,
+                        actorBornLandId, actorIgnoresRoadblocks, protocolRemainingSteps, outChoice);
+                }
+
+                if (roadMgr == null || !ReferenceEquals(runningChar, liveChar)) { ClearResolvedCacheOnly(); return false; }
 
                 int canStep = runningChar.canStep;
                 if (canStep <= 0) { ClearResolvedCacheOnly(); return false; }
@@ -391,9 +432,6 @@ namespace MonsterPathPredictor.Runtime
                 }
                 _firstEdgesScratch.Sort();
 
-                var searchPaths = RoadSearchPossiblePathsField != null
-                    ? RoadSearchPossiblePathsField.GetValue(roadMgr) as List<RoadLineData>
-                    : null;
                 if (searchPaths == null || searchPaths.Count == 0)
                 {
                     ClearResolvedCacheOnly();
@@ -413,6 +451,13 @@ namespace MonsterPathPredictor.Runtime
                     IsDestroyedPriorGeneration(roadMgr),
                     HasLiveRoadVisuals(roadMgr)))
                 {
+                    if (teammateMovePrompt)
+                    {
+                        return TryReadTeammateMoveGraphFallback(
+                            board, liveChar, curPlayerId, actorLabel,
+                            activePrompt, tileStops, tileStopRevision,
+                            actorBornLandId, actorIgnoresRoadblocks, protocolRemainingSteps, outChoice);
+                    }
                     ClearResolvedCacheOnly();
                     return false;
                 }
@@ -490,6 +535,72 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        private static bool TryReadTeammateMoveGraphFallback(
+            BoardGraph board,
+            Character liveChar,
+            long actorPlayerId,
+            string actorLabel,
+            ActiveMovePrompt activePrompt,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            long tileStopRevision,
+            int actorBornLandId,
+            bool actorIgnoresRoadblocks,
+            int protocolRemainingSteps,
+            ActiveLandingChoice outChoice)
+        {
+            const ulong TeammateGraphFallbackFingerprint = 0x5445414D47524150UL;
+            long choiceActionSn = activePrompt.ActionSn;
+            if (choiceActionSn <= 0) { ClearResolvedCacheOnly(); return false; }
+
+            var standLand = liveChar.standLand;
+            int standId = (standLand != null && UnityObject.IsAlive(standLand)) ? standLand.Id : -1;
+            if (!board.Contains(standId)) { ClearResolvedCacheOnly(); return false; }
+
+            // Codex #9: Prefer exact protocol-tracked remaining steps (5022.MovePoint minus 5028 edges);
+            // fall back to liveChar.canStep only when protocol tracking is unavailable (-1).
+            int effCanStep = protocolRemainingSteps > 0 ? protocolRemainingSteps : liveChar.canStep;
+            if (effCanStep <= 0 || effCanStep > 40) { ClearResolvedCacheOnly(); return false; }
+
+            _firstEdgesScratch.Clear();
+            if (!CollectLegalFirstEdgesForMove(board, standLand, liveChar, standId, activePrompt.ForceDir))
+            {
+                ClearResolvedCacheOnly();
+                return false;
+            }
+            _firstEdgesScratch.Sort();
+
+            if (MatchesResolvedCache(
+                board, liveChar, standId, effCanStep, choiceActionSn, _firstEdgesScratch,
+                0, TeammateGraphFallbackFingerprint, null, null, tileStopRevision, actorBornLandId,
+                actorIgnoresRoadblocks, ActiveMovePromptKind.Move, isTeammate: true))
+            {
+                if (_cachedWasRejected || _cachedSpecResult.Length == 0) return false;
+                PopulateChoice(outChoice, actorPlayerId, isTeammate: true, actorLabel, _cachedSpecResult);
+                return true;
+            }
+
+            var resolved = LandingChoiceResolver.ResolveTeammateMoveCandidates(
+                board, standId, effCanStep, _firstEdgesScratch, tileStops, actorBornLandId, actorIgnoresRoadblocks);
+            if (resolved.Count == 0)
+            {
+                CacheChoiceResult(
+                    board, liveChar, standId, effCanStep, choiceActionSn, _firstEdgesScratch,
+                    0, TeammateGraphFallbackFingerprint, null, null, tileStopRevision, actorBornLandId,
+                    actorIgnoresRoadblocks, ActiveMovePromptKind.Move, isTeammate: true,
+                    Array.Empty<LandingCandidateSpec>(), rejected: true);
+                return false;
+            }
+
+            var arr = resolved.ToArray();
+            CacheChoiceResult(
+                board, liveChar, standId, effCanStep, choiceActionSn, _firstEdgesScratch,
+                0, TeammateGraphFallbackFingerprint, null, null, tileStopRevision, actorBornLandId,
+                actorIgnoresRoadblocks, ActiveMovePromptKind.Move, isTeammate: true,
+                arr, rejected: false);
+            PopulateChoice(outChoice, actorPlayerId, isTeammate: true, actorLabel, arr);
+            return true;
+        }
+
         private static bool TryReadStopOrContinueChoice(
             BoardGraph board,
             Character liveChar,
@@ -501,13 +612,14 @@ namespace MonsterPathPredictor.Runtime
             long tileStopRevision,
             int actorBornLandId,
             bool actorIgnoresRoadblocks,
+            int protocolRemainingSteps,
             ActiveLandingChoice outChoice)
         {
             var standLand = liveChar.standLand;
             int standId = (standLand != null && UnityObject.IsAlive(standLand)) ? standLand.Id : -1;
             if (!board.Contains(standId)) { ClearResolvedCacheOnly(); return false; }
 
-            int canStep = liveChar.canStep;
+            int canStep = (isTeammate && protocolRemainingSteps > 0) ? protocolRemainingSteps : liveChar.canStep;
             _firstEdgesScratch.Clear();
             if (canStep > 0)
             {

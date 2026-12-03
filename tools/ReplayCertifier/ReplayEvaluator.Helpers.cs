@@ -340,6 +340,12 @@ namespace MonsterPathPredictor.ReplayCertifier
             {
                 try { u.BossTargetId = (long)h.BossTargetId; } catch { }
                 try { u.IsLaunchFight = (bool)h.IsLaunchFight; } catch { }
+                try
+                {
+                    int initAtk = (int)h.Attack;
+                    if (initAtk > 0) { u.LiveAttack = initAtk; u.HasLiveAttack = true; }
+                }
+                catch { }
                 if (MonsterDiceModel.HasUpcomingModeledActiveSkill(initHeroId))
                 {
                     Dictionary<int, int> cdDict = null;
@@ -364,10 +370,23 @@ namespace MonsterPathPredictor.ReplayCertifier
             {
                 u.BornNodeId = -1;
                 try { int b = (int)h.BeBornNodeId; if (b >= 0) u.BornNodeId = b; } catch { }
+                try
+                {
+                    if (h.Cards != null)
+                    {
+                        int cCount = 0;
+                        foreach (var _ in (IEnumerable)h.Cards) cCount++;
+                        u.HandCardCount = cCount;
+                        u.HasHandCardCount = true;
+                    }
+                }
+                catch { }
+                try { u.ModityNum = (int)h.ModityNum; } catch { }
             }
             try
             {
                 int sumAdd = 0;
+                int sumAtkAdd = 0;
                 bool hasAa = false;
                 if (h.AdditionAttrs != null)
                 {
@@ -378,11 +397,19 @@ namespace MonsterPathPredictor.ReplayCertifier
                             // CurrAddMove is the sum of positive AdditionAttrs.MovePoint entries (negative entries belong to CurrMinusMove).
                             int mp = (int)kv.Value.MovePoint;
                             if (mp > 0) sumAdd += mp;
+                            if (isMonster)
+                            {
+                                try { sumAtkAdd += (int)kv.Value.Attack; } catch { }
+                            }
                             hasAa = true;
                         }
                     }
                 }
                 u.ExtraAddMove = hasAa ? sumAdd : (int)h.AppendMovePoint1;
+                if (isMonster && sumAtkAdd != 0 && u.HasLiveAttack)
+                {
+                    u.LiveAttack = Math.Max(0, u.LiveAttack + sumAtkAdd);
+                }
             }
             catch { }
             if (h.Buffs != null)
@@ -623,7 +650,62 @@ namespace MonsterPathPredictor.ReplayCertifier
             m.BossTargetId = m.BossLock.ActiveBossTargetId;
         }
 
-        private static bool ApplyAttr(dynamic attr, BoardGraph board, Dictionary<long, UnitSim> players, Dictionary<long, UnitSim> monsters, bool fromSkillMove, long curTurnActor, int curLayoutGen, CertificationSummary summary, out bool curActorLeftTile)
+        private static List<LiveBuffEntry> ExtractBuffEntriesFromEffect(dynamic buffOp, int op, List<long> rawSourceIds = null)
+        {
+            var entries = new List<LiveBuffEntry>();
+            if (buffOp == null) return entries;
+
+            void AppendMap(dynamic buffsMap)
+            {
+                if (buffsMap == null) return;
+                foreach (dynamic kv in (IEnumerable)buffsMap)
+                {
+                    if (kv?.Value == null) continue;
+                    dynamic bv = kv.Value;
+                    long uid = 0;
+                    try { uid = (long)bv.UniqueId; } catch { }
+                    if (uid == 0) { try { uid = Convert.ToInt64(kv.Key); } catch { } }
+                    int bid = 0;
+                    try { bid = (int)bv.BuffId; } catch { }
+                    int prog = 0;
+                    try { prog = (int)bv.Progress; } catch { }
+                    long rawSrc = 0;
+                    try { if (bv.Source != null) rawSrc = Convert.ToInt64(bv.Source.Id); } catch { }
+                    int srcSkill = (rawSrc >= int.MinValue && rawSrc <= int.MaxValue) ? (int)rawSrc : -1;
+                    entries.Add(new LiveBuffEntry(uid, bid, prog, srcSkill, hasExplicitKey: true));
+                    rawSourceIds?.Add(rawSrc);
+                }
+            }
+
+            if (op == 0)
+            {
+                // V13-R1-M20 / D3-M4: Shipped BuffLogic.<OnBuffChanged> reads ONLY eff.Buff.Buffs for Full (Op == 0),
+                // even when singular eff.Buff.Buff is also populated!
+                AppendMap(buffOp.Buffs);
+            }
+            else if (buffOp.Buff != null)
+            {
+                dynamic bv = buffOp.Buff;
+                long uid = 0;
+                try { uid = (long)bv.UniqueId; } catch { }
+                int bid = 0;
+                try { bid = (int)bv.BuffId; } catch { }
+                int prog = 0;
+                try { prog = (int)bv.Progress; } catch { }
+                long rawSrc = 0;
+                try { if (bv.Source != null) rawSrc = Convert.ToInt64(bv.Source.Id); } catch { }
+                int srcSkill = (rawSrc >= int.MinValue && rawSrc <= int.MaxValue) ? (int)rawSrc : -1;
+                entries.Add(new LiveBuffEntry(uid, bid, prog, srcSkill, hasExplicitKey: true));
+                rawSourceIds?.Add(rawSrc);
+            }
+            else if (buffOp.Buffs != null)
+            {
+                AppendMap(buffOp.Buffs);
+            }
+            return entries;
+        }
+
+        private static bool ApplyAttr(dynamic attr, BoardGraph board, Dictionary<long, UnitSim> players, Dictionary<long, UnitSim> monsters, bool fromSkillMove, long curTurnActor, int curLayoutGen, CertificationSummary summary, out bool curActorLeftTile, Dictionary<int, int> curLandTypes = null, int curRound = 0, Dictionary<long, List<int>> intermediatePriorAtksByMonster = null)
         {
             bool thiefStole = false;
             curActorLeftTile = false;
@@ -636,12 +718,89 @@ namespace MonsterPathPredictor.ReplayCertifier
             bool actorIsThief = curTurnActor != 0 && attrOwner == curTurnActor &&
                 monsters.TryGetValue(curTurnActor, out var curM) && MonsterClassifier.TryClassifyThief(curM.MonsterType) == true;
 
+            HashSet<long> atkUpdatedMonsters = null;
+            Dictionary<long, int> preBatch10150101ByMonster = null;
+
             foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
             {
                 if (eff == null) continue;
                 long pid = (long)eff.PlayerId;
                 UnitSim target = null;
                 if (!players.TryGetValue(pid, out target)) monsters.TryGetValue(pid, out target);
+
+                if (curLandTypes != null)
+                {
+                    try
+                    {
+                        if (eff.LandTypeChange != null)
+                        {
+                            int ltcNode = (int)eff.LandTypeChange.NodeId;
+                            int ltcNewType = (int)eff.LandTypeChange.NewLandType;
+                            if (ltcNode >= 0) curLandTypes[ltcNode] = ltcNewType;
+                        }
+                    }
+                    catch { }
+                }
+
+                try
+                {
+                    if (eff.Atk != null)
+                    {
+                        long atkPid = pid;
+                        try { long nested = (long)eff.Atk.PlayerId; if (nested > 0) atkPid = nested; } catch { }
+                        if (monsters.TryGetValue(atkPid, out var atkTarget))
+                        {
+                            int nextAtk = (int)eff.Atk.CurrAtk;
+                            if (intermediatePriorAtksByMonster != null && atkTarget.HasLiveAttack && atkTarget.LiveAttack != nextAtk)
+                            {
+                                if (!intermediatePriorAtksByMonster.TryGetValue(atkPid, out var prevList))
+                                {
+                                    prevList = new List<int>(2);
+                                    intermediatePriorAtksByMonster[atkPid] = prevList;
+                                }
+                                prevList.Add(atkTarget.LiveAttack);
+                            }
+                            atkTarget.LiveAttack = nextAtk;
+                            atkTarget.HasLiveAttack = true;
+                            atkUpdatedMonsters ??= new HashSet<long>();
+                            atkUpdatedMonsters.Add(atkPid);
+                        }
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    if (eff.ModifyNum != null)
+                    {
+                        long modPid = pid;
+                        try { long nested = (long)eff.ModifyNum.PlayerId; if (nested > 0) modPid = nested; } catch { }
+                        if (players.TryGetValue(modPid, out var modTarget))
+                        {
+                            modTarget.ModityNum = (int)eff.ModifyNum.CurrNum;
+                        }
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    if (eff.Card != null && eff.Card.Cards != null)
+                    {
+                        // V13-R1-M18: Prefer nested eff.Card.PlayerId (>0) over outer fallbacks!
+                        long cardPid = 0;
+                        try { long nested = (long)eff.Card.PlayerId; if (nested > 0) cardPid = nested; } catch { }
+                        if (cardPid <= 0) cardPid = pid > 0 ? pid : attrOwner;
+                        if (players.TryGetValue(cardPid, out var cardTarget))
+                        {
+                            int cnt = 0;
+                            foreach (var _ in (IEnumerable)eff.Card.Cards) cnt++;
+                            cardTarget.HandCardCount = cnt;
+                            cardTarget.HasHandCardCount = true;
+                        }
+                    }
+                }
+                catch { }
 
                 if (eff.Hp != null)
                 {
@@ -657,7 +816,19 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     if (hpTarget != null)
                     {
+                        int preHpForAzusa = hpTarget.Hp;
                         TryComputeNextHpFromEffect(hpTarget.Hp, hpTarget.MaxHp, (object)eff.Hp, out int computedHp, out int computedMaxHp, out _);
+                        if (hpTarget.IsMonster && hpTarget.HeroId == MonsterDiceModel.HeroIdDreamAzusa_1026)
+                        {
+                            int chgVal = 0, rChgVal = 0;
+                            try { chgVal = (int)eff.Hp.ChangeHp; } catch { }
+                            try { rChgVal = (int)eff.Hp.RealChangeHp; } catch { }
+                            int singleHit = Math.Max(Math.Max(-chgVal, -rChgVal), preHpForAzusa - computedHp);
+                            if (singleHit > MonsterDiceModel.DreamSingleHitDisableThreshold)
+                            {
+                                hpTarget.AzusaNextTurnDisabled = true;
+                            }
+                        }
                         hpTarget.MaxHp = computedMaxHp;
                         hpTarget.Hp = computedHp;
                     }
@@ -706,36 +877,17 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (players.TryGetValue(buffPid, out var buffTarget) || monsters.TryGetValue(buffPid, out buffTarget))
                     {
                         int op = Convert.ToInt32(eff.Buff.Op);
-                        var entries = new List<LiveBuffEntry>();
-                        if (eff.Buff.Buff != null)
+                        var entries = ExtractBuffEntriesFromEffect(eff.Buff, op);
+                        // Record pre-batch 10150101 count on monsters so Card 21009 Purify (which dispels 10150101
+                        // without an accompanying eff.Atk) still decrements 1016 LiveAttack accurately.
+                        if (buffTarget.IsMonster && buffTarget.HasLiveAttack)
                         {
-                            dynamic bv = eff.Buff.Buff;
-                            long uid = 0;
-                            try { uid = (long)bv.UniqueId; } catch { }
-                            int prog = 0;
-                            try { prog = (int)bv.Progress; } catch { }
-                            int srcSkill = 0;
-                            try { if (bv.Source != null) srcSkill = (int)bv.Source.Id; } catch { }
-                            entries.Add(new LiveBuffEntry(uid, (int)bv.BuffId, prog, srcSkill, hasExplicitKey: true));
-                        }
-                        else if (eff.Buff.Buffs != null)
-                        {
-                            foreach (dynamic kv in (IEnumerable)eff.Buff.Buffs)
-                            {
-                                if (kv?.Value == null) continue;
-                                dynamic bv = kv.Value;
-                                long uid = 0;
-                                try { uid = (long)bv.UniqueId; } catch { }
-                                if (uid == 0) { try { uid = Convert.ToInt64(kv.Key); } catch { } }
-                                int prog = 0;
-                                try { prog = (int)bv.Progress; } catch { }
-                                int srcSkill = 0;
-                                try { if (bv.Source != null) srcSkill = (int)bv.Source.Id; } catch { }
-                                entries.Add(new LiveBuffEntry(uid, (int)bv.BuffId, prog, srcSkill, hasExplicitKey: true));
-                            }
+                            preBatch10150101ByMonster ??= new Dictionary<long, int>();
+                            if (!preBatch10150101ByMonster.ContainsKey(buffTarget.Id))
+                                preBatch10150101ByMonster[buffTarget.Id] = buffTarget.BuffMap.CountBuffInstances(MonsterDiceModel.BuffIdFirecrackerAtkPlusOne_10150101);
                         }
                         // Handles op 0 (full replace), op 1 (insert), op 2 (delete by UniqueId), op 3 (change).
-                        buffTarget.BuffMap.ApplyOperation(op, entries);
+                        buffTarget.BuffMap.ApplyOperation(op, entries, causeSkillId);
                         buffTarget.SyncBuffSummary();
                     }
                 }
@@ -795,6 +947,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     // tile via an ordinary Place can NEVER reactivate an expired skill tag.
                     if (tileChanged)
                     {
+                        if (!target.IsMonster) target.RemainingRollSteps = -1;
                         if (!layoutChangedForTarget)
                         {
                             target.PendingDisplacementHops.Add((oldNode, newNode));
@@ -845,6 +998,20 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 target.PendingSkillMovePushFromId = pushFrom;
                             }
                         }
+                    }
+                }
+            }
+            if (preBatch10150101ByMonster != null)
+            {
+                foreach (var kv in preBatch10150101ByMonster)
+                {
+                    if (atkUpdatedMonsters != null && atkUpdatedMonsters.Contains(kv.Key)) continue;
+                    if (!monsters.TryGetValue(kv.Key, out var mon) || !mon.HasLiveAttack) continue;
+                    int afterCount = mon.BuffMap.CountBuffInstances(MonsterDiceModel.BuffIdFirecrackerAtkPlusOne_10150101);
+                    int lost = kv.Value - afterCount;
+                    if (lost > 0)
+                    {
+                        mon.LiveAttack = Math.Max(0, mon.LiveAttack - lost);
                     }
                 }
             }

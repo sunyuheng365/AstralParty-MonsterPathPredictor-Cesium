@@ -24,12 +24,15 @@ namespace MonsterPathPredictor.Runtime
             if (!_acceptEvents || msg == null || msg.PlayerId <= 0) return;
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
             int matchGen = AtomicRead(ref _matchGeneration);
+            int layoutGen = AtomicRead(ref _layoutGeneration);
             // R9-H1 + R9-H4: Validate epoch, reserve EventSeq, assign DiceSeq, and enqueue ATOMICALLY
             // under _eventOrderLock -> _diceQueueLock so dice order strictly matches unified EventSeq!
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
                 long eventSeq = ++_nextEventSeq;
+                RecordV13ThrowDiceMovePointLocked(
+                    msg.PlayerId, msg.MovePoint, eventSeq, layoutGen, matchRoomId, matchStartTime, matchGen);
                 lock (_diceQueueLock)
                 {
                     int diceSeq = ++_totalDiceSeq;
@@ -96,6 +99,7 @@ namespace MonsterPathPredictor.Runtime
                 _latestQueuedActionStartRoomId = matchRoomId;
                 _latestQueuedActionStartTime = matchStartTime;
                 _latestQueuedActionStartGen = matchGen;
+                ClearV13MoveStepsForTurnChangeLocked(matchRoomId, matchStartTime, matchGen, boundarySeq: seq, keepActorId: msg.PlayerId);
             }
         }
 
@@ -119,7 +123,17 @@ namespace MonsterPathPredictor.Runtime
                     MatchStartTime = matchStartTime,
                     MatchGeneration = matchGen
                 });
+                // V13-R1-M17 + M19: Ignore duplicate same-round notifications before drain verifies round advance!
+                bool isDuplicateRound =
+                    (MatchesQueuedTurnIdentity(_latestQueuedRoundRoomId, _latestQueuedRoundTime, _latestQueuedRoundGen, matchRoomId, matchStartTime, matchGen) &&
+                     _latestQueuedRound >= 0 && msg.Round <= _latestQueuedRound) ||
+                    (IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen) &&
+                     _roundTracker.LastObservedRound >= 0 && msg.Round <= _roundTracker.LastObservedRound);
                 RecordQueuedRoundAdvanceLocked(msg.Round, seq, matchRoomId, matchStartTime, matchGen);
+                if (!isDuplicateRound)
+                {
+                    ClearV13MoveStepsForTurnChangeLocked(matchRoomId, matchStartTime, matchGen, boundarySeq: seq);
+                }
             }
         }
 
@@ -143,7 +157,16 @@ namespace MonsterPathPredictor.Runtime
                     MatchStartTime = matchStartTime,
                     MatchGeneration = matchGen
                 });
+                bool isDuplicateRound =
+                    (MatchesQueuedTurnIdentity(_latestQueuedRoundRoomId, _latestQueuedRoundTime, _latestQueuedRoundGen, matchRoomId, matchStartTime, matchGen) &&
+                     _latestQueuedRound >= 0 && msg.Round <= _latestQueuedRound) ||
+                    (IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen) &&
+                     _roundTracker.LastObservedRound >= 0 && msg.Round <= _roundTracker.LastObservedRound);
                 RecordQueuedRoundAdvanceLocked(msg.Round, seq, matchRoomId, matchStartTime, matchGen);
+                if (!isDuplicateRound)
+                {
+                    ClearV13MoveStepsForTurnChangeLocked(matchRoomId, matchStartTime, matchGen, boundarySeq: seq);
+                }
             }
         }
 
@@ -243,6 +266,7 @@ namespace MonsterPathPredictor.Runtime
             int[] spawnFrontIds = null,
             int snapshotRound = -1,
             int snapshotMapIndex = -1,
+            int snapshotMapId = -1,
             int snapshotDifficulty = -1,
             long snapshotBossOrderSeq = 0,
             double timestampSec = 0.0,
@@ -251,6 +275,9 @@ namespace MonsterPathPredictor.Runtime
             bool isReplaySnapshotSeek = false,
             List<SnapshotMonsterExpectation> snapshotMonsters = null,
             List<LandBuffNodeDelta> snapshotRoadblocks = null,
+            List<KeyValuePair<int, LandType>> snapshotLandTypeOverrides = null,
+            List<KeyValuePair<long, int>> snapshotHandCards = null,
+            List<KeyValuePair<long, int>> snapshotModityNums = null,
             long spawnLonelyPassiveBuffUid = 0,
             bool spawnHasLonelyHasteBuff = false,
             bool spawnHasObservedAddMove = false,
@@ -322,6 +349,7 @@ namespace MonsterPathPredictor.Runtime
                 SpawnSkillCdPayloadKind = spawnSkillCdPayloadKind,
                 SnapshotRound = snapshotRound,
                 SnapshotMapIndex = snapshotMapIndex,
+                SnapshotMapId = snapshotMapId,
                 SnapshotDifficulty = snapshotDifficulty,
                 SnapshotBossOrderSeq = snapshotBossOrderSeq,
                 HasSnapshotPveBossActive = hasSnapshotPveBossActive,
@@ -329,6 +357,9 @@ namespace MonsterPathPredictor.Runtime
                 IsReplaySnapshotSeek = isReplaySnapshotSeek,
                 SnapshotMonsters = snapshotMonsters,
                 SnapshotRoadblocks = snapshotRoadblocks,
+                SnapshotLandTypeOverrides = snapshotLandTypeOverrides,
+                SnapshotHandCards = snapshotHandCards,
+                SnapshotModityNums = snapshotModityNums,
                 ObservedHeroRefAtReceipt = receiptHeroRef,
                 HasObservedHeroRefAtReceipt = hasReceiptHeroRef,
                 TimestampSec = timestampSec
@@ -344,7 +375,7 @@ namespace MonsterPathPredictor.Runtime
                     turnBarriers = new List<long>(_protocolTurnQueue.Count);
                     foreach (var tev in _protocolTurnQueue)
                     {
-                        if (tev.Seq > 0) turnBarriers.Add(tev.Seq);
+                        if (tev.Seq > 0 && tev.Kind != 4) turnBarriers.Add(tev.Seq);
                     }
                 }
                 var seqEvents = new List<SequencedPresenceEvent>(_presenceEventQueue.Count);
@@ -601,9 +632,13 @@ namespace MonsterPathPredictor.Runtime
             // snapshot record so an incoming other-room packet NEVER mutates active state before match acceptance (D3-H4, D3-H8).
             long snapshotBossOrderSeq = Interlocked.Increment(ref _bossOrderSeq);
             int snapshotMapIndex = room.MapIndex;
+            int snapshotMapId = room.MapId > 0 ? room.MapId : -1;
             int snapshotDifficulty = room.Difficulty >= 0 ? room.Difficulty : -1;
             bool snapshotPveBossActive = room.PveBossActive;
             var snapshotRoadblocks = ExtractSnapshotRoadblocks(room);
+            var snapshotLandTypeOverrides = ExtractSnapshotLandTypeOverrides(room);
+            var snapshotHandCards = ExtractSnapshotHandCards(room);
+            var snapshotModityNums = ExtractSnapshotModityNums(room);
             var snapshotMonsters = new List<SnapshotMonsterExpectation>(room.Monsters != null ? room.Monsters.Count : 0);
             if (room.Monsters != null)
             {
@@ -619,6 +654,13 @@ namespace MonsterPathPredictor.Runtime
                     if (hero != null && MonsterDiceModel.HasUpcomingModeledActiveSkill(heroId))
                     {
                         cdKind = MonsterSkillCooldownTracker.ClassifySnapshotSkillCd(heroId, hero.SkillCds, out cdRem, out cdKnown);
+                        if (!cdKnown && !isReplaySnapshotSeek && snapshotRound <= 1 &&
+                            cdKind == MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind.MissingKey &&
+                            MonsterDiceModel.OmitsSnapshotSkillCdKey(heroId))
+                        {
+                            cdRem = 0;
+                            cdKnown = true;
+                        }
                     }
                     long lonelyPassiveUid = 0;
                     bool hasLonelyHaste = false;
@@ -628,6 +670,21 @@ namespace MonsterPathPredictor.Runtime
                     {
                         ExtractLonelyBuffInfo(hero, out lonelyPassiveUid, out hasLonelyHaste);
                         hasInitialAddMove = TryExtractHeroSnapshotAddMove(hero, out initialAddMove);
+                    }
+                    int snapshotAtk = 0;
+                    bool hasSnapshotAtk = false;
+                    if (hero != null && hero.Attack > 0)
+                    {
+                        int sumAtkAdd = 0;
+                        if (hero.AdditionAttrs != null)
+                        {
+                            foreach (var aKv in hero.AdditionAttrs)
+                            {
+                                if (aKv.Value != null) sumAtkAdd += aKv.Value.Attack;
+                            }
+                        }
+                        snapshotAtk = Math.Max(0, hero.Attack + sumAtkAdd);
+                        hasSnapshotAtk = true;
                     }
                     snapshotMonsters.Add(new SnapshotMonsterExpectation
                     {
@@ -639,6 +696,8 @@ namespace MonsterPathPredictor.Runtime
                         // D5-H10: Match live HP-evidence rule (Hp > 0 || MaxHp > 0) so a sparse snapshot with
                         // unset Hp=0/MaxHp=0 never masks an alive listed attacker as dead!
                         HasHp = hero != null && (hero.Hp > 0 || hero.MaxHp > 0),
+                        Attack = snapshotAtk,
+                        HasAttack = hasSnapshotAtk,
                         ActiveSkillCdRemaining = cdRem,
                         ActiveSkillCdKnown = cdKnown,
                         ActiveSkillCdPayloadKind = cdKind,
@@ -663,13 +722,17 @@ namespace MonsterPathPredictor.Runtime
                     matchGen,
                     snapshotRound: snapshotRound,
                     snapshotMapIndex: snapshotMapIndex,
+                    snapshotMapId: snapshotMapId,
                     snapshotDifficulty: snapshotDifficulty,
                     snapshotBossOrderSeq: snapshotBossOrderSeq,
                     hasSnapshotPveBossActive: true,
                     snapshotPveBossActive: snapshotPveBossActive,
                     isReplaySnapshotSeek: isReplaySnapshotSeek,
                     snapshotMonsters: snapshotMonsters,
-                    snapshotRoadblocks: snapshotRoadblocks);
+                    snapshotRoadblocks: snapshotRoadblocks,
+                    snapshotLandTypeOverrides: snapshotLandTypeOverrides,
+                    snapshotHandCards: snapshotHandCards,
+                    snapshotModityNums: snapshotModityNums);
                 if (snapshotRound >= 0)
                 {
                     if (isReplaySnapshotSeek)
@@ -938,6 +1001,13 @@ namespace MonsterPathPredictor.Runtime
                     {
                         spawnSkillCdPayloadKind = MonsterSkillCooldownTracker.ClassifySnapshotSkillCd(
                             heroId, h.SkillCds, out spawnActiveSkillCd, out spawnActiveSkillCdKnown);
+                        if (!spawnActiveSkillCdKnown &&
+                            spawnSkillCdPayloadKind == MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind.MissingKey &&
+                            MonsterDiceModel.OmitsSnapshotSkillCdKey(heroId))
+                        {
+                            spawnActiveSkillCd = 0;
+                            spawnActiveSkillCdKnown = true;
+                        }
                     }
                     if (heroId == MonsterDiceModel.HeroIdLonelyBoss_1048)
                     {
@@ -1118,9 +1188,18 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
             catch { return; }
-            if (mv == null || mv.PlayerId <= 0 || mv.NodeIds == null || mv.NodeIds.Count == 0) return;
+            if (mv == null || mv.PlayerId <= 0) return;
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
             int matchGen = AtomicRead(ref _matchGeneration);
+            int layoutGen = AtomicRead(ref _layoutGeneration);
+            lock (_eventOrderLock)
+            {
+                if (CanPublishLocked(entryEpoch))
+                {
+                    RecordV13MoveS2CStepsLocked(mv, layoutGen, matchRoomId, matchStartTime, matchGen);
+                }
+            }
+            if (mv.NodeIds == null || mv.NodeIds.Count == 0) return;
             RecordSkillMoveWalkOrder(mv.PlayerId, mv.NodeIds, matchRoomId, matchStartTime, matchGen, entryEpoch);
         }
 
@@ -1486,6 +1565,7 @@ namespace MonsterPathPredictor.Runtime
                                (ctx.MatchRoomId == matchRoomId && ctx.MatchStartTime == matchStartTime));
             long liveActorId = ctx != null && ctx.ActiveActorId > 0 ? ctx.ActiveActorId : pubTurn.RawActorId;
             int curRound = ctx != null && ctx.CurrentRound >= 0 ? ctx.CurrentRound : pubTurn.AcceptedRound;
+            ObserveV13AttrEffects(attr, causeId, curRound, eventLayoutGen, matchRoomId, matchStartTime, matchGen, requireCollectionEpoch);
 
             for (int i = 0; i < attr.EffectDatas.Count; i++)
             {
@@ -1873,6 +1953,7 @@ namespace MonsterPathPredictor.Runtime
             if (TryExtractLiveAttrEvents(eff, matchRoomId, matchStartTime, matchGen, out var rec, out bool hasSepBuff, out var buffRec))
             {
                 if (rec.HasAddMove) rec.AddMoveCauseId = attrCauseId;
+                if (rec.HasBuff) rec.BuffCauseId = attrCauseId;
                 rec.Seq = overrideEventSeq > 0 ? overrideEventSeq : overrideOrderSeq;
                 rec.OrderSeq = overrideOrderSeq > 0 ? overrideOrderSeq : rec.Seq;
                 rec.BaselineCutoffSeq = overrideBaselineCutoffSeq > 0 ? overrideBaselineCutoffSeq : rec.Seq;
@@ -1880,6 +1961,7 @@ namespace MonsterPathPredictor.Runtime
                 targetBatch.Attrs.Add(rec);
                 if (hasSepBuff)
                 {
+                    buffRec.BuffCauseId = attrCauseId;
                     buffRec.Seq = rec.Seq;
                     buffRec.OrderSeq = rec.OrderSeq;
                     buffRec.BaselineCutoffSeq = rec.BaselineCutoffSeq;
@@ -2035,6 +2117,8 @@ namespace MonsterPathPredictor.Runtime
             if (TryExtractLiveAttrEvents(eff, matchRoomId, matchStartTime, matchGen, out var rec, out bool hasSepBuff, out var buffRec))
             {
                 if (rec.HasAddMove) rec.AddMoveCauseId = attrCauseId;
+                if (rec.HasBuff) rec.BuffCauseId = attrCauseId;
+                if (hasSepBuff) buffRec.BuffCauseId = attrCauseId;
                 void StampAndEnqueue(LiveAttrEvent item)
                 {
                     long applySeq = ++_nextEventSeq;

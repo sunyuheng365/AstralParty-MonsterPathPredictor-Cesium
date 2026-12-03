@@ -1612,6 +1612,28 @@ namespace MonsterPathPredictor.Runtime
 
                 ResolveMonsterActiveSkillCooldown(pd, mid, heroId, awaitingHeroReplacement, out int activeSkillCdRem, out bool activeSkillCdKnown);
                 ResolveMonsterLonelyHaste(mid, heroId, extraAddMove, monsterBuffLedger, out bool hasLonelyHasteBuff, out bool hasLonelyHasteKnown);
+                int liveAttack = -1;
+                bool hasLiveAttack = !awaitingHeroReplacement && TryReadMonsterLiveAttack(pd, mid, out liveAttack);
+                if (!hasLiveAttack)
+                {
+                    try
+                    {
+                        var hAtk = pd != null && pd.player != null ? pd.player.Hero : null;
+                        if (hAtk != null && hAtk.Attack > 0)
+                        {
+                            int baseAtk = hAtk.Attack;
+                            if (hAtk.AdditionAttrs != null)
+                            {
+                                foreach (var kv in hAtk.AdditionAttrs)
+                                {
+                                    if (kv.Value != null) baseAtk += kv.Value.Attack;
+                                }
+                            }
+                            liveAttack = Math.Max(0, baseAtk);
+                        }
+                    }
+                    catch { }
+                }
                 var state = new MonsterState
                 {
                     MonsterId = mid,
@@ -1621,6 +1643,10 @@ namespace MonsterPathPredictor.Runtime
                     Hp = hp,
                     MaxHp = maxHp,
                     HasHp = hasHp,
+                    LiveAttack = liveAttack,
+                    HasLiveAttack = hasLiveAttack,
+                    Has1071HighDiffPassive = monsterBuffSummary.HasGawuHighDiffPassiveBuff,
+                    ActiveSkillDisabledThisRound = IsAzusa1026DisabledThisRound(mid, heroId),
                     IsNormalAggressive = isNormalAggressive,
                     IsThief = isThief,
                     InitiatesMovementCombat = initiatesMovementCombat,
@@ -1903,8 +1929,8 @@ namespace MonsterPathPredictor.Runtime
                         continue;
                     }
                     if (exp.HasHp && exp.Hp <= 0) continue;
-                    if (MonsterDiceModel.IsNonMovementCombatHero(exp.HeroId)) continue;
-                    if (MonsterClassifier.TryClassifyAggressive(exp.MonsterType) == false) continue;
+                    if (MonsterDiceModel.IsNonMovementCombatHero(exp.HeroId) && !MonsterDiceModel.HasModeledDirectDamageAbility(exp.HeroId)) continue;
+                    if (MonsterClassifier.TryClassifyAggressive(exp.MonsterType) == false && !MonsterDiceModel.HasModeledDirectDamageAbility(exp.HeroId)) continue;
                     if (exp.HeroId == 1004 && IsBossKnownSleeping(eid)) continue;
                     if (!exportedOnBoardThreatIds.Contains(eid))
                     {
@@ -1922,8 +1948,8 @@ namespace MonsterPathPredictor.Runtime
                     if (fp.Retired || _presenceLedger.IsMarkedDisappeared(sid) || explicitDeadMonsterIds.Contains(sid))
                         continue;
                     if (fp.HasHp && fp.Hp <= 0) continue;
-                    if (MonsterDiceModel.IsNonMovementCombatHero(fp.HeroId)) continue;
-                    if (MonsterClassifier.TryClassifyAggressive(fp.MonsterType) == false) continue;
+                    if (MonsterDiceModel.IsNonMovementCombatHero(fp.HeroId) && !MonsterDiceModel.HasModeledDirectDamageAbility(fp.HeroId)) continue;
+                    if (MonsterClassifier.TryClassifyAggressive(fp.MonsterType) == false && !MonsterDiceModel.HasModeledDirectDamageAbility(fp.HeroId)) continue;
                     if (fp.HeroId == 1004 && IsBossKnownSleeping(sid)) continue;
                     if (!exportedOnBoardThreatIds.Contains(sid))
                     {
@@ -1938,8 +1964,8 @@ namespace MonsterPathPredictor.Runtime
                 {
                     var amb = kv.Value;
                     if (amb.HasSpawnHp && amb.SpawnHp <= 0) continue;
-                    if (MonsterDiceModel.IsNonMovementCombatHero(amb.SpawnHeroId)) continue;
-                    if (MonsterClassifier.TryClassifyAggressive(amb.SpawnMonsterType) == false) continue;
+                    if (MonsterDiceModel.IsNonMovementCombatHero(amb.SpawnHeroId) && !MonsterDiceModel.HasModeledDirectDamageAbility(amb.SpawnHeroId)) continue;
+                    if (MonsterClassifier.TryClassifyAggressive(amb.SpawnMonsterType) == false && !MonsterDiceModel.HasModeledDirectDamageAbility(amb.SpawnHeroId)) continue;
                     if (amb.SpawnHeroId == 1004 && IsBossKnownSleeping(kv.Key)) continue;
                     if (!exportedOnBoardThreatIds.Contains(kv.Key))
                     {
@@ -1968,8 +1994,8 @@ namespace MonsterPathPredictor.Runtime
                     {
                         if (freshFp.Retired ||
                             (freshFp.HasHp && freshFp.Hp <= 0) ||
-                            MonsterDiceModel.IsNonMovementCombatHero(freshFp.HeroId) ||
-                            MonsterClassifier.TryClassifyAggressive(freshFp.MonsterType) == false ||
+                            (MonsterDiceModel.IsNonMovementCombatHero(freshFp.HeroId) && !MonsterDiceModel.HasModeledDirectDamageAbility(freshFp.HeroId)) ||
+                            (MonsterClassifier.TryClassifyAggressive(freshFp.MonsterType) == false && !MonsterDiceModel.HasModeledDirectDamageAbility(freshFp.HeroId)) ||
                             (freshFp.HeroId == 1004 && IsBossKnownSleeping(fid)))
                         {
                             continue;
@@ -1977,10 +2003,11 @@ namespace MonsterPathPredictor.Runtime
                     }
                     else if (_memories.TryGetValue(fid, out var freshMem))
                     {
+                        bool hasDirect = MonsterDiceModel.HasModeledDirectDamageAbility(freshMem.LastHeroId);
                         if ((freshMem.LastHasHp && freshMem.LastHp <= 0) ||
-                            !freshMem.LastIsNormalAggressive ||
-                            freshMem.LastIsThief ||
-                            MonsterDiceModel.IsNonMovementCombatHero(freshMem.LastHeroId) ||
+                            (!freshMem.LastIsNormalAggressive && !hasDirect) ||
+                            (freshMem.LastIsThief && !hasDirect) ||
+                            (MonsterDiceModel.IsNonMovementCombatHero(freshMem.LastHeroId) && !hasDirect) ||
                             (freshMem.LastHeroId == 1004 && IsBossKnownSleeping(fid)))
                         {
                             continue;
@@ -2019,20 +2046,24 @@ namespace MonsterPathPredictor.Runtime
                     // metadata and active memories so hidden passive units never overstate roster uncertainty.
                     if (_quarantinedMonsterMetaByUnit.TryGetValue(qid, out var qMeta))
                     {
-                        if (MonsterDiceModel.IsNonMovementCombatHero(qMeta.HeroId) ||
-                            MonsterClassifier.TryClassifyAggressive(qMeta.MonsterType) == false ||
+                        bool qHasDirect = MonsterDiceModel.HasModeledDirectDamageAbility(qMeta.HeroId);
+                        if ((MonsterDiceModel.IsNonMovementCombatHero(qMeta.HeroId) && !qHasDirect) ||
+                            (MonsterClassifier.TryClassifyAggressive(qMeta.MonsterType) == false && !qHasDirect) ||
                             (qMeta.HeroId == 1004 && IsBossKnownSleeping(qid)))
                         {
                             continue;
                         }
                     }
-                    if (_memories.TryGetValue(qid, out var qMem) &&
-                        (!qMem.LastIsNormalAggressive ||
-                         qMem.LastIsThief ||
-                         MonsterDiceModel.IsNonMovementCombatHero(qMem.LastHeroId) ||
-                         (qMem.LastHeroId == 1004 && IsBossKnownSleeping(qid))))
+                    if (_memories.TryGetValue(qid, out var qMem))
                     {
-                        continue;
+                        bool qMemHasDirect = MonsterDiceModel.HasModeledDirectDamageAbility(qMem.LastHeroId);
+                        if ((!qMem.LastIsNormalAggressive && !qMemHasDirect) ||
+                            (qMem.LastIsThief && !qMemHasDirect) ||
+                            (MonsterDiceModel.IsNonMovementCombatHero(qMem.LastHeroId) && !qMemHasDirect) ||
+                            (qMem.LastHeroId == 1004 && IsBossKnownSleeping(qid)))
+                        {
+                            continue;
+                        }
                     }
                     threatRosterIncomplete = true;
                 }
@@ -2533,6 +2564,8 @@ namespace MonsterPathPredictor.Runtime
                     Hp = m.LastHp,
                     MaxHp = m.LastMaxHp,
                     HasHp = m.LastHasHp,
+                    Has1071HighDiffPassive = phBuff.HasGawuHighDiffPassiveBuff,
+                    ActiveSkillDisabledThisRound = IsAzusa1026DisabledThisRound(mid, m.LastHeroId),
                     IsNormalAggressive = m.LastIsNormalAggressive,
                     IsThief = m.LastIsThief,
                     InitiatesMovementCombat = MonsterDiceModel.CanInitiateMovementCombat(m.LastHeroId, m.LastIsNormalAggressive, m.LastIsThief, phDice),
@@ -2577,10 +2610,11 @@ namespace MonsterPathPredictor.Runtime
                             !lm.State.IsCurrentlyActing &&
                             !lm.State.HasActedThisRound &&
                             (!lm.State.HasHp || lm.State.Hp > 0) &&
-                            MonsterDiceModel.HasUpcomingModeledActiveSkill(lm.State.HeroId);
+                            (MonsterDiceModel.HasUpcomingModeledActiveSkill(lm.State.HeroId) ||
+                             MonsterDiceModel.HasModeledDirectDamageAbility(lm.State.HeroId));
                         if (keepOffBoardSkillCaster)
                         {
-                            // R4-H2: Preserve off-board active-skill casters (1043/1045) in the logical threat roster
+                            // R4-H2 + v1.3: Preserve off-board active-skill / direct-damage casters in the logical threat roster
                             // with their hero, cooldown, and action order while keeping threatRosterIncomplete=true!
                             _latestLogicalThreatMonsters.Add(lm.State);
                             threatRosterIncomplete = true;
@@ -2601,13 +2635,12 @@ namespace MonsterPathPredictor.Runtime
 
         private static bool ShouldFlagOffBoardMonsterIncomplete(MonsterState st)
         {
-            return st != null &&
-                   (st.InitiatesMovementCombat || st.HasUnresolvedCombatState) &&
+            if (st == null || (st.HasHp && st.Hp <= 0) || st.HasActedThisRound) return false;
+            if (MonsterDiceModel.HasModeledDirectDamageAbility(st.HeroId) && !st.IsDormantSleeping) return true;
+            return (st.InitiatesMovementCombat || st.HasUnresolvedCombatState) &&
                    st.IsNormalAggressive &&
                    !st.IsThief &&
-                   !MonsterDiceModel.IsNonMovementCombatHero(st.HeroId) &&
-                   (!st.HasHp || st.Hp > 0) &&
-                   !st.HasActedThisRound;
+                   !MonsterDiceModel.IsNonMovementCombatHero(st.HeroId);
         }
     }
 }

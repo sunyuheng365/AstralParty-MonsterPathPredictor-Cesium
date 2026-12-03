@@ -203,6 +203,49 @@ namespace MonsterPathPredictor.ReplayCertifier
         }
     }
 
+    public sealed class DirectDamageAuditSummary
+    {
+        public Dictionary<string, MechanicAuditCounter> Skills { get; set; } = new(StringComparer.Ordinal)
+        {
+            ["pirate1004"] = new MechanicAuditCounter { Key = "pirate1004", Name = "海盗王嘎呜「100401」(苏醒/CD3/全局最高血4伤)" },
+            ["halberd1010"] = new MechanicAuditCounter { Key = "halberd1010", Name = "长戟灵体「101001」(7格内最高血2伤)" },
+            ["firecracker1016"] = new MechanicAuditCounter { Key = "firecracker1016", Name = "爆竹呱呱「101601」(4格内最高血实时攻击力)" },
+            ["jelly1022"] = new MechanicAuditCounter { Key = "jelly1022", Name = "果冻巫师「102201」(5格外最高血3伤)" },
+            ["azusa1026"] = new MechanicAuditCounter { Key = "azusa1026", Name = "天川真梦梓「102601」(5格内手牌<4 3伤/>20单伤禁用)" },
+            ["loudmouth1031"] = new MechanicAuditCounter { Key = "loudmouth1031", Name = "大嗓门「103101」(4格内全体2伤)" },
+            ["omen1038"] = new MechanicAuditCounter { Key = "omen1038", Name = "人工生命体—噩兆「103701」(Diff>=1/改造2伤)" },
+            ["chaos1039"] = new MechanicAuditCounter { Key = "chaos1039", Name = "人工生命体—混乱「103701」(全难度/改造2伤)" },
+            ["pinata1040"] = new MechanicAuditCounter { Key = "pinata1040", Name = "糖果皮纳塔「104011」(固定4步经过2伤)" },
+            ["gawu1071"] = new MechanicAuditCounter { Key = "gawu1071", Name = "孩子王嘎呜「107111/107113」(5格关注/≤60%血无条件3伤)" },
+            ["dino1072"] = new MechanicAuditCounter { Key = "dino1072", Name = "玩具恐龙「107201」(2格内全体2伤)" },
+            ["bear1073"] = new MechanicAuditCounter { Key = "bear1073", Name = "采集小熊「107301」(5格最近2伤+关注)" }
+        };
+
+        public long TotalMismatches
+        {
+            get
+            {
+                long total = 0;
+                foreach (var c in Skills.Values) total += c.Mismatches;
+                return total;
+            }
+        }
+
+        public void MergeFrom(DirectDamageAuditSummary o)
+        {
+            if (o?.Skills == null) return;
+            foreach (var kv in o.Skills)
+            {
+                if (!Skills.TryGetValue(kv.Key, out var cur))
+                {
+                    cur = new MechanicAuditCounter { Key = kv.Key, Name = kv.Value.Name };
+                    Skills[kv.Key] = cur;
+                }
+                cur.MergeFrom(kv.Value);
+            }
+        }
+    }
+
     public sealed class CertificationSummary
     {
         public int ReplaysAttempted;
@@ -262,6 +305,7 @@ namespace MonsterPathPredictor.ReplayCertifier
         public Dictionary<string, ProbBin> ProbBins = new();
         public FrontAuditStats FrontAudit = new();
         public MechanicAuditSummary MechanicAudit = new();
+        public DirectDamageAuditSummary DirectDamageAudit = new();
 
         public void MergeFrom(CertificationSummary other)
         {
@@ -291,6 +335,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
             FrontAudit.MergeFrom(other.FrontAudit);
             MechanicAudit.MergeFrom(other.MechanicAudit);
+            DirectDamageAudit.MergeFrom(other.DirectDamageAudit);
 
             foreach (var kv in other.Buckets) Buckets[kv.Key].MergeFrom(kv.Value);
             foreach (var kv in other.ByMap)

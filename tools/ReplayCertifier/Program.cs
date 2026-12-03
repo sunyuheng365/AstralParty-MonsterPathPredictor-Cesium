@@ -30,7 +30,7 @@ namespace MonsterPathPredictor.ReplayCertifier
     internal static class Program
     {
         private const string UsageText =
-            "Usage: ReplayCertifier --protocol-dir <dir> --maps <maps.json> [--maps <extra.json>] [--corpus <ids.txt>] [--cache-dir <dir>] [--save-cache] [--offline] [--concurrency 24] [--limit N] [--json-out report.json] [--md-out report.md] | --self-test";
+            "Usage: ReplayCertifier --protocol-dir <dir> --maps <maps.json> [--maps <extra.json>] [--corpus <ids.txt>] [--cache-dir <dir>] [--save-cache] [--offline] [--strict-all-gates] [--concurrency 24] [--limit N] [--json-out report.json] [--md-out report.md] | --self-test";
 
         public static bool TryParseArgs(string[] args, out CliOptions opts, out string error)
         {
@@ -59,6 +59,11 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (string.Equals(tok, "--offline", StringComparison.OrdinalIgnoreCase))
                 {
                     opts.Offline = true;
+                    continue;
+                }
+                if (string.Equals(tok, "--strict-all-gates", StringComparison.OrdinalIgnoreCase))
+                {
+                    opts.Thresholds.RequireAllGates = true;
                     continue;
                 }
 

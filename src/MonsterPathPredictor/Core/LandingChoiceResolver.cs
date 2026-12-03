@@ -126,8 +126,11 @@ namespace MonsterPathPredictor.Core
         {
             switch (kind)
             {
-                case LandingCandidateKind.CurrentStopPrompt: return 4;
-                case LandingCandidateKind.ForcedRoadblock: return 3;
+                case LandingCandidateKind.CurrentStopPrompt: return 7;
+                case LandingCandidateKind.ForcedReinforcedRoadblock: return 6;
+                case LandingCandidateKind.ForcedRoadblock: return 5;
+                case LandingCandidateKind.ForcedImmortalBrew: return 4;
+                case LandingCandidateKind.ForcedGourdDrink: return 3;
                 case LandingCandidateKind.OptionalFillingStation: return 2;
                 case LandingCandidateKind.OptionalOwnBorn: return 1;
                 default: return 0;
@@ -257,6 +260,38 @@ namespace MonsterPathPredictor.Core
             return specs;
         }
 
+        /// <summary>
+        /// Resolves candidates for an active teammate <c>Move</c> (<c>5027</c>) prompt directly from the board graph
+        /// when <c>RoadLineManager</c> is not actively running for a non-local teammate (Codex #9).
+        /// Shares the exact same stop-aware traversal and forced-stop precedence as local movement.
+        /// </summary>
+        public static List<LandingCandidateSpec> ResolveTeammateMoveCandidates(
+            BoardGraph board,
+            int standLandId,
+            int canStep,
+            IReadOnlyCollection<int> allowedFirstEdges,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            int actorBornLandId,
+            bool actorIgnoresRoadblocks)
+        {
+            var specs = new List<LandingCandidateSpec>();
+            if (board == null || !board.Contains(standLandId) || canStep <= 0 || allowedFirstEdges == null)
+                return specs;
+
+            var validFirstEdges = FilterValidFirstEdges(board, standLandId, allowedFirstEdges);
+            if (validFirstEdges.Count == 0)
+                return specs;
+
+            var merged = new Dictionary<int, LandingCandidateKind>(16);
+            CollectStopAwareCandidates(board, standLandId, canStep, validFirstEdges, tileStops, actorBornLandId, actorIgnoresRoadblocks, merged);
+            foreach (var kv in merged)
+            {
+                specs.Add(new LandingCandidateSpec(kv.Key, kv.Value));
+            }
+            specs.Sort((a, b) => a.LandId.CompareTo(b.LandId));
+            return specs;
+        }
+
         private static bool ValidatePartialSearchPaths(
             BoardGraph board,
             int standLandId,
@@ -309,10 +344,12 @@ namespace MonsterPathPredictor.Core
                     int cur = path[si];
                     TileStopFlags flags = TileStopFlags.None;
                     if (tileStops != null) tileStops.TryGetValue(cur, out flags);
-                    bool isRoadblock = !actorIgnoresRoadblocks && (flags & TileStopFlags.ForcedRoadblock) != 0;
-                    if (isRoadblock)
+                    var forcedKind = !actorIgnoresRoadblocks
+                        ? LandingCandidateSpec.SelectHighestForcedStopKind(flags)
+                        : LandingCandidateKind.Terminal;
+                    if (forcedKind != LandingCandidateKind.Terminal)
                     {
-                        MergeCandidateKind(merged, cur, LandingCandidateKind.ForcedRoadblock);
+                        MergeCandidateKind(merged, cur, forcedKind);
                         truncatedByRoadblock = true;
                         break;
                     }
@@ -367,7 +404,7 @@ namespace MonsterPathPredictor.Core
             // + bounded matrix squaring (n <= 256) / 2-vector bitset stepping (n > 256).
             var edgeIndexByPair = new Dictionary<long, int>(Math.Min(canStep, 128));
             var edgeCur = new List<int>(32);
-            var edgeIsRoadblock = new List<bool>(32);
+            var edgeForcedKind = new List<LandingCandidateKind>(32);
             var edgeFirstSucc = new List<int>(32);
             var edgeExtraStart = new List<int>(32);
             var edgeExtraCount = new List<int>(32);
@@ -388,8 +425,10 @@ namespace MonsterPathPredictor.Core
                 edgeCur.Add(cur);
                 TileStopFlags fl = TileStopFlags.None;
                 if (tileStops != null) tileStops.TryGetValue(cur, out fl);
-                bool rb = !actorIgnoresRoadblocks && (fl & TileStopFlags.ForcedRoadblock) != 0;
-                edgeIsRoadblock.Add(rb);
+                var fk = !actorIgnoresRoadblocks
+                    ? LandingCandidateSpec.SelectHighestForcedStopKind(fl)
+                    : LandingCandidateKind.Terminal;
+                edgeForcedKind.Add(fk);
                 edgeFirstSucc.Add(-1);
                 edgeExtraStart.Add(-1);
                 edgeExtraCount.Add(0);
@@ -414,8 +453,7 @@ namespace MonsterPathPredictor.Core
                 for (int i = 0; i < initialIndices.Count; i++)
                 {
                     int idx = initialIndices[i];
-                    MergeCandidateKind(merged, edgeCur[idx],
-                        edgeIsRoadblock[idx] ? LandingCandidateKind.ForcedRoadblock : LandingCandidateKind.Terminal);
+                    MergeCandidateKind(merged, edgeCur[idx], edgeForcedKind[idx]);
                 }
                 return;
             }
@@ -424,7 +462,7 @@ namespace MonsterPathPredictor.Core
             for (int i = 0; i < initialIndices.Count; i++) edgePrev.Add(standLandId);
 
             // 1. BFS up to depth (canStep - 1) discovers ALL reachable directed edges, records ALL intermediate
-            //    forced roadblocks and optional stops, and builds the exact transition list edgeOut[idx]!
+            //    forced stops (roadblocks/brews) and optional stops, and builds the exact transition list edgeOut[idx]!
             while (bfsQueue.Count > 0)
             {
                 var (idx, dist) = bfsQueue.Dequeue();
@@ -433,10 +471,10 @@ namespace MonsterPathPredictor.Core
 
                 if (dist < canStep)
                 {
-                    if (edgeIsRoadblock[idx])
+                    if (edgeForcedKind[idx] != LandingCandidateKind.Terminal)
                     {
-                        MergeCandidateKind(merged, cur, LandingCandidateKind.ForcedRoadblock);
-                        continue; // Roadblock truncates this branch
+                        MergeCandidateKind(merged, cur, edgeForcedKind[idx]);
+                        continue; // Forced stop truncates this branch
                     }
 
                     TileStopFlags fl = TileStopFlags.None;
@@ -637,8 +675,7 @@ namespace MonsterPathPredictor.Core
                     int idx = (w << 6) + bit;
                     if (idx < n)
                     {
-                        MergeCandidateKind(merged, edgeCur[idx],
-                            edgeIsRoadblock[idx] ? LandingCandidateKind.ForcedRoadblock : LandingCandidateKind.Terminal);
+                        MergeCandidateKind(merged, edgeCur[idx], edgeForcedKind[idx]);
                     }
                 }
             }
@@ -670,16 +707,18 @@ namespace MonsterPathPredictor.Core
                 {
                     TileStopFlags fl = TileStopFlags.None;
                     if (tileStops != null) tileStops.TryGetValue(cur, out fl);
-                    bool isRb = !actorIgnoresRoadblocks && (fl & TileStopFlags.ForcedRoadblock) != 0;
+                    var forcedKind = !actorIgnoresRoadblocks
+                        ? LandingCandidateSpec.SelectHighestForcedStopKind(fl)
+                        : LandingCandidateKind.Terminal;
 
                     if (dist >= canStep)
                     {
-                        MergeCandidateKind(merged, cur, isRb ? LandingCandidateKind.ForcedRoadblock : LandingCandidateKind.Terminal);
+                        MergeCandidateKind(merged, cur, forcedKind);
                         break;
                     }
-                    if (isRb)
+                    if (forcedKind != LandingCandidateKind.Terminal)
                     {
-                        MergeCandidateKind(merged, cur, LandingCandidateKind.ForcedRoadblock);
+                        MergeCandidateKind(merged, cur, forcedKind);
                         break;
                     }
                     if ((fl & TileStopFlags.OptionalFillingStation) != 0)
@@ -730,8 +769,10 @@ namespace MonsterPathPredictor.Core
                             }
                             TileStopFlags termFl = TileStopFlags.None;
                             if (tileStops != null) tileStops.TryGetValue(cur, out termFl);
-                            bool termRb = !actorIgnoresRoadblocks && (termFl & TileStopFlags.ForcedRoadblock) != 0;
-                            MergeCandidateKind(merged, cur, termRb ? LandingCandidateKind.ForcedRoadblock : LandingCandidateKind.Terminal);
+                            var termKind = !actorIgnoresRoadblocks
+                                ? LandingCandidateSpec.SelectHighestForcedStopKind(termFl)
+                                : LandingCandidateKind.Terminal;
+                            MergeCandidateKind(merged, cur, termKind);
                             break;
                         }
                     }

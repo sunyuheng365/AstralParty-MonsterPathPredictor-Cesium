@@ -113,10 +113,99 @@ namespace MonsterPathPredictor.Core
 
         public const int BuffIdSkillDamageInvuln_107 = 1071101;
         public const int BuffIdWhetstoneLowHpMinusOne_50082 = 5008201;
+        public const int BuffIdWhetstoneActiveMinusOne_50082 = 5008202;
         public const int BuffIdNancyFirewall_120 = 1201202;
         public const int BuffIdNancyPvePassive_120 = 1201301;
+        /// <summary>Nancy Lu PVE passive reduces skill damage by -1 for monsters strictly beyond 2 tiles (dist &gt; 2).</summary>
         public const int NancyFirewallDamageReductionMaxRange = 2;
+        public const int NancyFirewallDamageReductionMinExclusiveRange = 2;
         public const int BuffIdBerserkVulnPlusOne_20008 = 2000801;
+        public const int BuffIdTrueCulpritVulnPlusTwo_1067 = 10671302;
+        public const int BuffIdMapShieldMinusTwo_8000001 = 8000001;
+        public const int BuffIdRelicMinusOne_5007002 = 5007002;
+        public const int BuffIdHero106VirtualLowHp_1060102 = 1060102;
+        public const int BuffIdPartner306Reduce_3061301 = 3061301;
+        public const int HeroIdPartner306 = 306;
+        public const int Partner306ReduceMaxRange = 4;
+        public const int BuffIdRelicShieldMinusTwoPerStack_5006001 = 5006001;
+        public const int BuffIdFirecrackerAtkPlusOne_10150101 = 10150101;
+
+        public const int HeroIdPirateBoss_1004 = 1004;
+        public const int SkillIdPirateShot_100401 = 100401;
+        public const int PirateShotDamage = 4;
+        public const int PirateShotCooldown = 3;
+
+        public const int HeroIdHalberd_1010 = 1010;
+        public const int SkillIdHalberdPoison_101001 = 101001;
+        public const int HalberdRange = 7;
+        public const int HalberdDamage = 2;
+        public const int HalberdCooldown = 1;
+
+        public const int HeroIdFirecracker_1016 = 1016;
+        public const int SkillIdFirecracker_101601 = 101601;
+        public const int FirecrackerRange = 4;
+        public const int FirecrackerCooldown = 1;
+
+        public const int HeroIdJellyMage_1022 = 1022;
+        public const int SkillIdJellyMissile_102201 = 102201;
+        public const int JellyMissileMinExclusiveRange = 5;
+        public const int JellyMissileDamage = 3;
+        public const int JellyMissileCooldown = 1;
+
+        public const int HeroIdDreamAzusa_1026 = 1026;
+        public const int SkillIdDreamDiscard_102601 = 102601;
+        public const int DreamDiscardRange = 5;
+        public const int DreamDiscardCardThreshold = 4;
+        public const int DreamDiscardDamage = 3;
+        public const int DreamDiscardCooldown = 1;
+        public const int DreamSingleHitDisableThreshold = 20;
+
+        public const int HeroIdLoudmouth_1031 = 1031;
+        public const int SkillIdLoudmouth_103101 = 103101;
+        public const int LoudmouthRange = 4;
+        public const int LoudmouthDamage = 2;
+        public const int LoudmouthCooldown = 1;
+
+        public const int HeroIdOmen_1038 = 1038;
+        public const int HeroIdChaos_1039 = 1039;
+        public const int SkillIdHomunculusDrain_103701 = 103701;
+        public const int OmenDrainMinDifficulty = 1;
+        public const int HomunculusDrainDamage = 2;
+        public const int HomunculusDrainCooldown = 2;
+        public const int BuffIdRemold_10009 = 10009;
+
+        public const int HeroIdPinata_1040 = 1040;
+        public const int SkillIdPinataPass_104011 = 104011;
+        public const int PinataPassDamage = 2;
+
+        public const int HeroIdGawuKid_1071 = 1071;
+        public const int SkillIdGawuLowDiff_107111 = 107111;
+        public const int SkillIdGawuHighDiff_107113 = 107113;
+        public const int BuffIdGawuLowDiffPassive_10711101 = 10711101;
+        public const int BuffIdGawuHighDiffPassive_10711301 = 10711301;
+        public const int BuffIdGawuAttention_10711103 = 10711103;
+        public const int GawuRange = 5;
+        public const int GawuDamage = 3;
+        public const int GawuHighDiffMinDifficulty = 2;
+
+        public const int HeroIdToyDino_1072 = 1072;
+        public const int SkillIdToyDino_107201 = 107201;
+        public const int ToyDinoRange = 2;
+        public const int ToyDinoDamage = 2;
+        public const int ToyDinoCooldown = 1;
+
+        public const int HeroIdCollectorBear_1073 = 1073;
+        public const int SkillIdCollectorBear_107301 = 107301;
+        public const int CollectorBearRange = 5;
+        public const int CollectorBearDamage = 2;
+        public const int CollectorBearCooldown = 2;
+
+        public const int BuffIdRoadblock_210001 = 210001;
+        public const int BuffIdReinforcedRoadblock_210101 = 210101;
+        public const int BuffIdGourdDrink_1301204 = 1301204;
+        public const int BuffIdImmortalBrew_1301206 = 1301206;
+        public const int GourdDrinkHealAmount = 2;
+        public const int ImmortalBrewHealAmount = 3;
 
         public static bool IsSkillDamageInvulnBuff(int buffId)
         {
@@ -125,12 +214,19 @@ namespace MonsterPathPredictor.Core
 
         public static bool IsSkillDamageMinusOneBuff(int buffId)
         {
-            return buffId == BuffIdWhetstoneLowHpMinusOne_50082 || buffId == BuffIdNancyFirewall_120;
+            return buffId == BuffIdWhetstoneLowHpMinusOne_50082 ||
+                   buffId == BuffIdWhetstoneActiveMinusOne_50082 ||
+                   buffId == BuffIdNancyFirewall_120;
         }
 
         public static bool IsSkillDamagePlusOneVulnBuff(int buffId)
         {
             return buffId == BuffIdBerserkVulnPlusOne_20008;
+        }
+
+        public static bool IsGawuLowHpUnconditionalActive(int monsterHp, int monsterMaxHp)
+        {
+            return monsterHp > 0 && monsterMaxHp > 0 && (long)monsterHp * 5L <= (long)monsterMaxHp * 3L;
         }
 
         /// <summary>
@@ -155,6 +251,194 @@ namespace MonsterPathPredictor.Core
                 out maxDmg);
         }
 
+        /// <summary>
+        /// Unified empirically verified skill-damage bounds calculator shared across ALL 12 direct-damage
+        /// PVE monster skills, Crane teleport, HUD formatting, and ReplayCertifier audits (Codex #4, #5).
+        /// Accounts for: 1071101 invuln (single-hit), 8000001 (-2), 5008201/5008202 (-1 when hp &lt;= 50%),
+        /// Nancy 1201301 (+1201202) (-1 strictly at dist &gt; 2 with int.MaxValue guard; post-TP dist for Crane),
+        /// 5007002 (-1), 1060101/1060102 (-1), 5006001 (-2*stacks), 3061301 (-1 when Hero 306 alive within &lt;=4),
+        /// 2000801 (+1 per stack), 10671302 (+2), and conservative bounds for incomplete buff inventories.
+        /// </summary>
+        public static void GetFeasibleSkillDamageBounds(
+            int baseDamage,
+            bool hasCompleteBuffInventory,
+            bool hasActiveShield1071101,
+            bool hasMapMinusTwo8000001,
+            bool hasUnconditionalMinusOne,
+            bool hasWhetstone50082,
+            bool hasWhetstoneActive5008202,
+            int preHpMin,
+            int preHpMax,
+            int maxHp,
+            bool hasNancyFirewall1201202,
+            bool hasNancyPassive1201301,
+            int distanceSteps,
+            bool hasVulnPlusOne2000801,
+            bool hasTrueCulpritPlusTwo10671302,
+            bool allowUnobservedTrueCulprit,
+            bool allowUnobservedMapMinusTwo,
+            out int minDmg,
+            out int maxDmg)
+        {
+            GetFeasibleSkillDamageBounds(
+                baseDamage,
+                hasCompleteBuffInventory,
+                hasActiveShield1071101,
+                hasMapMinusTwo8000001,
+                hasUnconditionalMinusOne,
+                hasWhetstone50082,
+                hasWhetstoneActive5008202,
+                preHpMin,
+                preHpMax,
+                maxHp,
+                hasNancyFirewall1201202,
+                hasNancyPassive1201301,
+                distanceSteps,
+                hasVulnPlusOne2000801,
+                hasTrueCulpritPlusTwo10671302,
+                allowUnobservedTrueCulprit,
+                allowUnobservedMapMinusTwo,
+                extraFlatReduction: 0,
+                vulnPlusOneStacks: hasVulnPlusOne2000801 ? 1 : 0,
+                out minDmg,
+                out maxDmg);
+        }
+
+        public static void GetFeasibleSkillDamageBounds(
+            int baseDamage,
+            bool hasCompleteBuffInventory,
+            bool hasActiveShield1071101,
+            bool hasMapMinusTwo8000001,
+            bool hasUnconditionalMinusOne,
+            bool hasWhetstone50082,
+            bool hasWhetstoneActive5008202,
+            int preHpMin,
+            int preHpMax,
+            int maxHp,
+            bool hasNancyFirewall1201202,
+            bool hasNancyPassive1201301,
+            int distanceSteps,
+            bool hasVulnPlusOne2000801,
+            bool hasTrueCulpritPlusTwo10671302,
+            bool allowUnobservedTrueCulprit,
+            bool allowUnobservedMapMinusTwo,
+            int extraFlatReduction,
+            int vulnPlusOneStacks,
+            out int minDmg,
+            out int maxDmg)
+        {
+            GetFeasibleSkillDamageBounds(
+                baseDamage,
+                hasCompleteBuffInventory,
+                hasActiveShield1071101,
+                hasMapMinusTwo8000001,
+                hasUnconditionalMinusOne,
+                hasWhetstone50082,
+                hasWhetstoneActive5008202,
+                preHpMin,
+                preHpMax,
+                maxHp,
+                hasNancyFirewall1201202,
+                hasNancyPassive1201301,
+                distanceSteps,
+                hasVulnPlusOne2000801,
+                hasTrueCulpritPlusTwo10671302,
+                allowUnobservedTrueCulprit,
+                allowUnobservedMapMinusTwo,
+                extraFlatReductionMin: extraFlatReduction,
+                extraFlatReductionMax: extraFlatReduction,
+                vulnPlusOneStacks: vulnPlusOneStacks,
+                out minDmg,
+                out maxDmg);
+        }
+
+        public static void GetFeasibleSkillDamageBounds(
+            int baseDamage,
+            bool hasCompleteBuffInventory,
+            bool hasActiveShield1071101,
+            bool hasMapMinusTwo8000001,
+            bool hasUnconditionalMinusOne,
+            bool hasWhetstone50082,
+            bool hasWhetstoneActive5008202,
+            int preHpMin,
+            int preHpMax,
+            int maxHp,
+            bool hasNancyFirewall1201202,
+            bool hasNancyPassive1201301,
+            int distanceSteps,
+            bool hasVulnPlusOne2000801,
+            bool hasTrueCulpritPlusTwo10671302,
+            bool allowUnobservedTrueCulprit,
+            bool allowUnobservedMapMinusTwo,
+            int extraFlatReductionMin,
+            int extraFlatReductionMax,
+            int vulnPlusOneStacks,
+            out int minDmg,
+            out int maxDmg)
+        {
+            if (baseDamage <= 0)
+            {
+                minDmg = 0;
+                maxDmg = 0;
+                return;
+            }
+
+            // 1. Whetstone 5008201/5008202 (-1): empirically verified <= 50% MaxHp (7/14 = 50% triggers -1).
+            bool whetGuaranteed = hasWhetstoneActive5008202 ||
+                (hasWhetstone50082 && preHpMax > 0 && maxHp > 0 && (long)preHpMax * 2L <= maxHp);
+            bool whetPossible = whetGuaranteed ||
+                (hasWhetstone50082 && (preHpMin <= 0 || maxHp <= 0 || (long)preHpMin * 2L <= maxHp));
+
+            // 2. Nancy Lu 1201301 / 1201202 (-1 strictly for distance > 2 at damage time, guarded against int.MaxValue sentinel):
+            // Empirically verified on 1,800 real replays (43 cases across 1004/1010/1022/1031/1071/1073, e.g. 1795431497964725 R11,
+            // 1794671696270685 R5/R10, 1794737063202039 R3/R4/R5): holding BOTH 1201301 && 1201202 guarantees -1 at dist > 2,
+            // while holding EITHER 1201301 OR 1201202 alone at dist > 2 conditionally triggers -1 (so [base-1, base] is exact!).
+            bool validDist = distanceSteps >= 0 && distanceSteps < int.MaxValue;
+            bool distGt2 = validDist && distanceSteps > NancyFirewallDamageReductionMinExclusiveRange;
+            bool distUnknown = distanceSteps < 0;
+            bool nancyGuaranteed = hasNancyPassive1201301 && hasNancyFirewall1201202 && distGt2;
+            bool nancyPossible = nancyGuaranteed ||
+                ((hasNancyPassive1201301 || hasNancyFirewall1201202) && (distGt2 || distUnknown));
+
+            bool whetOrLegacyGuaranteed = hasUnconditionalMinusOne || whetGuaranteed;
+            bool whetOrLegacyPossible = whetOrLegacyGuaranteed || whetPossible;
+
+            int extraRedMin = extraFlatReductionMin > 0 ? extraFlatReductionMin : 0;
+            int extraRedMax = Math.Max(extraRedMin, extraFlatReductionMax > 0 ? extraFlatReductionMax : 0);
+            int minusMin = extraRedMin;
+            if (hasMapMinusTwo8000001) minusMin += 2;
+            if (whetOrLegacyGuaranteed) minusMin += 1;
+            if (nancyGuaranteed) minusMin += 1;
+
+            int minusMax = extraRedMax;
+            if (hasMapMinusTwo8000001 || (!hasCompleteBuffInventory && allowUnobservedMapMinusTwo)) minusMax += 2;
+            if (whetOrLegacyPossible || !hasCompleteBuffInventory) minusMax += 1;
+            if (nancyPossible || !hasCompleteBuffInventory) minusMax += 1;
+            if (!hasCompleteBuffInventory) minusMax += 4; // Unobserved 5006001 (-2*k) / 5007002 (-1) / 3061301 (-1)
+
+            int effVulnStacks = Math.Max(hasVulnPlusOne2000801 ? 1 : 0, vulnPlusOneStacks > 0 ? vulnPlusOneStacks : 0);
+            int vulnMin = effVulnStacks + (hasTrueCulpritPlusTwo10671302 ? 2 : 0);
+            // V13-R1-M8: Partial inventory allows multi-stack unobserved 2000801 (empirically observed up to 2 stacks).
+            int maxVulnStacks = !hasCompleteBuffInventory ? Math.Max(effVulnStacks + 1, 2) : effVulnStacks;
+            int vulnMax = maxVulnStacks +
+                          ((hasTrueCulpritPlusTwo10671302 || (!hasCompleteBuffInventory && allowUnobservedTrueCulprit)) ? 2 : 0);
+
+            int invStart = hasActiveShield1071101 ? 1 : 0;
+            int invEnd = (!hasCompleteBuffInventory || hasActiveShield1071101) ? 1 : 0;
+
+            int lo = int.MaxValue;
+            int hi = 0;
+            for (int inv = invStart; inv <= invEnd; inv++)
+            {
+                int candLo = inv != 0 ? 0 : Math.Max(0, baseDamage + vulnMin - minusMax);
+                int candHi = inv != 0 ? 0 : Math.Max(0, baseDamage + vulnMax - minusMin);
+                if (candLo < lo) lo = candLo;
+                if (candHi > hi) hi = candHi;
+            }
+            minDmg = lo == int.MaxValue ? 0 : lo;
+            maxDmg = hi;
+        }
+
         public static void GetExactCraneStrikeDamageBounds(
             bool hasCompleteBuffInventory,
             bool hasInvuln,
@@ -169,15 +453,26 @@ namespace MonsterPathPredictor.Core
             out int minDmg,
             out int maxDmg)
         {
-            bool whetstoneGuaranteed = hasWhetstone50082 && preHp > 0 && maxHp > 0 && (long)preHp * 2L < maxHp;
-            bool whetstonePossible = whetstoneGuaranteed || (hasWhetstone50082 && (preHp <= 0 || maxHp <= 0));
-            bool firewallGuaranteed = hasNancyFirewall1201202 && hasNancyPassive1201301 &&
-                                      preTeleportDistance >= 0 && preTeleportDistance <= NancyFirewallDamageReductionMaxRange;
-            bool firewallPossible = firewallGuaranteed ||
-                                    (hasNancyFirewall1201202 && (hasNancyPassive1201301 || !hasCompleteBuffInventory) && preTeleportDistance < 0);
-            int minusMin = (hasUnconditionalMinusOne || whetstoneGuaranteed || firewallGuaranteed) ? 1 : 0;
-            int minusMax = (!hasCompleteBuffInventory || minusMin == 1 || whetstonePossible || firewallPossible) ? 1 : 0;
-            GetFeasibleCraneDamageBoundsCore(hasCompleteBuffInventory, hasInvuln, minusMin, minusMax, hasVuln, out minDmg, out maxDmg);
+            GetFeasibleSkillDamageBounds(
+                CraneTeleportDamage,
+                hasCompleteBuffInventory,
+                hasActiveShield1071101: hasInvuln,
+                hasMapMinusTwo8000001: false,
+                hasUnconditionalMinusOne: hasUnconditionalMinusOne,
+                hasWhetstone50082: hasWhetstone50082,
+                hasWhetstoneActive5008202: false,
+                preHpMin: preHp,
+                preHpMax: preHp,
+                maxHp: maxHp,
+                hasNancyFirewall1201202: hasNancyFirewall1201202,
+                hasNancyPassive1201301: hasNancyPassive1201301,
+                distanceSteps: preTeleportDistance,
+                hasVulnPlusOne2000801: hasVuln,
+                hasTrueCulpritPlusTwo10671302: false,
+                allowUnobservedTrueCulprit: false,
+                allowUnobservedMapMinusTwo: false,
+                out minDmg,
+                out maxDmg);
         }
 
         private static void GetFeasibleCraneDamageBoundsCore(
@@ -247,28 +542,140 @@ namespace MonsterPathPredictor.Core
         public const int HeroIdPhoenix_1053 = 1053;
         public const int PhoenixLowHpMoveBonus = 2;
 
-        public static bool IsForcedRoadblockLandBuff(int buffId)
+        public static TileStopFlags ClassifyForcedStopLandBuff(int buffId)
         {
-            return buffId == 210001 || buffId == 210101 || buffId == 1301204 || buffId == 1301206;
+            switch (buffId)
+            {
+                case BuffIdRoadblock_210001: return TileStopFlags.ForcedRoadblock;
+                case BuffIdReinforcedRoadblock_210101: return TileStopFlags.ForcedReinforcedRoadblock;
+                case BuffIdGourdDrink_1301204: return TileStopFlags.ForcedGourdDrink;
+                case BuffIdImmortalBrew_1301206: return TileStopFlags.ForcedImmortalBrew;
+                default: return TileStopFlags.None;
+            }
         }
 
-        public static bool HasUpcomingModeledActiveSkill(int heroId)
+        public static bool IsForcedRoadblockLandBuff(int buffId)
+        {
+            return ClassifyForcedStopLandBuff(buffId) != TileStopFlags.None;
+        }
+
+        public static bool IsV12SwallowOrCraneHero(int heroId)
         {
             return heroId == HeroIdSwallow_1043 || heroId == HeroIdCrane_1045;
         }
 
+        public static bool HasUpcomingModeledActiveSkill(int heroId)
+        {
+            return GetModeledActiveSkillId(heroId) > 0;
+        }
+
+        public static bool HasModeledDirectDamageAbility(int heroId)
+        {
+            switch (heroId)
+            {
+                case HeroIdPirateBoss_1004:
+                case HeroIdHalberd_1010:
+                case HeroIdFirecracker_1016:
+                case HeroIdJellyMage_1022:
+                case HeroIdDreamAzusa_1026:
+                case HeroIdLoudmouth_1031:
+                case HeroIdOmen_1038:
+                case HeroIdChaos_1039:
+                case HeroIdPinata_1040:
+                case HeroIdCrane_1045:
+                case HeroIdGawuKid_1071:
+                case HeroIdToyDino_1072:
+                case HeroIdCollectorBear_1073:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        public static bool OmitsSnapshotSkillCdKey(int heroId)
+        {
+            return heroId == HeroIdPirateBoss_1004;
+        }
+
         public static int GetDefaultModeledSkillCooldown(int heroId)
         {
-            if (heroId == HeroIdSwallow_1043) return SwallowHasteCooldown;
-            if (heroId == HeroIdCrane_1045) return CraneTeleportCooldown;
-            return 0;
+            switch (heroId)
+            {
+                case HeroIdSwallow_1043: return SwallowHasteCooldown;
+                case HeroIdCrane_1045: return CraneTeleportCooldown;
+                case HeroIdPirateBoss_1004: return PirateShotCooldown;
+                case HeroIdHalberd_1010: return HalberdCooldown;
+                case HeroIdFirecracker_1016: return FirecrackerCooldown;
+                case HeroIdJellyMage_1022: return JellyMissileCooldown;
+                case HeroIdDreamAzusa_1026: return DreamDiscardCooldown;
+                case HeroIdLoudmouth_1031: return LoudmouthCooldown;
+                case HeroIdOmen_1038:
+                case HeroIdChaos_1039: return HomunculusDrainCooldown;
+                case HeroIdToyDino_1072: return ToyDinoCooldown;
+                case HeroIdCollectorBear_1073: return CollectorBearCooldown;
+                default: return 0;
+            }
         }
 
         public static int GetModeledActiveSkillId(int heroId)
         {
-            if (heroId == HeroIdSwallow_1043) return SkillIdSwallowHaste_104301;
-            if (heroId == HeroIdCrane_1045) return SkillIdCraneTeleport_104501;
-            return 0;
+            switch (heroId)
+            {
+                case HeroIdSwallow_1043: return SkillIdSwallowHaste_104301;
+                case HeroIdCrane_1045: return SkillIdCraneTeleport_104501;
+                case HeroIdPirateBoss_1004: return SkillIdPirateShot_100401;
+                case HeroIdHalberd_1010: return SkillIdHalberdPoison_101001;
+                case HeroIdFirecracker_1016: return SkillIdFirecracker_101601;
+                case HeroIdJellyMage_1022: return SkillIdJellyMissile_102201;
+                case HeroIdDreamAzusa_1026: return SkillIdDreamDiscard_102601;
+                case HeroIdLoudmouth_1031: return SkillIdLoudmouth_103101;
+                case HeroIdOmen_1038:
+                case HeroIdChaos_1039: return SkillIdHomunculusDrain_103701;
+                case HeroIdToyDino_1072: return SkillIdToyDino_107201;
+                case HeroIdCollectorBear_1073: return SkillIdCollectorBear_107301;
+                default: return 0;
+            }
+        }
+
+        public static bool IsModeledActiveSkillId(int skillId)
+        {
+            switch (skillId)
+            {
+                case SkillIdSwallowHaste_104301:
+                case SkillIdCraneTeleport_104501:
+                case SkillIdPirateShot_100401:
+                case SkillIdHalberdPoison_101001:
+                case SkillIdFirecracker_101601:
+                case SkillIdJellyMissile_102201:
+                case SkillIdDreamDiscard_102601:
+                case SkillIdLoudmouth_103101:
+                case SkillIdHomunculusDrain_103701:
+                case SkillIdToyDino_107201:
+                case SkillIdCollectorBear_107301:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        public static int ResolveHeroIdForActiveSkill(int skillId, int casterHeroIdHint = 0)
+        {
+            if (casterHeroIdHint > 0 && GetModeledActiveSkillId(casterHeroIdHint) == skillId)
+                return casterHeroIdHint;
+            switch (skillId)
+            {
+                case SkillIdSwallowHaste_104301: return HeroIdSwallow_1043;
+                case SkillIdCraneTeleport_104501: return HeroIdCrane_1045;
+                case SkillIdPirateShot_100401: return HeroIdPirateBoss_1004;
+                case SkillIdHalberdPoison_101001: return HeroIdHalberd_1010;
+                case SkillIdFirecracker_101601: return HeroIdFirecracker_1016;
+                case SkillIdJellyMissile_102201: return HeroIdJellyMage_1022;
+                case SkillIdDreamDiscard_102601: return HeroIdDreamAzusa_1026;
+                case SkillIdLoudmouth_103101: return HeroIdLoudmouth_1031;
+                case SkillIdToyDino_107201: return HeroIdToyDino_1072;
+                case SkillIdCollectorBear_107301: return HeroIdCollectorBear_1073;
+                default: return 0; // 103701 is shared by 1038 & 1039 -> requires casterHeroIdHint!
+            }
         }
 
         /// <summary>

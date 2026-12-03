@@ -282,14 +282,21 @@ namespace MonsterPathPredictor.Tests
             Assert.True(phOneHp.HasUnresolvedThreats);
             Assert.False(phOneHp.IsAnyAttackExactCertain);
 
-            // 3. 姬梦枫（友方）1050 & 爆竹呱呱 1016 NEVER initiate movement combat.
+            // 3. 姬梦枫（友方）1050 & 爆竹呱呱 1016 NEVER initiate movement combat; 1016 now reports its <=4-tile skill direct damage (v1.3).
             var friendly1050 = MakeMonster(403, 1050, "姬梦枫（友方）", 0, rank: 1);
             var firecracker1016 = MakeMonster(404, 1016, "爆竹呱呱", 0, rank: 2);
+            var friendlyOnly = LandingThreatPredictor.EvaluateCandidate(
+                board, new[] { friendly1050 }, new[] { MakePlayer(1, 1, 1) }, 1, 1,
+                context: new LandingEvaluationContext { Difficulty = 3 });
+            Assert.Empty(friendlyOnly.Entries);
+            Assert.True(friendlyOnly.IsSafe);
+
             var peaceful = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { friendly1050, firecracker1016 }, new[] { MakePlayer(1, 1, 1) }, 1, 1,
                 context: new LandingEvaluationContext { Difficulty = 3 });
             Assert.Empty(peaceful.Entries);
-            Assert.True(peaceful.IsSafe);
+            Assert.True(peaceful.HasAnyDirectDamage);
+            Assert.Equal(1016, peaceful.DirectDamageEntries[0].HeroId);
         }
 
         [Fact]
@@ -1491,22 +1498,30 @@ namespace MonsterPathPredictor.Tests
             Assert.Empty(m1Res.Entries);
             Assert.Empty(m1Res.ConditionalThreats);
 
-            // R6-M3: Incomplete buff inventory with known -1 reduction -> feasible Crane damage is [0, 2] (never 3 -> clears 3-HP lethality)!
+            // R6-M3 + V13-R1-M1 + V13-R1-M8: Incomplete buff inventory with known -1 reduction on Garden (82015)
+            // allows up to 2 unobserved 2000801 stacks (2 - 1 + 2 = 3 dmg -> [0, 3], clearing 4-HP lethality while
+            // still warning on 3-HP!). Legacy 4-arg GetFeasibleCraneDamageBounds preserves [0, 2] compatibility.
             MonsterDiceModel.GetFeasibleCraneDamageBounds(
                 hasCompleteBuffInventory: false, hasInvuln: false, hasMinusOne: true, hasVuln: false,
                 out int m3Min, out int m3Max);
             Assert.Equal(0, m3Min);
             Assert.Equal(2, m3Max);
-            var m3Actor = MakePlayer(1, 0, landId: 2, bornLandId: 2, hp: 3, canBeAttacked: false);
-            m3Actor.HasCompleteBuffInventory = false;
-            m3Actor.HasSkillDamageMinusOne = true;
+            var m3Actor4 = MakePlayer(1, 0, landId: 2, bornLandId: 2, hp: 4, canBeAttacked: false);
+            m3Actor4.HasCompleteBuffInventory = false;
+            m3Actor4.HasSkillDamageMinusOne = true;
             var m3Crane = MakeMonster(1730, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 1, rank: 1);
             var m3Res = LandingThreatPredictor.EvaluateCandidate(
-                line10, new[] { m3Crane }, new[] { m3Actor }, 1, 2,
-                context: new LandingEvaluationContext { Difficulty = 2 });
+                line10, new[] { m3Crane }, new[] { m3Actor4 }, 1, 2,
+                context: new LandingEvaluationContext { Difficulty = 2, MapId = 82015 });
             Assert.False(m3Res.CraneTeleportLethalRisk);
-            Assert.Contains("0~2伤", m3Res.FormattedCardText);
-            Assert.DoesNotContain("1~3伤", m3Res.FormattedCardText);
+            Assert.Contains("0~3伤", m3Res.FormattedCardText);
+            var m3Actor3 = MakePlayer(1, 0, landId: 2, bornLandId: 2, hp: 3, canBeAttacked: false);
+            m3Actor3.HasCompleteBuffInventory = false;
+            m3Actor3.HasSkillDamageMinusOne = true;
+            var m3Res3 = LandingThreatPredictor.EvaluateCandidate(
+                line10, new[] { m3Crane }, new[] { m3Actor3 }, 1, 2,
+                context: new LandingEvaluationContext { Difficulty = 2, MapId = 82015 });
+            Assert.True(m3Res3.CraneTeleportLethalRisk);
 
             // R6-M4: 300-tile directed ring with extra exit 1->3 at 1,048,576 steps completes in < 25 ms and < 512 KiB!
             var ring300Nodes = new List<LandNodeSnapshot>(300);
@@ -1553,22 +1568,55 @@ namespace MonsterPathPredictor.Tests
             Assert.Contains("位置待确认", l2UnpRes.FormattedCardText);
             Assert.DoesNotContain("冷却/难度待确认", l2UnpRes.FormattedCardText);
 
-            // R6-H5 Core/Model parity: Whetstone 5008201 (<50% vs >=50% HP), Nancy Firewall 1201202+1201301 (d<=2 vs d=3), and Berserk 2000801 (+1)!
+            // R6-H5 + v1.3 empirical parity: Whetstone 5008201 (<=50% vs >50% HP, 3/3 exact-50% replay proof), Nancy Firewall 1201202+1201301 (d>2 vs d<=2), and Berserk 2000801 (+1)!
             MonsterDiceModel.GetExactCraneStrikeDamageBounds(true, false, false, true, preHp: 4, maxHp: 10, false, false, 3, false, out int whLowMin, out int whLowMax);
             Assert.Equal(1, whLowMin);
             Assert.Equal(1, whLowMax);
             MonsterDiceModel.GetExactCraneStrikeDamageBounds(true, false, false, true, preHp: 5, maxHp: 10, false, false, 3, false, out int whHalfMin, out int whHalfMax);
-            Assert.Equal(2, whHalfMin);
-            Assert.Equal(2, whHalfMax);
+            Assert.Equal(1, whHalfMin);
+            Assert.Equal(1, whHalfMax);
+            MonsterDiceModel.GetExactCraneStrikeDamageBounds(true, false, false, true, preHp: 6, maxHp: 10, false, false, 3, false, out int whHighMin, out int whHighMax);
+            Assert.Equal(2, whHighMin);
+            Assert.Equal(2, whHighMax);
             MonsterDiceModel.GetExactCraneStrikeDamageBounds(true, false, false, false, preHp: 8, maxHp: 11, true, true, 2, false, out int fwCloseMin, out int fwCloseMax);
-            Assert.Equal(1, fwCloseMin);
-            Assert.Equal(1, fwCloseMax);
+            Assert.Equal(2, fwCloseMin);
+            Assert.Equal(2, fwCloseMax);
             MonsterDiceModel.GetExactCraneStrikeDamageBounds(true, false, false, false, preHp: 8, maxHp: 11, true, true, 3, false, out int fwFarMin, out int fwFarMax);
-            Assert.Equal(2, fwFarMin);
-            Assert.Equal(2, fwFarMax);
+            Assert.Equal(1, fwFarMin);
+            Assert.Equal(1, fwFarMax);
             MonsterDiceModel.GetExactCraneStrikeDamageBounds(true, false, false, false, preHp: 8, maxHp: 13, false, false, 1, true, out int bskMin, out int bskMax);
             Assert.Equal(3, bskMin);
             Assert.Equal(3, bskMax);
+
+            // v1.3 unified bounds: True Culprit 10671302 (+2), Map Shield 8000001 (-2), Nancy int.MaxValue guard, 1071 60% boundary, 1004 CD omission
+            MonsterDiceModel.GetFeasibleSkillDamageBounds(
+                baseDamage: 3, hasCompleteBuffInventory: true, hasActiveShield1071101: false,
+                hasMapMinusTwo8000001: false, hasUnconditionalMinusOne: false,
+                hasWhetstone50082: false, hasWhetstoneActive5008202: false, preHpMin: 10, preHpMax: 10, maxHp: 12,
+                hasNancyFirewall1201202: false, hasNancyPassive1201301: false, distanceSteps: 6,
+                hasVulnPlusOne2000801: true, hasTrueCulpritPlusTwo10671302: true,
+                allowUnobservedTrueCulprit: false, allowUnobservedMapMinusTwo: false,
+                out int tcMin, out int tcMax);
+            Assert.Equal(6, tcMin);
+            Assert.Equal(6, tcMax);
+
+            MonsterDiceModel.GetFeasibleSkillDamageBounds(
+                baseDamage: 3, hasCompleteBuffInventory: true, hasActiveShield1071101: false,
+                hasMapMinusTwo8000001: true, hasUnconditionalMinusOne: false,
+                hasWhetstone50082: false, hasWhetstoneActive5008202: false, preHpMin: 10, preHpMax: 10, maxHp: 12,
+                hasNancyFirewall1201202: true, hasNancyPassive1201301: true, distanceSteps: int.MaxValue,
+                hasVulnPlusOne2000801: false, hasTrueCulpritPlusTwo10671302: false,
+                allowUnobservedTrueCulprit: false, allowUnobservedMapMinusTwo: false,
+                out int shMin, out int shMax);
+            Assert.Equal(1, shMin);
+            Assert.Equal(1, shMax);
+
+            Assert.True(MonsterDiceModel.IsGawuLowHpUnconditionalActive(84, 140));
+            Assert.True(MonsterDiceModel.IsGawuLowHpUnconditionalActive(90, 150));
+            Assert.False(MonsterDiceModel.IsGawuLowHpUnconditionalActive(85, 140));
+            Assert.Equal(TileStopFlags.ForcedReinforcedRoadblock, MonsterDiceModel.ClassifyForcedStopLandBuff(210101));
+            Assert.Equal(TileStopFlags.ForcedGourdDrink, MonsterDiceModel.ClassifyForcedStopLandBuff(1301204));
+            Assert.Equal(TileStopFlags.ForcedImmortalBrew, MonsterDiceModel.ClassifyForcedStopLandBuff(1301206));
         }
     }
 }

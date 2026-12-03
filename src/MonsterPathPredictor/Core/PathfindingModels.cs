@@ -174,6 +174,14 @@ namespace MonsterPathPredictor.Core
         public int ActiveSkillCooldownRemaining { get; set; } = -1;
         /// <summary>True when <see cref="ActiveSkillCooldownRemaining"/> was verified from spawn/snapshot/cast history.</summary>
         public bool ActiveSkillCooldownKnown { get; set; }
+        /// <summary>Live monster ATK used by attack-scaled skills such as 1016 (爆竹呱呱) (-1 = unknown).</summary>
+        public int LiveAttack { get; set; } = -1;
+        /// <summary>True when <see cref="LiveAttack"/> was verified from live BattleProperty.ATK or protocol 1040 eff.Atk.</summary>
+        public bool HasLiveAttack { get; set; }
+        /// <summary>True when 1071 (孩子王嘎呜) carries high-difficulty passive buff 10711301 (unconditional &lt;=60% HP 3 dmg).</summary>
+        public bool Has1071HighDiffPassive { get; set; }
+        /// <summary>True when 1026 (天川真梦梓) took a single hit &gt; 20 dmg this round (passive 102611 disables 102601).</summary>
+        public bool ActiveSkillDisabledThisRound { get; set; }
     }
 
     public sealed class TrackedPlayer
@@ -185,8 +193,15 @@ namespace MonsterPathPredictor.Core
         public int LandId { get; set; } = -1;
         /// <summary>Player's starting/spawn tile ID (<c>Hero.BeBornNodeId</c> / <c>BattlePlayerData.GetBornLandId()</c>; -1 if unknown).</summary>
         public int BornLandId { get; set; } = -1;
+        /// <summary>Player hero ID (e.g. 306 for Hannah 3061301 proximity reduction check, 0 = unknown).</summary>
+        public int HeroId { get; set; }
         public int Hp { get; set; }
+        public int MaxHp { get; set; }
         public bool HasHp { get; set; }
+        /// <summary>Live hand-card count for 1026 (天川真梦梓) &lt;4-card check (-1 = unknown).</summary>
+        public int HandCardCount { get; set; } = -1;
+        /// <summary>True when <see cref="HandCardCount"/> was verified from live CardContainer / snapshot / 1040 eff.Card.</summary>
+        public bool HasHandCardCount { get; set; }
         /// <summary>True when holding buff 3050101 (远野汉娜「飘浮魔法」) allowing pass-through over roadblocks.</summary>
         public bool IgnoresRoadblocks { get; set; }
         /// <summary>True when this player's live/protocol buff inventory was completely inspected (R4-H4).</summary>
@@ -195,14 +210,43 @@ namespace MonsterPathPredictor.Core
         public bool HasSkillDamageInvuln { get; set; }
         /// <summary>True when holding an unconditionally active -1 skill-damage reduction (e.g. 5008201 磨刀石 below 50% HP) (R4-H4, R6-H5).</summary>
         public bool HasSkillDamageMinusOne { get; set; }
-        /// <summary>True when holding a range/HP-conditional -1 skill-damage reduction (e.g. 1201202+1201301 防火墙 within 2 steps, or 5008201 with unknown MaxHp) (R6-H5).</summary>
+        /// <summary>True when holding a range/HP-conditional -1 skill-damage reduction (e.g. 1201202+1201301 防火墙, or 5008201 with unknown MaxHp) (R6-H5).</summary>
         public bool HasSkillDamageMinusOneConditional { get; set; }
-        /// <summary>True when holding a +1 vulnerability debuff (2000801 狂暴卡) raising Crane hit from 2 to 3 (R4-H4, R6-H5).</summary>
+        /// <summary>True when holding a +1 vulnerability debuff (2000801 狂暴卡) (R4-H4, R6-H5).</summary>
         public bool HasSkillDamageVuln { get; set; }
+        /// <summary>Exact instance count of +1 vulnerability debuff 2000801 (stacks per instance).</summary>
+        public int SkillDamageVulnStacks { get; set; }
+        /// <summary>Additional flat skill-damage reduction (5007002 -1, 1060101/1060102 -1, 5006001 -2*stacks).</summary>
+        public int SkillDamageExtraFlatReduction { get; set; }
+        /// <summary>True when holding 3061301 (grants -1 skill damage while teammate Hero 306 is alive within &lt;= 4 tiles).</summary>
+        public bool HasPartner306ReduceBuff { get; set; }
+        /// <summary>True when holding 10671302 (典狱长「真凶」) adding +2 skill damage taken.</summary>
+        public bool HasTrueCulpritMark { get; set; }
+        /// <summary>True when holding 8000001 (82017 减伤护盾) reducing skill damage by -2.</summary>
+        public bool HasMapDamageMinusTwo { get; set; }
+        /// <summary>True when holding 5008201 (磨刀石) reducing skill damage by -1 when pre-hit HP &lt; 50% MaxHp.</summary>
+        public bool HasWhetstoneBuff { get; set; }
+        /// <summary>True when holding 5008202 (磨刀石已激活减伤态).</summary>
+        public bool HasWhetstoneActiveBuff { get; set; }
+        /// <summary>True when holding 1201202 (南希露防火墙).</summary>
+        public bool HasNancyFirewallBuff { get; set; }
+        /// <summary>True when holding 1201301 (南希露潜能激发 PVE 被动, dist &gt; 2 减伤 -1).</summary>
+        public bool HasNancyPvePassiveBuff { get; set; }
+        /// <summary>True when holding 10711103 (孩子王嘎呜「嘎呜的关注」).</summary>
+        public bool HasGawuAttentionMark { get; set; }
+        /// <summary>True when Hero.ModityNum &gt; 0 (改造, 1038/1039 技能目标).</summary>
+        public bool HasRemoldMark { get; set; }
+        /// <summary>True when Hero.ModityNum was confirmed from snapshot/protocol (independent of buff inventory completeness, V13-R1-M9).</summary>
+        public bool HasModityNum { get; set; }
         public bool IsAlive { get; set; } = true;
         /// <summary>True when the player was explicitly removed via <c>HeroAttrEffect.Disappear</c> (not ordinary HP death).</summary>
         public bool IsConfirmedAbsent { get; set; }
         public bool IsTargetable { get; set; } = true;
+        /// <summary>
+        /// Underlying game-level skill eligibility (independent of user-configured pursuit exclusions and 1270202
+        /// movement-combat stealth, Codex #3). False only when NotSelect, absent, or quarantined.
+        /// </summary>
+        public bool IsSkillTargetable { get; set; } = true;
         /// <summary>
         /// Whether aggressive monsters can initiate combat with this player on contact.
         /// False for stealth/unchallengeable buffs such as 1270202 (毒苹果隐匿) that still

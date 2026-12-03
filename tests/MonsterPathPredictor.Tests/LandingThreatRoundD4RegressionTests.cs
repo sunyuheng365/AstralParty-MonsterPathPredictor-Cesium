@@ -75,7 +75,7 @@ namespace MonsterPathPredictor.Tests
             var board = LinearBoard(5);
             var players = new List<TrackedPlayer>
             {
-                new TrackedPlayer { PlayerId = 1, Slot = 0, Name = "P1", LandId = 4, IsAlive = true, IsTargetable = true, CanBeAttacked = true }
+                new TrackedPlayer { PlayerId = 1, Slot = 0, Name = "P1", LandId = 4, Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, CanBeAttacked = true }
             };
             var offBoard1032 = new MonsterState
             {

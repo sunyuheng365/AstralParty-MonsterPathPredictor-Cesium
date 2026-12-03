@@ -625,21 +625,36 @@ namespace MonsterPathPredictor.Core
 
                 void TightenHighestHpBranchCondition(DirectDamageHistory targetH, int winnerIdx)
                 {
-                    // V13-R1-M1 + M5: On the winner-w branch, w is alive (MinHp >= 1), and every guaranteed-in-range
-                    // competitor pb != w MUST have HP <= w.MaxHp (or < w.MaxHp when slotB < slotW) — otherwise pb
-                    // would have been targeted instead! (Kills phantom living actor on teammate-hit branches!)
-                    if (targetH.Players[winnerIdx].HasHp && !targetH.Players[winnerIdx].IsGuaranteedAlive)
-                    {
-                        targetH.Players[winnerIdx].MinHp = Math.Max(1, targetH.Players[winnerIdx].MinHp);
-                        targetH.Players[winnerIdx].PossibleDead = false;
-                    }
-                    if (!targetH.Players[winnerIdx].HasHp) return;
-                    int wMaxHp = targetH.Players[winnerIdx].MaxHp;
+                    // V13-R1-M1 + M5 + R3-H2 (Recheck #2): On the winner-w branch, w is alive (MinHp >= 1) AND MUST beat
+                    // every guaranteed-alive, guaranteed-in-range competitor pb != w (MinHp >= rivalMinHp, or rivalMinHp + 1
+                    // when slotB < slotW) — even when w and/or pb has HasHp == false! Symmetrically, whenever w has a finite
+                    // MaxHp cap, every guaranteed-in-range competitor pb != w MUST have HP <= w.MaxHp (or < w.MaxHp when slotB < slotW).
                     int slotW = ctx.PlayerMeta[winnerIdx].Slot;
+                    int minReqForWinner = 1;
                     for (int b = 0; b < inRange.Count; b++)
                     {
                         var pb = inRange[b];
-                        if (pb.Idx == winnerIdx || !pb.GuaranteedInRange || !targetH.Players[pb.Idx].HasHp) continue;
+                        if (pb.Idx == winnerIdx || !pb.GuaranteedInRange) continue;
+                        var simB = targetH.Players[pb.Idx];
+                        if (!simB.IsGuaranteedAlive) continue;
+                        int rivalMinHp = simB.HasHp ? simB.MinHp : Math.Max(1, simB.MinHp);
+                        if (rivalMinHp <= 0) continue;
+                        int slotB = ctx.PlayerMeta[pb.Idx].Slot;
+                        int req = slotB < slotW ? (rivalMinHp + 1) : rivalMinHp;
+                        if (req > minReqForWinner) minReqForWinner = req;
+                    }
+                    if (targetH.Players[winnerIdx].MinHp < minReqForWinner)
+                        targetH.Players[winnerIdx].MinHp = minReqForWinner;
+                    if (targetH.Players[winnerIdx].HasHp && !targetH.Players[winnerIdx].IsGuaranteedAlive)
+                    {
+                        targetH.Players[winnerIdx].PossibleDead = false;
+                    }
+                    int wMaxHp = targetH.Players[winnerIdx].MaxHp;
+                    if (wMaxHp >= int.MaxValue) return;
+                    for (int b = 0; b < inRange.Count; b++)
+                    {
+                        var pb = inRange[b];
+                        if (pb.Idx == winnerIdx || !pb.GuaranteedInRange) continue;
                         int slotB = ctx.PlayerMeta[pb.Idx].Slot;
                         int capB = slotB < slotW ? (wMaxHp - 1) : wMaxHp;
                         if (capB < 0) capB = 0;
@@ -1271,7 +1286,7 @@ namespace MonsterPathPredictor.Core
                                     hitH.ActorCraneCumMinDmg += minD;
                                     hitH.ActorCraneCumMaxDmg += maxD;
                                     hitH.ActorCraneAnyHit = true;
-                                    if (hitH.Players[0].HasHp && hitH.Players[0].MinHp <= 0 && maxD > 0) hitH.ActorCranePossibleLethal = true;
+                                    if (hitH.Players[0].MinHp <= 0 && maxD > 0) hitH.ActorCranePossibleLethal = true;
                                     if (hitH.Players[0].IsGuaranteedDead && minD > 0) hitH.ActorCraneGuaranteedLethal = true;
                                 }
                                 nextSubs.Add((hitH, true, dist, minD, maxD, true));
@@ -1312,7 +1327,7 @@ namespace MonsterPathPredictor.Core
                                     bh.ActorCraneCumMinDmg += effMinD;
                                     bh.ActorCraneCumMaxDmg += maxD;
                                     bh.ActorCraneAnyHit = true;
-                                    if (bh.Players[0].HasHp && bh.Players[0].MinHp <= 0 && maxD > 0) bh.ActorCranePossibleLethal = true;
+                                    if (bh.Players[0].MinHp <= 0 && maxD > 0) bh.ActorCranePossibleLethal = true;
                                     if (!condUnc && bh.Players[0].IsGuaranteedDead && effMinD > 0) bh.ActorCraneGuaranteedLethal = true;
                                 }
                                 nextSubs.Add((bh, true, dist, effMinD, maxD, isUncCast || condUnc || sb.ActorUnc));
@@ -2264,14 +2279,23 @@ namespace MonsterPathPredictor.Core
         {
             if (!ctx.ByMonsterIdx.TryGetValue(monsterIdx, out var acc))
             {
-                bool gawuLowConfirmed = !m.Has1071HighDiffPassive && (m.HasCompleteBuffInventory || ctx.Difficulty == 0 || ctx.Difficulty == 1);
-                int skillId = m.HeroId == MonsterDiceModel.HeroIdGawuKid_1071
-                    ? (gawuLowConfirmed
-                        ? MonsterDiceModel.SkillIdGawuLowDiff_107111
-                        : MonsterDiceModel.SkillIdGawuHighDiff_107113)
-                    : (m.HeroId == MonsterDiceModel.HeroIdPinata_1040
+                int skillId;
+                if (m.HeroId == MonsterDiceModel.HeroIdGawuKid_1071)
+                {
+                    // R3 carry-over #3: Share the exact 3-way variant resolution with AdvanceGawu1071 so unresolved
+                    // difficulty-2 incomplete-inventory Gawu preserves unknown SkillId (0) rather than labeling 107113!
+                    bool gawuHighConfirmed = m.Has1071HighDiffPassive;
+                    bool gawuLowConfirmed = !gawuHighConfirmed && (m.HasCompleteBuffInventory || ctx.Difficulty == 0 || ctx.Difficulty == 1);
+                    skillId = gawuHighConfirmed
+                        ? MonsterDiceModel.SkillIdGawuHighDiff_107113
+                        : (gawuLowConfirmed ? MonsterDiceModel.SkillIdGawuLowDiff_107111 : 0);
+                }
+                else
+                {
+                    skillId = m.HeroId == MonsterDiceModel.HeroIdPinata_1040
                         ? MonsterDiceModel.SkillIdPinataPass_104011
-                        : MonsterDiceModel.GetModeledActiveSkillId(m.HeroId));
+                        : MonsterDiceModel.GetModeledActiveSkillId(m.HeroId);
+                }
                 acc = new DirectDamagePerMonsterAccum
                 {
                     Monster = m,
@@ -2562,10 +2586,11 @@ namespace MonsterPathPredictor.Core
             for (int hi = 0; hi < ctx.Frontier.Count; hi++)
             {
                 var h = ctx.Frontier[hi];
-                // V13-R1-M1 + M5: By HP conservation, any history whose actor MaxHp was conditioned down (e.g. actor
-                // had to already be dead for a subsequent Bear/Pirate to target a teammate) MUST have absorbed at
-                // least (InitialActorMinHp - h.Players[0].MaxHp) cumulative direct damage!
-                int hpLossFloor = (actorHasHp && ctx.InitialActorMinHp > 0 && h.Players.Length > 0 && h.Players[0].HasHp)
+                // V13-R1-M1 + M5 + R3-H1: By HP conservation, when NO earlier movement combat injured the actor,
+                // any history whose actor MaxHp was conditioned down (e.g. actor had to already be dead for a
+                // subsequent Bear/Pirate to target a teammate) MUST have absorbed >= (InitialActorMinHp - MaxHp) direct dmg.
+                // Guard on !h.ActorCombatPossible so combat HP loss is NEVER reclassified as skill direct damage!
+                int hpLossFloor = (actorHasHp && !h.ActorCombatPossible && ctx.InitialActorMinHp > 0 && h.Players.Length > 0 && h.Players[0].HasHp)
                     ? Math.Max(0, ctx.InitialActorMinHp - h.Players[0].MaxHp)
                     : 0;
                 int effMinDmg = Math.Max(h.ActorCumMinDmg, hpLossFloor);
@@ -2583,25 +2608,29 @@ namespace MonsterPathPredictor.Core
                 }
                 if (h.ActorCranePossibleLethal) anyCraneLethalRisk = true;
                 if (!h.ActorCraneGuaranteedLethal) allCraneLethalCertain = false;
-                // V13-R1-M5 + M3: Derive LethalCertain strictly from actor survival across all surviving histories;
-                // unbounded Firecracker ATK also triggers LethalRisk!
+                // V13-R1-M5 + M3 + R3-H1 + R3-H2: Derive LethalCertain strictly from direct-damage actor death across
+                // all surviving histories; propagate LethalRisk from DirectDamagePossibleDead even when actor HasHp==false!
                 if (actorHasHp)
                 {
-                    if (!h.Players[0].IsGuaranteedDead) allHistoriesLethal = false;
-                    if (h.Players[0].MinHp <= 0 && (h.ActorCumMaxDmg > 0 || h.ActorHasUnboundedDamage)) anyHistoryLethal = true;
+                    bool deadByDirect = h.Players[0].IsGuaranteedDead && (!h.ActorCombatPossible || h.Players[0].DirectDamageGuaranteedDead);
+                    if (!deadByDirect) allHistoriesLethal = false;
+                }
+                if (h.Players.Length > 0 && h.Players[0].DirectDamagePossibleDead && (h.ActorCumMaxDmg > 0 || h.ActorHasUnboundedDamage))
+                {
+                    anyHistoryLethal = true;
                 }
                 if (h.ActorHasUnboundedDamage) res.HasUnresolved = true;
             }
             res.TotalMinDamage = totalMin == int.MaxValue ? 0 : totalMin;
             res.TotalMaxDamage = totalMax;
             res.LethalCertain = actorHasHp && allHistoriesLethal && res.TotalMinDamage > 0;
-            res.LethalRisk = actorHasHp && anyHistoryLethal;
+            res.LethalRisk = anyHistoryLethal;
             res.HasCraneHit = anyCraneHit;
             res.CranePossibleTeleport = anyCraneHit;
             res.CraneWillTeleport = anyCraneHit && allHistoriesCraneHit && !ctx.FrontierOverflowUnresolved;
             res.CraneHitMinDamage = anyCraneHit && craneHitMin != int.MaxValue ? craneHitMin : 0;
             res.CraneHitMaxDamage = anyCraneHit ? craneHitMax : 0;
-            res.CraneLethalRisk = anyCraneHit && craneHitMax > 0 && (!actorHasHp || anyCraneLethalRisk);
+            res.CraneLethalRisk = anyCraneHit && craneHitMax > 0 && anyCraneLethalRisk;
             res.CraneLethalCertain = actorHasHp && anyCraneHit && allCraneLethalCertain;
             if (res.HasUncertainDirectDamage) res.HasUnresolved = true;
             return res;

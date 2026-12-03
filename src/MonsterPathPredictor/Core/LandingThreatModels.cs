@@ -606,6 +606,9 @@ namespace MonsterPathPredictor.Core
         public bool CraneTeleportLethalRisk { get; }
         public bool CraneTeleportLethalCertain { get; }
         public string CraneTeleportNote { get; }
+        internal int CraneJointMinDamage { get; set; } = -1;
+        internal int CraneJointMaxDamage { get; set; } = -1;
+        internal string CraneJointCasterLabel { get; set; }
 
         public bool IsSafe =>
             !HasAnyPositiveSupport &&
@@ -616,36 +619,61 @@ namespace MonsterPathPredictor.Core
             !HasAnyDirectDamage &&
             !HasUncertainDirectDamage;
 
+        private static int SeverityRank(LandingThreatSeverity sev)
+        {
+            switch (sev)
+            {
+                case LandingThreatSeverity.High: return 4;
+                case LandingThreatSeverity.Medium: return 3;
+                case LandingThreatSeverity.Low: return 2;
+                case LandingThreatSeverity.Uncertain: return 1;
+                default: return 0;
+            }
+        }
+
+        private static LandingThreatSeverity MaxSeverity(LandingThreatSeverity a, LandingThreatSeverity b)
+            => SeverityRank(a) >= SeverityRank(b) ? a : b;
+
         public LandingThreatSeverity Severity
         {
             get
             {
+                // R3-M4: Evaluate movement-combat, direct-damage/Crane, conditional-KO, and unresolved severities
+                // independently and return the maximum so adding a movement threat NEVER lowers guaranteed 4+ direct damage!
+                LandingThreatSeverity best = LandingThreatSeverity.Safe;
                 bool anyLethalRisk = CraneTeleportLethalRisk || DirectDamageLethalRisk;
+
                 if (HasAnyPositiveSupport)
                 {
-                    if (IsAnyAttackExactCertain || anyLethalRisk) return LandingThreatSeverity.High;
-                    // D3-H7 / D4-H7 / D4-H8: When earlier-combat KO, stacked-defender counter-kill, or
-                    // unresolved attacker state can eliminate the hit (MinAnyAttackProbability == 0),
-                    // reflect the conditional/upper-bound nature consistently across card, badge, and severity.
-                    bool canDropToZero = MinAnyAttackProbability <= 0.0 && !MinAnyAttackHasPositiveSupport &&
-                                         (HasEarlierCombatReduction || HasEarlierStackedDefender || HasUnresolvedThreats);
-                    double effProb = canDropToZero ? AnyAttackProbability * 0.75 : AnyAttackProbability;
-                    if (effProb >= 0.80) return LandingThreatSeverity.High;
-                    if (effProb >= 0.40 || WillBeTeleportedByCrane || HasCertainDirectDamage) return LandingThreatSeverity.Medium;
-                    return LandingThreatSeverity.Low;
+                    if (IsAnyAttackExactCertain || anyLethalRisk)
+                    {
+                        best = MaxSeverity(best, LandingThreatSeverity.High);
+                    }
+                    else
+                    {
+                        // D3-H7 / D4-H7 / D4-H8: When earlier-combat KO, stacked-defender counter-kill, or
+                        // unresolved attacker state can eliminate the hit (MinAnyAttackProbability == 0),
+                        // reflect the conditional/upper-bound nature consistently across card, badge, and severity.
+                        bool canDropToZero = MinAnyAttackProbability <= 0.0 && !MinAnyAttackHasPositiveSupport &&
+                                             (HasEarlierCombatReduction || HasEarlierStackedDefender || HasUnresolvedThreats);
+                        double effProb = canDropToZero ? AnyAttackProbability * 0.75 : AnyAttackProbability;
+                        if (effProb >= 0.80) best = MaxSeverity(best, LandingThreatSeverity.High);
+                        else if (effProb >= 0.40) best = MaxSeverity(best, LandingThreatSeverity.Medium);
+                        else best = MaxSeverity(best, LandingThreatSeverity.Low);
+                    }
                 }
                 if (anyLethalRisk)
                 {
                     // R1-M15: Preserve lethal risk elevation even when the cast itself is uncertain!
-                    return LandingThreatSeverity.High;
+                    best = MaxSeverity(best, LandingThreatSeverity.High);
                 }
                 if (WillBeTeleportedByCrane || HasCertainDirectDamage)
                 {
-                    return (TotalDirectDamageMax >= 4 && HasCertainDirectDamage)
+                    best = MaxSeverity(best, (TotalDirectDamageMax >= 4 && HasCertainDirectDamage)
                         ? LandingThreatSeverity.High
-                        : LandingThreatSeverity.Medium;
+                        : LandingThreatSeverity.Medium);
                 }
-                if (HasAnyDirectDamage)
+                else if (HasAnyDirectDamage)
                 {
                     double maxDdProb = 0.0;
                     for (int i = 0; i < DirectDamageEntries.Count; i++)
@@ -655,8 +683,7 @@ namespace MonsterPathPredictor.Core
                         if (de.HitProbability > maxDdProb)
                             maxDdProb = de.HitProbability;
                     }
-                    if (maxDdProb >= 0.80) return LandingThreatSeverity.Medium;
-                    return LandingThreatSeverity.Low;
+                    best = MaxSeverity(best, maxDdProb >= 0.80 ? LandingThreatSeverity.Medium : LandingThreatSeverity.Low);
                 }
                 if (HasConditionalTeammateKoRisk)
                 {
@@ -666,11 +693,13 @@ namespace MonsterPathPredictor.Core
                         if (ConditionalThreats[i].AttackProbability > maxCond)
                             maxCond = ConditionalThreats[i].AttackProbability;
                     }
-                    if (maxCond >= 0.80) return LandingThreatSeverity.Medium;
-                    return LandingThreatSeverity.Low;
+                    best = MaxSeverity(best, maxCond >= 0.80 ? LandingThreatSeverity.Medium : LandingThreatSeverity.Low);
                 }
-                if (HasUnresolvedThreats || CraneTeleportUncertain || HasUncertainDirectDamage) return LandingThreatSeverity.Uncertain;
-                return LandingThreatSeverity.Safe;
+                if (HasUnresolvedThreats || CraneTeleportUncertain || HasUncertainDirectDamage)
+                {
+                    best = MaxSeverity(best, LandingThreatSeverity.Uncertain);
+                }
+                return best;
             }
         }
 

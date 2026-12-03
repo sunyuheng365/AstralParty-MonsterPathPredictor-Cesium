@@ -827,6 +827,12 @@ namespace MonsterPathPredictor.Runtime
             }
             else
             {
+                // R3-M5: Retain the observed starting node even when a multi-element packet consumed zero edges
+                // (e.g. [1, 1] followed by [2]), so the next packet transitions cleanly instead of invalidating!
+                if (st.LastNodeId < 0 && prev >= 0)
+                {
+                    st.LastNodeId = prev;
+                }
                 _protocolMoveStepsByPlayer[mv.PlayerId] = st;
             }
         }
@@ -887,7 +893,8 @@ namespace MonsterPathPredictor.Runtime
 
         private void ObserveV13AttrEffects(
             UpdateHeroAttrS2C attr,
-            int causeId,
+            long rawCauseId,
+            bool causeIsSkill,
             int curRound,
             int layoutGen,
             long matchRoomId,
@@ -1002,10 +1009,13 @@ namespace MonsterPathPredictor.Runtime
                 }
 
                 // Fallback cast recorder for heroes that omit SkillCds on snapshots (100401) in case 1040 is witnessed without 5056.
-                // V13-R1-M15 + M16: Resolve unique skill 100401 without unsynchronized _memories reads, use the overflow-aware
-                // enqueue path, and record deduplication ONLY after enqueue succeeds!
-                if (ownerId > 0 && causeId > 0 && MonsterDiceModel.IsModeledActiveSkillId(causeId))
+                // V13-R1-M15 + M16 + R3-H3: Require Cause.S == Skill and full-width 64-bit ID in int range (never accept
+                // Battle/HeroBuff or truncated 64-bit IDs), resolve unique skill without unsynchronized _memories reads,
+                // use the overflow-aware enqueue path, and record deduplication ONLY after enqueue succeeds!
+                if (ownerId > 0 && causeIsSkill && rawCauseId > 0 && rawCauseId <= int.MaxValue &&
+                    MonsterDiceModel.IsModeledActiveSkillId((int)rawCauseId))
                 {
+                    int causeId = (int)rawCauseId;
                     int resolvedHero = MonsterDiceModel.ResolveHeroIdForActiveSkill(causeId, 0);
                     if (resolvedHero > 0 && MonsterDiceModel.OmitsSnapshotSkillCdKey(resolvedHero))
                     {

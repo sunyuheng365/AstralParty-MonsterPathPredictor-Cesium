@@ -79,10 +79,10 @@ namespace MonsterPathPredictor.ReplayCertifier
         public sealed class StubCard { public long PlayerId { get; set; } public int Op { get; set; } public List<int> Cards { get; set; } }
         public sealed class StubBossSleep { public long PlayerId { get; set; } }
         public sealed class StubMapEvent { public int EventId { get; set; } }
-        public sealed class StubStopOrContinue { public long PlayerId { get; set; } }
+        public sealed class StubStopOrContinue { public long PlayerId { get; set; } public bool Stop { get; set; } = true; }
         public sealed class StubNotSelect { public bool NotSelect { get; set; } }
         public sealed class StubEffect { public long PlayerId { get; set; } public object Hp { get; set; } public StubGold Gold { get; set; } public object CrimeNum { get; set; } public StubNotSelect NotSelect { get; set; } public object Disappear { get; set; } public object Buff { get; set; } public StubPlace Place { get; set; } public StubAddMove AddMove { get; set; } public StubLandTypeChange LandTypeChange { get; set; } public StubAtk Atk { get; set; } public StubModifyNum ModifyNum { get; set; } public StubCard Card { get; set; } }
-        public sealed class StubCause { public long Id { get; set; } }
+        public sealed class StubCause { public int S { get; set; } = 1; public long Id { get; set; } }
         public sealed class StubBuffSource { public int Id { get; set; } }
         public sealed class StubBuffInfo { public long UniqueId { get; set; } public int BuffId { get; set; } public int Progress { get; set; } public StubBuffSource Source { get; set; } }
         public sealed class StubBuffOp { public int Op { get; set; } public StubBuffInfo Buff { get; set; } public Dictionary<long, object> Buffs { get; set; } }
@@ -3677,17 +3677,17 @@ namespace MonsterPathPredictor.ReplayCertifier
                 int mvB2 = dec94.Register(new StubMove { PlayerId = 941, NodeIds = new[] { 2, 3 }, End = true });
                 // 94c: Player p1 moves from 0 via [1,2] (roadblock at index 0!) -> 1 Mismatch!
                 int actP1 = dec94.Register(new StubActionStart { PlayerId = 1 });
-                int rollP1 = dec94.Register(new StubThrowDice { PlayerId = 1 });
-                int mvP1Idx0 = dec94.Register(new StubMove { PlayerId = 1, NodeIds = new[] { 1, 2 }, End = true });
-                // 94d: Player p1 at tile 2 (FillingStation) gets 5078 -> fillingStationStop Match!
-                int scFill = dec94.Register(new StubStopOrContinue { PlayerId = 1 });
-                // 94e: Player p1 moves back 2->1 (End=false) then continues 1->0 (End=true) across roadblock -> 1 Mismatch!
+                int rollP1 = dec94.Register(new StubThrowDice { PlayerId = 1, MovePoint = 5 });
+                int mvP1Idx0 = dec94.Register(new StubMove { PlayerId = 1, NodeIds = new[] { 1, 2 }, End = false });
+                // 94d: Player p1 at tile 2 (FillingStation) with spare steps gets 5078 Stop=true -> fillingStationStop Match!
+                int scFill = dec94.Register(new StubStopOrContinue { PlayerId = 1, Stop = true });
+                // 94e: Player p1 moves back 2->1 (End=false) then continues 1->0 (End=false) across roadblock -> 1 Mismatch!
                 int actP1b = dec94.Register(new StubActionStart { PlayerId = 1 });
-                int rollP1b = dec94.Register(new StubThrowDice { PlayerId = 1 });
+                int rollP1b = dec94.Register(new StubThrowDice { PlayerId = 1, MovePoint = 5 });
                 int mvSplit1 = dec94.Register(new StubMove { PlayerId = 1, NodeIds = new[] { 2, 1 }, End = false });
-                int mvSplit2 = dec94.Register(new StubMove { PlayerId = 1, NodeIds = new[] { 1, 0 }, End = true });
-                // 94f: Player p1 at tile 0 (own Born) gets 5078 -> ownBornStop Match!
-                int scOwnBorn = dec94.Register(new StubStopOrContinue { PlayerId = 1 });
+                int mvSplit2 = dec94.Register(new StubMove { PlayerId = 1, NodeIds = new[] { 1, 0 }, End = false });
+                // 94f: Player p1 at tile 0 (own Born) with spare steps gets 5078 Stop=true -> ownBornStop Match!
+                int scOwnBorn = dec94.Register(new StubStopOrContinue { PlayerId = 1, Stop = true });
                 int fin94 = dec94.Register(new StubFinish());
 
                 var res94 = ReplayEvaluator.EvaluateBytes("v12-m19",
@@ -6941,9 +6941,289 @@ namespace MonsterPathPredictor.ReplayCertifier
                     Console.Error.WriteLine($"SELF-TEST FAILED (Test 152): R2-H9 unknown-ATK Firecracker plausible 101601 receipt rejected (m={r152.DirectDamageAudit.Skills["firecracker1016"].Matches}, mis={r152.DirectDamageAudit.Skills["firecracker1016"].Mismatches}, u={r152.DirectDamageAudit.Skills["firecracker1016"].Unresolved}).");
                     return 1;
                 }
+                // Test 153 (V13-R3 Batch 3C): Known #1, R3-H4, R3-M6, R3-M7, Known #2 & R3-H3 in ReplayCertifier!
+                // 153a (Known #1): Friendly 1048 [1,1,1] MUST earn 0 encounters; genuine return [1,2,1] earns 1 encounter!
+                var p1At1_153 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 1, BeBornNodeId = 0, Hp = 10, MaxHp = 10 } };
+                var ally1048_153 = new StubUnit { Id = 48, Hero = new StubHero { HeroId = 1048, MonsterType = 30, NodeId = 1, BackNodeId = -1, FrontNodeIds = new[] { 2 }, Hp = 100, MaxHp = 100 } };
+                int runAlly153 = dec143.Register(new StubRunning { Room = new StubRoom { Id = 15301, StartTime = 1700015301, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, Players = new List<StubUnit> { p1At1_153 }, Monsters = new List<StubUnit> { ally1048_153 } } });
+                int actAlly153 = dec143.Register(new StubActionStart { PlayerId = 48 });
+                int rollAlly153 = dec143.Register(new StubThrowDice { PlayerId = 48, MovePoint = 2 });
+                int mvAllyStay153 = dec143.Register(new StubMove { PlayerId = 48, NodeIds = new[] { 1, 1, 1 }, End = true });
+                int mvAllyReturn153 = dec143.Register(new StubMove { PlayerId = 48, NodeIds = new[] { 1, 2, 1 }, End = true });
+                var r153a1 = ReplayEvaluator.EvaluateBytes("v13-r3-k1-stay",
+                    ConcatFrames(MakeFrame(1003, runAlly153), MakeFrame(1026, actAlly153), MakeFrame(5022, rollAlly153), MakeFrame(5028, mvAllyStay153), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (r153a1.MechanicAudit.Mechanics["nonAttackingMonsters"].Matches != 0 || r153a1.MechanicAudit.Mechanics["nonAttackingMonsters"].Mismatches != 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 153a1): Known #1 stationary [1,1,1] credited encounter (m={r153a1.MechanicAudit.Mechanics["nonAttackingMonsters"].Matches}).");
+                    return 1;
+                }
+                var r153a2 = ReplayEvaluator.EvaluateBytes("v13-r3-k1-return",
+                    ConcatFrames(MakeFrame(1003, runAlly153), MakeFrame(1026, actAlly153), MakeFrame(5022, rollAlly153), MakeFrame(5028, mvAllyReturn153), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (r153a2.MechanicAudit.Mechanics["nonAttackingMonsters"].Matches != 1 || r153a2.MechanicAudit.Mechanics["nonAttackingMonsters"].Mismatches != 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 153a2): Known #1 genuine return [1,2,1] missed encounter (m={r153a2.MechanicAudit.Mechanics["nonAttackingMonsters"].Matches}).");
+                    return 1;
+                }
+
+                // 153b (R3-H4): Battle/103101 MUST NOT credit Loudmouth skill hit; extra Skill/101601 MUST mismatch!
+                int dmgBattleLoud153 = dec143.Register(new StubAttr
+                {
+                    PlayerId = 31,
+                    Cause = new StubCause { S = 12, Id = 103101 },
+                    EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, OriHp = 10, CurrHp = 8, ChangeHp = -2, RealHp = 8, RealChangeHp = -2, MaxHp = 10 } } }
+                });
+                int dmgWrongSkill153 = dec143.Register(new StubAttr
+                {
+                    PlayerId = 31,
+                    Cause = new StubCause { S = 1, Id = 101601 },
+                    EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, OriHp = 8, CurrHp = 6, ChangeHp = -2, RealHp = 6, RealChangeHp = -2, MaxHp = 10 } } }
+                });
+                var p1Hp10_153 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 0, BeBornNodeId = 0, Hp = 10, MaxHp = 10 } };
+                var loud31_153 = new StubUnit { Id = 31, Hero = new StubHero { HeroId = 1031, MonsterType = 11, NodeId = 1, BackNodeId = -1, FrontNodeIds = new[] { 2 }, Hp = 100, MaxHp = 100 } };
+                int runLoud153 = dec143.Register(new StubRunning { Room = new StubRoom { Id = 15302, StartTime = 1700015302, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, Players = new List<StubUnit> { p1Hp10_153 }, Monsters = new List<StubUnit> { loud31_153 } } });
+                var r153b1 = ReplayEvaluator.EvaluateBytes("v13-r3-h4-battle-cause",
+                    ConcatFrames(MakeFrame(1003, runLoud153), MakeFrame(1026, actLoud150), MakeFrame(5056, castLoud150), MakeFrame(1040, dmgBattleLoud153), MakeFrame(1026, actP1_143), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (r153b1.DirectDamageAudit.Skills["loudmouth1031"].Matches != 0 || r153b1.DirectDamageAudit.Skills["loudmouth1031"].Mismatches < 1)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 153b1): R3-H4 Battle/103101 credited Loudmouth hit (m={r153b1.DirectDamageAudit.Skills["loudmouth1031"].Matches}, mis={r153b1.DirectDamageAudit.Skills["loudmouth1031"].Mismatches}).");
+                    return 1;
+                }
+                var r153b2 = ReplayEvaluator.EvaluateBytes("v13-r3-h4-extra-wrong-skill",
+                    ConcatFrames(MakeFrame(1003, runLoud153), MakeFrame(1026, actLoud150), MakeFrame(5056, castLoud150), MakeFrame(1040, dmgLoud150), MakeFrame(1040, dmgWrongSkill153), MakeFrame(1026, actP1_143), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (r153b2.DirectDamageAudit.Skills["loudmouth1031"].Matches != 0 || r153b2.DirectDamageAudit.Skills["loudmouth1031"].Mismatches < 1)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 153b2): R3-H4 extra Skill/101601 receipt not flagged as mismatch (m={r153b2.DirectDamageAudit.Skills["loudmouth1031"].Matches}, mis={r153b2.DirectDamageAudit.Skills["loudmouth1031"].Mismatches}).");
+                    return 1;
+                }
+
+                // 153c (R3-M6): Split floating roadblock bypass [0,1],End=false -> [1,2],End=true earns roadblockFloatingBypass!
+                var p1Float153 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 0, BeBornNodeId = 0, Hp = 10, MaxHp = 10, Buffs = new Dictionary<int, object> { [1] = new StubBuffInfo { UniqueId = 901, BuffId = 3050101 } } } };
+                int runFloat153 = dec143.Register(new StubRunning { Room = new StubRoom { Id = 15303, StartTime = 1700015303, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, LandBuffs = rbMap150, Players = new List<StubUnit> { p1Float153 } } });
+                int mvFloat1_153 = dec143.Register(new StubMove { PlayerId = 1, NodeIds = new[] { 0, 1 }, End = false });
+                int mvFloat2_153 = dec143.Register(new StubMove { PlayerId = 1, NodeIds = new[] { 1, 2 }, End = true });
+                var r153c = ReplayEvaluator.EvaluateBytes("v13-r3-m6-split-float",
+                    ConcatFrames(MakeFrame(1003, runFloat153), MakeFrame(1026, actP1_143), MakeFrame(5022, rollP1_4_150), MakeFrame(5028, mvFloat1_153), MakeFrame(5028, mvFloat2_153), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (r153c.MechanicAudit.Mechanics["specialStopsHero"].Mismatches != 0 ||
+                    !r153c.MechanicAudit.Mechanics["specialStopsHero"].SubMatches.TryGetValue("roadblockFloatingBypass", out long fb153) || fb153 != 1)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 153c): R3-M6 split floating bypass missed (m={r153c.MechanicAudit.Mechanics["specialStopsHero"].Matches}, mis={r153c.MechanicAudit.Mechanics["specialStopsHero"].Mismatches}).");
+                    return 1;
+                }
+
+                // 153d (R3-M7): Optional FillingStation stop rejected on step exhaustion (End=true / roll 1) and on Stop=false, accepted on spare steps + Stop=true!
+                int ltcFill1_153 = dec143.Register(new StubLandTypeChange { NodeId = 1, NewLandType = BoardCatalog.LandTypeFillingStation });
+                int rollP1_1_153 = dec143.Register(new StubThrowDice { PlayerId = 1, MovePoint = 1 });
+                int mv01End_153 = dec143.Register(new StubMove { PlayerId = 1, NodeIds = new[] { 0, 1 }, End = true });
+                int scTrue153 = dec143.Register(new StubStopOrContinue { PlayerId = 1, Stop = true });
+                int scFalse153 = dec143.Register(new StubStopOrContinue { PlayerId = 1, Stop = false });
+                var r153d1 = ReplayEvaluator.EvaluateBytes("v13-r3-m7-exhausted",
+                    ConcatFrames(MakeFrame(1003, runLoud153), MakeFrame(1119, ltcFill1_153), MakeFrame(1026, actP1_143), MakeFrame(5022, rollP1_1_153), MakeFrame(5028, mv01End_153), MakeFrame(5078, scTrue153), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (r153d1.MechanicAudit.Mechanics["specialStopsHero"].SubMatches.TryGetValue("fillingStationStop", out long fsEx) && fsEx > 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 153d1): R3-M7 step-exhausted roll credited fillingStationStop ({fsEx}).");
+                    return 1;
+                }
+                var r153d2 = ReplayEvaluator.EvaluateBytes("v13-r3-m7-continue",
+                    ConcatFrames(MakeFrame(1003, runLoud153), MakeFrame(1119, ltcFill1_153), MakeFrame(1026, actP1_143), MakeFrame(5022, rollP1_4_150), MakeFrame(5028, mvFloat1_153), MakeFrame(5078, scFalse153), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if ((r153d2.MechanicAudit.Mechanics["specialStopsHero"].SubMatches.TryGetValue("fillingStationStop", out long fsCont) && fsCont > 0) ||
+                    !r153d2.MechanicAudit.Mechanics["specialStopsHero"].SubMatches.TryGetValue("fillingStationContinue", out long fsContOk) || fsContOk != 1)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 153d2): R3-M7 Stop=false misclassified as fillingStationStop.");
+                    return 1;
+                }
+                var r153d3 = ReplayEvaluator.EvaluateBytes("v13-r3-m7-stop",
+                    ConcatFrames(MakeFrame(1003, runLoud153), MakeFrame(1119, ltcFill1_153), MakeFrame(1026, actP1_143), MakeFrame(5022, rollP1_4_150), MakeFrame(5028, mvFloat1_153), MakeFrame(5078, scTrue153), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (!r153d3.MechanicAudit.Mechanics["specialStopsHero"].SubMatches.TryGetValue("fillingStationStop", out long fsOk) || fsOk != 1)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 153d3): R3-M7 spare-step Stop=true did not credit fillingStationStop.");
+                    return 1;
+                }
+
+                // 153e (Known #2 + R3-H3 in ReplayCertifier): Pirate explicit 5056 CD=1 followed by empty 5056 in R1 stays CD=1 (ready in R2!),
+                // and Battle/100401 in R1 does NOT put Pirate on CD!
+                var pirate44_153 = new StubUnit { Id = 44, Hero = new StubHero { HeroId = 1004, MonsterType = 20, NodeId = 1, BackNodeId = -1, FrontNodeIds = new[] { 2 }, Hp = 100, MaxHp = 100, SkillCds = new Dictionary<int, int> { [100401] = 0 } } };
+                int runPir153 = dec143.Register(new StubRunning { Room = new StubRoom { Id = 15305, StartTime = 1700015305, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, PveBossActive = true, Players = new List<StubUnit> { p1Hp10_153 }, Monsters = new List<StubUnit> { pirate44_153 } } });
+                int actPir153 = dec143.Register(new StubActionStart { PlayerId = 44 });
+                int rollPir153 = dec143.Register(new StubThrowDice { PlayerId = 44, MovePoint = 1 });
+                int castPirCd1 = dec143.Register(new StubUseEffectCard { PlayerId = 44, UseSkill = true, SkillId = 100401, SkillCds = new Dictionary<int, int> { [100401] = 1 } });
+                int castPirEmpty = dec143.Register(new StubUseEffectCard { PlayerId = 44, UseSkill = true, SkillId = 100401 });
+                int dmgPir153 = dec143.Register(new StubAttr { PlayerId = 44, Cause = new StubCause { S = 1, Id = 100401 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, OriHp = 10, CurrHp = 6, ChangeHp = -4, RealHp = 6, RealChangeHp = -4, MaxHp = 10 } } } });
+                int dmgPirR2_153 = dec143.Register(new StubAttr { PlayerId = 44, Cause = new StubCause { S = 1, Id = 100401 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, OriHp = 6, CurrHp = 2, ChangeHp = -4, RealHp = 2, RealChangeHp = -4, MaxHp = 10 } } } });
+                int battlePir153 = dec143.Register(new StubAttr { PlayerId = 44, Cause = new StubCause { S = 12, Id = 100401 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, OriHp = 10, CurrHp = 6, ChangeHp = -4, RealHp = 6, RealChangeHp = -4, MaxHp = 10 } } } });
+                int rs2_153 = dec143.Register(new StubRoundNotify { Round = 2 });
+                var r153e1 = ReplayEvaluator.EvaluateBytes("v13-r3-k2-pirate-cd1",
+                    ConcatFrames(MakeFrame(1003, runPir153), MakeFrame(1026, actPir153), MakeFrame(5056, castPirCd1), MakeFrame(1040, dmgPir153), MakeFrame(5056, castPirEmpty), MakeFrame(5022, rollPir153), MakeFrame(1026, actP1_143),
+                        MakeFrame(1015, rs2_153), MakeFrame(1026, actPir153), MakeFrame(5056, castPirCd1), MakeFrame(1040, dmgPirR2_153), MakeFrame(5022, rollPir153), MakeFrame(1026, actP1_143), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (r153e1.DirectDamageAudit.Skills["pirate1004"].Mismatches != 0 || r153e1.DirectDamageAudit.Skills["pirate1004"].Matches != 2)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 153e1): Known #2 Pirate CD=1 overwritten by empty 5056 (m={r153e1.DirectDamageAudit.Skills["pirate1004"].Matches}, mis={r153e1.DirectDamageAudit.Skills["pirate1004"].Mismatches}).");
+                    return 1;
+                }
+                var r153e2 = ReplayEvaluator.EvaluateBytes("v13-r3-h3-pirate-battle-1040",
+                    ConcatFrames(MakeFrame(1003, runPir153), MakeFrame(1040, battlePir153), MakeFrame(1015, rs2_153), MakeFrame(1026, actPir153), MakeFrame(5056, castPirCd1), MakeFrame(1040, dmgPirR2_153), MakeFrame(5022, rollPir153), MakeFrame(1026, actP1_143), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (r153e2.DirectDamageAudit.Skills["pirate1004"].Mismatches != 0 || r153e2.DirectDamageAudit.Skills["pirate1004"].Matches != 1)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 153e2): R3-H3 Battle/100401 put Pirate on CD (m={r153e2.DirectDamageAudit.Skills["pirate1004"].Matches}, mis={r153e2.DirectDamageAudit.Skills["pirate1004"].Mismatches}).");
+                    return 1;
+                }
+
+                // Test 154 (V13-R3 Recheck Batch 2):
+                // 154a (Known #2 across 1113 snapshot in ReplayCertifier): Pirate R1 explicit CD=1 -> 1113 CD=1 -> empty 5056 -> R2 casts -> 2 matches, 0 mismatches!
+                var pir44Cd1Snap154 = new StubUnit { Id = 44, Hero = new StubHero { HeroId = 1004, MonsterType = 20, NodeId = 1, BackNodeId = -1, FrontNodeIds = new[] { 2 }, Hp = 100, MaxHp = 100, SkillCds = new Dictionary<int, int> { [100401] = 1 } } };
+                var p1Hp6_154 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 0, BeBornNodeId = 0, Hp = 6, MaxHp = 10 } };
+                int snapPir154 = dec143.Register(new StubSnap { PlayerId = 44, Room = new StubRoom { Id = 15305, StartTime = 1700015305, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, PveBossActive = true, Players = new List<StubUnit> { p1Hp6_154 }, Monsters = new List<StubUnit> { pir44Cd1Snap154 } } });
+                var r154a = ReplayEvaluator.EvaluateBytes("v13-r3-rc-k2-snap-cd1",
+                    ConcatFrames(MakeFrame(1003, runPir153), MakeFrame(1026, actPir153), MakeFrame(5056, castPirCd1), MakeFrame(1040, dmgPir153),
+                        MakeFrame(1113, snapPir154), MakeFrame(5056, castPirEmpty), MakeFrame(5022, rollPir153), MakeFrame(1026, actP1_143),
+                        MakeFrame(1015, rs2_153), MakeFrame(1026, actPir153), MakeFrame(5056, castPirCd1), MakeFrame(1040, dmgPirR2_153), MakeFrame(5022, rollPir153), MakeFrame(1026, actP1_143), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (r154a.DirectDamageAudit.Skills["pirate1004"].Mismatches != 0 || r154a.DirectDamageAudit.Skills["pirate1004"].Matches != 2)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 154a): Known #2 snapshot CD=1 lost provenance (m={r154a.DirectDamageAudit.Skills["pirate1004"].Matches}, mis={r154a.DirectDamageAudit.Skills["pirate1004"].Mismatches}).");
+                    return 1;
+                }
+
+                // 154b (R3-H4 Piñata incompatible Skill/101601 during Piñata turn -> 0 matches, >=1 mismatch!):
+                var pin154 = new StubUnit { Id = 40, Hero = new StubHero { HeroId = 1040, MonsterType = 11, NodeId = 0, BackNodeId = -1, FrontNodeIds = new[] { 1 }, Hp = 100, MaxHp = 100 } };
+                var p1At1Pin154 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 1, BeBornNodeId = 0, Hp = 10, MaxHp = 10 } };
+                int runPin154 = dec143.Register(new StubRunning { Room = new StubRoom { Id = 15401, StartTime = 1700015401, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, Players = new List<StubUnit> { p1At1Pin154 }, Monsters = new List<StubUnit> { pin154 } } });
+                int actPin154 = dec143.Register(new StubActionStart { PlayerId = 40 });
+                int rollPin154 = dec143.Register(new StubThrowDice { PlayerId = 40, MovePoint = 4 });
+                int mvPinStep1 = dec143.Register(new StubMove { PlayerId = 40, NodeIds = new[] { 0, 1 }, End = false });
+                int dmgPinOk = dec143.Register(new StubAttr { PlayerId = 40, Cause = new StubCause { S = 1, Id = 104011 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, OriHp = 10, CurrHp = 8, ChangeHp = -2, RealHp = 8, RealChangeHp = -2, MaxHp = 10 } } } });
+                int mvPinRest = dec143.Register(new StubMove { PlayerId = 40, NodeIds = new[] { 1, 2, 3, 4 }, End = true });
+                int dmgPinWrong = dec143.Register(new StubAttr { PlayerId = 40, Cause = new StubCause { S = 1, Id = 101601 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, OriHp = 8, CurrHp = 6, ChangeHp = -2, RealHp = 6, RealChangeHp = -2, MaxHp = 10 } } } });
+                var r154b = ReplayEvaluator.EvaluateBytes("v13-r3-rc-h4-pinata-extra",
+                    ConcatFrames(MakeFrame(1003, runPin154), MakeFrame(1026, actPin154), MakeFrame(5022, rollPin154), MakeFrame(5028, mvPinStep1), MakeFrame(1040, dmgPinOk), MakeFrame(5028, mvPinRest), MakeFrame(1040, dmgPinWrong), MakeFrame(1026, actP1_143), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (r154b.DirectDamageAudit.Skills["pinata1040"].Matches != 0 || r154b.DirectDamageAudit.Skills["pinata1040"].Mismatches < 1)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 154b): R3-H4 Piñata extra Skill/101601 credited match (m={r154b.DirectDamageAudit.Skills["pinata1040"].Matches}, mis={r154b.DirectDamageAudit.Skills["pinata1040"].Mismatches}).");
+                    return 1;
+                }
+
+                // 154c (R3-H4 Collector Bear Battle/107301 attention grant rejected -> 0 matches, >=1 mismatch!):
+                var bear154 = new StubUnit { Id = 73, Hero = new StubHero { HeroId = 1073, MonsterType = 11, NodeId = 1, BackNodeId = -1, FrontNodeIds = new[] { 2 }, Hp = 100, MaxHp = 100 } };
+                int runBear154 = dec143.Register(new StubRunning { Room = new StubRoom { Id = 15402, StartTime = 1700015402, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, Players = new List<StubUnit> { p1Hp10_153 }, Monsters = new List<StubUnit> { bear154 } } });
+                int actBear154 = dec143.Register(new StubActionStart { PlayerId = 73 });
+                int castBear154 = dec143.Register(new StubUseEffectCard { PlayerId = 73, UseSkill = true, SkillId = 107301, SkillCds = new Dictionary<int, int> { [107301] = 2 } });
+                int dmgBear154 = dec143.Register(new StubAttr { PlayerId = 73, Cause = new StubCause { S = 1, Id = 107301 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, OriHp = 10, CurrHp = 8, ChangeHp = -2, RealHp = 8, RealChangeHp = -2, MaxHp = 10 } } } });
+                int battleAttn154 = dec143.Register(new StubAttr { PlayerId = 73, Cause = new StubCause { S = 12, Id = 107301 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Buff = new StubBuffOp { Op = 1, Buff = new StubBuffInfo { UniqueId = 7731, BuffId = 10711103 } } } } });
+                int rollBear154 = dec143.Register(new StubThrowDice { PlayerId = 73, MovePoint = 1 });
+                var r154c = ReplayEvaluator.EvaluateBytes("v13-r3-rc-h4-bear-battle-attn",
+                    ConcatFrames(MakeFrame(1003, runBear154), MakeFrame(1026, actBear154), MakeFrame(5056, castBear154), MakeFrame(1040, dmgBear154), MakeFrame(1040, battleAttn154), MakeFrame(5022, rollBear154), MakeFrame(1026, actP1_143), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (r154c.DirectDamageAudit.Skills["bear1073"].Matches != 0 || r154c.DirectDamageAudit.Skills["bear1073"].Mismatches < 1)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 154c): R3-H4 Bear Battle/107301 attention grant accepted (m={r154c.DirectDamageAudit.Skills["bear1073"].Matches}, mis={r154c.DirectDamageAudit.Skills["bear1073"].Mismatches}).");
+                    return 1;
+                }
+
+                // 154d (R3-M6 multi-roadblock continuous walk [0,1,2,3] == split [0,1]+[1,2,3] == 2 bypasses; obstacle UID replace -> 0 bypasses!):
+                var twoRbMap154 = new Dictionary<int, StubBuffArray>
+                {
+                    [1] = new StubBuffArray { Buffs = new Dictionary<long, StubBuffInfo> { [101] = new StubBuffInfo { UniqueId = 101, BuffId = 210001 } } },
+                    [2] = new StubBuffArray { Buffs = new Dictionary<long, StubBuffInfo> { [102] = new StubBuffInfo { UniqueId = 102, BuffId = 210001 } } }
+                };
+                int runTwoRb154 = dec143.Register(new StubRunning { Room = new StubRoom { Id = 15403, StartTime = 1700015403, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, LandBuffs = twoRbMap154, Players = new List<StubUnit> { p1Float153 } } });
+                int mvFloat0123 = dec143.Register(new StubMove { PlayerId = 1, NodeIds = new[] { 0, 1, 2, 3 }, End = true });
+                var r154d1 = ReplayEvaluator.EvaluateBytes("v13-r3-rc-m6-multi-rb",
+                    ConcatFrames(MakeFrame(1003, runTwoRb154), MakeFrame(1026, actP1_143), MakeFrame(5022, rollP1_4_150), MakeFrame(5028, mvFloat0123), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (!r154d1.MechanicAudit.Mechanics["specialStopsHero"].SubMatches.TryGetValue("roadblockFloatingBypass", out long fbMulti) || fbMulti != 2)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 154d1): R3-M6 continuous [0,1,2,3] across 2 roadblocks gave {fbMulti} bypasses (expected 2).");
+                    return 1;
+                }
+                int lbClear1 = dec143.Register(new StubLandBuffsS2C { Buffs = new List<StubLandBuffsWrap> { new StubLandBuffsWrap { NodeId = 1, BuffArr = new StubBuffArray() } } });
+                int lbNew1 = dec143.Register(new StubLandBuffsS2C { Buffs = new List<StubLandBuffsWrap> { new StubLandBuffsWrap { NodeId = 1, BuffArr = new StubBuffArray { Buffs = new Dictionary<long, StubBuffInfo> { [999] = new StubBuffInfo { UniqueId = 999, BuffId = 210001 } } } } } });
+                var r154d2 = ReplayEvaluator.EvaluateBytes("v13-r3-rc-m6-replaced-uid",
+                    ConcatFrames(MakeFrame(1003, runFloat153), MakeFrame(1026, actP1_143), MakeFrame(5022, rollP1_4_150), MakeFrame(5028, mvFloat1_153), MakeFrame(1013, lbClear1), MakeFrame(1013, lbNew1), MakeFrame(5028, mvFloat2_153), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (r154d2.MechanicAudit.Mechanics["specialStopsHero"].SubMatches.TryGetValue("roadblockFloatingBypass", out long fbRep) && fbRep > 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 154d2): R3-M6 replaced roadblock UID credited stale pending arrival ({fbRep}).");
+                    return 1;
+                }
+
+                // 154e (R3-M7 empty terminal packet [], End=true closes open optional stop opportunity BEFORE 5078!):
+                int mvEmptyEnd154 = dec143.Register(new StubMove { PlayerId = 1, NodeIds = Array.Empty<int>(), End = true });
+                var r154e = ReplayEvaluator.EvaluateBytes("v13-r3-rc-m7-empty-end",
+                    ConcatFrames(MakeFrame(1003, runLoud153), MakeFrame(1119, ltcFill1_153), MakeFrame(1026, actP1_143), MakeFrame(5022, rollP1_4_150), MakeFrame(5028, mvFloat1_153), MakeFrame(5028, mvEmptyEnd154), MakeFrame(5078, scTrue153), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (r154e.MechanicAudit.Mechanics["specialStopsHero"].SubMatches.TryGetValue("fillingStationStop", out long fsEmptyEnd) && fsEmptyEnd > 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 154e): R3-M7 empty terminal MoveS2C [],End=true left optional stop open ({fsEmptyEnd}).");
+                    return 1;
+                }
+
+                // 154f (Recheck #2 Finding 4 — Known #2 off-turn Pirate replacement UniqueNum 1->2 in 1113 MUST NOT inherit provenance!):
+                var pir44U1_154 = new StubUnit { Id = 44, Hero = new StubHero { HeroId = 1004, MonsterType = 20, UniqueNum = 1, NodeId = 1, BackNodeId = -1, FrontNodeIds = new[] { 2 }, Hp = 100, MaxHp = 100, SkillCds = new Dictionary<int, int> { [100401] = 0 } } };
+                var pir44U2Cd1_154 = new StubUnit { Id = 44, Hero = new StubHero { HeroId = 1004, MonsterType = 20, UniqueNum = 2, NodeId = 1, BackNodeId = -1, FrontNodeIds = new[] { 2 }, Hp = 100, MaxHp = 100, SkillCds = new Dictionary<int, int> { [100401] = 1 } } };
+                int runPirU1_154 = dec143.Register(new StubRunning { Room = new StubRoom { Id = 15406, StartTime = 1700015406, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, PveBossActive = true, Players = new List<StubUnit> { p1Hp10_153 }, Monsters = new List<StubUnit> { pir44U1_154 } } });
+                int snapPirU2OffTurn = dec143.Register(new StubSnap { PlayerId = 1, Room = new StubRoom { Id = 15406, StartTime = 1700015406, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, PveBossActive = true, Players = new List<StubUnit> { p1Hp6_154 }, Monsters = new List<StubUnit> { pir44U2Cd1_154 } } });
+                var r154f = ReplayEvaluator.EvaluateBytes("v13-r3-rc2-k2-offturn-replace",
+                    ConcatFrames(MakeFrame(1003, runPirU1_154), MakeFrame(1026, actPir153), MakeFrame(5056, castPirCd1), MakeFrame(1040, dmgPir153),
+                        MakeFrame(5022, rollPir153), MakeFrame(1026, actP1_143), MakeFrame(1113, snapPirU2OffTurn), MakeFrame(5056, castPirEmpty),
+                        MakeFrame(1015, rs2_153), MakeFrame(1026, actPir153), MakeFrame(5056, castPirCd1), MakeFrame(1040, dmgPirR2_153), MakeFrame(5022, rollPir153), MakeFrame(1026, actP1_143), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                if (r154f.DirectDamageAudit.Skills["pirate1004"].Mismatches < 1)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 154f): Known #2 off-turn Pirate replacement UniqueNum 1->2 inherited old CD provenance (m={r154f.DirectDamageAudit.Skills["pirate1004"].Matches}, mis={r154f.DirectDamageAudit.Skills["pirate1004"].Mismatches}).");
+                    return 1;
+                }
+
+                // 154g (Recheck #2 Finding 7 — R3-M6 floating roadblock {101}->{101,999} via 1013 & 1113 preserves bypass;
+                //       subsequent removal of 101 leaving {999} drops pending arrival -> 0 bypasses!):
+                var oneRb101Map = new Dictionary<int, StubBuffArray>
+                {
+                    [1] = new StubBuffArray { Buffs = new Dictionary<long, StubBuffInfo> { [101] = new StubBuffInfo { UniqueId = 101, BuffId = 210001 } } }
+                };
+                var twoUidRbMap = new Dictionary<int, StubBuffArray>
+                {
+                    [1] = new StubBuffArray
+                    {
+                        Buffs = new Dictionary<long, StubBuffInfo>
+                        {
+                            [101] = new StubBuffInfo { UniqueId = 101, BuffId = 210001 },
+                            [999] = new StubBuffInfo { UniqueId = 999, BuffId = 210001 }
+                        }
+                    }
+                };
+                int runFloat101 = dec143.Register(new StubRunning { Room = new StubRoom { Id = 15407, StartTime = 1700015407, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, LandBuffs = oneRb101Map, Players = new List<StubUnit> { p1Float153 } } });
+                int lbExpand101_999 = dec143.Register(new StubLandBuffsS2C { Buffs = new List<StubLandBuffsWrap> { new StubLandBuffsWrap { NodeId = 1, BuffArr = twoUidRbMap[1] } } });
+                var p1FloatAt1 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 1, BeBornNodeId = 0, Hp = 10, MaxHp = 10, Buffs = new Dictionary<int, object> { [1] = new StubBuffInfo { UniqueId = 901, BuffId = 3050101 } } } };
+                int snapFloatExpand = dec143.Register(new StubSnap { PlayerId = 1, Room = new StubRoom { Id = 15407, StartTime = 1700015407, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, LandBuffs = twoUidRbMap, Players = new List<StubUnit> { p1FloatAt1 } } });
+                var r154g1 = ReplayEvaluator.EvaluateBytes("v13-r3-rc2-m6-expand-1013",
+                    ConcatFrames(MakeFrame(1003, runFloat101), MakeFrame(1026, actP1_143), MakeFrame(5022, rollP1_4_150), MakeFrame(5028, mvFloat1_153), MakeFrame(1013, lbExpand101_999), MakeFrame(5028, mvFloat2_153), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                var r154g2 = ReplayEvaluator.EvaluateBytes("v13-r3-rc2-m6-expand-1113",
+                    ConcatFrames(MakeFrame(1003, runFloat101), MakeFrame(1026, actP1_143), MakeFrame(5022, rollP1_4_150), MakeFrame(5028, mvFloat1_153), MakeFrame(1113, snapFloatExpand), MakeFrame(5028, mvFloat2_153), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                var r154g3 = ReplayEvaluator.EvaluateBytes("v13-r3-rc2-m6-expand-then-drop-101",
+                    ConcatFrames(MakeFrame(1003, runFloat101), MakeFrame(1026, actP1_143), MakeFrame(5022, rollP1_4_150), MakeFrame(5028, mvFloat1_153), MakeFrame(1013, lbExpand101_999), MakeFrame(1013, lbNew1), MakeFrame(5028, mvFloat2_153), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                r154g1.MechanicAudit.Mechanics["specialStopsHero"].SubMatches.TryGetValue("roadblockFloatingBypass", out long fbExp1013);
+                r154g2.MechanicAudit.Mechanics["specialStopsHero"].SubMatches.TryGetValue("roadblockFloatingBypass", out long fbExp1113);
+                r154g3.MechanicAudit.Mechanics["specialStopsHero"].SubMatches.TryGetValue("roadblockFloatingBypass", out long fbDrop101);
+                if (fbExp1013 != 1 || fbExp1113 != 1 || fbDrop101 != 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 154g): R3-M6 surviving UID set intersection wrong (exp1013={fbExp1013}, exp1113={fbExp1113}, drop101={fbDrop101}).");
+                    return 1;
+                }
             }
 
-            Console.WriteLine("ReplayCertifier self-tests PASSED (152/152).");
+            Console.WriteLine("ReplayCertifier self-tests PASSED (154/154).");
             return 0;
         }
     }

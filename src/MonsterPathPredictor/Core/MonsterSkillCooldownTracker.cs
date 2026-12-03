@@ -30,6 +30,7 @@ namespace MonsterPathPredictor.Core
             public long LastAppliedSeq;
             public int IncarnationToken;
             public bool Known;
+            public bool LastCastExplicitPayload;
         }
 
         private readonly Dictionary<long, Entry> _entries = new Dictionary<long, Entry>(16);
@@ -214,16 +215,26 @@ namespace MonsterPathPredictor.Core
                 }
             }
 
-            var prevCastRoundByMonster = _entries.Count > 0 ? new Dictionary<long, (int CastRound, int ExpectedAtSnap)>(_entries.Count) : null;
-            if (prevCastRoundByMonster != null)
+            // R3 Known #2 (Recheck): Preserve BOTH CastRound AND LastCastExplicitPayload across same-incarnation
+            // snapshots (including BOTH ExplicitKnown CD confirmation AND ExplicitSentinel confirmation!) so an
+            // empty-SkillCds duplicate 5056 arriving after a mid-round 1113 snapshot never overwrites explicit CD/sentinel!
+            var prevCastStateByMonster = _entries.Count > 0
+                ? new Dictionary<long, (int CastRound, bool Known, int ExpectedAtSnap, bool ExplicitPayload)>(_entries.Count)
+                : null;
+            if (prevCastStateByMonster != null)
             {
                 foreach (var kv in _entries)
                 {
                     var prev = kv.Value;
-                    if (prev != null && prev.Known && prev.CastRound > 0 && prev.CastRound <= normRound)
+                    if (prev != null && prev.CastRound > 0 && prev.CastRound <= normRound)
                     {
-                        int expectedAtSnap = Math.Max(0, prev.BaseRemaining - Math.Max(0, normRound - prev.BaseRound));
-                        if (expectedAtSnap > 0) prevCastRoundByMonster[kv.Key] = (prev.CastRound, expectedAtSnap);
+                        int expectedAtSnap = prev.Known
+                            ? Math.Max(0, prev.BaseRemaining - Math.Max(0, normRound - prev.BaseRound))
+                            : -1;
+                        if ((prev.Known && expectedAtSnap > 0) || (!prev.Known && prev.LastCastExplicitPayload))
+                        {
+                            prevCastStateByMonster[kv.Key] = (prev.CastRound, prev.Known, expectedAtSnap, prev.LastCastExplicitPayload);
+                        }
                     }
                 }
             }
@@ -246,11 +257,21 @@ namespace MonsterPathPredictor.Core
                     continue;
                 }
                 int inheritedCastRound = 0;
-                if (valid && sm.SameIncarnation && sm.RemainingCd > 0 && prevCastRoundByMonster != null &&
-                    prevCastRoundByMonster.TryGetValue(sm.MonsterId, out var pcr) &&
-                    sm.RemainingCd == pcr.ExpectedAtSnap)
+                bool inheritedExplicit = false;
+                if (sm.SameIncarnation && prevCastStateByMonster != null &&
+                    prevCastStateByMonster.TryGetValue(sm.MonsterId, out var pcr))
                 {
-                    inheritedCastRound = pcr.CastRound;
+                    if (valid && sm.RemainingCd > 0 && pcr.Known && sm.RemainingCd == pcr.ExpectedAtSnap)
+                    {
+                        inheritedCastRound = pcr.CastRound;
+                        inheritedExplicit = pcr.ExplicitPayload || sm.PayloadKind == SnapshotSkillCdPayloadKind.ExplicitKnown;
+                    }
+                    else if (!valid && sm.PayloadKind == SnapshotSkillCdPayloadKind.ExplicitSentinel &&
+                             !pcr.Known && pcr.CastRound == normRound && pcr.ExplicitPayload)
+                    {
+                        inheritedCastRound = pcr.CastRound;
+                        inheritedExplicit = true;
+                    }
                 }
                 _entries[sm.MonsterId] = new Entry
                 {
@@ -261,7 +282,8 @@ namespace MonsterPathPredictor.Core
                     CastRound = inheritedCastRound,
                     LastAppliedSeq = snapshotSeq,
                     IncarnationToken = 1,
-                    Known = valid
+                    Known = valid,
+                    LastCastExplicitPayload = inheritedExplicit
                 };
             }
         }
@@ -347,14 +369,25 @@ namespace MonsterPathPredictor.Core
         /// <summary>
         /// Records a verified active-skill cast and returns true ONLY when the tracker accepted and applied
         /// the cast occurrence (R4-M4).
+        /// Known #2 (R3): A same-round, same-incarnation, same-skill defaulted fallback (<paramref name="isExplicitPayload"/> = false)
+        /// never overwrites an explicit cooldown or explicit sentinel payload recorded in that round.
         /// </summary>
-        internal bool TryRecordCast(long monsterId, int heroId, int castSkillId, int appliedCd, int round, long eventSeq, bool isSentinel = false)
+        internal bool TryRecordCast(
+            long monsterId,
+            int heroId,
+            int castSkillId,
+            int appliedCd,
+            int round,
+            long eventSeq,
+            bool isSentinel = false,
+            bool isExplicitPayload = true)
         {
             if (monsterId <= 0) return false;
             if (eventSeq > 0 && eventSeq < _lastFullSnapshotSeq) return false;
 
             int expectedSkill = MonsterDiceModel.GetModeledActiveSkillId(heroId);
             if (expectedSkill > 0 && castSkillId > 0 && castSkillId != expectedSkill) return false;
+            int effSkillId = expectedSkill > 0 ? expectedSkill : castSkillId;
 
             if (isSentinel || appliedCd >= SentinelCooldownThreshold)
             {
@@ -363,24 +396,33 @@ namespace MonsterPathPredictor.Core
                 if (_entries.TryGetValue(monsterId, out var sEntry))
                 {
                     if (eventSeq > 0 && sEntry.LastAppliedSeq >= eventSeq) return false;
+                    if (!isExplicitPayload &&
+                        sEntry.CastRound == normCastRound &&
+                        (effSkillId <= 0 || sEntry.SkillId == effSkillId) &&
+                        (sEntry.LastCastExplicitPayload || sEntry.Known))
+                    {
+                        return false;
+                    }
                     sEntry.BaseRemaining = -1;
                     sEntry.BaseRound = normCastRound;
                     sEntry.CastRound = normCastRound;
                     sEntry.LastAppliedSeq = eventSeq;
                     sEntry.Known = false;
+                    sEntry.LastCastExplicitPayload = isExplicitPayload;
                 }
                 else
                 {
                     _entries[monsterId] = new Entry
                     {
                         HeroId = heroId,
-                        SkillId = expectedSkill > 0 ? expectedSkill : castSkillId,
+                        SkillId = effSkillId,
                         BaseRemaining = -1,
                         BaseRound = normCastRound,
                         CastRound = normCastRound,
                         LastAppliedSeq = eventSeq,
                         IncarnationToken = 1,
-                        Known = false
+                        Known = false,
+                        LastCastExplicitPayload = isExplicitPayload
                     };
                 }
                 return true;
@@ -397,6 +439,13 @@ namespace MonsterPathPredictor.Core
             if (_entries.TryGetValue(monsterId, out var existing))
             {
                 if (eventSeq > 0 && existing.LastAppliedSeq >= eventSeq) return false;
+                if (!isExplicitPayload &&
+                    existing.LastCastExplicitPayload &&
+                    existing.CastRound == castNormRound &&
+                    (effSkillId <= 0 || existing.SkillId == effSkillId))
+                {
+                    return false;
+                }
                 existing.HeroId = heroId > 0 ? heroId : existing.HeroId;
                 existing.SkillId = expectedSkill > 0 ? expectedSkill : (castSkillId > 0 ? castSkillId : existing.SkillId);
                 existing.BaseRemaining = resolvedCd;
@@ -404,19 +453,21 @@ namespace MonsterPathPredictor.Core
                 existing.CastRound = castNormRound;
                 existing.LastAppliedSeq = eventSeq;
                 existing.Known = true;
+                existing.LastCastExplicitPayload = isExplicitPayload;
                 return true;
             }
 
             _entries[monsterId] = new Entry
             {
                 HeroId = heroId,
-                SkillId = expectedSkill > 0 ? expectedSkill : castSkillId,
+                SkillId = effSkillId,
                 BaseRemaining = resolvedCd,
                 BaseRound = castNormRound,
                 CastRound = castNormRound,
                 LastAppliedSeq = eventSeq,
                 IncarnationToken = 1,
-                Known = true
+                Known = true,
+                LastCastExplicitPayload = isExplicitPayload
             };
             return true;
         }
@@ -451,6 +502,7 @@ namespace MonsterPathPredictor.Core
             existing.BaseRemaining = appliedCd;
             existing.BaseRound = NormalizeRound(castRound);
             existing.Known = true;
+            existing.LastCastExplicitPayload = true;
             return true;
         }
 
@@ -572,8 +624,24 @@ namespace MonsterPathPredictor.Core
             out int appliedCd,
             out bool isSentinel)
         {
+            ExtractCastSkillCd(skillId, skillCds, out appliedCd, out isSentinel, out _);
+        }
+
+        /// <summary>
+        /// Known #2 (R3): Reports <paramref name="hasExplicitKey"/> = true ONLY when <paramref name="skillCds"/>
+        /// actually contained <paramref name="skillId"/>, keeping defaulted omitted-key fallbacks (e.g. Pirate 100401)
+        /// strictly subordinate to explicit wire cooldowns and explicit sentinels.
+        /// </summary>
+        internal static void ExtractCastSkillCd(
+            int skillId,
+            IReadOnlyDictionary<int, int> skillCds,
+            out int appliedCd,
+            out bool isSentinel,
+            out bool hasExplicitKey)
+        {
             appliedCd = -1;
             isSentinel = true;
+            hasExplicitKey = false;
             if (skillId <= 0)
                 return;
             if (skillCds == null || !skillCds.TryGetValue(skillId, out int raw))
@@ -592,6 +660,7 @@ namespace MonsterPathPredictor.Core
                 }
                 return;
             }
+            hasExplicitKey = true;
             appliedCd = raw;
             if (raw > 0 && raw <= MaxPlausibleCooldown && raw < SentinelCooldownThreshold)
             {

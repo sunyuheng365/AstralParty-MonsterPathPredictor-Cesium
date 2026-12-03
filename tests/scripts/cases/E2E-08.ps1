@@ -75,6 +75,23 @@ try {
     $productBase = ([string]$dllFileVer.ProductVersion -split '\+', 2)[0]
     Assert-Equal $Ctx.ExpectedVersion $productBase "Packaged DLL ProductVersion base ($productBase from '$($dllFileVer.ProductVersion)') must exactly equal $($Ctx.ExpectedVersion)"
     Assert-Equal $expectedAsmVersion ([version]"$($dllFileVer.FileMajorPart).$($dllFileVer.FileMinorPart).$($dllFileVer.FileBuildPart).$($dllFileVer.FilePrivatePart)") "Packaged DLL FileVersion must equal $expectedAsmVersion"
+    # R3-M8: Verify the DLL's [ModManifest] attribute serialized via CesiumLoader.SDK.Manifests.SdkManifest matches the sidecar JSON and ExpectedVersion!
+    $sdkDllPath = Join-Path $Ctx.RepoRoot 'refs\CesiumLoader.SDK.dll'
+    Assert-True (Test-Path -LiteralPath $sdkDllPath -PathType Leaf) "CesiumLoader.SDK.dll missing for SDK manifest verification"
+    $sdkAsm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($sdkDllPath))
+    $extModAsm = [System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($extDll))
+    $modManifestAttrType = $sdkAsm.GetType('CesiumLoader.SDK.Manifests.ModManifestAttribute')
+    $sdkManifestType = $sdkAsm.GetType('CesiumLoader.SDK.Manifests.SdkManifest')
+    $modAttrs = $extModAsm.GetCustomAttributes($modManifestAttrType, $false)
+    Assert-True ($null -ne $modAttrs -and $modAttrs.Length -eq 1) "Packaged DLL must carry exactly one [ModManifest] attribute"
+    $sdkSerializedJson = [string]$sdkManifestType.GetMethod('Serialize').Invoke($null, [object[]]@($modAttrs[0], $Ctx.ModId))
+    $sdkManifestObj = $sdkSerializedJson | ConvertFrom-Json
+    Assert-Equal $Ctx.ExpectedVersion ([string]$sdkManifestObj.version) "SDK-serialized ModManifest version must equal ExpectedVersion"
+    Assert-Equal ([string]$manifestObj.id) ([string]$sdkManifestObj.id) "SDK-serialized ModManifest id must match sidecar JSON"
+    Assert-Equal ([string]$manifestObj.name) ([string]$sdkManifestObj.name) "SDK-serialized ModManifest name must match sidecar JSON"
+    Assert-Equal ([string]$manifestObj.author) ([string]$sdkManifestObj.author) "SDK-serialized ModManifest author must match sidecar JSON"
+    Assert-Equal ([string]$manifestObj.sdkVersion) ([string]$sdkManifestObj.sdkVersion) "SDK-serialized ModManifest sdkVersion must match sidecar JSON"
+    Assert-Equal ([int]$manifestObj.permissions) ([int]$sdkManifestObj.permissions) "SDK-serialized ModManifest permissions must match sidecar JSON"
     $configObj = [System.IO.File]::ReadAllText($extConfig, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
     Assert-True ($null -ne $configObj) "config.json parses as valid JSON"
 

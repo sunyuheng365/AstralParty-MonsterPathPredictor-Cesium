@@ -1556,6 +1556,16 @@ namespace MonsterPathPredictor.Runtime
             return prefix + "待确认";
         }
 
+        private static bool HasAnyUnresolvedDirectDamageUpperBound(LandingTileThreatSummary summary)
+        {
+            if (summary == null || summary.DirectDamageEntries == null) return false;
+            for (int i = 0; i < summary.DirectDamageEntries.Count; i++)
+            {
+                if (summary.DirectDamageEntries[i].HasUnresolvedUpperBound) return true;
+            }
+            return false;
+        }
+
         private static string FormatCompactDirectDamageShort(LandingTileThreatSummary summary, bool hasCraneShort)
         {
             if (summary == null || !summary.HasAnyDirectDamage) return string.Empty;
@@ -1574,6 +1584,10 @@ namespace MonsterPathPredictor.Runtime
             if (!hasNonCraneEntry && hasCraneShort) return string.Empty;
             if (summary.DirectDamageLethalCertain) return "直伤致死!";
             if (summary.DirectDamageLethalRisk) return summary.HasUncertainDirectDamage ? "直伤可能致死?" : "直伤可能致死!";
+            if (HasAnyUnresolvedDirectDamageUpperBound(summary))
+            {
+                return "直伤" + summary.TotalDirectDamageMin + "~?";
+            }
             if (summary.TotalDirectDamageMax > 0)
             {
                 if (summary.TotalDirectDamageMin == summary.TotalDirectDamageMax && !summary.HasUncertainDirectDamage)
@@ -1614,14 +1628,26 @@ namespace MonsterPathPredictor.Runtime
             {
                 if (summary.WillBeTeleportedByCrane)
                 {
-                    if (summary.CraneTeleportLethalCertain || summary.DirectDamageLethalCertain)
+                    // R3-M3: Use Crane-specific lethal labels ONLY when Crane itself causes the KO / KO risk;
+                    // when a different direct-damage source (e.g. Pirate) causes the KO, emit a source-neutral lethal badge!
+                    if (summary.CraneTeleportLethalCertain)
                     {
                         list.Add("[" + tag + "]" + spacedSeat + " 鹤传致死!");
                         list.Add("[" + tag + "]" + compactSeat + "致死!");
                     }
-                    else if (summary.CraneTeleportLethalRisk || summary.DirectDamageLethalRisk)
+                    else if (summary.DirectDamageLethalCertain)
+                    {
+                        list.Add("[" + tag + "]" + spacedSeat + " 直伤致死!");
+                        list.Add("[" + tag + "]" + compactSeat + "致死!");
+                    }
+                    else if (summary.CraneTeleportLethalRisk)
                     {
                         list.Add("[" + tag + "]" + spacedSeat + " 鹤传可能致死!");
+                        list.Add("[" + tag + "]" + compactSeat + "可能致死!");
+                    }
+                    else if (summary.DirectDamageLethalRisk)
+                    {
+                        list.Add("[" + tag + "]" + spacedSeat + " 直伤可能致死!");
                         list.Add("[" + tag + "]" + compactSeat + "可能致死!");
                     }
                     else
@@ -1652,6 +1678,10 @@ namespace MonsterPathPredictor.Runtime
                         list.Add("[" + tag + "]" + spacedSeat + " 鹤传?");
                         list.Add("[" + tag + "]" + compactSeat + "鹤?");
                     }
+                }
+                else if (summary.HasAnyDirectDamage && HasAnyUnresolvedDirectDamageUpperBound(summary))
+                {
+                    list.Add("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMin + "~?");
                 }
                 else if (summary.HasAnyDirectDamage && summary.TotalDirectDamageMax > 0)
                 {

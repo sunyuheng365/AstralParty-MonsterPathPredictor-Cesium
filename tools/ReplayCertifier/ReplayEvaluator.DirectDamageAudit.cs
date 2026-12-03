@@ -904,9 +904,54 @@ namespace MonsterPathPredictor.ReplayCertifier
                 return exp;
             }
 
-            private static bool IsMatchingDirectDamageCause(long rawCauseId, DirectDamageTurnExpectation exp)
+            private const int CauseSourceSkill = 1;
+            private const int CauseSourceHeroBuff = 7;
+
+            private static bool IsCompatibleDirectDamageCauseSource(int rawCauseSource, int heroId)
+            {
+                // R3-H3 + R3-H4: Active direct-damage skills MUST originate from Cause.S == Skill (1),
+                // NEVER Battle (12), Unknown (0), Card (2), etc. Passives (Gawu 1071 / Pinata 1011) may originate
+                // from Skill (1) or HeroBuff (7).
+                if (rawCauseSource == CauseSourceSkill) return true;
+                if ((heroId == MonsterDiceModel.HeroIdGawuKid_1071 || heroId == MonsterDiceModel.HeroIdPinata_1040) &&
+                    rawCauseSource == CauseSourceHeroBuff)
+                {
+                    return true;
+                }
+                return false;
+            }
+
+            private static bool IsAnyModeledDirectDamageSkillId(long rawCauseId)
+            {
+                if (rawCauseId <= 0 || rawCauseId > int.MaxValue) return false;
+                int cid = (int)rawCauseId;
+                return MonsterDiceModel.IsModeledActiveSkillId(cid) ||
+                       cid == MonsterDiceModel.SkillIdGawuLowDiff_107111 ||
+                       cid == MonsterDiceModel.SkillIdGawuHighDiff_107113 ||
+                       cid == MonsterDiceModel.SkillIdPinataPass_104011;
+            }
+
+            private static bool HasAnyNonHealPlayerHpEffect(dynamic attr, Dictionary<long, UnitSim> players)
+            {
+                if (attr?.EffectDatas == null || players == null) return false;
+                foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
+                {
+                    if (eff == null || eff.Hp == null) continue;
+                    long pid = 0;
+                    try { pid = (long)eff.PlayerId; } catch { }
+                    try { long nested = (long)eff.Hp.PlayerId; if (nested > 0) pid = nested; } catch { }
+                    if (pid <= 0 || !players.ContainsKey(pid)) continue;
+                    int dmgType = 0;
+                    try { dmgType = Convert.ToInt32(eff.Hp.DamageType); } catch { }
+                    if (dmgType != 7) return true;
+                }
+                return false;
+            }
+
+            private static bool IsMatchingDirectDamageCause(long rawCauseId, int rawCauseSource, DirectDamageTurnExpectation exp)
             {
                 if (exp == null || rawCauseId <= 0 || rawCauseId > int.MaxValue) return false;
+                if (!IsCompatibleDirectDamageCauseSource(rawCauseSource, exp.HeroId)) return false;
                 int cid = (int)rawCauseId;
                 // V13-R1-M20: Require exact frozen skill ID (107113 vs 107111 — NEVER cross-credit Gawu variants!).
                 if (exp.HeroId == MonsterDiceModel.HeroIdGawuKid_1071)
@@ -930,6 +975,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             private static void ObserveDirectDamageBuffOps(
                 dynamic attr,
                 long rawCauseId,
+                int rawCauseSource,
                 long casterId,
                 DirectDamageTurnExpectation exp,
                 Dictionary<long, UnitSim> players)
@@ -937,6 +983,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (attr?.EffectDatas == null || exp == null || exp.ExpectedVictims.Count == 0) return;
                 if (exp.HeroId != MonsterDiceModel.HeroIdCollectorBear_1073 && exp.HeroId != MonsterDiceModel.HeroIdGawuKid_1071)
                     return;
+                // R3-H4 (Recheck): Reject explicitly non-skill/non-buff cause origins (such as Battle=12) on
+                // Collector Bear attention grant & Gawu attention consume ops!
+                bool compatibleCauseOrigin = rawCauseId > 0
+                    ? IsCompatibleDirectDamageCauseSource(rawCauseSource, exp.HeroId)
+                    : (rawCauseSource <= 0 || rawCauseSource == CauseSourceSkill || rawCauseSource == CauseSourceHeroBuff);
+                if (!compatibleCauseOrigin) return;
 
                 // V13-R1-M20: Step a per-player shadow LiveBuffMap through the EXACT ordered ExtractBuffEntriesFromEffect
                 // + ApplyOperation sequence as ApplyAttr so intra-packet mutations (e.g. Op=2(601) followed by Op=3(601)
@@ -1056,12 +1108,13 @@ namespace MonsterPathPredictor.ReplayCertifier
             private void ApplyDirectDamageAttrToExpectation(
                 dynamic attr,
                 long rawCauseId,
+                int rawCauseSource,
                 long casterId,
                 DirectDamageTurnExpectation exp,
                 Dictionary<long, UnitSim> players)
             {
                 if (attr?.EffectDatas == null || exp == null || players == null) return;
-                ObserveDirectDamageBuffOps(attr, rawCauseId, casterId, exp, players);
+                ObserveDirectDamageBuffOps(attr, rawCauseId, rawCauseSource, casterId, exp, players);
                 // R2-M1: Step a per-player intra-packet shadow (Hp, MaxHp) across EVERY eff.Hp (including dmgType=7 heals!)
                 // so a damage receipt following a same-packet heal validates against the updated post-heal HP!
                 Dictionary<long, (int Hp, int MaxHp)> shadowHpByPlayer = null;
@@ -1117,6 +1170,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             private void OnDirectDamageAttrEffectsBeforeApply(
                 dynamic attr,
                 long rawCauseId,
+                int rawCauseSource,
                 long casterId,
                 BoardGraph board,
                 Dictionary<long, UnitSim> players,
@@ -1125,17 +1179,19 @@ namespace MonsterPathPredictor.ReplayCertifier
             {
                 if (attr?.EffectDatas == null) return;
 
-                if (rawCauseId == MonsterDiceModel.SkillIdPinataPass_104011 ||
+                if ((rawCauseId == MonsterDiceModel.SkillIdPinataPass_104011 &&
+                     IsCompatibleDirectDamageCauseSource(rawCauseSource, MonsterDiceModel.HeroIdPinata_1040)) ||
                     (_pinataTurnActive && casterId == _pinataActorId))
                 {
-                    ProcessPinataAttrBeforeApply(attr, rawCauseId, casterId, -1, players);
+                    ProcessPinataAttrBeforeApply(attr, rawCauseId, rawCauseSource, casterId, -1, players);
                 }
 
-                // V13-R1-M20: Pre-1026 turn-start passive 107111/107113 on 1071 (GawuKid):
-                // check duplicate-audit guard BEFORE building expectation, enforce exact frozen skill ID,
-                // and keep _ddTurn open through Gawu's turn so follow-up buff deletion & duplicate hits are verified!
+                // V13-R1-M20 + R3-H4: Pre-1026 turn-start passive 107111/107113 on 1071 (GawuKid):
+                // validate compatible cause origin (Skill/HeroBuff), check duplicate-audit guard BEFORE building
+                // expectation, enforce exact frozen skill ID, and keep _ddTurn open through Gawu's turn!
                 if ((rawCauseId == MonsterDiceModel.SkillIdGawuLowDiff_107111 ||
                      rawCauseId == MonsterDiceModel.SkillIdGawuHighDiff_107113) &&
+                    IsCompatibleDirectDamageCauseSource(rawCauseSource, MonsterDiceModel.HeroIdGawuKid_1071) &&
                     casterId > 0 && monsters != null && monsters.TryGetValue(casterId, out var gawuM) &&
                     gawuM.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 &&
                     (_ddTurn == null || _ddTurn.Finalized || _ddTurn.ActorId != casterId))
@@ -1162,7 +1218,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         }
                         else
                         {
-                            ApplyDirectDamageAttrToExpectation(attr, rawCauseId, casterId, preExp, players);
+                            ApplyDirectDamageAttrToExpectation(attr, rawCauseId, rawCauseSource, casterId, preExp, players);
                         }
                         _gawuPreTurnAuditedByMonster[gawuM.Id] = (_curRound, gawuM.Incarnation);
                         _ddTurn = preExp;
@@ -1170,14 +1226,16 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return;
                 }
 
-                // Fallback 100401 cooldown tracking when 1040 arrives without 5056
-                if (rawCauseId == MonsterDiceModel.SkillIdPirateShot_100401 &&
+                // Fallback 100401 cooldown tracking when 1040 arrives without 5056 (R3-H3 + R3 Known #2: require Skill origin & non-explicit precedence!)
+                if (rawCauseSource == CauseSourceSkill &&
+                    rawCauseId == MonsterDiceModel.SkillIdPirateShot_100401 &&
                     casterId > 0 && monsters != null && monsters.TryGetValue(casterId, out var pirateM) &&
                     pirateM.HeroId == MonsterDiceModel.HeroIdPirateBoss_1004 &&
                     (_ddTurn == null || _ddTurn.ActorId != casterId || !_ddTurn.Cast5056Observed))
                 {
-                    _cdTracker.RecordCast(casterId, pirateM.HeroId, MonsterDiceModel.SkillIdPirateShot_100401,
-                        MonsterDiceModel.PirateShotCooldown, _curRound > 0 ? _curRound : 1, ++_seq, false);
+                    _cdTracker.TryRecordCast(casterId, pirateM.HeroId, MonsterDiceModel.SkillIdPirateShot_100401,
+                        MonsterDiceModel.PirateShotCooldown, _curRound > 0 ? _curRound : 1, ++_seq,
+                        isSentinel: false, isExplicitPayload: false);
                 }
 
                 if (_ddTurn != null && !_ddTurn.Finalized)
@@ -1186,21 +1244,31 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (_ddTurn.HeroId == MonsterDiceModel.HeroIdCollectorBear_1073 ||
                         _ddTurn.HeroId == MonsterDiceModel.HeroIdGawuKid_1071)
                     {
-                        ObserveDirectDamageBuffOps(attr, rawCauseId, casterId, _ddTurn, players);
+                        ObserveDirectDamageBuffOps(attr, rawCauseId, rawCauseSource, casterId, _ddTurn, players);
                     }
 
                     if (casterId == _ddTurn.ActorId)
                     {
                         if (_ddTurn.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 &&
+                            IsCompatibleDirectDamageCauseSource(rawCauseSource, MonsterDiceModel.HeroIdGawuKid_1071) &&
                             (rawCauseId == MonsterDiceModel.SkillIdGawuLowDiff_107111 || rawCauseId == MonsterDiceModel.SkillIdGawuHighDiff_107113) &&
                             (int)rawCauseId != _ddTurn.SkillId)
                         {
                             _ddTurn.UnexpectedVictimObserved = true;
                             _ddTurn.UnexpectedDetail = $"wrong Gawu skill variant cause={rawCauseId} expected={_ddTurn.SkillId}";
                         }
-                        else if (IsMatchingDirectDamageCause(rawCauseId, _ddTurn))
+                        else if (IsMatchingDirectDamageCause(rawCauseId, rawCauseSource, _ddTurn))
                         {
-                            ApplyDirectDamageAttrToExpectation(attr, rawCauseId, casterId, _ddTurn, players);
+                            ApplyDirectDamageAttrToExpectation(attr, rawCauseId, rawCauseSource, casterId, _ddTurn, players);
+                        }
+                        else if (rawCauseSource == CauseSourceSkill &&
+                                 IsAnyModeledDirectDamageSkillId(rawCauseId) &&
+                                 HasAnyNonHealPlayerHpEffect(attr, players))
+                        {
+                            // R3-H4: Active caster emitted player HP damage from an explicitly incompatible modeled skill
+                            // (e.g. Loudmouth emitting Skill/101601 during its 103101 turn) — flag contradiction!
+                            _ddTurn.Contradictory5056Observed = true;
+                            _ddTurn.Contradictory5056Detail = $"incompatible modeled skill damage cause={rawCauseId}(src={rawCauseSource}) for active actor h={_ddTurn.HeroId} expectedSkill={_ddTurn.SkillId}";
                         }
                     }
                 }
@@ -1540,27 +1608,46 @@ namespace MonsterPathPredictor.ReplayCertifier
             {
                 if (attr?.EffectDatas == null) return;
                 long rawCauseId = 0;
+                int rawCauseSource = -1;
                 long casterId = 0;
                 try { if (attr.Cause != null) rawCauseId = (long)attr.Cause.Id; } catch { }
+                try { if (attr.Cause != null) rawCauseSource = Convert.ToInt32(attr.Cause.S); } catch { }
                 try { casterId = (long)attr.PlayerId; } catch { }
                 if (casterId <= 0 && mover != null) casterId = mover.Id;
 
-                if (rawCauseId == MonsterDiceModel.SkillIdPinataPass_104011 ||
+                if ((rawCauseId == MonsterDiceModel.SkillIdPinataPass_104011 &&
+                     IsCompatibleDirectDamageCauseSource(rawCauseSource, MonsterDiceModel.HeroIdPinata_1040)) ||
                     (_pinataTurnActive && mover != null && mover.Id == _pinataActorId))
                 {
-                    ProcessPinataAttrBeforeApply(attr, rawCauseId, casterId, tileId, players);
+                    ProcessPinataAttrBeforeApply(attr, rawCauseId, rawCauseSource, casterId, tileId, players);
                 }
             }
 
             private void ProcessPinataAttrBeforeApply(
                 dynamic attr,
                 long rawCauseId,
+                int rawCauseSource,
                 long casterId,
                 int hintTileId,
                 Dictionary<long, UnitSim> players)
             {
                 if (attr?.EffectDatas == null || players == null) return;
-                if (rawCauseId != MonsterDiceModel.SkillIdPinataPass_104011) return;
+                if (rawCauseId != MonsterDiceModel.SkillIdPinataPass_104011 ||
+                    !IsCompatibleDirectDamageCauseSource(rawCauseSource, MonsterDiceModel.HeroIdPinata_1040))
+                {
+                    // R3-H4 (Recheck): If active Piñata emits player HP damage from an explicitly incompatible modeled
+                    // skill (e.g. Skill/101601 during Piñata's turn), fail the turn & withhold hitMatch credit!
+                    if (_pinataTurnActive && casterId == _pinataActorId &&
+                        rawCauseSource == CauseSourceSkill &&
+                        IsAnyModeledDirectDamageSkillId(rawCauseId) &&
+                        HasAnyNonHealPlayerHpEffect(attr, players))
+                    {
+                        _pinataRouteMismatchObserved = true;
+                        _summary.DirectDamageAudit.Skills["pinata1040"].RecordMismatch(
+                            $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1040 incompatible modeled skill damage cause={rawCauseId}(src={rawCauseSource}) during Piñata turn");
+                    }
+                    return;
+                }
 
                 // R2-M1: Step intra-packet shadow HP on Pinata 104011 packets too!
                 Dictionary<long, (int Hp, int MaxHp)> pinataShadowHpByPlayer = null;

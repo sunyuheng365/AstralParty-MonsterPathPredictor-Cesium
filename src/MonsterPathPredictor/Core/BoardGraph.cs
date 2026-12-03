@@ -107,12 +107,29 @@ namespace MonsterPathPredictor.Core
     /// </summary>
     public sealed class BoardGraph
     {
-        private static readonly IReadOnlyList<int> EmptyIds = Array.Empty<int>();
+        // R3-L1: Strictly immutable IReadOnlyList<int> wrapper without ICollection/SyncRoot exposure so external callers
+        // cannot mutate the graph's cached backing neighbor array via either direct array casts or ICollection.SyncRoot!
+        private sealed class ImmutableIntList : IReadOnlyList<int>
+        {
+            private readonly int[] _items;
+            public ImmutableIntList(int[] items) => _items = items ?? Array.Empty<int>();
+            public int Count => _items.Length;
+            public int this[int index] => _items[index];
+            public IEnumerator<int> GetEnumerator()
+            {
+                for (int i = 0; i < _items.Length; i++) yield return _items[i];
+            }
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+        }
+
+        private static readonly IReadOnlyList<int> EmptyIds = new ImmutableIntList(Array.Empty<int>());
 
         private const int MaxCachedShortestPathTargets = 256;
 
         private readonly Dictionary<int, LandNodeSnapshot> _nodes = new Dictionary<int, LandNodeSnapshot>();
         private readonly Dictionary<int, int[]> _validNeighbors = new Dictionary<int, int[]>();
+        private readonly Dictionary<int, IReadOnlyList<int>> _readonlyNeighbors =
+            new Dictionary<int, IReadOnlyList<int>>();
         private readonly Dictionary<int, List<int>> _reverseAdjacency = new Dictionary<int, List<int>>();
         private readonly ConcurrentDictionary<int, ShortestPathField> _shortestPathCache = new ConcurrentDictionary<int, ShortestPathField>();
         private readonly object _shortestPathCacheGate = new object();
@@ -170,8 +187,10 @@ namespace MonsterPathPredictor.Core
                     rev.Add(node.Id);
                 }
 
-                _validNeighbors[node.Id] = list.ToArray();
-                activeEdges += list.Count;
+                var arr = list.ToArray();
+                _validNeighbors[node.Id] = arr;
+                _readonlyNeighbors[node.Id] = new ImmutableIntList(arr);
+                activeEdges += arr.Length;
             }
             _activeNodeCount = activeNodes;
             _activeDirectedEdgeCount = activeEdges;
@@ -199,7 +218,7 @@ namespace MonsterPathPredictor.Core
         /// </summary>
         public IReadOnlyList<int> GetValidNeighbors(int landId)
         {
-            return _validNeighbors.TryGetValue(landId, out var arr) ? arr : EmptyIds;
+            return _readonlyNeighbors.TryGetValue(landId, out var ro) ? ro : EmptyIds;
         }
 
         public bool IsValidNeighbor(int landId, int candidateId)

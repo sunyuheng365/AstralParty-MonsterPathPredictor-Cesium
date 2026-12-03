@@ -21,11 +21,12 @@ namespace MonsterPathPredictor.Core
         public int HandMax;
         public bool PossibleDead;
         public bool DirectDamagePossibleDead;
+        public bool DirectDamageGuaranteedDead;
 
         public bool HasPositionUnknown => BornUnknown || UnknownCurrentTile;
-        public bool CanBeAlive => !HasHp || MaxHp > 0;
-        public bool IsGuaranteedAlive => !PossibleDead && (!HasHp || MinHp > 0);
-        public bool IsGuaranteedDead => HasHp && MaxHp <= 0;
+        public bool CanBeAlive => MaxHp > 0;
+        public bool IsGuaranteedAlive => !PossibleDead && MinHp > 0;
+        public bool IsGuaranteedDead => MaxHp <= 0;
 
         public bool Equals(DirectDamagePlayerSim other)
             => MinHp == other.MinHp &&
@@ -43,7 +44,8 @@ namespace MonsterPathPredictor.Core
                HandMin == other.HandMin &&
                HandMax == other.HandMax &&
                PossibleDead == other.PossibleDead &&
-               DirectDamagePossibleDead == other.DirectDamagePossibleDead;
+               DirectDamagePossibleDead == other.DirectDamagePossibleDead &&
+               DirectDamageGuaranteedDead == other.DirectDamageGuaranteedDead;
 
         public override bool Equals(object obj) => obj is DirectDamagePlayerSim other && Equals(other);
 
@@ -82,6 +84,7 @@ namespace MonsterPathPredictor.Core
         public bool ActorCraneAnyHit;
         public bool ActorCranePossibleLethal;
         public bool ActorCraneGuaranteedLethal;
+        public bool ActorCombatPossible;
         public ulong PreStepTmDeadMask;
 
         public DirectDamageHistory Clone()
@@ -102,6 +105,7 @@ namespace MonsterPathPredictor.Core
                 ActorCraneAnyHit = ActorCraneAnyHit,
                 ActorCranePossibleLethal = ActorCranePossibleLethal,
                 ActorCraneGuaranteedLethal = ActorCraneGuaranteedLethal,
+                ActorCombatPossible = ActorCombatPossible,
                 PreStepTmDeadMask = PreStepTmDeadMask
             };
         }

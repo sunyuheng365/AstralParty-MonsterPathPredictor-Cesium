@@ -795,9 +795,12 @@ namespace MonsterPathPredictor.Core
         {
             if (dd == null) return string.Empty;
             string name = !string.IsNullOrEmpty(dd.MonsterName) ? dd.MonsterName : "怪物";
-            string dmgStr = dd.MinDamage == dd.MaxDamage
-                ? dd.MinDamage.ToString(CultureInfo.InvariantCulture) + "伤"
-                : dd.MinDamage.ToString(CultureInfo.InvariantCulture) + "~" + dd.MaxDamage.ToString(CultureInfo.InvariantCulture) + "伤";
+            // R3-M1: When upper bound is unresolved (e.g. Firecracker without live ATK), NEVER print the display hint as a ceiling!
+            string dmgStr = dd.HasUnresolvedUpperBound
+                ? dd.MinDamage.ToString(CultureInfo.InvariantCulture) + "~?伤"
+                : (dd.MinDamage == dd.MaxDamage
+                    ? dd.MinDamage.ToString(CultureInfo.InvariantCulture) + "伤"
+                    : dd.MinDamage.ToString(CultureInfo.InvariantCulture) + "~" + dd.MaxDamage.ToString(CultureInfo.InvariantCulture) + "伤");
             string verb = dd.IsPassThrough ? "经过直伤 " : "技能直伤 ";
             string probStr = dd.IsPassThrough && dd.HitProbability < 1.0 - 1e-12
                 ? (" " + FormatProbabilityPercent2(dd.HitProbability, hasPositiveSupport: dd.HitProbability > 0.0, isExactCertain: dd.IsCertain))
@@ -811,14 +814,19 @@ namespace MonsterPathPredictor.Core
         {
             if (summary == null || !summary.HasAnyDirectDamage) return string.Empty;
             int nonCraneCount = 0;
+            bool anyUnresolvedUpper = false;
             for (int i = 0; i < summary.DirectDamageEntries.Count; i++)
             {
-                if (summary.DirectDamageEntries[i].HeroId != MonsterDiceModel.HeroIdCrane_1045) nonCraneCount++;
+                var de = summary.DirectDamageEntries[i];
+                if (de.HeroId != MonsterDiceModel.HeroIdCrane_1045) nonCraneCount++;
+                if (de.HasUnresolvedUpperBound) anyUnresolvedUpper = true;
             }
             if (nonCraneCount == 0 && !string.IsNullOrEmpty(summary.CraneTeleportNote)) return string.Empty;
-            string dmgStr = summary.TotalDirectDamageMin == summary.TotalDirectDamageMax
-                ? summary.TotalDirectDamageMin.ToString(CultureInfo.InvariantCulture) + "点"
-                : summary.TotalDirectDamageMin.ToString(CultureInfo.InvariantCulture) + "~" + summary.TotalDirectDamageMax.ToString(CultureInfo.InvariantCulture) + "点";
+            string dmgStr = anyUnresolvedUpper
+                ? summary.TotalDirectDamageMin.ToString(CultureInfo.InvariantCulture) + "~?点"
+                : (summary.TotalDirectDamageMin == summary.TotalDirectDamageMax
+                    ? summary.TotalDirectDamageMin.ToString(CultureInfo.InvariantCulture) + "点"
+                    : summary.TotalDirectDamageMin.ToString(CultureInfo.InvariantCulture) + "~" + summary.TotalDirectDamageMax.ToString(CultureInfo.InvariantCulture) + "点");
             string lethalStr = summary.DirectDamageLethalCertain
                 ? "（致死!）"
                 : (summary.DirectDamageLethalRisk ? "（可能致死!）" : string.Empty);
@@ -1135,7 +1143,12 @@ namespace MonsterPathPredictor.Core
                 s.HasCertainDirectDamage,
                 s.HasUncertainDirectDamage,
                 s.DirectDamageLethalRisk,
-                s.DirectDamageLethalCertain);
+                s.DirectDamageLethalCertain)
+            {
+                CraneJointMinDamage = s.CraneJointMinDamage,
+                CraneJointMaxDamage = s.CraneJointMaxDamage,
+                CraneJointCasterLabel = s.CraneJointCasterLabel
+            };
         }
 
         /// <summary>Binary-compatible v1.1.6 forwarding overload (R1-L5).</summary>

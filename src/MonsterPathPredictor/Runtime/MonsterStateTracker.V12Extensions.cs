@@ -389,7 +389,7 @@ namespace MonsterPathPredictor.Runtime
                     for (int i = 0; i < snapshotMonsters.Count; i++)
                     {
                         var sm = snapshotMonsters[i];
-                        if (sm.UnitId > 0 && sm.ActiveSkillCdKnown)
+                        if (sm.UnitId > 0 && (sm.ActiveSkillCdKnown || sm.ActiveSkillCdPayloadKind == MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind.ExplicitSentinel))
                         {
                             if (explicitKnownUnits == null) explicitKnownUnits = new HashSet<long>();
                             explicitKnownUnits.Add(sm.UnitId);
@@ -1022,8 +1022,7 @@ namespace MonsterPathPredictor.Runtime
             // shared skill IDs (e.g. 103701 for 1038/1039) resolve against the drained incarnation during RecordV12SkillCast!
             if (!MonsterDiceModel.IsModeledActiveSkillId(msg.SkillId)) return;
 
-            bool hasKeyed = true;
-            MonsterSkillCooldownTracker.ExtractCastSkillCd(msg.SkillId, msg.SkillCds, out int appliedCd, out bool isSentinel);
+            MonsterSkillCooldownTracker.ExtractCastSkillCd(msg.SkillId, msg.SkillCds, out int appliedCd, out bool isSentinel, out bool hasKeyed);
 
             TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
             int matchGen = AtomicRead(ref _matchGeneration);
@@ -1656,7 +1655,8 @@ namespace MonsterPathPredictor.Runtime
                     sk.AppliedCd,
                     round,
                     sk.EventSeq,
-                    sk.IsSentinelCd))
+                    sk.IsSentinelCd,
+                    isExplicitPayload: true))
                 {
                     return false;
                 }
@@ -1666,9 +1666,9 @@ namespace MonsterPathPredictor.Runtime
                 return true;
             }
 
-            // R2-M1 + R3-M3 + R4-M4 + R2-H8:
-            // Tier 1 (explicit wire 5056) beats BOTH Tier 2 (1040 fallback) and Tier 3 (unkeyed SDK SkillUsed).
-            // Tier 2 (1040 fallback) beats Tier 3 (unkeyed SDK SkillUsed) so SDK never downgrades CD=3 to unknown!
+            // R2-M1 + R3-M3 + R4-M4 + R2-H8 + R3 Known #2:
+            // Tier 1 (explicit wire 5056 with SkillCds key) beats BOTH Tier 2 (empty-SkillCds 5056 / 1040 fallback) and Tier 3 (unkeyed SDK SkillUsed).
+            // Tier 2 (empty-SkillCds 5056 / 1040 fallback) beats Tier 3 (unkeyed SDK SkillUsed) so SDK never downgrades CD=3 to unknown!
             int curIncToken = _skillCooldownTracker.GetIncarnationToken(sk.CasterPlayerId);
             bool hasSameTurnProtocolCast =
                 _lastKeyedCastByMonster.TryGetValue(sk.CasterPlayerId, out var keyed) &&
@@ -1681,7 +1681,7 @@ namespace MonsterPathPredictor.Runtime
             }
             if (sk.FromRawProtocol && !sk.HasExplicitCdPayload && !sk.IsSentinelCd && sk.AppliedCd > 0)
             {
-                // R2-H8: 1040 receipt fallback supplies default CD when no explicit 5056 cast was recorded,
+                // R2-H8 + R3 Known #2: Empty-SkillCds 5056 or 1040 receipt fallback supplies default CD when no explicit 5056 cast was recorded,
                 // and blocks lower-tier unkeyed SDK SkillUsed from overwriting CD with unknown!
                 if (!_skillCooldownTracker.TryRecordCast(
                     sk.CasterPlayerId,
@@ -1690,7 +1690,8 @@ namespace MonsterPathPredictor.Runtime
                     sk.AppliedCd,
                     round,
                     sk.EventSeq,
-                    isSentinel: false))
+                    isSentinel: false,
+                    isExplicitPayload: false))
                 {
                     return false;
                 }
@@ -1712,7 +1713,8 @@ namespace MonsterPathPredictor.Runtime
                 appliedCd: -1,
                 round: round,
                 eventSeq: sk.EventSeq,
-                isSentinel: true))
+                isSentinel: true,
+                isExplicitPayload: false))
             {
                 return false;
             }

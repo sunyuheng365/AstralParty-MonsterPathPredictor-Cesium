@@ -4073,16 +4073,12 @@ namespace MonsterPathPredictor.Tests
             Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
             Assert.True(cdTracker.TryGetRemaining(906, 1, out int cdBefore1040) && cdBefore1040 == 1);
             var pirateDmg = new UpdateHeroAttrS2C { PlayerId = 906 };
-            var causeProp = typeof(UpdateHeroAttrS2C).GetProperty("Cause");
-            var causeObj = Activator.CreateInstance(causeProp.PropertyType);
-            causeProp.PropertyType.GetProperty("Id").SetValue(causeObj, MonsterDiceModel.SkillIdPirateShot_100401);
-            causeProp.SetValue(pirateDmg, causeObj);
+            pirateDmg.Cause = new CauseOrigin { S = CauseOrigin.Types.source.Skill, Id = MonsterDiceModel.SkillIdPirateShot_100401 };
             pirateDmg.EffectDatas.Add(new HeroAttrEffect { PlayerId = 20, Hp = new HeroHpChangeS2C { PlayerId = 20, ChangeHp = -4, RealChangeHp = -4, CurrHp = 6, RealHp = 6, MaxHp = 10 } });
             Invoke(tracker, "OnHeroAttrUpdated", pirateDmg);
             Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
             Assert.True(cdTracker.TryGetRemaining(906, 1, out int cdAfter1040) && cdAfter1040 == 1);
-            var pirate907Dmg = new UpdateHeroAttrS2C { PlayerId = 907 };
-            causeProp.SetValue(pirate907Dmg, causeObj);
+            var pirate907Dmg = new UpdateHeroAttrS2C { PlayerId = 907, Cause = new CauseOrigin { S = CauseOrigin.Types.source.Skill, Id = MonsterDiceModel.SkillIdPirateShot_100401 } };
             pirate907Dmg.EffectDatas.Add(new HeroAttrEffect { PlayerId = 20, Hp = new HeroHpChangeS2C { PlayerId = 20, ChangeHp = -4, RealChangeHp = -4, CurrHp = 2, RealHp = 2, MaxHp = 10 } });
             Invoke(tracker, "OnHeroAttrUpdated", pirate907Dmg);
             Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
@@ -4178,11 +4174,11 @@ namespace MonsterPathPredictor.Tests
             Assert.True(evalSwap.DirectDamageLethalRisk);
 
             // R2-H8 (Recheck #1): Attributed 1040 (CD 3) followed by same-cast unkeyed SDK SkillUsed MUST KEEP CD 3 (no regression vs v1.3.0)!
-            var pirate1040 = new UpdateHeroAttrS2C { PlayerId = 907 };
-            var causeProp = typeof(UpdateHeroAttrS2C).GetProperty("Cause");
-            var causeObj = Activator.CreateInstance(causeProp.PropertyType);
-            causeProp.PropertyType.GetProperty("Id").SetValue(causeObj, MonsterDiceModel.SkillIdPirateShot_100401);
-            causeProp.SetValue(pirate1040, causeObj);
+            var pirate1040 = new UpdateHeroAttrS2C
+            {
+                PlayerId = 907,
+                Cause = new CauseOrigin { S = CauseOrigin.Types.source.Skill, Id = MonsterDiceModel.SkillIdPirateShot_100401 }
+            };
             pirate1040.EffectDatas.Add(new HeroAttrEffect { PlayerId = 20, Hp = new HeroHpChangeS2C { PlayerId = 20, ChangeHp = -4, RealChangeHp = -4, CurrHp = 6, RealHp = 6, MaxHp = 10 } });
             Invoke(tracker, "OnHeroAttrUpdated", pirate1040);
             Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
@@ -4193,8 +4189,11 @@ namespace MonsterPathPredictor.Tests
 
             // R2-H8 (Recheck #2): Unseeded Pirate 908 (NEVER seen in snapshot/tracker before first 1040!)
             // MUST retain CD 3 across 1040 -> SDK SkillUsed -> repeat 1040 (reading token AFTER TryRecordCast creates token 1)!
-            var unseededPirate1040 = new UpdateHeroAttrS2C { PlayerId = 908 };
-            causeProp.SetValue(unseededPirate1040, causeObj);
+            var unseededPirate1040 = new UpdateHeroAttrS2C
+            {
+                PlayerId = 908,
+                Cause = new CauseOrigin { S = CauseOrigin.Types.source.Skill, Id = MonsterDiceModel.SkillIdPirateShot_100401 }
+            };
             unseededPirate1040.EffectDatas.Add(new HeroAttrEffect { PlayerId = 20, Hp = new HeroHpChangeS2C { PlayerId = 20, ChangeHp = -4, RealChangeHp = -4, CurrHp = 2, RealHp = 2, MaxHp = 10 } });
             Invoke(tracker, "OnHeroAttrUpdated", unseededPirate1040);
             Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
@@ -4239,6 +4238,167 @@ namespace MonsterPathPredictor.Tests
             var modDict = GetField<Dictionary<long, (int Value, long Seq)>>(tracker, "_protocolModityNumByPlayer");
             Assert.Equal(3, liveAtkDict[916L].Value);
             Assert.Equal(1, modDict[20L].Value);
+        }
+
+        [Fact]
+        public void V13_R3_BatchB_RuntimeOverlayAndManifestInvariants()
+        {
+            static byte[] ToBytes(Google.Protobuf.IMessage msg)
+            {
+                using var ms = new System.IO.MemoryStream();
+                using (var cos = new Google.Protobuf.CodedOutputStream(ms, leaveOpen: true))
+                    msg.WriteTo(cos);
+                return ms.ToArray();
+            }
+
+            var tracker = CreateActiveTracker(roomId: 981, startTime: 982);
+            SetField(tracker, "_matchGeneration", 1);
+            SetField(tracker, "_capturedMapIndex", 0);
+            var ringNodes = new List<LandNodeSnapshot>();
+            for (int i = 0; i < 20; i++)
+            {
+                int prev = (i + 19) % 20;
+                int next = (i + 1) % 20;
+                ringNodes.Add(new LandNodeSnapshot(i, new[] { next, prev }));
+            }
+            var ring = new BoardGraph(ringNodes);
+            tracker.NotifyBoardTopologyChanged(ring);
+            var cdTracker = GetField<MonsterSkillCooldownTracker>(tracker, "_skillCooldownTracker");
+            int curLayoutGen = tracker.CurrentLayoutGeneration;
+
+            var initRoomR3 = new Room { Id = 981, StartTime = 982, Round = 5, MapIndex = 0, Difficulty = 2, State = Room.Types.State.Running };
+            initRoomR3.Monsters.Add(new Player { Id = 44, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 440, Hp = 100, MaxHp = 100 } });
+            initRoomR3.Monsters.Add(new Player { Id = 45, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 450, Hp = 100, MaxHp = 100 } });
+            Invoke(tracker, "OnFullRoomSnapshotNotify", initRoomR3);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+
+            // Known #2: Pirate 5056 with explicit SkillCds={100401:1} followed by duplicate empty SkillCds={} MUST keep CD=1 (R6 -> 0)!
+            var round5 = new RoundStartS2C { Round = 5 };
+            Invoke(tracker, "OnRoundStartNotify", round5);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            var pirateExplicit = new UseEffectCardS2C { PlayerId = 44, UseSkill = true, SkillId = MonsterDiceModel.SkillIdPirateShot_100401 };
+            pirateExplicit.SkillCds[MonsterDiceModel.SkillIdPirateShot_100401] = 1;
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 44, Data = ToBytes(pirateExplicit) });
+            var pirateEmpty = new UseEffectCardS2C { PlayerId = 44, UseSkill = true, SkillId = MonsterDiceModel.SkillIdPirateShot_100401 };
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 44, Data = ToBytes(pirateEmpty) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(44, 5, out int cdR5) && cdR5 == 1);
+            Assert.True(cdTracker.TryGetRemaining(44, 6, out int cdR6) && cdR6 == 0);
+
+            // Known #2 (Recheck: mid-round 1113 snapshot confirmation): Explicit 5056 CD=1 -> 1113 CD=1 -> empty 5056
+            // MUST retain CD=1 (R6 -> 0), and explicit 5056 CD=98 -> 1113 CD=98 -> empty 5056 MUST stay unknown!
+            var snapR5Cd = new Room { Id = 981, StartTime = 982, Round = 5, MapIndex = 0, Difficulty = 2, State = Room.Types.State.Running };
+            var snapPir44 = new Player { Id = 44, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 440, Hp = 100, MaxHp = 100 } };
+            snapPir44.Hero.SkillCds[MonsterDiceModel.SkillIdPirateShot_100401] = 1;
+            var snapPir45 = new Player { Id = 45, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 450, Hp = 100, MaxHp = 100 } };
+            snapPir45.Hero.SkillCds[MonsterDiceModel.SkillIdPirateShot_100401] = 98;
+            snapR5Cd.Monsters.Add(snapPir44);
+            snapR5Cd.Monsters.Add(snapPir45);
+            // Seed sentinel on 45 BEFORE snapshot so same-incarnation snapshot inherits sentinel provenance
+            var pirate45SentinelPre = new UseEffectCardS2C { PlayerId = 45, UseSkill = true, SkillId = MonsterDiceModel.SkillIdPirateShot_100401 };
+            pirate45SentinelPre.SkillCds[MonsterDiceModel.SkillIdPirateShot_100401] = 98;
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 45, Data = ToBytes(pirate45SentinelPre) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnReplaySnapshotNotify", snapR5Cd);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 44, Data = ToBytes(pirateEmpty) });
+            var pirate45EmptyPost = new UseEffectCardS2C { PlayerId = 45, UseSkill = true, SkillId = MonsterDiceModel.SkillIdPirateShot_100401 };
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 45, Data = ToBytes(pirate45EmptyPost) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(44, 5, out int cdR5PostSnap) && cdR5PostSnap == 1);
+            Assert.True(cdTracker.TryGetRemaining(44, 6, out int cdR6PostSnap) && cdR6PostSnap == 0);
+            Assert.False(cdTracker.TryGetRemaining(45, 5, out _));
+
+            // Known #2 (control 2): Explicit sentinel 98 MUST NOT be overwritten by empty-SkillCds 5056 in the same round!
+            var pirateSentinel = new UseEffectCardS2C { PlayerId = 45, UseSkill = true, SkillId = MonsterDiceModel.SkillIdPirateShot_100401 };
+            pirateSentinel.SkillCds[MonsterDiceModel.SkillIdPirateShot_100401] = 98;
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 45, Data = ToBytes(pirateSentinel) });
+            var pirateSentinelEmpty = new UseEffectCardS2C { PlayerId = 45, UseSkill = true, SkillId = MonsterDiceModel.SkillIdPirateShot_100401 };
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 45, Data = ToBytes(pirateSentinelEmpty) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.TryGetRemaining(45, 5, out _));
+
+            // Known #2 (control 3): Empty-only 5056 supplies default CD=3, blocks SDK SkillUsed, and CAN upgrade to explicit CD=1!
+            var pirateEmptyFirst = new UseEffectCardS2C { PlayerId = 46, UseSkill = true, SkillId = MonsterDiceModel.SkillIdPirateShot_100401 };
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 46, Data = ToBytes(pirateEmptyFirst) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(46, 5, out int cd46Def) && cd46Def == 3);
+            Invoke(tracker, "OnSkillUsed", 46L, MonsterDiceModel.SkillIdPirateShot_100401);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(46, 5, out int cd46AfterSdk) && cd46AfterSdk == 3);
+            var pirateUpgradeExplicit = new UseEffectCardS2C { PlayerId = 46, UseSkill = true, SkillId = MonsterDiceModel.SkillIdPirateShot_100401 };
+            pirateUpgradeExplicit.SkillCds[MonsterDiceModel.SkillIdPirateShot_100401] = 1;
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5056, PlayerId = 46, Data = ToBytes(pirateUpgradeExplicit) });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(46, 5, out int cd46Upgraded) && cd46Upgraded == 1);
+
+            // R3-H3: Non-skill 1040 (Battle/100401, HeroBuff/4295067697, Unknown/100401) MUST NOT put Pirate on CD; Skill/100401 MUST!
+            var battleAttr = new UpdateHeroAttrS2C { PlayerId = 47, Cause = new CauseOrigin { S = CauseOrigin.Types.source.Battle, Id = MonsterDiceModel.SkillIdPirateShot_100401 } };
+            battleAttr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 1, Hp = new HeroHpChangeS2C { PlayerId = 1, ChangeHp = -4, RealChangeHp = -4, CurrHp = 6, RealHp = 6, MaxHp = 10 } });
+            Invoke(tracker, "OnHeroAttrUpdated", battleAttr);
+            var truncBuffAttr = new UpdateHeroAttrS2C { PlayerId = 48, Cause = new CauseOrigin { S = CauseOrigin.Types.source.HeroBuff, Id = (1L << 32) | (long)MonsterDiceModel.SkillIdPirateShot_100401 } };
+            truncBuffAttr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 1, Hp = new HeroHpChangeS2C { PlayerId = 1, ChangeHp = -4, RealChangeHp = -4, CurrHp = 6, RealHp = 6, MaxHp = 10 } });
+            Invoke(tracker, "OnHeroAttrUpdated", truncBuffAttr);
+            var unknownAttr = new UpdateHeroAttrS2C { PlayerId = 49, Cause = new CauseOrigin { S = CauseOrigin.Types.source.Unknown, Id = MonsterDiceModel.SkillIdPirateShot_100401 } };
+            unknownAttr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 1, Hp = new HeroHpChangeS2C { PlayerId = 1, ChangeHp = -4, RealChangeHp = -4, CurrHp = 6, RealHp = 6, MaxHp = 10 } });
+            Invoke(tracker, "OnHeroAttrUpdated", unknownAttr);
+            var validSkillAttr = new UpdateHeroAttrS2C { PlayerId = 50, Cause = new CauseOrigin { S = CauseOrigin.Types.source.Skill, Id = MonsterDiceModel.SkillIdPirateShot_100401 } };
+            validSkillAttr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 1, Hp = new HeroHpChangeS2C { PlayerId = 1, ChangeHp = -4, RealChangeHp = -4, CurrHp = 6, RealHp = 6, MaxHp = 10 } });
+            Invoke(tracker, "OnHeroAttrUpdated", validSkillAttr);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(cdTracker.TryGetRemaining(47, 5, out _));
+            Assert.False(cdTracker.TryGetRemaining(48, 5, out _));
+            Assert.False(cdTracker.TryGetRemaining(49, 5, out _));
+            Assert.True(cdTracker.TryGetRemaining(50, 5, out int cd50) && cd50 == 3);
+
+            // R3-M5: Unknown starting node + roll 4 + nonterminal [1,1] retains tile 1 (4 steps left), then [2] leaves 3 steps!
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 20, MovePoint = 4 });
+            var mvZeroEdge = new MoveS2C { PlayerId = 20, End = false };
+            mvZeroEdge.NodeIds.Add(1);
+            mvZeroEdge.NodeIds.Add(1);
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5028, PlayerId = 20, Data = ToBytes(mvZeroEdge) });
+            Assert.True(tracker.TryGetProtocolRemainingSteps(20, curLayoutGen, out int stepsAfterZeroEdge) && stepsAfterZeroEdge == 4);
+            // Duplicate [1,1] retransmission deduplicates cleanly
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5028, PlayerId = 20, Data = ToBytes(mvZeroEdge) });
+            Assert.True(tracker.TryGetProtocolRemainingSteps(20, curLayoutGen, out int stepsAfterDup) && stepsAfterDup == 4);
+            var mvStep2 = new MoveS2C { PlayerId = 20, End = false };
+            mvStep2.NodeIds.Add(2);
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5028, PlayerId = 20, Data = ToBytes(mvStep2) });
+            Assert.True(tracker.TryGetProtocolRemainingSteps(20, curLayoutGen, out int stepsAfter2) && stepsAfter2 == 3);
+            // Genuine unknown-start single-node [1] STILL invalidates!
+            Invoke(tracker, "OnThrowDiceNotify", new ThrowDiceS2C { PlayerId = 21, MovePoint = 4 });
+            var mvSingleUnknown = new MoveS2C { PlayerId = 21, End = false };
+            mvSingleUnknown.NodeIds.Add(1);
+            Invoke(tracker, "OnRawAction", new CesiumLoader.SDK.Gameplay.RawActionEvent { Id = 5028, PlayerId = 21, Data = ToBytes(mvSingleUnknown) });
+            Assert.False(tracker.TryGetProtocolRemainingSteps(21, curLayoutGen, out _));
+
+            // R3-M3 + R3-M1 (overlay): Crane+Pirate on 3-HP actor MUST NOT emit "鹤传致死!" in compact fallback; unresolved Firecracker MUST print "0~?"!
+            var evalCtx = new LandingEvaluationContext { Difficulty = 2 };
+            var crane3 = new MonsterState { MonsterId = 301, HeroId = MonsterDiceModel.HeroIdCrane_1045, Name = "铜盏仙鹤", CurrentLandId = 0, ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0, Hp = 100, MaxHp = 100, HasHp = true, HasCompleteBuffInventory = true, ActionWeight = 10, ActionOrderRank = 1, IsNormalAggressive = false, InitiatesMovementCombat = false, DiceMode = MonsterDiceMode.ImmovableZero };
+            var pirate3 = new MonsterState { MonsterId = 302, HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, Name = "海盗王嘎呜", CurrentLandId = 0, ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0, Hp = 100, MaxHp = 100, HasHp = true, HasCompleteBuffInventory = true, ActionWeight = 10, ActionOrderRank = 2, IsNormalAggressive = false, InitiatesMovementCombat = false, DiceMode = MonsterDiceMode.ImmovableZero };
+            var p3Hp = new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 0, BornLandId = 0, Hp = 3, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true };
+            var sumM3 = LandingThreatPredictor.EvaluateCandidate(ring, new[] { crane3, pirate3 }, new[] { p3Hp }, 1, candidateLandId: 0, context: evalCtx);
+            Assert.True(sumM3.WillBeTeleportedByCrane && !sumM3.CraneTeleportLethalCertain && sumM3.DirectDamageLethalCertain);
+            var fallbacksM3 = DashedOverlayRenderer.BuildCompactBadgeFallbacks(1, sumM3);
+            Assert.DoesNotContain(fallbacksM3, s => s.Contains("鹤传致死"));
+            Assert.Contains(fallbacksM3, s => s.Contains("直伤致死!"));
+
+            var fcUnk = new MonsterState { MonsterId = 303, HeroId = MonsterDiceModel.HeroIdFirecracker_1016, Name = "爆竹精", CurrentLandId = 0, ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0, HasLiveAttack = false, LiveAttack = -1, Hp = 100, MaxHp = 100, HasHp = true, HasCompleteBuffInventory = true, ActionWeight = 10, ActionOrderRank = 1, IsNormalAggressive = false, InitiatesMovementCombat = false, DiceMode = MonsterDiceMode.ImmovableZero };
+            var p10Hp = new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 0, Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true };
+            var sumFcCompact = LandingThreatPredictor.EvaluateCandidate(ring, new[] { fcUnk }, new[] { p10Hp }, 1, candidateLandId: 1, context: evalCtx);
+            var fbFc = DashedOverlayRenderer.BuildCompactBadgeFallbacks(1, sumFcCompact);
+            Assert.DoesNotContain(fbFc, s => s.Contains("直伤3") || s.Contains("0~3"));
+
+            // R3-M8: Assembly [ModManifest] version and SdkManifest.Serialize MUST match AssemblyFileVersion & InformationalVersion!
+            var modAsm = typeof(ModEntry).Assembly;
+            var modAttr = (CesiumLoader.SDK.Manifests.ModManifestAttribute)System.Attribute.GetCustomAttribute(modAsm, typeof(CesiumLoader.SDK.Manifests.ModManifestAttribute));
+            Assert.NotNull(modAttr);
+            var infoVerAttr = (System.Reflection.AssemblyInformationalVersionAttribute)System.Attribute.GetCustomAttribute(modAsm, typeof(System.Reflection.AssemblyInformationalVersionAttribute));
+            Assert.NotNull(infoVerAttr);
+            string expectedBaseVer = infoVerAttr.InformationalVersion.Split('+')[0];
+            Assert.Equal(expectedBaseVer, modAttr.Version);
+            string serialized = CesiumLoader.SDK.Manifests.SdkManifest.Serialize(modAttr, "MonsterPathPredictor");
+            Assert.Contains("\"version\":\"" + expectedBaseVer + "\"", serialized, StringComparison.Ordinal);
         }
     }
 }

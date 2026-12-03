@@ -53,6 +53,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             private readonly CertificationSummary _summary;
             private readonly MonsterSkillCooldownTracker _cdTracker = new();
             private readonly Dictionary<int, TileStopFlags> _roadblockNodes = new();
+            private readonly Dictionary<int, HashSet<long>> _roadblockUidsByTile = new();
+            private readonly Dictionary<long, int> _lastMonsterIncarnationById = new();
             private int _difficulty = -1;
             private int _mapDifficultyId = -1;
             private int _mapId;
@@ -115,7 +117,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             private bool _turnNonAttackMonsterEncounteredPlayer;
             private bool _turnNonAttackMonsterInitiatedBattle;
             private readonly Dictionary<long, (int Tile, int Incarnation, TileStopFlags ForcedFlags, bool HasKnownRemaining, int RemainingAfter)> _pendingRoadblockStopTileByPlayer = new();
-            private readonly Dictionary<long, (int Tile, int Incarnation)> _openOptionalStopOpportunityByPlayer = new();
+            private readonly Dictionary<long, (int Tile, int Incarnation, HashSet<long> SurvivingUids, bool HadUids)> _pendingFloatingRoadblockByPlayer = new();
+            private readonly Dictionary<long, (int Tile, int Incarnation, bool HasKnownRemaining, int RemainingAfter)> _openOptionalStopOpportunityByPlayer = new();
 
             public int Difficulty => _difficulty;
             public int MapDifficultyId => _mapDifficultyId;
@@ -144,6 +147,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             counter.RecordUnresolved();
                         _pendingRoadblockStopTileByPlayer.Clear();
                     }
+                    _pendingFloatingRoadblockByPlayer.Clear();
                 }
                 else if (cmdId == 5078)
                 {
@@ -229,6 +233,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 _turnNonAttackMonsterEncounteredPlayer = false;
                 _turnNonAttackMonsterInitiatedBattle = false;
                 _pendingRoadblockStopTileByPlayer.Clear();
+                _pendingFloatingRoadblockByPlayer.Clear();
                 _openOptionalStopOpportunityByPlayer.Clear();
             }
 
@@ -256,6 +261,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     _summary.MechanicAudit.Mechanics["specialStopsHero"].RecordUnresolved();
                 }
+                _pendingFloatingRoadblockByPlayer.Remove(unitId);
                 // R5-H12: Expire any open optional stop opportunity immediately on death!
                 _openOptionalStopOpportunityByPlayer.Remove(unitId);
 
@@ -327,6 +333,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     _pendingRoadblockStopTileByPlayer.Clear();
                 }
+                _pendingFloatingRoadblockByPlayer.Clear();
                 _openOptionalStopOpportunityByPlayer.Clear();
 
                 if (_turnActorId != 0 && _turnNonAttackMonsterEncounteredPlayer && !_turnNonAttackMonsterInitiatedBattle)
@@ -412,6 +419,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     _pendingRoadblockStopTileByPlayer.Clear();
                 }
                 _roadblockNodes.Clear();
+                _roadblockUidsByTile.Clear();
                 _landBuffStreamCorrupt = false;
                 _skillStreamCorrupt = false;
                 try
@@ -423,18 +431,64 @@ namespace MonsterPathPredictor.ReplayCertifier
                             int nodeId = Convert.ToInt32(kv.Key);
                             if (nodeId < 0 || kv.Value?.Buffs == null) continue;
                             TileStopFlags fFlags = TileStopFlags.None;
+                            HashSet<long> uids = null;
                             foreach (dynamic bkv in (IEnumerable)kv.Value.Buffs)
                             {
                                 dynamic b = bkv?.Value;
                                 if (b != null)
-                                    fFlags |= MonsterDiceModel.ClassifyForcedStopLandBuff((int)b.BuffId);
+                                {
+                                    var fl = MonsterDiceModel.ClassifyForcedStopLandBuff((int)b.BuffId);
+                                    if (fl != TileStopFlags.None)
+                                    {
+                                        fFlags |= fl;
+                                        long buid = 0;
+                                        try { buid = (long)b.UniqueId; } catch { }
+                                        if (buid == 0) { try { buid = Convert.ToInt64(bkv.Key); } catch { } }
+                                        if (buid != 0) (uids ??= new HashSet<long>()).Add(buid);
+                                    }
+                                }
                             }
                             if (fFlags != TileStopFlags.None)
+                            {
                                 _roadblockNodes[nodeId] = fFlags;
+                                if (uids != null) _roadblockUidsByTile[nodeId] = uids;
+                            }
                         }
                     }
                 }
                 catch { }
+                if (_pendingFloatingRoadblockByPlayer.Count > 0)
+                {
+                    List<long> droppedFloat = null;
+                    foreach (var kv in _pendingFloatingRoadblockByPlayer)
+                    {
+                        bool sameBlock = _roadblockNodes.ContainsKey(kv.Value.Tile);
+                        if (sameBlock && kv.Value.HadUids)
+                        {
+                            if (kv.Value.SurvivingUids == null ||
+                                !_roadblockUidsByTile.TryGetValue(kv.Value.Tile, out var curUids) ||
+                                curUids == null || curUids.Count == 0)
+                            {
+                                sameBlock = false;
+                            }
+                            else
+                            {
+                                kv.Value.SurvivingUids.IntersectWith(curUids);
+                                sameBlock = kv.Value.SurvivingUids.Count > 0;
+                            }
+                        }
+                        bool playerStillOnBlock = players != null &&
+                            players.TryGetValue(kv.Key, out var sp) &&
+                            sp != null && sp.Hp > 0 && !sp.IsConfirmedAbsent &&
+                            sp.LayoutGeneration == curLayoutGen &&
+                            sp.Incarnation == kv.Value.Incarnation &&
+                            sp.NodeId == kv.Value.Tile;
+                        if (!sameBlock || !playerStillOnBlock)
+                            (droppedFloat ??= new List<long>()).Add(kv.Key);
+                    }
+                    if (droppedFloat != null)
+                        for (int i = 0; i < droppedFloat.Count; i++) _pendingFloatingRoadblockByPlayer.Remove(droppedFloat[i]);
+                }
                 // R3-M12 + R4-M11: Reconcile any pending roadblock arrival against BOTH the block's continued
                 // presence AND the player's continued presence (and incarnation) on that exact roadblock tile!
                 if (_pendingRoadblockStopTileByPlayer.Count > 0)
@@ -505,7 +559,18 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
 
                 // Sync authoritative monster cooldowns, AddMove baselines (M17/M18), 1043/1048/1053 buff UIDs (R2-H5/H7/H8).
-                var cdRows = new List<(long MonsterId, int HeroId, int SkillId, int RemainingCd, bool Known)>();
+                var prevMonsterIncById = (!isInitial1003 && !isBackwardSeek && _lastMonsterIncarnationById.Count > 0)
+                    ? new Dictionary<long, int>(_lastMonsterIncarnationById)
+                    : null;
+                _lastMonsterIncarnationById.Clear();
+                if (monsters != null)
+                {
+                    foreach (var mkv in monsters)
+                    {
+                        if (mkv.Value != null) _lastMonsterIncarnationById[mkv.Key] = mkv.Value.Incarnation;
+                    }
+                }
+                var cdRows = new List<(long MonsterId, int HeroId, int SkillId, int RemainingCd, bool Known, MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind PayloadKind, bool SameIncarnation)>();
                 _lastAddMoveByMonster.Clear();
                 _swallowActiveUidsByMonster.Clear();
                 _lonelyPassiveUidByMonster.Clear();
@@ -583,7 +648,16 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 rem = 0;
                                 known = true;
                             }
-                            cdRows.Add((mid, heroId, skillId, rem, known));
+                            // Known #2 (Recheck #2): Check per-monster incarnation continuity across ALL monsters
+                            // (not only active effectiveActorId!), so an off-turn replacement Pirate never inherits prior provenance!
+                            bool sameInc = prevMonsterIncById != null &&
+                                monsters != null &&
+                                monsters.TryGetValue(mid, out var curMonUnit) &&
+                                curMonUnit != null &&
+                                prevMonsterIncById.TryGetValue(mid, out int prevInc) &&
+                                prevInc == curMonUnit.Incarnation &&
+                                !(replacedSameActorId && mid == effectiveActorId);
+                            cdRows.Add((mid, heroId, skillId, rem, known, cdKind, sameInc));
                         }
                     }
                 }
@@ -593,7 +667,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     _cdTracker.Reset();
                 }
-                _cdTracker.ReplaceFromFullSnapshot(++_seq, _curRound, cdRows);
+                _cdTracker.ReplaceFromFullSnapshotDetailed(++_seq, _curRound, cdRows);
 
                 // R2-M13: If a same-round, same-layout 1113 replaced the active actor ID with a different hero/incarnation
                 // (e.g., Crane 22 replaced by Swallow 22), reseed the active-skill opportunity from the replacement baseline!
@@ -618,6 +692,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             public void OnMonsterSpawn(UnitSim spawned, bool isDuplicate, dynamic rawHero = null)
             {
                 if (isDuplicate || spawned == null || spawned.Id <= 0) return;
+                _lastMonsterIncarnationById[spawned.Id] = spawned.Incarnation;
                 _lastAddMoveByMonster[spawned.Id] = spawned.ExtraAddMove;
                 if (spawned.Id == _turnActorId)
                 {
@@ -709,22 +784,67 @@ namespace MonsterPathPredictor.ReplayCertifier
                         int nodeId = (int)wrap.NodeId;
                         if (nodeId < 0) continue;
                         TileStopFlags fFlags = TileStopFlags.None;
+                        HashSet<long> newUids = null;
                         if (wrap.BuffArr?.Buffs != null)
                         {
                             foreach (dynamic bkv in (IEnumerable)wrap.BuffArr.Buffs)
                             {
                                 dynamic b = bkv?.Value;
                                 if (b != null)
-                                    fFlags |= MonsterDiceModel.ClassifyForcedStopLandBuff((int)b.BuffId);
+                                {
+                                    var fl = MonsterDiceModel.ClassifyForcedStopLandBuff((int)b.BuffId);
+                                    if (fl != TileStopFlags.None)
+                                    {
+                                        fFlags |= fl;
+                                        long buid = 0;
+                                        try { buid = (long)b.UniqueId; } catch { }
+                                        if (buid == 0) { try { buid = Convert.ToInt64(bkv.Key); } catch { } }
+                                        if (buid != 0) (newUids ??= new HashSet<long>()).Add(buid);
+                                    }
+                                }
                             }
                         }
                         if (fFlags != TileStopFlags.None)
                         {
                             _roadblockNodes[nodeId] = fFlags;
+                            if (newUids != null) _roadblockUidsByTile[nodeId] = newUids;
+                            else _roadblockUidsByTile.Remove(nodeId);
+                            if (_pendingFloatingRoadblockByPlayer.Count > 0)
+                            {
+                                List<long> staleFloat = null;
+                                foreach (var kv in _pendingFloatingRoadblockByPlayer)
+                                {
+                                    if (kv.Value.Tile != nodeId) continue;
+                                    if (kv.Value.HadUids)
+                                    {
+                                        if (kv.Value.SurvivingUids == null || newUids == null || newUids.Count == 0)
+                                        {
+                                            (staleFloat ??= new List<long>()).Add(kv.Key);
+                                        }
+                                        else
+                                        {
+                                            kv.Value.SurvivingUids.IntersectWith(newUids);
+                                            if (kv.Value.SurvivingUids.Count == 0)
+                                                (staleFloat ??= new List<long>()).Add(kv.Key);
+                                        }
+                                    }
+                                }
+                                if (staleFloat != null)
+                                    for (int i = 0; i < staleFloat.Count; i++) _pendingFloatingRoadblockByPlayer.Remove(staleFloat[i]);
+                            }
                         }
                         else
                         {
                             _roadblockNodes.Remove(nodeId);
+                            _roadblockUidsByTile.Remove(nodeId);
+                            if (_pendingFloatingRoadblockByPlayer.Count > 0)
+                            {
+                                List<long> staleFloat = null;
+                                foreach (var kv in _pendingFloatingRoadblockByPlayer)
+                                    if (kv.Value.Tile == nodeId) (staleFloat ??= new List<long>()).Add(kv.Key);
+                                if (staleFloat != null)
+                                    for (int i = 0; i < staleFloat.Count; i++) _pendingFloatingRoadblockByPlayer.Remove(staleFloat[i]);
+                            }
                             if (_pendingRoadblockStopTileByPlayer.Count > 0)
                             {
                                 List<long> invalidated = null;
@@ -1125,8 +1245,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (actualHeroId != skillHeroId) return;
 
                 Dictionary<int, int> cdMap = ExtractSkillCdDictFromMsg(msg);
-                MonsterSkillCooldownTracker.ExtractCastSkillCd(skillId, cdMap, out int appliedCd, out bool isSentinel);
-                _cdTracker.RecordCast(casterId, actualHeroId, skillId, appliedCd, _curRound > 0 ? _curRound : 1, ++_seq, isSentinel);
+                MonsterSkillCooldownTracker.ExtractCastSkillCd(skillId, cdMap, out int appliedCd, out bool isSentinel, out bool hasExplicitKey);
+                _cdTracker.TryRecordCast(casterId, actualHeroId, skillId, appliedCd, _curRound > 0 ? _curRound : 1, ++_seq, isSentinel, isExplicitPayload: hasExplicitKey);
             }
 
             private SwallowRecipientReceipt GetOrCreateSwallowReceipt(
@@ -1422,11 +1542,13 @@ namespace MonsterPathPredictor.ReplayCertifier
             {
                 if (attr?.EffectDatas == null || board == null) return;
                 long rawCauseId = 0;
+                int rawCauseSource = -1;
                 long casterId = 0;
-                // R4-H11: Compare Cause.Id at full 64-bit width (NEVER truncate to 32-bit int)!
+                // R4-H11 + R3-H3 + R3-H4: Compare Cause.Id at full 64-bit width AND preserve Cause.S origin kind!
                 try { if (attr.Cause != null) rawCauseId = (long)attr.Cause.Id; } catch { }
+                try { if (attr.Cause != null) rawCauseSource = Convert.ToInt32(attr.Cause.S); } catch { }
                 try { casterId = (long)attr.PlayerId; } catch { }
-                OnDirectDamageAttrEffectsBeforeApply(attr, rawCauseId, casterId, board, players, monsters, curLayoutGen);
+                OnDirectDamageAttrEffectsBeforeApply(attr, rawCauseId, rawCauseSource, casterId, board, players, monsters, curLayoutGen);
 
                 // R1-M17 + R3-H5: Capture pre-batch AddMove baselines AND active Swallow 10430101 UIDs BEFORE Pass 0
                 // runs so a same-batch Replace (Remove old UID + Add new UID + net AM +0) sees PreHadActive1043 == true!
@@ -2539,16 +2661,21 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (nodeIds == null) return;
                 OnDirectDamageMove(actorId, nodeIds, isEnd, players, monsters, curLayoutGen);
 
-                // 1. Non-attacking & friendly (MonsterType=30) monsters: require an actual encounter with a living, combat-eligible player tile (R1-M19 / R2-M14 / R6-H10)
+                // 1. Non-attacking & friendly (MonsterType=30) monsters: require an actual encounter with a living, combat-eligible player tile (R1-M19 / R2-M14 / R6-H10 / R3 Known #1)
                 if (actorId == _turnActorId && monsters.TryGetValue(actorId, out var m) &&
                     IsNonPlayerAttackingMonster(m) &&
                     m.LayoutGeneration == curLayoutGen &&
                     nodeIds.Length > 0)
                 {
-                    int startIdx = (nodeIds[0] == m.NodeId) ? 1 : 0;
+                    // R3 Known #1: Track actual tile transitions starting from m.NodeId (retaining preceding tile across
+                    // packet boundaries) so stationary repeats like [1,1,1] earn 0 encounters while genuine returns [1,2,1] count!
+                    int prevTile = m.NodeId >= 0 ? m.NodeId : nodeIds[0];
+                    int startIdx = m.NodeId >= 0 ? 0 : 1;
                     for (int i = startIdx; i < nodeIds.Length; i++)
                     {
                         int tile = nodeIds[i];
+                        if (tile == prevTile) continue;
+                        prevTile = tile;
                         foreach (var pv in players.Values)
                         {
                             if (pv != null && pv.Hp > 0 && !pv.IsConfirmedAbsent && !pv.NotSelect &&
@@ -2564,12 +2691,56 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return;
                 }
 
-                // 2. Player movement across roadblocks (reconstruct from actual prior tile & honor End across split packets, R1-M19)
+                // 2. Player movement across roadblocks (reconstruct from actual prior tile & honor End across split packets, R1-M19 / R3-M6)
                 if (!players.TryGetValue(actorId, out var p) || p.PendingDisplacementHops.Count > 0 || p.LayoutGeneration != curLayoutGen)
                     return;
 
                 var counter = _summary.MechanicAudit.Mechanics["specialStopsHero"];
                 bool floating = p.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdFloatingPass_305);
+
+                // R3-M6: Resolve pending End=false floating arrival on a roadblock when the player departs across a packet boundary!
+                if (_pendingFloatingRoadblockByPlayer.TryGetValue(actorId, out var pendingFloat))
+                {
+                    int pendingFloatTile = pendingFloat.Tile;
+                    if (_landBuffStreamCorrupt || p.Hp <= 0 || p.IsConfirmedAbsent || p.Incarnation != pendingFloat.Incarnation ||
+                        (nodeIds.Length == 0 && p.NodeId != pendingFloatTile))
+                    {
+                        _pendingFloatingRoadblockByPlayer.Remove(actorId);
+                        if (_landBuffStreamCorrupt) counter.RecordUnresolved();
+                    }
+                    else
+                    {
+                        bool movedPastFloat = false;
+                        for (int i = 0; i < nodeIds.Length; i++)
+                        {
+                            if (nodeIds[i] != pendingFloatTile)
+                            {
+                                movedPastFloat = true;
+                                break;
+                            }
+                        }
+                        if (movedPastFloat)
+                        {
+                            _pendingFloatingRoadblockByPlayer.Remove(actorId);
+                            bool sameObstacle = _roadblockNodes.ContainsKey(pendingFloatTile) &&
+                                (!pendingFloat.HadUids ||
+                                 (pendingFloat.SurvivingUids != null && pendingFloat.SurvivingUids.Count > 0 &&
+                                  _roadblockUidsByTile.TryGetValue(pendingFloatTile, out var depUids) && depUids != null &&
+                                  pendingFloat.SurvivingUids.Overlaps(depUids)));
+                            if (p.NodeId == pendingFloatTile && sameObstacle)
+                            {
+                                if (floating)
+                                    counter.RecordMatch("roadblockFloatingBypass");
+                                else
+                                    counter.RecordMismatch($"{_replayId} R{_curRound} non-floating h={p.HeroId} continued past roadblock tile={pendingFloatTile} across split packets!");
+                            }
+                        }
+                        else if (isEnd)
+                        {
+                            _pendingFloatingRoadblockByPlayer.Remove(actorId);
+                        }
+                    }
+                }
 
                 if (_pendingRoadblockStopTileByPlayer.TryGetValue(actorId, out var pendingRb))
                 {
@@ -2626,19 +2797,25 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                 }
 
+                // R3-M7 (Recheck): Empty terminal packet ([], End=true) closes any open optional stop opportunity BEFORE returning!
+                if (isEnd)
+                {
+                    _openOptionalStopOpportunityByPlayer.Remove(actorId);
+                }
                 if (nodeIds.Length == 0) return;
 
                 int pStartIdx = (nodeIds[0] == p.NodeId) ? 1 : 0;
-                bool traversedAnyEdge = false;
+                int traversedSteps = 0;
                 int prevWalkTile = p.NodeId;
                 for (int i = pStartIdx; i < nodeIds.Length; i++)
                 {
                     if (nodeIds[i] != prevWalkTile)
                     {
-                        traversedAnyEdge = true;
+                        traversedSteps++;
                         prevWalkTile = nodeIds[i];
                     }
                 }
+                bool traversedAnyEdge = traversedSteps > 0;
 
                 // R6-H9: Verify the mover is alive and present BEFORE scoring any new roadblock arrival (including single terminal packets)!
                 if (p.Hp <= 0 || p.IsConfirmedAbsent)
@@ -2665,10 +2842,17 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return;
                 }
 
-                // R5-H12 + R6-H8: Record an open optional stop opportunity ONLY when a living, present player traverses an actual arrival edge!
-                if (traversedAnyEdge)
+                // R5-H12 + R6-H8 + R3-M7: Record an open optional stop opportunity ONLY on a non-terminal (End=false)
+                // arrival edge, freezing the remaining step budget so exhausted rolls (RemainingAfter <= 0) never earn credit!
+                if (isEnd)
                 {
-                    _openOptionalStopOpportunityByPlayer[actorId] = (nodeIds[nodeIds.Length - 1], p.Incarnation);
+                    _openOptionalStopOpportunityByPlayer.Remove(actorId);
+                }
+                else if (traversedAnyEdge)
+                {
+                    bool hasKnownOptBudget = p.RemainingRollSteps > 0;
+                    int optRemainingAfter = hasKnownOptBudget ? (p.RemainingRollSteps - traversedSteps) : -1;
+                    _openOptionalStopOpportunityByPlayer[actorId] = (nodeIds[nodeIds.Length - 1], p.Incarnation, hasKnownOptBudget, optRemainingAfter);
                 }
 
                 if (_landBuffStreamCorrupt)
@@ -2732,6 +2916,16 @@ namespace MonsterPathPredictor.ReplayCertifier
                     else if (departedRoadblock)
                     {
                         counter.RecordMatch("roadblockFloatingBypass");
+                        // R3-M6 (Recheck): Continue scanning remaining tiles so passing multiple roadblocks in one packet
+                        // ([0,1,2,3]) matches splitting across packets ([0,1] + [1,2,3]) identically!
+                        continue;
+                    }
+                    else if (!isEnd)
+                    {
+                        // R3-M6 (Recheck #2): Track surviving obstacle UIDs across packet boundaries so adding another
+                        // obstacle preserves the bypass while replacing/removing the original obstacle invalidates it!
+                        bool hasUids = _roadblockUidsByTile.TryGetValue(tile, out var curTileUids) && curTileUids != null && curTileUids.Count > 0;
+                        _pendingFloatingRoadblockByPlayer[actorId] = (tile, p.Incarnation, hasUids ? new HashSet<long>(curTileUids) : null, hasUids);
                     }
                     break;
                 }
@@ -2746,6 +2940,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (msg == null) return;
                 long pid = 0;
                 try { pid = (long)msg.PlayerId; } catch { }
+                bool hasStopField = false;
+                bool choseStop = false;
+                try { choseStop = (bool)msg.Stop; hasStopField = true; } catch { }
                 if (!players.TryGetValue(pid, out var p) || p == null || p.NodeId < 0) return;
 
                 bool isFillingStation = false;
@@ -2774,14 +2971,18 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
 
                 var counter = _summary.MechanicAudit.Mechanics["specialStopsHero"];
-                // R5-H12: Require a living, present player on curLayoutGen AND an open stop opportunity from movement!
+                // R5-H12 + R3-M7: Require a living, present player on curLayoutGen, an open non-terminal movement
+                // opportunity with spare remaining steps (> 0), and an explicit Stop decision!
                 bool hasValidOpportunity =
                     p.Hp > 0 &&
                     !p.IsConfirmedAbsent &&
                     p.LayoutGeneration == curLayoutGen &&
+                    hasStopField &&
                     _openOptionalStopOpportunityByPlayer.TryGetValue(pid, out var opp) &&
                     opp.Incarnation == p.Incarnation &&
-                    opp.Tile == p.NodeId;
+                    opp.Tile == p.NodeId &&
+                    opp.HasKnownRemaining &&
+                    opp.RemainingAfter > 0;
                 _openOptionalStopOpportunityByPlayer.Remove(pid);
                 if (!hasValidOpportunity)
                 {
@@ -2791,14 +2992,14 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                 if (isFillingStation)
                 {
-                    counter.RecordMatch("fillingStationStop");
+                    counter.RecordMatch(choseStop ? "fillingStationStop" : "fillingStationContinue");
                     return;
                 }
 
                 if (p.BornNodeId < 0)
                     counter.RecordUnresolved();
                 else if (p.BornNodeId == p.NodeId)
-                    counter.RecordMatch("ownBornStop");
+                    counter.RecordMatch(choseStop ? "ownBornStop" : "ownBornContinue");
                 else
                     counter.RecordMismatch($"{_replayId} R{_curRound} p={pid} StopOrContinue on other player's Born tile={p.NodeId} (own={p.BornNodeId})!");
             }

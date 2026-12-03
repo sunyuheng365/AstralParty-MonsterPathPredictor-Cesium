@@ -1542,7 +1542,8 @@ namespace MonsterPathPredictor.Runtime
             int curDiceSeq = CommittedDiceSequence;
             long curPlaceSeq = LatestPlaceSequence;
             long rawCauseId = attr.Cause != null ? attr.Cause.Id : 0L;
-            int causeId = (int)rawCauseId;
+            bool causeIsSkill = attr.Cause != null && attr.Cause.S == CauseOrigin.Types.source.Skill;
+            int causeId = (rawCauseId > 0 && rawCauseId <= int.MaxValue) ? (int)rawCauseId : 0;
             long matchRoomId;
             long matchStartTime;
             if (overrideMatchGeneration >= 0)
@@ -1565,7 +1566,7 @@ namespace MonsterPathPredictor.Runtime
                                (ctx.MatchRoomId == matchRoomId && ctx.MatchStartTime == matchStartTime));
             long liveActorId = ctx != null && ctx.ActiveActorId > 0 ? ctx.ActiveActorId : pubTurn.RawActorId;
             int curRound = ctx != null && ctx.CurrentRound >= 0 ? ctx.CurrentRound : pubTurn.AcceptedRound;
-            ObserveV13AttrEffects(attr, causeId, curRound, eventLayoutGen, matchRoomId, matchStartTime, matchGen, requireCollectionEpoch, overrideEventSeq, overrideOrderSeq);
+            ObserveV13AttrEffects(attr, rawCauseId, causeIsSkill, curRound, eventLayoutGen, matchRoomId, matchStartTime, matchGen, requireCollectionEpoch, overrideEventSeq, overrideOrderSeq);
 
             for (int i = 0; i < attr.EffectDatas.Count; i++)
             {

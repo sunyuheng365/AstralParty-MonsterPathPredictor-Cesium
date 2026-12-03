@@ -611,10 +611,7 @@ namespace MonsterPathPredictor.Core
                             var pa = inRange[a];
                             if (pa.GuaranteedInRange && !noCast.Players[pa.Idx].IsGuaranteedAlive)
                             {
-                                noCast.Players[pa.Idx].MinHp = 0;
-                                noCast.Players[pa.Idx].MaxHp = 0;
-                                noCast.Players[pa.Idx].HasHp = true;
-                                noCast.Players[pa.Idx].PossibleDead = true;
+                                MarkConditionedDead(ref noCast.Players[pa.Idx], pa.Idx);
                             }
                         }
                     }
@@ -843,10 +840,7 @@ namespace MonsterPathPredictor.Core
                             var pa = inRange[a];
                             if (pa.Guaranteed && !noCast.Players[pa.Idx].IsGuaranteedAlive)
                             {
-                                noCast.Players[pa.Idx].MinHp = 0;
-                                noCast.Players[pa.Idx].MaxHp = 0;
-                                noCast.Players[pa.Idx].HasHp = true;
-                                noCast.Players[pa.Idx].PossibleDead = true;
+                                MarkConditionedDead(ref noCast.Players[pa.Idx], pa.Idx);
                             }
                         }
                     }
@@ -878,10 +872,7 @@ namespace MonsterPathPredictor.Core
                             int slotB = ctx.PlayerMeta[pb.Idx].Slot;
                             if (pb.MaxDist < w.MinDist || (pb.MaxDist == w.MinDist && slotB < slotW))
                             {
-                                branch.Players[pb.Idx].MinHp = 0;
-                                branch.Players[pb.Idx].MaxHp = 0;
-                                branch.Players[pb.Idx].HasHp = true;
-                                branch.Players[pb.Idx].PossibleDead = true;
+                                MarkConditionedDead(ref branch.Players[pb.Idx], pb.Idx);
                             }
                         }
                     }
@@ -1001,10 +992,7 @@ namespace MonsterPathPredictor.Core
                                 missH.HasUncertainty = true;
                                 if (playerMayAlreadyBeDead && guarInRange && (useUnconditional || hasAttn))
                                 {
-                                    missH.Players[pi].MinHp = 0;
-                                    missH.Players[pi].MaxHp = 0;
-                                    missH.Players[pi].HasHp = true;
-                                    missH.Players[pi].PossibleDead = true;
+                                    MarkConditionedDead(ref missH.Players[pi], pi);
                                 }
                                 nextSubs.Add((missH, sb.ActorHit, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, true, sb.ActorUncond));
 
@@ -1245,12 +1233,9 @@ namespace MonsterPathPredictor.Core
                             missH.HasUncertainty = true;
                             if (playerMayAlreadyBeDead && guarInRange && !azusaStraddles && (!isRemold || ctx.PlayerMeta[pi].HasRemoldMark))
                             {
-                                // V13-R1-M1 + M5: Preserve the branch where this player already died to an earlier uncertain hit
-                                // (e.g. Firecracker unknown live ATK), so Loudmouth does not claim prob 1 and Crane does not claim certain TP!
-                                missH.Players[pi].MinHp = 0;
-                                missH.Players[pi].MaxHp = 0;
-                                missH.Players[pi].HasHp = true;
-                                missH.Players[pi].PossibleDead = true;
+                                // V13-R1-M1 + M5 + R5-M1: Preserve the branch where this player already died to an earlier uncertain hit
+                                // (e.g. Firecracker unknown live ATK or Pirate after Guard), retaining direct-damage death provenance!
+                                MarkConditionedDead(ref missH.Players[pi], pi);
                             }
                             else if (isAzusa && azusaStraddles)
                             {
@@ -1462,10 +1447,7 @@ namespace MonsterPathPredictor.Core
                             }
                             else
                             {
-                                vh.Players[pi].MinHp = 0;
-                                vh.Players[pi].MaxHp = 0;
-                                vh.Players[pi].HasHp = true;
-                                vh.Players[pi].PossibleDead = true;
+                                MarkConditionedDead(ref vh.Players[pi], pi);
                             }
                         }
                         variants.Add(vh);
@@ -1487,10 +1469,7 @@ namespace MonsterPathPredictor.Core
                         int pi = uncAlive[idx];
                         allAliveV.Players[pi].MinHp = Math.Max(1, allAliveV.Players[pi].MinHp);
                         allAliveV.Players[pi].PossibleDead = false;
-                        allDeadV.Players[pi].MinHp = 0;
-                        allDeadV.Players[pi].MaxHp = 0;
-                        allDeadV.Players[pi].HasHp = true;
-                        allDeadV.Players[pi].PossibleDead = true;
+                        MarkConditionedDead(ref allDeadV.Players[pi], pi);
                     }
                     variants.Add(allAliveV);
                     variants.Add(allDeadV);
@@ -2633,6 +2612,22 @@ namespace MonsterPathPredictor.Core
             res.CraneLethalCertain = anyCraneHit && allCraneLethalCertain;
             if (res.HasUncertainDirectDamage) res.HasUnresolved = true;
             return res;
+        }
+
+        /// <summary>
+        /// R5-M1: Condition a not-guaranteed-alive player to already-dead on a no-target/competitor-dead branch.
+        /// For the evaluated actor (<c>playerIdx == 0</c>), movement combat never sets <c>PossibleDead</c> (only lowers
+        /// surviving <c>MinHp</c> to 1), so if <c>DirectDamagePossibleDead</c> is set then the conditioned death was
+        /// strictly caused by an earlier direct-damage skill and retains <c>DirectDamageGuaranteedDead = true</c>.
+        /// </summary>
+        private static void MarkConditionedDead(ref DirectDamagePlayerSim player, int playerIdx)
+        {
+            player.MinHp = 0;
+            player.MaxHp = 0;
+            player.HasHp = true;
+            player.PossibleDead = true;
+            if (playerIdx == 0 && player.DirectDamagePossibleDead)
+                player.DirectDamageGuaranteedDead = true;
         }
     }
 }

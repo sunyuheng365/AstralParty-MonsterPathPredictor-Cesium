@@ -4553,16 +4553,16 @@ namespace MonsterPathPredictor.Tests
             Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
             Assert.True(ReadLiveAtk(55, out int atk6) && atk6 == 6);
 
-            // Round 4 version sync: [ModManifest] + AssemblyInformationalVersion + SdkManifest.Serialize MUST all report 1.3.3!
+            // Version sync parity: [ModManifest] + AssemblyInformationalVersion + SdkManifest.Serialize MUST agree!
             var modAsm = typeof(ModEntry).Assembly;
             var modAttr = (CesiumLoader.SDK.Manifests.ModManifestAttribute)System.Attribute.GetCustomAttribute(modAsm, typeof(CesiumLoader.SDK.Manifests.ModManifestAttribute));
             Assert.NotNull(modAttr);
-            Assert.Equal("1.3.3", modAttr.Version);
             var infoVerAttr = (System.Reflection.AssemblyInformationalVersionAttribute)System.Attribute.GetCustomAttribute(modAsm, typeof(System.Reflection.AssemblyInformationalVersionAttribute));
             Assert.NotNull(infoVerAttr);
-            Assert.Equal("1.3.3", infoVerAttr.InformationalVersion.Split('+')[0]);
+            string curVer = infoVerAttr.InformationalVersion.Split('+')[0];
+            Assert.Equal(curVer, modAttr.Version);
             string serialized = CesiumLoader.SDK.Manifests.SdkManifest.Serialize(modAttr, "MonsterPathPredictor");
-            Assert.Contains("\"version\":\"1.3.3\"", serialized, StringComparison.Ordinal);
+            Assert.Contains("\"version\":\"" + curVer + "\"", serialized, StringComparison.Ordinal);
 
             // R4-H2 + R4-M4 (Recheck #2 runtime path): PopulateLogicalThreatRoster -> LandingThreatCache MUST carry
             // known off-board movement-only Guard at its ActionOrderRank without setting global threatRosterIncomplete!
@@ -4658,6 +4658,279 @@ namespace MonsterPathPredictor.Tests
             var m4SurvSum = rtCache.GetOrComputeWithRevision(rtBoard, tracker.LatestLogicalThreatMonsters, new[] { rtP1Surv }, 1, new[] { 1 }, 1, 20, LandingThreatPredictor.DefaultMaxDisplayEntries, m4Incomplete, rtCtx);
             Assert.False(m4SurvSum[0].DirectDamageLethalCertain);
             Assert.True(m4SurvSum[0].HasUnresolvedThreats);
+        }
+
+        [Fact]
+        public void V13_R5_Batch5B_UnplacedMovementDisplayAndOffBoardCasterHygiene()
+        {
+            var tracker = CreateActiveTracker(roomId: 995, startTime: 996);
+            SetField(tracker, "_matchGeneration", 1);
+            SetField(tracker, "_capturedMapIndex", 0);
+            SetField(tracker, "_currentDifficulty", 4);
+
+            var ringNodes = new List<LandNodeSnapshot>(20);
+            for (int i = 0; i < 20; i++)
+                ringNodes.Add(new LandNodeSnapshot(i, new[] { (i + 1) % 20, (i + 19) % 20 }));
+            var ring20 = new BoardGraph(ringNodes);
+            var cache = new LandingThreatCache();
+            var ctx = new LandingEvaluationContext { Difficulty = 4 };
+            var p1 = new TrackedPlayer
+            {
+                PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 1, Hp = 8, MaxHp = 15,
+                HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true
+            };
+
+            // 1) R5-H1 runtime path: Ready Swallow(2) + unplaced slowed Guard (ExtraMinusMovePoint=10) + Pirate(12)
+            //    via PopulateLogicalThreatRoster -> LandingThreatCache MUST NOT say "安全", MUST surface unplaced hit & Pirate KO!
+            var sw2 = new LiveMonsterInfo
+            {
+                State = new MonsterState
+                {
+                    MonsterId = 801, HeroId = MonsterDiceModel.HeroIdSwallow_1043, Name = "迎宾燕", CurrentLandId = 2,
+                    Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                    ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0,
+                    ExtraMinusMovePoint = 10, ActionWeight = 10, SpawnSequence = 1,
+                    IsNormalAggressive = false, InitiatesMovementCombat = false, DiceMode = MonsterDiceMode.StandardUniform1To10
+                }
+            };
+            var gUnpSlow = new LiveMonsterInfo
+            {
+                State = new MonsterState
+                {
+                    MonsterId = 802, HeroId = 1002, Name = "守卫", CurrentLandId = -1,
+                    Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                    ExtraMinusMovePoint = 10, ActionWeight = 20, SpawnSequence = 2,
+                    IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10
+                }
+            };
+            var pir12 = new LiveMonsterInfo
+            {
+                State = new MonsterState
+                {
+                    MonsterId = 803, HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, Name = "海盗王嘎呜", CurrentLandId = 12,
+                    Hp = 100, MaxHp = 100, HasHp = true, HasCompleteBuffInventory = true,
+                    ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0,
+                    ActionWeight = 30, SpawnSequence = 3, IsNormalAggressive = false, InitiatesMovementCombat = false,
+                    DiceMode = MonsterDiceMode.ImmovableZero
+                }
+            };
+            var h1NoPirList = new List<LiveMonsterInfo> { sw2, gUnpSlow };
+            MonsterActionOrder.SortAndAssign(h1NoPirList, m => m.State);
+            Assert.Equal(1, sw2.State.ActionOrderRank);
+            Assert.Equal(2, gUnpSlow.State.ActionOrderRank);
+            bool h1Inc = false;
+            tracker.PopulateLogicalThreatRoster(h1NoPirList, new List<LiveMonsterInfo>(), new HashSet<long>(), ref h1Inc);
+            Assert.False(h1Inc);
+            var h1NoPirSum = cache.GetOrComputeWithRevision(ring20, tracker.LatestLogicalThreatMonsters, new[] { p1 }, 1, new[] { 1 }, 1, 1, LandingThreatPredictor.DefaultMaxDisplayEntries, h1Inc, ctx)[0];
+            Assert.False(h1NoPirSum.IsSafe);
+            Assert.True(h1NoPirSum.HasReachableUnplacedCombatant);
+            Assert.Contains("未落位可能遇战", h1NoPirSum.FormattedCardText);
+
+            var h1PirList = new List<LiveMonsterInfo> { sw2, gUnpSlow, pir12 };
+            MonsterActionOrder.SortAndAssign(h1PirList, m => m.State);
+            h1Inc = false;
+            tracker.PopulateLogicalThreatRoster(h1PirList, new List<LiveMonsterInfo>(), new HashSet<long>(), ref h1Inc);
+            var h1PirSum = cache.GetOrComputeWithRevision(ring20, tracker.LatestLogicalThreatMonsters, new[] { p1 }, 1, new[] { 1 }, 1, 2, LandingThreatPredictor.DefaultMaxDisplayEntries, h1Inc, ctx)[0];
+            Assert.True(h1PirSum.HasReachableUnplacedCombatant);
+            Assert.True(h1PirSum.DirectDamageLethalRisk);
+            Assert.Contains("未落位?", DashedOverlayRenderer.FormatCompactTileBadge(1, h1PirSum));
+
+            // 2) R5-M3: Pure unplaced vs mixed known-low (25%/30%) + unplaced Guard MUST keep exact known numeric probability,
+            //    upgrade Low -> Medium on mixed tiles, label known-only scope in card & compact badge, and keep "?" in narrowest fallback!
+            var gUnpNorm = new MonsterState
+            {
+                MonsterId = 804, HeroId = 1002, Name = "守卫", DisplayName = "守卫", CurrentLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                ActionWeight = 10, ActionOrderRank = 2, IsNormalAggressive = true, InitiatesMovementCombat = true,
+                DiceMode = MonsterDiceMode.StandardUniform1To10
+            };
+            var loneUnp = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { gUnpNorm }, new[] { p1 }, 1, candidateLandId: 1, context: ctx);
+            Assert.Equal(0.0, loneUnp.AnyAttackProbability, 6);
+            Assert.True(loneUnp.HasReachableUnplacedCombatant);
+            Assert.Equal(LandingThreatSeverity.Uncertain, loneUnp.Severity);
+            Assert.Contains("未落位可能遇战：守卫", loneUnp.FormattedCardText);
+            Assert.Contains("待确认", loneUnp.FormattedCardText);
+            Assert.Equal("[1] 待确认(未落位)", DashedOverlayRenderer.FormatCompactTileBadge(1, loneUnp));
+            var loneFb = DashedOverlayRenderer.BuildCompactBadgeFallbacks(1, loneUnp);
+            Assert.Equal("[1]?", loneFb[loneFb.Count - 1]);
+
+            // Placed Guard at distance 8 (tile 9 on ring20 -> 50% going toward 1 * 3/10 roll = 15% < 40%) + unplaced Guard:
+            var gPlacedFar = new MonsterState
+            {
+                MonsterId = 805, HeroId = 1002, Name = "已落位守卫", DisplayName = "已落位守卫", CurrentLandId = 9, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                ActionWeight = 20, ActionOrderRank = 1, IsNormalAggressive = true, InitiatesMovementCombat = true,
+                DiceMode = MonsterDiceMode.StandardUniform1To10
+            };
+            var mixedLow = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { gPlacedFar, gUnpNorm }, new[] { p1 }, 1, candidateLandId: 1, context: ctx);
+            Assert.True(mixedLow.AnyAttackProbability > 0.0 && mixedLow.AnyAttackProbability < 0.40);
+            Assert.True(mixedLow.HasReachableUnplacedCombatant);
+            Assert.Equal(LandingThreatSeverity.Medium, mixedLow.Severity); // NEVER Low while unplaced Guard can also reach!
+            Assert.Contains("仅含已落位怪物", mixedLow.FormattedCardText);
+            string mixedBadge = DashedOverlayRenderer.FormatCompactTileBadge(1, mixedLow);
+            Assert.Contains("已知", mixedBadge);
+            Assert.Contains("+?", mixedBadge);
+            var mixedFb = DashedOverlayRenderer.BuildCompactBadgeFallbacks(1, mixedLow);
+            Assert.Contains(mixedFb, s => s.Contains("%+?"));
+            Assert.Equal("[1]?", mixedFb[mixedFb.Count - 1]);
+
+            // 3) R5-M5: Sole unplaced Firecracker (1016) with known CD=3 MUST stay in LatestLogicalThreatMonsters,
+            //    keep threatRosterIncomplete=false, and evaluate as Safe; CD=0 or unknown CD MUST keep threatRosterIncomplete=true!
+            var fcCd3 = new LiveMonsterInfo
+            {
+                State = new MonsterState
+                {
+                    MonsterId = 806, HeroId = MonsterDiceModel.HeroIdFirecracker_1016, Name = "爆竹精", CurrentLandId = -1,
+                    Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                    ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 3,
+                    LiveAttack = 5, HasLiveAttack = true,
+                    ActionWeight = 10, SpawnSequence = 1, IsNormalAggressive = false, InitiatesMovementCombat = false,
+                    DiceMode = MonsterDiceMode.ImmovableZero
+                }
+            };
+            var fcCd3List = new List<LiveMonsterInfo> { fcCd3 };
+            MonsterActionOrder.SortAndAssign(fcCd3List, m => m.State);
+            bool fcCd3Inc = false;
+            tracker.PopulateLogicalThreatRoster(fcCd3List, new List<LiveMonsterInfo>(), new HashSet<long>(), ref fcCd3Inc);
+            Assert.False(fcCd3Inc);
+            Assert.Single(tracker.LatestLogicalThreatMonsters);
+            var fcCd3Sum = cache.GetOrComputeWithRevision(ring20, tracker.LatestLogicalThreatMonsters, new[] { p1 }, 1, new[] { 1 }, 1, 3, LandingThreatPredictor.DefaultMaxDisplayEntries, fcCd3Inc, ctx)[0];
+            Assert.True(fcCd3Sum.IsSafe);
+            Assert.Equal(LandingThreatSeverity.Safe, fcCd3Sum.Severity);
+            Assert.Equal("安全", fcCd3Sum.FormattedCardText);
+
+            var fcReady = new LiveMonsterInfo
+            {
+                State = new MonsterState
+                {
+                    MonsterId = 807, HeroId = MonsterDiceModel.HeroIdFirecracker_1016, Name = "爆竹精", CurrentLandId = -1,
+                    Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                    ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0,
+                    LiveAttack = 5, HasLiveAttack = true,
+                    ActionWeight = 10, SpawnSequence = 1, IsNormalAggressive = false, InitiatesMovementCombat = false,
+                    DiceMode = MonsterDiceMode.ImmovableZero
+                }
+            };
+            var fcReadyList = new List<LiveMonsterInfo> { fcReady };
+            MonsterActionOrder.SortAndAssign(fcReadyList, m => m.State);
+            bool fcReadyInc = false;
+            tracker.PopulateLogicalThreatRoster(fcReadyList, new List<LiveMonsterInfo>(), new HashSet<long>(), ref fcReadyInc);
+            Assert.True(fcReadyInc);
+            Assert.Single(tracker.LatestLogicalThreatMonsters);
+
+            // Difficulty-gated off-board Crane: safe at difficulty 0, incomplete at difficulty 4!
+            var craneOff = new LiveMonsterInfo
+            {
+                State = new MonsterState
+                {
+                    MonsterId = 808, HeroId = MonsterDiceModel.HeroIdCrane_1045, Name = "铜盏仙鹤", CurrentLandId = -1,
+                    Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                    ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0,
+                    ActionWeight = 10, SpawnSequence = 1, IsNormalAggressive = false, InitiatesMovementCombat = false,
+                    DiceMode = MonsterDiceMode.ImmovableZero
+                }
+            };
+            var craneList = new List<LiveMonsterInfo> { craneOff };
+            MonsterActionOrder.SortAndAssign(craneList, m => m.State);
+            SetField(tracker, "_currentDifficulty", 0);
+            bool craneDiff0Inc = false;
+            tracker.PopulateLogicalThreatRoster(craneList, new List<LiveMonsterInfo>(), new HashSet<long>(), ref craneDiff0Inc);
+            Assert.False(craneDiff0Inc);
+            SetField(tracker, "_currentDifficulty", 4);
+            bool craneDiff4Inc = false;
+            tracker.PopulateLogicalThreatRoster(craneList, new List<LiveMonsterInfo>(), new HashSet<long>(), ref craneDiff4Inc);
+            Assert.True(craneDiff4Inc);
+
+            // 4) Round 5 version sync: [ModManifest], AssemblyInformationalVersion, SdkManifest.Serialize all report 1.3.4!
+            var modAsm = typeof(ModEntry).Assembly;
+            var modAttr = (CesiumLoader.SDK.Manifests.ModManifestAttribute)System.Attribute.GetCustomAttribute(modAsm, typeof(CesiumLoader.SDK.Manifests.ModManifestAttribute));
+            Assert.NotNull(modAttr);
+            Assert.Equal("1.3.4", modAttr.Version);
+            var infoVerAttr = (System.Reflection.AssemblyInformationalVersionAttribute)System.Attribute.GetCustomAttribute(modAsm, typeof(System.Reflection.AssemblyInformationalVersionAttribute));
+            Assert.NotNull(infoVerAttr);
+            Assert.Equal("1.3.4", infoVerAttr.InformationalVersion.Split('+')[0]);
+            string serialized = CesiumLoader.SDK.Manifests.SdkManifest.Serialize(modAttr, "MonsterPathPredictor");
+            Assert.Contains("\"version\":\"1.3.4\"", serialized, StringComparison.Ordinal);
+
+            // 5) R5 Recheck #2 regressions:
+            //    (a) R5-H3 Bear ExtraMinusMovePoint=6 (maxSteps=4) taunted to 1-HP P2 at 10, P1 at 0 (8/15 HP):
+            //        every tile within Bear skill range <=6 of 10 is >=5 from 0 -> NO reachable combat & NO Pirate KO!
+            //    (b) R5-H1 Far Swallow(12) + unplaced aggressive ready Crane (penalty 10) + P1 at 1 (Born=10) + Pirate(12):
+            //        Swallow haste origins (<=4 of 12) and Crane teleport origins (<=3 of 1) are disjoint -> NO reachable combat & NO KO!
+            //    (c) R5-M3 Conditional-only placed threat (0 baseline) + reachable unplaced Guard MUST NOT render "<0.01%"!
+            var line16 = new BoardGraph(BuildLineNodes(16));
+            var p1Bear = new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 0, BornLandId = 0, Hp = 8, MaxHp = 15, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true, CanBeAttacked = true };
+            var p2Bear = new TrackedPlayer { PlayerId = 2, Slot = 1, LandId = 10, BornLandId = 10, Hp = 1, MaxHp = 15, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true, CanBeAttacked = true };
+            var bearSlow6 = new MonsterState
+            {
+                MonsterId = 810, HeroId = MonsterDiceModel.HeroIdCollectorBear_1073, Name = "收集熊", CurrentLandId = -1,
+                Hp = 100, MaxHp = 100, HasHp = true, HasCompleteBuffInventory = true,
+                ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0,
+                ExtraMinusMovePoint = 6, IsTaunted = true, TauntTargetPlayerId = 2,
+                ActionWeight = 10, ActionOrderRank = 1, IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10
+            };
+            var pirBear = new MonsterState
+            {
+                MonsterId = 811, HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, Name = "海盗王嘎呜", CurrentLandId = 12,
+                Hp = 100, MaxHp = 100, HasHp = true, HasCompleteBuffInventory = true,
+                ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0,
+                ActionWeight = 20, ActionOrderRank = 2, IsNormalAggressive = false, InitiatesMovementCombat = false, DiceMode = MonsterDiceMode.ImmovableZero
+            };
+            var resBearSlow6 = LandingThreatPredictor.EvaluateCandidate(line16, new[] { bearSlow6, pirBear }, new[] { p1Bear, p2Bear }, 1, candidateLandId: 0, context: ctx);
+            Assert.False(resBearSlow6.HasReachableUnplacedCombatant);
+            Assert.False(resBearSlow6.DirectDamageLethalRisk);
+
+            var p1Born10 = new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 10, Hp = 8, MaxHp = 15, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true, CanBeAttacked = true };
+            var sw12 = new MonsterState
+            {
+                MonsterId = 812, HeroId = MonsterDiceModel.HeroIdSwallow_1043, Name = "迎宾燕", CurrentLandId = 12,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0, ExtraMinusMovePoint = 10,
+                ActionWeight = 10, ActionOrderRank = 1, IsNormalAggressive = false, InitiatesMovementCombat = false, DiceMode = MonsterDiceMode.StandardUniform1To10
+            };
+            var crReadyUnp = new MonsterState
+            {
+                MonsterId = 813, HeroId = MonsterDiceModel.HeroIdCrane_1045, Name = "铜盏仙鹤", CurrentLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0, ExtraMinusMovePoint = 10,
+                ActionWeight = 20, ActionOrderRank = 2, IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10
+            };
+            pirBear.ActionOrderRank = 3;
+            var resFarSwCr = LandingThreatPredictor.EvaluateCandidate(line16, new[] { sw12, crReadyUnp, pirBear }, new[] { p1Born10 }, 1, candidateLandId: 1, context: ctx);
+            Assert.False(resFarSwCr.HasReachableUnplacedCombatant);
+            Assert.False(resFarSwCr.DirectDamageLethalRisk);
+            Assert.Equal(4, resFarSwCr.TotalDirectDamageMin);
+            Assert.Equal(6, resFarSwCr.TotalDirectDamageMax);
+
+            // R5-M3 conditional-only badge check (no spurious "<0.01%"):
+            var p1Cond = new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 10, BornLandId = 10, Hp = 12, MaxHp = 15, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true, CanBeAttacked = true };
+            var p2Cond = new TrackedPlayer { PlayerId = 2, Slot = 1, LandId = 0, BornLandId = 5, Hp = 10, MaxHp = 15, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true, CanBeAttacked = true };
+            var cr0Cond = new MonsterState { MonsterId = 814, HeroId = MonsterDiceModel.HeroIdCrane_1045, Name = "铜盏仙鹤", CurrentLandId = 0, Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true, ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0, ActionWeight = 10, ActionOrderRank = 1, IsNormalAggressive = false, InitiatesMovementCombat = false, DiceMode = MonsterDiceMode.ImmovableZero };
+            var gUnpCond = new MonsterState { MonsterId = 815, HeroId = 1002, Name = "守卫1", CurrentLandId = -1, Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true, IsTaunted = true, TauntTargetPlayerId = 1, ActionWeight = 20, ActionOrderRank = 2, IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10 };
+            var g2Cond = new MonsterState { MonsterId = 816, HeroId = 1002, Name = "守卫2", CurrentLandId = 2, FrontNodeIds = new[] { 3 }, Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true, IsTaunted = true, TauntTargetPlayerId = 2, ActionWeight = 30, ActionOrderRank = 3, IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10 };
+            var resCondBadge = LandingThreatPredictor.EvaluateCandidate(line16, new[] { cr0Cond, gUnpCond, g2Cond }, new[] { p1Cond, p2Cond }, 1, candidateLandId: 10, context: ctx);
+            Assert.Empty(resCondBadge.Entries);
+            Assert.NotEmpty(resCondBadge.ConditionalThreats);
+            string condBadge = DashedOverlayRenderer.FormatCompactTileBadge(1, resCondBadge);
+            Assert.DoesNotContain("<0.01%", condBadge);
+            Assert.Contains("条件风险", condBadge);
+            Assert.Contains("未落位?", condBadge);
+            var condFb = DashedOverlayRenderer.BuildCompactBadgeFallbacks(1, resCondBadge);
+            Assert.DoesNotContain(condFb, s => s.Contains("已知0%"));
+            Assert.Equal("[1]?", condFb[condFb.Count - 1]);
+
+            static LandNodeSnapshot[] BuildLineNodes(int count)
+            {
+                var arr = new LandNodeSnapshot[count];
+                for (int i = 0; i < count; i++)
+                {
+                    var nb = new List<int>(2);
+                    if (i > 0) nb.Add(i - 1);
+                    if (i + 1 < count) nb.Add(i + 1);
+                    arr[i] = new LandNodeSnapshot(i, nb.ToArray());
+                }
+                return arr;
+            }
         }
     }
 }

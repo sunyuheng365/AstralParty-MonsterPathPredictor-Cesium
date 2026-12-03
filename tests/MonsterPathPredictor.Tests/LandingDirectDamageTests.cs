@@ -3030,5 +3030,346 @@ namespace MonsterPathPredictor.Tests
             var resM4SurvUnpG = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { pir0, gUnpLater }, new[] { p1M4Cap10 }, 1, candidateLandId: 1, context: ctx);
             Assert.True(resM4SurvUnpG.HasUnresolvedThreats);
         }
+
+        [Fact]
+        public void V13_R5_Batch5A_UnplacedReachabilityAndDirectKoInvariants()
+        {
+            var ringNodes = new LandNodeSnapshot[20];
+            for (int i = 0; i < 20; i++)
+                ringNodes[i] = new LandNodeSnapshot(i, new[] { (i + 1) % 20, (i + 19) % 20 });
+            var ring20 = new BoardGraph(ringNodes);
+            var ctx = new LandingEvaluationContext { Difficulty = 4 };
+
+            // R5-H1: Ready Swallow(2) + unplaced slowed Guard (StandardUniform1To10, ExtraMinusMovePoint=10) + Pirate(12)
+            // against 8-HP actor at 1: Guard can gain +2 within <=4 of Swallow and reach 1 in <=2 steps -> unresolved & Pirate KO!
+            var p1H1 = MakePlayer(1, slot: 0, landId: 1, hp: 8, maxHp: 15);
+            var swNear = MakeMonster(9601, MonsterDiceModel.HeroIdSwallow_1043, 2, weight: 20, cdRem: 0, cdKnown: true);
+            swNear.ActionOrderRank = 1; swNear.ExtraMinusMovePoint = 10; swNear.IsNormalAggressive = false; swNear.InitiatesMovementCombat = false;
+            var gUnpSlow = MakeMonster(9602, 1002, -1, weight: 10);
+            gUnpSlow.ActionOrderRank = 2; gUnpSlow.ExtraMinusMovePoint = 10;
+            var pir12 = MakeMonster(9603, 1004, 12, weight: 5, cdRem: 0, cdKnown: true);
+            pir12.ActionOrderRank = 3; pir12.IsNormalAggressive = false; pir12.InitiatesMovementCombat = false; pir12.DiceMode = MonsterDiceMode.ImmovableZero;
+
+            var resH1NoPir = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { swNear, gUnpSlow }, new[] { p1H1 }, 1, candidateLandId: 1, context: ctx);
+            Assert.False(resH1NoPir.IsSafe);
+            Assert.True(resH1NoPir.HasUnresolvedThreats);
+
+            var resH1WithPir = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { swNear, gUnpSlow, pir12 }, new[] { p1H1 }, 1, candidateLandId: 1, context: ctx);
+            Assert.True(resH1WithPir.HasUnresolvedThreats);
+            Assert.Equal(4, resH1WithPir.TotalDirectDamageMin);
+            Assert.Equal(4, resH1WithPir.TotalDirectDamageMax);
+            Assert.True(resH1WithPir.DirectDamageLethalRisk);
+
+            // R5-H1 negative controls: (a) Far Swallow at 10 (no tile within <=4 of 10 can reach 1 in <=2 steps) -> Safe / no KO;
+            // (b) ImmovableZero unplaced monster next to near Swallow(2) -> still Safe.
+            var swFar = MakeMonster(9604, MonsterDiceModel.HeroIdSwallow_1043, 10, weight: 20, cdRem: 0, cdKnown: true);
+            swFar.ActionOrderRank = 1; swFar.ExtraMinusMovePoint = 10; swFar.IsNormalAggressive = false; swFar.InitiatesMovementCombat = false;
+            var resH1FarNoPir = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { swFar, gUnpSlow }, new[] { p1H1 }, 1, candidateLandId: 1, context: ctx);
+            Assert.True(resH1FarNoPir.IsSafe);
+            Assert.False(resH1FarNoPir.HasUnresolvedThreats);
+            var resH1FarWithPir = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { swFar, gUnpSlow, pir12 }, new[] { p1H1 }, 1, candidateLandId: 1, context: ctx);
+            Assert.False(resH1FarWithPir.HasUnresolvedThreats);
+            Assert.False(resH1FarWithPir.DirectDamageLethalRisk);
+
+            var gImmov = MakeMonster(9605, 1002, -1, weight: 10);
+            gImmov.ActionOrderRank = 2; gImmov.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resH1Immov = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { swNear, gImmov }, new[] { p1H1 }, 1, candidateLandId: 1, context: ctx);
+            Assert.True(resH1Immov.IsSafe);
+
+            // R5-H2 + R5-M2: Unplaced crime-restricted 1068 taunted to zero-crime rival P2 (P1=4/15, P2=5/15, both CrimeNum=0) -> Pirate KO!
+            var p1H2 = MakePlayer(1, slot: 0, landId: 1, hp: 4, maxHp: 15); p1H2.CrimeNum = 0;
+            var p2H2 = MakePlayer(2, slot: 1, landId: 1, hp: 5, maxHp: 15); p2H2.CrimeNum = 0;
+            var crimeTauntUnp = MakeMonster(9606, 1068, -1, weight: 15);
+            crimeTauntUnp.ActionOrderRank = 1; crimeTauntUnp.RequiresCrimeTarget = true;
+            crimeTauntUnp.IsTaunted = true; crimeTauntUnp.TauntTargetPlayerId = 2;
+            var resH2 = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { crimeTauntUnp, pir12 }, new[] { p1H2, p2H2 }, 1, candidateLandId: 1, context: ctx);
+            Assert.Equal(0, resH2.TotalDirectDamageMin);
+            Assert.Equal(4, resH2.TotalDirectDamageMax);
+            Assert.True(resH2.DirectDamageLethalRisk);
+            Assert.Equal(LandingThreatSeverity.High, resH2.Severity);
+            Assert.True(resH2.HasUnresolvedThreats);
+
+            // R5-M2: Zero-crime untaunted unplaced 1068 against sole zero-crime actor -> Safe (0/20 fixed origins can attack).
+            var crimeUntauntUnp = MakeMonster(9607, 1068, -1, weight: 15);
+            crimeUntauntUnp.ActionOrderRank = 1; crimeUntauntUnp.RequiresCrimeTarget = true;
+            var resM2Crime = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { crimeUntauntUnp }, new[] { p1H2 }, 1, candidateLandId: 1, context: ctx);
+            Assert.True(resM2Crime.IsSafe);
+            Assert.False(resM2Crime.HasUnresolvedThreats);
+            Assert.Equal(LandingThreatSeverity.Safe, resM2Crime.Severity);
+
+            // R5-M2: Isolated in-degree-0 tile with ordinary unplaced Guard -> Safe.
+            var isoBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1 }),
+                new LandNodeSnapshot(1, new[] { 0 }),
+                new LandNodeSnapshot(2, new[] { 1 }) // no incoming edge into 2
+            });
+            var gUnpNorm = MakeMonster(9608, 1002, -1, weight: 10); gUnpNorm.ActionOrderRank = 1;
+            var resM2Iso = LandingThreatPredictor.EvaluateCandidate(isoBoard, new[] { gUnpNorm }, new[] { MakePlayer(1, 0, 2, 8, 10) }, 1, candidateLandId: 2, context: ctx);
+            Assert.True(resM2Iso.IsSafe);
+            Assert.False(resM2Iso.HasUnresolvedThreats);
+
+            // R5-H3: P1 at 0 (8 HP), P2 at 11 (1 HP) on line12, unplaced Guard taunted to P2 -> Pirate:
+            // 0/12 fixed origins hit P1 or cause KO -> unplaced must give 4-4, no KO, not unresolved!
+            var line12 = BuildLineBoard(12);
+            var p1H3 = MakePlayer(1, slot: 0, landId: 0, hp: 8, maxHp: 15);
+            var p2H3 = MakePlayer(2, slot: 1, landId: 11, hp: 1, maxHp: 15);
+            var gTauntP2Unp = MakeMonster(9609, 1002, -1, weight: 15);
+            gTauntP2Unp.ActionOrderRank = 1; gTauntP2Unp.IsTaunted = true; gTauntP2Unp.TauntTargetPlayerId = 2;
+            var pirLine = MakeMonster(9610, 1004, 11, weight: 5, cdRem: 0, cdKnown: true);
+            pirLine.ActionOrderRank = 2; pirLine.IsNormalAggressive = false; pirLine.InitiatesMovementCombat = false; pirLine.DiceMode = MonsterDiceMode.ImmovableZero;
+            for (int u = 0; u < 12; u++)
+            {
+                var gFix = MakeMonster(9609, 1002, u, weight: 15);
+                gFix.ActionOrderRank = 1; gFix.IsTaunted = true; gFix.TauntTargetPlayerId = 2;
+                var fx = LandingThreatPredictor.EvaluateCandidate(line12, new[] { gFix, pirLine }, new[] { p1H3, p2H3 }, 1, candidateLandId: 0, context: ctx);
+                Assert.False(fx.HasAnyPositiveSupport);
+                Assert.False(fx.DirectDamageLethalRisk);
+            }
+            var resH3 = LandingThreatPredictor.EvaluateCandidate(line12, new[] { gTauntP2Unp, pirLine }, new[] { p1H3, p2H3 }, 1, candidateLandId: 0, context: ctx);
+            Assert.Equal(4, resH3.TotalDirectDamageMin);
+            Assert.Equal(4, resH3.TotalDirectDamageMax);
+            Assert.False(resH3.DirectDamageLethalRisk);
+            Assert.False(resH3.HasUnresolvedThreats);
+
+            // R5-H3 positive control: incidental combat on 0-1-2 when Guard at 0 taunted to P2 at 2 crosses P1 at 1 -> KO preserved!
+            var line3 = BuildLineBoard(3);
+            var p1Inc = MakePlayer(1, slot: 0, landId: 1, hp: 8, maxHp: 15);
+            var p2Inc = MakePlayer(2, slot: 1, landId: 2, hp: 1, maxHp: 15);
+            var pir3 = MakeMonster(9611, 1004, 2, weight: 5, cdRem: 0, cdKnown: true);
+            pir3.ActionOrderRank = 2; pir3.IsNormalAggressive = false; pir3.InitiatesMovementCombat = false; pir3.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resH3Inc = LandingThreatPredictor.EvaluateCandidate(line3, new[] { gTauntP2Unp, pir3 }, new[] { p1Inc, p2Inc }, 1, candidateLandId: 1, context: ctx);
+            Assert.True(resH3Inc.HasUnresolvedThreats);
+            Assert.True(resH3Inc.DirectDamageLethalRisk);
+
+            // R5-H4: Unplaced Lonely 1048 (StandardUniform1To10, ExtraMinusMovePoint=10, known absent held haste) -> Pirate(12)
+            // against sole 8-HP actor at 1: 0/20 fixed origins can hit (<=4 -> 0 steps; >4 -> 2 steps < 5) -> 4-4, no KO!
+            var lonelyUnp = MakeMonster(9612, MonsterDiceModel.HeroIdLonelyBoss_1048, -1, weight: 15);
+            lonelyUnp.ActionOrderRank = 1; lonelyUnp.ExtraMinusMovePoint = 10;
+            lonelyUnp.HasLonelyHasteKnown = true; lonelyUnp.HasLonelyHasteBuff = false;
+            for (int u = 0; u < 20; u++)
+            {
+                var lFix = MakeMonster(9612, MonsterDiceModel.HeroIdLonelyBoss_1048, u, weight: 15);
+                lFix.ActionOrderRank = 1; lFix.ExtraMinusMovePoint = 10;
+                lFix.HasLonelyHasteKnown = true; lFix.HasLonelyHasteBuff = false;
+                var fx = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { lFix, pir12 }, new[] { p1H1 }, 1, candidateLandId: 1, context: ctx);
+                Assert.False(fx.HasAnyPositiveSupport);
+                Assert.False(fx.DirectDamageLethalRisk);
+            }
+            var resH4 = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { lonelyUnp, pir12 }, new[] { p1H1 }, 1, candidateLandId: 1, context: ctx);
+            Assert.Equal(4, resH4.TotalDirectDamageMin);
+            Assert.Equal(4, resH4.TotalDirectDamageMax);
+            Assert.False(resH4.DirectDamageLethalRisk);
+            Assert.False(resH4.HasUnresolvedThreats);
+
+            // R5-H4 positive control: ExtraMinusMovePoint=8 gives 2 steps even when within <=4 -> reachable & KO risk!
+            var lonelyReach = MakeMonster(9613, MonsterDiceModel.HeroIdLonelyBoss_1048, -1, weight: 15);
+            lonelyReach.ActionOrderRank = 1; lonelyReach.ExtraMinusMovePoint = 8;
+            lonelyReach.HasLonelyHasteKnown = true; lonelyReach.HasLonelyHasteBuff = false;
+            var resH4Pos = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { lonelyReach, pir12 }, new[] { p1H1 }, 1, candidateLandId: 1, context: ctx);
+            Assert.True(resH4Pos.HasUnresolvedThreats);
+            Assert.True(resH4Pos.DirectDamageLethalRisk);
+
+            // R5-M1: Whetstone actor cap 5 at 1, Guard(2) -> skill-only Pirate(12) -> skill-only Bear(2):
+            // Both Unknown HP AND Known 5/5 MUST report 3-5 AND DirectDamageLethalCertain = true!
+            var p1M1Unk = MakePlayer(1, slot: 0, landId: 1, hp: 0, maxHp: 5); p1M1Unk.HasHp = false; p1M1Unk.HasWhetstoneBuff = true;
+            var p1M1Known = MakePlayer(1, slot: 0, landId: 1, hp: 5, maxHp: 5); p1M1Known.HasWhetstoneBuff = true;
+            var gM1 = MakeMonster(9614, 1002, 2, weight: 20); gM1.ActionOrderRank = 1;
+            var pirM1 = MakeMonster(9615, 1004, 12, weight: 10, cdRem: 0, cdKnown: true);
+            pirM1.ActionOrderRank = 2; pirM1.IsNormalAggressive = false; pirM1.InitiatesMovementCombat = false; pirM1.DiceMode = MonsterDiceMode.ImmovableZero;
+            var bearM1 = MakeMonster(9616, MonsterDiceModel.HeroIdCollectorBear_1073, 2, weight: 5, cdRem: 0, cdKnown: true);
+            bearM1.ActionOrderRank = 3; bearM1.IsNormalAggressive = false; bearM1.InitiatesMovementCombat = false; bearM1.DiceMode = MonsterDiceMode.ImmovableZero;
+
+            var resM1Unk = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { gM1, pirM1, bearM1 }, new[] { p1M1Unk }, 1, candidateLandId: 1, context: ctx);
+            var resM1Known = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { gM1, pirM1, bearM1 }, new[] { p1M1Known }, 1, candidateLandId: 1, context: ctx);
+            Assert.Equal(3, resM1Unk.TotalDirectDamageMin);
+            Assert.Equal(5, resM1Unk.TotalDirectDamageMax);
+            Assert.True(resM1Unk.DirectDamageLethalCertain);
+            Assert.Equal(3, resM1Known.TotalDirectDamageMin);
+            Assert.Equal(5, resM1Known.TotalDirectDamageMax);
+            Assert.True(resM1Known.DirectDamageLethalRisk);
+            Assert.True(resM1Known.DirectDamageLethalCertain);
+        }
+
+        [Fact]
+        public void V13_R5_Batch5C_DenseOverflowImpossibilityProofs()
+        {
+            // Checked-in 257-node dense cyclic overflow fixture (max finite directed distance = 3 <= 5, sink = 256, in-degree(0) = 0).
+            var astra257Nodes = new LandNodeSnapshot[257];
+            var out0 = new int[256];
+            for (int i = 0; i < 256; i++) out0[i] = i + 1;
+            astra257Nodes[0] = new LandNodeSnapshot(0, out0);
+            var out1 = new int[254];
+            for (int i = 0; i < 254; i++) out1[i] = i + 2;
+            astra257Nodes[1] = new LandNodeSnapshot(1, out1);
+            for (int i = 2; i <= 255; i++)
+            {
+                var nbs = new List<int>(50) { 1 };
+                for (int step = 1; step <= 48; step++)
+                    nbs.Add(2 + ((i - 2 + step) % 254));
+                if (i >= 192) nbs.Add(256);
+                astra257Nodes[i] = new LandNodeSnapshot(i, nbs.ToArray());
+            }
+            astra257Nodes[256] = new LandNodeSnapshot(256, Array.Empty<int>());
+            var g257 = new BoardGraph(astra257Nodes);
+            var ctx = new LandingEvaluationContext { Difficulty = 2 };
+
+            MonsterState MakeSkillOnly(long id, int heroId, int landId, int rank)
+            {
+                var m = MakeMonster(id, heroId, landId, weight: rank * 10, cdRem: 0, cdKnown: true);
+                m.ActionOrderRank = rank;
+                m.IsNormalAggressive = false;
+                m.InitiatesMovementCombat = false;
+                m.DiceMode = MonsterDiceMode.ImmovableZero;
+                return m;
+            }
+
+            // 1) R5-L2 / R4-L2: Shielded 2-HP actor at 0, unknown Born, ready Crane(0) -> ready unplaced Jelly(-1):
+            //    Max finite directed distance on g257 is 3 <= 5 => Jelly is impossible => 0-0, no Jelly entry, no KO!
+            var pShield2 = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10);
+            pShield2.BornLandId = -1;
+            pShield2.HasSkillDamageInvuln = true;
+            var crane0 = MakeSkillOnly(9701, MonsterDiceModel.HeroIdCrane_1045, 0, rank: 1);
+            var jellyUnp = MakeSkillOnly(9702, MonsterDiceModel.HeroIdJellyMage_1022, -1, rank: 2);
+            var resJellyImp = LandingThreatPredictor.EvaluateCandidate(g257, new[] { crane0, jellyUnp }, new[] { pShield2 }, 1, candidateLandId: 0, context: ctx);
+            Assert.Equal(0, resJellyImp.TotalDirectDamageMin);
+            Assert.Equal(0, resJellyImp.TotalDirectDamageMax);
+            Assert.False(resJellyImp.DirectDamageLethalRisk);
+            Assert.DoesNotContain(resJellyImp.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+
+            // 2) Pre-Crane action order: ready casters placed at sink 256 BEFORE Crane(0) while actor is at 0
+            //    must NEVER be invented by overflow widening; pre-Crane shielded Pirate must stay 0 (NOT inflated to 4)!
+            var craneRank2 = MakeSkillOnly(9703, MonsterDiceModel.HeroIdCrane_1045, 0, rank: 2);
+            var jellyRank3 = MakeSkillOnly(9704, MonsterDiceModel.HeroIdJellyMage_1022, -1, rank: 3);
+            int[] preSinkHeroes =
+            {
+                MonsterDiceModel.HeroIdLoudmouth_1031,
+                MonsterDiceModel.HeroIdCollectorBear_1073,
+                MonsterDiceModel.HeroIdFirecracker_1016,
+                MonsterDiceModel.HeroIdGawuKid_1071,
+                MonsterDiceModel.HeroIdPinata_1040,
+                MonsterDiceModel.HeroIdHalberd_1010,
+                MonsterDiceModel.HeroIdToyDino_1072
+            };
+            for (int hi = 0; hi < preSinkHeroes.Length; hi++)
+            {
+                int hid = preSinkHeroes[hi];
+                var preM = MakeSkillOnly(9710 + hi, hid, 256, rank: 1);
+                if (hid == MonsterDiceModel.HeroIdFirecracker_1016) { preM.HasLiveAttack = true; preM.LiveAttack = 7; }
+                if (hid == MonsterDiceModel.HeroIdGawuKid_1071) { preM.Has1071HighDiffPassive = true; }
+                var resPre = LandingThreatPredictor.EvaluateCandidate(g257, new[] { preM, craneRank2, jellyRank3 }, new[] { pShield2 }, 1, candidateLandId: 0, context: ctx);
+                Assert.DoesNotContain(resPre.DirectDamageEntries, e => e.HeroId == hid);
+                Assert.Equal(0, resPre.TotalDirectDamageMax);
+                Assert.False(resPre.DirectDamageLethalRisk);
+            }
+
+            var prePirate = MakeSkillOnly(9720, MonsterDiceModel.HeroIdPirateBoss_1004, 256, rank: 1);
+            var pShield10 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pShield10.BornLandId = -1;
+            pShield10.HasSkillDamageInvuln = true;
+            var resPrePir = LandingThreatPredictor.EvaluateCandidate(g257, new[] { prePirate, craneRank2, jellyRank3 }, new[] { pShield10 }, 1, candidateLandId: 0, context: ctx);
+            Assert.Contains(resPrePir.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdPirateBoss_1004 && e.MaxDamage == 0);
+            Assert.Equal(2, resPrePir.TotalDirectDamageMax); // Pirate absorbed by shield (0), Crane deals 2!
+
+            // 3) Earlier-slot higher-HP rival on actor's tile 0: pre-Crane unplaced Firecracker/Bear/Gawu/Pinata/Pirate -> 0 actor entries,
+            //    AND post-Crane global Pirate with guaranteed unbeatable earlier-slot higher-HP rival -> 0 Pirate entries!
+            var rivalP1 = MakePlayer(10, slot: 0, landId: 0, hp: 20, maxHp: 20); rivalP1.BornLandId = 0;
+            var actorP2 = MakePlayer(20, slot: 1, landId: 0, hp: 2, maxHp: 10); actorP2.BornLandId = -1; actorP2.HasSkillDamageInvuln = true;
+            int[] unpRivalHeroes =
+            {
+                MonsterDiceModel.HeroIdFirecracker_1016,
+                MonsterDiceModel.HeroIdCollectorBear_1073,
+                MonsterDiceModel.HeroIdGawuKid_1071,
+                MonsterDiceModel.HeroIdPinata_1040,
+                MonsterDiceModel.HeroIdPirateBoss_1004
+            };
+            for (int hi = 0; hi < unpRivalHeroes.Length; hi++)
+            {
+                int hid = unpRivalHeroes[hi];
+                var unpM = MakeSkillOnly(9730 + hi, hid, -1, rank: 1);
+                if (hid == MonsterDiceModel.HeroIdFirecracker_1016) { unpM.HasLiveAttack = true; unpM.LiveAttack = 7; }
+                var resRival = LandingThreatPredictor.EvaluateCandidate(g257, new[] { unpM, craneRank2, jellyRank3 }, new[] { rivalP1, actorP2 }, 20, candidateLandId: 0, context: ctx);
+                Assert.DoesNotContain(resRival.DirectDamageEntries, e => e.HeroId == hid);
+            }
+
+            var postPirateUnp = MakeSkillOnly(9740, MonsterDiceModel.HeroIdPirateBoss_1004, -1, rank: 2);
+            var resPostPirRival = LandingThreatPredictor.EvaluateCandidate(g257, new[] { crane0, postPirateUnp, jellyRank3 }, new[] { rivalP1, actorP2 }, 20, candidateLandId: 0, context: ctx);
+            Assert.DoesNotContain(resPostPirRival.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdPirateBoss_1004);
+        }
+
+        [Fact]
+        public void V13_R5_RecheckBlockers_BearTaunterKo_CraneWorstCaseActorReloc_FarSwallowRecipients()
+        {
+            var line15 = BuildLineBoard(15);
+            var ctx = new LandingEvaluationContext { Difficulty = 4 };
+
+            // Recheck Blocker #1: Unplaced ready movement-capable Bear (1073) taunted to 1-HP P2 at 10,
+            // P1 at 0 (8/15 HP), then skill-only Pirate at 12: Bear's own pre-walk skill can KO P2,
+            // clearing the taunt so Bear walks into P1 -> MUST preserve DirectDamageLethalRisk & HasReachableUnplacedCombatant!
+            var p1B1 = MakePlayer(1, slot: 0, landId: 0, hp: 8, maxHp: 15);
+            var p2B1 = MakePlayer(2, slot: 1, landId: 10, hp: 1, maxHp: 15);
+            var bearUnp = MakeMonster(9801, MonsterDiceModel.HeroIdCollectorBear_1073, -1, weight: 10, cdRem: 0, cdKnown: true);
+            bearUnp.ActionOrderRank = 1; bearUnp.IsTaunted = true; bearUnp.TauntTargetPlayerId = 2;
+            var pir12 = MakeMonster(9802, MonsterDiceModel.HeroIdPirateBoss_1004, 12, weight: 20, cdRem: 0, cdKnown: true);
+            pir12.ActionOrderRank = 2; pir12.IsNormalAggressive = false; pir12.InitiatesMovementCombat = false; pir12.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resB1 = LandingThreatPredictor.EvaluateCandidate(line15, new[] { bearUnp, pir12 }, new[] { p1B1, p2B1 }, 1, candidateLandId: 0, context: ctx);
+            Assert.True(resB1.HasReachableUnplacedCombatant);
+            Assert.True(resB1.DirectDamageLethalRisk);
+
+            // Recheck Blocker #2: Crane(10) teleports P1 (10 -> Born 1), P2 at 0 (Born 0), unplaced Guard taunted to P1,
+            // then Guard at 2 facing 3 taunted to P2: Worst-case DP MUST relocate P1 to Born 1 so unplaced Guard
+            // can cross/KO P2 -> MinAnyAttackProbability MUST drop to 0 (NOT false 100% certainty)!
+            var p1B2 = MakePlayer(1, slot: 0, landId: 10, hp: 12, maxHp: 15); p1B2.BornLandId = 1;
+            var p2B2 = MakePlayer(2, slot: 1, landId: 0, hp: 10, maxHp: 15); p2B2.BornLandId = 0;
+            var craneB2 = MakeMonster(9803, MonsterDiceModel.HeroIdCrane_1045, 10, weight: 10, cdRem: 0, cdKnown: true);
+            craneB2.ActionOrderRank = 1; craneB2.IsNormalAggressive = false; craneB2.InitiatesMovementCombat = false; craneB2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var gUnpTauntP1 = MakeMonster(9804, 1002, -1, weight: 20);
+            gUnpTauntP1.ActionOrderRank = 2; gUnpTauntP1.IsTaunted = true; gUnpTauntP1.TauntTargetPlayerId = 1;
+            var g2TauntP2 = MakeMonster(9805, 1002, 2, weight: 30);
+            g2TauntP2.ActionOrderRank = 3; g2TauntP2.FrontNodeIds = new[] { 3 }; g2TauntP2.IsTaunted = true; g2TauntP2.TauntTargetPlayerId = 2;
+            var resB2 = LandingThreatPredictor.EvaluateCandidate(line15, new[] { craneB2, gUnpTauntP1, g2TauntP2 }, new[] { p1B2, p2B2 }, 1, candidateLandId: 10, context: ctx);
+            Assert.True(resB2.WillBeTeleportedByCrane);
+            Assert.False(resB2.IsAnyAttackExactCertain);
+            Assert.Equal(0.0, resB2.MinAnyAttackProbability, 6);
+
+            // Recheck Blocker #3: Far ready Swallow(12) + unplaced aggressive slowed Swallow(1043) or Crane(1045) at CD=3
+            // (penalty 10) + Pirate(12) against sole 8-HP P1 at 1: MUST NOT invent reachable combat or Pirate KO,
+            // while near Swallow(2) MUST preserve reachable combat & Pirate KO!
+            var p1B3 = MakePlayer(1, slot: 0, landId: 1, hp: 8, maxHp: 15);
+            var swFar = MakeMonster(9806, MonsterDiceModel.HeroIdSwallow_1043, 12, weight: 10, cdRem: 0, cdKnown: true);
+            swFar.ActionOrderRank = 1; swFar.ExtraMinusMovePoint = 10; swFar.IsNormalAggressive = false; swFar.InitiatesMovementCombat = false;
+            var swNear = MakeMonster(9807, MonsterDiceModel.HeroIdSwallow_1043, 2, weight: 10, cdRem: 0, cdKnown: true);
+            swNear.ActionOrderRank = 1; swNear.ExtraMinusMovePoint = 10; swNear.IsNormalAggressive = false; swNear.InitiatesMovementCombat = false;
+            int[] recipientHeroes = { MonsterDiceModel.HeroIdSwallow_1043, MonsterDiceModel.HeroIdCrane_1045 };
+            for (int ri = 0; ri < recipientHeroes.Length; ri++)
+            {
+                var recip = MakeMonster(9810 + ri, recipientHeroes[ri], -1, weight: 20, cdRem: 3, cdKnown: true);
+                recip.ActionOrderRank = 2; recip.ExtraMinusMovePoint = 10;
+                recip.IsNormalAggressive = true; recip.InitiatesMovementCombat = true; recip.DiceMode = MonsterDiceMode.StandardUniform1To10;
+                var pirB3 = MakeMonster(9820 + ri, MonsterDiceModel.HeroIdPirateBoss_1004, 12, weight: 30, cdRem: 0, cdKnown: true);
+                pirB3.ActionOrderRank = 3; pirB3.IsNormalAggressive = false; pirB3.InitiatesMovementCombat = false; pirB3.DiceMode = MonsterDiceMode.ImmovableZero;
+
+                var resFar = LandingThreatPredictor.EvaluateCandidate(line15, new[] { swFar, recip, pirB3 }, new[] { p1B3 }, 1, candidateLandId: 1, context: ctx);
+                Assert.False(resFar.HasReachableUnplacedCombatant);
+                Assert.False(resFar.DirectDamageLethalRisk);
+                Assert.Equal(4, resFar.TotalDirectDamageMin);
+                Assert.Equal(4, resFar.TotalDirectDamageMax);
+
+                var resNear = LandingThreatPredictor.EvaluateCandidate(line15, new[] { swNear, recip, pirB3 }, new[] { p1B3 }, 1, candidateLandId: 1, context: ctx);
+                Assert.True(resNear.HasReachableUnplacedCombatant);
+                Assert.True(resNear.DirectDamageLethalRisk);
+            }
+
+            // Bonus (>256-node sparse line H3): 257-node bidirectional line, P1 at 0 (8 HP), P2 at 11 (1 HP),
+            // unplaced Guard taunted to P2 -> Pirate at 12: 0/257 origins hit P1 -> 4-4, no KO, not unresolved!
+            var line257 = BuildLineBoard(257);
+            var g257Taunt = MakeMonster(9830, 1002, -1, weight: 10);
+            g257Taunt.ActionOrderRank = 1; g257Taunt.IsTaunted = true; g257Taunt.TauntTargetPlayerId = 2;
+            var resLine257 = LandingThreatPredictor.EvaluateCandidate(line257, new[] { g257Taunt, pir12 }, new[] { p1B1, MakePlayer(2, 1, 11, 1, 15) }, 1, candidateLandId: 0, context: ctx);
+            Assert.Equal(4, resLine257.TotalDirectDamageMin);
+            Assert.Equal(4, resLine257.TotalDirectDamageMax);
+            Assert.False(resLine257.DirectDamageLethalRisk);
+            Assert.False(resLine257.HasUnresolvedThreats);
+        }
     }
 }

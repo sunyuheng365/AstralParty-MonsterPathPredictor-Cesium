@@ -2622,10 +2622,15 @@ namespace MonsterPathPredictor.Runtime
                                 lm.State.HeroId, lm.State.IsNormalAggressive, lm.State.IsThief, lm.State.DiceMode);
                         if (keepOffBoardSkillCaster)
                         {
-                            // R4-H2 + v1.3: Preserve off-board active-skill / direct-damage casters in the logical threat roster
-                            // with their hero, cooldown, and action order while keeping threatRosterIncomplete=true!
+                            // R4-H2 + R5-M5: Always preserve living off-board casters in the logical threat roster
+                            // with their hero, cooldown, and action order, and ONLY raise global threatRosterIncomplete
+                            // when the off-board caster can actually cast this turn or has unresolved combat state!
                             _latestLogicalThreatMonsters.Add(lm.State);
-                            threatRosterIncomplete = true;
+                            if (CanOffBoardCasterTriggerSkillThisTurn(lm.State, _currentDifficulty) ||
+                                lm.State.HasUnresolvedCombatState)
+                            {
+                                threatRosterIncomplete = true;
+                            }
                         }
                         else if (keepOffBoardCombatant)
                         {
@@ -2635,7 +2640,7 @@ namespace MonsterPathPredictor.Runtime
                             // and flags unresolved threats ONLY at their action rank while the actor can still survive!
                             _latestLogicalThreatMonsters.Add(lm.State);
                         }
-                        else if (ShouldFlagOffBoardMonsterIncomplete(lm.State))
+                        else if (ShouldFlagOffBoardMonsterIncompleteForDifficulty(lm.State, _currentDifficulty))
                         {
                             // D4-H8 / D5-H9: Preserve off-board living attackers with unresolved combat fields (e.g. unplaced 1032)
                             // or currently acting off-board attackers!
@@ -2650,10 +2655,27 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        private static bool CanOffBoardCasterTriggerSkillThisTurn(MonsterState st, int difficulty)
+        {
+            if (st == null || st.IsDormantSleeping) return false;
+            if (st.HeroId == MonsterDiceModel.HeroIdSwallow_1043)
+                return LandingThreatSkillSimulator.ResolveSwallowCastCertainty(st, difficulty) != SkillCastCertainty.WillNotCast;
+            if (st.HeroId == MonsterDiceModel.HeroIdCrane_1045)
+                return LandingThreatSkillSimulator.ResolveCraneCastCertainty(st, difficulty) != SkillCastCertainty.WillNotCast;
+            if (MonsterDiceModel.HasModeledDirectDamageAbility(st.HeroId))
+                return LandingDirectDamageSimulator.ResolveDirectDamageCastCertainty(st, difficulty) != SkillCastCertainty.WillNotCast;
+            return MonsterDiceModel.HasUpcomingModeledActiveSkill(st.HeroId);
+        }
+
         private static bool ShouldFlagOffBoardMonsterIncomplete(MonsterState st)
         {
+            return ShouldFlagOffBoardMonsterIncompleteForDifficulty(st, -1);
+        }
+
+        private static bool ShouldFlagOffBoardMonsterIncompleteForDifficulty(MonsterState st, int difficulty)
+        {
             if (st == null || (st.HasHp && st.Hp <= 0) || st.HasActedThisRound) return false;
-            if (MonsterDiceModel.HasModeledDirectDamageAbility(st.HeroId) && !st.IsDormantSleeping) return true;
+            if (CanOffBoardCasterTriggerSkillThisTurn(st, difficulty)) return true;
             return (st.InitiatesMovementCombat || st.HasUnresolvedCombatState) &&
                    st.IsNormalAggressive &&
                    !st.IsThief &&

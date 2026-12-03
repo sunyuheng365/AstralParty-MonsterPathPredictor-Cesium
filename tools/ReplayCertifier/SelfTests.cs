@@ -7445,7 +7445,55 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
             }
 
-            Console.WriteLine("ReplayCertifier self-tests PASSED (155/155).");
+            // Test 156 (R5-M4): Floating roadblock bypass MUST track BOTH UID AND obstacle kind across 1013 and 1113!
+            // Replacing {101: Roadblock 210001} with {101: Gourd 1301204} (same UID 101, different kind!) must yield 0 roadblockFloatingBypass,
+            // while keeping {101: Roadblock 210001} (or adding a second obstacle while preserving 101's Roadblock kind) yields 1!
+            {
+                var dec156 = new StubDecoder();
+                var cat156 = BuildTestCatalog(82016,
+                    "{\"id\":0,\"land_type\":1,\"neighbors\":[1]}," +
+                    "{\"id\":1,\"land_type\":0,\"neighbors\":[0,2]}," +
+                    "{\"id\":2,\"land_type\":0,\"neighbors\":[1]}");
+                var floatBuff = new Dictionary<int, object> { [1] = new StubBuffInfo { UniqueId = 3051, BuffId = MonsterDiceModel.BuffIdFloatingPass_305 } };
+                var pFloat0 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 0, BeBornNodeId = 0, Hp = 10, Buffs = floatBuff } };
+                var pFloat1 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 1, BeBornNodeId = 0, Hp = 10, Buffs = floatBuff } };
+                var rb101 = new Dictionary<int, StubBuffArray> { [1] = new StubBuffArray { Buffs = new Dictionary<long, StubBuffInfo> { [101] = new StubBuffInfo { UniqueId = 101, BuffId = MonsterDiceModel.BuffIdRoadblock_210001 } } } };
+                var gourd101 = new Dictionary<int, StubBuffArray> { [1] = new StubBuffArray { Buffs = new Dictionary<long, StubBuffInfo> { [101] = new StubBuffInfo { UniqueId = 101, BuffId = MonsterDiceModel.BuffIdGourdDrink_1301204 } } } };
+                var rb101PlusGourd202 = new Dictionary<int, StubBuffArray>
+                {
+                    [1] = new StubBuffArray
+                    {
+                        Buffs = new Dictionary<long, StubBuffInfo>
+                        {
+                            [101] = new StubBuffInfo { UniqueId = 101, BuffId = MonsterDiceModel.BuffIdRoadblock_210001 },
+                            [202] = new StubBuffInfo { UniqueId = 202, BuffId = MonsterDiceModel.BuffIdGourdDrink_1301204 }
+                        }
+                    }
+                };
+                int runF156 = dec156.Register(new StubRunning { Room = new StubRoom { Id = 15601, StartTime = 1700015601, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, LandBuffs = rb101, Players = new List<StubUnit> { pFloat0 } } });
+                int act156 = dec156.Register(new StubActionStart { PlayerId = 1 });
+                int roll156 = dec156.Register(new StubThrowDice { PlayerId = 1, MovePoint = 4 });
+                int mv01_156 = dec156.Register(new StubMove { PlayerId = 1, NodeIds = new[] { 0, 1 }, End = false });
+                int mv12_156 = dec156.Register(new StubMove { PlayerId = 1, NodeIds = new[] { 1, 2 }, End = true });
+                int lbGourd101 = dec156.Register(new StubLandBuffsS2C { Buffs = new List<StubLandBuffsWrap> { new StubLandBuffsWrap { NodeId = 1, BuffArr = gourd101[1] } } });
+                int snapGourd101 = dec156.Register(new StubSnap { PlayerId = 1, Room = new StubRoom { Id = 15601, StartTime = 1700015601, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, LandBuffs = gourd101, Players = new List<StubUnit> { pFloat1 } } });
+                int lbKeep101 = dec156.Register(new StubLandBuffsS2C { Buffs = new List<StubLandBuffsWrap> { new StubLandBuffsWrap { NodeId = 1, BuffArr = rb101PlusGourd202[1] } } });
+                int fin156 = dec156.Register(new StubFinish());
+
+                var rF1013 = ReplayEvaluator.EvaluateBytes("v13-r5-m4-1013", ConcatFrames(MakeFrame(1003, runF156), MakeFrame(1026, act156), MakeFrame(5022, roll156), MakeFrame(5028, mv01_156), MakeFrame(1013, lbGourd101), MakeFrame(5028, mv12_156), MakeFrame(1016, fin156)), dec156, cat156).MechanicAudit.Mechanics["specialStopsHero"];
+                var rF1113 = ReplayEvaluator.EvaluateBytes("v13-r5-m4-1113", ConcatFrames(MakeFrame(1003, runF156), MakeFrame(1026, act156), MakeFrame(5022, roll156), MakeFrame(5028, mv01_156), MakeFrame(1113, snapGourd101), MakeFrame(5028, mv12_156), MakeFrame(1016, fin156)), dec156, cat156).MechanicAudit.Mechanics["specialStopsHero"];
+                var rFKeep = ReplayEvaluator.EvaluateBytes("v13-r5-m4-keep", ConcatFrames(MakeFrame(1003, runF156), MakeFrame(1026, act156), MakeFrame(5022, roll156), MakeFrame(5028, mv01_156), MakeFrame(1013, lbKeep101), MakeFrame(5028, mv12_156), MakeFrame(1016, fin156)), dec156, cat156).MechanicAudit.Mechanics["specialStopsHero"];
+                rF1013.SubMatches.TryGetValue("roadblockFloatingBypass", out long bp1013);
+                rF1113.SubMatches.TryGetValue("roadblockFloatingBypass", out long bp1113);
+                rFKeep.SubMatches.TryGetValue("roadblockFloatingBypass", out long bpKeep);
+                if (bp1013 != 0 || rF1013.Mismatches != 0 || bp1113 != 0 || rF1113.Mismatches != 0 || bpKeep != 1 || rFKeep.Mismatches != 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 156): R5-M4 floating UID+kind audit failed (1013={bp1013}, 1113={bp1113}, keep={bpKeep}).");
+                    return 1;
+                }
+            }
+
+            Console.WriteLine("ReplayCertifier self-tests PASSED (156/156).");
             return 0;
         }
     }

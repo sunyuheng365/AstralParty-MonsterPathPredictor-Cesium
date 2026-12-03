@@ -1527,9 +1527,12 @@ namespace MonsterPathPredictor.Runtime
 
             if (summary.IsSafe)
                 return prefix + "安全" + star;
-            if (summary.HasAnyPositiveSupport)
+            bool hasBaselineAttackSupport = summary.HasAnyPositiveSupport &&
+                (summary.Entries.Count > 0 || summary.AnyAttackProbability > 0.0);
+            if (hasBaselineAttackSupport)
             {
                 string hazardSuffix = !string.IsNullOrEmpty(hazardParts) ? (" " + hazardParts) : string.Empty;
+                bool showUnplacedPlus = summary.HasReachableUnplacedCombatant && !summary.IsAnyAttackExactCertain;
                 // D4-H7 / D4-H8: Surface the lower bound range whenever earlier combat reduction,
                 // earlier stacked defender counter-kill, or unresolved monster state lowers the minimum!
                 bool hasLowerBoundUncertainty =
@@ -1544,15 +1547,22 @@ namespace MonsterPathPredictor.Runtime
                         summary.MinAnyAttackProbability, summary.MinAnyAttackHasPositiveSupport, isExactCertain: false);
                     string maxStr = LandingThreatPredictor.FormatProbabilityPercent2(
                         summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.BaselineAnyAttackIsExactCertain);
+                    if (showUnplacedPlus)
+                        return prefix + "已知" + minStr + "~" + maxStr + "+?" + hazardSuffix;
                     return prefix + minStr + "~" + maxStr + "*" + hazardSuffix;
                 }
-                return prefix + LandingThreatPredictor.FormatProbabilityPercent2(
-                    summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.IsAnyAttackExactCertain) + star + hazardSuffix;
+                string pctStr = LandingThreatPredictor.FormatProbabilityPercent2(
+                    summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.IsAnyAttackExactCertain);
+                if (showUnplacedPlus)
+                    return prefix + "已知" + pctStr + "+?" + hazardSuffix;
+                return prefix + pctStr + star + hazardSuffix;
             }
             if (!string.IsNullOrEmpty(hazardParts))
-                return prefix + hazardParts + star;
+                return prefix + hazardParts + (summary.HasReachableUnplacedCombatant ? " 未落位?" : star);
             if (summary.HasConditionalTeammateKoRisk)
-                return prefix + "*条件风险";
+                return prefix + (summary.HasReachableUnplacedCombatant ? "*条件风险 未落位?" : "*条件风险");
+            if (summary.HasReachableUnplacedCombatant)
+                return prefix + "待确认(未落位)";
             return prefix + "待确认";
         }
 
@@ -1691,14 +1701,26 @@ namespace MonsterPathPredictor.Runtime
                 {
                     list.Add("[" + tag + "]" + spacedSeat + " 危!");
                 }
+                else if (summary.HasReachableUnplacedCombatant)
+                {
+                    if (summary.HasAnyPositiveSupport &&
+                        (summary.Entries.Count > 0 || summary.AnyAttackProbability > 0.0) &&
+                        !summary.IsAnyAttackExactCertain)
+                    {
+                        int knownRounded = (int)Math.Round(summary.AnyAttackProbability * 100.0, MidpointRounding.AwayFromZero);
+                        list.Add("[" + tag + "]" + spacedSeat + " 已知" + knownRounded.ToString(System.Globalization.CultureInfo.InvariantCulture) + "%+?");
+                    }
+                    list.Add("[" + tag + "]" + spacedSeat + " 未落位?");
+                }
             }
+            string squeezeUncSuffix = (summary != null && summary.HasReachableUnplacedCombatant) ? "?" : string.Empty;
             if (isTeammate)
             {
-                list.Add("[" + tag + "]" + compactSeat);
+                list.Add("[" + tag + "]" + compactSeat + squeezeUncSuffix);
             }
             else
             {
-                list.Add("[" + tag + "]");
+                list.Add("[" + tag + "]" + squeezeUncSuffix);
             }
             return list;
         }

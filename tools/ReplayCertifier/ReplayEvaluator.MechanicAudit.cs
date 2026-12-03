@@ -119,7 +119,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             private bool _turnNonAttackMonsterEncounteredPlayer;
             private bool _turnNonAttackMonsterInitiatedBattle;
             private readonly Dictionary<long, (int Tile, int Incarnation, TileStopFlags ForcedFlags, bool HasKnownRemaining, int RemainingAfter, Dictionary<long, TileStopFlags> SurvivingUidFlags, bool HadUids)> _pendingRoadblockStopTileByPlayer = new();
-            private readonly Dictionary<long, (int Tile, int Incarnation, HashSet<long> SurvivingUids, bool HadUids)> _pendingFloatingRoadblockByPlayer = new();
+            private readonly Dictionary<long, (int Tile, int Incarnation, TileStopFlags ForcedFlags, Dictionary<long, TileStopFlags> SurvivingUidFlags, bool HadUids)> _pendingFloatingRoadblockByPlayer = new();
             private readonly Dictionary<long, (int Tile, int Incarnation, bool HasKnownRemaining, int RemainingAfter)> _openOptionalStopOpportunityByPlayer = new();
 
             public int Difficulty => _difficulty;
@@ -478,19 +478,26 @@ namespace MonsterPathPredictor.ReplayCertifier
                     List<long> droppedFloat = null;
                     foreach (var kv in _pendingFloatingRoadblockByPlayer)
                     {
-                        bool sameBlock = _roadblockNodes.ContainsKey(kv.Value.Tile);
-                        if (sameBlock && kv.Value.HadUids)
+                        bool sameBlock = _roadblockNodes.TryGetValue(kv.Value.Tile, out var curFloatFlags);
+                        if (sameBlock)
                         {
-                            if (kv.Value.SurvivingUids == null ||
-                                !_roadblockUidsByTile.TryGetValue(kv.Value.Tile, out var curUids) ||
-                                curUids == null || curUids.Count == 0)
+                            if (kv.Value.HadUids)
                             {
-                                sameBlock = false;
+                                if (kv.Value.SurvivingUidFlags == null ||
+                                    !_roadblockUidFlagsByTile.TryGetValue(kv.Value.Tile, out var curUidFlags) ||
+                                    curUidFlags == null || curUidFlags.Count == 0)
+                                {
+                                    sameBlock = false;
+                                }
+                                else
+                                {
+                                    PruneSurvivingUidFlags(kv.Value.SurvivingUidFlags, curUidFlags);
+                                    sameBlock = kv.Value.SurvivingUidFlags.Count > 0;
+                                }
                             }
                             else
                             {
-                                kv.Value.SurvivingUids.IntersectWith(curUids);
-                                sameBlock = kv.Value.SurvivingUids.Count > 0;
+                                sameBlock = (curFloatFlags & kv.Value.ForcedFlags) != TileStopFlags.None;
                             }
                         }
                         bool playerStillOnBlock = players != null &&
@@ -878,16 +885,20 @@ namespace MonsterPathPredictor.ReplayCertifier
                                     if (kv.Value.Tile != nodeId) continue;
                                     if (kv.Value.HadUids)
                                     {
-                                        if (kv.Value.SurvivingUids == null || newUids == null || newUids.Count == 0)
+                                        if (kv.Value.SurvivingUidFlags == null || newUidFlags == null || newUidFlags.Count == 0)
                                         {
                                             (staleFloat ??= new List<long>()).Add(kv.Key);
                                         }
                                         else
                                         {
-                                            kv.Value.SurvivingUids.IntersectWith(newUids);
-                                            if (kv.Value.SurvivingUids.Count == 0)
+                                            PruneSurvivingUidFlags(kv.Value.SurvivingUidFlags, newUidFlags);
+                                            if (kv.Value.SurvivingUidFlags.Count == 0)
                                                 (staleFloat ??= new List<long>()).Add(kv.Key);
                                         }
+                                    }
+                                    else if ((fFlags & kv.Value.ForcedFlags) == TileStopFlags.None)
+                                    {
+                                        (staleFloat ??= new List<long>()).Add(kv.Key);
                                     }
                                 }
                                 if (staleFloat != null)
@@ -2834,11 +2845,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                         if (movedPastFloat)
                         {
                             _pendingFloatingRoadblockByPlayer.Remove(actorId);
-                            bool sameObstacle = _roadblockNodes.ContainsKey(pendingFloatTile) &&
-                                (!pendingFloat.HadUids ||
-                                 (pendingFloat.SurvivingUids != null && pendingFloat.SurvivingUids.Count > 0 &&
-                                  _roadblockUidsByTile.TryGetValue(pendingFloatTile, out var depUids) && depUids != null &&
-                                  pendingFloat.SurvivingUids.Overlaps(depUids)));
+                            bool sameObstacle = ComputeSurvivingObstacleFlags(
+                                pendingFloat.HadUids, pendingFloat.ForcedFlags, pendingFloat.SurvivingUidFlags, pendingFloatTile) != TileStopFlags.None;
                             if (p.NodeId == pendingFloatTile && sameObstacle)
                             {
                                 if (floating)
@@ -3048,10 +3056,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     else if (!isEnd)
                     {
-                        // R3-M6 (Recheck #2): Track surviving obstacle UIDs across packet boundaries so adding another
-                        // obstacle preserves the bypass while replacing/removing the original obstacle invalidates it!
-                        bool hasUids = _roadblockUidsByTile.TryGetValue(tile, out var curTileUids) && curTileUids != null && curTileUids.Count > 0;
-                        _pendingFloatingRoadblockByPlayer[actorId] = (tile, p.Incarnation, hasUids ? new HashSet<long>(curTileUids) : null, hasUids);
+                        // R3-M6 (Recheck #2) + R5-M4: Track surviving obstacle UIDs AND obstacle kinds across packet
+                        // boundaries so reusing a UID for a different obstacle kind invalidates the original bypass!
+                        bool hasUids = _roadblockUidFlagsByTile.TryGetValue(tile, out var curTileUidFlags) && curTileUidFlags != null && curTileUidFlags.Count > 0;
+                        _pendingFloatingRoadblockByPlayer[actorId] = (tile, p.Incarnation, forcedFlags, hasUids ? new Dictionary<long, TileStopFlags>(curTileUidFlags) : null, hasUids);
                     }
                     break;
                 }

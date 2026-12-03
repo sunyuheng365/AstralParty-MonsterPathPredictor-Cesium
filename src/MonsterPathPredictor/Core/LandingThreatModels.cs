@@ -609,6 +609,9 @@ namespace MonsterPathPredictor.Core
         internal int CraneJointMinDamage { get; set; } = -1;
         internal int CraneJointMaxDamage { get; set; } = -1;
         internal string CraneJointCasterLabel { get; set; }
+        internal bool HasReachableUnplacedCombatant { get; set; }
+        internal string ReachableUnplacedCombatantLabel { get; set; }
+        internal bool HasOtherUnresolvedThreats { get; set; }
 
         public bool IsSafe =>
             !HasAnyPositiveSupport &&
@@ -643,7 +646,7 @@ namespace MonsterPathPredictor.Core
                 LandingThreatSeverity best = LandingThreatSeverity.Safe;
                 bool anyLethalRisk = CraneTeleportLethalRisk || DirectDamageLethalRisk;
 
-                if (HasAnyPositiveSupport)
+                if (HasAnyPositiveSupport && (Entries.Count > 0 || AnyAttackProbability > 0.0))
                 {
                     if (IsAnyAttackExactCertain || anyLethalRisk)
                     {
@@ -658,7 +661,7 @@ namespace MonsterPathPredictor.Core
                                              (HasEarlierCombatReduction || HasEarlierStackedDefender || HasUnresolvedThreats);
                         double effProb = canDropToZero ? AnyAttackProbability * 0.75 : AnyAttackProbability;
                         if (effProb >= 0.80) best = MaxSeverity(best, LandingThreatSeverity.High);
-                        else if (effProb >= 0.40) best = MaxSeverity(best, LandingThreatSeverity.Medium);
+                        else if (effProb >= 0.40 || HasReachableUnplacedCombatant) best = MaxSeverity(best, LandingThreatSeverity.Medium);
                         else best = MaxSeverity(best, LandingThreatSeverity.Low);
                     }
                 }
@@ -693,7 +696,7 @@ namespace MonsterPathPredictor.Core
                         if (ConditionalThreats[i].AttackProbability > maxCond)
                             maxCond = ConditionalThreats[i].AttackProbability;
                     }
-                    best = MaxSeverity(best, maxCond >= 0.80 ? LandingThreatSeverity.Medium : LandingThreatSeverity.Low);
+                    best = MaxSeverity(best, (maxCond >= 0.80 || HasReachableUnplacedCombatant) ? LandingThreatSeverity.Medium : LandingThreatSeverity.Low);
                 }
                 if (HasUnresolvedThreats || CraneTeleportUncertain || HasUncertainDirectDamage)
                 {

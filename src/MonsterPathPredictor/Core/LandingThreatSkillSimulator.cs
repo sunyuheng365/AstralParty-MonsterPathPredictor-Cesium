@@ -327,6 +327,11 @@ namespace MonsterPathPredictor.Core
         public readonly string SkillProvenanceNote;
         public readonly string CraneCasterName;
         public readonly string BranchCauseLabel;
+        public readonly bool GainedSwallowHaste;
+        public readonly bool IsUnplacedLonelyPerOrigin;
+        public readonly MonsterStepDistribution LonelyNoHasteDistribution;
+        public readonly MonsterStepDistribution LonelyWithHasteDistribution;
+        public readonly HashSet<int> UnplacedOriginConstraint;
 
         public TurnPreRollBranch(
             SkillSimulationState postState,
@@ -341,7 +346,12 @@ namespace MonsterPathPredictor.Core
             string skillProvenanceNote,
             string craneCasterName,
             bool actorTeleportLethalCertain = false,
-            string branchCauseLabel = null)
+            string branchCauseLabel = null,
+            bool gainedSwallowHaste = false,
+            bool isUnplacedLonelyPerOrigin = false,
+            MonsterStepDistribution lonelyNoHasteDistribution = default,
+            MonsterStepDistribution lonelyWithHasteDistribution = default,
+            HashSet<int> unplacedOriginConstraint = null)
         {
             PostState = postState;
             EffectiveDistribution = effectiveDistribution;
@@ -356,6 +366,11 @@ namespace MonsterPathPredictor.Core
             SkillProvenanceNote = skillProvenanceNote ?? string.Empty;
             CraneCasterName = craneCasterName ?? string.Empty;
             BranchCauseLabel = branchCauseLabel ?? string.Empty;
+            GainedSwallowHaste = gainedSwallowHaste;
+            IsUnplacedLonelyPerOrigin = isUnplacedLonelyPerOrigin;
+            LonelyNoHasteDistribution = lonelyNoHasteDistribution;
+            LonelyWithHasteDistribution = lonelyWithHasteDistribution;
+            UnplacedOriginConstraint = unplacedOriginConstraint;
         }
     }
 
@@ -470,17 +485,22 @@ namespace MonsterPathPredictor.Core
 
             if (uncSwallow)
             {
-                // R2-M3/M20: Monster's Swallow +2 is indeterminate (overflow/budget): evaluate BOTH +0 and +2 locally!
+                // R2-M3/M20 + R5-H1 + R5-M2: Monster's Swallow +2 is indeterminate (overflow/budget or unplaced target):
+                // evaluate BOTH +0 and +2 locally! For unplaced monsters, defer unresolved flagging to single-origin
+                // reachability so a far-away Swallow or crime-blocked target does not invent false uncertainty!
+                var targetMon = orderedMonsters[monsterIdx];
+                bool targetUnplaced = targetMon != null && (targetMon.CurrentLandId < 0 || !board.Contains(targetMon.CurrentLandId));
+                bool swallowForceUnresolved = !targetUnplaced;
                 EvaluatePreRollForSwallowFlag(
                     branches, board, orderedMonsters, monsterIdx, retiredState, actor, actorCandidateLandId,
                     trackedTeammates, allHypotheticalPlayers, difficulty, currentReachableStateCount,
-                    gainedSwallow: false, forceUnresolved: true, allowPrimary: true, inheritedSwallowCause: "前序增益状态待确认",
+                    gainedSwallow: false, forceUnresolved: swallowForceUnresolved, allowPrimary: true, inheritedSwallowCause: "前序增益状态待确认",
                     knownBornTiles: knownBornTiles, preStepActorMaxHp: preStepActorMaxHp,
                     preStepActorHasHp: preStepActorHasHp, preStepActorMayHaveShield: preStepActorMayHaveShield);
                 EvaluatePreRollForSwallowFlag(
                     branches, board, orderedMonsters, monsterIdx, retiredState, actor, actorCandidateLandId,
                     trackedTeammates, allHypotheticalPlayers, difficulty, currentReachableStateCount,
-                    gainedSwallow: true, forceUnresolved: true, allowPrimary: false, inheritedSwallowCause: "迎宾燕加速触发",
+                    gainedSwallow: true, forceUnresolved: swallowForceUnresolved, allowPrimary: false, inheritedSwallowCause: "迎宾燕加速触发",
                     knownBornTiles: knownBornTiles, preStepActorMaxHp: preStepActorMaxHp,
                     preStepActorHasHp: preStepActorHasHp, preStepActorMayHaveShield: preStepActorMayHaveShield);
                 return branches;
@@ -549,7 +569,8 @@ namespace MonsterPathPredictor.Core
                         branches.Add(new TurnPreRollBranch(
                             state, dist, actorLandBefore, false, false, false, 0u,
                             hasUnresolvedPreRoll: forceUnresolved, isPrimaryBaseline: allowPrimary, prov, string.Empty,
-                            branchCauseLabel: inheritedSwallowCause));
+                            branchCauseLabel: inheritedSwallowCause,
+                            gainedSwallowHaste: gainedSwallow));
                         return;
                     }
 
@@ -558,19 +579,22 @@ namespace MonsterPathPredictor.Core
                     int[] nextUnk = uncertainNew.Count > 0
                         ? SkillSimulationState.UnionSorted(unkAfterCert, uncertainNew)
                         : unkAfterCert;
+                    bool hasPlacedUncertainRecipient = HasAnyPlacedMonsterIndex(board, orderedMonsters, uncertainNew);
                     var postCast = new SkillSimulationState(
                         state.AliveTeammatesMask, state.TeleportedPlayersBits, certWithAll, nextUnk,
                         state.ActorCraneStrikes, state.TeammateCraneStrikeNibbles, state.UnknownTeleportTeammatesBits,
                         state.ActorCraneStrikesMaxRisk, state.ActorUnknownBornCraneTiles, state.ActorUnplacedCraneStrikes);
                     branches.Add(new TurnPreRollBranch(
                         postCast, dist, actorLandBefore, false, false, false, 0u,
-                        hasUnresolvedPreRoll: forceUnresolved || uncertainNew.Count > 0,
+                        hasUnresolvedPreRoll: forceUnresolved || hasPlacedUncertainRecipient,
                         isPrimaryBaseline: allowPrimary, prov, string.Empty,
-                        branchCauseLabel: inheritedSwallowCause ?? (uncertainNew.Count > 0 ? "前序增益状态待确认" : "迎宾燕加速触发")));
+                        branchCauseLabel: inheritedSwallowCause ?? (uncertainNew.Count > 0 ? "前序增益状态待确认" : "迎宾燕加速触发"),
+                        gainedSwallowHaste: gainedSwallow));
                     return;
                 }
                 if (cert == SkillCastCertainty.Uncertain && anyNewRecipients)
                 {
+                    bool anyPlacedRecipient = certainNew.Count > 0 || HasAnyPlacedMonsterIndex(board, orderedMonsters, uncertainNew);
                     if (foldUncertainCastChoice)
                     {
                         var allAffected = new List<int>(certainNew.Count + uncertainNew.Count);
@@ -585,15 +609,17 @@ namespace MonsterPathPredictor.Core
                             state.ActorCraneStrikesMaxRisk, state.ActorUnknownBornCraneTiles, state.ActorUnplacedCraneStrikes);
                         branches.Add(new TurnPreRollBranch(
                             postFolded, dist, actorLandBefore, false, false, false, 0u,
-                            hasUnresolvedPreRoll: true, isPrimaryBaseline: allowPrimary, prov, string.Empty,
-                            branchCauseLabel: inheritedSwallowCause ?? "迎宾燕施放状态待确认"));
+                            hasUnresolvedPreRoll: forceUnresolved || anyPlacedRecipient, isPrimaryBaseline: allowPrimary, prov, string.Empty,
+                            branchCauseLabel: inheritedSwallowCause ?? "迎宾燕施放状态待确认",
+                            gainedSwallowHaste: gainedSwallow));
                         return;
                     }
 
                     branches.Add(new TurnPreRollBranch(
                         state, dist, actorLandBefore, false, false, false, 0u,
-                        hasUnresolvedPreRoll: true, isPrimaryBaseline: allowPrimary, prov, string.Empty,
-                        branchCauseLabel: inheritedSwallowCause ?? "迎宾燕未施放技能"));
+                        hasUnresolvedPreRoll: forceUnresolved || anyPlacedRecipient, isPrimaryBaseline: allowPrimary, prov, string.Empty,
+                        branchCauseLabel: inheritedSwallowCause ?? "迎宾燕未施放技能",
+                        gainedSwallowHaste: gainedSwallow));
 
                     int[] certWithAll = SkillSimulationState.UnionSorted(state.SwallowCertainFuture, certainNew);
                     int[] unkAfterCert = SkillSimulationState.RemoveSorted(state.SwallowUncertainFuture, certWithAll);
@@ -606,8 +632,9 @@ namespace MonsterPathPredictor.Core
                         state.ActorCraneStrikesMaxRisk, state.ActorUnknownBornCraneTiles, state.ActorUnplacedCraneStrikes);
                     branches.Add(new TurnPreRollBranch(
                         postCast, dist, actorLandBefore, false, false, false, 0u,
-                        hasUnresolvedPreRoll: true, isPrimaryBaseline: false, prov, string.Empty,
-                        branchCauseLabel: "迎宾燕加速触发"));
+                        hasUnresolvedPreRoll: forceUnresolved || anyPlacedRecipient, isPrimaryBaseline: false, prov, string.Empty,
+                        branchCauseLabel: "迎宾燕加速触发",
+                        gainedSwallowHaste: gainedSwallow));
                     return;
                 }
 
@@ -615,7 +642,8 @@ namespace MonsterPathPredictor.Core
                 branches.Add(new TurnPreRollBranch(
                     state, dist, actorLandBefore, false, false, false, 0u,
                     hasUnresolvedPreRoll: forceUnresolved, isPrimaryBaseline: allowPrimary, prov, string.Empty,
-                    branchCauseLabel: inheritedSwallowCause));
+                    branchCauseLabel: inheritedSwallowCause,
+                    gainedSwallowHaste: gainedSwallow));
                 return;
             }
 
@@ -632,7 +660,8 @@ namespace MonsterPathPredictor.Core
                     branches.Add(new TurnPreRollBranch(
                         state, dist, actorLandBefore, false, false, false, 0u,
                         hasUnresolvedPreRoll: forceUnresolved, isPrimaryBaseline: allowPrimary, noCastDefaultProv, string.Empty,
-                        branchCauseLabel: inheritedSwallowCause));
+                        branchCauseLabel: inheritedSwallowCause,
+                        gainedSwallowHaste: gainedSwallow));
                     return;
                 }
 
@@ -702,7 +731,7 @@ namespace MonsterPathPredictor.Core
                     // R5-H1 + R5-M1: Enumerate the distinct victim subsets realizable from a single valid board tile
                     // so an unplaced Crane NEVER forces disjoint players to move together when a single-victim tile exists!
                     var victimMasks = CollectUnplacedCraneVictimMasks(
-                        board, state, actor, actorLandBefore, trackedTeammates, knownBornTiles);
+                        board, state, actor, actorLandBefore, trackedTeammates, knownBornTiles, out var originsByMask);
                     bool canHaveZeroVictims = cert == SkillCastCertainty.Uncertain || victimMasks.Contains(0u) || victimMasks.Count == 0;
                     bool anyMaskHitsActor = false;
                     bool anyMaskLethal = false;
@@ -721,6 +750,7 @@ namespace MonsterPathPredictor.Core
                     bool emittedPrimary = false;
                     if (canHaveZeroVictims)
                     {
+                        HashSet<int> zeroOrigins = (cert == SkillCastCertainty.WillCast && originsByMask.TryGetValue(0u, out var zo)) ? zo : null;
                         string noCastProv = BuildProvenance(gainedSwallow, 0, false, state.IsActorTeleported || state.IsActorTeleportDestinationUnknown);
                         branches.Add(new TurnPreRollBranch(
                             state, dist, actorLandBefore,
@@ -733,7 +763,9 @@ namespace MonsterPathPredictor.Core
                             skillProvenanceNote: noCastProv,
                             craneCasterName: anyMaskHitsActor ? displayName : string.Empty,
                             actorTeleportLethalCertain: false,
-                            branchCauseLabel: inheritedSwallowCause));
+                            branchCauseLabel: inheritedSwallowCause,
+                            gainedSwallowHaste: gainedSwallow,
+                            unplacedOriginConstraint: zeroOrigins));
                         emittedPrimary = true;
                     }
 
@@ -768,6 +800,7 @@ namespace MonsterPathPredictor.Core
                         string maskCause = (maskPosChange || maskUnknownTmBits != state.UnknownTeleportTeammatesBits || maskKoTeammates != 0u)
                             ? "铜盏仙鹤位置待确认"
                             : (inheritedSwallowCause ?? "铜盏仙鹤位置待确认");
+                        originsByMask.TryGetValue(vMask, out var maskOrigins);
                         AddCranePostCastBranches(
                             branches, maskPost, maskActorGuaranteedDead ? 0u : maskKoTeammates, trackedTeammates,
                             dist, maskActorLandAfter,
@@ -776,7 +809,9 @@ namespace MonsterPathPredictor.Core
                             lethalRisk: maskLethal, lethalCertain: singleGuaranteedMask && maskActorGuaranteedDead,
                             hasUnresolvedPreRoll: !singleGuaranteedMask || forceUnresolved || maskActorBornMissing || maskAnyBornMissing,
                             isPrimaryCast: isMaskPrimary, maskProv, maskActorHit ? displayName : string.Empty,
-                            branchCauseLabel: maskCause);
+                            branchCauseLabel: maskCause,
+                            gainedSwallowHaste: gainedSwallow,
+                            unplacedOriginConstraint: maskOrigins);
                     }
                     return;
                 }
@@ -829,7 +864,8 @@ namespace MonsterPathPredictor.Core
                         lethalRisk: actorLethalRisk, lethalCertain: castGuaranteedKillsActor || actorLethalCertain,
                         hasUnresolvedPreRoll: forceUnresolved || actorBornMissing || anyBornMissing || actorStruckUncertain,
                         isPrimaryCast: allowPrimary, prov, actorAnyStrikePossible ? displayName : string.Empty,
-                        branchCauseLabel: craneCause);
+                        branchCauseLabel: craneCause,
+                        gainedSwallowHaste: gainedSwallow);
                     return;
                 }
                 if (cert == SkillCastCertainty.Uncertain && craneChangedOutcome)
@@ -847,7 +883,8 @@ namespace MonsterPathPredictor.Core
                         craneCasterName: actorAnyStrikePossible ? displayName : string.Empty,
                         actorTeleportLethalCertain: false,
                         // R5-L1: Primary baseline of an uncertain Crane is ALREADY no-cast; preserve inherited cause!
-                        branchCauseLabel: inheritedSwallowCause));
+                        branchCauseLabel: inheritedSwallowCause,
+                        gainedSwallowHaste: gainedSwallow));
 
                     // V13-R1-H1: If casting Crane GUARANTEES actor death (e.g. 2-HP actor in range <= 3), the cast branch
                     // CANNOT survive to face subsequent movement combat — do NOT emit post-cast blocker-KO movement branches!
@@ -868,7 +905,8 @@ namespace MonsterPathPredictor.Core
                         lethalRisk: actorLethalRisk, lethalCertain: false,
                         hasUnresolvedPreRoll: true,
                         isPrimaryCast: false, castProv, actorAnyStrikePossible ? displayName : string.Empty,
-                        branchCauseLabel: craneChangedPositionOrInterception ? "铜盏仙鹤传送触发" : inheritedSwallowCause);
+                        branchCauseLabel: craneChangedPositionOrInterception ? "铜盏仙鹤传送触发" : inheritedSwallowCause,
+                        gainedSwallowHaste: gainedSwallow);
                     return;
                 }
 
@@ -877,13 +915,34 @@ namespace MonsterPathPredictor.Core
                 branches.Add(new TurnPreRollBranch(
                     state, dist, actorLandBefore, false, false, false, 0u,
                     hasUnresolvedPreRoll: forceUnresolved, isPrimaryBaseline: allowPrimary, defaultProv, string.Empty,
-                    branchCauseLabel: inheritedSwallowCause));
+                    branchCauseLabel: inheritedSwallowCause,
+                    gainedSwallowHaste: gainedSwallow));
                 return;
             }
 
             // 3. 姬梦枫（鸳鸯意识）(1048) 「孤寂」: +2 move if no living player is within directed distance <= 4.
             if (m.HeroId == MonsterDiceModel.HeroIdLonelyBoss_1048)
             {
+                if (m.CurrentLandId < 0 || !board.Contains(m.CurrentLandId))
+                {
+                    // R5-H4: For an unplaced Lonely boss, NEVER grant +2 haste globally from distance(-1, player) == inf!
+                    // Keep BOTH near (<=4 -> desired=0) and far (>4 -> desired=1) distributions and evaluate haste + attack
+                    // path consistently on each single candidate origin u!
+                    int unpHeld = m.HasLonelyHasteBuff ? 1 : 0;
+                    var distNear = BuildDistribution(m.DiceMode, baseAdd - (long)MonsterDiceModel.LonelyMoveBonus * unpHeld, baseDec);
+                    var distFar = BuildDistribution(m.DiceMode, baseAdd + (long)MonsterDiceModel.LonelyMoveBonus * (1 - unpHeld), baseDec);
+                    var envelopeDist = distFar.MaxSteps >= distNear.MaxSteps ? distFar : distNear;
+                    string unpProv = BuildProvenance(gainedSwallow, 0, false, state.IsActorTeleported);
+                    branches.Add(new TurnPreRollBranch(
+                        state, envelopeDist, actorLandBefore, false, false, false, 0u,
+                        hasUnresolvedPreRoll: forceUnresolved, isPrimaryBaseline: allowPrimary, unpProv, string.Empty,
+                        branchCauseLabel: inheritedSwallowCause,
+                        gainedSwallowHaste: gainedSwallow,
+                        isUnplacedLonelyPerOrigin: true,
+                        lonelyNoHasteDistribution: distNear,
+                        lonelyWithHasteDistribution: distFar));
+                    return;
+                }
                 bool anyKnownPlayerIn4 = IsAnyLivingPlayerWithinDistance(
                     board, m.CurrentLandId, MonsterDiceModel.LonelySafeRadius,
                     actor, actorLandBefore, trackedTeammates, state, allHypotheticalPlayers);
@@ -925,7 +984,8 @@ namespace MonsterPathPredictor.Core
                     state, dist, actorLandBefore, false, false, false, 0u,
                     hasUnresolvedPreRoll: forceUnresolved || canAmbiguouslyHold || unknownTeleportCanChangeIn4,
                     isPrimaryBaseline: allowPrimary, prov, string.Empty,
-                    branchCauseLabel: inheritedSwallowCause));
+                    branchCauseLabel: inheritedSwallowCause,
+                    gainedSwallowHaste: gainedSwallow));
 
                 if (canAmbiguouslyHold)
                 {
@@ -936,7 +996,8 @@ namespace MonsterPathPredictor.Core
                     branches.Add(new TurnPreRollBranch(
                         state, altDist, actorLandBefore, false, false, false, 0u,
                         hasUnresolvedPreRoll: true, isPrimaryBaseline: false, altProv, string.Empty,
-                        branchCauseLabel: "孤寂增益状态待确认"));
+                        branchCauseLabel: "孤寂增益状态待确认",
+                        gainedSwallowHaste: gainedSwallow));
                 }
                 if (unknownTeleportCanChangeIn4)
                 {
@@ -947,7 +1008,8 @@ namespace MonsterPathPredictor.Core
                     branches.Add(new TurnPreRollBranch(
                         state, suppDist, actorLandBefore, false, false, false, 0u,
                         hasUnresolvedPreRoll: true, isPrimaryBaseline: false, suppProv, string.Empty,
-                        branchCauseLabel: "传送落点待确认"));
+                        branchCauseLabel: "传送落点待确认",
+                        gainedSwallowHaste: gainedSwallow));
                     if (canAmbiguouslyHold)
                     {
                         long suppHeldDelta = (long)MonsterDiceModel.LonelyMoveBonus * (0 - 1);
@@ -956,7 +1018,8 @@ namespace MonsterPathPredictor.Core
                         branches.Add(new TurnPreRollBranch(
                             state, suppHeldDist, actorLandBefore, false, false, false, 0u,
                             hasUnresolvedPreRoll: true, isPrimaryBaseline: false, suppHeldProv, string.Empty,
-                            branchCauseLabel: "传送落点与孤寂状态待确认"));
+                            branchCauseLabel: "传送落点与孤寂状态待确认",
+                            gainedSwallowHaste: gainedSwallow));
                     }
                 }
                 return;
@@ -976,7 +1039,8 @@ namespace MonsterPathPredictor.Core
                     branches.Add(new TurnPreRollBranch(
                         state, baseDist, actorLandBefore, false, false, false, 0u,
                         hasUnresolvedPreRoll: true, isPrimaryBaseline: allowPrimary, baseProv, string.Empty,
-                        branchCauseLabel: inheritedSwallowCause));
+                        branchCauseLabel: inheritedSwallowCause,
+                        gainedSwallowHaste: gainedSwallow));
 
                     if (!knownOneHp)
                     {
@@ -985,7 +1049,8 @@ namespace MonsterPathPredictor.Core
                         branches.Add(new TurnPreRollBranch(
                             state, boostDist, actorLandBefore, false, false, false, 0u,
                             hasUnresolvedPreRoll: true, isPrimaryBaseline: false, boostProv, string.Empty,
-                            branchCauseLabel: "浴火血量待确认"));
+                            branchCauseLabel: "浴火血量待确认",
+                            gainedSwallowHaste: gainedSwallow));
                     }
 
                     if (currentHpUnknown || knownOneHp)
@@ -994,7 +1059,8 @@ namespace MonsterPathPredictor.Core
                             state, new MonsterStepDistribution(MonsterDiceMode.ImmovableZero, 0L, 0L, 0L),
                             actorLandBefore, false, false, false, 0u,
                             hasUnresolvedPreRoll: true, isPrimaryBaseline: false, baseProv, string.Empty,
-                            branchCauseLabel: "浴火自损状态待确认"));
+                            branchCauseLabel: "浴火自损状态待确认",
+                            gainedSwallowHaste: gainedSwallow));
                     }
                     return;
                 }
@@ -1007,14 +1073,16 @@ namespace MonsterPathPredictor.Core
                 branches.Add(new TurnPreRollBranch(
                     state, dist, actorLandBefore, false, false, false, 0u,
                     hasUnresolvedPreRoll: forceUnresolved || oneHpEdge, isPrimaryBaseline: allowPrimary, prov, string.Empty,
-                    branchCauseLabel: inheritedSwallowCause));
+                    branchCauseLabel: inheritedSwallowCause,
+                    gainedSwallowHaste: gainedSwallow));
                 if (oneHpEdge)
                 {
                     branches.Add(new TurnPreRollBranch(
                         state, new MonsterStepDistribution(MonsterDiceMode.ImmovableZero, 0L, 0L, 0L),
                         actorLandBefore, false, false, false, 0u,
                         hasUnresolvedPreRoll: true, isPrimaryBaseline: false, prov, string.Empty,
-                        branchCauseLabel: "浴火自损状态待确认"));
+                        branchCauseLabel: "浴火自损状态待确认",
+                        gainedSwallowHaste: gainedSwallow));
                 }
                 return;
             }
@@ -1025,7 +1093,8 @@ namespace MonsterPathPredictor.Core
             branches.Add(new TurnPreRollBranch(
                 state, normalDist, actorLandBefore, false, false, false, 0u,
                 hasUnresolvedPreRoll: forceUnresolved, isPrimaryBaseline: allowPrimary, normalProv, string.Empty,
-                branchCauseLabel: inheritedSwallowCause));
+                branchCauseLabel: inheritedSwallowCause,
+                gainedSwallowHaste: gainedSwallow));
         }
 
         private static void AddCranePostCastBranches(
@@ -1043,7 +1112,9 @@ namespace MonsterPathPredictor.Core
             bool isPrimaryCast,
             string prov,
             string casterName,
-            string branchCauseLabel)
+            string branchCauseLabel,
+            bool gainedSwallowHaste = false,
+            HashSet<int> unplacedOriginConstraint = null)
         {
             // Baseline post-cast branch: struck teammates survive at spawn (assumed alive-at-spawn).
             branches.Add(new TurnPreRollBranch(
@@ -1057,7 +1128,9 @@ namespace MonsterPathPredictor.Core
                 skillProvenanceNote: prov,
                 craneCasterName: casterName,
                 actorTeleportLethalCertain: lethalCertain,
-                branchCauseLabel: branchCauseLabel));
+                branchCauseLabel: branchCauseLabel,
+                gainedSwallowHaste: gainedSwallowHaste,
+                unplacedOriginConstraint: unplacedOriginConstraint));
 
             if (koCandidateBits == 0u || trackedTeammates == null || trackedTeammates.Count == 0)
                 return;
@@ -1090,7 +1163,9 @@ namespace MonsterPathPredictor.Core
                     skillProvenanceNote: prov,
                     craneCasterName: casterName,
                     actorTeleportLethalCertain: lethalCertain,
-                    branchCauseLabel: branchCauseLabel));
+                    branchCauseLabel: branchCauseLabel,
+                    gainedSwallowHaste: gainedSwallowHaste,
+                    unplacedOriginConstraint: unplacedOriginConstraint));
             }
         }
 
@@ -1114,9 +1189,9 @@ namespace MonsterPathPredictor.Core
                 if (caster.MonsterId != 0 && target.MonsterId == caster.MonsterId) continue;
                 if (target.HasSwallowHasteBuff) continue;
                 if (ContainsSortedIndex(currentCertain, j)) continue;
-                if (casterUnplaced)
+                if (casterUnplaced || target.CurrentLandId < 0 || !board.Contains(target.CurrentLandId))
                 {
-                    // R4-H2: Unplaced Swallow could be within 4 tiles of any later ally -> mark uncertain recipient!
+                    // R4-H2 + R5-H1: Unplaced Swallow OR unplaced target could lie within 4 tiles of each other -> mark uncertain recipient!
                     if (!ContainsSortedIndex(currentUncertain, j))
                         uncertainNew.Add(j);
                     continue;
@@ -1135,6 +1210,22 @@ namespace MonsterPathPredictor.Core
                     certainNew.Add(j);
                 }
             }
+        }
+
+        private static bool HasAnyPlacedMonsterIndex(BoardGraph board, IReadOnlyList<MonsterState> orderedMonsters, List<int> indices)
+        {
+            if (board == null || orderedMonsters == null || indices == null) return false;
+            for (int i = 0; i < indices.Count; i++)
+            {
+                int idx = indices[i];
+                if (idx >= 0 && idx < orderedMonsters.Count)
+                {
+                    var m = orderedMonsters[idx];
+                    if (m != null && m.CurrentLandId >= 0 && board.Contains(m.CurrentLandId))
+                        return true;
+                }
+            }
+            return false;
         }
 
         private static bool ContainsSortedIndex(int[] arr, int val)
@@ -1300,8 +1391,11 @@ namespace MonsterPathPredictor.Core
             TrackedPlayer actor,
             int actorLandBefore,
             IReadOnlyList<TrackedPlayer> trackedTeammates,
-            IReadOnlyList<int> knownBornTiles)
+            IReadOnlyList<int> knownBornTiles,
+            out Dictionary<uint, HashSet<int>> originsByMask)
         {
+            var originsMap = new Dictionary<uint, HashSet<int>>(8);
+            originsByMask = originsMap;
             var seen = new HashSet<uint>();
             var list = new List<uint>(8);
             if (board == null) return list;
@@ -1318,6 +1412,17 @@ namespace MonsterPathPredictor.Core
                 int tmLand = ResolvePlayerEffectiveLand(board, trackedTeammates[ti], trackedTeammates[ti].LandId, state.IsTeammateTeleported(ti));
                 if (board.Contains(tmLand))
                     tmFields[ti] = board.ComputeShortestPathsTo(tmLand);
+            }
+
+            void RecordMaskOrigin(uint mask, int originId)
+            {
+                if (seen.Add(mask)) list.Add(mask);
+                if (!originsMap.TryGetValue(mask, out var set))
+                {
+                    set = new HashSet<int>();
+                    originsMap[mask] = set;
+                }
+                set.Add(originId);
             }
 
             foreach (var node in board.ActiveNodes())
@@ -1350,7 +1455,7 @@ namespace MonsterPathPredictor.Core
 
                 if (optMask == 0u)
                 {
-                    if (seen.Add(detMask)) list.Add(detMask);
+                    RecordMaskOrigin(detMask, cid);
                 }
                 else
                 {
@@ -1358,7 +1463,7 @@ namespace MonsterPathPredictor.Core
                     while (true)
                     {
                         uint m = detMask | sub;
-                        if (seen.Add(m)) list.Add(m);
+                        RecordMaskOrigin(m, cid);
                         if (sub == 0u) break;
                         sub = (sub - 1u) & optMask;
                     }

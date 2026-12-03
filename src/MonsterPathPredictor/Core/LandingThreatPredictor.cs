@@ -316,7 +316,7 @@ namespace MonsterPathPredictor.Core
                         bool canMoveDirectlyOrViaPassive = baseOffBoardDist.CanMove ||
                             m.HeroId == MonsterDiceModel.HeroIdLonelyBoss_1048 ||
                             m.HeroId == MonsterDiceModel.HeroIdPhoenix_1053;
-                        if (canOffBoardSkill || canMoveDirectlyOrViaPassive || m.DiceMode == MonsterDiceMode.StandardUniform1To10)
+                        if (canOffBoardSkill || canMoveDirectlyOrViaPassive || m.DiceMode != MonsterDiceMode.ImmovableZero)
                         {
                             // R4-M4: Flag global unresolved roster only for off-board skill casters; unplaced
                             // movement-combat-only monsters (e.g. unplaced Guard) flag unresolved at their exact
@@ -962,11 +962,19 @@ namespace MonsterPathPredictor.Core
                 hasLines = true;
             }
 
-            if (summary.HasUnresolvedThreats)
+            if (summary.HasReachableUnplacedCombatant)
+            {
+                if (hasLines) sb.Append('\n');
+                sb.Append(FormatReachableUnplacedCombatantLine(summary));
+                hasLines = true;
+            }
+
+            if (summary.HasUnresolvedThreats && (!summary.HasReachableUnplacedCombatant || summary.HasOtherUnresolvedThreats))
             {
                 if (hasLines) sb.Append('\n');
                 sb.Append(summary.Entries.Count == 0 && summary.ConditionalThreats.Count == 0 &&
-                          string.IsNullOrEmpty(summary.CraneTeleportNote) && !summary.HasAnyDirectDamage
+                          string.IsNullOrEmpty(summary.CraneTeleportNote) && !summary.HasAnyDirectDamage &&
+                          !summary.HasReachableUnplacedCombatant
                     ? "状态待确认（存在未就绪/超程怪物）"
                     : "*存在未就绪或超程怪物，结果待确认");
                 hasLines = true;
@@ -1043,7 +1051,11 @@ namespace MonsterPathPredictor.Core
             {
                 sb.Append("\n*同格含前序队友（按前序队友未反杀怪物计）");
             }
-            if (summary.HasUnresolvedThreats)
+            if (summary.HasReachableUnplacedCombatant)
+            {
+                sb.Append('\n').Append(FormatReachableUnplacedCombatantLine(summary));
+            }
+            if (summary.HasUnresolvedThreats && (!summary.HasReachableUnplacedCombatant || summary.HasOtherUnresolvedThreats))
             {
                 sb.Append("\n*存在未就绪或超程怪物，结果待确认");
             }
@@ -1054,13 +1066,26 @@ namespace MonsterPathPredictor.Core
             return sb.ToString();
         }
 
+        private static string FormatReachableUnplacedCombatantLine(LandingTileThreatSummary summary)
+        {
+            string who = !string.IsNullOrEmpty(summary.ReachableUnplacedCombatantLabel)
+                ? summary.ReachableUnplacedCombatantLabel
+                : "未落位怪物";
+            if (summary.Entries.Count > 0)
+            {
+                return "!未落位可能遇战：" + who + "（位置未知，以上百分比仅含已落位怪物，实际遇战概率待确认/可能更高）";
+            }
+            return "!未落位可能遇战：" + who + "（位置未知，遇战概率待确认）";
+        }
+
         private static string FormatCombinedSummaryLine(LandingTileThreatSummary summary)
         {
+            string scopePrefix = summary.HasReachableUnplacedCombatant ? "已落位综合受击概率：" : "综合受击概率：";
             // D6-L1: When EVERY reachable history guarantees >= 1 hit, preserve exact 100.00% and suppress
             // reduction wording (never rendering "前序队友阵亡最低降至>99.99%" on an unconditional 100% tile!).
             if (summary.IsAnyAttackExactCertain)
             {
-                return "综合受击概率：" + FormatProbabilityPercent2(
+                return scopePrefix + FormatProbabilityPercent2(
                     1.0,
                     hasPositiveSupport: true,
                     isExactCertain: true);
@@ -1088,7 +1113,8 @@ namespace MonsterPathPredictor.Core
                     summary.MinAnyAttackProbability,
                     summary.MinAnyAttackHasPositiveSupport,
                     summary.IsAnyAttackExactCertain);
-                return "当前全员存活综合受击：" + allAliveText + "（前序队友阵亡最低降至" + minText + "）";
+                return (summary.HasReachableUnplacedCombatant ? "当前全员存活已落位综合受击：" : "当前全员存活综合受击：") +
+                       allAliveText + "（前序队友阵亡最低降至" + minText + "）";
             }
             if (hasRangeLowerBound)
             {
@@ -1100,9 +1126,9 @@ namespace MonsterPathPredictor.Core
                     summary.AnyAttackProbability,
                     summary.HasAnyPositiveSupport,
                     summary.BaselineAnyAttackIsExactCertain);
-                return "综合受击概率：" + minText + "~" + maxText;
+                return scopePrefix + minText + "~" + maxText;
             }
-            return "综合受击概率：" + FormatProbabilityPercent2(
+            return scopePrefix + FormatProbabilityPercent2(
                 summary.AnyAttackProbability,
                 summary.HasAnyPositiveSupport,
                 summary.IsAnyAttackExactCertain);
@@ -1150,7 +1176,10 @@ namespace MonsterPathPredictor.Core
             {
                 CraneJointMinDamage = s.CraneJointMinDamage,
                 CraneJointMaxDamage = s.CraneJointMaxDamage,
-                CraneJointCasterLabel = s.CraneJointCasterLabel
+                CraneJointCasterLabel = s.CraneJointCasterLabel,
+                HasReachableUnplacedCombatant = s.HasReachableUnplacedCombatant,
+                ReachableUnplacedCombatantLabel = s.ReachableUnplacedCombatantLabel,
+                HasOtherUnresolvedThreats = s.HasOtherUnresolvedThreats
             };
         }
 

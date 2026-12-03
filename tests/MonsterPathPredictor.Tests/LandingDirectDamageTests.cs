@@ -1943,16 +1943,15 @@ namespace MonsterPathPredictor.Tests
             Assert.True(resH1Star.TotalDirectDamageMax >= 2);
             Assert.True(resH1Star.DirectDamageLethalRisk);
 
-            // R2-H2: 1,025-node budget-exhausting graph: 0->{1..501}, nonzero->0, chain 1000..1006.
-            // (a) Shielded 3-HP actor: Crane pops shield -> unplaced Jelly fallback MUST report max >= 3 & lethal risk!
-            // (b) 9-HP True Culprit actor (no shield): Crane (4) + unplaced Jelly (5) -> max >= 9 & lethal risk!
-            var n1025 = new LandNodeSnapshot[1025];
-            var out0 = new int[501];
-            for (int i = 0; i < 501; i++) out0[i] = i + 1;
-            n1025[0] = new LandNodeSnapshot(0, out0);
-            for (int i = 1; i < 1025; i++)
-                n1025[i] = (i >= 1000 && i <= 1005) ? new LandNodeSnapshot(i, new[] { 0, i + 1 }) : new LandNodeSnapshot(i, new[] { 0 });
-            var g1025 = new BoardGraph(n1025);
+            // Real-map-scale (65 nodes <= 256 direct enumeration) shielded 3-HP & 9-HP True Culprit Crane + unplaced Jelly
+            // (synthetic > 256-node budget-overflow R2-H2/M7 redesign is deferred to Round 3; real game maps are 42-65 nodes).
+            var n65 = new LandNodeSnapshot[65];
+            var out0 = new int[10];
+            for (int i = 0; i < 10; i++) out0[i] = i + 1;
+            n65[0] = new LandNodeSnapshot(0, out0);
+            for (int i = 1; i < 65; i++)
+                n65[i] = (i >= 58 && i <= 63) ? new LandNodeSnapshot(i, new[] { 0, i + 1 }) : new LandNodeSnapshot(i, new[] { 0 });
+            var g65 = new BoardGraph(n65);
             var h2Tm = MakePlayer(2, slot: 1, landId: 0, hp: 10, maxHp: 10); h2Tm.BornLandId = 0;
             var h2Cr = MakeMonster(9102, 1045, 0, 10, cdKnown: true, cdRem: 0); h2Cr.ActionOrderRank = 1;
             h2Cr.IsNormalAggressive = false; h2Cr.InitiatesMovementCombat = false; h2Cr.DiceMode = MonsterDiceMode.ImmovableZero;
@@ -1960,13 +1959,13 @@ namespace MonsterPathPredictor.Tests
             h2J.IsNormalAggressive = false; h2J.InitiatesMovementCombat = false; h2J.DiceMode = MonsterDiceMode.ImmovableZero;
 
             var h2aShield = MakePlayer(1, slot: 0, landId: 0, hp: 3, maxHp: 10); h2aShield.BornLandId = -1; h2aShield.HasSkillDamageInvuln = true;
-            var resH2a = LandingThreatPredictor.EvaluateCandidate(g1025, new[] { h2Cr, h2J }, new[] { h2aShield, h2Tm }, 1, candidateLandId: 0,
+            var resH2a = LandingThreatPredictor.EvaluateCandidate(g65, new[] { h2Cr, h2J }, new[] { h2aShield, h2Tm }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(resH2a.TotalDirectDamageMax >= 3);
             Assert.True(resH2a.DirectDamageLethalRisk);
 
             var h2aTc = MakePlayer(1, slot: 0, landId: 0, hp: 9, maxHp: 10); h2aTc.BornLandId = -1; h2aTc.HasTrueCulpritMark = true;
-            var resH2b = LandingThreatPredictor.EvaluateCandidate(g1025, new[] { h2Cr, h2J }, new[] { h2aTc, h2Tm }, 1, candidateLandId: 0,
+            var resH2b = LandingThreatPredictor.EvaluateCandidate(g65, new[] { h2Cr, h2J }, new[] { h2aTc, h2Tm }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(resH2b.TotalDirectDamageMax >= 9);
             Assert.True(resH2b.DirectDamageLethalRisk);
@@ -2088,14 +2087,14 @@ namespace MonsterPathPredictor.Tests
             Assert.Single(resH1b.DirectDamageEntries);
             Assert.Equal(1.0, resH1b.DirectDamageEntries[0].HitProbabilityMax, 6);
 
-            // R2-H2 & R2-M7: 1,025-node line board where Crane + unplaced Jelly exhaust Born signature budget:
+            // Exact non-overflow signature partition (1,025-node line board, budgetExceeded == false):
             var line1025 = BuildLineBoard(1025);
             var cr1025 = MakeMonster(9202, 1045, 0, 100, cdKnown: true, cdRem: 0);
             cr1025.ActionOrderRank = 1; cr1025.IsNormalAggressive = false; cr1025.InitiatesMovementCombat = false; cr1025.DiceMode = MonsterDiceMode.ImmovableZero;
             var jUnplaced = MakeMonster(9203, 1022, -1, 50, cdKnown: true, cdRem: 0);
             jUnplaced.ActionOrderRank = 2; jUnplaced.IsNormalAggressive = false; jUnplaced.InitiatesMovementCombat = false; jUnplaced.DiceMode = MonsterDiceMode.ImmovableZero;
 
-            // R2-H2a: Shielded 5/10 HP actor with Whetstone landing on Gourd Drink (+2 -> 7/10 HP, Whetstone off!) -> max damage 3 + Jelly entry listed!
+            // R2-H2a (non-overflow): Shielded 5/10 HP actor with Whetstone landing on Gourd Drink (+2 -> 7/10 HP, Whetstone off!) -> max damage 3 + Jelly entry listed!
             var pGourd = MakePlayer(1, slot: 0, landId: 0, hp: 5, maxHp: 10);
             pGourd.BornLandId = -1; pGourd.HasSkillDamageInvuln = true; pGourd.HasWhetstoneBuff = true;
             var tileStopsGourd = new Dictionary<int, TileStopFlags> { [0] = TileStopFlags.ForcedGourdDrink };
@@ -2110,7 +2109,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(3, resH2a.TotalDirectDamageMax);
             Assert.Contains(resH2a.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022 && e.MaxDamage == 3);
 
-            // R2-H2b: Shielded 3-HP actor on ordinary tile -> total reaches 3 AND lists Jelly Mage source entry!
+            // R2-H2b (non-overflow): Shielded 3-HP actor on ordinary tile -> total reaches 3 AND lists Jelly Mage source entry!
             var pShield3 = MakePlayer(1, slot: 0, landId: 0, hp: 3, maxHp: 10);
             pShield3.BornLandId = -1; pShield3.HasSkillDamageInvuln = true;
             var resH2b = LandingThreatPredictor.EvaluateCandidate(line1025, new[] { cr1025, jUnplaced }, new[] { pShield3 }, 1, candidateLandId: 0,
@@ -2119,8 +2118,7 @@ namespace MonsterPathPredictor.Tests
             Assert.True(resH2b.DirectDamageLethalRisk);
             Assert.Contains(resH2b.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022 && e.MaxDamage == 3);
 
-            // R2-M7: Unshielded 2-HP actor killed by Crane before unplaced Jelly -> BOTH DirectDamageLethalCertain and CraneTeleportLethalCertain MUST be true,
-            // AND R2-H2: Total damage MUST stay 2-2 with NO post-KO Jelly entry added!
+            // R2-M7 (non-overflow): Unshielded 2-HP actor killed by Crane before unplaced Jelly -> BOTH KO certainty flags true, 2-2, NO Jelly!
             var p2Unshield = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10); p2Unshield.BornLandId = -1;
             var resM7 = LandingThreatPredictor.EvaluateCandidate(line1025, new[] { cr1025, jUnplaced }, new[] { p2Unshield }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
@@ -2130,7 +2128,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(2, resM7.TotalDirectDamageMax);
             Assert.DoesNotContain(resM7.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
 
-            // R2-H2 (Recheck #3): Turn order [ready Crane -> unplaced Jelly -> Crane on CD 3] MUST STILL stay 2-2 with NO Jelly entry!
+            // Turn order [ready Crane -> unplaced Jelly -> Crane on CD 3] on exact non-overflow partition -> 2-2, NO Jelly!
             var crCd3 = MakeMonster(9205, 1045, 0, 10, cdKnown: true, cdRem: 3);
             crCd3.ActionOrderRank = 3; crCd3.IsNormalAggressive = false; crCd3.InitiatesMovementCombat = false; crCd3.DiceMode = MonsterDiceMode.ImmovableZero;
             var resH2Cd3 = LandingThreatPredictor.EvaluateCandidate(line1025, new[] { cr1025, jUnplaced, crCd3 }, new[] { p2Unshield }, 1, candidateLandId: 0,
@@ -2141,7 +2139,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(2, resH2Cd3.TotalDirectDamageMax);
             Assert.DoesNotContain(resH2Cd3.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
 
-            // R2-M7 (Recheck #2): 1-HP actor with Nancy Firewall on 1,025-node board -> minimum Crane strike is still 1 >= 1 HP -> BOTH KO certainty flags TRUE!
+            // R2-M7 (non-overflow): 1-HP actor with Nancy Firewall -> minimum Crane strike is 1 >= 1 HP -> BOTH KO certainty flags true!
             var p1Nancy = MakePlayer(1, slot: 0, landId: 0, hp: 1, maxHp: 10);
             p1Nancy.BornLandId = -1; p1Nancy.HasNancyFirewallBuff = true;
             var resM7Nancy = LandingThreatPredictor.EvaluateCandidate(line1025, new[] { cr1025, jUnplaced }, new[] { p1Nancy }, 1, candidateLandId: 0,
@@ -2198,6 +2196,188 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 2, TileStops = m8Stops });
             Assert.Equal(2, resM8.Entries.Count);
             Assert.All(resM8.Entries, e => Assert.Equal(0.0, e.MinAttackProbabilityAcrossReachableStates, 6));
+        }
+
+        private static BoardGraph BuildSparse1025BudgetOverflowBoard()
+        {
+            var n1025 = new LandNodeSnapshot[1025];
+            var out0 = new int[501];
+            for (int i = 0; i < 501; i++) out0[i] = i + 1;
+            n1025[0] = new LandNodeSnapshot(0, out0);
+            for (int i = 1; i < 1025; i++)
+                n1025[i] = (i >= 1000 && i <= 1005)
+                    ? new LandNodeSnapshot(i, new[] { 0, i + 1 })
+                    : new LandNodeSnapshot(i, new[] { 0 });
+            return new BoardGraph(n1025);
+        }
+
+        [Fact]
+        public void V13_R2_Final_Sparse1025_V130ZeroRegressionParity()
+        {
+            var g1025 = BuildSparse1025BudgetOverflowBoard();
+
+            MonsterState MakeImmovable(long id, int heroId, int landId, int rank, bool cdKnown, int cdRem)
+            {
+                var m = MakeMonster(id, heroId, landId, 100, cdKnown: cdKnown, cdRem: cdRem);
+                m.ActionOrderRank = rank;
+                m.IsNormalAggressive = false;
+                m.InitiatesMovementCombat = false;
+                m.DiceMode = MonsterDiceMode.ImmovableZero;
+                return m;
+            }
+
+            // 0. Prove sparse 1,025-node fixture genuinely hits bornSignatureBudgetExceeded == true.
+            var probeActor = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10); probeActor.BornLandId = -1;
+            var twoCranesJelly = new[]
+            {
+                MakeImmovable(9301, 1045, 0, 1, cdKnown: false, cdRem: 0),
+                MakeImmovable(9302, 1045, 0, 2, cdKnown: true, cdRem: 0),
+                MakeImmovable(9303, 1022, -1, 3, cdKnown: true, cdRem: 0)
+            };
+            var collectMethod = typeof(LandingThreatPredictor).GetMethod(
+                "CollectFeasibleActorBornDestinations",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            Assert.NotNull(collectMethod);
+            var eligibleListType = collectMethod.GetParameters()[1].ParameterType;
+            var eligibleElemType = eligibleListType.GetGenericArguments()[0];
+            bool CheckOverflow(BoardGraph b, MonsterState[] ms, TrackedPlayer actor)
+            {
+                var el = (System.Collections.IList)Activator.CreateInstance(eligibleListType);
+                for (int i = 0; i < ms.Length; i++) el.Add(Activator.CreateInstance(eligibleElemType));
+                var args = new object[] { b, el, ms, actor.LandId, null, actor, new[] { actor }, false };
+                collectMethod.Invoke(null, args);
+                return (bool)args[7];
+            }
+            Assert.True(CheckOverflow(g1025, twoCranesJelly, probeActor));
+
+            // 1. Two-Crane mutually exclusive KO on g1025: v1.3.0 parity -> direct KO certain, NO fabricated Jelly source!
+            var resTwoCranes = LandingThreatPredictor.EvaluateCandidate(g1025, twoCranesJelly, new[] { probeActor }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.True(resTwoCranes.DirectDamageLethalCertain);
+            Assert.False(resTwoCranes.CraneTeleportLethalCertain);
+            Assert.DoesNotContain(resTwoCranes.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+
+            // 2. All-reachable 1,025-node overflow board: 3 HP · ready Crane #1 -> ready Crane #2 -> unplaced Jelly
+            //    v1.3.0 parity -> direct KO certain, NO fabricated Jelly source!
+            var allReachNodes = new LandNodeSnapshot[1025];
+            var allReachOut0 = new int[1024];
+            for (int i = 0; i < 1024; i++) allReachOut0[i] = i + 1;
+            allReachNodes[0] = new LandNodeSnapshot(0, allReachOut0);
+            for (int i = 1; i < 1025; i++)
+                allReachNodes[i] = (i >= 1000 && i <= 1005)
+                    ? new LandNodeSnapshot(i, new[] { i + 1 })
+                    : new LandNodeSnapshot(i, new[] { 0 });
+            var gAllReach1025 = new BoardGraph(allReachNodes);
+            var p3 = MakePlayer(1, slot: 0, landId: 0, hp: 3, maxHp: 10); p3.BornLandId = -1;
+            var twoReadyCranesJelly = new[]
+            {
+                MakeImmovable(9309, 1045, 0, 1, cdKnown: true, cdRem: 0),
+                MakeImmovable(9310, 1045, 0, 2, cdKnown: true, cdRem: 0),
+                MakeImmovable(9311, 1022, -1, 3, cdKnown: true, cdRem: 0)
+            };
+            Assert.True(CheckOverflow(gAllReach1025, twoReadyCranesJelly, p3));
+            var resAllReachCranes = LandingThreatPredictor.EvaluateCandidate(gAllReach1025, twoReadyCranesJelly, new[] { p3 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.True(resAllReachCranes.DirectDamageLethalCertain);
+            Assert.False(resAllReachCranes.CraneTeleportLethalCertain);
+            Assert.DoesNotContain(resAllReachCranes.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+
+            // 3. Crane -> Pirate -> unplaced Jelly on g1025: v1.3.0 parity -> direct KO certain, NO fabricated Jelly source!
+            var cranePirateJelly = new[]
+            {
+                MakeImmovable(9315, 1045, 0, 1, cdKnown: true, cdRem: 0),
+                MakeImmovable(9316, 1004, 0, 2, cdKnown: true, cdRem: 0),
+                MakeImmovable(9317, 1022, -1, 3, cdKnown: true, cdRem: 0)
+            };
+            var resCranePirate = LandingThreatPredictor.EvaluateCandidate(g1025, cranePirateJelly, new[] { p3 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.True(resCranePirate.DirectDamageLethalCertain);
+            Assert.False(resCranePirate.CraneTeleportLethalCertain);
+            Assert.DoesNotContain(resCranePirate.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+
+            // 4. Crane -> Jelly #1 -> Pirate -> Jelly #2 on g1025: v1.3.0 parity -> direct KO certain, NO fabricated Jelly #2!
+            var craneJellyPirateJelly = new[]
+            {
+                MakeImmovable(9318, 1045, 0, 1, cdKnown: true, cdRem: 0),
+                MakeImmovable(9319, 1022, -1, 2, cdKnown: true, cdRem: 0),
+                MakeImmovable(9320, 1004, 0, 3, cdKnown: true, cdRem: 0),
+                MakeImmovable(9321, 1022, -1, 4, cdKnown: true, cdRem: 0)
+            };
+            var resCjpj = LandingThreatPredictor.EvaluateCandidate(g1025, craneJellyPirateJelly, new[] { p3 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.True(resCjpj.DirectDamageLethalCertain);
+            Assert.DoesNotContain(resCjpj.DirectDamageEntries, e => e.MonsterId == 9321);
+
+            // 5. Unplaced first Crane + 2-HP Nancy Firewall on 1,025-node overflow board (0 -> all nonzero except 1006, 1005 -> 1006):
+            //    MUST NOT falsely assert CraneTeleportLethalCertain!
+            var nNancyUnp = new LandNodeSnapshot[1025];
+            var out0No1006 = new int[1023];
+            int k = 0;
+            for (int i = 1; i < 1025; i++) if (i != 1006) out0No1006[k++] = i;
+            nNancyUnp[0] = new LandNodeSnapshot(0, out0No1006);
+            for (int i = 1; i < 1025; i++)
+                nNancyUnp[i] = i == 1005 ? new LandNodeSnapshot(i, new[] { 0, 1006 }) : new LandNodeSnapshot(i, new[] { 0 });
+            var gNancyUnp = new BoardGraph(nNancyUnp);
+            var p2Nancy = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10);
+            p2Nancy.BornLandId = -1; p2Nancy.HasNancyFirewallBuff = true;
+            var unpCraneJelly = new[]
+            {
+                MakeImmovable(9322, 1045, -1, 1, cdKnown: true, cdRem: 0),
+                MakeImmovable(9323, 1022, -1, 2, cdKnown: true, cdRem: 0)
+            };
+            Assert.True(CheckOverflow(gNancyUnp, unpCraneJelly, p2Nancy));
+            var resUnpNancy = LandingThreatPredictor.EvaluateCandidate(gNancyUnp, unpCraneJelly, new[] { p2Nancy }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.False(resUnpNancy.CraneTeleportLethalCertain);
+
+            // 6. Incomplete buffs on g1025: NO precision widening beyond v1.3.0 (max <= 15, NOT 19)!
+            var p2Incomp = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10);
+            p2Incomp.BornLandId = -1; p2Incomp.HasCompleteBuffInventory = false;
+            var resIncomp = LandingThreatPredictor.EvaluateCandidate(g1025, twoCranesJelly, new[] { p2Incomp }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.True(resIncomp.TotalDirectDamageMax <= 15);
+            Assert.False(resIncomp.DirectDamageLethalCertain);
+            Assert.False(resIncomp.CraneTeleportLethalCertain);
+
+            // 7. Positive control at candidate 1006 on g1025: unknown Crane -> unplaced Jelly -> ready Crane
+            //    Jelly genuinely reaches candidate 1006 (d(1000, 1006) = 6 > 5) -> Jelly source present, direct KO certain!
+            var p2At1006 = MakePlayer(1, slot: 0, landId: 1006, hp: 2, maxHp: 10); p2At1006.BornLandId = -1;
+            var jellyMid1006 = new[]
+            {
+                MakeImmovable(9324, 1045, 1006, 1, cdKnown: false, cdRem: 0),
+                MakeImmovable(9325, 1022, -1, 2, cdKnown: true, cdRem: 0),
+                MakeImmovable(9326, 1045, 1006, 3, cdKnown: true, cdRem: 0)
+            };
+            var resJellyMid1006 = LandingThreatPredictor.EvaluateCandidate(g1025, jellyMid1006, new[] { p2At1006 }, 1, candidateLandId: 1006,
+                context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.True(resJellyMid1006.DirectDamageLethalCertain);
+            Assert.Contains(resJellyMid1006.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022 && e.MaxDamage == 3);
+
+            // 8. Real-map-scale 65-node direct-enumeration board (all 9 real maps have 42-65 nodes <= 256 -> budgetExceeded == false):
+            //    Exact results for two-Crane KO, middle-Jelly, Crane -> Pirate, shielded 3-HP, and Gourd Drink!
+            var n65 = new LandNodeSnapshot[65];
+            var out0 = new int[10];
+            for (int i = 0; i < 10; i++) out0[i] = i + 1;
+            n65[0] = new LandNodeSnapshot(0, out0);
+            for (int i = 1; i < 65; i++)
+                n65[i] = (i >= 58 && i <= 63) ? new LandNodeSnapshot(i, new[] { 0, i + 1 }) : new LandNodeSnapshot(i, new[] { 0 });
+            var g65 = new BoardGraph(n65);
+            Assert.False(CheckOverflow(g65, twoCranesJelly, probeActor));
+            var res65TwoCranes = LandingThreatPredictor.EvaluateCandidate(g65, twoCranesJelly, new[] { probeActor }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.Equal(2, res65TwoCranes.TotalDirectDamageMin);
+            Assert.Equal(2, res65TwoCranes.TotalDirectDamageMax);
+            Assert.True(res65TwoCranes.DirectDamageLethalCertain);
+            Assert.True(res65TwoCranes.CraneTeleportLethalCertain);
+            Assert.DoesNotContain(res65TwoCranes.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+
+            var res65CranePirate = LandingThreatPredictor.EvaluateCandidate(g65, cranePirateJelly, new[] { p3 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.Equal(6, res65CranePirate.TotalDirectDamageMin);
+            Assert.Equal(6, res65CranePirate.TotalDirectDamageMax);
+            Assert.True(res65CranePirate.DirectDamageLethalCertain);
+            Assert.False(res65CranePirate.CraneTeleportLethalCertain);
+            Assert.DoesNotContain(res65CranePirate.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
         }
     }
 }

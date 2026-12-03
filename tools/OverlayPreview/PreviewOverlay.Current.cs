@@ -1,0 +1,215 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using MonsterPathPredictor.Core;
+
+namespace MonsterPathPredictor.OverlayPreview
+{
+    /// <summary>
+    /// Working-tree profile: mirrors DashedOverlayRenderer.RenderLandingThreatHints / RenderCompactLandingBadgesAndLegend
+    /// step by step, calling the SAME Core tokens, styler, sizer, planner and placement the game DLL calls.
+    /// </summary>
+    internal sealed partial class PreviewOverlay
+    {
+        private enum Style { RiskCard, QuietSafe, Badge, QuietBadge, Legend }
+
+        private readonly Dictionary<int, LandingThreatSeverity> _tagSeverity = new Dictionary<int, LandingThreatSeverity>();
+
+        internal static Color ToColor(OverlayRgba c) => C(c.R, c.G, c.B, c.A);
+
+        private static List<PvLine> ToPv(List<StyledLine> lines, int eff)
+        {
+            var result = new List<PvLine>(lines.Count);
+            foreach (var l in lines)
+            {
+                var pv = new PvLine();
+                foreach (var s in l.Segments)
+                    pv.Segs.Add(new PvSeg { Text = s.Text, Size = Math.Max(8, eff + s.SizeDelta), Bold = s.Bold, Color = ToColor(s.Color) });
+                if (pv.Segs.Count == 0) pv.Segs.Add(new PvSeg { Text = string.Empty, Size = eff, Color = Color.White });
+                result.Add(pv);
+            }
+            return result;
+        }
+
+        private List<StyledLine> StyleFor(string text, Style style, LandingThreatSeverity sev, bool hasTitle)
+        {
+            switch (style)
+            {
+                case Style.RiskCard: return LandingCardStyler.StyleCard(text, sev, hasTitle);
+                case Style.QuietSafe: return LandingCardStyler.StyleQuiet(text, OverlayTokens.Safe);
+                case Style.Badge:
+                case Style.QuietBadge: return LandingCardStyler.StyleBadge(text, sev);
+                default: return LandingCardStyler.StyleLegend(text, t => _tagSeverity.TryGetValue(t, out var s) ? s : LandingThreatSeverity.Low);
+            }
+        }
+
+        private CardBox StyledCard(string text, int fontSize, Color accent, bool compact, float maxW, float maxH, Style style, LandingThreatSeverity sev, bool hasTitle)
+        {
+            bool quiet = style == Style.QuietSafe || style == Style.QuietBadge;
+            var box = new CardBox
+            {
+                Compact = compact,
+                PadX = compact ? OverlayTokens.QuietPadX : OverlayTokens.CardPadX,
+                PadY = compact ? OverlayTokens.QuietPadY : OverlayTokens.CardPadY,
+                LineSpacing = OverlayTokens.CardLineSpacing,
+                Outline = OverlayTokens.CardOutline,
+                BorderWidth = quiet ? OverlayTokens.QuietBorderWidth : OverlayTokens.CardBorderWidth,
+                Border = WithAlpha(accent, quiet ? OverlayTokens.QuietBorderAlpha : OverlayTokens.CardBorderAlpha),
+                Fill = ToColor(quiet ? OverlayTokens.QuietBg : OverlayTokens.CardBg)
+            };
+            var fit = LandingCardSizer.Fit(text, fontSize, compact, box.PadX, box.PadY, maxW, maxH,
+                (string cand, int eff, bool single, out float w, out float h) =>
+                {
+                    _te.Measure(ToPv(StyleFor(cand, style, sev, hasTitle), eff), eff, OverlayTokens.CardLineSpacing, out w, out h);
+                    return true;
+                });
+            box.Ok = fit.MeasureOk;
+            box.Clipped = fit.Clipped;
+            box.W = fit.Width;
+            box.H = fit.Height;
+            box.TextW = fit.TextWidth;
+            box.TextH = fit.TextHeight;
+            box.EffFont = fit.EffectiveFont;
+            box.Lines = ToPv(StyleFor(fit.RenderedText, style, sev, hasTitle), fit.EffectiveFont);
+            return box;
+        }
+
+        /// <summary>Mirror of DashedOverlayRenderer.DrawLandingSeverityMarker.</summary>
+        private void Marker(PointF pt, LandingThreatSeverity sev, Color accent)
+        {
+            var core = ToColor(OverlayTokens.MarkerCore);
+            switch (sev)
+            {
+                case LandingThreatSeverity.Safe: Dot(pt, 5.5f, accent); Dot(pt, 2.8f, core); break;
+                case LandingThreatSeverity.Uncertain: Dot(pt, 6.0f, accent); Dot(pt, 3.0f, core); break;
+                case LandingThreatSeverity.Low: Dot(pt, 5.0f, accent); break;
+                case LandingThreatSeverity.Medium: Dot(pt, 6.0f, accent); break;
+                default: Dot(pt, 10.0f, WithAlpha(accent, 0.30f)); Dot(pt, 6.5f, accent); break;
+            }
+        }
+
+        public void RenderCurrent(Scenario sc)
+        {
+            var tier = OverlayTokens.ResolveTier(_viewW, _viewH);
+            float maxCardW = OverlayTokens.MaxCardWidth(_viewW, tier);
+            float maxCardH = OverlayTokens.MaxCardHeight(_viewH);
+            var visible = new List<(LandingTileThreatSummary S, PointF Pt, Color Accent, int Tag)>();
+            int riskCount = 0;
+            foreach (var s in sc.Summaries)
+            {
+                var pt = sc.TileScreen[s.CandidateLandId];
+                var accent = ToColor(OverlayTokens.SeverityColor(s.Severity));
+                Marker(pt, s.Severity, accent);
+                if (!s.IsSafe) riskCount++;
+                visible.Add((s, pt, accent, visible.Count + 1));
+            }
+            int cardFont = OverlayTokens.CardBodyFont(SettingsFontSize, tier);
+            Log.Add("tier=" + tier + " cardFont=" + cardFont + " visible=" + visible.Count + " risk=" + riskCount);
+            if (OverlayTokens.PreferDenseLayout(tier, visible.Count, riskCount))
+            {
+                Log.Add("current: quiet dense layout (many landing options)");
+                CurrentDense(visible, cardFont);
+                return;
+            }
+
+            int lineMark = _lineOps.Count, pillMark = _pillOps.Count, placedMark = _placed.Count;
+            var stacks = new List<(PointF Anchor, LayoutRect Last)>();
+            bool fallback = false;
+            foreach (var item in visible)
+            {
+                bool quiet = item.S.IsSafe && !item.S.IsConditionalOnCurrentStatus;
+                bool hasTitle = false;
+                string text = quiet ? LandingCardStyler.BuildQuietSafeText(item.S) : LandingCardStyler.BuildRiskCardText(item.S, out hasTitle);
+                var card = StyledCard(text, quiet ? Math.Max(10, cardFont - 1) : cardFont, item.Accent, quiet, maxCardW, maxCardH,
+                    quiet ? Style.QuietSafe : Style.RiskCard, item.S.Severity, hasTitle);
+                if (!card.Ok) continue;
+                int stackIdx = stacks.FindIndex(a => Math.Abs(a.Anchor.X - item.Pt.X) <= 0.5f && Math.Abs(a.Anchor.Y - item.Pt.Y) <= 0.5f);
+                Point2 pref;
+                float gap = OverlayTokens.CardGap;
+                if (stackIdx >= 0)
+                {
+                    pref = OverlayPlacement.StackBelowCenter(stacks[stackIdx].Last, card.W, card.H, OverlayTokens.StackGap);
+                    gap = OverlayTokens.StackGap;
+                }
+                else
+                {
+                    float side = 20f + card.W * 0.5f;
+                    float prefX = (item.Pt.X + side + card.W * 0.5f <= _viewW - 6f) ? item.Pt.X + side : item.Pt.X - side;
+                    float prefY = quiet ? item.Pt.Y - 6f : OverlayTokens.CardCenterYForTitleRow(item.Pt.Y, card.H, OverlayTokens.CardPadY, cardFont);
+                    pref = new Point2(prefX, prefY);
+                }
+                var chosen = Find(pref, card.W, card.H, gap, out bool overlapped);
+                if (overlapped || card.Clipped) { fallback = true; break; }
+                PlaceBox(card, chosen);
+                var rect = new LayoutRect((float)Math.Round(chosen.X - card.W * 0.5f), (float)Math.Round(chosen.Y - card.H * 0.5f), card.W, card.H);
+                if (stackIdx >= 0) stacks[stackIdx] = (item.Pt, rect); else stacks.Add((item.Pt, rect));
+                bool attached = stackIdx >= 0 && Math.Abs(chosen.X - pref.X) < 0.5f && Math.Abs(chosen.Y - pref.Y) < 0.5f;
+                if (attached) continue;
+                if (quiet) Leader(item.Pt, chosen, card.W, card.H, item.Accent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
+                else Leader(item.Pt, chosen, card.W, card.H, item.Accent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
+            }
+            Log.Add("current: " + (fallback ? "dense fallback (overlap/clip)" : "expanded cards"));
+            if (!fallback) return;
+            _lineOps.RemoveRange(lineMark, _lineOps.Count - lineMark);
+            _pillOps.RemoveRange(pillMark, _pillOps.Count - pillMark);
+            _placed.RemoveRange(placedMark, _placed.Count - placedMark);
+            CurrentDense(visible, cardFont);
+        }
+
+        private void CurrentDense(List<(LandingTileThreatSummary S, PointF Pt, Color Accent, int Tag)> visible, int cardFont)
+        {
+            var entries = new List<DenseLegendEntry>();
+            var badgeTexts = new List<string>();
+            _tagSeverity.Clear();
+            foreach (var v in visible)
+            {
+                entries.Add(new DenseLegendEntry(v.Tag, v.S));
+                badgeTexts.Add(LandingBadgeFormatter.FormatCompactTileBadge(v.Tag, v.S));
+                _tagSeverity[v.Tag] = v.S.Severity;
+            }
+            int worst = DenseLegendPlanner.FindWorstEntryIndex(entries);
+            Color legendAccent = worst >= 0 ? visible[worst].Accent : ToColor(OverlayTokens.Safe);
+            float legendMaxW = DenseLegendPlanner.ComputeLegendMaxWidth(_viewW);
+            float legendMaxH = Math.Max(0f, (float)Math.Floor(_viewH) - 12f);
+            var plan = DenseLegendPlanner.Plan(entries, badgeTexts, cardFont, legendMaxW, legendMaxH,
+                (string text, int font, float mw, float mh, out float width) =>
+                {
+                    var probe = StyledCard(text, font, legendAccent, false, mw, mh, Style.Legend, LandingThreatSeverity.Safe, false);
+                    width = probe.W;
+                    return probe.Ok && !probe.Clipped;
+                },
+                groupSafeEntries: true);
+            PlaceLegend(plan, (t, f, mw, mh) => StyledCard(t, f, legendAccent, false, mw, mh, Style.Legend, LandingThreatSeverity.Safe, false));
+
+            int badgeFont = OverlayTokens.BadgeFont(cardFont);
+            float maxBadgeW = Math.Min(160f, _viewW - 12f);
+            float maxBadgeH = Math.Min(36f, _viewH - 12f);
+            for (int i = 0; i < visible.Count; i++)
+            {
+                var item = visible[i];
+                string shown = LandingCardStyler.BuildDenseBadgeText(badgeTexts[i], item.S, plan.SharedBanner);
+                if (TryCurrentBadge(item, shown, badgeFont, maxBadgeW, maxBadgeH)) continue;
+                foreach (var fb in LandingBadgeFormatter.BuildCompactBadgeFallbacks(item.Tag, item.S))
+                {
+                    if (fb == shown) continue;
+                    if (TryCurrentBadge(item, fb, Math.Max(9, badgeFont - 1), maxBadgeW, maxBadgeH)) break;
+                }
+            }
+        }
+
+        private bool TryCurrentBadge((LandingTileThreatSummary S, PointF Pt, Color Accent, int Tag) item, string text, int font, float maxW, float maxH)
+        {
+            bool quiet = item.S.IsSafe;
+            var badge = StyledCard(text, font, item.Accent, true, maxW, maxH, quiet ? Style.QuietBadge : Style.Badge, item.S.Severity, false);
+            if (!badge.Ok || badge.Clipped) return false;
+            float side = 14f + badge.W * 0.5f;
+            float prefX = (item.Pt.X - side - badge.W * 0.5f >= 6f) ? item.Pt.X - side : item.Pt.X + side;
+            var chosen = Find(new Point2(prefX, item.Pt.Y - 4f), badge.W, badge.H, OverlayTokens.BadgeGap, out bool overlap);
+            if (overlap) return false;
+            PlaceBox(badge, chosen);
+            if (quiet) Leader(item.Pt, chosen, badge.W, badge.H, item.Accent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
+            else Leader(item.Pt, chosen, badge.W, badge.H, item.Accent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
+            return true;
+        }
+    }
+}

@@ -147,6 +147,16 @@ dotnet test tests/MonsterPathPredictor.Tests/MonsterPathPredictor.Tests.csproj -
    ```
 3. 输出包位于 `dist/MonsterPathPredictor-1.0.0.zip`，可直接导入 `AstralParty.Toys` 或提交到 `forge.hiynet.com`。
 
+### 离线界面预览（无需启动游戏）
+
+[`tools/OverlayPreview`](tools/OverlayPreview/) 直接编译 `Core/` 源码，用真实的落点评估结果、与游戏内渲染器共享的布局参数（`OverlayTokens` / `LandingCardStyler` / `LandingCardSizer` / `DenseLegendPlanner` / `OverlayPlacement`）生成落点风险卡、紧凑徽章、侧栏图例、路线标签层级与 F10 怪物行的改动前后对比 PNG：
+
+```powershell
+dotnet run --project tools/OverlayPreview/OverlayPreview.csproj -c Release -- <输出目录> both
+```
+
+> 预览不加载 Unity / FairyGUI，字体度量以微软雅黑近似，用于审查布局规则、字号层级、配色与真实文本，不等同于游戏内逐像素截图。
+
 ## 许可
 
 [MIT License](LICENSE)

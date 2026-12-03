@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Offline visual preview for the in-game overlay (landing cards, badges, dense legend, F10 monster rows).
+    Compiles the mod's engine-neutral Core sources directly (same files the game DLL ships) and renders PNGs with
+    System.Drawing. It does NOT load Unity/FairyGUI: text metrics are approximated with Microsoft YaHei, so the
+    output shows layout rules, sizes, colours and real formatted strings — not pixel-exact game frames.
+  -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <AssemblyName>OverlayPreview</AssemblyName>
+    <RootNamespace>MonsterPathPredictor.OverlayPreview</RootNamespace>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\src\MonsterPathPredictor\Core\*.cs" Link="Core\%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

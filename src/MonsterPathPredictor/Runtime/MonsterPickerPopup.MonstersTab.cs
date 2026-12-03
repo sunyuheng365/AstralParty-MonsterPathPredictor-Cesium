@@ -399,14 +399,15 @@ namespace MonsterPathPredictor.Runtime
 
                 float line2Y = rowHeight - 19f;
                 int cdRem = Math.Max(0, st.ActiveSkillCooldownRemaining);
-                string cdSuffix = st.ActiveSkillCooldownCap > 0
-                    ? (" · CD " + cdRem + "/" + st.ActiveSkillCooldownCap)
-                    : string.Empty;
-                string compactCdSuffix = st.ActiveSkillCooldownCap > 0
-                    ? (" CD" + cdRem + "/" + st.ActiveSkillCooldownCap)
-                    : string.Empty;
-                string tileText = "格 #" + st.CurrentLandId + cdSuffix;
-                string compactTileText = "#" + st.CurrentLandId + compactCdSuffix;
+                bool hasCd = st.ActiveSkillCooldownCap > 0;
+                // Text is unchanged from v1.4.0 ("格 #12 · CD 2/3" / "#12 CD2/3"); the CD part additionally gets a
+                // state colour (green = ready, gold = cooling) so cooldown reads by colour AND number.
+                string tilePrefixFull = "格 #" + st.CurrentLandId + (hasCd ? " · " : string.Empty);
+                string cdFullPart = hasCd ? ("CD " + cdRem + "/" + st.ActiveSkillCooldownCap) : string.Empty;
+                string tilePrefixCompact = "#" + st.CurrentLandId + (hasCd ? " " : string.Empty);
+                string cdCompactPart = hasCd ? ("CD" + cdRem + "/" + st.ActiveSkillCooldownCap) : string.Empty;
+                string tileText = tilePrefixFull + cdFullPart;
+                string compactTileText = tilePrefixCompact + cdCompactPart;
                 var tileTf = new GTextField
                 {
                     touchable = false,
@@ -485,7 +486,38 @@ namespace MonsterPathPredictor.Runtime
                 string chosenTile = (tileMeasOk && measuredTileW <= finalTileW + 0.25f) ? tileText : compactTileText;
                 tileTf.SetXY(textX, line2Y);
                 tileTf.SetSize(finalTileW, 16f);
-                FitSingleLineText(tileTf, chosenTile, finalTileW);
+                bool splitCd = false;
+                if (hasCd)
+                {
+                    bool full = string.Equals(chosenTile, tileText, StringComparison.Ordinal);
+                    string prefix = full ? tilePrefixFull : tilePrefixCompact;
+                    string cdPart = full ? cdFullPart : cdCompactPart;
+                    float chosenW = measuredTileW;
+                    bool chosenOk = full || TryMeasureFieldTextWidth(tileTf, chosenTile, out chosenW);
+                    if (chosenOk && chosenW <= finalTileW + 0.25f && TryMeasureFieldTextWidth(tileTf, prefix, out float prefixW) &&
+                        prefixW > 0f && prefixW < finalTileW)
+                    {
+                        Color cdColor = cdRem > 0 ? Gold : Green;
+                        tileTf.SetSize(prefixW + 1f, 16f);
+                        FitSingleLineText(tileTf, prefix, prefixW + 1f);
+                        var cdTf = new GTextField
+                        {
+                            touchable = false,
+                            autoSize = AutoSizeType.None,
+                            singleLine = true,
+                            verticalAlign = VertAlignType.Middle,
+                            // Same weight as the measured run so the split never needs ellipsis trimming.
+                            textFormat = CreateTextFormat(11, cdColor, align: AlignType.Left)
+                        };
+                        float cdW = Math.Max(1f, finalTileW - prefixW);
+                        cdTf.SetXY(textX + prefixW, line2Y);
+                        cdTf.SetSize(cdW, 16f);
+                        FitSingleLineText(cdTf, cdPart, cdW);
+                        row.AddChild(cdTf);
+                        splitCd = true;
+                    }
+                }
+                if (!splitCd) FitSingleLineText(tileTf, chosenTile, finalTileW);
                 row.AddChild(tileTf);
             }
             else

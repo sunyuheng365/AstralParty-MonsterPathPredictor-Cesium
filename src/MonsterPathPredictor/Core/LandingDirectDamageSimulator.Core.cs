@@ -5,6 +5,26 @@ namespace MonsterPathPredictor.Core
 {
     internal static partial class LandingDirectDamageSimulator
     {
+        internal static int ResolveStackedBrewHeal(
+            TrackedPlayer actor,
+            int landId,
+            LandingCandidateKind candidateKind,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            IReadOnlyDictionary<int, int> tileBrewHealTotals)
+        {
+            if (actor == null || actor.IgnoresRoadblocks) return 0;
+            if (tileBrewHealTotals != null && tileBrewHealTotals.TryGetValue(landId, out int explicitBrew) && explicitBrew > 0)
+                return explicitBrew;
+            if (tileStops != null && tileStops.TryGetValue(landId, out var flags))
+            {
+                int stacked = 0;
+                if ((flags & TileStopFlags.ForcedGourdDrink) != 0) stacked += MonsterDiceModel.GourdDrinkHealAmount;
+                if ((flags & TileStopFlags.ForcedImmortalBrew) != 0) stacked += MonsterDiceModel.ImmortalBrewHealAmount;
+                if (stacked > 0) return stacked;
+            }
+            return LandingCandidateSpec.GetBrewHealAmount(candidateKind);
+        }
+
         public static DirectDamageSimulationContext CreateContext(
             BoardGraph board,
             TrackedPlayer actor,
@@ -13,7 +33,12 @@ namespace MonsterPathPredictor.Core
             IReadOnlyList<TrackedPlayer> trackedTeammates,
             int difficulty,
             int mapId,
-            IReadOnlyList<int> knownBornTiles)
+            IReadOnlyList<int> knownBornTiles,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops = null,
+            IReadOnlyDictionary<int, int> tileBrewHealTotals = null,
+            IReadOnlyDictionary<int, int> tileLandTypes = null,
+            int? overrideBrewHeal = null,
+            bool suppressLandTypeEffects = false)
         {
             int tmCount = trackedTeammates != null ? trackedTeammates.Count : 0;
             var meta = new TrackedPlayer[1 + tmCount];
@@ -30,8 +55,55 @@ namespace MonsterPathPredictor.Core
             };
 
             var initPlayers = new DirectDamagePlayerSim[meta.Length];
-            int brewHeal = (!actor.IgnoresRoadblocks) ? LandingCandidateSpec.GetBrewHealAmount(candidateKind) : 0;
-            ctx.ActorBrewHealApplied = brewHeal;
+            // R6-H1: Preserve ALL stacked Gourd/Brew healing on the landing tile regardless of which stop label won.
+            int brewHeal = overrideBrewHeal.HasValue
+                ? Math.Max(0, overrideBrewHeal.Value)
+                : ResolveStackedBrewHeal(actor, actorCandidateLandId, candidateKind, tileStops, tileBrewHealTotals);
+
+            // R6-H7: Apply confirmed ordinary landing HP effects (+2 on Heal/FillingStation/Born) and conservatively
+            // widen & qualify BloodLoss (-2 / variable) or roadblock-contested ordinary heals!
+            int confirmedLandHeal = 0;
+            int optionalLandHeal = 0;
+            int possibleLandDamage = 0;
+            bool landingHpUncertain = false;
+            string landingHpNote = string.Empty;
+            if (!suppressLandTypeEffects)
+            {
+                int landType = 0;
+                bool hasLandType = tileLandTypes != null && tileLandTypes.TryGetValue(actorCandidateLandId, out landType);
+                bool hasRoadblockStop = actor != null && !actor.IgnoresRoadblocks &&
+                    (candidateKind == LandingCandidateKind.ForcedRoadblock ||
+                     candidateKind == LandingCandidateKind.ForcedReinforcedRoadblock ||
+                     (tileStops != null && tileStops.TryGetValue(actorCandidateLandId, out var sf) &&
+                      (sf & (TileStopFlags.ForcedRoadblock | TileStopFlags.ForcedReinforcedRoadblock)) != 0));
+                bool isHealingLand =
+                    (hasLandType && (landType == LandingEvaluationContext.LandTypeHeal ||
+                                     landType == LandingEvaluationContext.LandTypeFillingStation ||
+                                     landType == LandingEvaluationContext.LandTypeBorn)) ||
+                    candidateKind == LandingCandidateKind.OptionalFillingStation ||
+                    candidateKind == LandingCandidateKind.OptionalOwnBorn;
+                if (isHealingLand)
+                {
+                    if (hasRoadblockStop)
+                    {
+                        optionalLandHeal = LandingEvaluationContext.OrdinaryLandingHealAmount;
+                    }
+                    else
+                    {
+                        confirmedLandHeal = LandingEvaluationContext.OrdinaryLandingHealAmount;
+                    }
+                }
+                else if (hasLandType && landType == LandingEvaluationContext.LandTypeBloodLoss)
+                {
+                    possibleLandDamage = LandingEvaluationContext.BloodLossTileDamageAmount;
+                    ctx.HasBloodLossLanding = true;
+                }
+            }
+
+            int totalConfirmedHeal = brewHeal + confirmedLandHeal;
+            ctx.ActorBrewHealApplied = totalConfirmedHeal;
+            ctx.LandingTileHpChangeUncertain = landingHpUncertain;
+            ctx.LandingTileHpChangeNote = landingHpNote;
 
             for (int i = 0; i < meta.Length; i++)
             {
@@ -42,28 +114,46 @@ namespace MonsterPathPredictor.Core
                 // V13-R1-M2: Never substitute unknown MaxHp (<=0) with current Hp, or Whetstone <=50% becomes falsely inactive!
                 int maxCap = p.MaxHp > 0 ? p.MaxHp : 0;
                 bool posUnknown = effLand < 0 || (board != null && !board.Contains(effLand));
-                if (i == 0 && brewHeal > 0)
+                bool bloodLossLethalRisk = false;
+                if (i == 0 && (totalConfirmedHeal > 0 || optionalLandHeal > 0 || possibleLandDamage > 0))
                 {
                     if (p.HasHp)
                     {
                         if (p.MaxHp > 0)
                         {
-                            int healed = Math.Min(p.MaxHp, p.Hp + brewHeal);
-                            hpMin = healed;
-                            hpMax = healed;
+                            int healedMin = Math.Min(p.MaxHp, p.Hp + totalConfirmedHeal);
+                            int healedMax = Math.Min(p.MaxHp, p.Hp + totalConfirmedHeal + optionalLandHeal);
+                            if (possibleLandDamage > 0)
+                            {
+                                hpMin = Math.Max(0, healedMin - possibleLandDamage);
+                                hpMax = Math.Max(0, healedMax - possibleLandDamage);
+                                bloodLossLethalRisk = healedMin <= possibleLandDamage;
+                            }
+                            else
+                            {
+                                hpMin = healedMin;
+                                hpMax = healedMax;
+                            }
                         }
                         else
                         {
-                            // MaxHp unknown: brew heal can increase HP by 0..brewHeal (Codex #8)
-                            hpMin = p.Hp;
-                            hpMax = p.Hp + brewHeal;
+                            if (possibleLandDamage > 0)
+                            {
+                                hpMin = Math.Max(0, p.Hp - possibleLandDamage);
+                                hpMax = Math.Max(0, p.Hp + totalConfirmedHeal + optionalLandHeal - possibleLandDamage);
+                                bloodLossLethalRisk = p.Hp <= possibleLandDamage;
+                            }
+                            else
+                            {
+                                hpMin = p.Hp;
+                                hpMax = p.Hp + totalConfirmedHeal + optionalLandHeal;
+                            }
                         }
                     }
-                    else if (p.MaxHp > 0)
+                    else if (p.MaxHp > 0 && totalConfirmedHeal > 0 && possibleLandDamage == 0)
                     {
-                        // R3-H2 (Recheck #2): A living unknown-HP actor (pre-HP >= 1) on a guaranteed Gourd Drink /
-                        // Immortal Brew tile heals to at least min(MaxHp, 1 + brewHeal) before any monster acts!
-                        hpMin = Math.Min(p.MaxHp, 1 + brewHeal);
+                        // R3-H2 + R6-H1/H7: Living unknown-HP actor (pre-HP >= 1) on confirmed heal tile heals to >= min(MaxHp, 1 + heal)!
+                        hpMin = Math.Min(p.MaxHp, 1 + totalConfirmedHeal);
                     }
                 }
                 initPlayers[i] = new DirectDamagePlayerSim
@@ -83,21 +173,86 @@ namespace MonsterPathPredictor.Core
                     GawuAttentionUncertain = !p.HasCompleteBuffInventory && !p.HasGawuAttentionMark,
                     HandMin = p.HasHandCardCount ? Math.Max(0, p.HandCardCount) : 0,
                     HandMax = p.HasHandCardCount ? Math.Max(0, p.HandCardCount) : int.MaxValue,
-                    PossibleDead = p.HasHp && hpMin <= 0
+                    PossibleDead = (p.HasHp && hpMin <= 0) || bloodLossLethalRisk,
+                    DirectDamagePossibleDead = bloodLossLethalRisk,
+                    DirectDamageGuaranteedDead = bloodLossLethalRisk && hpMax <= 0
                 };
             }
 
             ctx.InitialActorMinHp = actor.HasHp ? initPlayers[0].MinHp : 0;
-            ctx.Frontier.Add(new DirectDamageHistory
+            int initBloodLossDmg = ctx.HasBloodLossLanding ? LandingEvaluationContext.BloodLossTileDamageAmount : 0;
+            var rootHistory = new DirectDamageHistory
             {
                 Players = initPlayers,
-                ActorCumMinDmg = 0,
-                ActorCumMaxDmg = 0,
+                ActorCumMinDmg = initBloodLossDmg,
+                ActorCumMaxDmg = initBloodLossDmg,
                 ProbabilityWeight = 1.0,
                 HasUncertainty = false,
-                ActorAnyHit = false
-            });
+                ActorAnyHit = initBloodLossDmg > 0
+            };
+            if (!TryExpandInitialFiniteHpWorlds(ctx, rootHistory))
+            {
+                ctx.Frontier.Add(rootHistory);
+            }
             return ctx;
+        }
+
+        private const int MaxFiniteHpExpansionBudget = 24;
+
+        /// <summary>
+        /// R6-L1 / R6-H3: When unknown-HP players (or unknown-MaxHp post-heal actor) have a small finite feasible
+        /// HP product (&lt;= 24), expand exact point-HP worlds so consecutive skills (Whetstone breakpoints, victim
+        /// selection, and cumulative damage/KO provenance) preserve joint correlation without fabricating probabilities.
+        /// </summary>
+        private static bool TryExpandInitialFiniteHpWorlds(DirectDamageSimulationContext ctx, DirectDamageHistory root)
+        {
+            if (ctx == null || root == null || root.Players == null || root.Players.Length == 0)
+                return false;
+
+            var expandIndices = new List<int>(4);
+            long totalWorlds = 1;
+            for (int i = 0; i < root.Players.Length; i++)
+            {
+                var ps = root.Players[i];
+                if (ps.MinHp < ps.MaxHp && ps.MaxHp < int.MaxValue && ps.MinHp >= 1)
+                {
+                    int span = ps.MaxHp - ps.MinHp + 1;
+                    if (span <= 1) continue;
+                    totalWorlds *= span;
+                    if (totalWorlds > MaxFiniteHpExpansionBudget)
+                        return false;
+                    expandIndices.Add(i);
+                }
+            }
+            if (expandIndices.Count == 0 || totalWorlds <= 1)
+                return false;
+
+            double worldWeight = root.ProbabilityWeight / totalWorlds;
+            var current = new List<DirectDamageHistory>(1) { root };
+            for (int ei = 0; ei < expandIndices.Count; ei++)
+            {
+                int pi = expandIndices[ei];
+                var next = new List<DirectDamageHistory>((int)totalWorlds);
+                for (int ci = 0; ci < current.Count; ci++)
+                {
+                    var h = current[ci];
+                    int lo = h.Players[pi].MinHp;
+                    int hi = h.Players[pi].MaxHp;
+                    for (int hp = lo; hp <= hi; hp++)
+                    {
+                        var branch = h.Clone();
+                        branch.Players[pi].MinHp = hp;
+                        branch.Players[pi].MaxHp = hp;
+                        branch.Players[pi].HasHp = true;
+                        branch.HasUncertainty = true;
+                        branch.ProbabilityWeight = worldWeight;
+                        next.Add(branch);
+                    }
+                }
+                current = next;
+            }
+            ctx.Frontier.AddRange(current);
+            return true;
         }
 
         /// <summary>
@@ -136,12 +291,21 @@ namespace MonsterPathPredictor.Core
             public readonly int[] PlayerTiles;
             public readonly ExternalCombatEncounter[] Encounters;
             public readonly bool ActorHasKnownBornFallback;
+            public readonly int RequiredOwnSkillMonsterIdx;
+            public readonly HashSet<int> RequiredOwnSkillOrigins;
 
-            public ExternalCombatWorld(int[] playerTiles, ExternalCombatEncounter[] encounters, bool actorHasKnownBornFallback = false)
+            public ExternalCombatWorld(
+                int[] playerTiles,
+                ExternalCombatEncounter[] encounters,
+                bool actorHasKnownBornFallback = false,
+                int requiredOwnSkillMonsterIdx = -1,
+                HashSet<int> requiredOwnSkillOrigins = null)
             {
                 PlayerTiles = playerTiles;
                 Encounters = encounters;
                 ActorHasKnownBornFallback = actorHasKnownBornFallback;
+                RequiredOwnSkillMonsterIdx = requiredOwnSkillMonsterIdx;
+                RequiredOwnSkillOrigins = requiredOwnSkillOrigins;
             }
         }
 
@@ -150,6 +314,18 @@ namespace MonsterPathPredictor.Core
             ExternalCombatWorld w,
             IReadOnlyList<int> knownBornTiles)
         {
+            // R6-M1: When this unplaced monster's own pre-walk skill ran at the same step, match ONLY
+            // movement encounters derived from compatible origin sets (e.g. Jelly dist > 5 shield break
+            // vs dist <= 2 movement reach can NEVER be combined on the same origin)!
+            if (w.RequiredOwnSkillMonsterIdx >= 0 &&
+                h.LastUnplacedSkillMonsterIdx == w.RequiredOwnSkillMonsterIdx &&
+                h.LastUnplacedSkillOrigins != null &&
+                w.RequiredOwnSkillOrigins != null &&
+                !ReferenceEquals(h.LastUnplacedSkillOrigins, w.RequiredOwnSkillOrigins) &&
+                !h.LastUnplacedSkillOrigins.Overlaps(w.RequiredOwnSkillOrigins))
+            {
+                return false;
+            }
             if (w.PlayerTiles == null) return true;
             int len = Math.Min(h.Players.Length, w.PlayerTiles.Length);
             for (int p = 0; p < len; p++)
@@ -241,6 +417,91 @@ namespace MonsterPathPredictor.Core
                     branched?.Add(h);
                     continue;
                 }
+
+                // R6-H3: When movement combat can reduce the actor's surviving HP across a small finite range
+                // [1..MaxHp] within the frontier budget, expand exact surviving point-HP worlds (preserving
+                // ActorCombatPossible = true & HasUncertainty = true) so subsequent Whetstone / highest-HP
+                // multi-skill chains preserve certain-KO provenance instead of losing correlation across intervals!
+                int totalActorHpBranches = 0;
+                bool canExpandActorHp = false;
+                for (int mi = 0; mi < matchedEncounters.Count; mi++)
+                {
+                    var enc = matchedEncounters[mi];
+                    if (enc.ActorHit && h.Players[0].HasHp && !h.Players[0].PossibleDead &&
+                        h.Players[0].MaxHp > 1 && h.Players[0].MaxHp <= 12)
+                    {
+                        totalActorHpBranches += h.Players[0].MaxHp;
+                        canExpandActorHp = true;
+                    }
+                    else
+                    {
+                        totalActorHpBranches += 1;
+                    }
+                }
+                int currentOutCount = branched != null ? branched.Count : hi;
+                int remainingHistories = ctx.Frontier.Count - hi - 1;
+                if (canExpandActorHp &&
+                    (currentOutCount + totalActorHpBranches + remainingHistories) <= MaxFiniteHpExpansionBudget)
+                {
+                    if (branched == null)
+                    {
+                        branched = new List<DirectDamageHistory>(ctx.Frontier.Count + totalActorHpBranches);
+                        for (int prev = 0; prev < hi; prev++) branched.Add(ctx.Frontier[prev]);
+                    }
+                    double encSplitW = h.ProbabilityWeight / matchedEncounters.Count;
+                    for (int mi = 0; mi < matchedEncounters.Count; mi++)
+                    {
+                        var enc = matchedEncounters[mi];
+                        if (enc.ActorHit && h.Players[0].HasHp && !h.Players[0].PossibleDead &&
+                            h.Players[0].MaxHp > 1 && h.Players[0].MaxHp <= 12)
+                        {
+                            int maxSurvHp = h.Players[0].MaxHp;
+                            double hpW = encSplitW / maxSurvHp;
+                            for (int hp = 1; hp <= maxSurvHp; hp++)
+                            {
+                                var eh = h.Clone();
+                                eh.ProbabilityWeight = hpW;
+                                eh.HasUncertainty = true;
+                                eh.ActorCombatPossible = true;
+                                eh.Players[0].MinHp = hp;
+                                eh.Players[0].MaxHp = hp;
+                                eh.Players[0].PossibleDead = false;
+                                if (enc.TmMask != 0UL)
+                                {
+                                    for (int ti = 0; ti + 1 < eh.Players.Length && ti < 63; ti++)
+                                    {
+                                        if ((enc.TmMask & (1UL << ti)) == 0UL) continue;
+                                        eh.Players[1 + ti].MinHp = 0;
+                                        eh.Players[1 + ti].PossibleDead = true;
+                                    }
+                                }
+                                branched.Add(eh);
+                            }
+                        }
+                        else
+                        {
+                            var eh = h.Clone();
+                            eh.ProbabilityWeight = encSplitW;
+                            if (enc.ActorHit && eh.Players[0].MinHp > 1)
+                            {
+                                eh.Players[0].MinHp = 1;
+                                eh.ActorCombatPossible = true;
+                            }
+                            if (enc.TmMask != 0UL)
+                            {
+                                for (int ti = 0; ti + 1 < eh.Players.Length && ti < 63; ti++)
+                                {
+                                    if ((enc.TmMask & (1UL << ti)) == 0UL) continue;
+                                    eh.Players[1 + ti].MinHp = 0;
+                                    eh.Players[1 + ti].PossibleDead = true;
+                                }
+                            }
+                            branched.Add(eh);
+                        }
+                    }
+                    continue;
+                }
+
                 if (matchedEncounters.Count == 1)
                 {
                     var enc = matchedEncounters[0];
@@ -779,6 +1040,11 @@ namespace MonsterPathPredictor.Core
                 folded.ActorCraneGuaranteedLethal &= o.ActorCraneGuaranteedLethal;
                 folded.ActorCombatPossible |= o.ActorCombatPossible;
                 folded.PreStepTmDeadMask &= o.PreStepTmDeadMask;
+                if (folded.LastUnplacedSkillMonsterIdx != o.LastUnplacedSkillMonsterIdx ||
+                    !AreOriginSetsEqual(folded.LastUnplacedSkillOrigins, o.LastUnplacedSkillOrigins))
+                {
+                    folded.LastUnplacedSkillOrigins = null;
+                }
                 for (int pi = 0; pi < folded.Players.Length; pi++)
                 {
                     ref var dst = ref folded.Players[pi];
@@ -822,6 +1088,8 @@ namespace MonsterPathPredictor.Core
                 a.ActorCranePossibleLethal != b.ActorCranePossibleLethal ||
                 a.ActorCraneGuaranteedLethal != b.ActorCraneGuaranteedLethal ||
                 a.ActorCombatPossible != b.ActorCombatPossible ||
+                a.LastUnplacedSkillMonsterIdx != b.LastUnplacedSkillMonsterIdx ||
+                !AreOriginSetsEqual(a.LastUnplacedSkillOrigins, b.LastUnplacedSkillOrigins) ||
                 a.Players.Length != b.Players.Length)
                 return false;
             for (int i = 0; i < a.Players.Length; i++)
@@ -829,6 +1097,13 @@ namespace MonsterPathPredictor.Core
                 if (!a.Players[i].Equals(b.Players[i])) return false;
             }
             return true;
+        }
+
+        private static bool AreOriginSetsEqual(HashSet<int> a, HashSet<int> b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null || a.Count != b.Count) return false;
+            return a.SetEquals(b);
         }
     }
 }

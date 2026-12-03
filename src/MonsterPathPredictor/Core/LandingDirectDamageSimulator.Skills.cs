@@ -24,23 +24,21 @@ namespace MonsterPathPredictor.Core
                 case MonsterDiceModel.HeroIdPirateBoss_1004:
                     if (m.IsDormantSleeping) return SkillCastCertainty.WillNotCast;
                     if (m.ActiveSkillCooldownKnown && m.ActiveSkillCooldownRemaining > 0) return SkillCastCertainty.WillNotCast;
-                    if (m.HasUnresolvedCombatState || !m.ActiveSkillCooldownKnown) return SkillCastCertainty.Uncertain;
                     return SkillCastCertainty.WillCast;
 
                 case MonsterDiceModel.HeroIdOmen_1038:
                     if (difficulty == 0) return SkillCastCertainty.WillNotCast;
                     if (m.ActiveSkillCooldownKnown && m.ActiveSkillCooldownRemaining > 0) return SkillCastCertainty.WillNotCast;
-                    if (difficulty < 0 || !m.ActiveSkillCooldownKnown) return SkillCastCertainty.Uncertain;
                     return SkillCastCertainty.WillCast;
 
                 case MonsterDiceModel.HeroIdDreamAzusa_1026:
                     if (m.ActiveSkillDisabledThisRound) return SkillCastCertainty.WillNotCast;
                     if (m.ActiveSkillCooldownKnown && m.ActiveSkillCooldownRemaining > 0) return SkillCastCertainty.WillNotCast;
-                    return m.ActiveSkillCooldownKnown ? SkillCastCertainty.WillCast : SkillCastCertainty.Uncertain;
+                    return SkillCastCertainty.WillCast;
 
                 default:
                     if (m.ActiveSkillCooldownKnown && m.ActiveSkillCooldownRemaining > 0) return SkillCastCertainty.WillNotCast;
-                    return m.ActiveSkillCooldownKnown ? SkillCastCertainty.WillCast : SkillCastCertainty.Uncertain;
+                    return SkillCastCertainty.WillCast;
             }
         }
 
@@ -94,6 +92,12 @@ namespace MonsterPathPredictor.Core
         {
             if (ctx == null || monster == null || ctx.Frontier.Count == 0)
                 return default;
+            // R6-M1: Clear any previous monster's transient unplaced-origin bucket before advancing the next monster!
+            for (int hi = 0; hi < ctx.Frontier.Count; hi++)
+            {
+                ctx.Frontier[hi].LastUnplacedSkillMonsterIdx = -1;
+                ctx.Frontier[hi].LastUnplacedSkillOrigins = null;
+            }
             // V13-R1-H1: Capture exact cumulative pre-step actor HP & shield bounds from ctx.Frontier BEFORE
             // advancing this monster (already reflecting landing brew heal + all earlier monsters' skills!).
             CapturePreStepActorBounds(ctx, out int preMaxHp, out bool preHasHp, out bool preMayShield, out var preBoundsByLand);
@@ -136,7 +140,7 @@ namespace MonsterPathPredictor.Core
                 stepUncertain = true;
                 acc.AnyUncertain = true;
                 acc.ConditionNote = "位置待确认";
-                var repTiles = CollectRepresentativeUnplacedTiles(ctx, monster, out bool originTruncated, out HashSet<int> omittedPinataOrigins);
+                var repTiles = CollectRepresentativeUnplacedTiles(ctx, monster, out bool originTruncated, out HashSet<int> omittedPinataOrigins, out List<HashSet<int>> originBuckets);
                 if (repTiles.Count == 0)
                 {
                     for (int hi = 0; hi < ctx.Frontier.Count; hi++)
@@ -158,10 +162,16 @@ namespace MonsterPathPredictor.Core
                     var repOut = new List<DirectDamageHistory>(ctx.Frontier.Count * 2);
                     bool repUnc = true;
                     DispatchPlacedSkillTransition(ctx, placedMonster, castCert, acc, allHypotheticalPlayers, repOut, ref repUnc);
+                    HashSet<int> bucketOrigins = (originBuckets != null && ri < originBuckets.Count) ? originBuckets[ri] : null;
                     for (int oi = 0; oi < repOut.Count; oi++)
                     {
                         repOut[oi].HasUncertainty = true;
                         repOut[oi].ProbabilityWeight *= tileScale;
+                        if (bucketOrigins != null)
+                        {
+                            repOut[oi].LastUnplacedSkillMonsterIdx = monsterIdx;
+                            repOut[oi].LastUnplacedSkillOrigins = bucketOrigins;
+                        }
                         nextFrontier.Add(repOut[oi]);
                     }
                 }
@@ -261,10 +271,12 @@ namespace MonsterPathPredictor.Core
             DirectDamageSimulationContext ctx,
             MonsterState monster,
             out bool originTruncated,
-            out HashSet<int> omittedPinataOrigins)
+            out HashSet<int> omittedPinataOrigins,
+            out List<HashSet<int>> originBuckets)
         {
             originTruncated = false;
             omittedPinataOrigins = null;
+            originBuckets = null;
             var result = new List<int>(8);
             if (ctx?.Board == null)
                 return result;
@@ -426,9 +438,11 @@ namespace MonsterPathPredictor.Core
                 return result;
             }
 
-            var seenSigs = new HashSet<string>(StringComparer.Ordinal);
+            var bucketIdxBySig = new Dictionary<string, int>(StringComparer.Ordinal);
+            var buckets = new List<HashSet<int>>(8);
             var sb = new System.Text.StringBuilder(distinctPos.Count * 3 + 16);
             var bearOrder = isBear ? new List<(int Dist, int Slot, int Dpi)>(distinctPos.Count) : null;
+            bool bucketOverflow = false;
             foreach (var node in ctx.Board.ActiveNodes())
             {
                 int tile = node.Id;
@@ -478,15 +492,27 @@ namespace MonsterPathPredictor.Core
                     }
                 }
 
-                if (seenSigs.Add(sb.ToString()))
+                string sig = sb.ToString();
+                if (bucketIdxBySig.TryGetValue(sig, out int bIdx))
                 {
-                    result.Add(tile);
-                    if (result.Count >= 24)
-                    {
-                        ctx.FrontierOverflowUnresolved = true;
-                        break;
-                    }
+                    buckets[bIdx].Add(tile);
                 }
+                else if (result.Count < 24)
+                {
+                    bucketIdxBySig[sig] = buckets.Count;
+                    result.Add(tile);
+                    buckets.Add(new HashSet<int> { tile });
+                }
+                else
+                {
+                    ctx.FrontierOverflowUnresolved = true;
+                    bucketOverflow = true;
+                    break;
+                }
+            }
+            if (!bucketOverflow && buckets.Count == result.Count)
+            {
+                originBuckets = buckets;
             }
             return result;
         }
@@ -657,9 +683,18 @@ namespace MonsterPathPredictor.Core
                         if (capB < 0) capB = 0;
                         if (targetH.Players[pb.Idx].MaxHp > capB)
                         {
-                            targetH.Players[pb.Idx].MaxHp = capB;
-                            if (targetH.Players[pb.Idx].MinHp > capB) targetH.Players[pb.Idx].MinHp = capB;
-                            if (capB <= 0) targetH.Players[pb.Idx].PossibleDead = true;
+                            if (capB <= 0)
+                            {
+                                // R6-H3: Conditioning an earlier-seat competitor down to 0 HP (so a later-seat
+                                // 1-HP rival can win highest-HP targeting) MUST preserve DirectDamageGuaranteedDead
+                                // when the actor's earlier death was caused by direct damage!
+                                MarkConditionedDead(ref targetH.Players[pb.Idx], pb.Idx);
+                            }
+                            else
+                            {
+                                targetH.Players[pb.Idx].MaxHp = capB;
+                                if (targetH.Players[pb.Idx].MinHp > capB) targetH.Players[pb.Idx].MinHp = capB;
+                            }
                         }
                     }
                 }
@@ -2476,6 +2511,29 @@ namespace MonsterPathPredictor.Core
                 HasUnresolved = ctx != null && ctx.FrontierOverflowUnresolved
             };
             if (ctx == null || ctx.Frontier.Count == 0) return res;
+
+            if (ctx.HasBloodLossLanding)
+            {
+                int blDmg = LandingEvaluationContext.BloodLossTileDamageAmount;
+                res.Entries.Add(new LandingDirectDamageEntry(
+                    monsterId: -17L,
+                    monsterName: "天降横祸",
+                    heroId: LandingEvaluationContext.HeroIdBloodLossTile,
+                    skillId: LandingEvaluationContext.SkillIdBloodLossTile,
+                    actionOrderRank: 0,
+                    distanceSteps: 0,
+                    minDamage: blDmg,
+                    maxDamage: blDmg,
+                    hitProbability: 1.0,
+                    hitProbabilityMin: 1.0,
+                    hitProbabilityMax: 1.0,
+                    hasExactHitProbability: true,
+                    hasUnresolvedUpperBound: false,
+                    isCertain: true,
+                    isUncertain: false));
+                res.HasAnyDirectDamage = true;
+                res.HasCertainDirectDamage = true;
+            }
 
             var orderedKeys = new List<int>(ctx.ByMonsterIdx.Keys);
             orderedKeys.Sort();

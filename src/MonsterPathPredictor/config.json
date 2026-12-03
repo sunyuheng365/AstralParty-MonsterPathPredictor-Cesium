@@ -2,18 +2,14 @@
   "configVersion": 3,
   "enabled": true,
   "previewSteps": 12,
-  "dashLength": 12.0,
-  "gapLength": 8.0,
-  "dashSpeed": 26.0,
-  "lineWidth": 4.5,
-  "heightOffset": 0.45,
-  "fontSize": 18,
   "clickRadius": 28.0,
   "clearOnEmptyClick": false,
   "showReasonTag": true,
   "showStepNumbers": true,
   "showDeterministicPercent": false,
   "showLandingThreatHints": true,
+  "showIdleAllPlayerThreats": false,
+  "hideIdleThreatsOnTeammateMove": false,
   "simulateCombatOnFork": true,
   "postCombatMode": "continue",
   "allowNonAggressiveMonsters": true,
@@ -21,6 +17,12 @@
   "closePickerOnSelect": false,
   "clearHotkey": "Escape",
   "excludedPlayerBuffIds": "",
+  "dashLength": 12.0,
+  "gapLength": 8.0,
+  "dashSpeed": 26.0,
+  "lineWidth": 4.5,
+  "heightOffset": 0.45,
+  "fontSize": 18,
   "deterministicColor": "#3DE6FFF5",
   "majorBranchColor": "#FFD138F5",
   "minorBranchColor": "#FF7A47E0",
@@ -35,30 +37,6 @@
     "previewSteps": {
       "zh-Hans": "点击怪物后向前延伸预测的格数 X（范围 1-30，默认 12）",
       "en": "Number of tiles (X) to forecast ahead from the selected monster (1-30, default 12)"
-    },
-    "dashLength": {
-      "zh-Hans": "虚线单段长度（像素，范围 4-40）",
-      "en": "Length of each dash segment in UI pixels (4-40)"
-    },
-    "gapLength": {
-      "zh-Hans": "虚线间隔长度（像素，范围 2-30）",
-      "en": "Gap length between dash segments in UI pixels (2-30)"
-    },
-    "dashSpeed": {
-      "zh-Hans": "虚线缓慢向前流动的速度（像素/秒，范围 0-150，0 为静态虚线）",
-      "en": "Forward marching animation speed of dashes in px/sec (0-150, 0 = static)"
-    },
-    "lineWidth": {
-      "zh-Hans": "虚线线条粗细（像素，范围 1.5-14）",
-      "en": "Stroke thickness of dashed preview lines (1.5-14)"
-    },
-    "heightOffset": {
-      "zh-Hans": "路线与标签相对地块的 3D 高度偏移（0-5）",
-      "en": "3D world Y height offset above tiles (0-5)"
-    },
-    "fontSize": {
-      "zh-Hans": "岔路口概率百分比与说明标签字号（12-36）",
-      "en": "Font size for fork probability badges and tags (12-36)"
     },
     "clickRadius": {
       "zh-Hans": "点击怪物模型外缘时的容差半径（像素，8-120；点在模型内部直接命中）",
@@ -83,6 +61,14 @@
     "showLandingThreatHints": {
       "zh-Hans": "己方掷完骰子选择落点时，在每个可选落点旁自动显示会被怪物追击攻击的概率提示",
       "en": "Automatically display per-tile monster attack probability hints next to each selectable landing tile after rolling dice"
+    },
+    "showIdleAllPlayerThreats": {
+      "zh-Hans": "在玩家非移动时也显示怪物对所有玩家当前位置的攻击概率（默认 false）",
+      "en": "Show monster attack probabilities for all players' current tiles while idle (default false)"
+    },
+    "hideIdleThreatsOnTeammateMove": {
+      "zh-Hans": "队友移动时是否关闭常驻全员受击率提示（默认 false）",
+      "en": "Hide standing all-player threat hints while a teammate is choosing a move (default false)"
     },
     "simulateCombatOnFork": {
       "zh-Hans": "路径经过站有存活玩家的岔路口时，离开该岔路口按战后续走（红蓝箭头）推演",
@@ -111,6 +97,30 @@
     "excludedPlayerBuffIds": {
       "zh-Hans": "额外排除出怪物追踪名单的玩家 Buff ID（逗号分隔，例如隐身类特殊 Buff）",
       "en": "Extra comma-separated player Buff IDs excluded from monster tracking"
+    },
+    "dashLength": {
+      "zh-Hans": "虚线单段长度（像素，范围 4-40）",
+      "en": "Length of each dash segment in UI pixels (4-40)"
+    },
+    "gapLength": {
+      "zh-Hans": "虚线间隔长度（像素，范围 2-30）",
+      "en": "Gap length between dash segments in UI pixels (2-30)"
+    },
+    "dashSpeed": {
+      "zh-Hans": "虚线缓慢向前流动的速度（像素/秒，范围 0-150，0 为静态虚线）",
+      "en": "Forward marching animation speed of dashes in px/sec (0-150, 0 = static)"
+    },
+    "lineWidth": {
+      "zh-Hans": "虚线线条粗细（像素，范围 1.5-14）",
+      "en": "Stroke thickness of dashed preview lines (1.5-14)"
+    },
+    "heightOffset": {
+      "zh-Hans": "路线与标签相对地块的 3D 高度偏移（0-5）",
+      "en": "3D world Y height offset above tiles (0-5)"
+    },
+    "fontSize": {
+      "zh-Hans": "岔路口概率百分比与说明标签字号（12-36）",
+      "en": "Font size for fork probability badges and tags (12-36)"
     },
     "deterministicColor": {
       "zh-Hans": "确定主路线颜色（#RRGGBB 或 #RRGGBBAA）",

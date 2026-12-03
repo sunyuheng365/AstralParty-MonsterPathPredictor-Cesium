@@ -480,6 +480,7 @@ namespace MonsterPathPredictor.Core
             Hint,
             PlayerRow,
             BoardPickToggle,
+            HideIdleOnTeammateMoveToggle,
             NeighborHeader,
             NeighborRow,
             ActionsRow
@@ -526,6 +527,7 @@ namespace MonsterPathPredictor.Core
                 items.Add(new VirtualRowItem(VirtualRowKind.PlayerRow, pRowH, i, 1));
             }
             items.Add(new VirtualRowItem(VirtualRowKind.BoardPickToggle, btnH));
+            items.Add(new VirtualRowItem(VirtualRowKind.HideIdleOnTeammateMoveToggle, btnH));
             if (hasLivingSelected)
             {
                 items.Add(new VirtualRowItem(VirtualRowKind.NeighborHeader, hdrH));

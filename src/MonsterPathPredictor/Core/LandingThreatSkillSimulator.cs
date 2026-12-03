@@ -388,9 +388,10 @@ namespace MonsterPathPredictor.Core
                 return SkillCastCertainty.WillNotCast;
             if (monster.ActiveSkillCooldownKnown && monster.ActiveSkillCooldownRemaining > 0)
                 return SkillCastCertainty.WillNotCast;
-            if (difficulty >= MonsterDiceModel.SwallowHasteMinDifficulty)
-                return monster.ActiveSkillCooldownKnown ? SkillCastCertainty.WillCast : SkillCastCertainty.Uncertain;
-            return SkillCastCertainty.Uncertain;
+            // v1.4.0: Known cooldown > 0 respects on-cooldown; unknown/unready defaults to ready (CD = 0).
+            if (difficulty < 0 || difficulty >= MonsterDiceModel.SwallowHasteMinDifficulty)
+                return SkillCastCertainty.WillCast;
+            return SkillCastCertainty.WillNotCast;
         }
 
         public static SkillCastCertainty ResolveCraneCastCertainty(MonsterState monster, int difficulty)
@@ -401,9 +402,8 @@ namespace MonsterPathPredictor.Core
                 return SkillCastCertainty.WillNotCast;
             if (monster.ActiveSkillCooldownKnown && monster.ActiveSkillCooldownRemaining > 0)
                 return SkillCastCertainty.WillNotCast;
-            if (difficulty >= MonsterDiceModel.CraneTeleportMinDifficulty)
-                return monster.ActiveSkillCooldownKnown ? SkillCastCertainty.WillCast : SkillCastCertainty.Uncertain;
-            return SkillCastCertainty.Uncertain;
+            // v1.4.0: Known cooldown > 0 respects on-cooldown; unknown/unready defaults to ready (CD = 0).
+            return SkillCastCertainty.WillCast;
         }
 
         public static int DirectedDistance(BoardGraph board, int fromLandId, int toLandId)

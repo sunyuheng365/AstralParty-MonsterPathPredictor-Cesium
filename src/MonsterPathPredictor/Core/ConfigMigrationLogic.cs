@@ -11,11 +11,12 @@ namespace MonsterPathPredictor.Core
     {
         public static readonly string[] AllKnownLegacyKeys =
         {
-            "configVersion", "enabled", "previewSteps", "dashLength", "gapLength", "dashSpeed",
-            "lineWidth", "heightOffset", "fontSize", "clickRadius", "clearOnEmptyClick",
-            "showReasonTag", "showStepNumbers", "showDeterministicPercent", "showLandingThreatHints", "simulateCombatOnFork",
+            "configVersion", "enabled", "previewSteps", "clickRadius", "clearOnEmptyClick",
+            "showReasonTag", "showStepNumbers", "showDeterministicPercent", "showLandingThreatHints",
+            "showIdleAllPlayerThreats", "hideIdleThreatsOnTeammateMove", "simulateCombatOnFork",
             "postCombatMode", "allowNonAggressiveMonsters", "pickerHotkey", "closePickerOnSelect",
-            "clearHotkey", "excludedPlayerBuffIds"
+            "clearHotkey", "excludedPlayerBuffIds",
+            "dashLength", "gapLength", "dashSpeed", "lineWidth", "heightOffset", "fontSize"
         };
 
         /// <summary>
@@ -454,6 +455,8 @@ namespace MonsterPathPredictor.Core
             if (before.ShowStepNumbers != after.ShowStepNumbers) _values["showStepNumbers"] = after.ShowStepNumbers;
             if (before.ShowDeterministicPercent != after.ShowDeterministicPercent) _values["showDeterministicPercent"] = after.ShowDeterministicPercent;
             if (before.ShowLandingThreatHints != after.ShowLandingThreatHints) _values["showLandingThreatHints"] = after.ShowLandingThreatHints;
+            if (before.ShowIdleAllPlayerThreats != after.ShowIdleAllPlayerThreats) _values["showIdleAllPlayerThreats"] = after.ShowIdleAllPlayerThreats;
+            if (before.HideIdleThreatsOnTeammateMove != after.HideIdleThreatsOnTeammateMove) _values["hideIdleThreatsOnTeammateMove"] = after.HideIdleThreatsOnTeammateMove;
             if (before.PostCombatMode != after.PostCombatMode) _values["postCombatMode"] = PredictorSettings.FormatPostCombatMode(after.PostCombatMode);
             if (!string.Equals(before.DeterministicColorHex, after.DeterministicColorHex, StringComparison.Ordinal)) _values["deterministicColor"] = after.DeterministicColorHex;
             if (!string.Equals(before.MajorBranchColorHex, after.MajorBranchColorHex, StringComparison.Ordinal)) _values["majorBranchColor"] = after.MajorBranchColorHex;
@@ -508,6 +511,8 @@ namespace MonsterPathPredictor.Core
                     case "showStepNumbers": target.ShowStepNumbers = (bool)kv.Value; break;
                     case "showDeterministicPercent": target.ShowDeterministicPercent = (bool)kv.Value; break;
                     case "showLandingThreatHints": target.ShowLandingThreatHints = (bool)kv.Value; break;
+                    case "showIdleAllPlayerThreats": target.ShowIdleAllPlayerThreats = (bool)kv.Value; break;
+                    case "hideIdleThreatsOnTeammateMove": target.HideIdleThreatsOnTeammateMove = (bool)kv.Value; break;
                     case "postCombatMode": target.PostCombatMode = PredictorSettings.ParsePostCombatMode((string)kv.Value); break;
                     case "deterministicColor": target.DeterministicColorHex = (string)kv.Value; break;
                     case "majorBranchColor": target.MajorBranchColorHex = (string)kv.Value; break;
@@ -938,6 +943,8 @@ namespace MonsterPathPredictor.Core
                 ShowStepNumbers = store.GetBool("showStepNumbers", true),
                 ShowDeterministicPercent = store.GetBool("showDeterministicPercent", false),
                 ShowLandingThreatHints = store.GetBool("showLandingThreatHints", true),
+                ShowIdleAllPlayerThreats = store.GetBool("showIdleAllPlayerThreats", false),
+                HideIdleThreatsOnTeammateMove = store.GetBool("hideIdleThreatsOnTeammateMove", false),
                 SimulateCombatOnFork = store.GetBool("simulateCombatOnFork", true),
                 PostCombatMode = PredictorSettings.ParsePostCombatMode(store.GetString("postCombatMode", "continue")),
                 AllowNonAggressiveMonsters = store.GetBool("allowNonAggressiveMonsters", true),

@@ -16,6 +16,14 @@ namespace MonsterPathPredictor.Runtime
         {
             public int NodeId;
             public TileStopFlags ForcedStopFlags;
+            public int BrewHealTotal;
+        }
+
+        private static int GetBrewHealContribution(int buffId)
+        {
+            if (buffId == MonsterDiceModel.BuffIdGourdDrink_1301204) return MonsterDiceModel.GourdDrinkHealAmount;
+            if (buffId == MonsterDiceModel.BuffIdImmortalBrew_1301206) return MonsterDiceModel.ImmortalBrewHealAmount;
+            return 0;
         }
 
         private sealed class LandBuffUpdateRecord
@@ -265,6 +273,8 @@ namespace MonsterPathPredictor.Runtime
             new Dictionary<long, (long EventSeq, int CastRound, int SkillId)>(8);
         private readonly Dictionary<long, (int CastRound, int SkillId, int IncarnationToken, bool IsExplicitPayload)> _lastKeyedCastByMonster =
             new Dictionary<long, (int CastRound, int SkillId, int IncarnationToken, bool IsExplicitPayload)>(8);
+        private readonly Dictionary<long, (int SkillId, int Cap, int BaseRemaining, int BaseRound, bool NeedsLiveCapRead)> _extraDisplaySkillCdByMonster =
+            new Dictionary<long, (int SkillId, int Cap, int BaseRemaining, int BaseRound, bool NeedsLiveCapRead)>(8);
         private long _lastAppliedRoundEventSeq;
         private int _cooldownIncarnationCounter = 1;
         private int _currentDifficulty = -1;
@@ -273,13 +283,17 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<LandBuffUpdateRecord> _drainLandBuffsBuf = new List<LandBuffUpdateRecord>(16);
         private readonly List<LandBuffUpdateRecord> _parkedOtherMatchLandBuffs = new List<LandBuffUpdateRecord>(8);
         private readonly Dictionary<int, TileStopFlags> _protocolRoadblockByLand = new Dictionary<int, TileStopFlags>(16);
+        private readonly Dictionary<int, int> _protocolBrewHealByLand = new Dictionary<int, int>(16);
         private bool _hasProtocolLandBuffBaseline;
         private int _protocolLandBuffLayoutGen = -1;
         private readonly Dictionary<int, TileStopFlags> _pendingSnapshotRoadblockByLand = new Dictionary<int, TileStopFlags>(16);
+        private readonly Dictionary<int, int> _pendingSnapshotBrewHealByLand = new Dictionary<int, int>(16);
         private bool _hasPendingSnapshotRoadblockBaseline;
         private bool _protocolRoadblockPendingBoardAck;
         private int _protocolRoadblockPendingMapIndex = -1;
         private Dictionary<int, TileStopFlags> _tileStopMap = new Dictionary<int, TileStopFlags>(32);
+        private Dictionary<int, int> _tileBrewHealMap = new Dictionary<int, int>(16);
+        private Dictionary<int, int> _tileLandTypeMap = new Dictionary<int, int>(64);
         private Dictionary<int, int> _bornLandBySlot = new Dictionary<int, int>(8);
         private long _tileStopRevision = 1;
 
@@ -297,6 +311,8 @@ namespace MonsterPathPredictor.Runtime
         public int CurrentDifficulty => _currentDifficulty;
         public int CurrentLayoutGeneration => AtomicRead(ref _layoutGeneration);
         public IReadOnlyDictionary<int, TileStopFlags> TileStopMap => _tileStopMap;
+        internal IReadOnlyDictionary<int, int> TileBrewHealMap => _tileBrewHealMap;
+        internal IReadOnlyDictionary<int, int> TileLandTypeMap => _tileLandTypeMap;
         public long TileStopRevision => _tileStopRevision;
         public ActiveMovePrompt CurrentMovePrompt => _activeMovePrompt;
         public long ActiveMovePromptRevision => _activeMovePromptRevision;
@@ -320,16 +336,21 @@ namespace MonsterPathPredictor.Runtime
             _lastMonsterIncarnationByUnit.Clear();
             _unkeyedCastInfoByMonster.Clear();
             _lastKeyedCastByMonster.Clear();
+            _extraDisplaySkillCdByMonster.Clear();
             _cooldownIncarnationCounter = 1;
             _currentDifficulty = -1;
             _protocolRoadblockByLand.Clear();
+            _protocolBrewHealByLand.Clear();
             _hasProtocolLandBuffBaseline = false;
             _protocolLandBuffLayoutGen = -1;
             _pendingSnapshotRoadblockByLand.Clear();
+            _pendingSnapshotBrewHealByLand.Clear();
             _hasPendingSnapshotRoadblockBaseline = false;
             _protocolRoadblockPendingBoardAck = false;
             _protocolRoadblockPendingMapIndex = -1;
             _tileStopMap.Clear();
+            _tileBrewHealMap.Clear();
+            _tileLandTypeMap.Clear();
             _bornLandBySlot.Clear();
             _tileStopRevision++;
             _activeMovePrompt = default;
@@ -403,12 +424,15 @@ namespace MonsterPathPredictor.Runtime
             _knownMonsterHeroIdByUnit.Clear();
             _unkeyedCastInfoByMonster.Clear();
             _lastKeyedCastByMonster.Clear();
+            _extraDisplaySkillCdByMonster.Clear();
             _protocolRoadblockByLand.Clear();
+            _protocolBrewHealByLand.Clear();
             _hasProtocolLandBuffBaseline = false;
             int curLayoutGen = AtomicRead(ref _layoutGeneration);
             _protocolLandBuffLayoutGen = curLayoutGen;
             InvalidateV13StateAtSnapshotBoundary(resetSeq, curLayoutGen, clearContinuousIncarnationState, snapshotRound, isReplaySnapshotSeek, isSameRoundReplaySeek, snapshotMonsters);
             _pendingSnapshotRoadblockByLand.Clear();
+            _pendingSnapshotBrewHealByLand.Clear();
             _hasPendingSnapshotRoadblockBaseline = false;
             _protocolRoadblockPendingBoardAck = false;
             _protocolRoadblockPendingMapIndex = -1;
@@ -537,6 +561,7 @@ namespace MonsterPathPredictor.Runtime
                 {
                     _hasProtocolLandBuffBaseline = false;
                     _protocolRoadblockByLand.Clear();
+                    _protocolBrewHealByLand.Clear();
                     anyEffectiveStateChange = true;
                 }
             }
@@ -578,6 +603,7 @@ namespace MonsterPathPredictor.Runtime
                 if (_protocolLandBuffLayoutGen != curLayoutGen)
                 {
                     _protocolRoadblockByLand.Clear();
+                    _protocolBrewHealByLand.Clear();
                     _protocolLandBuffLayoutGen = curLayoutGen;
                 }
                 if (rec.Nodes != null)
@@ -589,12 +615,20 @@ namespace MonsterPathPredictor.Runtime
                         var prevTileStopFlags = _tileStopMap.TryGetValue(delta.NodeId, out var prevFlags)
                             ? (prevFlags & TileStopFlags.ForcedStopAnyMask)
                             : TileStopFlags.None;
-                        // R3-M9 + v1.3: Compare effective forced-stop flags (preserving distinct roadblock / reinforced / gourd / brew bits)
-                        // so an explicit 1013 clear or type change ALWAYS advances _appliedStateRevision!
+                        bool hadBrewEntry = _protocolBrewHealByLand.TryGetValue(delta.NodeId, out int prevProtoBrew);
+                        int prevTileBrew = _tileBrewHealMap.TryGetValue(delta.NodeId, out int tb) ? tb : 0;
+                        // R3-M9 + v1.3 + R6-H1: Compare effective forced-stop flags AND exact stacked brew heal total
+                        // so adding/removing a stacked Gourd/Brew ALWAYS advances _appliedStateRevision!
                         var prevEffectiveFlags = hadProtoEntry ? prevVal : (!_hasProtocolLandBuffBaseline ? prevTileStopFlags : TileStopFlags.None);
+                        int prevEffectiveBrew = hadBrewEntry ? prevProtoBrew : (!_hasProtocolLandBuffBaseline ? prevTileBrew : 0);
                         _protocolRoadblockByLand[delta.NodeId] = delta.ForcedStopFlags;
-                        if (prevEffectiveFlags != delta.ForcedStopFlags || (!hadProtoEntry && !_hasProtocolLandBuffBaseline))
+                        _protocolBrewHealByLand[delta.NodeId] = delta.BrewHealTotal;
+                        if (prevEffectiveFlags != delta.ForcedStopFlags ||
+                            prevEffectiveBrew != delta.BrewHealTotal ||
+                            (!hadProtoEntry && !_hasProtocolLandBuffBaseline))
+                        {
                             anyEffectiveStateChange = true;
+                        }
                     }
                 }
             }
@@ -820,15 +854,20 @@ namespace MonsterPathPredictor.Runtime
             _lastMonsterIncarnationByUnit.Clear();
             _unkeyedCastInfoByMonster.Clear();
             _lastKeyedCastByMonster.Clear();
+            _extraDisplaySkillCdByMonster.Clear();
             _currentDifficulty = -1;
             _protocolRoadblockByLand.Clear();
+            _protocolBrewHealByLand.Clear();
             _hasProtocolLandBuffBaseline = false;
             _protocolLandBuffLayoutGen = newLayoutGen;
             _pendingSnapshotRoadblockByLand.Clear();
+            _pendingSnapshotBrewHealByLand.Clear();
             _hasPendingSnapshotRoadblockBaseline = false;
             _protocolRoadblockPendingBoardAck = false;
             _protocolRoadblockPendingMapIndex = -1;
             _tileStopMap.Clear();
+            _tileBrewHealMap.Clear();
+            _tileLandTypeMap.Clear();
             _bornLandBySlot.Clear();
             _tileStopRevision++;
             _activeMovePrompt = default;
@@ -845,9 +884,15 @@ namespace MonsterPathPredictor.Runtime
             {
                 _protocolRoadblockByLand[kv.Key] = kv.Value;
             }
+            _protocolBrewHealByLand.Clear();
+            foreach (var kv in _pendingSnapshotBrewHealByLand)
+            {
+                _protocolBrewHealByLand[kv.Key] = kv.Value;
+            }
             _hasProtocolLandBuffBaseline = _hasPendingSnapshotRoadblockBaseline;
             _protocolLandBuffLayoutGen = targetLayoutGen;
             _pendingSnapshotRoadblockByLand.Clear();
+            _pendingSnapshotBrewHealByLand.Clear();
             _hasPendingSnapshotRoadblockBaseline = false;
             _protocolRoadblockPendingBoardAck = false;
             _protocolRoadblockPendingMapIndex = -1;
@@ -888,17 +933,21 @@ namespace MonsterPathPredictor.Runtime
             else
             {
                 _protocolRoadblockByLand.Clear();
+                _protocolBrewHealByLand.Clear();
                 _hasProtocolLandBuffBaseline = false;
                 _protocolLandBuffLayoutGen = newLayoutGen;
                 if (!retainPendingForUnmatchedTargetMap)
                 {
                     _pendingSnapshotRoadblockByLand.Clear();
+                    _pendingSnapshotBrewHealByLand.Clear();
                     _hasPendingSnapshotRoadblockBaseline = false;
                     _protocolRoadblockPendingBoardAck = false;
                     _protocolRoadblockPendingMapIndex = -1;
                 }
             }
             _tileStopMap.Clear();
+            _tileBrewHealMap.Clear();
+            _tileLandTypeMap.Clear();
             _bornLandBySlot.Clear();
             _tileStopRevision++;
             OnV13BoardTopologyChanged(newLayoutGen);
@@ -929,6 +978,7 @@ namespace MonsterPathPredictor.Runtime
                 var wrap = msg.Buffs[i];
                 if (wrap == null || wrap.NodeId < 0) continue;
                 TileStopFlags forcedFlags = TileStopFlags.None;
+                int brewHealTotal = 0;
                 if (wrap.BuffArr != null && wrap.BuffArr.Buffs != null)
                 {
                     foreach (var kv in wrap.BuffArr.Buffs)
@@ -937,10 +987,11 @@ namespace MonsterPathPredictor.Runtime
                         if (b != null)
                         {
                             forcedFlags |= MonsterDiceModel.ClassifyForcedStopLandBuff(b.BuffId);
+                            brewHealTotal += GetBrewHealContribution(b.BuffId);
                         }
                     }
                 }
-                deltas.Add(new LandBuffNodeDelta { NodeId = wrap.NodeId, ForcedStopFlags = forcedFlags });
+                deltas.Add(new LandBuffNodeDelta { NodeId = wrap.NodeId, ForcedStopFlags = forcedFlags, BrewHealTotal = brewHealTotal });
             }
             if (deltas.Count == 0) return;
 
@@ -1212,17 +1263,19 @@ namespace MonsterPathPredictor.Runtime
                 var arr = kv.Value;
                 if (nodeId < 0 || arr == null || arr.Buffs == null) continue;
                 TileStopFlags forcedFlags = TileStopFlags.None;
+                int brewHealTotal = 0;
                 foreach (var bkv in arr.Buffs)
                 {
                     var b = bkv.Value;
                     if (b != null)
                     {
                         forcedFlags |= MonsterDiceModel.ClassifyForcedStopLandBuff(b.BuffId);
+                        brewHealTotal += GetBrewHealContribution(b.BuffId);
                     }
                 }
-                if (forcedFlags != TileStopFlags.None)
+                if (forcedFlags != TileStopFlags.None || brewHealTotal > 0)
                 {
-                    nodes.Add(new LandBuffNodeDelta { NodeId = nodeId, ForcedStopFlags = forcedFlags });
+                    nodes.Add(new LandBuffNodeDelta { NodeId = nodeId, ForcedStopFlags = forcedFlags, BrewHealTotal = brewHealTotal });
                 }
             }
             return nodes;
@@ -1325,10 +1378,13 @@ namespace MonsterPathPredictor.Runtime
                     if (pendingBoardForSnapshot)
                     {
                         _pendingSnapshotRoadblockByLand.Clear();
+                        _pendingSnapshotBrewHealByLand.Clear();
                         for (int i = 0; i < snapshotRoadblocks.Count; i++)
                         {
                             if (snapshotRoadblocks[i].ForcedStopFlags != TileStopFlags.None)
                                 _pendingSnapshotRoadblockByLand[snapshotRoadblocks[i].NodeId] = snapshotRoadblocks[i].ForcedStopFlags;
+                            if (snapshotRoadblocks[i].BrewHealTotal > 0)
+                                _pendingSnapshotBrewHealByLand[snapshotRoadblocks[i].NodeId] = snapshotRoadblocks[i].BrewHealTotal;
                         }
                         _hasPendingSnapshotRoadblockBaseline = true;
                         _protocolRoadblockPendingBoardAck = true;
@@ -1337,14 +1393,18 @@ namespace MonsterPathPredictor.Runtime
                     else
                     {
                         _pendingSnapshotRoadblockByLand.Clear();
+                        _pendingSnapshotBrewHealByLand.Clear();
                         _hasPendingSnapshotRoadblockBaseline = false;
                         _protocolRoadblockPendingBoardAck = false;
                         _protocolRoadblockPendingMapIndex = -1;
                         _protocolRoadblockByLand.Clear();
+                        _protocolBrewHealByLand.Clear();
                         for (int i = 0; i < snapshotRoadblocks.Count; i++)
                         {
                             if (snapshotRoadblocks[i].ForcedStopFlags != TileStopFlags.None)
                                 _protocolRoadblockByLand[snapshotRoadblocks[i].NodeId] = snapshotRoadblocks[i].ForcedStopFlags;
+                            if (snapshotRoadblocks[i].BrewHealTotal > 0)
+                                _protocolBrewHealByLand[snapshotRoadblocks[i].NodeId] = snapshotRoadblocks[i].BrewHealTotal;
                         }
                         _hasProtocolLandBuffBaseline = true;
                         _protocolLandBuffLayoutGen = AtomicRead(ref _layoutGeneration);
@@ -1516,6 +1576,7 @@ namespace MonsterPathPredictor.Runtime
                 _lastMonsterIncarnationByUnit.Remove(unitId);
                 _unkeyedCastInfoByMonster.Remove(unitId);
                 _lastKeyedCastByMonster.Remove(unitId);
+                _extraDisplaySkillCdByMonster.Remove(unitId);
                 _skillCooldownTracker.Remove(unitId);
                 _lonelyHasteTracker.Remove(unitId);
                 ClearV13UnitState(unitId, cutoffSeq);
@@ -1562,6 +1623,73 @@ namespace MonsterPathPredictor.Runtime
             _lonelyHasteTracker.Resolve(monsterId, extraAddMove, out hasLonelyHasteBuff, out hasLonelyHasteKnown);
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static bool TryReadSkillConfigRoundUnchecked(int skillId, out int round)
+        {
+            round = 0;
+            if (StaticConfigure.Skill != null &&
+                StaticConfigure.Skill.InfoDict != null &&
+                StaticConfigure.Skill.InfoDict.TryGetValue(skillId, out var cfg) &&
+                cfg != null &&
+                cfg.Round > 0 &&
+                cfg.Round <= MonsterSkillCooldownTracker.MaxPlausibleCooldown)
+            {
+                round = cfg.Round;
+                return true;
+            }
+            return false;
+        }
+
+        private static bool TryReadSkillConfigRound(int skillId, out int round)
+        {
+            round = 0;
+            if (skillId <= 0) return false;
+            try
+            {
+                return TryReadSkillConfigRoundUnchecked(skillId, out round);
+            }
+            catch { return false; }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static bool HasMonsterConfigActiveSkillUnchecked(int hid)
+        {
+            return hid > 0 && StaticConfigure.Monster != null &&
+                   StaticConfigure.Monster.InfoDict != null &&
+                   StaticConfigure.Monster.InfoDict.TryGetValue(hid, out var mInfo) &&
+                   mInfo != null && mInfo.ActiveSkill != 0;
+        }
+
+        private static bool ShouldShowNonModeledMonsterSkillCd(BattlePlayerData pd, int heroId)
+        {
+            if (pd == null || pd.player == null) return false;
+            try
+            {
+                var config = pd.player.characterConfig;
+                if (config != null && config.MonsterType == MonsterType.Boss) return true;
+                int hid = heroId > 0 ? heroId : (pd.player.Hero != null ? pd.player.Hero.HeroId : 0);
+                if (HasMonsterConfigActiveSkillUnchecked(hid))
+                {
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static int TryReadLivePropertyActiveCd(BattlePlayerData pd)
+        {
+            if (pd == null) return 0;
+            try
+            {
+                var prop = pd.Property;
+                if (prop != null && prop.activeSkillCD != null)
+                    return prop.activeSkillCD.Value;
+            }
+            catch { }
+            return 0;
+        }
+
         private static bool TryReadCastSkillCdFromPlayerData(
             BattlePlayerData pd,
             int skillId,
@@ -1573,6 +1701,22 @@ namespace MonsterPathPredictor.Runtime
             if (pd == null || skillId <= 0) return false;
             try
             {
+                // v1.4.0: Read live Property.activeSkillCD.Value FIRST (matching CombatOddsMod / server write target
+                // after UseEffectCardS2C; Hero.SkillCds is a stale snapshot that does NOT update on live casts!).
+                int propCd = TryReadLivePropertyActiveCd(pd);
+                if (propCd >= MonsterSkillCooldownTracker.SentinelCooldownThreshold)
+                {
+                    appliedCd = propCd;
+                    isSentinel = true;
+                    return true;
+                }
+                if (propCd > 0 && propCd <= MonsterSkillCooldownTracker.MaxPlausibleCooldown)
+                {
+                    appliedCd = propCd;
+                    isSentinel = false;
+                    return true;
+                }
+
                 var hero = pd.player != null ? pd.player.Hero : null;
                 if (hero != null && hero.SkillCds != null && hero.SkillCds.TryGetValue(skillId, out int keyedCd))
                 {
@@ -1588,7 +1732,6 @@ namespace MonsterPathPredictor.Runtime
                         isSentinel = false;
                         return true;
                     }
-                    return false;
                 }
                 int fallbackCd = pd.SkillCD;
                 if (fallbackCd >= MonsterSkillCooldownTracker.SentinelCooldownThreshold)
@@ -1600,6 +1743,21 @@ namespace MonsterPathPredictor.Runtime
                 if (fallbackCd > 0 && fallbackCd <= MonsterSkillCooldownTracker.MaxPlausibleCooldown)
                 {
                     appliedCd = fallbackCd;
+                    isSentinel = false;
+                    return true;
+                }
+
+                if (TryReadSkillConfigRound(skillId, out int cfgRound))
+                {
+                    appliedCd = cfgRound;
+                    isSentinel = false;
+                    return true;
+                }
+                int heroId = MonsterDiceModel.ResolveHeroIdForActiveSkill(skillId, hero != null ? hero.HeroId : 0);
+                int defCd = heroId > 0 ? MonsterDiceModel.GetDefaultModeledSkillCooldown(heroId) : 0;
+                if (defCd > 0 && defCd <= MonsterSkillCooldownTracker.MaxPlausibleCooldown)
+                {
+                    appliedCd = defCd;
                     isSentinel = false;
                     return true;
                 }
@@ -1634,15 +1792,28 @@ namespace MonsterPathPredictor.Runtime
             // R1-H6: Enforce unified _lastFullSnapshotResetSeq cutoff (covering BOTH explicit snapshots AND inferred reconnects)!
             if (_lastFullSnapshotResetSeq > 0 && sk.EventSeq > 0 && sk.EventSeq <= _lastFullSnapshotResetSeq)
                 return false;
-            if (!MonsterDiceModel.IsModeledActiveSkillId(sk.SkillId)) return false;
+            int round = resolvedRound > 0
+                ? resolvedRound
+                : (sk.CapturedRound > 0 ? sk.CapturedRound : Math.Max(1, _roundTracker.EffectiveRoundNumber));
+
+            if (!MonsterDiceModel.IsModeledActiveSkillId(sk.SkillId))
+            {
+                // v1.4.0: Track non-modeled active-skill casts for F10 monster list CD display (matching CombatOddsMod).
+                if (sk.SkillId > 0)
+                {
+                    int cap = 0;
+                    if (!sk.IsSentinelCd && sk.AppliedCd > 0 && sk.AppliedCd <= MonsterSkillCooldownTracker.MaxPlausibleCooldown)
+                        cap = sk.AppliedCd;
+                    else if (TryReadSkillConfigRound(sk.SkillId, out int cfgR))
+                        cap = cfgR;
+                    _extraDisplaySkillCdByMonster[sk.CasterPlayerId] = (sk.SkillId, cap, cap, round, !sk.FromRawProtocol || cap <= 0);
+                }
+                return false;
+            }
             int cachedHeroId = ResolveCachedMonsterHeroId(sk.CasterPlayerId);
             int heroId = MonsterDiceModel.ResolveHeroIdForActiveSkill(sk.SkillId, cachedHeroId);
             // V13-R1-M15: Reject any skill incompatible with the identified caster hero before mutating cooldown!
             if (heroId <= 0 || (cachedHeroId > 0 && cachedHeroId != heroId)) return false;
-
-            int round = resolvedRound > 0
-                ? resolvedRound
-                : (sk.CapturedRound > 0 ? sk.CapturedRound : Math.Max(1, _roundTracker.EffectiveRoundNumber));
 
             // R3-M3 + R4-M4: Keyed wire 5056 ALWAYS takes precedence over unkeyed SDK GameEvents.SkillUsed
             // for the SAME accepted incarnation, and only publishes a deduplication marker when accepted!
@@ -1730,68 +1901,122 @@ namespace MonsterPathPredictor.Runtime
             out int remainingCd,
             out bool cdKnown)
         {
+            ResolveMonsterActiveSkillDisplayCd(pd, monsterId, heroId, awaitingHeroReplacement, out remainingCd, out cdKnown, out _);
+        }
+
+        private void ResolveMonsterActiveSkillDisplayCd(
+            BattlePlayerData pd,
+            long monsterId,
+            int heroId,
+            bool awaitingHeroReplacement,
+            out int remainingCd,
+            out bool cdKnown,
+            out int cdCap)
+        {
             remainingCd = -1;
             cdKnown = false;
-            if (!MonsterDiceModel.HasUpcomingModeledActiveSkill(heroId)) return;
+            cdCap = 0;
 
             int curRound = Math.Max(1, _roundTracker.EffectiveRoundNumber);
-            if (_skillCooldownTracker.TryGetRemaining(monsterId, curRound, out int tracked))
+            if (MonsterDiceModel.HasUpcomingModeledActiveSkill(heroId))
             {
-                remainingCd = tracked;
-                cdKnown = true;
-                return;
-            }
-            if (_skillCooldownTracker.IsUnitOverflowedUnknown(monsterId) || awaitingHeroReplacement || pd == null)
-                return;
+                int modeledSkillId = MonsterDiceModel.GetModeledActiveSkillId(heroId);
+                int defaultCap = TryReadSkillConfigRound(modeledSkillId, out int cfgRound)
+                    ? cfgRound
+                    : MonsterDiceModel.GetDefaultModeledSkillCooldown(heroId);
+                cdCap = defaultCap;
 
-            // R2-M1: If an unkeyed SDK SkillUsed fired before BattleLogic wrote Hero.SkillCds / SkillCD,
-            // resolve it ONLY in the same round when live state carries a valid positive non-sentinel value.
-            if (_unkeyedCastInfoByMonster.TryGetValue(monsterId, out var unkeyed))
-            {
-                if (curRound == unkeyed.CastRound &&
-                    TryReadCastSkillCdFromPlayerData(pd, unkeyed.SkillId, out int liveCd, out bool liveSentinel))
+                if (_skillCooldownTracker.TryGetRemaining(monsterId, curRound, out int tracked))
                 {
-                    _unkeyedCastInfoByMonster.Remove(monsterId);
-                    if (!liveSentinel &&
-                        _skillCooldownTracker.ResolveUnknownCastCooldown(
-                            monsterId,
-                            heroId,
-                            unkeyed.SkillId,
-                            liveCd,
-                            unkeyed.CastRound,
-                            unkeyed.EventSeq))
-                    {
-                        remainingCd = liveCd;
-                        cdKnown = true;
-                    }
+                    remainingCd = tracked;
+                    cdKnown = true;
+                    if (tracked > cdCap) cdCap = tracked;
+                    return;
                 }
-                return;
-            }
 
-            // R1-M8: Seed fallback from verified Hero.SkillCds ONCE at the snapshot's boundary round so
-            // subsequent rounds properly decrement instead of returning a frozen snapshot counter forever!
-            if (_hasSeenFreshFullSnapshot && !_skillCooldownTracker.ContainsEntry(monsterId))
-            {
-                try
+                if (!awaitingHeroReplacement && pd != null && _unkeyedCastInfoByMonster.TryGetValue(monsterId, out var unkeyed))
                 {
-                    var hero = pd.player != null ? pd.player.Hero : null;
-                    if (hero != null && hero.SkillCds != null &&
-                        MonsterSkillCooldownTracker.TryExtractSnapshotSkillCd(heroId, hero.SkillCds, out int snapCd))
+                    if (curRound == unkeyed.CastRound &&
+                        TryReadCastSkillCdFromPlayerData(pd, unkeyed.SkillId, out int liveCd, out bool liveSentinel))
                     {
-                        int seedRound = _hasSnapshotBoundary && _lastSnapshotBoundaryRound > 0
-                            ? _lastSnapshotBoundaryRound
-                            : curRound;
-                        _skillCooldownTracker.SeedSingleFromSnapshotIfMissing(
-                            monsterId, heroId, snapCd, seedRound, _lastFullSnapshotResetSeq);
-                        if (_skillCooldownTracker.TryGetRemaining(monsterId, curRound, out int aged))
+                        _unkeyedCastInfoByMonster.Remove(monsterId);
+                        if (!liveSentinel &&
+                            _skillCooldownTracker.ResolveUnknownCastCooldown(
+                                monsterId, heroId, unkeyed.SkillId, liveCd, unkeyed.CastRound, unkeyed.EventSeq))
                         {
-                            remainingCd = aged;
+                            remainingCd = liveCd;
                             cdKnown = true;
+                            if (liveCd > cdCap) cdCap = liveCd;
+                            return;
                         }
                     }
                 }
-                catch { }
+
+                if (!awaitingHeroReplacement && pd != null && _hasSeenFreshFullSnapshot && !_skillCooldownTracker.ContainsEntry(monsterId))
+                {
+                    try
+                    {
+                        var hero = pd.player != null ? pd.player.Hero : null;
+                        if (hero != null && hero.SkillCds != null &&
+                            MonsterSkillCooldownTracker.TryExtractSnapshotSkillCd(heroId, hero.SkillCds, out int snapCd))
+                        {
+                            int seedRound = _hasSnapshotBoundary && _lastSnapshotBoundaryRound > 0
+                                ? _lastSnapshotBoundaryRound
+                                : curRound;
+                            _skillCooldownTracker.SeedSingleFromSnapshotIfMissing(
+                                monsterId, heroId, snapCd, seedRound, _lastFullSnapshotResetSeq);
+                            if (_skillCooldownTracker.TryGetRemaining(monsterId, curRound, out int aged))
+                            {
+                                remainingCd = aged;
+                                cdKnown = true;
+                                if (aged > cdCap) cdCap = aged;
+                                return;
+                            }
+                        }
+                    }
+                    catch { }
+                }
+
+                // v1.4.0: Default unseen/mid-match active-skill monsters to ready (CD = 0) like CombatOddsMod,
+                // recalibrating immediately on the next cast or full snapshot (known CD > 0 always respected above!).
+                if (!awaitingHeroReplacement && !_skillCooldownTracker.ContainsEntry(monsterId))
+                {
+                    _skillCooldownTracker.SeedSingleFromSnapshotIfMissing(monsterId, heroId, 0, curRound, 0);
+                }
+                remainingCd = 0;
+                cdKnown = true;
+                return;
             }
+
+            if (pd == null || awaitingHeroReplacement || !ShouldShowNonModeledMonsterSkillCd(pd, heroId))
+                return;
+
+            int activeSkillId = 0;
+            try { activeSkillId = pd.player != null ? pd.player.GetBattleActiveSkillId() : 0; } catch { }
+            if (activeSkillId <= 0 || !TryReadSkillConfigRound(activeSkillId, out int extraCap))
+                return;
+
+            if (_extraDisplaySkillCdByMonster.TryGetValue(monsterId, out var extra) && extra.SkillId == activeSkillId)
+            {
+                if (extra.NeedsLiveCapRead && curRound == extra.BaseRound)
+                {
+                    int liveProp = TryReadLivePropertyActiveCd(pd);
+                    int applied = (liveProp > 0 && liveProp <= MonsterSkillCooldownTracker.MaxPlausibleCooldown) ? liveProp : extraCap;
+                    extra = (activeSkillId, applied, applied, curRound, false);
+                    _extraDisplaySkillCdByMonster[monsterId] = extra;
+                }
+                int elapsed = curRound > extra.BaseRound ? (curRound - extra.BaseRound) : 0;
+                int rem = Math.Max(0, extra.BaseRemaining - elapsed);
+                int cap = Math.Max(Math.Max(extra.Cap, extraCap), rem);
+                remainingCd = rem;
+                cdKnown = true;
+                cdCap = cap;
+                return;
+            }
+
+            remainingCd = 0;
+            cdKnown = true;
+            cdCap = extraCap;
         }
 
         private static int TryReadLiveDifficulty()
@@ -1827,8 +2052,11 @@ namespace MonsterPathPredictor.Runtime
                 if (liveMapId > 0) _currentMapId = liveMapId;
             }
 
-            // Build current special-stop map (FillingStation, Born, ForcedRoadblock) and slot->Born map (R3-M6).
+            // Build current special-stop map (FillingStation, Born, ForcedRoadblock), land-type map (R6-H6/H7),
+            // stacked brew-heal totals (R6-H1), and slot->Born map (R3-M6).
             var nextStops = new Dictionary<int, TileStopFlags>(32);
+            var nextBrewHeals = new Dictionary<int, int>(16);
+            var nextLandTypes = new Dictionary<int, int>(64);
             var nextBornBySlot = new Dictionary<int, int>(8);
             try
             {
@@ -1845,6 +2073,8 @@ namespace MonsterPathPredictor.Runtime
                         try
                         {
                             var lt = unit.LandType;
+                            int ltCode = (int)lt;
+                            if (ltCode > 0) nextLandTypes[landId] = ltCode;
                             if (lt == LandType.FillingStation) flags |= TileStopFlags.OptionalFillingStation;
                             else if (lt == LandType.Born)
                             {
@@ -1871,10 +2101,10 @@ namespace MonsterPathPredictor.Runtime
             _bornLandBySlot = nextBornBySlot;
 
             // Overlay dynamic player-created FillingStations / LandTypeChange overrides (1040 / 1119 / Room.LandTypeOverride).
-            OverlayProtocolLandTypesIntoTileStops(nextStops, board, curLayoutGen);
+            OverlayProtocolLandTypesIntoMaps(nextStops, board, curLayoutGen, nextLandTypes);
 
             // Start from live SummonLogic forced-stop land buffs when no full 1003/1113 baseline has arrived yet,
-            // then overlay authoritative protocol 1013/1003 per-node forced-stop flags.
+            // then overlay authoritative protocol 1013/1003 per-node forced-stop flags & stacked brew heal totals.
             if (!_hasProtocolLandBuffBaseline && battle != null && battle.summon != null && SummonLogicLandDictField != null)
             {
                 try
@@ -1887,11 +2117,18 @@ namespace MonsterPathPredictor.Runtime
                             var data = kv.Value;
                             if (data == null || data.LandId < 0 || data.buffData == null) continue;
                             if (board != null && !board.Contains(data.LandId)) continue;
-                            var forcedFlag = MonsterDiceModel.ClassifyForcedStopLandBuff(data.buffData.BuffId);
+                            int bid = data.buffData.BuffId;
+                            var forcedFlag = MonsterDiceModel.ClassifyForcedStopLandBuff(bid);
                             if (forcedFlag != TileStopFlags.None)
                             {
                                 nextStops.TryGetValue(data.LandId, out var existing);
                                 nextStops[data.LandId] = existing | forcedFlag;
+                            }
+                            int bh = GetBrewHealContribution(bid);
+                            if (bh > 0)
+                            {
+                                nextBrewHeals.TryGetValue(data.LandId, out int existingBh);
+                                nextBrewHeals[data.LandId] = existingBh + bh;
                             }
                         }
                     }
@@ -1911,12 +2148,36 @@ namespace MonsterPathPredictor.Runtime
                     else nextStops[kv.Key] = combined;
                 }
             }
+            if (_protocolLandBuffLayoutGen == curLayoutGen && _protocolBrewHealByLand.Count > 0)
+            {
+                foreach (var kv in _protocolBrewHealByLand)
+                {
+                    if (board != null && !board.Contains(kv.Key)) continue;
+                    if (kv.Value > 0) nextBrewHeals[kv.Key] = kv.Value;
+                    else nextBrewHeals.Remove(kv.Key);
+                }
+            }
 
-            if (!SameTileStopMap(_tileStopMap, nextStops))
+            bool stopsChanged = !SameTileStopMap(_tileStopMap, nextStops);
+            bool brewChanged = !SameIntMap(_tileBrewHealMap, nextBrewHeals);
+            bool landTypesChanged = !SameIntMap(_tileLandTypeMap, nextLandTypes);
+            if (stopsChanged || brewChanged || landTypesChanged)
             {
                 _tileStopMap = nextStops;
+                _tileBrewHealMap = nextBrewHeals;
+                _tileLandTypeMap = nextLandTypes;
                 _tileStopRevision++;
             }
+        }
+
+        private static bool SameIntMap(Dictionary<int, int> a, Dictionary<int, int> b)
+        {
+            if (a.Count != b.Count) return false;
+            foreach (var kv in a)
+            {
+                if (!b.TryGetValue(kv.Key, out int bv) || bv != kv.Value) return false;
+            }
+            return true;
         }
 
         private static bool SameTileStopMap(Dictionary<int, TileStopFlags> a, Dictionary<int, TileStopFlags> b)

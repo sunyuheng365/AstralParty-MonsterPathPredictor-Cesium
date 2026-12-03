@@ -86,6 +86,8 @@ namespace MonsterPathPredictor.Core
         public bool ActorCraneGuaranteedLethal;
         public bool ActorCombatPossible;
         public ulong PreStepTmDeadMask;
+        public int LastUnplacedSkillMonsterIdx = -1;
+        public HashSet<int> LastUnplacedSkillOrigins;
 
         public DirectDamageHistory Clone()
         {
@@ -106,7 +108,9 @@ namespace MonsterPathPredictor.Core
                 ActorCranePossibleLethal = ActorCranePossibleLethal,
                 ActorCraneGuaranteedLethal = ActorCraneGuaranteedLethal,
                 ActorCombatPossible = ActorCombatPossible,
-                PreStepTmDeadMask = PreStepTmDeadMask
+                PreStepTmDeadMask = PreStepTmDeadMask,
+                LastUnplacedSkillMonsterIdx = LastUnplacedSkillMonsterIdx,
+                LastUnplacedSkillOrigins = LastUnplacedSkillOrigins
             };
         }
     }
@@ -138,7 +142,7 @@ namespace MonsterPathPredictor.Core
 
     internal sealed class DirectDamageSimulationContext
     {
-        public const int MaxFrontierHistories = 32;
+        public const int MaxFrontierHistories = 64;
 
         public BoardGraph Board;
         public TrackedPlayer[] PlayerMeta; // [0] = actor, [1..n-1] = tracked teammates
@@ -150,6 +154,9 @@ namespace MonsterPathPredictor.Core
         public bool FrontierOverflowUnresolved;
         public int ActorBrewHealApplied;
         public int InitialActorMinHp;
+        public bool HasBloodLossLanding;
+        public bool LandingTileHpChangeUncertain;
+        public string LandingTileHpChangeNote;
     }
 
     internal readonly struct DirectDamageStepFeedback

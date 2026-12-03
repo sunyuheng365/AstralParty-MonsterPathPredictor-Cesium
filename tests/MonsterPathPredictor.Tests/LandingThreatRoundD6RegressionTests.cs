@@ -145,16 +145,15 @@ namespace MonsterPathPredictor.Tests
                 candidateLandIds: new[] { 2 },
                 threatRosterIncomplete: true);
 
+            // v1.4.0: Evaluate under current alive roster without generic incomplete-roster uncertainty or teammate-KO reductions.
             var sInc = incompleteRes[0];
-            Assert.True(sInc.HasUnresolvedThreats);
-            Assert.False(sInc.IsAnyAttackExactCertain);
-            Assert.Equal(0.0, sInc.MinAnyAttackProbability, 6);
-            Assert.False(sInc.MinAnyAttackHasPositiveSupport);
+            Assert.False(sInc.HasUnresolvedThreats);
+            Assert.True(sInc.IsAnyAttackExactCertain);
             Assert.Equal(1.0, sInc.AnyAttackProbability, 6);
             Assert.True(sInc.BaselineAnyAttackIsExactCertain);
-            Assert.False(sInc.Entries[0].IsExactCertain);
+            Assert.True(sInc.Entries[0].IsExactCertain);
 
-            // Control (non-crane difficulty 0): an independent guaranteed attacker preserves IsAnyAttackExactCertain=true and Min=1.0!
+            // Control (difficulty 0 & 2): independent guaranteed attacker preserves IsAnyAttackExactCertain=true without unknown banners!
             var independentBoard = BuildLineBoard(3);
             var indepPlayers = new List<TrackedPlayer>
             {
@@ -170,12 +169,10 @@ namespace MonsterPathPredictor.Tests
                 candidateLandIds: new[] { 1 },
                 threatRosterIncomplete: true,
                 context: new LandingEvaluationContext { Difficulty = 0 });
-            Assert.True(indepRes[0].HasUnresolvedThreats);
+            Assert.False(indepRes[0].HasUnresolvedThreats);
             Assert.True(indepRes[0].IsAnyAttackExactCertain);
-            Assert.Equal(1.0, indepRes[0].MinAnyAttackProbability, 6);
+            Assert.Equal(1.0, indepRes[0].AnyAttackProbability, 6);
 
-            // R1-H4: On crane-capable / unknown difficulty with incomplete roster, an omitted earlier crane could
-            // teleport Local away from tile 1 -> MUST NOT certify IsAnyAttackExactCertain=true!
             var craneCapableIncompleteRes = LandingThreatPredictor.EvaluateCandidates(
                 independentBoard,
                 new[] { indepMonster },
@@ -184,8 +181,8 @@ namespace MonsterPathPredictor.Tests
                 candidateLandIds: new[] { 1 },
                 threatRosterIncomplete: true,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(craneCapableIncompleteRes[0].HasUnresolvedThreats);
-            Assert.False(craneCapableIncompleteRes[0].IsAnyAttackExactCertain);
+            Assert.False(craneCapableIncompleteRes[0].HasUnresolvedThreats);
+            Assert.True(craneCapableIncompleteRes[0].IsAnyAttackExactCertain);
         }
 
         [Fact]
@@ -291,11 +288,13 @@ namespace MonsterPathPredictor.Tests
                 localPlayerId: 10,
                 candidateLandIds: new[] { 1 });
 
+            // v1.4.0: Surviving marked T1 keeps m3 locked -> exact 100.00%, expected 2.00, no reduction wording!
             var s = res[0];
-            Assert.True(s.HasEarlierCombatReduction);
+            Assert.False(s.HasEarlierCombatReduction);
             Assert.True(s.IsAnyAttackExactCertain);
-            Assert.Equal(1.0, s.MinAnyAttackProbability, 6);
-            Assert.Contains("综合受击概率：100.00%", s.FormattedCardText);
+            Assert.Equal(1.0, s.AnyAttackProbability, 6);
+            Assert.Equal(2.0, s.ExpectedAttackCount, 6);
+            Assert.Contains("受击率：100.00%，次数期望：2.00", s.FormattedCardText);
             Assert.DoesNotContain(">99.99%", s.FormattedCardText);
             Assert.DoesNotContain("最低降至", s.FormattedCardText);
         }

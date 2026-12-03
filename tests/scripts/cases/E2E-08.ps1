@@ -1,4 +1,4 @@
-param([Parameter(Mandatory = $true)]$Ctx)
+﻿param([Parameter(Mandatory = $true)]$Ctx)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -95,7 +95,102 @@ try {
     $configObj = [System.IO.File]::ReadAllText($extConfig, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
     Assert-True ($null -ne $configObj) "config.json parses as valid JSON"
 
-    return "ZIP verified (v$($Ctx.ExpectedVersion)): 3 forward-slash entries, exact Assembly/File/Product/Manifest/Csproj versions, MZ DLL (0 builder path leaks), clean isolated dist/"
+    # 8A-extra: Run actual-ZIP release gate script (checks packaged JSON, SDK [ModManifest], in-game MonsterPathController.Version,
+    #           ProductVersion, strict 3-part X.Y.Z, sdkVersion=3.8.3, and 0 builder path leaks).
+    $verifyScript = Join-Path $Ctx.RepoRoot 'scripts\verify-release-zip.ps1'
+    Assert-True (Test-Path -LiteralPath $verifyScript -PathType Leaf) "Missing scripts/verify-release-zip.ps1"
+    $gateOk = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
+        '-ZipPath', $distZip,
+        '-ExpectedVersion', $Ctx.ExpectedVersion,
+        '-RefsDir', $Ctx.ProtocolDir,
+        '-ExpectedModId', $Ctx.ModId,
+        '-ExpectedSdkVersion', '3.8.3',
+        '-CsprojPath', (Join-Path $Ctx.RepoRoot 'src\MonsterPathPredictor\MonsterPathPredictor.csproj'),
+        '-SourceManifestPath', (Join-Path $Ctx.RepoRoot 'src\MonsterPathPredictor\MonsterPathPredictor.json')
+    )
+    Assert-Equal 0 $gateOk.ExitCode "verify-release-zip.ps1 must pass on packaged ZIP. Output:`n$($gateOk.Combined)"
+    Assert-Contains $gateOk.StdOut "controllerVersion=$($Ctx.ExpectedVersion)" "Release gate verified live in-game MonsterPathController.Version"
+    Assert-Contains $gateOk.StdOut "modManifest=$($Ctx.ExpectedVersion)" "Release gate verified SDK-serialized ModManifest version"
+    Assert-Contains $gateOk.StdOut 'sdkVersion=3.8.3' "Release gate verified SDK compatibility version 3.8.3"
+
+    # 8B-1: Deliberate mismatch interception #1 — replay historical 1.1.6 JSON vs compiled DLL mismatch in a temp ZIP copy!
+    $tamperedZip = Join-Path $tmp 'MonsterPathPredictor-1.1.6-tampered.zip'
+    Copy-Item -LiteralPath $distZip -Destination $tamperedZip -Force
+    $tArchive = [System.IO.Compression.ZipFile]::Open($tamperedZip, [System.IO.Compression.ZipArchiveMode]::Update)
+    try {
+        $jEntry = $tArchive.GetEntry('MonsterPathPredictor/MonsterPathPredictor.json')
+        Assert-True ($null -ne $jEntry) "Tamper test: missing manifest entry"
+        $sr = New-Object System.IO.StreamReader($jEntry.Open(), [System.Text.Encoding]::UTF8)
+        try { $jText = $sr.ReadToEnd() } finally { $sr.Dispose() }
+        $jEntry.Delete()
+        $jBadText = [System.Text.RegularExpressions.Regex]::Replace($jText, '"version"\s*:\s*"[^"]*"', '"version": "1.1.6"')
+        $newEntry = $tArchive.CreateEntry('MonsterPathPredictor/MonsterPathPredictor.json', [System.IO.Compression.CompressionLevel]::Optimal)
+        $sw = New-Object System.IO.StreamWriter($newEntry.Open(), [System.Text.UTF8Encoding]::new($false))
+        try { $sw.Write($jBadText) } finally { $sw.Dispose() }
+    } finally {
+        $tArchive.Dispose()
+    }
+    $gateBadJsonA = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
+        '-ZipPath', $tamperedZip, '-ExpectedVersion', '1.1.6', '-RefsDir', $Ctx.ProtocolDir
+    )
+    Assert-True ($gateBadJsonA.ExitCode -ne 0) "8B-1a gate MUST reject tampered 1.1.6 JSON vs compiled 1.4.0 DLL when ExpectedVersion=1.1.6"
+    $gateBadJsonB = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
+        '-ZipPath', $tamperedZip, '-ExpectedVersion', $Ctx.ExpectedVersion, '-RefsDir', $Ctx.ProtocolDir
+    )
+    Assert-True ($gateBadJsonB.ExitCode -ne 0) "8B-1b gate MUST reject tampered 1.1.6 JSON vs compiled 1.4.0 DLL when ExpectedVersion=$($Ctx.ExpectedVersion)"
+
+    # 8B-2: Deliberate mismatch interception #2 — tag/ExpectedVersion mismatch & non-3-part formats rejected!
+    foreach ($badExpected in @('9.9.9', "$($Ctx.ExpectedVersion).0", '1.4')) {
+        $gateBadExp = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
+            '-ZipPath', $distZip, '-ExpectedVersion', $badExpected, '-RefsDir', $Ctx.ProtocolDir
+        )
+        Assert-True ($gateBadExp.ExitCode -ne 0) "8B-2 gate MUST reject ExpectedVersion='$badExpected'"
+    }
+
+    # 8B-3: Deliberate mismatch interception #3 — normal package.ps1 entry point rejects stale DLL vs JSON mismatch
+    #       even when ALL source text files (csproj + source JSON + bin JSON) agree on 1.1.6!
+    $sbRoot = Join-Path $tmp 'pkg-version-mismatch-sb'
+    [System.IO.Directory]::CreateDirectory((Join-Path $sbRoot 'scripts')) | Out-Null
+    [System.IO.Directory]::CreateDirectory((Join-Path $sbRoot 'refs')) | Out-Null
+    [System.IO.Directory]::CreateDirectory((Join-Path $sbRoot 'src\MonsterPathPredictor')) | Out-Null
+    [System.IO.Directory]::CreateDirectory((Join-Path $sbRoot 'tests\MonsterPathPredictor.Tests')) | Out-Null
+    [System.IO.Directory]::CreateDirectory((Join-Path $sbRoot 'dist')) | Out-Null
+    Copy-Item -LiteralPath $Ctx.PackageScript -Destination (Join-Path $sbRoot 'scripts\package.ps1') -Force
+    Copy-Item -LiteralPath $verifyScript -Destination (Join-Path $sbRoot 'scripts\verify-release-zip.ps1') -Force
+    Get-ChildItem -LiteralPath $Ctx.ProtocolDir -Filter '*.dll' -File | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path (Join-Path $sbRoot 'refs') $_.Name) -Force
+    }
+    $srcJson116 = [System.Text.RegularExpressions.Regex]::Replace(
+        [System.IO.File]::ReadAllText((Join-Path $Ctx.RepoRoot 'src\MonsterPathPredictor\MonsterPathPredictor.json'), [System.Text.Encoding]::UTF8),
+        '"version"\s*:\s*"[^"]*"', '"version": "1.1.6"')
+    [System.IO.File]::WriteAllText((Join-Path $sbRoot 'src\MonsterPathPredictor\MonsterPathPredictor.json'), $srcJson116, [System.Text.UTF8Encoding]::new($false))
+    Copy-Item -LiteralPath (Join-Path $Ctx.RepoRoot 'src\MonsterPathPredictor\config.json') -Destination (Join-Path $sbRoot 'src\MonsterPathPredictor\config.json') -Force
+    Copy-Item -LiteralPath $extDll -Destination (Join-Path $sbRoot 'src\MonsterPathPredictor\stale-built.dll') -Force
+    [System.IO.File]::WriteAllText((Join-Path $sbRoot 'tests\MonsterPathPredictor.Tests\MonsterPathPredictor.Tests.csproj'), '<Project><Target Name="VSTest" /></Project>', [System.Text.UTF8Encoding]::new($false))
+    $sbMismatchCsproj = @'
+<Project>
+  <PropertyGroup>
+    <Version>1.1.6</Version>
+  </PropertyGroup>
+  <Target Name="Build">
+    <MakeDir Directories="$(MSBuildProjectDirectory)\bin\$(Configuration)\netstandard2.0" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\stale-built.dll" DestinationFiles="$(MSBuildProjectDirectory)\bin\$(Configuration)\netstandard2.0\MonsterPathPredictor.dll" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\MonsterPathPredictor.json" DestinationFolder="$(MSBuildProjectDirectory)\bin\$(Configuration)\netstandard2.0" />
+    <Copy SourceFiles="$(MSBuildProjectDirectory)\config.json" DestinationFolder="$(MSBuildProjectDirectory)\bin\$(Configuration)\netstandard2.0" />
+  </Target>
+</Project>
+'@
+    [System.IO.File]::WriteAllText((Join-Path $sbRoot 'src\MonsterPathPredictor\MonsterPathPredictor.csproj'), $sbMismatchCsproj, [System.Text.UTF8Encoding]::new($false))
+    $sbSentinelZip = Join-Path $sbRoot 'dist\MonsterPathPredictor-1.1.6.zip'
+    [System.IO.File]::WriteAllText($sbSentinelZip, 'SENTINEL-DO-NOT-PUBLISH-MISMATCHED-ZIP', [System.Text.UTF8Encoding]::new($false))
+    $sbSentinelHash = Get-FileSha256 $sbSentinelZip
+    $rPkgMismatch = Invoke-PsScriptFile -ScriptPath (Join-Path $sbRoot 'scripts\package.ps1') -WorkingDirectory $sbRoot -ScriptArgs @('-Configuration', 'Release')
+    Assert-True ($rPkgMismatch.ExitCode -ne 0) "8B-3 normal package.ps1 MUST reject DLL (1.4.0) vs JSON/csproj (1.1.6) mismatch. Output:`n$($rPkgMismatch.Combined)"
+    Assert-Contains $rPkgMismatch.Combined 'RELEASE GATE FAILED' "8B-3 package.ps1 must fail via actual-ZIP release gate"
+    Assert-Equal $sbSentinelHash (Get-FileSha256 $sbSentinelZip) "8B-3 existing sentinel ZIP must stay byte-identical when release gate rejects"
+    Assert-NoMatchingFiles -Directory (Join-Path $sbRoot 'dist') -Patterns @('stage-*', '*.tmp', '*.bak') -Message "8B-3 clean sandbox dist after gate rejection"
+
+    return "ZIP verified (v$($Ctx.ExpectedVersion)): 3 forward-slash entries, exact Assembly/File/Product/ModManifest/Controller.Version/PackageJson/Csproj (sdk 3.8.3), MZ DLL (0 path leaks), + 3 mismatch gates intercepted"
 } finally {
     Remove-E2ETempDir -Path $tmp
 }

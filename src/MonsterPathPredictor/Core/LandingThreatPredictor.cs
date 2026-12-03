@@ -62,15 +62,20 @@ namespace MonsterPathPredictor.Core
             int mapId = context != null ? context.MapId : -1;
             bool isTeammateActor = context != null && context.IsTeammateActor;
             string actorLabel = context != null ? (context.ActorDisplayLabel ?? string.Empty) : string.Empty;
+            bool suppressLandingEffects = context != null && context.SuppressLandingTileEffects;
 
             var eligibleMonsters = CollectEligibleUpcomingMonsters(
                 board, monsters, difficulty,
-                out bool hasConflictingDuplicates,
-                out bool hasUnresolvedMonsterFields,
-                out bool hasUnplacedPossibleCrane);
-            bool missingMonstersPossible = threatRosterIncomplete || hasConflictingDuplicates;
-            bool unresolvedRoster = missingMonstersPossible || hasUnresolvedMonsterFields || hasUnplacedPossibleCrane;
+                out _,
+                out _,
+                out _);
+            // v1.4.0: Ignore off-board unplaced monsters and roster-incompleteness warning noise.
+            bool missingMonstersPossible = false;
+            bool unresolvedRoster = false;
+            bool hasUnplacedPossibleCrane = false;
             var tileStops = context != null ? context.TileStops : null;
+            var tileLandTypes = context != null ? context.TileLandTypes : null;
+            var tileBrewHealTotals = context != null ? context.TileBrewHealTotals : null;
             var seenCandidates = new HashSet<int>();
             for (int i = 0; i < specs.Count; i++)
             {
@@ -91,7 +96,11 @@ namespace MonsterPathPredictor.Core
                     isTeammateActor,
                     actorLabel,
                     tileStops,
-                    mapId);
+                    mapId,
+                    tileBrewHealTotals,
+                    tileLandTypes,
+                    overrideBrewHeal: suppressLandingEffects ? 0 : (int?)null,
+                    suppressLandTypeEffects: suppressLandingEffects);
                 results.Add(summary);
             }
 
@@ -142,7 +151,10 @@ namespace MonsterPathPredictor.Core
                     IsTeammateActor = context.IsTeammateActor,
                     ActorDisplayLabel = context.ActorDisplayLabel,
                     CandidateSpecs = new[] { matched },
-                    TileStops = context.TileStops
+                    TileStops = context.TileStops,
+                    TileLandTypes = context.TileLandTypes,
+                    TileBrewHealTotals = context.TileBrewHealTotals,
+                    SuppressLandingTileEffects = context.SuppressLandingTileEffects
                 };
             }
             var list = EvaluateCandidates(
@@ -283,62 +295,9 @@ namespace MonsterPathPredictor.Core
             // Upcoming-turn evaluator: reject monsters currently executing or already finished this round (D1-M1).
             if (m.IsCurrentlyActing || m.HasActedThisRound) return;
 
-            // D3-H6 / D4-H8 / D5-M4: Check HasUnresolvedCombatState BEFORE off-board and immovability filters,
-            // using the SAME aggressive/non-passive eligibility rule as Snapshot roster completeness!
-            if (m.HasUnresolvedCombatState && m.IsNormalAggressive && !MonsterDiceModel.IsNonMovementCombatHero(m.HeroId) && !m.IsThief)
-            {
-                hasUnresolvedMonsterFields = true;
-            }
-
+            // v1.4.0: Off-board unplaced monsters cannot act immediately in standard play; omit them from landing forecasts.
             if (m.CurrentLandId < 0 || !board.Contains(m.CurrentLandId))
             {
-                // R3-H3 + R4-H2 + R5-H13: Preserve living, unacted, non-dormant off-board monsters in eligibleMonsters
-                // at their exact recorded action rank so they affect ONLY their own turn and later turns (never earlier ranks!).
-                if (!m.IsDormantSleeping)
-                {
-                    bool canOffBoardCombat = m.InitiatesMovementCombat &&
-                                             MonsterDiceModel.CanInitiateMovementCombat(m.HeroId, m.IsNormalAggressive, m.IsThief, m.DiceMode);
-                    bool canOffBoardSkill = false;
-                    if (m.HeroId == MonsterDiceModel.HeroIdSwallow_1043)
-                    {
-                        canOffBoardSkill = LandingThreatSkillSimulator.ResolveSwallowCastCertainty(m, difficulty) != SkillCastCertainty.WillNotCast;
-                    }
-                    else if (MonsterDiceModel.HasModeledDirectDamageAbility(m.HeroId))
-                    {
-                        canOffBoardSkill = LandingDirectDamageSimulator.ResolveDirectDamageCastCertainty(m, difficulty) != SkillCastCertainty.WillNotCast;
-                    }
-                    if (canOffBoardSkill || canOffBoardCombat)
-                    {
-                        var baseOffBoardDist = MonsterDiceModel.GetDistribution(m);
-                        // R6-M1: Keep off-board combatants carrying their real base step distribution; only flag
-                        // unresolved monster fields when the off-board unit can cast OR can move (either directly
-                        // or after possible turn-start/Swallow bonuses evaluated at its action rank).
-                        bool canMoveDirectlyOrViaPassive = baseOffBoardDist.CanMove ||
-                            m.HeroId == MonsterDiceModel.HeroIdLonelyBoss_1048 ||
-                            m.HeroId == MonsterDiceModel.HeroIdPhoenix_1053;
-                        if (canOffBoardSkill || canMoveDirectlyOrViaPassive || m.DiceMode != MonsterDiceMode.ImmovableZero)
-                        {
-                            // R4-M4: Flag global unresolved roster only for off-board skill casters; unplaced
-                            // movement-combat-only monsters (e.g. unplaced Guard) flag unresolved at their exact
-                            // action rank in EvaluateCombatCandidateWithSkills ONLY if the actor can still survive!
-                            if (canOffBoardSkill)
-                                hasUnresolvedMonsterFields = true;
-                            if (canOffBoardSkill && m.HeroId == MonsterDiceModel.HeroIdCrane_1045)
-                                hasUnplacedPossibleCrane = true;
-                            string offBoardName = !string.IsNullOrEmpty(m.DisplayName)
-                                ? m.DisplayName
-                                : (!string.IsNullOrEmpty(m.Name) ? m.Name : LandingThreatSkillSimulator.ResolveFallbackMonsterName(m));
-                            var offBoardEval = CloneForUpcomingTurn(m, offBoardName, canInitiateCombat: false);
-                            offBoardEval.CurrentLandId = -1;
-                            list.Add(new EligibleMonsterEval(
-                                offBoardEval,
-                                baseOffBoardDist,
-                                offBoardName,
-                                canInitiateCombat: false,
-                                isUnplacedCombatant: canOffBoardCombat));
-                        }
-                    }
-                }
                 return;
             }
 
@@ -695,80 +654,21 @@ namespace MonsterPathPredictor.Core
         {
             if (entry == null) return string.Empty;
             string name = !string.IsNullOrEmpty(entry.MonsterName) ? entry.MonsterName : "未知怪物";
-            // D3-L2 / R1-H2: Preserve exact 100.00% vs >99.99% AND render reachable min~max range
-            // whenever an alternative skill/HP/uncertainty branch lowers the entry's minimum below baseline!
-            string maxProbText = FormatProbabilityPercent2(entry.AttackProbability, entry.HasPositiveSupport, entry.BaselineIsExactCertain);
-            bool hasNonKoRange =
-                !entry.HasEarlierCombatReduction &&
-                (entry.MinAttackProbabilityAcrossReachableStates < entry.AttackProbability - 1e-12 ||
-                 (!entry.MinAcrossReachableHasPositiveSupport && entry.HasPositiveSupport) ||
-                 (entry.BaselineIsExactCertain && !entry.IsExactCertain && !entry.HasEarlierStackedDefender && !entry.HasUnresolvedCombatState));
-            string probText;
-            if (hasNonKoRange)
-            {
-                string minText = FormatProbabilityPercent2(
-                    entry.MinAttackProbabilityAcrossReachableStates,
-                    hasPositiveSupport: entry.MinAcrossReachableHasPositiveSupport,
-                    isExactCertain: entry.MinAcrossReachableIsExactCertain);
-                probText = string.Equals(minText, maxProbText, StringComparison.Ordinal)
-                    ? maxProbText
-                    : (minText + "~" + maxProbText);
-            }
-            else
-            {
-                probText = maxProbText;
-            }
-            AppendDistanceSpec(entry.DistanceSteps, entry.DistanceBreakdowns, out string distText, out string breakdownText);
-
-            string line = index1Based.ToString(CultureInfo.InvariantCulture) +
-                          ".会被 " + name + " 追击 " + distText +
-                          " 格后攻击，概率：" + probText + breakdownText;
-
-            if (!string.IsNullOrEmpty(entry.SkillProvenanceNote))
-            {
-                line += "（" + entry.SkillProvenanceNote + "）";
-            }
-            if (entry.HasUnresolvedCombatState)
-            {
-                string stateNote = !string.IsNullOrEmpty(entry.UnresolvedStateNote)
-                    ? entry.UnresolvedStateNote
-                    : "状态待确认";
-                line += "（" + stateNote + "）";
-            }
-            if (entry.HasEarlierCombatReduction)
-            {
-                string who = !string.IsNullOrEmpty(entry.ReductionConditionTeammatesLabel)
-                    ? entry.ReductionConditionTeammatesLabel
-                    : "前序队友";
-                string minText = FormatProbabilityPercent2(
-                    entry.MinAttackProbabilityAcrossReachableStates,
-                    hasPositiveSupport: entry.MinAcrossReachableHasPositiveSupport,
-                    isExactCertain: entry.MinAcrossReachableIsExactCertain);
-                line += "（若" + who + "阵亡降至" + minText + "）";
-            }
-            return line;
+            string probText = FormatProbabilityPercent2(
+                entry.AttackProbability,
+                entry.HasPositiveSupport,
+                entry.IsExactCertain || entry.BaselineIsExactCertain);
+            AppendDistanceSpec(entry.DistanceSteps, entry.DistanceBreakdowns, out string distText, out _);
+            return name + " 追 " + distText + " 格：" + probText;
         }
 
         public static string FormatConditionalThreatLine(LandingConditionalThreatEntry cond)
         {
             if (cond == null) return string.Empty;
             string name = !string.IsNullOrEmpty(cond.MonsterName) ? cond.MonsterName : "未知怪物";
-            string koWho = !string.IsNullOrEmpty(cond.BlockingTeammatesLabel) ? cond.BlockingTeammatesLabel : "前序队友";
-            AppendDistanceSpec(cond.DistanceSteps, cond.DistanceBreakdowns, out string distText, out string breakdownText);
-            string provNote = !string.IsNullOrEmpty(cond.SkillProvenanceNote)
-                ? ("（" + cond.SkillProvenanceNote + "）")
-                : string.Empty;
-            string stackNote = cond.HasEarlierStackedDefender ? "（需怪物未被同格前序队友反杀）" : string.Empty;
-            bool isSkillOrStateCondition =
-                koWho.Contains("技能") || koWho.Contains("待确认") || koWho.Contains("触发") || koWho.Contains("血量") || koWho.Contains("增益") || koWho.Contains("加速") || koWho.Contains("传送");
-            string prefix = isSkillOrStateCondition
-                ? "*若" + koWho + "，可能被 "
-                : "*若" + koWho + "阵亡，可能被 ";
-
-            return prefix + name + " 追击 " + distText +
-                   " 格后攻击，概率：" +
-                   FormatProbabilityPercent2(cond.AttackProbability, cond.HasPositiveSupport, cond.IsExactCertain) +
-                   breakdownText + provNote + stackNote;
+            AppendDistanceSpec(cond.DistanceSteps, cond.DistanceBreakdowns, out string distText, out _);
+            return name + " 追 " + distText + " 格：" +
+                   FormatProbabilityPercent2(cond.AttackProbability, cond.HasPositiveSupport, cond.IsExactCertain);
         }
 
         public static string FormatCandidateKindTag(LandingCandidateKind kind)
@@ -798,19 +698,24 @@ namespace MonsterPathPredictor.Core
         {
             if (dd == null) return string.Empty;
             string name = !string.IsNullOrEmpty(dd.MonsterName) ? dd.MonsterName : "怪物";
-            // R3-M1: When upper bound is unresolved (e.g. Firecracker without live ATK), NEVER print the display hint as a ceiling!
             string dmgStr = dd.HasUnresolvedUpperBound
                 ? dd.MinDamage.ToString(CultureInfo.InvariantCulture) + "~?伤"
                 : (dd.MinDamage == dd.MaxDamage
                     ? dd.MinDamage.ToString(CultureInfo.InvariantCulture) + "伤"
                     : dd.MinDamage.ToString(CultureInfo.InvariantCulture) + "~" + dd.MaxDamage.ToString(CultureInfo.InvariantCulture) + "伤");
-            string verb = dd.IsPassThrough ? "经过直伤 " : "技能直伤 ";
-            string probStr = dd.IsPassThrough && dd.HitProbability < 1.0 - 1e-12
-                ? (" " + FormatProbabilityPercent2(dd.HitProbability, hasPositiveSupport: dd.HitProbability > 0.0, isExactCertain: dd.IsCertain))
-                : string.Empty;
-            string uncTag = dd.IsUncertain ? "（可能）" : string.Empty;
-            string condStr = !string.IsNullOrEmpty(dd.ConditionNote) ? ("（" + dd.ConditionNote + "）") : string.Empty;
-            return "!" + name + " " + verb + dmgStr + probStr + uncTag + condStr;
+            string probSuffix = string.Empty;
+            if (dd.HasExactHitProbability)
+            {
+                if (dd.HitProbability < 1.0 - 1e-12)
+                {
+                    probSuffix = " (" + FormatProbabilityPercent2(dd.HitProbability, hasPositiveSupport: dd.HitProbability > 0.0, isExactCertain: false) + ")";
+                }
+            }
+            else if (dd.IsUncertain || (!dd.IsCertain && dd.HitProbability < 1.0 - 1e-12))
+            {
+                probSuffix = " (可能)";
+            }
+            return "!" + name + " 直伤 " + dmgStr + probSuffix;
         }
 
         private static string FormatDirectDamageSummaryLine(LandingTileThreatSummary summary)
@@ -833,7 +738,7 @@ namespace MonsterPathPredictor.Core
             string lethalStr = summary.DirectDamageLethalCertain
                 ? "（致死!）"
                 : (summary.DirectDamageLethalRisk ? "（可能致死!）" : string.Empty);
-            return "技能直伤合计：" + dmgStr + lethalStr;
+            return "直伤合计：" + dmgStr + lethalStr;
         }
 
         private static List<string> GetDirectDamageDisplayLines(LandingTileThreatSummary summary)
@@ -877,36 +782,58 @@ namespace MonsterPathPredictor.Core
             return lines;
         }
 
+        internal static string FormatShortActorLabel(string actorDisplayLabel)
+        {
+            if (string.IsNullOrEmpty(actorDisplayLabel)) return "队友";
+            string trimmed = actorDisplayLabel.Trim();
+            if (trimmed.Length == 0) return "队友";
+            if (trimmed.Length >= 2 && (trimmed[0] == 'P' || trimmed[0] == 'p') && trimmed[1] >= '1' && trimmed[1] <= '9')
+                return "P" + trimmed[1];
+            return trimmed;
+        }
+
         public static string FormatCandidateHeader(LandingTileThreatSummary summary)
         {
             if (summary == null) return string.Empty;
-            var sb = new StringBuilder(24);
+            string kindTag = FormatCandidateKindTag(summary.CandidateKind);
             if (summary.IsTeammateActor)
             {
-                string label = !string.IsNullOrEmpty(summary.ActorDisplayLabel) ? summary.ActorDisplayLabel : "队友";
-                sb.Append("【队友 ").Append(label).Append('】');
+                string label = FormatShortActorLabel(summary.ActorDisplayLabel);
+                return string.IsNullOrEmpty(kindTag)
+                    ? ("【" + label + "】")
+                    : ("【" + label + " " + kindTag + "】");
             }
+            return string.IsNullOrEmpty(kindTag) ? string.Empty : ("【" + kindTag + "】");
+        }
+
+        private static string FormatSafeCardText(LandingTileThreatSummary summary)
+        {
             string kindTag = FormatCandidateKindTag(summary.CandidateKind);
-            if (!string.IsNullOrEmpty(kindTag))
+            string baseSafe;
+            if (summary.IsTeammateActor)
             {
-                sb.Append('【').Append(kindTag).Append('】');
+                string label = FormatShortActorLabel(summary.ActorDisplayLabel);
+                baseSafe = string.IsNullOrEmpty(kindTag)
+                    ? ("【" + label + " 安全】")
+                    : ("【" + label + " " + kindTag + " 安全】");
             }
-            return sb.ToString();
+            else
+            {
+                baseSafe = string.IsNullOrEmpty(kindTag) ? "安全" : ("【" + kindTag + "】\n安全");
+            }
+            return summary.IsPortalLanding ? (baseSafe + "\n传送门") : baseSafe;
         }
 
         public static string FormatCardText(LandingTileThreatSummary summary, int maxDisplayEntries = DefaultMaxDisplayEntries)
         {
             if (summary == null) return "安全";
-            string header = FormatCandidateHeader(summary);
             if (summary.IsSafe)
             {
-                string safeText = summary.IsConditionalOnCurrentStatus && !string.IsNullOrEmpty(summary.QualificationNote)
-                    ? ("安全（" + summary.QualificationNote + "）")
-                    : "安全";
-                return string.IsNullOrEmpty(header) ? safeText : (header + "\n" + safeText);
+                return FormatSafeCardText(summary);
             }
 
-            var sb = new StringBuilder(160);
+            string header = FormatCandidateHeader(summary);
+            var sb = new StringBuilder(128);
             bool hasLines = false;
             if (!string.IsNullOrEmpty(header))
             {
@@ -921,8 +848,6 @@ namespace MonsterPathPredictor.Core
                 hasLines = true;
             }
 
-            // V13-R1-L2: Apply maxDisplayEntries to the exact same unified detail list used by FormatCardPage
-            // (direct-damage + movement + conditional rows together), keeping lethal/total summary footers separate!
             var ddLines = GetDirectDamageDisplayLines(summary);
             var allDetailLines = GetAllThreatLines(summary);
             int totalDetailCount = allDetailLines.Count;
@@ -937,7 +862,7 @@ namespace MonsterPathPredictor.Core
             {
                 sb.Append("\n...另有 ")
                   .Append((totalDetailCount - shownDetails).ToString(CultureInfo.InvariantCulture))
-                  .Append(" 项威胁（共 ")
+                  .Append(" 项（共 ")
                   .Append(totalDetailCount.ToString(CultureInfo.InvariantCulture))
                   .Append(" 项）");
                 hasLines = true;
@@ -951,43 +876,19 @@ namespace MonsterPathPredictor.Core
             }
             if (summary.Entries.Count >= 2)
             {
-                sb.Append('\n').Append(FormatCombinedSummaryLine(summary));
+                if (hasLines) sb.Append('\n');
+                sb.Append(FormatCombinedSummaryLine(summary));
                 hasLines = true;
             }
 
-            if (summary.HasEarlierStackedDefender)
+            if (summary.IsPortalLanding)
             {
                 if (hasLines) sb.Append('\n');
-                sb.Append("*同格含前序队友（按前序队友未反杀怪物计）");
+                sb.Append("传送门");
                 hasLines = true;
             }
 
-            if (summary.HasReachableUnplacedCombatant)
-            {
-                if (hasLines) sb.Append('\n');
-                sb.Append(FormatReachableUnplacedCombatantLine(summary));
-                hasLines = true;
-            }
-
-            if (summary.HasUnresolvedThreats && (!summary.HasReachableUnplacedCombatant || summary.HasOtherUnresolvedThreats))
-            {
-                if (hasLines) sb.Append('\n');
-                sb.Append(summary.Entries.Count == 0 && summary.ConditionalThreats.Count == 0 &&
-                          string.IsNullOrEmpty(summary.CraneTeleportNote) && !summary.HasAnyDirectDamage &&
-                          !summary.HasReachableUnplacedCombatant
-                    ? "状态待确认（存在未就绪/超程怪物）"
-                    : "*存在未就绪或超程怪物，结果待确认");
-                hasLines = true;
-            }
-
-            if (summary.IsConditionalOnCurrentStatus && !string.IsNullOrEmpty(summary.QualificationNote))
-            {
-                if (hasLines) sb.Append('\n');
-                sb.Append("*").Append(summary.QualificationNote);
-                hasLines = true;
-            }
-
-            return hasLines ? sb.ToString() : "安全";
+            return hasLines ? sb.ToString() : FormatSafeCardText(summary);
         }
 
         /// <summary>
@@ -1003,14 +904,14 @@ namespace MonsterPathPredictor.Core
             var ddLines = GetDirectDamageDisplayLines(summary);
             var allLines = GetAllThreatLines(summary);
             int size = Math.Max(1, pageSize);
-            totalPages = allLines.Count == 0 ? 1 : ((allLines.Count + size - 1) / size);
+            totalPages = allLines.Count == 0 ? 1 : (((allLines.Count - 1) / size) + 1);
             int clampedPage = Math.Max(0, Math.Min(totalPages - 1, pageIndex));
 
             if (allLines.Count == 0) return FormatCardText(summary, maxDisplayEntries: 0);
 
             int start = clampedPage * size;
             int end = Math.Min(allLines.Count, start + size);
-            var sb = new StringBuilder(160);
+            var sb = new StringBuilder(128);
             bool hasLines = false;
             string header = FormatCandidateHeader(summary);
             if (!string.IsNullOrEmpty(header))
@@ -1038,7 +939,6 @@ namespace MonsterPathPredictor.Core
                   .Append(totalPages.ToString(CultureInfo.InvariantCulture))
                   .Append(" 页");
             }
-            // V13-R1-L2: Preserve combined direct-damage total/lethality footer in paginated cards too!
             if (ShouldShowDirectDamageSummaryLine(summary, ddLines.Count, out string ddSumLine))
             {
                 sb.Append('\n').Append(ddSumLine);
@@ -1047,91 +947,21 @@ namespace MonsterPathPredictor.Core
             {
                 sb.Append('\n').Append(FormatCombinedSummaryLine(summary));
             }
-            if (summary.HasEarlierStackedDefender)
+            if (summary.IsPortalLanding)
             {
-                sb.Append("\n*同格含前序队友（按前序队友未反杀怪物计）");
-            }
-            if (summary.HasReachableUnplacedCombatant)
-            {
-                sb.Append('\n').Append(FormatReachableUnplacedCombatantLine(summary));
-            }
-            if (summary.HasUnresolvedThreats && (!summary.HasReachableUnplacedCombatant || summary.HasOtherUnresolvedThreats))
-            {
-                sb.Append("\n*存在未就绪或超程怪物，结果待确认");
-            }
-            if (summary.IsConditionalOnCurrentStatus && !string.IsNullOrEmpty(summary.QualificationNote))
-            {
-                sb.Append("\n*").Append(summary.QualificationNote);
+                sb.Append("\n传送门");
             }
             return sb.ToString();
         }
 
-        private static string FormatReachableUnplacedCombatantLine(LandingTileThreatSummary summary)
-        {
-            string who = !string.IsNullOrEmpty(summary.ReachableUnplacedCombatantLabel)
-                ? summary.ReachableUnplacedCombatantLabel
-                : "未落位怪物";
-            if (summary.Entries.Count > 0)
-            {
-                return "!未落位可能遇战：" + who + "（位置未知，以上百分比仅含已落位怪物，实际遇战概率待确认/可能更高）";
-            }
-            return "!未落位可能遇战：" + who + "（位置未知，遇战概率待确认）";
-        }
-
         private static string FormatCombinedSummaryLine(LandingTileThreatSummary summary)
         {
-            string scopePrefix = summary.HasReachableUnplacedCombatant ? "已落位综合受击概率：" : "综合受击概率：";
-            // D6-L1: When EVERY reachable history guarantees >= 1 hit, preserve exact 100.00% and suppress
-            // reduction wording (never rendering "前序队友阵亡最低降至>99.99%" on an unconditional 100% tile!).
-            if (summary.IsAnyAttackExactCertain)
-            {
-                return scopePrefix + FormatProbabilityPercent2(
-                    1.0,
-                    hasPositiveSupport: true,
-                    isExactCertain: true);
-            }
-
-            // D5-M3: Keep full card and compact badge 100% consistent whenever earlier combat KO,
-            // stacked-defender counter-kill, or unresolved attacker state lowers the reachable minimum.
-            bool hasLowerBoundUncertainty =
-                summary.HasEarlierCombatReduction ||
-                summary.HasEarlierStackedDefender ||
-                summary.HasUnresolvedThreats;
-            bool hasRangeLowerBound =
-                hasLowerBoundUncertainty &&
-                (summary.MinAnyAttackProbability < summary.AnyAttackProbability - 1e-12 ||
-                 (!summary.MinAnyAttackHasPositiveSupport && summary.HasAnyPositiveSupport) ||
-                 (summary.BaselineAnyAttackIsExactCertain && !summary.IsAnyAttackExactCertain));
-
-            if (summary.HasEarlierCombatReduction && hasRangeLowerBound)
-            {
-                string allAliveText = FormatProbabilityPercent2(
-                    summary.AnyAttackProbability,
-                    summary.HasAnyPositiveSupport,
-                    summary.BaselineAnyAttackIsExactCertain);
-                string minText = FormatProbabilityPercent2(
-                    summary.MinAnyAttackProbability,
-                    summary.MinAnyAttackHasPositiveSupport,
-                    summary.IsAnyAttackExactCertain);
-                return (summary.HasReachableUnplacedCombatant ? "当前全员存活已落位综合受击：" : "当前全员存活综合受击：") +
-                       allAliveText + "（前序队友阵亡最低降至" + minText + "）";
-            }
-            if (hasRangeLowerBound)
-            {
-                string minText = FormatProbabilityPercent2(
-                    summary.MinAnyAttackProbability,
-                    summary.MinAnyAttackHasPositiveSupport,
-                    summary.IsAnyAttackExactCertain);
-                string maxText = FormatProbabilityPercent2(
-                    summary.AnyAttackProbability,
-                    summary.HasAnyPositiveSupport,
-                    summary.BaselineAnyAttackIsExactCertain);
-                return scopePrefix + minText + "~" + maxText;
-            }
-            return scopePrefix + FormatProbabilityPercent2(
+            string hitPct = FormatProbabilityPercent2(
                 summary.AnyAttackProbability,
-                summary.HasAnyPositiveSupport,
-                summary.IsAnyAttackExactCertain);
+                hasPositiveSupport: summary.HasAnyPositiveSupport,
+                isExactCertain: summary.IsAnyAttackExactCertain || summary.BaselineAnyAttackIsExactCertain);
+            string expectedStr = summary.ExpectedAttackCount.ToString("0.00", CultureInfo.InvariantCulture);
+            return "受击率：" + hitPct + "，次数期望：" + expectedStr;
         }
 
         private static LandingTileThreatSummary WithFormattedCard(LandingTileThreatSummary s, int maxDisplayEntries)
@@ -1179,7 +1009,9 @@ namespace MonsterPathPredictor.Core
                 CraneJointCasterLabel = s.CraneJointCasterLabel,
                 HasReachableUnplacedCombatant = s.HasReachableUnplacedCombatant,
                 ReachableUnplacedCombatantLabel = s.ReachableUnplacedCombatantLabel,
-                HasOtherUnresolvedThreats = s.HasOtherUnresolvedThreats
+                HasOtherUnresolvedThreats = s.HasOtherUnresolvedThreats,
+                IsPortalLanding = s.IsPortalLanding,
+                CraneTeleportProbability = s.CraneTeleportProbability
             };
         }
 
@@ -1219,6 +1051,7 @@ namespace MonsterPathPredictor.Core
             int mapId = context != null ? context.MapId : -1;
             bool isTeammate = context != null && context.IsTeammateActor;
             string actorLabel = context != null ? (context.ActorDisplayLabel ?? string.Empty) : string.Empty;
+            bool suppressLandingEffects = context != null && context.SuppressLandingTileEffects;
             var specs = ResolveCandidateSpecs(candidateLandIds, context);
 
             sb.Append(layoutGen).Append('|')
@@ -1228,17 +1061,32 @@ namespace MonsterPathPredictor.Core
               .Append(difficulty).Append('|')
               .Append(mapId).Append('|')
               .Append(isTeammate ? '1' : '0').Append('|')
+              .Append(suppressLandingEffects ? '1' : '0').Append('|')
               .Append(actorLabel.Length).Append(':').Append(actorLabel).Append('|');
 
+            var sigTileStops = context != null ? context.TileStops : null;
+            var sigBrewTotals = context != null ? context.TileBrewHealTotals : null;
+            var sigLandTypes = context != null ? context.TileLandTypes : null;
             for (int i = 0; i < specs.Count; i++)
             {
                 if (i > 0) sb.Append(',');
-                sb.Append(specs[i].LandId).Append(':').Append((int)specs[i].Kind);
+                int lid = specs[i].LandId;
+                TileStopFlags sf = TileStopFlags.None;
+                if (sigTileStops != null) sigTileStops.TryGetValue(lid, out sf);
+                int bh = 0;
+                if (sigBrewTotals != null) sigBrewTotals.TryGetValue(lid, out bh);
+                int lt = 0;
+                if (sigLandTypes != null) sigLandTypes.TryGetValue(lid, out lt);
+                sb.Append(lid).Append(':').Append((int)specs[i].Kind);
+                if (sf != TileStopFlags.None || bh > 0 || lt > 0)
+                {
+                    sb.Append(':').Append((int)sf).Append(':').Append(bh).Append(':').Append(lt);
+                }
             }
-            if (context != null && context.TileStops != null && context.TileStops.Count > 0)
+            if (sigTileStops != null && sigTileStops.Count > 0)
             {
                 var bornIds = new List<int>();
-                foreach (var kv in context.TileStops)
+                foreach (var kv in sigTileStops)
                 {
                     if ((kv.Value & TileStopFlags.BornTile) != 0) bornIds.Add(kv.Key);
                 }
@@ -1250,6 +1098,24 @@ namespace MonsterPathPredictor.Core
                     {
                         if (i > 0) sb.Append(',');
                         sb.Append(bornIds[i]);
+                    }
+                }
+            }
+            if (sigLandTypes != null && sigLandTypes.Count > 0)
+            {
+                var portalIds = new List<int>();
+                foreach (var kv in sigLandTypes)
+                {
+                    if (kv.Value == LandingEvaluationContext.LandTypePortal) portalIds.Add(kv.Key);
+                }
+                if (portalIds.Count > 0)
+                {
+                    portalIds.Sort();
+                    sb.Append("|P:");
+                    for (int i = 0; i < portalIds.Count; i++)
+                    {
+                        if (i > 0) sb.Append(',');
+                        sb.Append(portalIds[i]);
                     }
                 }
             }

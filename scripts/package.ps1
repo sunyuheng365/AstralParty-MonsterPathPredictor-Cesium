@@ -2,7 +2,8 @@
 param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
-    [string]$OutputDir
+    [string]$OutputDir,
+    [string]$ExpectedVersion
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,10 +11,38 @@ $root = Split-Path -Parent $PSScriptRoot
 $modProj = Join-Path $root "src\MonsterPathPredictor\MonsterPathPredictor.csproj"
 $testProj = Join-Path $root "tests\MonsterPathPredictor.Tests\MonsterPathPredictor.Tests.csproj"
 $manifestPath = Join-Path $root "src\MonsterPathPredictor\MonsterPathPredictor.json"
+$verifyScript = Join-Path $PSScriptRoot "verify-release-zip.ps1"
 
 $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-$modId = $manifest.id
-$version = $manifest.version
+$modId = [string]$manifest.id
+$sourceManifestVersion = [string]$manifest.version
+$csprojVersion = ""
+if (Test-Path -LiteralPath $modProj -PathType Leaf) {
+    [xml]$csprojXml = Get-Content -LiteralPath $modProj -Raw -Encoding UTF8
+    foreach ($pg in @($csprojXml.Project.PropertyGroup)) {
+        if ($null -ne $pg -and $pg.PSObject.Properties["Version"] -and -not [string]::IsNullOrWhiteSpace([string]$pg.Version)) {
+            $csprojVersion = ([string]$pg.Version).Trim()
+        }
+    }
+}
+$version = if (-not [string]::IsNullOrWhiteSpace($csprojVersion)) { $csprojVersion } else { $sourceManifestVersion }
+if (-not [string]::IsNullOrWhiteSpace($ExpectedVersion)) {
+    if ($ExpectedVersion -notmatch '^\d+\.\d+\.\d+$') {
+        throw "ExpectedVersion must be a strict 3-part X.Y.Z version (got '$ExpectedVersion')."
+    }
+    if (-not [string]::Equals($version, $ExpectedVersion, [System.StringComparison]::Ordinal)) {
+        throw "Version mismatch: project release version '$version' does not match ExpectedVersion '$ExpectedVersion'."
+    }
+    if (-not [string]::Equals($sourceManifestVersion, $ExpectedVersion, [System.StringComparison]::Ordinal)) {
+        throw "Version mismatch: MonsterPathPredictor.json version '$sourceManifestVersion' does not match ExpectedVersion '$ExpectedVersion'."
+    }
+}
+if ($version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Release version must be a strict 3-part X.Y.Z version (got '$version')."
+}
+if (-not [string]::IsNullOrWhiteSpace($csprojVersion) -and -not [string]::Equals($sourceManifestVersion, $csprojVersion, [System.StringComparison]::Ordinal)) {
+    throw "Version mismatch: MonsterPathPredictor.csproj <Version> ('$csprojVersion') != MonsterPathPredictor.json version ('$sourceManifestVersion')."
+}
 
 Write-Host "=== Running unit tests ==="
 dotnet test $testProj -c $Configuration
@@ -77,16 +106,26 @@ try {
         $archive.Dispose()
     }
 
-    # Verify archive integrity and all 3 required entries before replacing final ZIP
-    $verify = [System.IO.Compression.ZipFile]::OpenRead($tmpZipPath)
-    try {
-        $entryNames = $verify.Entries | ForEach-Object { $_.FullName }
-        foreach ($rf in $requiredFiles) {
-            $expected = "$modId/$rf"
-            if ($entryNames -notcontains $expected) { throw "Package verification failed: missing $expected" }
-        }
-    } finally {
-        $verify.Dispose()
+    # Verify archive integrity, all 3 required entries, and actual packaged DLL/JSON/in-game Version gate
+    # BEFORE replacing the final ZIP (never relies on source text alone!).
+    if (-not (Test-Path -LiteralPath $verifyScript -PathType Leaf)) {
+        throw "Required release verification gate script missing: $verifyScript"
+    }
+    $refsDir = Join-Path $root "refs"
+    $psExe = (Get-Process -Id $PID).Path
+    $gateArgs = @(
+        "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $verifyScript,
+        "-ZipPath", $tmpZipPath,
+        "-ExpectedVersion", $version,
+        "-RefsDir", $refsDir,
+        "-ExpectedModId", $modId,
+        "-CsprojPath", $modProj,
+        "-SourceManifestPath", $manifestPath
+    )
+    Write-Host "=== Verifying packaged ZIP release gate (v$version) ==="
+    & $psExe @gateArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "Package release gate verification failed for '$tmpZipPath' (ExpectedVersion=$version)."
     }
 
     # Atomic same-volume publish with documented Windows ReplaceFileW error-1177 recovery:

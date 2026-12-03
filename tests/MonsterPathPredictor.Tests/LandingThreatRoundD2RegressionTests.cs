@@ -95,14 +95,11 @@ namespace MonsterPathPredictor.Tests
             var m3 = MakeMonster(3, "三怪", 0); m3.ActionOrderRank = 3;
             var players = new[] { MakePlayer(1, 0, 4), MakePlayer(2, 1, 1), MakePlayer(3, 2, 2) };
 
+            // v1.4.0: Teammates are assumed to survive the monster round — P2 blocks M1/M2/M3, no teammate-KO cascade.
             var res = LandingThreatPredictor.EvaluateCandidate(line, new[] { m1, m2, m3 }, players, 1, candidateLandId: 3);
-            Assert.False(res.IsSafe);
-            Assert.True(res.HasConditionalTeammateKoRisk);
-            var cond3 = Assert.Single(res.ConditionalThreats);
-            Assert.Equal(3, cond3.MonsterId);
-            Assert.Equal(3, cond3.DistanceSteps);
-            Assert.Equal(0.8, cond3.AttackProbability, 6);
-            Assert.Equal("P2/P3", cond3.BlockingTeammatesLabel);
+            Assert.True(res.IsSafe);
+            Assert.False(res.HasConditionalTeammateKoRisk);
+            Assert.Empty(res.ConditionalThreats);
         }
 
         [Fact]
@@ -142,20 +139,22 @@ namespace MonsterPathPredictor.Tests
             boss.FrontNodeIds = new[] { 4 };
             var players = new[] { MakePlayer(1, 0, 5), MakePlayer(2, 1, 1, hasPs: true) };
 
+            // v1.4.0: Marked P2 is assumed to survive M1, so 1018 reverses to tile 2 at exact 100.00% without KO-reduction wording.
             var res = LandingThreatPredictor.EvaluateCandidate(line, new[] { m1, boss }, players, 1, candidateLandId: 2);
-            Assert.False(res.IsAnyAttackExactCertain);
-            Assert.True(res.HasEarlierCombatReduction);
+            Assert.True(res.IsAnyAttackExactCertain);
+            Assert.False(res.HasEarlierCombatReduction);
             var entry = Assert.Single(res.Entries);
-            Assert.False(entry.IsExactCertain);
-            Assert.True(entry.HasEarlierCombatReduction);
-            Assert.Equal(0.0, entry.MinAttackProbabilityAcrossReachableStates, 6);
-            Assert.Contains("若P2阵亡降至0.00%", res.FormattedCardText);
+            Assert.True(entry.IsExactCertain);
+            Assert.False(entry.HasEarlierCombatReduction);
+            Assert.Equal(1.0, entry.AttackProbability, 6);
+            Assert.DoesNotContain("若P2阵亡", res.FormattedCardText);
+            Assert.Contains("安全官 追 1 格：100.00%", res.FormattedCardText);
         }
 
         [Fact]
         public void D2_M3_ConditionalThreats_PreserveStackedSurvivalAndMultiDistanceBreakdowns()
         {
-            // 1. P2 blocks tile 1; P1 (Slot 0) stacked ahead of local P3 (Slot 2) at tile 2 -> M2 conditional entry carries HasEarlierStackedDefender=true!
+            // 1. v1.4.0: No teammate-KO conditional branch and no stacked counter-kill note.
             var line = MakeLine(6);
             var m1 = MakeMonster(1, "一怪", 0); m1.ActionOrderRank = 1;
             var m2 = MakeMonster(2, "二怪", 0); m2.ActionOrderRank = 2;
@@ -166,11 +165,11 @@ namespace MonsterPathPredictor.Tests
                 MakePlayer(3, 2, 5)  // local P3 evaluating tile 2
             };
             var resStack = LandingThreatPredictor.EvaluateCandidate(line, new[] { m1, m2 }, players, localPlayerId: 3, candidateLandId: 2);
-            var condStack = Assert.Single(resStack.ConditionalThreats);
-            Assert.True(condStack.HasEarlierStackedDefender);
-            Assert.Contains("需怪物未被同格前序队友反杀", resStack.FormattedCardText);
+            Assert.True(resStack.IsSafe);
+            Assert.Empty(resStack.ConditionalThreats);
+            Assert.DoesNotContain("反杀", resStack.FormattedCardText);
 
-            // 2. Multi-distance conditional threat preserves 2/5 breakdown (45%/30%) instead of attributing 75% to distance 2!
+            // 2. Multi-distance breakdown is still preserved cleanly on direct multi-branch pursuit (without blocking teammate).
             var g = new BoardGraph(new[]
             {
                 new LandNodeSnapshot(0, new[] { 1, 2 }),
@@ -183,30 +182,38 @@ namespace MonsterPathPredictor.Tests
                 new LandNodeSnapshot(11, new[] { 9 }),
                 new LandNodeSnapshot(20, new[] { 1 })
             });
-            // Put P2 on tile 1 (blocking branch 0->1->9), M1 at 20 hits P2; M2 at 0 (ShirleyThrow) hits P1 at 9 via 2 (45%) or 5 (30%) if P2 dies!
             var m1b = MakeMonster(10, "清障怪", 20); m1b.ActionOrderRank = 1;
             var m2b = MakeMonster(11, "双距怪", 0); m2b.ActionOrderRank = 2; m2b.SkillMoveKind = SkillMoveKind.ShirleyThrow;
-            var psFork = new[] { MakePlayer(1, 0, 11), MakePlayer(2, 1, 1) };
-            var resFork = LandingThreatPredictor.EvaluateCandidate(g, new[] { m1b, m2b }, psFork, localPlayerId: 1, candidateLandId: 9);
-            var condFork = Assert.Single(resFork.ConditionalThreats);
-            Assert.Equal(2, condFork.DistanceBreakdowns.Count);
-            Assert.Contains("2/5 格后攻击，概率：75.00%（2格45.00%/5格30.00%）", resFork.FormattedCardText);
+            var psForkBlocked = new[] { MakePlayer(1, 0, 11), MakePlayer(2, 1, 1) };
+            var resForkBlocked = LandingThreatPredictor.EvaluateCandidate(g, new[] { m1b, m2b }, psForkBlocked, localPlayerId: 1, candidateLandId: 9);
+            Assert.Empty(resForkBlocked.ConditionalThreats);
+
+            var resForkDirect = LandingThreatPredictor.EvaluateCandidate(g, new[] { m2b }, new[] { MakePlayer(1, 0, 11) }, localPlayerId: 1, candidateLandId: 9);
+            var directEntry = Assert.Single(resForkDirect.Entries);
+            Assert.Equal(2, directEntry.DistanceBreakdowns.Count);
+            Assert.Contains("双距怪 追 2/5 格：75.00%", resForkDirect.FormattedCardText);
         }
 
         [Fact]
         public void D2_M4_PostCapLongHorizon_CollectsTeammateContactsBeyond4096Steps()
         {
-            // Line 0..4098: M1 at 0 (+5000 speed), P2 at 4097, local P1 at 4098, M2 at 4096 facing 4097.
-            // M1 reaches P2 at step 4097 (beyond 4096 workStepCap) -> M2 can then hit P1 in 2 steps (90%)!
+            // Line 0..4098: M1 at 0 (+5000 speed) reaches tile 4097 beyond 4096 workStepCap directly;
+            // with living P2 blocking tile 4097, v1.4.0 assumes P2 survives so M2 does not create a KO branch onto tile 4098.
             var line = MakeLine(4099);
             var m1 = MakeMonster(1, "超远怪", 0); m1.ActionOrderRank = 1; m1.ExtraAddMovePoint = 5000;
             var m2 = MakeMonster(2, "后序怪", 4096, fromLandId: 4095); m2.ActionOrderRank = 2; m2.FrontNodeIds = new[] { 4097 };
             var players = new[] { MakePlayer(1, 0, 4095), MakePlayer(2, 1, 4097) };
 
-            var res = LandingThreatPredictor.EvaluateCandidate(line, new[] { m1, m2 }, players, 1, candidateLandId: 4098);
-            Assert.False(res.IsSafe);
-            Assert.True(res.HasConditionalTeammateKoRisk);
-            Assert.Contains(res.ConditionalThreats, c => c.MonsterId == 2 && c.DistanceSteps == 2);
+            var resBlocked = LandingThreatPredictor.EvaluateCandidate(line, new[] { m1, m2 }, players, 1, candidateLandId: 4098);
+            Assert.True(resBlocked.IsSafe);
+            Assert.False(resBlocked.HasConditionalTeammateKoRisk);
+            Assert.Empty(resBlocked.ConditionalThreats);
+
+            // Preserve >4096-step post-cap engine reachability & teammate-contact coverage directly!
+            var postCapPlayers = new[] { MakePlayer(1, 0, 4098), MakePlayer(2, 1, 4097) };
+            var fcPostCap = MonsterPathEngine.ComputeFirstContactForLanding(
+                line, m1, postCapPlayers, targetPlayerId: 1, targetLandId: 4098, maxSteps: 5010, collectEncounterGroups: true);
+            Assert.Contains(fcPostCap.EncounterDefenderGroups, g => System.Linq.Enumerable.Contains(g, 2L));
         }
 
         [Fact]
@@ -241,7 +248,7 @@ namespace MonsterPathPredictor.Tests
         [Fact]
         public void D2_M7_D2_L1_D2_L2_D2_L3_D2_L4_Ordering_AtomicAdopt_ExactCrimeNote_AndFrozenEngineResult()
         {
-            // D2-M7: Conflicting ranks on duplicate ID -> flagged unresolved regardless of list order!
+            // D2-M7: Conflicting ranks on duplicate ID -> order-independent evaluation without noisy unknown banners (v1.4.0).
             var line = MakeLine(8);
             var dupA = MakeMonster(1, "同号怪", 0); dupA.ActionOrderRank = 1;
             var dupB = MakeMonster(1, "同号怪", 0); dupB.ActionOrderRank = 3;
@@ -249,14 +256,21 @@ namespace MonsterPathPredictor.Tests
             var players = new[] { MakePlayer(1, 0, 7), MakePlayer(2, 1, 1) };
             var rFwd = LandingThreatPredictor.EvaluateCandidate(line, new[] { dupA, mid, dupB }, players, 1, 2);
             var rRev = LandingThreatPredictor.EvaluateCandidate(line, new[] { dupB, mid, dupA }, players, 1, 2);
-            Assert.True(rFwd.HasUnresolvedThreats);
-            Assert.True(rRev.HasUnresolvedThreats);
+            Assert.False(rFwd.HasUnresolvedThreats);
+            Assert.False(rRev.HasUnresolvedThreats);
+            Assert.Equal(rFwd.IsSafe, rRev.IsSafe);
 
             // D2-M7: Unranked monsters respect ActionWeight via CompareBaseRoundPriority (lower ActionWeight acts first!)
             var lightFirst = MakeMonster(11, "先动低权怪", 0); lightFirst.ActionWeight = 10; lightFirst.SpawnSequence = 5;
             var heavySecond = MakeMonster(10, "后动高权怪", 0); heavySecond.ActionWeight = 100; heavySecond.SpawnSequence = 1;
+            var orderedPair = new List<MonsterState> { heavySecond, lightFirst };
+            MonsterActionOrder.SortAndAssign(orderedPair, m => m);
+            Assert.Equal(11, orderedPair[0].MonsterId);
+            Assert.Equal(1, orderedPair[0].ActionOrderRank);
+            Assert.Equal(10, orderedPair[1].MonsterId);
+            Assert.Equal(2, orderedPair[1].ActionOrderRank);
             var rWeight = LandingThreatPredictor.EvaluateCandidate(line, new[] { heavySecond, lightFirst }, players, 1, 2);
-            Assert.Contains(rWeight.ConditionalThreats, c => c.MonsterId == 10); // heavySecond acts AFTER lightFirst despite lower SpawnSequence!
+            Assert.Empty(rWeight.ConditionalThreats); // v1.4.0: no teammate-KO cascade
 
             // D2-L2: Out-of-range Warden (tile 0 -> candidate 15) must NOT emit a false zero-crime warning!
             var longLine = MakeLine(16);

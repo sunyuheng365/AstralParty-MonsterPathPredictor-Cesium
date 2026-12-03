@@ -32,6 +32,11 @@ namespace MonsterPathPredictor.Runtime
         private readonly StylePendingPatch _pendingStylePatch = new StylePendingPatch();
         private readonly PlanSignatureCache _planCache = new PlanSignatureCache();
         private readonly LandingThreatCache _landingThreatCache = new LandingThreatCache();
+        private readonly Dictionary<long, LandingThreatCache> _idlePlayerThreatCaches = new Dictionary<long, LandingThreatCache>(4);
+        private readonly List<LandingTileThreatSummary> _combinedLandingThreatsBuf = new List<LandingTileThreatSummary>(12);
+        private readonly List<TrackedPlayer> _idleSortedPlayersBuf = new List<TrackedPlayer>(4);
+        private readonly int[] _idleSingleLandBuf = new int[1];
+        private readonly LandingEvaluationContext _idleEvalContext = new LandingEvaluationContext();
         private readonly List<VirtualPlayerGhost> _ghostBuf = new List<VirtualPlayerGhost>(4);
         private readonly List<int> _landingCandidateBuf = new List<int>(8);
         private readonly ActiveLandingChoice _activeLandingChoiceBuf = new ActiveLandingChoice();
@@ -66,21 +71,13 @@ namespace MonsterPathPredictor.Runtime
         private IReadOnlyList<TrackedPlayer> _cachedEffectivePlayers;
         private PlanOptions _cachedPlanOptions;
 
-        private static readonly string AssemblyVersionString = ResolveAssemblyVersion();
-
-        private static string ResolveAssemblyVersion()
-        {
-            var v = typeof(MonsterPathController).Assembly.GetName().Version;
-            return v != null ? v.Major + "." + v.Minor + "." + Math.Max(0, v.Build) : "1.0.5";
-        }
-
         private static double MonotonicSeconds()
         {
             return Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
         }
 
         public override string Name => "怪物寻路预测";
-        public override string Version => AssemblyVersionString;
+        public override string Version => ModReleaseVersion.Value;
         public override string Author => "sunyuheng365";
         public override string Description => "点击 PVE 怪物或按热键弹窗选择怪物，以动态虚线预览接下来 X 格的精确寻路规划，并在岔路口展示走向与多分支概率百分比。";
 
@@ -269,6 +266,7 @@ namespace MonsterPathPredictor.Runtime
                 if (affectsLandingThreats)
                 {
                     _landingThreatCache.Clear();
+                    ClearIdlePlayerThreatCaches();
                 }
             }
             else
@@ -1356,11 +1354,129 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        private void ClearIdlePlayerThreatCaches()
+        {
+            foreach (var kv in _idlePlayerThreatCaches)
+            {
+                kv.Value.Clear();
+            }
+            _idlePlayerThreatCaches.Clear();
+        }
+
+        internal static List<LandingTileThreatSummary> BuildIdleAllPlayerThreatSummaries(
+            BoardGraph board,
+            IReadOnlyList<MonsterState> monsters,
+            IReadOnlyList<TrackedPlayer> players,
+            long excludePlayerId,
+            int difficulty,
+            int mapId,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            IReadOnlyDictionary<int, int> tileLandTypes,
+            IReadOnlyDictionary<int, int> tileBrewHealTotals,
+            int maxDisplayEntries = LandingThreatPredictor.DefaultMaxDisplayEntries)
+        {
+            var results = new List<LandingTileThreatSummary>(4);
+            if (board == null || players == null || players.Count == 0) return results;
+
+            var sorted = new List<TrackedPlayer>(players.Count);
+            for (int i = 0; i < players.Count; i++)
+            {
+                var p = players[i];
+                if (p == null || p.PlayerId == 0 || p.PlayerId == excludePlayerId) continue;
+                if (!p.IsAlive || p.IsConfirmedAbsent || p.IsPresenceQuarantined) continue;
+                if (!board.Contains(p.LandId)) continue;
+                sorted.Add(p);
+            }
+            sorted.Sort((a, b) =>
+            {
+                int sc = a.Slot.CompareTo(b.Slot);
+                return sc != 0 ? sc : a.PlayerId.CompareTo(b.PlayerId);
+            });
+
+            var ctx = new LandingEvaluationContext
+            {
+                Difficulty = difficulty,
+                MapId = mapId,
+                IsTeammateActor = true,
+                TileStops = tileStops,
+                TileLandTypes = tileLandTypes,
+                TileBrewHealTotals = tileBrewHealTotals,
+                SuppressLandingTileEffects = true
+            };
+            for (int i = 0; i < sorted.Count; i++)
+            {
+                var p = sorted[i];
+                ctx.ActorDisplayLabel = "P" + (p.Slot + 1);
+                ctx.CandidateSpecs = new[] { new LandingCandidateSpec(p.LandId, LandingCandidateKind.Terminal) };
+                var summary = LandingThreatPredictor.EvaluateCandidate(
+                    board, monsters, players, p.PlayerId, p.LandId, maxDisplayEntries, threatRosterIncomplete: false, context: ctx);
+                if (summary != null) results.Add(summary);
+            }
+            return results;
+        }
+
+        private void AppendIdleAllPlayerThreatsInto(List<LandingTileThreatSummary> target, long excludePlayerId)
+        {
+            if (_board == null || _players == null || _players.Count == 0) return;
+            _idleSortedPlayersBuf.Clear();
+            for (int i = 0; i < _players.Count; i++)
+            {
+                var p = _players[i];
+                if (p == null || p.PlayerId == 0 || p.PlayerId == excludePlayerId) continue;
+                if (!p.IsAlive || p.IsConfirmedAbsent || p.IsPresenceQuarantined) continue;
+                if (!_board.Contains(p.LandId)) continue;
+                _idleSortedPlayersBuf.Add(p);
+            }
+            if (_idleSortedPlayersBuf.Count == 0) return;
+            _idleSortedPlayersBuf.Sort((a, b) =>
+            {
+                int sc = a.Slot.CompareTo(b.Slot);
+                return sc != 0 ? sc : a.PlayerId.CompareTo(b.PlayerId);
+            });
+
+            _idleEvalContext.Difficulty = _tracker.CurrentDifficulty;
+            _idleEvalContext.MapId = _tracker.CurrentMapId;
+            _idleEvalContext.IsTeammateActor = true;
+            _idleEvalContext.CandidateSpecs = null;
+            _idleEvalContext.TileStops = _tracker.TileStopMap;
+            _idleEvalContext.TileLandTypes = _tracker.TileLandTypeMap;
+            _idleEvalContext.TileBrewHealTotals = _tracker.TileBrewHealMap;
+            _idleEvalContext.SuppressLandingTileEffects = true;
+
+            for (int i = 0; i < _idleSortedPlayersBuf.Count; i++)
+            {
+                var p = _idleSortedPlayersBuf[i];
+                if (!_idlePlayerThreatCaches.TryGetValue(p.PlayerId, out var cache))
+                {
+                    cache = new LandingThreatCache();
+                    _idlePlayerThreatCaches[p.PlayerId] = cache;
+                }
+                _idleEvalContext.ActorDisplayLabel = "P" + (p.Slot + 1);
+                _idleSingleLandBuf[0] = p.LandId;
+                var list = cache.GetOrComputeWithRevision(
+                    _board,
+                    _tracker.LatestLogicalThreatMonsters,
+                    _players,
+                    p.PlayerId,
+                    _idleSingleLandBuf,
+                    _virtualSandbox.LayoutGeneration,
+                    _landingThreatSemanticRevision,
+                    LandingThreatPredictor.DefaultMaxDisplayEntries,
+                    threatRosterIncomplete: false,
+                    _idleEvalContext);
+                if (list != null && list.Count > 0 && list[0] != null)
+                {
+                    target.Add(list[0]);
+                }
+            }
+        }
+
         private IReadOnlyList<LandingTileThreatSummary> ComputeActiveLandingThreats(BattleLogic battle)
         {
-            if (!_settings.ShowLandingThreatHints || _board == null || battle == null)
+            if ((!_settings.ShowLandingThreatHints && !_settings.ShowIdleAllPlayerThreats) || _board == null || battle == null)
             {
                 _landingThreatCache.Clear();
+                ClearIdlePlayerThreatCaches();
                 return null;
             }
             var curPrompt = _tracker.CurrentMovePrompt;
@@ -1371,7 +1487,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 protoRemainingSteps = remSteps;
             }
-            if (!LandingChoiceReader.TryReadActiveLandingChoice(
+            bool hasActiveChoice = LandingChoiceReader.TryReadActiveLandingChoice(
                 _board,
                 battle,
                 _tracker.LocalPlayerId,
@@ -1381,35 +1497,77 @@ namespace MonsterPathPredictor.Runtime
                 _tracker.TileStopMap,
                 _tracker.TileStopRevision,
                 _activeLandingChoiceBuf,
-                protoRemainingSteps))
+                protoRemainingSteps);
+
+            if (!hasActiveChoice)
             {
                 _landingThreatCache.Clear();
-                return null;
+                if (!_settings.ShowIdleAllPlayerThreats)
+                {
+                    ClearIdlePlayerThreatCaches();
+                    return null;
+                }
+                _combinedLandingThreatsBuf.Clear();
+                AppendIdleAllPlayerThreatsInto(_combinedLandingThreatsBuf, excludePlayerId: 0L);
+                return _combinedLandingThreatsBuf.Count > 0 ? _combinedLandingThreatsBuf : null;
             }
-            _landingCandidateBuf.Clear();
-            for (int i = 0; i < _activeLandingChoiceBuf.CandidateSpecs.Count; i++)
-            {
-                _landingCandidateBuf.Add(_activeLandingChoiceBuf.CandidateSpecs[i].LandId);
-            }
-            _landingEvalContext.Difficulty = _tracker.CurrentDifficulty;
-            _landingEvalContext.MapId = _tracker.CurrentMapId;
-            _landingEvalContext.IsTeammateActor = _activeLandingChoiceBuf.IsTeammate;
-            _landingEvalContext.ActorDisplayLabel = _activeLandingChoiceBuf.ActorDisplayLabel;
-            _landingEvalContext.CandidateSpecs = _activeLandingChoiceBuf.CandidateSpecs;
-            _landingEvalContext.TileStops = _tracker.TileStopMap;
 
-            bool incomplete = _tracker.LatestThreatRosterIncomplete || _lastSnapshotInvalid || _awaitingPostLayoutUnitSync;
-            return _landingThreatCache.GetOrComputeWithRevision(
-                _board,
-                _tracker.LatestLogicalThreatMonsters,
-                _players,
-                _activeLandingChoiceBuf.ActorPlayerId,
-                _landingCandidateBuf,
-                _virtualSandbox.LayoutGeneration,
-                _landingThreatSemanticRevision,
-                LandingThreatPredictor.DefaultMaxDisplayEntries,
-                incomplete,
-                _landingEvalContext);
+            IReadOnlyList<LandingTileThreatSummary> choiceThreats = null;
+            if (_settings.ShowLandingThreatHints)
+            {
+                _landingCandidateBuf.Clear();
+                for (int i = 0; i < _activeLandingChoiceBuf.CandidateSpecs.Count; i++)
+                {
+                    _landingCandidateBuf.Add(_activeLandingChoiceBuf.CandidateSpecs[i].LandId);
+                }
+                _landingEvalContext.Difficulty = _tracker.CurrentDifficulty;
+                _landingEvalContext.MapId = _tracker.CurrentMapId;
+                _landingEvalContext.IsTeammateActor = _activeLandingChoiceBuf.IsTeammate;
+                _landingEvalContext.ActorDisplayLabel = _activeLandingChoiceBuf.ActorDisplayLabel;
+                _landingEvalContext.CandidateSpecs = _activeLandingChoiceBuf.CandidateSpecs;
+                _landingEvalContext.TileStops = _tracker.TileStopMap;
+                _landingEvalContext.TileLandTypes = _tracker.TileLandTypeMap;
+                _landingEvalContext.TileBrewHealTotals = _tracker.TileBrewHealMap;
+                _landingEvalContext.SuppressLandingTileEffects = false;
+
+                choiceThreats = _landingThreatCache.GetOrComputeWithRevision(
+                    _board,
+                    _tracker.LatestLogicalThreatMonsters,
+                    _players,
+                    _activeLandingChoiceBuf.ActorPlayerId,
+                    _landingCandidateBuf,
+                    _virtualSandbox.LayoutGeneration,
+                    _landingThreatSemanticRevision,
+                    LandingThreatPredictor.DefaultMaxDisplayEntries,
+                    threatRosterIncomplete: false,
+                    _landingEvalContext);
+            }
+            else
+            {
+                _landingThreatCache.Clear();
+            }
+
+            // Local player moving: prioritize clean local landing choices.
+            if (!_activeLandingChoiceBuf.IsTeammate)
+            {
+                return choiceThreats;
+            }
+
+            // Teammate moving: optionally keep standing idle threat cards for other living players
+            // when ShowIdleAllPlayerThreats is ON and HideIdleThreatsOnTeammateMove is OFF (default).
+            if (_settings.ShowIdleAllPlayerThreats && !_settings.HideIdleThreatsOnTeammateMove)
+            {
+                _combinedLandingThreatsBuf.Clear();
+                if (choiceThreats != null)
+                {
+                    for (int i = 0; i < choiceThreats.Count; i++)
+                        _combinedLandingThreatsBuf.Add(choiceThreats[i]);
+                }
+                AppendIdleAllPlayerThreatsInto(_combinedLandingThreatsBuf, excludePlayerId: _activeLandingChoiceBuf.ActorPlayerId);
+                return _combinedLandingThreatsBuf.Count > 0 ? _combinedLandingThreatsBuf : null;
+            }
+
+            return choiceThreats;
         }
 
         private void RenderActiveOverlay(Camera camera, BattleLogic battle, double nowSec)
@@ -1620,6 +1778,7 @@ namespace MonsterPathPredictor.Runtime
             _players.Clear();
             _landingCandidateBuf.Clear();
             _landingThreatCache.Clear();
+            ClearIdlePlayerThreatCaches();
             LandingChoiceReader.ClearCache();
             _landingThreatSemanticRevision++;
             _cachedEffectivePlayers = null;
@@ -1653,6 +1812,7 @@ namespace MonsterPathPredictor.Runtime
             _players.Clear();
             _landingCandidateBuf.Clear();
             _landingThreatCache.Clear();
+            ClearIdlePlayerThreatCaches();
             LandingChoiceReader.ClearCache();
             _landingThreatSemanticRevision++;
             _cachedEffectivePlayers = null;

@@ -154,7 +154,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Single(cycleRes.Entries);
             Assert.Equal(4, cycleRes.Entries[0].DistanceSteps);
             Assert.Equal(0.7, cycleRes.Entries[0].AttackProbability, 6);
-            Assert.Equal("1.会被 绕圈猫头鹰 追击 4 格后攻击，概率：70.00%", cycleRes.FormattedCardText);
+            Assert.Equal("绕圈猫头鹰 追 4 格：70.00%", cycleRes.FormattedCardText);
         }
 
         [Fact]
@@ -212,7 +212,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(0.30, resOne.Entries[0].DistanceBreakdowns[1].AttackProbability, 6);
             Assert.Equal(0.75, resOne.Entries[0].AttackProbability, 6);
             Assert.Equal(0.75, resOne.AnyAttackProbability, 6);
-            Assert.Contains("追击 2/5 格后攻击，概率：75.00%（2格45.00%/5格30.00%）", resOne.FormattedCardText);
+            Assert.Contains("雪莉被扔怪 追 2/5 格：75.00%", resOne.FormattedCardText);
 
             var g3 = new BoardGraph(new[]
             {
@@ -235,9 +235,10 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(2, resTwo.Entries.Count);
             // Independent product: 1 - (1 - 0.75) * (1 - 0.60) = 1 - 0.25 * 0.40 = 0.90
             Assert.Equal(0.90, resTwo.AnyAttackProbability, 6);
-            Assert.Contains("1.会被 雪莉被扔怪 追击 2/5 格后攻击，概率：75.00%", resTwo.FormattedCardText);
-            Assert.Contains("2.会被 右侧精英 追击 5 格后攻击，概率：60.00%", resTwo.FormattedCardText);
-            Assert.Contains("综合受击概率：90.00%", resTwo.FormattedCardText);
+            Assert.Contains("雪莉被扔怪 追 2/5 格：75.00%", resTwo.FormattedCardText);
+            Assert.Contains("右侧精英 追 5 格：60.00%", resTwo.FormattedCardText);
+            Assert.Equal(1.35, resTwo.ExpectedAttackCount, 6);
+            Assert.Contains("受击率：90.00%，次数期望：1.35", resTwo.FormattedCardText);
         }
 
         [Fact]
@@ -302,14 +303,14 @@ namespace MonsterPathPredictor.Tests
             var res12 = LandingThreatPredictor.EvaluateCandidate(line, new[] { fast }, players, 1, candidateLandId: 12);
             Assert.False(res12.IsSafe);
             Assert.Equal(0.2, res12.Entries[0].AttackProbability, 6);
-            Assert.Equal("1.会被 加速史莱姆 追击 12 格后攻击，概率：20.00%", res12.FormattedCardText);
+            Assert.Equal("加速史莱姆 追 12 格：20.00%", res12.FormattedCardText);
 
             var slow = MakeMonster(601, "减速史莱姆", landId: 0, fromLandId: -1);
             slow.ExtraMinusMovePoint = 3; // raw 1..3 -> 0; raw 4..10 -> 1..7
             var res1 = LandingThreatPredictor.EvaluateCandidate(line, new[] { slow }, players, 1, candidateLandId: 1);
             Assert.False(res1.IsSafe);
             Assert.Equal(0.7, res1.Entries[0].AttackProbability, 6);
-            Assert.Equal("1.会被 减速史莱姆 追击 1 格后攻击，概率：70.00%", res1.FormattedCardText);
+            Assert.Equal("减速史莱姆 追 1 格：70.00%", res1.FormattedCardText);
 
             var res8 = LandingThreatPredictor.EvaluateCandidate(line, new[] { slow }, players, 1, candidateLandId: 8);
             Assert.True(res8.IsSafe);
@@ -362,8 +363,9 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(2, multi.Count);
             Assert.Equal(5, multi[0].CandidateLandId);
             Assert.Equal(8, multi[0].Entries.Count);
-            Assert.Contains("...另有 2 项威胁", multi[0].FormattedCardText);
-            Assert.Contains("综合受击概率：", multi[0].FormattedCardText);
+            Assert.Contains("...另有 2 项（共 8 项）", multi[0].FormattedCardText);
+            Assert.Contains("受击率：", multi[0].FormattedCardText);
+            Assert.Contains("次数期望：4.80", multi[0].FormattedCardText);
             Assert.Equal(11, multi[1].CandidateLandId);
             Assert.True(multi[1].IsSafe);
             Assert.Equal("安全", multi[1].FormattedCardText);

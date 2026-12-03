@@ -53,25 +53,21 @@ namespace MonsterPathPredictor.Tests
             var summary = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { m }, players, localPlayerId: 2, candidateLandId: 1);
 
+            // v1.4.0: No stacked counter-kill reduction — P2 receives exact 100.00% hit probability & High severity.
             Assert.False(summary.IsSafe);
-            Assert.True(summary.HasEarlierStackedDefender);
+            Assert.False(summary.HasEarlierStackedDefender);
             Assert.Equal(1.0, summary.AnyAttackProbability, 6);
             Assert.True(summary.BaselineAnyAttackIsExactCertain);
-            Assert.False(summary.IsAnyAttackExactCertain);
-            Assert.Equal(0.0, summary.MinAnyAttackProbability, 6);
-            Assert.False(summary.MinAnyAttackHasPositiveSupport);
-            Assert.Equal(LandingThreatSeverity.Medium, summary.Severity);
+            Assert.True(summary.IsAnyAttackExactCertain);
+            Assert.Equal(LandingThreatSeverity.High, summary.Severity);
             var entry = Assert.Single(summary.Entries);
-            Assert.Equal(0.0, entry.MinAttackProbabilityAcrossReachableStates, 6);
-            Assert.False(entry.MinAcrossReachableHasPositiveSupport);
-            Assert.False(entry.IsExactCertain);
+            Assert.True(entry.IsExactCertain);
         }
 
         [Fact]
         public void D4_H8_OffBoardUnresolved1032_And_AdjacentUnknown1004_PropagateUncertaintyAndConditionalLabel()
         {
-            // Case A: Unplaced, unacted 1032 with HasUnresolvedCombatState=true and InitiatesMovementCombat=false
-            // MUST NOT produce Safe even when ThreatRosterIncomplete flag was false!
+            // Case A (v1.4.0): Ordinary unplaced off-board monster does NOT act immediately and emits no generic unknown banner.
             var board = LinearBoard(5);
             var players = new List<TrackedPlayer>
             {
@@ -88,12 +84,11 @@ namespace MonsterPathPredictor.Tests
 
             var sumA = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { offBoard1032 }, players, localPlayerId: 1, candidateLandId: 2, threatRosterIncomplete: false);
-            Assert.False(sumA.IsSafe);
-            Assert.True(sumA.HasUnresolvedThreats);
-            Assert.NotEqual(LandingThreatSeverity.Safe, sumA.Severity);
+            Assert.True(sumA.IsSafe);
+            Assert.False(sumA.HasUnresolvedThreats);
+            Assert.Equal(LandingThreatSeverity.Safe, sumA.Severity);
 
-            // Case B: Adjacent Pirate King 1004 with unknown sleep/wake phase (HasUnresolvedCombatState=true, IsDormantSleeping=false):
-            // Must carry per-entry uncertainty, 0% lower bound, Medium severity (never unconditional High/100%), and conditional label!
+            // Case B (v1.4.0): Adjacent awake-assumed Pirate King 1004 (IsDormantSleeping=false) attacks at 100.00% without noisy sleep-unknown text.
             var unknownBoss = new MonsterState
             {
                 MonsterId = 21, Name = "海盗王嘎呜", DisplayName = "海盗王嘎呜", HeroId = 1004,
@@ -106,14 +101,13 @@ namespace MonsterPathPredictor.Tests
             var sumB = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { unknownBoss }, players, localPlayerId: 1, candidateLandId: 1, threatRosterIncomplete: false);
             Assert.False(sumB.IsSafe);
-            Assert.True(sumB.HasUnresolvedThreats);
-            Assert.Equal(0.0, sumB.MinAnyAttackProbability, 6);
-            Assert.False(sumB.MinAnyAttackHasPositiveSupport);
-            Assert.False(sumB.IsAnyAttackExactCertain);
-            Assert.Equal(LandingThreatSeverity.Medium, sumB.Severity);
+            Assert.False(sumB.HasUnresolvedThreats);
+            Assert.Equal(1.0, sumB.AnyAttackProbability, 6);
+            Assert.True(sumB.IsAnyAttackExactCertain);
+            Assert.Equal(LandingThreatSeverity.High, sumB.Severity);
             var entry = Assert.Single(sumB.Entries);
-            Assert.True(entry.HasUnresolvedCombatState);
-            Assert.Contains("休眠/苏醒待确认", sumB.FullCardText);
+            Assert.Contains("海盗王嘎呜 追 1 格：100.00%", sumB.FullCardText);
+            Assert.DoesNotContain("休眠/苏醒待确认", sumB.FullCardText);
         }
 
         [Fact]

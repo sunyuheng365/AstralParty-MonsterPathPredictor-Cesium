@@ -128,24 +128,26 @@ namespace MonsterPathPredictor.Tests
             var m1 = new MonsterState { MonsterId = 10, Name = "猫头鹰1", DisplayName = "猫头鹰1", HeroId = 1005, Hp = 8, MaxHp = 8, HasHp = true, IsNormalAggressive = true, InitiatesMovementCombat = true, CurrentLandId = 0, ActionOrderRank = 1 };
             var m2 = new MonsterState { MonsterId = 11, Name = "猫头鹰2", DisplayName = "猫头鹰2", HeroId = 1005, Hp = 8, MaxHp = 8, HasHp = true, IsNormalAggressive = true, InitiatesMovementCombat = true, CurrentLandId = 0, ActionOrderRank = 2 };
 
+            // v1.4.0: No stacked counter-kill reduction — two certain attackers yield exact 100.00% and expected 2.00!
             var sumA = LandingThreatPredictor.EvaluateCandidate(board, new[] { m1, m2 }, playersA, localPlayerId: 2, candidateLandId: 1);
-            Assert.Equal(0.0, sumA.MinAnyAttackProbability, 6);
+            Assert.Equal(1.0, sumA.AnyAttackProbability, 6);
+            Assert.Equal(2.0, sumA.ExpectedAttackCount, 6);
             Assert.True(sumA.BaselineAnyAttackIsExactCertain);
-            Assert.False(sumA.IsAnyAttackExactCertain);
-            Assert.Contains("0.00%~100.00%", sumA.FullCardText);
+            Assert.True(sumA.IsAnyAttackExactCertain);
+            Assert.Contains("受击率：100.00%，次数期望：2.00", sumA.FullCardText);
             Assert.DoesNotContain(">99.99%", sumA.FullCardText);
 
-            // Case B: One independently certain attacker + one unresolved 1004 (no stacked defender).
-            // Every reachable history ALREADY includes a guaranteed hit -> Min=1.0, IsAnyAttackExactCertain=true -> 100.00%!
+            // Case B: One independently certain attacker + awake-assumed 1004 -> exact 100.00%, expected 2.00!
             var playersB = new List<TrackedPlayer>
             {
                 new TrackedPlayer { PlayerId = 2, Slot = 1, Name = "P2", LandId = 3, IsAlive = true, IsTargetable = true, CanBeAttacked = true }
             };
             var bossUnknown = new MonsterState { MonsterId = 12, Name = "海盗王嘎呜", DisplayName = "海盗王嘎呜", HeroId = 1004, Hp = 80, MaxHp = 80, HasHp = true, IsNormalAggressive = true, InitiatesMovementCombat = true, HasUnresolvedCombatState = true, CurrentLandId = 0, ActionOrderRank = 2 };
             var sumB = LandingThreatPredictor.EvaluateCandidate(board, new[] { m1, bossUnknown }, playersB, localPlayerId: 2, candidateLandId: 1);
-            Assert.Equal(1.0, sumB.MinAnyAttackProbability, 6);
+            Assert.Equal(1.0, sumB.AnyAttackProbability, 6);
+            Assert.Equal(2.0, sumB.ExpectedAttackCount, 6);
             Assert.True(sumB.IsAnyAttackExactCertain);
-            Assert.Contains("综合受击概率：100.00%", sumB.FullCardText);
+            Assert.Contains("受击率：100.00%，次数期望：2.00", sumB.FullCardText);
         }
 
         [Fact]

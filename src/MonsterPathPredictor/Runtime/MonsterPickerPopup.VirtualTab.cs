@@ -124,6 +124,7 @@ namespace MonsterPathPredictor.Runtime
             IReadOnlyList<int> precomputedNeighbors,
             VirtualPlayerSandbox sandbox,
             long localPlayerId,
+            PredictorSettings settings,
             CompactLayout layout,
             float contentW,
             IReadOnlyList<PopupPagination.VirtualRowItem> rows,
@@ -266,6 +267,43 @@ namespace MonsterPathPredictor.Runtime
                             SetButtonEnabled(pickBtn, hasLivingSelected);
                             pickBtn.SetXY(0f, y);
                             _contentHost.AddChild(pickBtn);
+                        }
+                        break;
+                    }
+
+                    case PopupPagination.VirtualRowKind.HideIdleOnTeammateMoveToggle:
+                    {
+                        bool hideOnTm = settings != null && settings.HideIdleThreatsOnTeammateMove;
+                        if (contentW >= 180f && item.Height >= 18f)
+                        {
+                            var swRow = BuildSwitchRow(
+                                "队友移动时关闭常驻全员受击率提示",
+                                "队友移时关常驻全员",
+                                hideOnTm,
+                                enabled: true,
+                                contentW,
+                                item.Height,
+                                () => StyleMutationRequested?.Invoke(s => s.HideIdleThreatsOnTeammateMove = !s.HideIdleThreatsOnTeammateMove));
+                            swRow.SetXY(0f, y);
+                            _contentHost.AddChild(swRow);
+                        }
+                        else
+                        {
+                            string[] cands = hideOnTm
+                                ? new[] { "● 队友移时关常驻·开", "● 移时关·开", "●关" }
+                                : new[] { "○ 队友移时关常驻·关", "○ 移时关·关", "○关" };
+                            int btnFont = (contentW < 100f || item.Height < 15f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, item.Height - 2f))) : 11;
+                            var btn = CreateStyledButton(
+                                cands[cands.Length - 1], contentW, item.Height,
+                                hideOnTm ? AccentSoft : BtnBg,
+                                hideOnTm ? WithAlpha(Accent, 0.55f) : HairlineStrong,
+                                hideOnTm ? Accent : TextPrimary,
+                                () => StyleMutationRequested?.Invoke(s => s.HideIdleThreatsOnTeammateMove = !s.HideIdleThreatsOnTeammateMove),
+                                fontSize: btnFont, radius: RadiusCard);
+                            var skin = GetSkin(btn);
+                            if (skin != null && skin.Label != null) FitBestCandidate(skin.Label, cands, Math.Max(4f, contentW - 6f));
+                            btn.SetXY(0f, y);
+                            _contentHost.AddChild(btn);
                         }
                         break;
                     }

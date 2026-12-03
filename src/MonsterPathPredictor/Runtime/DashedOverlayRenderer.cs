@@ -1124,7 +1124,7 @@ namespace MonsterPathPredictor.Runtime
                 _cachedDenseSummarySeverities.Add(s.Severity);
                 _cachedDenseBadgeTexts.Add(FormatCompactTileBadge(item.Tag, s));
 
-                if (s.Severity > worstSev)
+                if (LandingTileThreatSummary.SeverityRank(s.Severity) > LandingTileThreatSummary.SeverityRank(worstSev))
                 {
                     worstSev = s.Severity;
                     legendAccent = item.Accent;
@@ -1208,14 +1208,26 @@ namespace MonsterPathPredictor.Runtime
 
             // D4-M8: Measure every column slice WITH the page footer included and NEVER assume line 1 fits
             // without proving both width and height fit!
-            // Reserve measured space for teammate banner on every continuation page too (Codex #9).
+            // Reserve measured space for teammate banner on continuation pages only when all visible summaries share one teammate actor.
             string pageBanner = string.Empty;
             if (visible.Count > 0 && visible[0].Summary != null && visible[0].Summary.IsTeammateActor)
             {
-                string who = !string.IsNullOrEmpty(visible[0].Summary.ActorDisplayLabel)
-                    ? visible[0].Summary.ActorDisplayLabel
-                    : "队友";
-                pageBanner = "【队友 " + who + "】";
+                string firstLabel = LandingThreatPredictor.FormatShortActorLabel(visible[0].Summary.ActorDisplayLabel);
+                bool singleActor = true;
+                for (int vi = 1; vi < visible.Count; vi++)
+                {
+                    var vs = visible[vi].Summary;
+                    if (vs == null || !vs.IsTeammateActor ||
+                        !string.Equals(LandingThreatPredictor.FormatShortActorLabel(vs.ActorDisplayLabel), firstLabel, StringComparison.Ordinal))
+                    {
+                        singleActor = false;
+                        break;
+                    }
+                }
+                if (singleActor)
+                {
+                    pageBanner = "【" + firstLabel + "】";
+                }
             }
             string pageHeaderProbe = string.IsNullOrEmpty(pageBanner) ? string.Empty : (pageBanner + "\n");
 
@@ -1492,21 +1504,29 @@ namespace MonsterPathPredictor.Runtime
         internal static string FormatCompactTileBadge(int tag, LandingTileThreatSummary summary)
         {
             if (summary == null) return "[" + tag + "] 安全";
-            bool hasQualifier = summary.IsConditionalOnCurrentStatus ||
-                summary.HasEarlierStackedDefender ||
-                summary.HasEarlierCombatReduction ||
-                summary.HasConditionalTeammateKoRisk ||
-                summary.HasUnresolvedThreats;
-            string star = hasQualifier ? "*" : string.Empty;
 
-            // Preserve actor label, special-stop tag, and crane hazard warning in compact dense-fallback badges (Codex #9).
+            string stopTag = LandingCandidateSpec.FormatCompactTag(summary.CandidateKind);
+            if (summary.IsSafe)
+            {
+                if (summary.IsTeammateActor)
+                {
+                    string seat = LandingThreatPredictor.FormatShortActorLabel(summary.ActorDisplayLabel);
+                    string safeCore = string.IsNullOrEmpty(stopTag)
+                        ? ("【" + seat + " 安全】")
+                        : ("【" + seat + " " + stopTag + " 安全】");
+                    return "[" + tag + "] " + safeCore;
+                }
+                return string.IsNullOrEmpty(stopTag)
+                    ? ("[" + tag + "] 安全")
+                    : ("[" + tag + "] " + stopTag + " 安全");
+            }
+
             string prefix = "[" + tag + "] ";
             if (summary.IsTeammateActor)
             {
-                string actorLabel = !string.IsNullOrEmpty(summary.ActorDisplayLabel) ? summary.ActorDisplayLabel : "队友";
-                prefix += "【队友 " + actorLabel + "】";
+                string seat = LandingThreatPredictor.FormatShortActorLabel(summary.ActorDisplayLabel);
+                prefix += "【" + seat + "】";
             }
-            string stopTag = LandingCandidateSpec.FormatCompactTag(summary.CandidateKind);
             if (!string.IsNullOrEmpty(stopTag))
             {
                 prefix += stopTag + " ";
@@ -1525,45 +1545,18 @@ namespace MonsterPathPredictor.Runtime
             if (!string.IsNullOrEmpty(directShort))
                 hazardParts = string.IsNullOrEmpty(hazardParts) ? directShort : (hazardParts + " " + directShort);
 
-            if (summary.IsSafe)
-                return prefix + "安全" + star;
             bool hasBaselineAttackSupport = summary.HasAnyPositiveSupport &&
                 (summary.Entries.Count > 0 || summary.AnyAttackProbability > 0.0);
             if (hasBaselineAttackSupport)
             {
                 string hazardSuffix = !string.IsNullOrEmpty(hazardParts) ? (" " + hazardParts) : string.Empty;
-                bool showUnplacedPlus = summary.HasReachableUnplacedCombatant && !summary.IsAnyAttackExactCertain;
-                // D4-H7 / D4-H8: Surface the lower bound range whenever earlier combat reduction,
-                // earlier stacked defender counter-kill, or unresolved monster state lowers the minimum!
-                bool hasLowerBoundUncertainty =
-                    summary.HasEarlierCombatReduction ||
-                    summary.HasEarlierStackedDefender ||
-                    summary.HasUnresolvedThreats;
-                if (hasLowerBoundUncertainty &&
-                    (summary.MinAnyAttackProbability < summary.AnyAttackProbability - 1e-12 ||
-                     (!summary.MinAnyAttackHasPositiveSupport && summary.HasAnyPositiveSupport)))
-                {
-                    string minStr = LandingThreatPredictor.FormatProbabilityPercent2(
-                        summary.MinAnyAttackProbability, summary.MinAnyAttackHasPositiveSupport, isExactCertain: false);
-                    string maxStr = LandingThreatPredictor.FormatProbabilityPercent2(
-                        summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.BaselineAnyAttackIsExactCertain);
-                    if (showUnplacedPlus)
-                        return prefix + "已知" + minStr + "~" + maxStr + "+?" + hazardSuffix;
-                    return prefix + minStr + "~" + maxStr + "*" + hazardSuffix;
-                }
                 string pctStr = LandingThreatPredictor.FormatProbabilityPercent2(
                     summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.IsAnyAttackExactCertain);
-                if (showUnplacedPlus)
-                    return prefix + "已知" + pctStr + "+?" + hazardSuffix;
-                return prefix + pctStr + star + hazardSuffix;
+                return prefix + pctStr + hazardSuffix;
             }
             if (!string.IsNullOrEmpty(hazardParts))
-                return prefix + hazardParts + (summary.HasReachableUnplacedCombatant ? " 未落位?" : star);
-            if (summary.HasConditionalTeammateKoRisk)
-                return prefix + (summary.HasReachableUnplacedCombatant ? "*条件风险 未落位?" : "*条件风险");
-            if (summary.HasReachableUnplacedCombatant)
-                return prefix + "待确认(未落位)";
-            return prefix + "待确认";
+                return prefix + hazardParts;
+            return prefix + "安全";
         }
 
         private static bool HasAnyUnresolvedDirectDamageUpperBound(LandingTileThreatSummary summary)
@@ -1636,7 +1629,22 @@ namespace MonsterPathPredictor.Runtime
             string spacedSeat = isTeammate ? (" " + compactSeat) : string.Empty;
             if (summary != null)
             {
-                if (summary.WillBeTeleportedByCrane)
+                if (summary.IsSafe)
+                {
+                    if (isTeammate)
+                    {
+                        list.Add("[" + tag + "] 【" + compactSeat + " 安全】");
+                        list.Add("【" + compactSeat + " 安全】");
+                        list.Add("[" + tag + "] " + compactSeat + " 安全");
+                        list.Add("[" + tag + "] 安全");
+                    }
+                    else
+                    {
+                        list.Add("[" + tag + "] 安全");
+                        list.Add("安全");
+                    }
+                }
+                else if (summary.WillBeTeleportedByCrane)
                 {
                     // R3-M3: Use Crane-specific lethal labels ONLY when Crane itself causes the KO / KO risk;
                     // when a different direct-damage source (e.g. Pirate) causes the KO, emit a source-neutral lethal badge!
@@ -1695,7 +1703,18 @@ namespace MonsterPathPredictor.Runtime
                 }
                 else if (summary.HasAnyDirectDamage && summary.TotalDirectDamageMax > 0)
                 {
-                    list.Add("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMax + (summary.HasUncertainDirectDamage ? "?" : "!"));
+                    // R6-M4: Preserve damage range (or explicit upper-bound qualifier) on squeezed badges
+                    // instead of collapsing e.g. 3..4 into an exact-looking "直伤4!".
+                    string ddSuffix = summary.HasUncertainDirectDamage ? "?" : "!";
+                    if (summary.TotalDirectDamageMin != summary.TotalDirectDamageMax)
+                    {
+                        list.Add("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMin + "~" + summary.TotalDirectDamageMax + ddSuffix);
+                        list.Add("[" + tag + "]" + spacedSeat + " 直伤≤" + summary.TotalDirectDamageMax + ddSuffix);
+                    }
+                    else
+                    {
+                        list.Add("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMax + ddSuffix);
+                    }
                 }
                 else if (summary.Severity == LandingThreatSeverity.High)
                 {
@@ -1707,8 +1726,12 @@ namespace MonsterPathPredictor.Runtime
                         (summary.Entries.Count > 0 || summary.AnyAttackProbability > 0.0) &&
                         !summary.IsAnyAttackExactCertain)
                     {
+                        // R6-M3: Never round positive sub-percent known support down to "0%" or non-certain >=99.5% up to "100%"!
                         int knownRounded = (int)Math.Round(summary.AnyAttackProbability * 100.0, MidpointRounding.AwayFromZero);
-                        list.Add("[" + tag + "]" + spacedSeat + " 已知" + knownRounded.ToString(System.Globalization.CultureInfo.InvariantCulture) + "%+?");
+                        string knownPctText = (summary.AnyAttackProbability < 0.01 || knownRounded <= 0)
+                            ? "<1%"
+                            : (Math.Min(99, knownRounded).ToString(System.Globalization.CultureInfo.InvariantCulture) + "%");
+                        list.Add("[" + tag + "]" + spacedSeat + " 已知" + knownPctText + "+?");
                     }
                     list.Add("[" + tag + "]" + spacedSeat + " 未落位?");
                 }

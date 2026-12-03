@@ -5,7 +5,8 @@
     <Nullable>disable</Nullable>
     <AssemblyName>MonsterPathPredictor</AssemblyName>
     <RootNamespace>MonsterPathPredictor</RootNamespace>
-    <Version>1.3.4</Version>
+    <Version>1.4.0</Version>
+    <ModSdkVersion>3.8.3</ModSdkVersion>
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild Condition="'$(Configuration)' == 'Release'">true</ContinuousIntegrationBuild>
     <PathMap Condition="'$(Configuration)' == 'Release'">$(MSBuildProjectDirectory)=/src/MonsterPathPredictor</PathMap>
@@ -42,9 +43,88 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Update="MonsterPathPredictor.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="MonsterPathPredictor.json" CopyToOutputDirectory="Never" />
     <None Update="config.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <Target Name="ValidateReleaseVersion" BeforeTargets="BeforeBuild;CoreCompile">
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(Version)', '^[0-9]+\.[0-9]+\.[0-9]+$'))"
+           Text="MonsterPathPredictor &lt;Version&gt; must be a strict 3-part X.Y.Z release version (got '$(Version)')." />
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(ModSdkVersion)', '^[0-9]+\.[0-9]+\.[0-9]+$'))"
+           Text="MonsterPathPredictor &lt;ModSdkVersion&gt; must be a strict 3-part X.Y.Z version (got '$(ModSdkVersion)')." />
+  </Target>
+
+  <Target Name="GenerateModReleaseVersionSource" BeforeTargets="CoreCompile" DependsOnTargets="ValidateReleaseVersion">
+    <PropertyGroup>
+      <_ModReleaseVersionFile>$(IntermediateOutputPath)ModReleaseVersion.g.cs</_ModReleaseVersionFile>
+    </PropertyGroup>
+    <ItemGroup>
+      <_ModReleaseVersionLines Include="// &lt;auto-generated /&gt;" />
+      <_ModReleaseVersionLines Include="namespace MonsterPathPredictor" />
+      <_ModReleaseVersionLines Include="{" />
+      <_ModReleaseVersionLines Include="    internal static class ModReleaseVersion" />
+      <_ModReleaseVersionLines Include="    {" />
+      <_ModReleaseVersionLines Include="        internal const string Value = &quot;$(Version)&quot;%3B" />
+      <_ModReleaseVersionLines Include="        internal const string SdkVersion = &quot;$(ModSdkVersion)&quot;%3B" />
+      <_ModReleaseVersionLines Include="    }" />
+      <_ModReleaseVersionLines Include="}" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(_ModReleaseVersionFile)"
+                      Lines="@(_ModReleaseVersionLines)"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true"
+                      Encoding="UTF-8" />
+    <ItemGroup>
+      <Compile Include="$(_ModReleaseVersionFile)" />
+      <FileWrites Include="$(_ModReleaseVersionFile)" />
+    </ItemGroup>
+  </Target>
+
+  <UsingTask TaskName="WriteUtf8NoBomIfChanged" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)\Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <FilePath ParameterType="System.String" Required="true" />
+      <Content ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.Text" />
+      <Code Type="Fragment" Language="cs">
+        <![CDATA[
+        var utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+        var desired = utf8NoBom.GetBytes(Content ?? string.Empty);
+        if (File.Exists(FilePath))
+        {
+            var existing = File.ReadAllBytes(FilePath);
+            if (existing.Length == desired.Length)
+            {
+                bool same = true;
+                for (int i = 0; i < existing.Length; i++)
+                {
+                    if (existing[i] != desired[i]) { same = false; break; }
+                }
+                if (same) return true;
+            }
+        }
+        var dir = Path.GetDirectoryName(FilePath);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        File.WriteAllBytes(FilePath, desired);
+        ]]>
+      </Code>
+    </Task>
+  </UsingTask>
+
+  <Target Name="GeneratePackageManifest" AfterTargets="Build" DependsOnTargets="ValidateReleaseVersion">
+    <PropertyGroup>
+      <_SourceManifestPath>$(MSBuildProjectDirectory)\MonsterPathPredictor.json</_SourceManifestPath>
+      <_OutputManifestPath>$(TargetDir)MonsterPathPredictor.json</_OutputManifestPath>
+      <_SourceManifestRaw>$([System.IO.File]::ReadAllText('$(_SourceManifestPath)'))</_SourceManifestRaw>
+      <_StampedManifestVer>$([System.Text.RegularExpressions.Regex]::Replace('$(_SourceManifestRaw)', '"version"\s*:\s*"[^"]*"', '"version": "$(Version)"'))</_StampedManifestVer>
+      <_StampedManifestFinal>$([System.Text.RegularExpressions.Regex]::Replace('$(_StampedManifestVer)', '"sdkVersion"\s*:\s*"[^"]*"', '"sdkVersion": "$(ModSdkVersion)"'))</_StampedManifestFinal>
+    </PropertyGroup>
+    <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(_StampedManifestFinal)', '&quot;version&quot;\s*:\s*&quot;$([System.Text.RegularExpressions.Regex]::Escape('$(Version)'))&quot;'))"
+           Text="Failed to stamp release version '$(Version)' into generated MonsterPathPredictor.json." />
+    <WriteUtf8NoBomIfChanged FilePath="$(_OutputManifestPath)" Content="$(_StampedManifestFinal)" />
+  </Target>
 
   <Target Name="VerifyRefs" BeforeTargets="PrepareForBuild">
     <ItemGroup>

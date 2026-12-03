@@ -178,6 +178,16 @@ namespace MonsterPathPredictor.Core
     /// </summary>
     public sealed class LandingEvaluationContext
     {
+        internal const int LandTypeBorn = 1;
+        internal const int LandTypeFillingStation = 2;
+        internal const int LandTypePortal = 3;
+        internal const int LandTypeBloodLoss = 17;
+        internal const int LandTypeHeal = 20;
+        internal const int OrdinaryLandingHealAmount = 2;
+        internal const int BloodLossTileDamageAmount = 2;
+        internal const int HeroIdBloodLossTile = -17;
+        internal const int SkillIdBloodLossTile = -17;
+
         /// <summary>
         /// Match difficulty (<c>Room.Difficulty</c>: 0=难度1 .. 4=难度5; -1 = unknown).
         /// </summary>
@@ -188,6 +198,12 @@ namespace MonsterPathPredictor.Core
         public string ActorDisplayLabel { get; set; } = string.Empty;
         public IReadOnlyList<LandingCandidateSpec> CandidateSpecs { get; set; }
         public IReadOnlyDictionary<int, TileStopFlags> TileStops { get; set; }
+        /// <summary>R6-H6 / R6-H7: Optional authoritative per-tile <c>LandType</c> integer codes (1=Born, 2=FillingStation, 3=Portal, 17=BloodLoss, 20=Heal).</summary>
+        internal IReadOnlyDictionary<int, int> TileLandTypes { get; set; }
+        /// <summary>R6-H1: Optional exact stacked Gourd/Brew heal totals per tile (summing all stacked 1301204/+2 and 1301206/+3 buffs).</summary>
+        internal IReadOnlyDictionary<int, int> TileBrewHealTotals { get; set; }
+        /// <summary>v1.4.0: Suppresses landing-only tile effects (heal/portal/BloodLoss/brew) when evaluating a player's idle standing position.</summary>
+        internal bool SuppressLandingTileEffects { get; set; }
     }
 
     /// <summary>
@@ -583,6 +599,20 @@ namespace MonsterPathPredictor.Core
         public bool DirectDamageLethalRisk { get; }
         public bool DirectDamageLethalCertain { get; }
         public double AnyAttackProbability { get; }
+        /// <summary>v1.4.0: Expected number of movement-combat attacks on this tile (exact sum of per-monster attack probabilities by linearity of expectation).</summary>
+        public double ExpectedAttackCount
+        {
+            get
+            {
+                double sum = 0.0;
+                for (int i = 0; i < Entries.Count; i++)
+                {
+                    double p = Entries[i].AttackProbability;
+                    if (p > 0.0 && !double.IsNaN(p) && !double.IsInfinity(p)) sum += p;
+                }
+                return sum;
+            }
+        }
         /// <summary>Minimum combined attack probability across all reachable earlier-combat survivor histories (D3-H7).</summary>
         public double MinAnyAttackProbability { get; }
         public bool MinAnyAttackHasPositiveSupport { get; }
@@ -612,6 +642,8 @@ namespace MonsterPathPredictor.Core
         internal bool HasReachableUnplacedCombatant { get; set; }
         internal string ReachableUnplacedCombatantLabel { get; set; }
         internal bool HasOtherUnresolvedThreats { get; set; }
+        internal bool IsPortalLanding { get; set; }
+        internal double CraneTeleportProbability { get; set; } = -1.0;
 
         public bool IsSafe =>
             !HasAnyPositiveSupport &&
@@ -622,7 +654,7 @@ namespace MonsterPathPredictor.Core
             !HasAnyDirectDamage &&
             !HasUncertainDirectDamage;
 
-        private static int SeverityRank(LandingThreatSeverity sev)
+        internal static int SeverityRank(LandingThreatSeverity sev)
         {
             switch (sev)
             {
@@ -909,8 +941,33 @@ namespace MonsterPathPredictor.Core
         private int _lastMapId = -1;
         private bool _lastIsTeammateActor;
         private string _lastActorDisplayLabel = string.Empty;
+        private bool _lastSuppressLandingEffects;
+        private readonly struct CandidateLandingEffectKey : IEquatable<CandidateLandingEffectKey>
+        {
+            public readonly int LandId;
+            public readonly TileStopFlags StopFlags;
+            public readonly int BrewHealTotal;
+            public readonly int LandType;
+
+            public CandidateLandingEffectKey(int landId, TileStopFlags stopFlags, int brewHealTotal, int landType)
+            {
+                LandId = landId;
+                StopFlags = stopFlags;
+                BrewHealTotal = brewHealTotal;
+                LandType = landType;
+            }
+
+            public bool Equals(CandidateLandingEffectKey other)
+                => LandId == other.LandId &&
+                   StopFlags == other.StopFlags &&
+                   BrewHealTotal == other.BrewHealTotal &&
+                   LandType == other.LandType;
+        }
+
         private LandingCandidateSpec[] _lastCandidateSpecs = Array.Empty<LandingCandidateSpec>();
+        private CandidateLandingEffectKey[] _lastCandidateEffects = Array.Empty<CandidateLandingEffectKey>();
         private int[] _lastBornTileIds = Array.Empty<int>();
+        private int[] _lastPortalTileIds = Array.Empty<int>();
         private IReadOnlyList<LandingTileThreatSummary> _cachedResults = EmptyResult;
 
         public void Clear()
@@ -927,8 +984,11 @@ namespace MonsterPathPredictor.Core
             _lastMapId = -1;
             _lastIsTeammateActor = false;
             _lastActorDisplayLabel = string.Empty;
+            _lastSuppressLandingEffects = false;
             _lastCandidateSpecs = Array.Empty<LandingCandidateSpec>();
+            _lastCandidateEffects = Array.Empty<CandidateLandingEffectKey>();
             _lastBornTileIds = Array.Empty<int>();
+            _lastPortalTileIds = Array.Empty<int>();
             _cachedResults = EmptyResult;
         }
 
@@ -1032,9 +1092,13 @@ namespace MonsterPathPredictor.Core
             int mapId = context != null ? context.MapId : -1;
             bool isTeammate = context != null && context.IsTeammateActor;
             string actorLabel = context != null ? (context.ActorDisplayLabel ?? string.Empty) : string.Empty;
+            bool suppressLandingEffects = context != null && context.SuppressLandingTileEffects;
             var tileStops = context != null ? context.TileStops : null;
+            var tileLandTypes = context != null ? context.TileLandTypes : null;
+            var tileBrewHeals = context != null ? context.TileBrewHealTotals : null;
 
-            // R4-M2 + R4-L5: Zero-allocation fast-path hit check covering BOTH legacy candidate IDs AND context Born tiles!
+            // R4-M2 + R4-L5 + R6-H1/H6/H7: Zero-allocation fast-path hit check covering candidate IDs, stacked
+            // landing effects, Born tiles, and Portal tiles!
             if (_hasSemanticKey &&
                 ReferenceEquals(_lastBoard, board) &&
                 _lastSemanticRevision == semanticRevision &&
@@ -1045,9 +1109,12 @@ namespace MonsterPathPredictor.Core
                 _lastDifficulty == diff &&
                 _lastMapId == mapId &&
                 _lastIsTeammateActor == isTeammate &&
+                _lastSuppressLandingEffects == suppressLandingEffects &&
                 string.Equals(_lastActorDisplayLabel, actorLabel, StringComparison.Ordinal) &&
                 SameCandidateSpecsOrIds(_lastCandidateSpecs, contextSpecs, candidateLandIds) &&
-                SameBornTileSet(_lastBornTileIds, tileStops))
+                SameCandidateLandingEffects(_lastCandidateEffects, contextSpecs, candidateLandIds, tileStops, tileBrewHeals, tileLandTypes) &&
+                SameBornTileSet(_lastBornTileIds, tileStops) &&
+                SamePortalTileSet(_lastPortalTileIds, tileLandTypes))
             {
                 return _cachedResults;
             }
@@ -1056,9 +1123,11 @@ namespace MonsterPathPredictor.Core
                 monsters, players, localPlayerId, candidateLandIds, layoutGen, maxDisplayEntries, threatRosterIncomplete, context);
             if (ReferenceEquals(_lastBoard, board) && string.Equals(_lastSignature, sig, StringComparison.Ordinal))
             {
-                // Complete candidate + Born copies BEFORE mutating any cache field so an exception never publishes a partial key (D2-L1).
+                // Complete candidate + effect + Born + Portal copies BEFORE mutating any cache field (D2-L1).
                 var adoptedSpecs = CopyCandidateSpecsOrIds(contextSpecs, candidateLandIds);
+                var adoptedEffects = BuildCandidateLandingEffects(adoptedSpecs, tileStops, tileBrewHeals, tileLandTypes);
                 var adoptedBorns = ExtractSortedBornTileIds(tileStops);
+                var adoptedPortals = ExtractSortedPortalTileIds(tileLandTypes);
                 _hasSemanticKey = true;
                 _lastSemanticRevision = semanticRevision;
                 _lastLocalPlayerId = localPlayerId;
@@ -1068,9 +1137,12 @@ namespace MonsterPathPredictor.Core
                 _lastDifficulty = diff;
                 _lastMapId = mapId;
                 _lastIsTeammateActor = isTeammate;
+                _lastSuppressLandingEffects = suppressLandingEffects;
                 _lastActorDisplayLabel = actorLabel;
                 _lastCandidateSpecs = adoptedSpecs;
+                _lastCandidateEffects = adoptedEffects;
                 _lastBornTileIds = adoptedBorns;
+                _lastPortalTileIds = adoptedPortals;
                 return _cachedResults;
             }
 
@@ -1078,7 +1150,9 @@ namespace MonsterPathPredictor.Core
                 board, monsters, players, localPlayerId, candidateLandIds, maxDisplayEntries, threatRosterIncomplete, context);
             var frozen = new ReadOnlyCollection<LandingTileThreatSummary>(computed);
             var specCopy = CopyCandidateSpecsOrIds(contextSpecs, candidateLandIds);
+            var effectCopy = BuildCandidateLandingEffects(specCopy, tileStops, tileBrewHeals, tileLandTypes);
             var bornCopy = ExtractSortedBornTileIds(tileStops);
+            var portalCopy = ExtractSortedPortalTileIds(tileLandTypes);
 
             _lastBoard = board;
             _lastSignature = sig;
@@ -1091,9 +1165,12 @@ namespace MonsterPathPredictor.Core
             _lastDifficulty = diff;
             _lastMapId = mapId;
             _lastIsTeammateActor = isTeammate;
+            _lastSuppressLandingEffects = suppressLandingEffects;
             _lastActorDisplayLabel = actorLabel;
             _lastCandidateSpecs = specCopy;
+            _lastCandidateEffects = effectCopy;
             _lastBornTileIds = bornCopy;
+            _lastPortalTileIds = portalCopy;
             _cachedResults = frozen;
             return _cachedResults;
         }
@@ -1218,6 +1295,84 @@ namespace MonsterPathPredictor.Core
                     if (list == null) list = new List<int>(4);
                     list.Add(kv.Key);
                 }
+            }
+            if (list == null || list.Count == 0) return Array.Empty<int>();
+            list.Sort();
+            return list.ToArray();
+        }
+
+        private static CandidateLandingEffectKey ReadCandidateEffectKey(
+            int landId,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            IReadOnlyDictionary<int, int> tileBrewHeals,
+            IReadOnlyDictionary<int, int> tileLandTypes)
+        {
+            TileStopFlags flags = TileStopFlags.None;
+            if (tileStops != null) tileStops.TryGetValue(landId, out flags);
+            int brewHeal = 0;
+            if (tileBrewHeals != null) tileBrewHeals.TryGetValue(landId, out brewHeal);
+            int landType = 0;
+            if (tileLandTypes != null) tileLandTypes.TryGetValue(landId, out landType);
+            return new CandidateLandingEffectKey(landId, flags, brewHeal, landType);
+        }
+
+        private static bool SameCandidateLandingEffects(
+            CandidateLandingEffectKey[] cached,
+            IReadOnlyList<LandingCandidateSpec> contextSpecs,
+            IReadOnlyList<int> candidateLandIds,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            IReadOnlyDictionary<int, int> tileBrewHeals,
+            IReadOnlyDictionary<int, int> tileLandTypes)
+        {
+            if (cached == null) return false;
+            int count = contextSpecs != null ? contextSpecs.Count : (candidateLandIds != null ? candidateLandIds.Count : 0);
+            if (cached.Length != count) return false;
+            for (int i = 0; i < count; i++)
+            {
+                int landId = contextSpecs != null ? contextSpecs[i].LandId : candidateLandIds[i];
+                if (!cached[i].Equals(ReadCandidateEffectKey(landId, tileStops, tileBrewHeals, tileLandTypes)))
+                    return false;
+            }
+            return true;
+        }
+
+        private static CandidateLandingEffectKey[] BuildCandidateLandingEffects(
+            LandingCandidateSpec[] specs,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            IReadOnlyDictionary<int, int> tileBrewHeals,
+            IReadOnlyDictionary<int, int> tileLandTypes)
+        {
+            if (specs == null || specs.Length == 0) return Array.Empty<CandidateLandingEffectKey>();
+            var arr = new CandidateLandingEffectKey[specs.Length];
+            for (int i = 0; i < specs.Length; i++)
+                arr[i] = ReadCandidateEffectKey(specs[i].LandId, tileStops, tileBrewHeals, tileLandTypes);
+            return arr;
+        }
+
+        private static bool SamePortalTileSet(int[] cachedSortedPortalIds, IReadOnlyDictionary<int, int> tileLandTypes)
+        {
+            int expectedCount = cachedSortedPortalIds != null ? cachedSortedPortalIds.Length : 0;
+            if (tileLandTypes == null || tileLandTypes.Count == 0)
+                return expectedCount == 0;
+            int matchedCount = 0;
+            foreach (var kv in tileLandTypes)
+            {
+                if (kv.Value != LandingEvaluationContext.LandTypePortal) continue;
+                if (!ContainsSortedInt(cachedSortedPortalIds, kv.Key)) return false;
+                matchedCount++;
+            }
+            return matchedCount == expectedCount;
+        }
+
+        private static int[] ExtractSortedPortalTileIds(IReadOnlyDictionary<int, int> tileLandTypes)
+        {
+            if (tileLandTypes == null || tileLandTypes.Count == 0) return Array.Empty<int>();
+            List<int> list = null;
+            foreach (var kv in tileLandTypes)
+            {
+                if (kv.Value != LandingEvaluationContext.LandTypePortal) continue;
+                if (list == null) list = new List<int>(4);
+                list.Add(kv.Key);
             }
             if (list == null || list.Count == 0) return Array.Empty<int>();
             list.Sort();

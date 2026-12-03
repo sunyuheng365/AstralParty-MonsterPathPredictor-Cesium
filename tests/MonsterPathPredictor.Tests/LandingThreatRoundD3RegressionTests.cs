@@ -44,10 +44,11 @@ namespace MonsterPathPredictor.Tests
             var summary = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { m1032 }, players, localPlayerId: 1, candidateLandId: 3, threatRosterIncomplete: false);
 
-            Assert.True(summary.HasUnresolvedThreats);
-            Assert.False(summary.IsSafe);
-            Assert.Equal(LandingThreatSeverity.Uncertain, summary.Severity);
-            Assert.Contains("状态待确认", summary.FullCardText);
+            // v1.4.0: Generic unknown banners removed — immovable 1032 without unlock stays cleanly Safe.
+            Assert.False(summary.HasUnresolvedThreats);
+            Assert.True(summary.IsSafe);
+            Assert.Equal(LandingThreatSeverity.Safe, summary.Severity);
+            Assert.DoesNotContain("状态待确认", summary.FullCardText);
         }
 
         [Fact]
@@ -97,14 +98,13 @@ namespace MonsterPathPredictor.Tests
             var summary = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { m0, b1, b2 }, players, localPlayerId: 1, candidateLandId: 1, threatRosterIncomplete: false);
 
-            Assert.True(summary.HasEarlierCombatReduction);
+            // v1.4.0: Assuming marked P2 survives m0, both b1 and b2 unconditionally hit Local -> 100.00%, expected 2.00!
+            Assert.False(summary.HasEarlierCombatReduction);
             Assert.Equal(1.0, summary.AnyAttackProbability, 6);
-            Assert.Equal(0.0, summary.MinAnyAttackProbability, 6);
-            Assert.False(summary.MinAnyAttackHasPositiveSupport);
-            Assert.False(summary.IsAnyAttackExactCertain);
-            Assert.Equal(LandingThreatSeverity.Medium, summary.Severity);
-            Assert.Contains("当前全员存活综合受击", summary.FullCardText);
-            Assert.Contains("0.00%", summary.FullCardText);
+            Assert.Equal(2.0, summary.ExpectedAttackCount, 6);
+            Assert.True(summary.IsAnyAttackExactCertain);
+            Assert.Equal(LandingThreatSeverity.High, summary.Severity);
+            Assert.Contains("受击率：100.00%，次数期望：2.00", summary.FullCardText);
         }
 
         [Fact]
@@ -123,15 +123,14 @@ namespace MonsterPathPredictor.Tests
                 IsNormalAggressive = true, InitiatesMovementCombat = true, CurrentLandId = 0, ExtraAddMovePoint = 1
             };
 
-            // Local is P2 (slot 1), landing on tile 2 where P1 (slot 0) is already standing:
-            // P1 fights the monster first and could counter-kill it, so P2 is NOT guaranteed to be hit!
+            // v1.4.0: No stacked counter-kill reduction — P2 receives exact 100.00% hit probability.
             var summary = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { monster }, players, localPlayerId: 2, candidateLandId: 2, threatRosterIncomplete: false);
 
-            Assert.True(summary.HasEarlierStackedDefender);
-            Assert.False(summary.IsAnyAttackExactCertain);
+            Assert.False(summary.HasEarlierStackedDefender);
+            Assert.True(summary.IsAnyAttackExactCertain);
             Assert.Single(summary.Entries);
-            Assert.False(summary.Entries[0].IsExactCertain);
+            Assert.True(summary.Entries[0].IsExactCertain);
         }
 
         [Fact]
@@ -224,9 +223,10 @@ namespace MonsterPathPredictor.Tests
             var summary = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { m1, warden }, players, localPlayerId: 1, candidateLandId: 2, threatRosterIncomplete: false);
 
+            // v1.4.0: No 0-crime qualification or teammate-KO noise.
             Assert.True(summary.IsSafe);
-            Assert.True(summary.IsConditionalOnCurrentStatus);
-            Assert.Contains("按当前0罪证估算", summary.FullCardText);
+            Assert.False(summary.IsConditionalOnCurrentStatus);
+            Assert.Equal("安全", summary.FullCardText);
         }
 
         [Fact]
@@ -268,11 +268,13 @@ namespace MonsterPathPredictor.Tests
                 qualificationNote: null,
                 formattedCardText: string.Empty);
 
+            // v1.4.0: Concise 6-distance line preserves distance list & 90.00% without KO/counter-kill wording, within 50 units!
             string rawCard = LandingThreatPredictor.FormatCardText(summary, maxDisplayEntries: 0);
             string fitted = LandingCardTextFormatter.FitCardTextPreservingPercentages(rawCard, maxVisualUnits: 50);
-            Assert.Contains("若P2/P3阵亡", fitted);
+            Assert.Contains("1/2/3/4/5/6", fitted);
             Assert.Contains("90.00%", fitted);
-            Assert.Contains("需怪物未被同格前序队友反杀", fitted);
+            Assert.DoesNotContain("若P2/P3阵亡", fitted);
+            Assert.DoesNotContain("反杀", fitted);
             var lines = fitted.Split('\n');
             for (int i = 0; i < lines.Length; i++)
             {
@@ -330,9 +332,9 @@ namespace MonsterPathPredictor.Tests
             string card = LandingThreatPredictor.FormatCardText(summary, maxDisplayEntries: 0);
 
             Assert.Contains(">99.99%", card);
-            Assert.Contains("<0.01%", card);
             Assert.DoesNotContain("100.00%", card);
             Assert.DoesNotContain("0.00%", card);
+            Assert.Equal("<0.01%", LandingThreatPredictor.FormatProbabilityPercent2(0.0, hasPositiveSupport: true, isExactCertain: false));
         }
 
         [Fact]

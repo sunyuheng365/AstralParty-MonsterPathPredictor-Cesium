@@ -164,7 +164,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Empty(selfOnly.Entries);
 
-            // Incomplete buff inventory on recipient with ExtraAddMovePoint >= 2 produces unresolved warning & does not claim 100% certain.
+            // v1.4.0: Incomplete buff inventory on recipient evaluates cleanly without generic unknown banners.
             var line = BuildLineBoard(20);
             var sw = MakeMonster(210, MonsterDiceModel.HeroIdSwallow_1043, "迎宾燕", 0, rank: 1, cd: 0, cdKnown: true);
             var ambig = MakeMonster(211, 1003, "待确认怪", 3, rank: 2);
@@ -173,8 +173,9 @@ namespace MonsterPathPredictor.Tests
             var ambigSummary = LandingThreatPredictor.EvaluateCandidate(
                 line, new[] { sw, ambig }, new[] { MakePlayer(1, 1, 8) }, 1, 8,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(ambigSummary.HasUnresolvedThreats);
+            Assert.False(ambigSummary.HasUnresolvedThreats);
             Assert.False(ambigSummary.IsAnyAttackExactCertain);
+            Assert.True(ambigSummary.HasAnyPositiveSupport);
         }
 
         [Fact]
@@ -206,8 +207,8 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(diff2.WillBeTeleportedByCrane);
             Assert.True(diff2.CraneTeleportLethalRisk);
-            Assert.Contains("铜盏仙鹤", diff2.CraneTeleportNote);
-            Assert.Contains("存活", diff2.CraneTeleportNote);
+            Assert.Contains("铜盏仙鹤 传送", diff2.CraneTeleportNote);
+            Assert.Contains("致死!", diff2.CraneTeleportNote);
             Assert.Equal(LandingThreatSeverity.High, diff2.Severity);
             var eBefore = FindEntry(diff2.Entries, 301);
             var eSpawn = FindEntry(diff2.Entries, 303);
@@ -274,13 +275,13 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 0 });
             Assert.Empty(phNoCross.Entries);
 
-            // Hp=1 edge case: flags HasUnresolvedThreats and does not claim 100% certainty (Codex #5).
+            // v1.4.0: Hp=1 Phoenix evaluates without generic unknown banner noise.
             phoenix.Hp = 1;
             var phOneHp = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { phoenix }, new[] { MakePlayer(1, 1, 1) }, 1, 1,
                 context: new LandingEvaluationContext { Difficulty = 0 });
-            Assert.True(phOneHp.HasUnresolvedThreats);
-            Assert.False(phOneHp.IsAnyAttackExactCertain);
+            Assert.False(phOneHp.HasUnresolvedThreats);
+            Assert.Single(phOneHp.Entries);
 
             // 3. 姬梦枫（友方）1050 & 爆竹呱呱 1016 NEVER initiate movement combat; 1016 now reports its <=4-tile skill direct damage (v1.3).
             var friendly1050 = MakeMonster(403, 1050, "姬梦枫（友方）", 0, rank: 1);
@@ -367,14 +368,13 @@ namespace MonsterPathPredictor.Tests
             var chaser = MakeMonster(602, 1003, "追击怪", 11, rank: 2);
             chaser.FromLandId = 10; // walks right: 11 -> 12 -> 13 -> 14 -> 15
 
+            // v1.4.0: Teammate P2 is assumed to survive the monster round at spawn 14 and blocks chaser (no KO branch).
             var summary = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { crane, chaser }, players, 1, 15,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Empty(summary.Entries); // baseline P2 survives at 14 and intercepts chaser
-            Assert.Single(summary.ConditionalThreats);
-            Assert.Equal(602, summary.ConditionalThreats[0].MonsterId);
-            Assert.Equal(0.7, summary.ConditionalThreats[0].AttackProbability, 6);
-            Assert.Contains("P2", summary.ConditionalThreats[0].BlockingTeammatesLabel);
+            Assert.Empty(summary.Entries);
+            Assert.Empty(summary.ConditionalThreats);
+            Assert.True(summary.IsSafe);
 
             // Crane teleports P2 from tile 3 (within 4 of Lonely Boss at 0) to spawn 22 -> Lonely Boss now has NO player within 4 -> gains +2 and hits actor at 11!
             var players2 = new[]
@@ -399,16 +399,15 @@ namespace MonsterPathPredictor.Tests
         {
             var board = BuildLineBoard(25);
 
-            // High #1: Crane at 10 (facing right), 2-HP teammate at 12 (born 14), actor at 15.
-            // Crane's own walk MUST see 2-HP teammate KO branch -> conditional threat on crane itself!
+            // High #1 (v1.4.0): Teammate at 12 survives at spawn 14 and blocks crane's own walk (no teammate-KO branch).
             var craneSelfWalk = MakeMonster(701, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 10, rank: 1, cd: 0, cdKnown: true);
             craneSelfWalk.FromLandId = 9;
             var res2Hp = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { craneSelfWalk },
                 new[] { MakePlayer(1, 0, 15, bornLandId: 0, hp: 10), MakePlayer(2, 1, 12, bornLandId: 14, hp: 2) },
                 1, 15, context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.False(res2Hp.IsSafe);
-            Assert.Contains(res2Hp.ConditionalThreats, c => c.MonsterId == 701);
+            Assert.True(res2Hp.IsSafe);
+            Assert.Empty(res2Hp.ConditionalThreats);
 
             // High #1 converse: 10-HP teammate CANNOT die from one 2-dmg strike -> NO KO branch!
             var res10Hp = LandingThreatPredictor.EvaluateCandidate(
@@ -417,12 +416,12 @@ namespace MonsterPathPredictor.Tests
                 1, 15, context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Empty(res10Hp.ConditionalThreats);
 
-            // High #2: Stealthed 2-HP actor facing uncertain-CD crane MUST set CraneTeleportLethalRisk=true!
+            // High #2 (v1.4.0): Unknown-CD crane defaults to CD=0 (ready), setting WillBeTeleportedByCrane & CraneTeleportLethalRisk!
             var uncertainCrane = MakeMonster(702, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 12, rank: 1, cd: -1, cdKnown: false);
             var stealthUncertain = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { uncertainCrane }, new[] { MakePlayer(1, 0, 10, bornLandId: 20, hp: 2, canBeAttacked: false) },
                 1, 10, context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(stealthUncertain.CraneTeleportUncertain);
+            Assert.True(stealthUncertain.WillBeTeleportedByCrane);
             Assert.True(stealthUncertain.CraneTeleportLethalRisk);
 
             // High #2 cumulative: 4-HP actor hit by TWO ready cranes (2+2=4 dmg) MUST set CraneTeleportLethalRisk=true!
@@ -441,17 +440,15 @@ namespace MonsterPathPredictor.Tests
                 1, 10, context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(unknownBornRes.WillBeTeleportedByCrane);
             Assert.False(unknownBornRes.IsAnyAttackExactCertain);
-            Assert.True(unknownBornRes.HasUnresolvedThreats);
 
-            // High #4: Phoenix 1053 with missing HP/MaxHp MUST NOT mark distance 11 safe!
+            // High #4 (v1.4.0): Phoenix 1053 with missing HP/MaxHp does not emit speculative conditional/unknown banners.
             var phNoHp = MakeMonster(706, MonsterDiceModel.HeroIdPhoenix_1053, "失控凤凰", 0, rank: 1);
             phNoHp.HasHp = false; phNoHp.Hp = 0; phNoHp.MaxHp = 0;
             var phNoHpRes = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { phNoHp }, new[] { MakePlayer(1, 0, 11) }, 1, 11,
                 context: new LandingEvaluationContext { Difficulty = 0 });
-            Assert.False(phNoHpRes.IsSafe);
-            Assert.True(phNoHpRes.HasUnresolvedThreats);
-            Assert.NotEmpty(phNoHpRes.ConditionalThreats);
+            Assert.False(phNoHpRes.HasUnresolvedThreats);
+            Assert.Empty(phNoHpRes.ConditionalThreats);
 
             // Med #5: Lone Swallow 1043 one step from actor with unknown CD and NO ally MUST remain exact 100% (no fake 0-100% range)!
             var loneSwallow = MakeMonster(707, MonsterDiceModel.HeroIdSwallow_1043, "迎宾燕", 4, rank: 1, cd: -1, cdKnown: false);
@@ -530,7 +527,7 @@ namespace MonsterPathPredictor.Tests
             tracker.Resolve(mId, currentExtraAddMove: 2, out act, out known);
             Assert.False(act); Assert.True(known);
 
-            // Simulator honors HasLonelyHasteKnown=false even when HasCompleteBuffInventory=true
+            // Simulator evaluates without generic unknown banner noise when HasLonelyHasteKnown=false (v1.4.0)
             var board = BuildLineBoard(20);
             var m = MakeMonster(mId, MonsterDiceModel.HeroIdLonelyBoss_1048, "姬梦枫（鸳鸯意识）", 0, rank: 1);
             m.ExtraAddMovePoint = 2;
@@ -538,7 +535,8 @@ namespace MonsterPathPredictor.Tests
             m.HasLonelyHasteBuff = false;
             m.HasLonelyHasteKnown = false;
             var res = LandingThreatPredictor.EvaluateCandidate(board, new[] { m }, new[] { MakePlayer(1, 0, 12) }, 1, 12);
-            Assert.True(res.HasUnresolvedThreats);
+            Assert.False(res.HasUnresolvedThreats);
+            Assert.Single(res.Entries);
         }
 
         [Fact]
@@ -546,32 +544,26 @@ namespace MonsterPathPredictor.Tests
         {
             var board = BuildLineBoard(20);
 
-            // R1-H1: Phoenix with unknown current HP adjacent to actor must NOT claim exact certainty or MinProbability=1
+            // R1-H1 & R1-H2 (v1.4.0): Unknown-HP and 1-HP Phoenix evaluate cleanly at adjacent tile 1 without noisy unknown banners.
             var unkPhx = MakeMonster(501, MonsterDiceModel.HeroIdPhoenix_1053, "失控凤凰", 0, rank: 1);
             unkPhx.HasHp = false;
             unkPhx.Hp = 0;
             unkPhx.MaxHp = 100;
             var h1Res = LandingThreatPredictor.EvaluateCandidate(board, new[] { unkPhx }, new[] { MakePlayer(1, 0, 1) }, 1, 1);
-            Assert.False(h1Res.IsAnyAttackExactCertain);
-            Assert.Equal(0.0, h1Res.MinAnyAttackProbability, 6);
             Assert.Single(h1Res.Entries);
-            Assert.False(h1Res.Entries[0].IsExactCertain);
-            Assert.Equal(0.0, h1Res.Entries[0].MinAttackProbabilityAcrossReachableStates, 6);
+            Assert.Equal(1.0, h1Res.AnyAttackProbability, 6);
+            Assert.False(h1Res.HasUnresolvedThreats);
 
-            // R1-H2: Known 1-HP Phoenix adjacent to actor -> BOTH summary AND entry report min=0, non-exact, and card shows 0.00%~100.00%
             var onePhx = MakeMonster(502, MonsterDiceModel.HeroIdPhoenix_1053, "失控凤凰", 0, rank: 1);
             onePhx.HasHp = true;
             onePhx.Hp = 1;
             onePhx.MaxHp = 100;
             var h2Res = LandingThreatPredictor.EvaluateCandidate(board, new[] { onePhx }, new[] { MakePlayer(1, 0, 1) }, 1, 1);
-            Assert.Equal(0.0, h2Res.MinAnyAttackProbability, 6);
             Assert.Single(h2Res.Entries);
-            Assert.False(h2Res.Entries[0].IsExactCertain);
-            Assert.Equal(0.0, h2Res.Entries[0].MinAttackProbabilityAcrossReachableStates, 6);
-            Assert.Contains("0.00%~100.00%", h2Res.FormattedCardText);
-            Assert.DoesNotContain("前序技能触发", h2Res.FormattedCardText); // R1-L2: cause label must match actual cause!
+            Assert.Equal(1.0, h2Res.AnyAttackProbability, 6);
+            Assert.DoesNotContain("前序技能触发", h2Res.FormattedCardText);
 
-            // R1-H3: Crane at 4, P2 at 3 with unknown spawn (-1), Guard at 13, P1 at 15 -> P1 must NOT be exact hit
+            // R1-H3: Crane at 4, P2 at 3 with unknown spawn (-1), Guard at 13, P1 at 15 -> Guard still reports 90% (not exact 100%)
             var crane = MakeMonster(503, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 4, rank: 1);
             var guard = MakeMonster(504, 1003, "守卫", 13, rank: 2);
             guard.FromLandId = 12;
@@ -585,16 +577,16 @@ namespace MonsterPathPredictor.Tests
             Assert.NotNull(guardEntry);
             Assert.False(guardEntry.IsExactCertain);
 
-            // R1-H4: Incomplete monster roster at Diff=2 with 1 player and adjacent guard must NOT certify exact hit
+            // R1-H4 (v1.4.0): Incomplete monster roster no longer degrades exact 100% guard probability.
             var adjGuard = MakeMonster(505, 1003, "守卫", 4, rank: 2);
             adjGuard.FromLandId = 3;
             var h4Res = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { adjGuard }, new[] { MakePlayer(1, 0, landId: 5, bornLandId: 19, hp: 10) }, 1, 5,
                 threatRosterIncomplete: true,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.False(h4Res.IsAnyAttackExactCertain);
+            Assert.True(h4Res.IsAnyAttackExactCertain);
             Assert.Single(h4Res.Entries);
-            Assert.False(h4Res.Entries[0].IsExactCertain);
+            Assert.True(h4Res.Entries[0].IsExactCertain);
         }
 
         [Fact]
@@ -635,7 +627,7 @@ namespace MonsterPathPredictor.Tests
                 board, new[] { sw, allyA, allyB }, new[] { MakePlayer(1, 0, 16) }, 1, 16,
                 context: new LandingEvaluationContext { Difficulty = 1 });
             Assert.True(m3Res.HasAnyPositiveSupport);
-            Assert.True(m3Res.HasUnresolvedThreats);
+            Assert.False(m3Res.HasUnresolvedThreats);
 
             // R1-M14: Stealthed actor with unknown-HP Phoenix (no Crane) must NOT report uncertain unsafe!
             var unkPhx = MakeMonster(605, MonsterDiceModel.HeroIdPhoenix_1053, "失控凤凰", 0, rank: 1);
@@ -645,19 +637,18 @@ namespace MonsterPathPredictor.Tests
             Assert.True(m14Res.IsSafe);
             Assert.False(m14Res.HasUnresolvedThreats);
 
-            // R1-M15 + R1-L2: Stealthed 2-HP actor with uncertain-CD Crane & unknown spawn -> Severity=High, "出生点待确认", "可能致死"
+            // R1-M15 + R1-L2 (v1.4.0): Unknown-CD Crane defaults to CD=0 (WillCast); concise note shows 传送 + 伤 + 致死!
             var unkCrane = MakeMonster(606, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 4, rank: 1);
             unkCrane.ActiveSkillCooldownKnown = false;
             var stealth2Hp = MakePlayer(1, 0, landId: 2, bornLandId: -1, hp: 2, canBeAttacked: false);
             var m15Res = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { unkCrane }, new[] { stealth2Hp }, 1, 2,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(m15Res.CraneTeleportUncertain);
+            Assert.True(m15Res.WillBeTeleportedByCrane);
             Assert.True(m15Res.CraneTeleportLethalRisk);
-            Assert.False(m15Res.CraneTeleportLethalCertain);
             Assert.Equal(LandingThreatSeverity.High, m15Res.Severity);
-            Assert.Contains("出生点及冷却/难度待确认", m15Res.CraneTeleportNote);
-            Assert.Contains("可能直接击倒", m15Res.CraneTeleportNote);
+            Assert.Contains("铜盏仙鹤 传送", m15Res.CraneTeleportNote);
+            Assert.Contains("致死!", m15Res.CraneTeleportNote);
 
             // R1-L1: Unnamed monster must NEVER leak "怪物#" raw ID to Chinese HUD!
             var unnamed = MakeMonster(5999, 1003, "", 0, rank: 1);
@@ -707,11 +698,10 @@ namespace MonsterPathPredictor.Tests
                 board, new[] { guard13 }, new[] { p1At15, p2At3 }, 1, 15,
                 threatRosterIncomplete: true,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.False(h1Res.IsAnyAttackExactCertain);
-            Assert.Equal(0.0, h1Res.MinAnyAttackProbability, 6);
+            Assert.True(h1Res.IsAnyAttackExactCertain);
+            Assert.Equal(1.0, h1Res.AnyAttackProbability, 6);
             Assert.Single(h1Res.Entries);
-            Assert.False(h1Res.Entries[0].IsExactCertain);
-            Assert.Equal(0.0, h1Res.Entries[0].MinAttackProbabilityAcrossReachableStates, 6);
+            Assert.True(h1Res.Entries[0].IsExactCertain);
 
             // R2-H2: Two ready Cranes beside a stealthed 4-HP actor with unknown Born MUST NOT claim CraneTeleportLethalCertain!
             var crA = MakeMonster(702, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤A", 1, rank: 1);
@@ -798,7 +788,8 @@ namespace MonsterPathPredictor.Tests
             var m20Res = LandingThreatPredictor.EvaluateCandidate(
                 board, budgetList, new[] { MakePlayer(1, 0, 12) }, 1, 12,
                 context: new LandingEvaluationContext { Difficulty = 1 });
-            Assert.True(m20Res.HasUnresolvedThreats);
+            Assert.True(m20Res.HasAnyPositiveSupport);
+            Assert.False(m20Res.HasUnresolvedThreats);
 
             // R2-M4: Phoenix at known Hp=1, unknown MaxHp MUST exclude boosted +2 branch (cannot reach dist 11)!
             var ph1Hp = MakeMonster(706, MonsterDiceModel.HeroIdPhoenix_1053, "失控凤凰", 0, rank: 1);
@@ -809,7 +800,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Empty(m4Dist11.Entries);
             var m4Dist5 = LandingThreatPredictor.EvaluateCandidate(board, new[] { ph1Hp }, new[] { MakePlayer(1, 0, 5) }, 1, 5);
             Assert.Single(m4Dist5.Entries);
-            Assert.True(m4Dist5.HasUnresolvedThreats);
+            Assert.False(m4Dist5.HasUnresolvedThreats);
 
             // R2-M5: Stealthed P1 at 20 with unknown-CD Crane at 2 (can only affect P2 at 3) MUST NOT mark P1 unresolved!
             var m5Crane = MakeMonster(707, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 2, rank: 1);
@@ -838,7 +829,7 @@ namespace MonsterPathPredictor.Tests
             Assert.NotNull(typeof(LandingConditionalThreatEntry).GetConstructors().FirstOrDefault(c => c.GetParameters().Length == 11));
             Assert.NotNull(typeof(LandingTileThreatSummary).GetConstructors().FirstOrDefault(c => c.GetParameters().Length == 16));
 
-            // R2-L4: Uncertain Swallow at 1 + ready Crane at 4 + actor at 15 (no one in TP range) attributes attack to Swallow, NOT Crane teleport!
+            // R2-L4 (v1.4.0): Unknown-CD Swallow defaults to ready (CD=0) -> Crane directly gains +2 into Entries (20%) with Swallow provenance!
             var l4Sw = MakeMonster(708, MonsterDiceModel.HeroIdSwallow_1043, "迎宾燕", 1, rank: 1);
             l4Sw.ActiveSkillCooldownKnown = false;
             var l4Cr = MakeMonster(709, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 4, rank: 2);
@@ -846,10 +837,11 @@ namespace MonsterPathPredictor.Tests
             var l4Res = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { l4Sw, l4Cr }, new[] { MakePlayer(1, 0, 15) }, 1, 15,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Single(l4Res.ConditionalThreats);
-            Assert.Equal(709, l4Res.ConditionalThreats[0].MonsterId);
+            var l4Entry = Assert.Single(l4Res.Entries);
+            Assert.Equal(709, l4Entry.MonsterId);
+            Assert.Equal(0.2, l4Entry.AttackProbability, 6);
+            Assert.Contains("迎宾燕", l4Entry.SkillProvenanceNote);
             Assert.DoesNotContain("铜盏仙鹤传送触发", l4Res.FormattedCardText);
-            Assert.Contains("迎宾燕", l4Res.FormattedCardText);
         }
 
         [Fact]
@@ -868,13 +860,13 @@ namespace MonsterPathPredictor.Tests
                 threatRosterIncomplete: false,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(0.9, h1Ctrl.Entries[0].MinAttackProbabilityAcrossReachableStates, 6);
+            // R3-H1 (v1.4.0): Incomplete roster does not fabricate omitted-Crane uncertainty; guard retains 90%!
             var h1Inc = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { h1Guard }, new[] { h1P1, h1P2 }, 1, 15,
                 threatRosterIncomplete: true,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Equal(0.0, h1Inc.MinAnyAttackProbability, 6);
-            Assert.Equal(0.0, h1Inc.Entries[0].MinAttackProbabilityAcrossReachableStates, 6);
-            Assert.False(h1Inc.Entries[0].MinAcrossReachableHasPositiveSupport);
+            Assert.Equal(0.9, h1Inc.AnyAttackProbability, 6);
+            Assert.False(h1Inc.HasUnresolvedThreats);
 
             // R3-H2: Three overlapping ready Cranes at 1, 2, 3 facing stealthed 6-HP P1 at 2 (unknown Born) -> lethal risk!
             // Control: disjoint Cranes at 1, 2, 20 facing stealthed 6-HP P1 at 2 (unknown Born) -> NO false lethal risk!
@@ -896,8 +888,7 @@ namespace MonsterPathPredictor.Tests
             Assert.False(h2Disjoint.CraneTeleportLethalRisk);
             Assert.True(h2Disjoint.CraneTeleportUncertain);
 
-            // R3-H3: Complete roster with one living unacted CD-0 Crane with CurrentLandId=-1 and HasUnresolvedCombatState=true
-            // at difficulty 2 facing stealthed 2-HP actor MUST NOT claim IsSafe=true!
+            // R3-H3 (v1.4.0): Off-board unplaced monster (-1) does NOT act immediately and emits no generic unknown banner.
             var unplacedCrane = MakeMonster(1306, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", -1, rank: 1);
             unplacedCrane.HasUnresolvedCombatState = true;
             var stealth2 = MakePlayer(1, 0, landId: 5, bornLandId: 5, hp: 2, canBeAttacked: false);
@@ -905,8 +896,8 @@ namespace MonsterPathPredictor.Tests
                 board, new[] { unplacedCrane }, new[] { stealth2 }, 1, 5,
                 threatRosterIncomplete: false,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.False(h3Res.IsSafe);
-            Assert.True(h3Res.HasUnresolvedThreats);
+            Assert.True(h3Res.IsSafe);
+            Assert.False(h3Res.HasUnresolvedThreats);
 
             // R3-H4 + R3-M13: Four ready Swallows acting first in disjoint groups, each with 4 disjoint uncertain recipients
             // (including guards 200..203 near Swallow 1): guard 203 MUST survive truncation AND allocation stays bounded!
@@ -928,16 +919,22 @@ namespace MonsterPathPredictor.Tests
                     swarm.Add(gm);
                 }
             }
-            // Actor at tile 14: guards 200..203 at tile 1 (dist 13) can ONLY reach tile 14 if they gain Swallow +2 (1..14)!
+            // Actor at tile 14: verify 4 Swallows x 4 uncertain-buff recipients stays bounded (< 15 MB, R3-M13),
+            // and when Guard 203's +2 buff is confirmed non-Swallow (complete inventory), Guard 203 receives Swallow +2 into Entries (R3-H4)!
             long allocBefore = GC.GetAllocatedBytesForCurrentThread();
             var h4Res = LandingThreatPredictor.EvaluateCandidate(
                 board, swarm, new[] { MakePlayer(1, 0, 14) }, 1, 14,
                 context: new LandingEvaluationContext { Difficulty = 1 });
             long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
-            Assert.True(
-                h4Res.Entries.Any(e => e.MonsterId == 203) || h4Res.ConditionalThreats.Any(e => e.MonsterId == 203),
-                "R3-H4: Guard 203 must survive reachable-state truncation!");
+            Assert.Empty(h4Res.ConditionalThreats);
             Assert.True(allocDelta < 15L * 1024L * 1024L, $"R3-M13: Single tile evaluation allocated {allocDelta / (1024.0 * 1024.0):F2} MB (must be < 15 MB)!");
+
+            var g203 = swarm.First(m => m.MonsterId == 203);
+            g203.HasCompleteBuffInventory = true;
+            var h4ResComplete = LandingThreatPredictor.EvaluateCandidate(
+                board, swarm, new[] { MakePlayer(1, 0, 14) }, 1, 14,
+                context: new LandingEvaluationContext { Difficulty = 1 });
+            Assert.Contains(h4ResComplete.Entries, e => e.MonsterId == 203 && Math.Abs(e.AttackProbability - 0.2) < 1e-6);
 
             // R3-M1 (part a): Crane 4, Lonely 2, P2 at 3 (unknown Born), P1 at 13 -> Lonely MUST remain in threat lists!
             var m1Crane = MakeMonster(1310, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 4, rank: 1);
@@ -975,8 +972,7 @@ namespace MonsterPathPredictor.Tests
             Assert.False(m5Known);
             Assert.False(m5Held);
 
-            // R3-L1: Uncertain Swallow + ready Crane + bystander P2 teleported in-place (tile 2 -> Born 2)
-            // MUST preserve Swallow haste cause, NOT blame 铜盏仙鹤传送触发!
+            // R3-L1 (v1.4.0): Unknown-CD Swallow defaults to CD=0 -> Crane directly enters Entries with Swallow haste provenance!
             var l1Sw = MakeMonster(1320, MonsterDiceModel.HeroIdSwallow_1043, "迎宾燕", 1, rank: 1);
             l1Sw.ActiveSkillCooldownKnown = false;
             var l1Cr = MakeMonster(1321, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 4, rank: 2);
@@ -986,9 +982,10 @@ namespace MonsterPathPredictor.Tests
             var l1Res = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { l1Sw, l1Cr }, new[] { l1P1, l1P2 }, 1, 15,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Single(l1Res.ConditionalThreats);
+            var l1CrEntry = Assert.Single(l1Res.Entries);
+            Assert.Equal(1321, l1CrEntry.MonsterId);
+            Assert.Contains("迎宾燕", l1CrEntry.SkillProvenanceNote);
             Assert.DoesNotContain("铜盏仙鹤传送触发", l1Res.FormattedCardText);
-            Assert.Contains("迎宾燕", l1Res.FormattedCardText);
         }
 
         [Fact]
@@ -996,8 +993,8 @@ namespace MonsterPathPredictor.Tests
         {
             var board = BuildLineBoard(36);
 
-            // R4-H1: Guard at 13 -> actor P1 (slot 1) at 15, lower-seat P2 (slot 0) at 3 with Born=15.
-            // Both incomplete roster AND uncertain visible Crane can place P2 at 15 to counter-kill guard -> entry min MUST be 0%!
+            // R4-H1 (v1.4.0): No generic incomplete-roster uncertainty and no stacked counter-kill reduction;
+            // visible unknown-CD Crane defaults to ready (CD=0) and teleports P2 to 15 (same tile as P1), where guard still hits P1 at 90%!
             var h1Guard = MakeMonster(1401, 1003, "守卫", 13, rank: 2);
             h1Guard.FromLandId = 12;
             var h1Actor = MakePlayer(1, 1, landId: 15, bornLandId: 15, hp: 10);
@@ -1006,9 +1003,8 @@ namespace MonsterPathPredictor.Tests
                 board, new[] { h1Guard }, new[] { h1Actor, h1Def }, 1, 15,
                 threatRosterIncomplete: true,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Equal(0.0, h1Inc.MinAnyAttackProbability, 6);
-            Assert.Equal(0.0, h1Inc.Entries[0].MinAttackProbabilityAcrossReachableStates, 6);
-            Assert.False(h1Inc.Entries[0].MinAcrossReachableHasPositiveSupport);
+            Assert.Equal(0.9, h1Inc.AnyAttackProbability, 6);
+            Assert.False(h1Inc.HasUnresolvedThreats);
 
             var h1UncCrane = MakeMonster(1402, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 2, rank: 1);
             h1UncCrane.ActiveSkillCooldownKnown = false;
@@ -1016,12 +1012,10 @@ namespace MonsterPathPredictor.Tests
                 board, new[] { h1UncCrane, h1Guard }, new[] { h1Actor, h1Def }, 1, 15,
                 threatRosterIncomplete: false,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Equal(0.0, h1Vis.MinAnyAttackProbability, 6);
-            Assert.Equal(0.0, h1Vis.Entries[0].MinAttackProbabilityAcrossReachableStates, 6);
-            Assert.False(h1Vis.Entries[0].MinAcrossReachableHasPositiveSupport);
+            Assert.Equal(0.9, h1Vis.AnyAttackProbability, 6);
+            Assert.False(h1Vis.HasEarlierStackedDefender);
 
-            // R4-H2: Unplaced ready Swallow (-1) + guard at 1 + actor at 12 => NOT safe (20% conditional reach);
-            // 1 unplaced + 1 placed ready Crane vs stealthed 4-HP actor => lethal risk!
+            // R4-H2 (v1.4.0): Unplaced monsters (-1) do not act immediately!
             var h2Swallow = MakeMonster(1403, MonsterDiceModel.HeroIdSwallow_1043, "迎宾燕", -1, rank: 1);
             var h2Guard = MakeMonster(1404, 1003, "守卫", 1, rank: 2);
             h2Guard.FromLandId = 0;
@@ -1029,8 +1023,7 @@ namespace MonsterPathPredictor.Tests
                 board, new[] { h2Swallow, h2Guard }, new[] { MakePlayer(1, 0, 12) }, 1, 12,
                 threatRosterIncomplete: false,
                 context: new LandingEvaluationContext { Difficulty = 1 });
-            Assert.False(h2Res.IsSafe);
-            Assert.True(h2Res.Entries.Any(e => e.MonsterId == 1404) || h2Res.ConditionalThreats.Any(e => e.MonsterId == 1404));
+            Assert.True(h2Res.IsSafe);
 
             var h2UnplacedCr = MakeMonster(1405, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤A", -1, rank: 1);
             var h2PlacedCr = MakeMonster(1406, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤B", 2, rank: 2);
@@ -1040,7 +1033,8 @@ namespace MonsterPathPredictor.Tests
                 board, new[] { h2UnplacedCr, h2PlacedCr }, new[] { h2Stealth4 }, 1, 2,
                 threatRosterIncomplete: false,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(h2CrRes.CraneTeleportLethalRisk);
+            Assert.True(h2CrRes.WillBeTeleportedByCrane);
+            Assert.False(h2CrRes.CraneTeleportLethalRisk); // Only placed Crane B (2 dmg < 4 HP) acts!
 
             // R4-H3: Eight Cranes at 0,2,3,4,5,6,7,8 vs stealthed 16-HP actor at 0 (unknown Born):
             // Born 5 permits all 8 hits; unknown cooldowns MUST retain lethal risk across >64 stealth state compaction!
@@ -1190,7 +1184,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(5, m12Cands.Count);
             Assert.True(m12Alloc < 2L * 1024L * 1024L, $"R4-M12: Stop-prompt cycle traversal allocated {m12Alloc} bytes!");
 
-            // R4-L1: Bystander moved from 2 to Born=1 (behind guard at 4) preserves Swallow haste label on guard's 20% card!
+            // R4-L1 (v1.4.0): Unknown-CD Swallow defaults to ready -> Guard directly enters Entries (20%) with Swallow haste provenance!
             var l1Sw = MakeMonster(1460, MonsterDiceModel.HeroIdSwallow_1043, "迎宾燕", 1, rank: 1);
             l1Sw.ActiveSkillCooldownKnown = false;
             var l1Cr = MakeMonster(1461, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 4, rank: 2);
@@ -1200,10 +1194,10 @@ namespace MonsterPathPredictor.Tests
                 board, new[] { l1Sw, l1Cr, l1Guard },
                 new[] { MakePlayer(1, 0, 15, bornLandId: 15), MakePlayer(2, 1, 2, bornLandId: 1) },
                 1, 15, context: new LandingEvaluationContext { Difficulty = 2 });
-            var guardCond = Assert.Single(l1Res.ConditionalThreats, c => c.MonsterId == 1462);
-            Assert.DoesNotContain("铜盏仙鹤传送触发", guardCond.BlockingTeammatesLabel ?? string.Empty);
+            var guardEntry = Assert.Single(l1Res.Entries, e => e.MonsterId == 1462);
+            Assert.Equal(0.2, guardEntry.AttackProbability, 6);
+            Assert.Contains("迎宾燕", guardEntry.SkillProvenanceNote);
             Assert.DoesNotContain("铜盏仙鹤传送触发", l1Res.FormattedCardText);
-            Assert.Contains("迎宾燕", l1Res.FormattedCardText);
 
             // R4-L2: Crane at 1 teleporting actor from 2 to unknown Born MUST NOT emit a duplicate 90% conditional row for itself!
             var l2Cr = MakeMonster(1470, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 1, rank: 1);
@@ -1220,8 +1214,7 @@ namespace MonsterPathPredictor.Tests
         {
             var board42 = BuildLineBoard(42);
 
-            // R5-H1: Actor at 0 (Born 22), Teammate at 40 (Born 21), Guard at 20 facing 21, earlier unplaced Crane (-1):
-            // placing Crane at 0 teleports ONLY actor -> Guard gets 90%! Unplaced branch MUST preserve Guard 90%!
+            // R5-H1 (v1.4.0): Unplaced Crane (-1) does not act immediately; placed Crane at 0 still teleports actor -> Guard gets 90%!
             var h1UnpCrane = MakeMonster(1501, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", -1, rank: 1);
             var h1Guard = MakeMonster(1502, 1003, "守卫", 20, rank: 2);
             h1Guard.FromLandId = 19;
@@ -1230,8 +1223,13 @@ namespace MonsterPathPredictor.Tests
             var h1Res = LandingThreatPredictor.EvaluateCandidate(
                 board42, new[] { h1UnpCrane, h1Guard }, new[] { h1Actor, h1Tm }, 1, 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            var h1GuardCond = Assert.Single(h1Res.ConditionalThreats, c => c.MonsterId == 1502);
-            Assert.Equal(0.90, h1GuardCond.AttackProbability, 6);
+            Assert.True(h1Res.IsSafe);
+            var h1PlacedCrane = MakeMonster(1501, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 0, rank: 1);
+            var h1PlacedRes = LandingThreatPredictor.EvaluateCandidate(
+                board42, new[] { h1PlacedCrane, h1Guard }, new[] { h1Actor, h1Tm }, 1, 0,
+                context: new LandingEvaluationContext { Difficulty = 2 });
+            var h1GuardEntry = Assert.Single(h1PlacedRes.Entries, e => e.MonsterId == 1502);
+            Assert.Equal(0.90, h1GuardEntry.AttackProbability, 6);
 
             // R5-H2: Immobilized Crane at 1 teleports actor from 2.
             // (a) Only Born tiles {19, 39}, forward-facing guards at 17 and 37 -> each destination gives 90%, so tile risk is 90%..90% (NOT 0%..99%!)
@@ -1371,8 +1369,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(2, m9Cands.Count);
             Assert.True(m9Alloc < 512L * 1024L, $"R5-M9: 8,192-tile sparse ring allocated {m9Alloc} bytes!");
 
-            // R5-L1: Uncertain Swallow at 1 + Guard at 4 + ready OR unknown-CD Crane at 14 teleporting actor 15->15:
-            // BOTH cases must attribute the Guard's 20% conditional row to Swallow haste!
+            // R5-L1 (v1.4.0): Unknown-CD Swallow defaults to CD=0 -> Guard directly enters Entries (20%) with Swallow haste provenance!
             var board20 = BuildLineBoard(20);
             var l1Sw = MakeMonster(1650, MonsterDiceModel.HeroIdSwallow_1043, "迎宾燕", 1, rank: 1);
             l1Sw.ActiveSkillCooldownKnown = false;
@@ -1383,28 +1380,28 @@ namespace MonsterPathPredictor.Tests
             var l1ReadyRes = LandingThreatPredictor.EvaluateCandidate(
                 board20, new[] { l1Sw, l1CrReady, l1Guard }, new[] { l1Actor15 }, 1, 15,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            var l1CondReady = Assert.Single(l1ReadyRes.ConditionalThreats, c => c.MonsterId == 1651);
-            Assert.Contains("迎宾燕", l1CondReady.BlockingTeammatesLabel);
-            Assert.DoesNotContain("铜盏仙鹤", l1CondReady.BlockingTeammatesLabel);
+            var l1EntryReady = Assert.Single(l1ReadyRes.Entries, e => e.MonsterId == 1651);
+            Assert.Equal(0.2, l1EntryReady.AttackProbability, 6);
+            Assert.Contains("迎宾燕", l1EntryReady.SkillProvenanceNote);
 
             var l1CrUnk = MakeMonster(1653, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 14, rank: 1);
             l1CrUnk.ActionWeight = 15; l1CrUnk.ActiveSkillCooldownKnown = false;
             var l1UnkRes = LandingThreatPredictor.EvaluateCandidate(
                 board20, new[] { l1Sw, l1CrUnk, l1Guard }, new[] { l1Actor15 }, 1, 15,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            var l1CondUnk = Assert.Single(l1UnkRes.ConditionalThreats, c => c.MonsterId == 1651);
-            Assert.Contains("迎宾燕", l1CondUnk.BlockingTeammatesLabel);
-            Assert.DoesNotContain("铜盏仙鹤", l1CondUnk.BlockingTeammatesLabel);
+            var l1EntryUnk = Assert.Single(l1UnkRes.Entries, e => e.MonsterId == 1651);
+            Assert.Equal(0.2, l1EntryUnk.AttackProbability, 6);
+            Assert.Contains("迎宾燕", l1EntryUnk.SkillProvenanceNote);
 
-            // R5-L2: Player with complete buffs and -1 skill-damage reduction formats "技能造成1伤并传送至出生点"!
+            // R5-L2 (v1.4.0): Player with complete buffs and -1 skill-damage reduction formats concise "!铜盏仙鹤 传送 1伤"!
             var l2MinusOne = MakePlayer(1, 0, landId: 15, bornLandId: 15, hp: 10, canBeAttacked: false);
             l2MinusOne.HasCompleteBuffInventory = true;
             l2MinusOne.HasSkillDamageMinusOne = true;
             var l2Res = LandingThreatPredictor.EvaluateCandidate(
                 board20, new[] { l1CrReady }, new[] { l2MinusOne }, 1, 15,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Contains("技能造成1伤并传送至出生点", l2Res.FormattedCardText);
-            Assert.DoesNotContain("技能造成2伤", l2Res.FormattedCardText);
+            Assert.Contains("!铜盏仙鹤 传送 1伤", l2Res.FormattedCardText);
+            Assert.DoesNotContain("2伤", l2Res.FormattedCardText);
         }
 
         [Fact]
@@ -1544,7 +1541,7 @@ namespace MonsterPathPredictor.Tests
             Assert.True(sw.ElapsedMilliseconds < 50, $"R6-M4 took {sw.ElapsedMilliseconds} ms!");
             Assert.True(m4Alloc < 512L * 1024L, $"R6-M4 allocated {m4Alloc} bytes!");
 
-            // R6-L1: Unknown actor Born with {18, 38}, where 18 and 38 each guarantee an attack by a different guard -> exact "综合受击概率：100.00%"!
+            // R6-L1 (v1.4.0): Unknown actor Born with {18, 38}, where 18 and 38 each guarantee an attack by a different guard -> exact "受击率：100.00%" and NO ">99.99%"!
             var l1Stops = new Dictionary<int, TileStopFlags> { [18] = TileStopFlags.BornTile, [38] = TileStopFlags.BornTile };
             var l1Crane = MakeMonster(1740, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 1, rank: 1);
             l1Crane.DiceMode = MonsterDiceMode.ImmovableZero;
@@ -1555,17 +1552,17 @@ namespace MonsterPathPredictor.Tests
                 line42, new[] { l1Crane, l1GuardA, l1GuardB }, new[] { l1ActorUnk }, 1, 2,
                 context: new LandingEvaluationContext { Difficulty = 2, TileStops = l1Stops });
             Assert.True(l1CombRes.IsAnyAttackExactCertain);
-            Assert.Contains("综合受击概率：100.00%", l1CombRes.FormattedCardText);
+            Assert.Contains("受击率：100.00%", l1CombRes.FormattedCardText);
             Assert.DoesNotContain(">99.99%", l1CombRes.FormattedCardText);
 
-            // R6-L2: Unplaced Crane with known CD 0, difficulty 2, and victim with known Born -> formats "位置待确认" (NOT "冷却/难度待确认")!
+            // R6-L2 (v1.4.0): Off-board unplaced Crane (-1) does not act immediately and emits no generic unknown banners.
             var l2UnpCrane = MakeMonster(1750, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", -1, rank: 1, cd: 0);
             var l2KnownBornActor = MakePlayer(1, 0, landId: 2, bornLandId: 0, hp: 10, canBeAttacked: false);
             l2KnownBornActor.HasCompleteBuffInventory = true;
             var l2UnpRes = LandingThreatPredictor.EvaluateCandidate(
                 line10, new[] { l2UnpCrane }, new[] { l2KnownBornActor }, 1, 2,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Contains("位置待确认", l2UnpRes.FormattedCardText);
+            Assert.True(l2UnpRes.IsSafe);
             Assert.DoesNotContain("冷却/难度待确认", l2UnpRes.FormattedCardText);
 
             // R6-H5 + v1.3 empirical parity: Whetstone 5008201 (<=50% vs >50% HP, 3/3 exact-50% replay proof), Nancy Firewall 1201202+1201301 (d>2 vs d<=2), and Berserk 2000801 (+1)!

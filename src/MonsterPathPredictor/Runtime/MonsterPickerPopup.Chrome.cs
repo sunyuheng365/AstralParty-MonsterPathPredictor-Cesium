@@ -568,7 +568,8 @@ namespace MonsterPathPredictor.Runtime
         {
             const float PagerReserve = 28f;
             const float MarginReserve = 28f;
-            float bannerReserve = hasVirtualBanner ? 30f : 0f;
+            const float IdleToggleReserve = 30f;
+            float bannerReserve = (hasVirtualBanner ? 30f : 0f) + IdleToggleReserve;
             float chrome = HeaderHeight + TabBarHeight + Padding + PagerReserve + Padding + FooterHeight + MarginReserve;
             float availList = stageHeight - chrome;
             if (availList >= RowHeight + 4f + bannerReserve)
@@ -606,7 +607,9 @@ namespace MonsterPathPredictor.Runtime
               .Append(settings.PreviewSteps).Append('|')
               .Append(settings.PickerHotkey).Append('|')
               .Append(settings.AllowNonAggressiveMonsters ? '1' : '0')
-              .Append(settings.ClosePickerOnSelect ? '1' : '0').Append('|')
+              .Append(settings.ClosePickerOnSelect ? '1' : '0')
+              .Append(settings.ShowIdleAllPlayerThreats ? '1' : '0')
+              .Append(settings.HideIdleThreatsOnTeammateMove ? '1' : '0').Append('|')
               .Append(pageIndex).Append('/').Append(totalPages).Append(':').Append(rowsPerPage)
               .Append('@').Append((int)Math.Round(stageWidth)).Append('x').Append((int)Math.Round(stageHeight)).Append('|');
 
@@ -636,6 +639,7 @@ namespace MonsterPathPredictor.Runtime
                       .Append(st.DisplayName).Append(':')
                       .Append(st.CurrentLandId).Append(':')
                       .Append(st.HasHp ? st.Hp.ToString() : "?").Append('/').Append(st.MaxHp).Append(':')
+                      .Append(st.ActiveSkillCooldownCap > 0 ? (Math.Max(0, st.ActiveSkillCooldownRemaining) + "/" + st.ActiveSkillCooldownCap) : "-").Append(':')
                       .Append(st.ActionWeight).Append(':')
                       .Append(st.IsNormalAggressive ? 'A' : 'N').Append(';');
                 }
@@ -708,6 +712,8 @@ namespace MonsterPathPredictor.Runtime
             _cachedMonsterRows.Clear();
             _nextMonsterRowsBuf.Clear();
             _visibleMonstersBuf.Clear();
+            _cachedIdleToggleBar = null;
+            _cachedIdleToggleSig = string.Empty;
             _cachedVirtualBanner = null;
             _cachedVirtualBannerSig = string.Empty;
             _monsterPageIndex = 0;

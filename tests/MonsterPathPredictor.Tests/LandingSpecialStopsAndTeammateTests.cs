@@ -216,13 +216,13 @@ namespace MonsterPathPredictor.Tests
             Assert.True(sum.CraneTeleportLethalRisk);
             Assert.False(sum.IsSafe);
             Assert.Equal(LandingThreatSeverity.High, sum.Severity);
-            Assert.Contains("【队友 P2】【保障点】", sum.FormattedCardText);
+            Assert.Contains("【P2 保障点】", sum.FormattedCardText);
             Assert.Contains("铜盏仙鹤", sum.FormattedCardText);
 
 #if HAS_GAME_REFS
             // Codex #9, Mid Med #6 & R2-H2: Compact dense-fallback badge preserves lethal risk without claiming false certainty!
             string badge = DashedOverlayRenderer.FormatCompactTileBadge(1, sum);
-            Assert.Contains("【队友 P2】", badge);
+            Assert.Contains("【P2】", badge);
             Assert.Contains("保障点", badge);
             Assert.Contains("鹤传可能致死!", badge);
             var fallbacks = DashedOverlayRenderer.BuildCompactBadgeFallbacks(1, sum);

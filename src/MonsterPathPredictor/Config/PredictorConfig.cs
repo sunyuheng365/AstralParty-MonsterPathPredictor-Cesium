@@ -1074,19 +1074,63 @@ namespace MonsterPathPredictor.Config
                     MergeDefaultComments(merged);
                 }
 
-                if (merged.TryGetValue(ModConfig.CommentsKey, out object comments) && merged.Count > 1)
-                {
-                    var ordered = new Dictionary<string, object>(StringComparer.Ordinal);
-                    foreach (var pair in merged)
-                    {
-                        if (string.Equals(pair.Key, ModConfig.CommentsKey, StringComparison.Ordinal)) continue;
-                        ordered[pair.Key] = pair.Value;
-                    }
-                    ordered[ModConfig.CommentsKey] = comments;
-                    return CesiumJson.SerializePretty(ordered);
-                }
+                var ordered = OrderConfigEntriesForSave(merged);
+                return CesiumJson.SerializePretty(ordered);
+            }
 
-                return CesiumJson.SerializePretty(merged);
+            // NOTE FOR MAINTAINERS: All dashed-line & visual style keys MUST stay grouped at the end of config.json
+            // right before "_comments". Add any future dashed-line/style keys to TrailingStyleKeys below.
+            internal static readonly string[] TrailingStyleKeys =
+            {
+                "dashLength", "gapLength", "dashSpeed", "lineWidth", "heightOffset", "fontSize",
+                "deterministicColor", "majorBranchColor", "minorBranchColor",
+                "postCombatColor", "guideRedColor", "guideBlueColor"
+            };
+
+            private static readonly HashSet<string> TrailingStyleKeySet =
+                new HashSet<string>(TrailingStyleKeys, StringComparer.Ordinal);
+
+            internal static Dictionary<string, object> OrderConfigEntriesForSave(IDictionary<string, object> source)
+            {
+                var ordered = new Dictionary<string, object>(StringComparer.Ordinal);
+                if (source == null) return ordered;
+
+                foreach (var pair in source)
+                {
+                    if (string.Equals(pair.Key, ModConfig.CommentsKey, StringComparison.Ordinal)) continue;
+                    if (TrailingStyleKeySet.Contains(pair.Key)) continue;
+                    ordered[pair.Key] = pair.Value;
+                }
+                for (int i = 0; i < TrailingStyleKeys.Length; i++)
+                {
+                    string styleKey = TrailingStyleKeys[i];
+                    if (source.TryGetValue(styleKey, out object val))
+                        ordered[styleKey] = val;
+                }
+                if (source.TryGetValue(ModConfig.CommentsKey, out object rawComments))
+                {
+                    if (rawComments is IDictionary<string, object> commentsDict)
+                    {
+                        var orderedComments = new Dictionary<string, object>(StringComparer.Ordinal);
+                        foreach (var pair in commentsDict)
+                        {
+                            if (TrailingStyleKeySet.Contains(pair.Key)) continue;
+                            orderedComments[pair.Key] = pair.Value;
+                        }
+                        for (int i = 0; i < TrailingStyleKeys.Length; i++)
+                        {
+                            string styleKey = TrailingStyleKeys[i];
+                            if (commentsDict.TryGetValue(styleKey, out object cVal))
+                                orderedComments[styleKey] = cVal;
+                        }
+                        ordered[ModConfig.CommentsKey] = orderedComments;
+                    }
+                    else
+                    {
+                        ordered[ModConfig.CommentsKey] = rawComments;
+                    }
+                }
+                return ordered;
             }
         }
 
@@ -1382,6 +1426,9 @@ namespace MonsterPathPredictor.Config
 
         internal static void ResetCoordinatorForTests() => Coordinator.ResetState();
 
+        internal static Dictionary<string, object> OrderConfigEntriesForSave(IDictionary<string, object> source) =>
+            ModConfigStoreAdapter.OrderConfigEntriesForSave(source);
+
         public static bool TryParseValidKeyCode(string raw, out KeyCode code)
         {
             code = KeyCode.None;
@@ -1445,6 +1492,11 @@ namespace MonsterPathPredictor.Config
         private static void ApplyDefaultsAndDocs(ModConfig cfg, ModConfigStoreAdapter adapter, string pickerDefault = "F10")
         {
             adapter?.MarkDefaultDocsApplied();
+            RegisterDefault(cfg, "configVersion", 3, ConfigDoc.Of(
+                "内部配置架构版本号（自动迁移用，请勿手动修改）",
+                "內部設定架構版本號（自動遷移用，請勿手動修改）",
+                "Internal config schema version for one-time migrations"));
+
             RegisterDefault(cfg, "enabled", true, ConfigDoc.Of(
                 "是否启用怪物寻路预测模组",
                 "是否啟用怪物尋路預測模組",
@@ -1455,45 +1507,10 @@ namespace MonsterPathPredictor.Config
                 "點擊怪物後向前延伸預測的格數 X（範圍 1-30，預設 12）",
                 "Number of tiles (X) to forecast ahead from the selected monster (1-30, default 12)"));
 
-            RegisterDefault(cfg, "dashLength", 12.0f, ConfigDoc.Of(
-                "虚线单段长度（像素，范围 4-40）",
-                "虛線單段長度（像素，範圍 4-40）",
-                "Length of each dash segment in UI pixels (4-40)"));
-
-            RegisterDefault(cfg, "gapLength", 8.0f, ConfigDoc.Of(
-                "虚线间隔长度（像素，范围 2-30）",
-                "虛線間隔長度（像素，範圍 2-30）",
-                "Gap length between dash segments in UI pixels (2-30)"));
-
-            RegisterDefault(cfg, "dashSpeed", 26.0f, ConfigDoc.Of(
-                "虚线缓慢向前流动的速度（像素/秒，范围 0-150，0 为静态虚线）",
-                "虛線緩慢向前流動的速度（像素/秒，範圍 0-150，0 為靜態虛線）",
-                "Forward marching animation speed of dashes in px/sec (0-150, 0 = static)"));
-
-            RegisterDefault(cfg, "lineWidth", 4.5f, ConfigDoc.Of(
-                "虚线线条粗细（像素，范围 1.5-14）",
-                "虛線線條粗細（像素，範圍 1.5-14）",
-                "Stroke thickness of dashed preview lines (1.5-14)"));
-
-            RegisterDefault(cfg, "heightOffset", 0.45f, ConfigDoc.Of(
-                "路线与标签相对地块的 3D 高度偏移（0-5）",
-                "路線與標籤相對地塊的 3D 高度偏移（0-5）",
-                "3D world Y height offset above tiles (0-5)"));
-
-            RegisterDefault(cfg, "fontSize", 18, ConfigDoc.Of(
-                "岔路口概率百分比与说明标签字号（12-36）",
-                "岔路口機率百分比與說明標籤字號（12-36）",
-                "Font size for fork probability badges and tags (12-36)"));
-
             RegisterDefault(cfg, "clickRadius", 28.0f, ConfigDoc.Of(
                 "点击怪物模型外缘时的容差半径（像素，8-120；点在模型内部直接命中）",
                 "點擊怪物模型外緣時的容差半徑（像素，8-120；點在模型內部直接命中）",
                 "Near-miss tolerance radius outside monster sprite bounds in pixels (8-120)"));
-
-            RegisterDefault(cfg, "configVersion", 3, ConfigDoc.Of(
-                "内部配置架构版本号（自动迁移用，请勿手动修改）",
-                "內部設定架構版本號（自動遷移用，請勿手動修改）",
-                "Internal config schema version for one-time migrations"));
 
             RegisterDefault(cfg, "clearOnEmptyClick", false, ConfigDoc.Of(
                 "点击棋盘空白处时是否取消当前选中的怪物（默认 false：路线常驻跟踪，直到再次点击该怪/点击其他怪/怪物死亡或按清除键）",
@@ -1519,6 +1536,16 @@ namespace MonsterPathPredictor.Config
                 "己方掷完骰子选择落点时，在每个可选落点旁自动显示会被怪物追击攻击的概率提示",
                 "己方擲完骰子選擇落點時，在每個可選落點旁自動顯示會被怪物追擊攻擊的機率提示",
                 "Automatically display per-tile monster attack probability hints next to each selectable landing tile after rolling dice"));
+
+            RegisterDefault(cfg, "showIdleAllPlayerThreats", false, ConfigDoc.Of(
+                "在玩家非移动时也显示怪物对所有玩家当前位置的攻击概率（默认 false）",
+                "在玩家非移動時也顯示怪物對所有玩家目前位置的攻擊機率（預設 false）",
+                "Show monster attack probabilities for all players' current tiles while idle (default false)"));
+
+            RegisterDefault(cfg, "hideIdleThreatsOnTeammateMove", false, ConfigDoc.Of(
+                "队友移动时是否关闭常驻全员受击率提示（默认 false）",
+                "隊友移動時是否關閉常駐全員受擊率提示（預設 false）",
+                "Hide standing all-player threat hints while a teammate is choosing a move (default false)"));
 
             RegisterDefault(cfg, "simulateCombatOnFork", true, ConfigDoc.Of(
                 "路径经过站有存活玩家的岔路口时，离开该岔路口按战后续走（红蓝箭头）推演",
@@ -1554,6 +1581,38 @@ namespace MonsterPathPredictor.Config
                 "额外排除出怪物追踪名单的玩家 Buff ID（逗号分隔，例如隐身类特殊 Buff）",
                 "額外排除出怪物追蹤名單的玩家 Buff ID（逗號分隔，例如隱身類特殊 Buff）",
                 "Extra comma-separated player Buff IDs excluded from monster tracking"));
+
+            // NOTE FOR MAINTAINERS: Keep ALL dashed-line & visual style keys grouped at the very end of config.json
+            // right before "_comments" (matching ModConfigStoreAdapter.TrailingStyleKeys).
+            RegisterDefault(cfg, "dashLength", 12.0f, ConfigDoc.Of(
+                "虚线单段长度（像素，范围 4-40）",
+                "虛線單段長度（像素，範圍 4-40）",
+                "Length of each dash segment in UI pixels (4-40)"));
+
+            RegisterDefault(cfg, "gapLength", 8.0f, ConfigDoc.Of(
+                "虚线间隔长度（像素，范围 2-30）",
+                "虛線間隔長度（像素，範圍 2-30）",
+                "Gap length between dash segments in UI pixels (2-30)"));
+
+            RegisterDefault(cfg, "dashSpeed", 26.0f, ConfigDoc.Of(
+                "虚线缓慢向前流动的速度（像素/秒，范围 0-150，0 为静态虚线）",
+                "虛線緩慢向前流動的速度（像素/秒，範圍 0-150，0 為靜態虛線）",
+                "Forward marching animation speed of dashes in px/sec (0-150, 0 = static)"));
+
+            RegisterDefault(cfg, "lineWidth", 4.5f, ConfigDoc.Of(
+                "虚线线条粗细（像素，范围 1.5-14）",
+                "虛線線條粗細（像素，範圍 1.5-14）",
+                "Stroke thickness of dashed preview lines (1.5-14)"));
+
+            RegisterDefault(cfg, "heightOffset", 0.45f, ConfigDoc.Of(
+                "路线与标签相对地块的 3D 高度偏移（0-5）",
+                "路線與標籤相對地塊的 3D 高度偏移（0-5）",
+                "3D world Y height offset above tiles (0-5)"));
+
+            RegisterDefault(cfg, "fontSize", 18, ConfigDoc.Of(
+                "岔路口概率百分比与说明标签字号（12-36）",
+                "岔路口機率百分比與說明標籤字號（12-36）",
+                "Font size for fork probability badges and tags (12-36)"));
 
             RegisterDefault(cfg, "deterministicColor", StyleColor.DefaultDeterministicHex, ConfigDoc.Of(
                 "确定主路线颜色（#RRGGBB 或 #RRGGBBAA）",

@@ -13,6 +13,7 @@ namespace MonsterPathPredictor.Runtime
             int activeVirtualCount,
             VirtualPlayerSandbox sandbox,
             long selectedMonsterId,
+            PredictorSettings settings,
             CompactLayout layout,
             float rowW,
             float padX,
@@ -20,10 +21,69 @@ namespace MonsterPathPredictor.Runtime
             int rowsPerPage)
         {
             float y = 0f;
+            bool idleOn = settings != null && settings.ShowIdleAllPlayerThreats;
+            float toggleH = rowW < 120f ? Math.Min(layout.MaxContentHeight, 22f) : (layout.RowH < 28f ? 22f : 26f);
+            float minForToggleAndOneRow = toggleH + layout.RowGap + (visible.Count > 0 ? layout.RowH : 22f);
+            bool showIdleToggle = layout.MaxContentHeight >= minForToggleAndOneRow;
+            if (showIdleToggle)
+            {
+                string toggleSig = (idleOn ? "1" : "0") + "|" + (int)Math.Round(rowW * 10f) + "|" + (int)Math.Round(toggleH * 10f);
+                if (_cachedIdleToggleBar == null || _cachedIdleToggleBar.isDisposed || _cachedIdleToggleSig != toggleSig)
+                {
+                    if (_cachedIdleToggleBar != null)
+                    {
+                        if (!_cachedIdleToggleBar.isDisposed && _cachedIdleToggleBar.parent == _contentHost)
+                            _contentHost.RemoveChild(_cachedIdleToggleBar, true);
+                        else if (!_cachedIdleToggleBar.isDisposed)
+                            _cachedIdleToggleBar.Dispose();
+                    }
+                    if (rowW >= 180f && toggleH >= 18f)
+                    {
+                        _cachedIdleToggleBar = BuildSwitchRow(
+                            "非移动时显示全员当前受击率",
+                            "非移动全员受击率",
+                            idleOn,
+                            enabled: true,
+                            rowW,
+                            toggleH,
+                            () => StyleMutationRequested?.Invoke(s => s.ShowIdleAllPlayerThreats = !s.ShowIdleAllPlayerThreats));
+                    }
+                    else
+                    {
+                        string[] cands = idleOn
+                            ? new[] { "● 常驻全员受击·开", "● 全员·开", "●常" }
+                            : new[] { "○ 常驻全员受击·关", "○ 全员·关", "○常" };
+                        int btnFont = (rowW < 100f || toggleH < 15f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, toggleH - 2f))) : 11;
+                        _cachedIdleToggleBar = CreateStyledButton(
+                            cands[cands.Length - 1], rowW, toggleH,
+                            idleOn ? AccentSoft : BtnBg,
+                            idleOn ? WithAlpha(Accent, 0.55f) : HairlineStrong,
+                            idleOn ? Accent : TextPrimary,
+                            () => StyleMutationRequested?.Invoke(s => s.ShowIdleAllPlayerThreats = !s.ShowIdleAllPlayerThreats),
+                            fontSize: btnFont, radius: RadiusCard);
+                        var skin = GetSkin(_cachedIdleToggleBar);
+                        if (skin != null && skin.Label != null) FitBestCandidate(skin.Label, cands, Math.Max(4f, rowW - 6f));
+                    }
+                    _cachedIdleToggleSig = toggleSig;
+                    _contentHost.AddChild(_cachedIdleToggleBar);
+                }
+                _cachedIdleToggleBar.SetXY(0f, y);
+                y += toggleH + layout.RowGap;
+            }
+            else if (_cachedIdleToggleBar != null)
+            {
+                if (!_cachedIdleToggleBar.isDisposed && _cachedIdleToggleBar.parent == _contentHost)
+                    _contentHost.RemoveChild(_cachedIdleToggleBar, true);
+                else if (!_cachedIdleToggleBar.isDisposed)
+                    _cachedIdleToggleBar.Dispose();
+                _cachedIdleToggleBar = null;
+                _cachedIdleToggleSig = string.Empty;
+            }
+
             bool hasVirtual = activeVirtualCount > 0 && sandbox != null;
             float bannerH = rowW < 120f ? Math.Min(layout.MaxContentHeight, 28f) : (layout.RowH < 28f ? 22f : 26f);
             // Always reserve space for at least one selectable monster row FIRST before showing the virtual banner.
-            float minForBannerAndOneRow = bannerH + layout.RowGap + (visible.Count > 0 ? layout.RowH : 22f);
+            float minForBannerAndOneRow = y + bannerH + layout.RowGap + (visible.Count > 0 ? layout.RowH : 22f);
             bool showBanner = hasVirtual && layout.MaxContentHeight >= minForBannerAndOneRow;
             if (showBanner)
             {
@@ -168,6 +228,7 @@ namespace MonsterPathPredictor.Runtime
               .Append(st.DisplayName ?? st.Name).Append('|')
               .Append(st.CurrentLandId).Append('|')
               .Append(st.HasHp ? st.Hp.ToString() : "?").Append('/').Append(st.MaxHp).Append('|')
+              .Append(st.ActiveSkillCooldownCap > 0 ? (Math.Max(0, st.ActiveSkillCooldownRemaining) + "/" + st.ActiveSkillCooldownCap) : "-").Append('|')
               .Append(st.IsNormalAggressive ? 'A' : 'N').Append('|')
               .Append((int)Math.Round(rowW * 10f)).Append('x').Append((int)Math.Round(rowH * 10f)).Append('|')
               .Append(_currentMatchGen).Append(':').Append(_currentLayoutGen);
@@ -337,8 +398,15 @@ namespace MonsterPathPredictor.Runtime
                 row.AddChild(nameTf);
 
                 float line2Y = rowHeight - 19f;
-                string tileText = "格 #" + st.CurrentLandId;
-                string compactTileText = "#" + st.CurrentLandId;
+                int cdRem = Math.Max(0, st.ActiveSkillCooldownRemaining);
+                string cdSuffix = st.ActiveSkillCooldownCap > 0
+                    ? (" · CD " + cdRem + "/" + st.ActiveSkillCooldownCap)
+                    : string.Empty;
+                string compactCdSuffix = st.ActiveSkillCooldownCap > 0
+                    ? (" CD" + cdRem + "/" + st.ActiveSkillCooldownCap)
+                    : string.Empty;
+                string tileText = "格 #" + st.CurrentLandId + cdSuffix;
+                string compactTileText = "#" + st.CurrentLandId + compactCdSuffix;
                 var tileTf = new GTextField
                 {
                     touchable = false,
@@ -451,6 +519,9 @@ namespace MonsterPathPredictor.Runtime
                     ? (st.MaxHp > 0 ? ("HP " + st.Hp + "/" + st.MaxHp) : ("HP " + st.Hp))
                     : (st.MaxHp > 0 ? ("HP ?/" + st.MaxHp) : string.Empty);
                 string tilePart = "格" + st.CurrentLandId;
+                string cdPart = st.ActiveSkillCooldownCap > 0
+                    ? (" CD" + Math.Max(0, st.ActiveSkillCooldownRemaining) + "/" + st.ActiveSkillCooldownCap)
+                    : string.Empty;
                 string statusPart = isActing
                     ? " 行动中"
                     : (hasActed ? " 已动" : (!st.IsNormalAggressive ? " 非主动" : string.Empty));
@@ -467,7 +538,7 @@ namespace MonsterPathPredictor.Runtime
                     };
                     metaTf.SetXY(metaX, metaY);
                     metaTf.SetSize(metaW, metaH);
-                    FitSingleLineText(metaTf, tilePart + (hpPart.Length > 0 ? " " + hpPart : string.Empty) + statusPart, metaW);
+                    FitSingleLineText(metaTf, tilePart + cdPart + (hpPart.Length > 0 ? " " + hpPart : string.Empty) + statusPart, metaW);
                     row.AddChild(metaTf);
                 }
             }

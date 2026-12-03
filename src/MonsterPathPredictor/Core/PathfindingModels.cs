@@ -174,6 +174,8 @@ namespace MonsterPathPredictor.Core
         public int ActiveSkillCooldownRemaining { get; set; } = -1;
         /// <summary>True when <see cref="ActiveSkillCooldownRemaining"/> was verified from spawn/snapshot/cast history.</summary>
         public bool ActiveSkillCooldownKnown { get; set; }
+        /// <summary>Active-skill cooldown cap in rounds for F10 monster list display (0 = no displayable active skill CD).</summary>
+        public int ActiveSkillCooldownCap { get; set; }
         /// <summary>Live monster ATK used by attack-scaled skills such as 1016 (爆竹呱呱) (-1 = unknown).</summary>
         public int LiveAttack { get; set; } = -1;
         /// <summary>True when <see cref="LiveAttack"/> was verified from live BattleProperty.ATK or protocol 1040 eff.Atk.</summary>

@@ -145,6 +145,8 @@ namespace MonsterPathPredictor.Runtime
 
         // Incremental Monsters tab cache (Perf #2: reuse unchanged visible rows by (MonsterId, SpawnSequence)).
         private int _contentHostTab = -1;
+        private GComponent _cachedIdleToggleBar;
+        private string _cachedIdleToggleSig = string.Empty;
         private GComponent _cachedVirtualBanner;
         private string _cachedVirtualBannerSig = string.Empty;
         private readonly List<CachedMonsterRow> _cachedMonsterRows = new List<CachedMonsterRow>(16);
@@ -655,14 +657,14 @@ namespace MonsterPathPredictor.Runtime
                     _contentHostTab = (int)PickerPopupTab.Monsters;
                 }
                 contentHeight = BuildOrUpdateMonstersTab(
-                    _visibleMonstersBuf, activeVirtualOverrides, sandbox, selectedMonsterId, layout, contentW, padX, contentY, rowsPerPage);
+                    _visibleMonstersBuf, activeVirtualOverrides, sandbox, selectedMonsterId, settings, layout, contentW, padX, contentY, rowsPerPage);
             }
             else if (_activeTab == PickerPopupTab.VirtualMove)
             {
                 ResetMonstersTabCacheAndClearContent();
                 _contentHostTab = (int)PickerPopupTab.VirtualMove;
                 contentHeight = BuildVirtualTab(
-                    players, virtualNeighbors, sandbox, localPlayerId, layout, contentW,
+                    players, virtualNeighbors, sandbox, localPlayerId, settings, layout, contentW,
                     virtualRows, virtualPages[activePageIndex], virtualRowGap, virtualNeighborCols);
             }
             else
@@ -746,6 +748,7 @@ namespace MonsterPathPredictor.Runtime
             else
             {
                 _lastSignature = string.Empty;
+                _cachedIdleToggleSig = string.Empty;
                 _cachedVirtualBannerSig = string.Empty;
                 for (int i = 0; i < _cachedMonsterRows.Count; i++)
                 {
@@ -886,6 +889,8 @@ namespace MonsterPathPredictor.Runtime
         private void ResetMonstersTabCacheAndClearContent()
         {
             _cachedMonsterRows.Clear();
+            _cachedIdleToggleBar = null;
+            _cachedIdleToggleSig = string.Empty;
             _cachedVirtualBanner = null;
             _cachedVirtualBannerSig = string.Empty;
             if (_contentHost != null && !_contentHost.isDisposed)

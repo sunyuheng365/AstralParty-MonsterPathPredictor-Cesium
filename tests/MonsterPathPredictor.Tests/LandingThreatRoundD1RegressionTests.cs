@@ -57,11 +57,12 @@ namespace MonsterPathPredictor.Tests
 
             var playersForP2 = new[] { MakePlayer(1, 0, 3), MakePlayer(2, 1, 7) };
             var resP2 = LandingThreatPredictor.EvaluateCandidate(line, new[] { m }, playersForP2, localPlayerId: 2, candidateLandId: 3);
-            Assert.True(resP2.HasEarlierStackedDefender);
+            Assert.False(resP2.HasEarlierStackedDefender); // v1.4.0: no stacked counter-kill note
             Assert.Equal(0.8, resP2.Entries[0].AttackProbability, 6);
-            Assert.Contains("同格含前序队友", resP2.FormattedCardText);
+            Assert.DoesNotContain("同格含前序队友", resP2.FormattedCardText);
+            Assert.DoesNotContain("反杀", resP2.FormattedCardText);
 
-            // Mixed eligibility: P1 (Slot 0) has Crime=0, P2 (Slot 1) has Crime=1 against Warden -> P1 is safe, P2 NOT flagged earlier stacked!
+            // Mixed eligibility: P1 (Slot 0) has Crime=0, P2 (Slot 1) has Crime=1 against Warden -> P1 is safe, P2 still attacked at 80%!
             var warden = MakeMonster(2, "典狱长", landId: 0, heroId: 1067);
             warden.RequiresCrimeTarget = true;
             var mixedForP2 = new[] { MakePlayer(1, 0, 3, crimeNum: 0), MakePlayer(2, 1, 7, crimeNum: 1) };
@@ -73,14 +74,15 @@ namespace MonsterPathPredictor.Tests
         [Fact]
         public void D1_H2_IncompleteThreatRoster_NeverLabelsCandidateSafe()
         {
+            // v1.4.0: Generic unknown/incomplete roster banners are removed (low-noise hints).
             var line = MakeLine(6);
             var players = new[] { MakePlayer(1, 0, 5) };
             var res = LandingThreatPredictor.EvaluateCandidate(
                 line, Array.Empty<MonsterState>(), players, 1, candidateLandId: 3, threatRosterIncomplete: true);
-            Assert.False(res.IsSafe);
-            Assert.True(res.HasUnresolvedThreats);
-            Assert.Equal(LandingThreatSeverity.Uncertain, res.Severity);
-            Assert.Contains("状态待确认", res.FormattedCardText);
+            Assert.True(res.IsSafe);
+            Assert.False(res.HasUnresolvedThreats);
+            Assert.Equal(LandingThreatSeverity.Safe, res.Severity);
+            Assert.DoesNotContain("状态待确认", res.FormattedCardText);
         }
 
         [Fact]
@@ -249,15 +251,12 @@ namespace MonsterPathPredictor.Tests
             m2.ActionOrderRank = 2;
             var players = new[] { MakePlayer(1, 0, 5), MakePlayer(2, 1, 1) };
 
+            // v1.4.0: Assume teammates survive the monster round — no teammate-KO conditional branch.
             var res = LandingThreatPredictor.EvaluateCandidate(line, new[] { m1, m2 }, players, 1, candidateLandId: 2);
-            Assert.False(res.IsSafe);
-            Assert.True(res.HasConditionalTeammateKoRisk);
-            Assert.Single(res.ConditionalThreats);
-            Assert.Equal(41, res.ConditionalThreats[0].MonsterId);
-            Assert.Equal(2, res.ConditionalThreats[0].DistanceSteps);
-            Assert.Equal(0.9, res.ConditionalThreats[0].AttackProbability, 6);
-            Assert.Contains("后序怪", res.FormattedCardText);
-            Assert.Contains("90.00%", res.FormattedCardText);
+            Assert.True(res.IsSafe);
+            Assert.False(res.HasConditionalTeammateKoRisk);
+            Assert.Empty(res.ConditionalThreats);
+            Assert.Equal("安全", res.FormattedCardText);
         }
 
         [Fact]
@@ -286,10 +285,11 @@ namespace MonsterPathPredictor.Tests
             var warden = MakeMonster(60, "典狱长", landId: 0, heroId: 1067);
             warden.RequiresCrimeTarget = true;
             var players = new[] { MakePlayer(1, 0, 5, crimeNum: 0) };
+            // v1.4.0: Evaluate under current alive status without noisy 0-crime qualification banners.
             var res = LandingThreatPredictor.EvaluateCandidate(line, new[] { warden }, players, 1, candidateLandId: 2);
             Assert.True(res.IsSafe);
-            Assert.True(res.IsConditionalOnCurrentStatus);
-            Assert.Contains("0罪证", res.FormattedCardText);
+            Assert.False(res.IsConditionalOnCurrentStatus);
+            Assert.Equal("安全", res.FormattedCardText);
         }
 
         [Fact]
@@ -376,8 +376,8 @@ namespace MonsterPathPredictor.Tests
 
             var conflict2 = MakeMonster(90, "重复怪", landId: 2);
             var resConflict = LandingThreatPredictor.EvaluateCandidate(line, new[] { dup1, conflict2 }, new[] { MakePlayer(1, 0, 7) }, 1, candidateLandId: 5);
-            Assert.True(resConflict.HasUnresolvedThreats);
-            Assert.False(resConflict.IsSafe);
+            Assert.False(resConflict.HasUnresolvedThreats); // v1.4.0: no generic unknown banner; conflicting duplicates dropped cleanly without double-counting
+            Assert.Empty(resConflict.Entries);
 
             // D1-M8: FormatCardPage exposes every threat across pages without loss
             var many = new List<MonsterState>();

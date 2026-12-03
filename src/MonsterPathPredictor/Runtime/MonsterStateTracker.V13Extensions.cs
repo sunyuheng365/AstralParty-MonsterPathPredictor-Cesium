@@ -1185,6 +1185,15 @@ namespace MonsterPathPredictor.Runtime
 
         private void OverlayProtocolLandTypesIntoTileStops(Dictionary<int, TileStopFlags> nextStops, BoardGraph board, int curLayoutGen)
         {
+            OverlayProtocolLandTypesIntoMaps(nextStops, board, curLayoutGen, nextLandTypes: null);
+        }
+
+        private void OverlayProtocolLandTypesIntoMaps(
+            Dictionary<int, TileStopFlags> nextStops,
+            BoardGraph board,
+            int curLayoutGen,
+            Dictionary<int, int> nextLandTypes)
+        {
             const TileStopFlags LandTypeDerivedMask = TileStopFlags.OptionalFillingStation | TileStopFlags.BornTile;
             lock (_eventOrderLock)
             {
@@ -1192,6 +1201,8 @@ namespace MonsterPathPredictor.Runtime
                 foreach (var kv in _protocolLandTypeByLand)
                 {
                     if (board != null && !board.Contains(kv.Key)) continue;
+                    if (nextLandTypes != null)
+                        nextLandTypes[kv.Key] = (int)kv.Value.Type;
                     nextStops.TryGetValue(kv.Key, out var existing);
                     // R2-M10: Replace ALL mutually exclusive land-type-derived flags (FillingStation + BornTile)
                     // while preserving independent forced-stop land buffs (Roadblock / Gourd / Immortal Brew)!

@@ -23,6 +23,8 @@ namespace MonsterPathPredictor.Core
         public bool ShowStepNumbers { get; set; } = true;
         public bool ShowDeterministicPercent { get; set; } = false;
         public bool ShowLandingThreatHints { get; set; } = true;
+        public bool ShowIdleAllPlayerThreats { get; set; } = false;
+        public bool HideIdleThreatsOnTeammateMove { get; set; } = false;
         public bool SimulateCombatOnFork { get; set; } = true;
         public PostCombatMode PostCombatMode { get; set; } = PostCombatMode.ContinueByGuide;
         public bool AllowNonAggressiveMonsters { get; set; } = true;
@@ -95,6 +97,8 @@ namespace MonsterPathPredictor.Core
                    ShowStepNumbers == other.ShowStepNumbers &&
                    ShowDeterministicPercent == other.ShowDeterministicPercent &&
                    ShowLandingThreatHints == other.ShowLandingThreatHints &&
+                   ShowIdleAllPlayerThreats == other.ShowIdleAllPlayerThreats &&
+                   HideIdleThreatsOnTeammateMove == other.HideIdleThreatsOnTeammateMove &&
                    PostCombatMode == other.PostCombatMode &&
                    string.Equals(DeterministicColorHex, other.DeterministicColorHex, StringComparison.Ordinal) &&
                    string.Equals(MajorBranchColorHex, other.MajorBranchColorHex, StringComparison.Ordinal) &&
@@ -140,6 +144,8 @@ namespace MonsterPathPredictor.Core
                 ShowStepNumbers = ShowStepNumbers,
                 ShowDeterministicPercent = ShowDeterministicPercent,
                 ShowLandingThreatHints = ShowLandingThreatHints,
+                ShowIdleAllPlayerThreats = ShowIdleAllPlayerThreats,
+                HideIdleThreatsOnTeammateMove = HideIdleThreatsOnTeammateMove,
                 SimulateCombatOnFork = SimulateCombatOnFork,
                 PostCombatMode = PostCombatMode,
                 AllowNonAggressiveMonsters = AllowNonAggressiveMonsters,

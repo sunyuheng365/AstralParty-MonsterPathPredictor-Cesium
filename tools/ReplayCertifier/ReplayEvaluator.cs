@@ -47,7 +47,9 @@ namespace MonsterPathPredictor.ReplayCertifier
             public bool PreTurnExisted;
             public bool PreTurnHasAtk;
             public bool PreTurnAzusaDisabled;
-            public HashSet<int> PriorAtks;
+            // R2-H6: Ordered chronological stack of prior live ATKs during this turn so direct rewind
+            // (e.g. 1 -> 4 -> 7 -> 1) truncates the abandoned suffix [4] while chained rewind (7 -> 4 -> 1) works!
+            public List<int> AtkHistory;
         }
 
         private sealed class UnitSim
@@ -383,7 +385,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 bool preserveSameLayoutEffects = preservePendingEffects && !layoutChanged;
                 bool preserveSameLayoutHops = preserveDisplacementHops && !layoutChanged;
                 if (!preserveSameLayoutEffects) pendingMoveEffects.Clear();
-                var prevPlayerMeta = new Dictionary<long, (int HeroId, int Incarnation, List<(int From, int To)> Hops, int PreBack, int PreLanding)>();
+                var prevPlayerMeta = new Dictionary<long, (int HeroId, int Incarnation, List<(int From, int To)> Hops, int PreBack, int PreLanding, int RemainingRollSteps, int LastNodeId)>();
                 var prevValidatedBornByPlayer = new Dictionary<long, int>();
                 var prevMonsterMeta = new Dictionary<long, (int HeroId, int Incarnation, bool WardenRevealed, BossTargetLockState BossLock, List<(int From, int To)> Hops, SkillMoveKind Kind, int Land, int PushDir, int PushFrom, long SpawnHash, int SpawnNodeId, int SpawnBackNodeId, int SpawnHp, int SpawnMaxHp, int[] SpawnFrontNodeIds, int MonsterIndex, int UniqueNum, int LiveAttack, bool HasLiveAttack, bool AzusaNextTurnDisabled)>();
                 foreach (var kv in players)
@@ -393,7 +395,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                         : new List<(int, int)>();
                     int preBack = !layoutChanged ? kv.Value.PreTeleportBackNodeId : -1;
                     int preLand = !layoutChanged ? kv.Value.PreTeleportLandingNodeId : -1;
-                    prevPlayerMeta[kv.Key] = (kv.Value.HeroId, kv.Value.Incarnation, hops, preBack, preLand);
+                    int remRoll = preserveSameLayoutEffects ? kv.Value.RemainingRollSteps : -1;
+                    prevPlayerMeta[kv.Key] = (kv.Value.HeroId, kv.Value.Incarnation, hops, preBack, preLand, remRoll, kv.Value.NodeId);
                     if (!layoutChanged && kv.Value.BornNodeId >= 0)
                         prevValidatedBornByPlayer[kv.Key] = kv.Value.BornNodeId;
                 }
@@ -437,6 +440,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                             {
                                 u.PreTeleportBackNodeId = pm.PreBack;
                                 u.PreTeleportLandingNodeId = pm.PreLanding;
+                            }
+                            // R2-M5: Preserve player RemainingRollSteps across continuous forward same-incarnation,
+                            // same-position, same-layout snapshots so Gate 4 forced-stop budget checks stay accurate!
+                            if (sameInc && preserveSameLayoutEffects && pm.RemainingRollSteps >= 0 && u.NodeId == pm.LastNodeId)
+                            {
+                                u.RemainingRollSteps = pm.RemainingRollSteps;
                             }
                             players[u.Id] = u;
                         }
@@ -811,6 +820,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     catch { }
                     bool snapRegressedMonsterHint = false;
                     HashSet<long> regressedHintIds = null;
+                    Dictionary<long, int> regressedAtkIdxByMonster = null;
                     if (hintMutatedMonsterIdsDuringCurTurn.Count > 0)
                     {
                         try
@@ -864,15 +874,24 @@ namespace MonsterPathPredictor.ReplayCertifier
                                     }
                                     int snapHp = 0;
                                     try { snapHp = (int)sm.Hero.Hp; } catch { }
-                                    // V13-R1-H10 + H11: Distinguish genuine ATK rewind (snapshot actually restored ANY
-                                    // earlier ATK observed during this turn, e.g. 1 -> 4 -> 7 -> 4 or -> 1) from static
-                                    // base Hero.Attack on unrelated map-scaled monsters whose live ATK already differed
-                                    // from base Hero.Attack (e.g. 82010 F1018 buff expiry)!
-                                    if (curM.HasLiveAttack && hasSnapAtk && snapAtk != curM.LiveAttack &&
-                                        (!preMut.PreTurnHasAtk ||
-                                         (preMut.PriorAtks != null && preMut.PriorAtks.Contains(snapAtk))))
+                                    // V13-R1-H10 + H11 + R2-H6: Match against ordered chronological AtkHistory so
+                                    // direct rewind (1 -> 4 -> 7 -> 1) truncates the abandoned future [4] while
+                                    // chained rewind (7 -> 4 -> 1) keeps the prefix [1]!
+                                    if (curM.HasLiveAttack && hasSnapAtk && snapAtk != curM.LiveAttack)
                                     {
-                                        regressed = true;
+                                        int histIdx = preMut.AtkHistory != null ? preMut.AtkHistory.LastIndexOf(snapAtk) : -1;
+                                        if (histIdx >= 0)
+                                        {
+                                            regressed = true;
+                                            regressedAtkIdxByMonster ??= new Dictionary<long, int>();
+                                            regressedAtkIdxByMonster[hmid] = histIdx;
+                                        }
+                                        else if (!preMut.PreTurnHasAtk)
+                                        {
+                                            regressed = true;
+                                            regressedAtkIdxByMonster ??= new Dictionary<long, int>();
+                                            regressedAtkIdxByMonster[hmid] = -1;
+                                        }
                                     }
                                     if (curM.HeroId == MonsterDiceModel.HeroIdDreamAzusa_1026 && curM.AzusaNextTurnDisabled &&
                                         !preMut.PreTurnAzusaDisabled && curM.Hp >= 0 && snapHp > curM.Hp)
@@ -933,14 +952,25 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     else if (isSameActorStateRewind && regressedHintIds != null)
                     {
-                        // V13-R1-H11: Keep earlier prior ATKs across a same-actor rewind (e.g. 1->4->7, rewind to 4,
-                        // then rewind to 1!) while removing the restored ATK itself so a duplicate 4 is not a rewind!
+                        // R2-H6: Truncate ordered AtkHistory to the strict prefix before the restored checkpoint,
+                        // discarding both the restored value AND its abandoned future suffix (e.g. 1->4->7->1 drops 4)!
                         foreach (long rhid in regressedHintIds)
                         {
                             if (hintMutatedMonsterIdsDuringCurTurn.TryGetValue(rhid, out var rh) &&
-                                monsters.TryGetValue(rhid, out var rm) && rm.HasLiveAttack)
+                                regressedAtkIdxByMonster != null &&
+                                regressedAtkIdxByMonster.TryGetValue(rhid, out int matchIdx))
                             {
-                                rh.PriorAtks?.Remove(rm.LiveAttack);
+                                if (matchIdx < 0)
+                                {
+                                    rh.AtkHistory?.Clear();
+                                }
+                                else if (rh.AtkHistory != null && matchIdx < rh.AtkHistory.Count)
+                                {
+                                    rh.AtkHistory.RemoveRange(matchIdx, rh.AtkHistory.Count - matchIdx);
+                                }
+                                // R2-H6: Once ANY snapshot restores a concrete ATK checkpoint, subsequent unfamiliar ATKs
+                                // MUST NOT re-trigger !PreTurnHasAtk (only values still remaining in AtkHistory can rewind)!
+                                rh.PreTurnHasAtk = true;
                             }
                         }
                     }
@@ -1337,15 +1367,19 @@ namespace MonsterPathPredictor.ReplayCertifier
                             }
                             if (hasIntraAtks)
                             {
-                                hist.PriorAtks ??= new HashSet<int>();
+                                hist.AtkHistory ??= new List<int>(4);
                                 for (int ia = 0; ia < intraList.Count; ia++)
                                 {
-                                    if (intraList[ia] != u.LiveAttack) hist.PriorAtks.Add(intraList[ia]);
+                                    int v = intraList[ia];
+                                    if (hist.AtkHistory.Count == 0 || hist.AtkHistory[hist.AtkHistory.Count - 1] != v)
+                                        hist.AtkHistory.Add(v);
                                 }
                             }
-                            if (hadPre && ph.HasLiveAttack && ph.LiveAttack != u.LiveAttack)
+                            else if (hadPre && ph.HasLiveAttack && ph.LiveAttack != u.LiveAttack)
                             {
-                                (hist.PriorAtks ??= new HashSet<int>()).Add(ph.LiveAttack);
+                                hist.AtkHistory ??= new List<int>(4);
+                                if (hist.AtkHistory.Count == 0 || hist.AtkHistory[hist.AtkHistory.Count - 1] != ph.LiveAttack)
+                                    hist.AtkHistory.Add(ph.LiveAttack);
                             }
                         }
                     }

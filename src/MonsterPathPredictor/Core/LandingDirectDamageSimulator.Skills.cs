@@ -136,7 +136,7 @@ namespace MonsterPathPredictor.Core
                 stepUncertain = true;
                 acc.AnyUncertain = true;
                 acc.ConditionNote = "位置待确认";
-                var repTiles = CollectRepresentativeUnplacedTiles(ctx, monster);
+                var repTiles = CollectRepresentativeUnplacedTiles(ctx, monster, out bool originTruncated, out HashSet<int> omittedPinataOrigins);
                 if (repTiles.Count == 0)
                 {
                     for (int hi = 0; hi < ctx.Frontier.Count; hi++)
@@ -164,6 +164,10 @@ namespace MonsterPathPredictor.Core
                         repOut[oi].ProbabilityWeight *= tileScale;
                         nextFrontier.Add(repOut[oi]);
                     }
+                }
+                if (monster.HeroId == MonsterDiceModel.HeroIdPinata_1040 && originTruncated)
+                {
+                    EmitConservativePinataOverflowHits(ctx, acc, nextFrontier, omittedOrigins: omittedPinataOrigins, fixedCasterLandId: -1);
                 }
                 acc.AnyUncertain = true;
                 CompressFrontier(ctx, nextFrontier);
@@ -253,8 +257,14 @@ namespace MonsterPathPredictor.Core
             };
         }
 
-        private static List<int> CollectRepresentativeUnplacedTiles(DirectDamageSimulationContext ctx, MonsterState monster)
+        private static List<int> CollectRepresentativeUnplacedTiles(
+            DirectDamageSimulationContext ctx,
+            MonsterState monster,
+            out bool originTruncated,
+            out HashSet<int> omittedPinataOrigins)
         {
+            originTruncated = false;
+            omittedPinataOrigins = null;
             var result = new List<int>(8);
             if (ctx?.Board == null)
                 return result;
@@ -296,33 +306,66 @@ namespace MonsterPathPredictor.Core
                 }
             }
 
-            // V13-R1-H3: For unplaced Piñata, when NO living player has a hidden tile, tiles outside reverse-4 of
-            // EVERY living player are provably 0-hit misses (collapsing to ONE miss representative), while every tile
-            // within reverse-4 is enumerated directly without lossy bucketing. When ANY living player has a hidden tile,
-            // EVERY board tile can reach that hidden player — enumerate directly up to budget 24 (flagging overflow)!
+            // R2-H1 + V13-R1-H3: For unplaced Piñata, ALWAYS prioritize origins within reverse-4 of the ACTOR first
+            // so actor-reaching origins are never starved by filler tiles, and track every omitted origin so any
+            // budget truncation emits a conservative overflow-hit branch covering feasible omitted lethal hits!
             if (isPinata)
             {
-                if (anyLivingHiddenPlayer)
+                var actorWithin4 = new HashSet<int>();
+                for (int dpi = 0; dpi < distinctPos.Count; dpi++)
                 {
-                    int enumerated = 0;
+                    if (distinctPos[dpi].Pi != 0) continue;
+                    var revField = ctx.Board.ComputeShortestPathsTo(distinctPos[dpi].LandId);
                     foreach (var node in ctx.Board.ActiveNodes())
                     {
-                        if (enumerated < 24)
+                        int d = revField.GetDistance(node.Id);
+                        if (d >= 0 && d <= 4) actorWithin4.Add(node.Id);
+                    }
+                }
+                var orderedActorWithin = new List<int>(actorWithin4);
+                orderedActorWithin.Sort();
+
+                if (anyLivingHiddenPlayer)
+                {
+                    var chosen = new HashSet<int>();
+                    for (int ai = 0; ai < orderedActorWithin.Count; ai++)
+                    {
+                        int tid = orderedActorWithin[ai];
+                        if (result.Count < 24)
                         {
-                            result.Add(node.Id);
-                            enumerated++;
+                            result.Add(tid);
+                            chosen.Add(tid);
                         }
                         else
                         {
+                            originTruncated = true;
                             ctx.FrontierOverflowUnresolved = true;
-                            break;
+                            omittedPinataOrigins ??= new HashSet<int>();
+                            omittedPinataOrigins.Add(tid);
+                        }
+                    }
+                    foreach (var node in ctx.Board.ActiveNodes())
+                    {
+                        if (chosen.Contains(node.Id)) continue;
+                        if (result.Count < 24)
+                        {
+                            result.Add(node.Id);
+                            chosen.Add(node.Id);
+                        }
+                        else
+                        {
+                            originTruncated = true;
+                            ctx.FrontierOverflowUnresolved = true;
+                            omittedPinataOrigins ??= new HashSet<int>();
+                            omittedPinataOrigins.Add(node.Id);
                         }
                     }
                     return result;
                 }
-                var within4 = new HashSet<int>();
+                var within4 = new HashSet<int>(actorWithin4);
                 for (int dpi = 0; dpi < distinctPos.Count; dpi++)
                 {
+                    if (distinctPos[dpi].Pi == 0) continue;
                     var revField = ctx.Board.ComputeShortestPathsTo(distinctPos[dpi].LandId);
                     foreach (var node in ctx.Board.ActiveNodes())
                     {
@@ -340,16 +383,44 @@ namespace MonsterPathPredictor.Core
                     }
                 }
                 int hitBudget = outsideMissTile >= 0 ? 23 : 24;
-                var orderedWithin = new List<int>(within4);
-                orderedWithin.Sort();
-                for (int wi = 0; wi < orderedWithin.Count; wi++)
+                var chosenKnown = new HashSet<int>();
+                for (int ai = 0; ai < orderedActorWithin.Count; ai++)
                 {
-                    if (result.Count >= hitBudget)
+                    int tid = orderedActorWithin[ai];
+                    if (result.Count < hitBudget)
                     {
-                        ctx.FrontierOverflowUnresolved = true;
-                        break;
+                        result.Add(tid);
+                        chosenKnown.Add(tid);
                     }
-                    result.Add(orderedWithin[wi]);
+                    else
+                    {
+                        originTruncated = true;
+                        ctx.FrontierOverflowUnresolved = true;
+                        omittedPinataOrigins ??= new HashSet<int>();
+                        omittedPinataOrigins.Add(tid);
+                    }
+                }
+                var orderedOtherWithin = new List<int>();
+                foreach (int tid in within4)
+                {
+                    if (!actorWithin4.Contains(tid)) orderedOtherWithin.Add(tid);
+                }
+                orderedOtherWithin.Sort();
+                for (int wi = 0; wi < orderedOtherWithin.Count; wi++)
+                {
+                    int tid = orderedOtherWithin[wi];
+                    if (result.Count < hitBudget)
+                    {
+                        result.Add(tid);
+                        chosenKnown.Add(tid);
+                    }
+                    else
+                    {
+                        originTruncated = true;
+                        ctx.FrontierOverflowUnresolved = true;
+                        omittedPinataOrigins ??= new HashSet<int>();
+                        omittedPinataOrigins.Add(tid);
+                    }
                 }
                 if (outsideMissTile >= 0) result.Add(outsideMissTile);
                 return result;
@@ -464,7 +535,7 @@ namespace MonsterPathPredictor.Core
                 {
                     if (!h.Players[pi].CanBeAlive || !ctx.PlayerMeta[pi].IsSkillTargetable) continue;
                     EvaluateSkillRangeForPlayer(ctx.Board, monster, h.Players[pi], ctx.KnownBornTiles,
-                        out bool canBeInRange, out bool guaranteedInRange, out _, out int dist);
+                        out bool canBeInRange, out bool guaranteedInRange, out _, out _, out _, out int dist);
                     if (canBeInRange) inRange.Add((pi, dist, guaranteedInRange));
                 }
 
@@ -689,13 +760,13 @@ namespace MonsterPathPredictor.Core
                 var h = ctx.Frontier[hi];
                 acc.TotalWeightMass += h.ProbabilityWeight;
 
-                var inRange = new List<(int Idx, int ExactDist, int NancyDist, bool Guaranteed)>(4);
+                var inRange = new List<(int Idx, int MinDist, int MaxDist, int NancyDist, bool Guaranteed)>(4);
                 for (int pi = 0; pi < h.Players.Length; pi++)
                 {
                     if (!h.Players[pi].CanBeAlive || !ctx.PlayerMeta[pi].IsSkillTargetable) continue;
                     EvaluateSkillRangeForPlayer(ctx.Board, monster, h.Players[pi], ctx.KnownBornTiles,
-                        out bool canBe, out bool guar, out int exactDist, out int nancyDist);
-                    if (canBe) inRange.Add((pi, exactDist, nancyDist, guar));
+                        out bool canBe, out bool guar, out _, out int minDist, out int maxDist, out int nancyDist);
+                    if (canBe) inRange.Add((pi, minDist, maxDist, nancyDist, guar));
                 }
 
                 if (inRange.Count == 0)
@@ -708,8 +779,9 @@ namespace MonsterPathPredictor.Core
                     continue;
                 }
 
-                // Nearest in <=5 tiles (tie: ascending Seat Slot) — strictly compare ExactDist (NEVER NancyDist!)
-                var winners = new List<(int Idx, int ExactDist, int NancyDist)>(4);
+                // R2-H4: Nearest in <=5 tiles (tie: ascending Seat Slot) via exact (MinDist..MaxDist, Slot) interval
+                // dominance so e.g. seat-0 actor on Bear's tile (0,0) strictly beats any hidden later seat (>=0, slot>0)!
+                var winners = new List<(int Idx, int MinDist, int MaxDist, int NancyDist)>(4);
                 int guaranteedWinner = -1;
                 bool anyGuaranteedEligible = false;
                 for (int a = 0; a < inRange.Count; a++)
@@ -718,25 +790,21 @@ namespace MonsterPathPredictor.Core
                     if (h.Players[pa.Idx].IsGuaranteedAlive && pa.Guaranteed) anyGuaranteedEligible = true;
                     int slotA = ctx.PlayerMeta[pa.Idx].Slot;
                     bool blocked = false;
-                    bool beatsAll = h.Players[pa.Idx].IsGuaranteedAlive && pa.Guaranteed && pa.ExactDist >= 0;
+                    bool beatsAll = h.Players[pa.Idx].IsGuaranteedAlive && pa.Guaranteed && pa.MaxDist >= 0;
                     for (int b = 0; b < inRange.Count; b++)
                     {
                         if (a == b) continue;
                         var pb = inRange[b];
                         int slotB = ctx.PlayerMeta[pb.Idx].Slot;
-                        bool bGuar = h.Players[pb.Idx].IsGuaranteedAlive && pb.Guaranteed && pb.ExactDist >= 0;
-                        if (pa.ExactDist >= 0 && pb.ExactDist >= 0)
-                        {
-                            bool bCloser = pb.ExactDist < pa.ExactDist || (pb.ExactDist == pa.ExactDist && slotB < slotA);
-                            if (bGuar && bCloser) { blocked = true; break; }
-                            if (bCloser) beatsAll = false;
-                        }
-                        else
-                        {
-                            beatsAll = false;
-                        }
+                        bool bGuar = h.Players[pb.Idx].IsGuaranteedAlive && pb.Guaranteed;
+                        bool bMustBeatA = pb.MaxDist >= 0 && pa.MinDist >= 0 &&
+                            (pb.MaxDist < pa.MinDist || (pb.MaxDist == pa.MinDist && slotB < slotA));
+                        bool bCanBeatA = (pa.MaxDist < 0 || pb.MinDist < 0) ||
+                            (pb.MinDist < pa.MaxDist || (pb.MinDist == pa.MaxDist && slotB < slotA));
+                        if (bGuar && bMustBeatA) { blocked = true; break; }
+                        if (bCanBeatA) beatsAll = false;
                     }
-                    if (!blocked) winners.Add((pa.Idx, pa.ExactDist, pa.NancyDist));
+                    if (!blocked) winners.Add((pa.Idx, pa.MinDist, pa.MaxDist, pa.NancyDist));
                     if (beatsAll && !blocked) guaranteedWinner = pa.Idx;
                 }
 
@@ -783,18 +851,17 @@ namespace MonsterPathPredictor.Core
                         branch.Players[w.Idx].MinHp = Math.Max(1, branch.Players[w.Idx].MinHp);
                         branch.Players[w.Idx].PossibleDead = false;
                     }
-                    // V13-R1-M1 + M5: On the w-wins branch of Collector Bear, any guaranteed-in-range competitor pb != w
-                    // that is strictly closer (or tied with lower seat slot) MUST ALREADY BE DEAD, otherwise Bear would
-                    // have targeted pb instead of w! Compare strictly using ExactDist (NEVER NancyDist!).
-                    if (w.ExactDist >= 0)
+                    // V13-R1-M1 + M5 + R2-H4: On the w-wins branch of Collector Bear, any guaranteed-in-range competitor
+                    // pb != w that MUST beat w across all feasible placements MUST ALREADY BE DEAD!
+                    if (w.MinDist >= 0)
                     {
                         int slotW = ctx.PlayerMeta[w.Idx].Slot;
                         for (int b = 0; b < inRange.Count; b++)
                         {
                             var pb = inRange[b];
-                            if (pb.Idx == w.Idx || !pb.Guaranteed || pb.ExactDist < 0) continue;
+                            if (pb.Idx == w.Idx || !pb.Guaranteed || pb.MaxDist < 0) continue;
                             int slotB = ctx.PlayerMeta[pb.Idx].Slot;
-                            if (pb.ExactDist < w.ExactDist || (pb.ExactDist == w.ExactDist && slotB < slotW))
+                            if (pb.MaxDist < w.MinDist || (pb.MaxDist == w.MinDist && slotB < slotW))
                             {
                                 branch.Players[pb.Idx].MinHp = 0;
                                 branch.Players[pb.Idx].MaxHp = 0;
@@ -887,7 +954,7 @@ namespace MonsterPathPredictor.Core
                                 continue;
                             }
                             EvaluateSkillRangeForPlayer(ctx.Board, monster, bh.Players[pi], ctx.KnownBornTiles,
-                                out bool canBeInRange, out bool guarInRange, out _, out int dist);
+                                out bool canBeInRange, out bool guarInRange, out _, out _, out _, out int dist);
                             if (!canBeInRange)
                             {
                                 nextSubs.Add(sb);
@@ -1065,7 +1132,7 @@ namespace MonsterPathPredictor.Core
                             continue;
                         }
                         EvaluateSkillRangeForPlayer(ctx.Board, monster, bh.Players[pi], ctx.KnownBornTiles,
-                            out bool canBeInRange, out bool guarInRange, out _, out int dist);
+                            out bool canBeInRange, out bool guarInRange, out _, out _, out _, out int dist);
                         if (!canBeInRange)
                         {
                             nextSubs.Add(sb);
@@ -1487,14 +1554,15 @@ namespace MonsterPathPredictor.Core
                 }
                 if (pinataExpansionTruncated)
                 {
-                    // V13-R1-H2 + H7: When unknown-position combinations exceed the variant cap, an unexpanded
-                    // legal teammate placement can divert Piñata away from the actor; preserve a conservative
-                    // no-actor-hit unresolved history so TotalMinDamage & HitProbabilityMin drop to 0!
+                    // V13-R1-H2 + H7 + R2-H1: When unknown-position combinations exceed the variant cap, an unexpanded
+                    // legal teammate placement can divert Piñata either away from OR toward the actor; preserve BOTH
+                    // a conservative miss history (min=0) AND a conservative overflow-hit history (max/lethalRisk)!
                     var truncMiss = h.Clone();
                     truncMiss.HasUncertainty = true;
                     nextFrontier.Add(truncMiss);
                     acc.AnyMiss = true;
                     RecordStochasticWorldProb(acc, 0.0);
+                    EmitConservativePinataOverflowHitForHistory(ctx, h, acc, nextFrontier, omittedOrigins: null, fixedCasterLandId: monster.CurrentLandId);
                 }
 
                 for (int vi = 0; vi < variants.Count; vi++)
@@ -1770,6 +1838,182 @@ namespace MonsterPathPredictor.Core
             }
         }
 
+        private static void EmitConservativePinataOverflowHits(
+            DirectDamageSimulationContext ctx,
+            DirectDamagePerMonsterAccum acc,
+            List<DirectDamageHistory> nextFrontier,
+            HashSet<int> omittedOrigins,
+            int fixedCasterLandId)
+        {
+            if (ctx == null || ctx.Frontier == null) return;
+            for (int hi = 0; hi < ctx.Frontier.Count; hi++)
+            {
+                EmitConservativePinataOverflowHitForHistory(ctx, ctx.Frontier[hi], acc, nextFrontier, omittedOrigins, fixedCasterLandId);
+            }
+        }
+
+        private static bool CanPinataOriginAvoidActor(BoardGraph board, int originLandId, int actorLandId)
+        {
+            if (board == null || originLandId < 0 || !board.Contains(originLandId)) return true;
+            // R2-H1: Respect Piñata's no-U-turn rule (track BackTile): entering a dead-end whose only neighbor is
+            // BackTile terminates the walk immediately without hitting actorLandId (e.g. 24 -> 25 on 24 <-> 25)!
+            var visited = new HashSet<(int Tile, int BackTile, int Step)>();
+            var queue = new Queue<(int Tile, int BackTile, int Step)>();
+            visited.Add((originLandId, -1, 0));
+            queue.Enqueue((originLandId, -1, 0));
+            while (queue.Count > 0)
+            {
+                var (tile, backTile, step) = queue.Dequeue();
+                if (step >= 4) return true;
+                var nbs = board.GetValidNeighbors(tile);
+                if (nbs == null || nbs.Count == 0) return true;
+                int forwardCount = 0;
+                for (int i = 0; i < nbs.Count; i++)
+                {
+                    int nb = nbs[i];
+                    if (nb == backTile) continue;
+                    forwardCount++;
+                    if (nb == actorLandId) continue;
+                    var next = (nb, tile, step + 1);
+                    if (visited.Add(next)) queue.Enqueue(next);
+                }
+                if (forwardCount == 0) return true;
+            }
+            return false;
+        }
+
+        private static void EmitConservativePinataOverflowHitForHistory(
+            DirectDamageSimulationContext ctx,
+            DirectDamageHistory h,
+            DirectDamagePerMonsterAccum acc,
+            List<DirectDamageHistory> nextFrontier,
+            HashSet<int> omittedOrigins,
+            int fixedCasterLandId)
+        {
+            if (ctx?.Board == null || h == null || h.Players == null || h.Players.Length == 0) return;
+            if (!h.Players[0].CanBeAlive || !ctx.PlayerMeta[0].IsSkillTargetable) return;
+
+            bool canReachActor = false;
+            bool canMissActor = false;
+            int minDistFromSource = -1;
+            int maxPassHits = 1;
+            bool actorPlaced = !h.Players[0].HasPositionUnknown && h.Players[0].EffectiveLandId >= 0 && ctx.Board.Contains(h.Players[0].EffectiveLandId);
+            if (!actorPlaced)
+            {
+                canReachActor = true;
+                canMissActor = true;
+                maxPassHits = 2;
+            }
+            else
+            {
+                int aLand = h.Players[0].EffectiveLandId;
+                int shortestReturn = int.MaxValue;
+                var nbs = ctx.Board.GetValidNeighbors(aLand);
+                for (int ni = 0; ni < nbs.Count; ni++)
+                {
+                    int nb = nbs[ni];
+                    int back = nb == aLand ? 0 : LandingThreatSkillSimulator.DirectedDistance(ctx.Board, nb, aLand);
+                    if (back < int.MaxValue && 1 + back < shortestReturn) shortestReturn = 1 + back;
+                }
+                if (fixedCasterLandId >= 0 && ctx.Board.Contains(fixedCasterLandId))
+                {
+                    int d = LandingThreatSkillSimulator.DirectedDistance(ctx.Board, fixedCasterLandId, aLand);
+                    if (d >= 1 && d <= 4)
+                    {
+                        canReachActor = true;
+                        minDistFromSource = d;
+                    }
+                    else if (d == 0 && shortestReturn <= 4)
+                    {
+                        canReachActor = true;
+                        minDistFromSource = shortestReturn;
+                    }
+                    canMissActor = CanPinataOriginAvoidActor(ctx.Board, fixedCasterLandId, aLand);
+                }
+                else
+                {
+                    var revField = ctx.Board.ComputeShortestPathsTo(aLand);
+                    if (omittedOrigins != null && omittedOrigins.Count > 0)
+                    {
+                        foreach (int oid in omittedOrigins)
+                        {
+                            int d = revField.GetDistance(oid);
+                            if (d >= 1 && d <= 4)
+                            {
+                                canReachActor = true;
+                                if (minDistFromSource < 0 || d < minDistFromSource) minDistFromSource = d;
+                            }
+                            else if (d == 0 && shortestReturn <= 4)
+                            {
+                                canReachActor = true;
+                                if (minDistFromSource < 0 || shortestReturn < minDistFromSource) minDistFromSource = shortestReturn;
+                            }
+                            if (!canMissActor && CanPinataOriginAvoidActor(ctx.Board, oid, aLand))
+                                canMissActor = true;
+                        }
+                    }
+                    else
+                    {
+                        canReachActor = true;
+                        canMissActor = true;
+                        minDistFromSource = 1;
+                    }
+                }
+                if (canReachActor && shortestReturn < int.MaxValue && shortestReturn > 0)
+                {
+                    int firstStep = minDistFromSource > 0 ? minDistFromSource : 1;
+                    if (firstStep <= 4)
+                        maxPassHits = 1 + ((4 - firstStep) / shortestReturn);
+                }
+            }
+            if (canMissActor)
+            {
+                // R2-H1: Preserve lower damage/probability bound (0 dmg, 0% hit) when any omitted origin/path can miss!
+                var ovMiss = h.Clone();
+                ovMiss.HasUncertainty = true;
+                acc.AnyMiss = true;
+                acc.AnyUncertain = true;
+                RecordStochasticWorldProb(acc, 0.0);
+                nextFrontier.Add(ovMiss);
+            }
+            if (!canReachActor) return;
+
+            var ovHit = h.Clone();
+            ovHit.HasUncertainty = true;
+            ResolvePartner306ReduceBounds(ctx, ovHit, 0, out int rMin, out int rMax);
+            // R2-H1: Apply single-pass lower bound for minimum damage (an omitted origin on a 3-cycle can hit only once!)
+            // while accumulating up to maxPassHits for the conservative upper bound!
+            int singlePassMin = 0;
+            int afterSinglePassMaxHp = ovHit.Players[0].MaxHp;
+            int totalMax = 0;
+            for (int hk = 0; hk < maxPassHits; hk++)
+            {
+                ApplySingleHitToPlayer(ctx.PlayerMeta[0], ref ovHit.Players[0], MonsterDiceModel.PinataPassDamage, 0, ctx.MapId,
+                    out int hMin, out int hMax, rMin, rMax);
+                if (hk == 0)
+                {
+                    singlePassMin = hMin;
+                    afterSinglePassMaxHp = ovHit.Players[0].MaxHp;
+                }
+                totalMax += hMax;
+            }
+            // Keep MaxHp at the 1-pass upper survival bound while MinHp reflects up to maxPassHits worst-case hits!
+            if (afterSinglePassMaxHp > ovHit.Players[0].MaxHp)
+                ovHit.Players[0].MaxHp = afterSinglePassMaxHp;
+            ovHit.ActorCumMinDmg += singlePassMin;
+            ovHit.ActorCumMaxDmg += totalMax;
+            ovHit.ActorAnyHit = true;
+            acc.HasUnresolvedUpperBound = true;
+            acc.AnyUncertain = true;
+            // R2-H1: Widen maximum stochastic hit probability to 100% when an omitted origin/path can hit!
+            RecordStochasticWorldProb(acc, 1.0);
+            RecordActorHitSample(acc, minDistFromSource, singlePassMin, totalMax, ovHit.ProbabilityWeight,
+                isUncertain: true, teleportsToBorn: false, appliesAttention: false, isUncondGawu: false,
+                isPassThrough: true, fromUncertainHistory: true);
+            if (string.IsNullOrEmpty(acc.ConditionNote)) acc.ConditionNote = "4步路过伤害(预算保守上界)";
+            nextFrontier.Add(ovHit);
+        }
+
         private static int ResolveUniformFeasibleNancyDistanceToVictim(BoardGraph board, int victimLandId)
         {
             if (board == null || victimLandId < 0 || !board.Contains(victimLandId)) return -1;
@@ -1829,6 +2073,8 @@ namespace MonsterPathPredictor.Core
             out bool canBeInRange,
             out bool guaranteedInRange,
             out int exactDist,
+            out int minInRangeDistOut,
+            out int maxInRangeDistOut,
             out int nancyDist)
         {
             int h = monster.HeroId;
@@ -1842,6 +2088,8 @@ namespace MonsterPathPredictor.Core
                 {
                     int d = LandingThreatSkillSimulator.DirectedDistance(board, monster.CurrentLandId, ps.EffectiveLandId);
                     exactDist = d < int.MaxValue ? d : -1;
+                    minInRangeDistOut = exactDist;
+                    maxInRangeDistOut = exactDist;
                     nancyDist = exactDist;
                 }
                 else if (!casterPlaced && victimPlaced)
@@ -1849,11 +2097,15 @@ namespace MonsterPathPredictor.Core
                     // V13-R1-H7: Unplaced global caster (e.g. unplaced Pirate on line 0..2 with actor at 1)
                     // checks all feasible caster origins via reverse-BFS so uniform <=2 / >2 Nancy distance stays exact!
                     exactDist = -1;
+                    minInRangeDistOut = -1;
+                    maxInRangeDistOut = -1;
                     nancyDist = ResolveUniformFeasibleNancyDistanceToVictim(board, ps.EffectiveLandId);
                 }
                 else
                 {
                     exactDist = -1;
+                    minInRangeDistOut = -1;
+                    maxInRangeDistOut = -1;
                     nancyDist = ResolveUniformFeasibleNancyDistance(
                         board, monster.CurrentLandId, knownBornTiles,
                         useBornSet: ps.BornUnknown && !ps.UnknownCurrentTile);
@@ -1863,12 +2115,13 @@ namespace MonsterPathPredictor.Core
                 return;
             }
 
-            // V13-R1-H7: Keep exactDist STRICT (unique distance only, -1 whenever minInRangeDist != maxInRangeDist)
-            // so Bear nearest-target comparison NEVER treats max feasible distance as exact distance, while nancyDist
-            // carries uniform <=2 / >2 range status strictly for Nancy >2 reduction!
+            // V13-R1-H7 + R2-H4: Output exactDist (unique distance only), exact [minInRangeDistOut..maxInRangeDistOut]
+            // bounds for Bear (distance, seat) dominance comparison, AND uniform nancyDist strictly for Nancy >2 reduction!
             if (ps.UnknownCurrentTile || ps.BornUnknown)
             {
                 exactDist = -1;
+                minInRangeDistOut = -1;
+                maxInRangeDistOut = -1;
                 nancyDist = -1;
                 bool useBornSet = ps.BornUnknown && !ps.UnknownCurrentTile && knownBornTiles != null && knownBornTiles.Count > 0;
                 bool anyIn = false, allIn = true, anyTile = false;
@@ -1908,6 +2161,8 @@ namespace MonsterPathPredictor.Core
                 }
                 else if (anyIn && maxInRangeDist >= 0)
                 {
+                    minInRangeDistOut = minInRangeDist;
+                    maxInRangeDistOut = maxInRangeDist;
                     if (minInRangeDist == maxInRangeDist) exactDist = minInRangeDist;
                     if (maxInRangeDist <= MonsterDiceModel.NancyFirewallDamageReductionMinExclusiveRange)
                         nancyDist = maxInRangeDist;
@@ -1921,6 +2176,8 @@ namespace MonsterPathPredictor.Core
 
             int exact = LandingThreatSkillSimulator.DirectedDistance(board, monster.CurrentLandId, ps.EffectiveLandId);
             exactDist = exact < int.MaxValue ? exact : -1;
+            minInRangeDistOut = exactDist;
+            maxInRangeDistOut = exactDist;
             nancyDist = exactDist;
             bool ok = MatchesHeroRange(h, exact);
             canBeInRange = ok;
@@ -2007,10 +2264,11 @@ namespace MonsterPathPredictor.Core
         {
             if (!ctx.ByMonsterIdx.TryGetValue(monsterIdx, out var acc))
             {
+                bool gawuLowConfirmed = !m.Has1071HighDiffPassive && (m.HasCompleteBuffInventory || ctx.Difficulty == 0 || ctx.Difficulty == 1);
                 int skillId = m.HeroId == MonsterDiceModel.HeroIdGawuKid_1071
-                    ? (m.Has1071HighDiffPassive || ctx.Difficulty >= MonsterDiceModel.GawuHighDiffMinDifficulty
-                        ? MonsterDiceModel.SkillIdGawuHighDiff_107113
-                        : MonsterDiceModel.SkillIdGawuLowDiff_107111)
+                    ? (gawuLowConfirmed
+                        ? MonsterDiceModel.SkillIdGawuLowDiff_107111
+                        : MonsterDiceModel.SkillIdGawuHighDiff_107113)
                     : (m.HeroId == MonsterDiceModel.HeroIdPinata_1040
                         ? MonsterDiceModel.SkillIdPinataPass_104011
                         : MonsterDiceModel.GetModeledActiveSkillId(m.HeroId));

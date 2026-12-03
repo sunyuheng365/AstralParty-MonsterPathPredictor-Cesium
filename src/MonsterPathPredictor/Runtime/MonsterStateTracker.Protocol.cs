@@ -1565,7 +1565,7 @@ namespace MonsterPathPredictor.Runtime
                                (ctx.MatchRoomId == matchRoomId && ctx.MatchStartTime == matchStartTime));
             long liveActorId = ctx != null && ctx.ActiveActorId > 0 ? ctx.ActiveActorId : pubTurn.RawActorId;
             int curRound = ctx != null && ctx.CurrentRound >= 0 ? ctx.CurrentRound : pubTurn.AcceptedRound;
-            ObserveV13AttrEffects(attr, causeId, curRound, eventLayoutGen, matchRoomId, matchStartTime, matchGen, requireCollectionEpoch);
+            ObserveV13AttrEffects(attr, causeId, curRound, eventLayoutGen, matchRoomId, matchStartTime, matchGen, requireCollectionEpoch, overrideEventSeq, overrideOrderSeq);
 
             for (int i = 0; i < attr.EffectDatas.Count; i++)
             {
@@ -1869,6 +1869,18 @@ namespace MonsterPathPredictor.Runtime
                     // Preserve signed modifiers without per-component clamping (D1-M3).
                     rec.CurrAddMove = eff.AddMove.CurrAddMove;
                     rec.CurrDecMove = eff.AddMove.CurrDecMove;
+                    anyPrimary = true;
+                }
+            }
+            if (eff.Atk != null)
+            {
+                long atkTargetId = eff.Atk.PlayerId > 0 ? eff.Atk.PlayerId : outerId;
+                if (atkTargetId > 0)
+                {
+                    rec.HasAtk = true;
+                    rec.AtkUnitId = atkTargetId;
+                    rec.CurrAtk = eff.Atk.CurrAtk;
+                    if (rec.UnitId <= 0) rec.UnitId = atkTargetId;
                     anyPrimary = true;
                 }
             }

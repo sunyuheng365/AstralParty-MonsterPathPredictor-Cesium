@@ -718,9 +718,6 @@ namespace MonsterPathPredictor.ReplayCertifier
             bool actorIsThief = curTurnActor != 0 && attrOwner == curTurnActor &&
                 monsters.TryGetValue(curTurnActor, out var curM) && MonsterClassifier.TryClassifyThief(curM.MonsterType) == true;
 
-            HashSet<long> atkUpdatedMonsters = null;
-            Dictionary<long, int> preBatch10150101ByMonster = null;
-
             foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
             {
                 if (eff == null) continue;
@@ -762,8 +759,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                             }
                             atkTarget.LiveAttack = nextAtk;
                             atkTarget.HasLiveAttack = true;
-                            atkUpdatedMonsters ??= new HashSet<long>();
-                            atkUpdatedMonsters.Add(atkPid);
                         }
                     }
                 }
@@ -878,17 +873,34 @@ namespace MonsterPathPredictor.ReplayCertifier
                     {
                         int op = Convert.ToInt32(eff.Buff.Op);
                         var entries = ExtractBuffEntriesFromEffect(eff.Buff, op);
-                        // Record pre-batch 10150101 count on monsters so Card 21009 Purify (which dispels 10150101
-                        // without an accompanying eff.Atk) still decrements 1016 LiveAttack accurately.
-                        if (buffTarget.IsMonster && buffTarget.HasLiveAttack)
-                        {
-                            preBatch10150101ByMonster ??= new Dictionary<long, int>();
-                            if (!preBatch10150101ByMonster.ContainsKey(buffTarget.Id))
-                                preBatch10150101ByMonster[buffTarget.Id] = buffTarget.BuffMap.CountBuffInstances(MonsterDiceModel.BuffIdFirecrackerAtkPlusOne_10150101);
-                        }
+                        // R2-M2: Apply 10150101 stack-loss ATK decrement SEQUENTIALLY per effect so same-packet
+                        // eff.Atk followed by eff.Buff(delete 10150101) AND separate buff-only purges both drop ATK,
+                        // while any subsequent authoritative eff.Atk cleanly overwrites it!
+                        int pre1015 = (buffTarget.IsMonster && buffTarget.HasLiveAttack)
+                            ? buffTarget.BuffMap.CountBuffInstances(MonsterDiceModel.BuffIdFirecrackerAtkPlusOne_10150101)
+                            : 0;
                         // Handles op 0 (full replace), op 1 (insert), op 2 (delete by UniqueId), op 3 (change).
                         buffTarget.BuffMap.ApplyOperation(op, entries, causeSkillId);
                         buffTarget.SyncBuffSummary();
+                        if (buffTarget.IsMonster && buffTarget.HasLiveAttack && pre1015 > 0)
+                        {
+                            int post1015 = buffTarget.BuffMap.CountBuffInstances(MonsterDiceModel.BuffIdFirecrackerAtkPlusOne_10150101);
+                            int lost = pre1015 - post1015;
+                            if (lost > 0)
+                            {
+                                int nextAtk = Math.Max(0, buffTarget.LiveAttack - lost);
+                                if (intermediatePriorAtksByMonster != null && nextAtk != buffTarget.LiveAttack)
+                                {
+                                    if (!intermediatePriorAtksByMonster.TryGetValue(buffTarget.Id, out var prevList))
+                                    {
+                                        prevList = new List<int>(2);
+                                        intermediatePriorAtksByMonster[buffTarget.Id] = prevList;
+                                    }
+                                    prevList.Add(buffTarget.LiveAttack);
+                                }
+                                buffTarget.LiveAttack = nextAtk;
+                            }
+                        }
                     }
                 }
 
@@ -998,20 +1010,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 target.PendingSkillMovePushFromId = pushFrom;
                             }
                         }
-                    }
-                }
-            }
-            if (preBatch10150101ByMonster != null)
-            {
-                foreach (var kv in preBatch10150101ByMonster)
-                {
-                    if (atkUpdatedMonsters != null && atkUpdatedMonsters.Contains(kv.Key)) continue;
-                    if (!monsters.TryGetValue(kv.Key, out var mon) || !mon.HasLiveAttack) continue;
-                    int afterCount = mon.BuffMap.CountBuffInstances(MonsterDiceModel.BuffIdFirecrackerAtkPlusOne_10150101);
-                    int lost = kv.Value - afterCount;
-                    if (lost > 0)
-                    {
-                        mon.LiveAttack = Math.Max(0, mon.LiveAttack - lost);
                     }
                 }
             }

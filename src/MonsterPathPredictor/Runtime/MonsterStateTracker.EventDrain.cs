@@ -1795,6 +1795,18 @@ namespace MonsterPathPredictor.Runtime
                         RecordV12LonelyAddMove(uid, la.CurrAddMove, la.AddMoveCauseId, la.Seq > 0 ? la.Seq : orderSeq);
                     }
                 }
+                if (la.HasAtk)
+                {
+                    long atkUid = la.AtkUnitId > 0 ? la.AtkUnitId : uid;
+                    if (atkUid > 0)
+                    {
+                        lock (_eventOrderLock)
+                        {
+                            if (!_protocolLiveAtkByMonster.TryGetValue(atkUid, out var prevAtk) || orderSeq >= prevAtk.Seq)
+                                _protocolLiveAtkByMonster[atkUid] = (la.CurrAtk, orderSeq);
+                        }
+                    }
+                }
                 if (la.HasBuff)
                 {
                     // V13-R1-M10: Expire any pending single-frame Alana shield-cleanup preservation latch if a
@@ -1820,7 +1832,20 @@ namespace MonsterPathPredictor.Runtime
                         map = new LiveBuffMap();
                         _unitBuffLedgers[uid] = map;
                     }
+                    // R2-M2: Track Firecracker 10150101 stack loss sequentially in effect application order (orderSeq)
+                    // across ordinary 1040s, same-packet Atk+Buff, AND deferred 1096 flushes!
+                    int pre1015 = map.CountBuffInstances(MonsterDiceModel.BuffIdFirecrackerAtkPlusOne_10150101);
                     map.ApplyOperation(la.BuffOp, la.BuffEntries, la.BuffCauseId);
+                    int post1015 = map.CountBuffInstances(MonsterDiceModel.BuffIdFirecrackerAtkPlusOne_10150101);
+                    if (post1015 < pre1015)
+                    {
+                        int lost1015 = pre1015 - post1015;
+                        lock (_eventOrderLock)
+                        {
+                            if (_protocolLiveAtkByMonster.TryGetValue(uid, out var curAtk) && orderSeq >= curAtk.Seq)
+                                _protocolLiveAtkByMonster[uid] = (Math.Max(0, curAtk.Value - lost1015), orderSeq);
+                        }
+                    }
                     if (la.Seq > prevBuffAttrSeq)
                     {
                         prevBuffAttrSeq = la.Seq;

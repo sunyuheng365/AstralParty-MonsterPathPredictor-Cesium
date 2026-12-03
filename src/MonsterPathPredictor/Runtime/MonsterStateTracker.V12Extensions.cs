@@ -263,8 +263,8 @@ namespace MonsterPathPredictor.Runtime
         private readonly StreamOverflowStore _parkedTurnOverflows = new StreamOverflowStore();
         private readonly Dictionary<long, (long EventSeq, int CastRound, int SkillId)> _unkeyedCastInfoByMonster =
             new Dictionary<long, (long EventSeq, int CastRound, int SkillId)>(8);
-        private readonly Dictionary<long, (int CastRound, int SkillId, int IncarnationToken)> _lastKeyedCastByMonster =
-            new Dictionary<long, (int CastRound, int SkillId, int IncarnationToken)>(8);
+        private readonly Dictionary<long, (int CastRound, int SkillId, int IncarnationToken, bool IsExplicitPayload)> _lastKeyedCastByMonster =
+            new Dictionary<long, (int CastRound, int SkillId, int IncarnationToken, bool IsExplicitPayload)>(8);
         private long _lastAppliedRoundEventSeq;
         private int _cooldownIncarnationCounter = 1;
         private int _currentDifficulty = -1;
@@ -1662,18 +1662,46 @@ namespace MonsterPathPredictor.Runtime
                 }
                 _unkeyedCastInfoByMonster.Remove(sk.CasterPlayerId);
                 int incToken = _skillCooldownTracker.GetIncarnationToken(sk.CasterPlayerId);
-                _lastKeyedCastByMonster[sk.CasterPlayerId] = (round, sk.SkillId, incToken);
+                _lastKeyedCastByMonster[sk.CasterPlayerId] = (round, sk.SkillId, incToken, true);
                 return true;
             }
 
-            // R2-M1 + R3-M3 + R4-M4: Unkeyed SDK GameEvents.SkillUsed(long, int) cannot distinguish default CD
-            // from modified CD or sentinel (>= 90). Suppress it ONLY when a keyed wire 5056 cast was already
-            // accepted for the SAME round, skill, AND incarnation token!
+            // R2-M1 + R3-M3 + R4-M4 + R2-H8:
+            // Tier 1 (explicit wire 5056) beats BOTH Tier 2 (1040 fallback) and Tier 3 (unkeyed SDK SkillUsed).
+            // Tier 2 (1040 fallback) beats Tier 3 (unkeyed SDK SkillUsed) so SDK never downgrades CD=3 to unknown!
             int curIncToken = _skillCooldownTracker.GetIncarnationToken(sk.CasterPlayerId);
-            if (_lastKeyedCastByMonster.TryGetValue(sk.CasterPlayerId, out var keyed) &&
+            bool hasSameTurnProtocolCast =
+                _lastKeyedCastByMonster.TryGetValue(sk.CasterPlayerId, out var keyed) &&
                 keyed.CastRound == round &&
                 keyed.SkillId == sk.SkillId &&
-                keyed.IncarnationToken == curIncToken)
+                keyed.IncarnationToken == curIncToken;
+            if (hasSameTurnProtocolCast && keyed.IsExplicitPayload)
+            {
+                return false;
+            }
+            if (sk.FromRawProtocol && !sk.HasExplicitCdPayload && !sk.IsSentinelCd && sk.AppliedCd > 0)
+            {
+                // R2-H8: 1040 receipt fallback supplies default CD when no explicit 5056 cast was recorded,
+                // and blocks lower-tier unkeyed SDK SkillUsed from overwriting CD with unknown!
+                if (!_skillCooldownTracker.TryRecordCast(
+                    sk.CasterPlayerId,
+                    heroId,
+                    sk.SkillId,
+                    sk.AppliedCd,
+                    round,
+                    sk.EventSeq,
+                    isSentinel: false))
+                {
+                    return false;
+                }
+                _unkeyedCastInfoByMonster.Remove(sk.CasterPlayerId);
+                // R2-H8: Read incarnation token AFTER TryRecordCast so an unseeded Pirate's newly created
+                // entry (token 0 -> 1) matches subsequent unkeyed SDK SkillUsed events!
+                int recordedIncToken = _skillCooldownTracker.GetIncarnationToken(sk.CasterPlayerId);
+                _lastKeyedCastByMonster[sk.CasterPlayerId] = (round, sk.SkillId, recordedIncToken, false);
+                return true;
+            }
+            if (hasSameTurnProtocolCast)
             {
                 return false;
             }

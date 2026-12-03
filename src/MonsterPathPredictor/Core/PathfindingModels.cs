@@ -269,6 +269,66 @@ namespace MonsterPathPredictor.Core
         public bool IsPresenceQuarantined { get; set; }
 
         public string SeatTag => "P" + (Slot + 1);
+
+        /// <summary>
+        /// R2-H7: Shallow memberwise copy preserving EVERY prediction input field on <see cref="TrackedPlayer"/>
+        /// so position overrides and partial merges can never drop v1.3+ buff/card/mark fields.
+        /// </summary>
+        internal TrackedPlayer Clone() => (TrackedPlayer)MemberwiseClone();
+
+        /// <summary>
+        /// R2-H7: Copies all non-position/identity prediction inputs from <paramref name="src"/> onto this instance
+        /// in-place so partial roster refreshes preserve object identity while updating every v1.3+ field.
+        /// </summary>
+        internal void CopyPredictionInputsFrom(TrackedPlayer src)
+        {
+            if (src == null) return;
+            if (src.HeroId > 0) HeroId = src.HeroId;
+            if (src.HasHp)
+            {
+                Hp = src.Hp;
+                // R2-H7: Always propagate incoming MaxHp (including 0 = unknown MaxHp on hero swap or partial read)
+                // so a stale MaxHp from an earlier hero/frame can NEVER hide Whetstone/KO uncertainty!
+                MaxHp = src.MaxHp;
+                HasHp = true;
+            }
+            else
+            {
+                Hp = 0;
+                MaxHp = 0;
+                HasHp = false;
+            }
+            HandCardCount = src.HandCardCount;
+            HasHandCardCount = src.HasHandCardCount;
+            IgnoresRoadblocks = src.IgnoresRoadblocks;
+            HasCompleteBuffInventory = src.HasCompleteBuffInventory;
+            HasSkillDamageInvuln = src.HasSkillDamageInvuln;
+            HasSkillDamageMinusOne = src.HasSkillDamageMinusOne;
+            HasSkillDamageMinusOneConditional = src.HasSkillDamageMinusOneConditional;
+            HasSkillDamageVuln = src.HasSkillDamageVuln;
+            SkillDamageVulnStacks = src.SkillDamageVulnStacks;
+            SkillDamageExtraFlatReduction = src.SkillDamageExtraFlatReduction;
+            HasPartner306ReduceBuff = src.HasPartner306ReduceBuff;
+            HasTrueCulpritMark = src.HasTrueCulpritMark;
+            HasMapDamageMinusTwo = src.HasMapDamageMinusTwo;
+            HasWhetstoneBuff = src.HasWhetstoneBuff;
+            HasWhetstoneActiveBuff = src.HasWhetstoneActiveBuff;
+            HasNancyFirewallBuff = src.HasNancyFirewallBuff;
+            HasNancyPvePassiveBuff = src.HasNancyPvePassiveBuff;
+            HasGawuAttentionMark = src.HasGawuAttentionMark;
+            HasRemoldMark = src.HasRemoldMark;
+            HasModityNum = src.HasModityNum;
+            IsAlive = src.IsAlive;
+            IsConfirmedAbsent = src.IsConfirmedAbsent;
+            IsPresenceQuarantined = src.IsPresenceQuarantined;
+            IsTargetable = src.IsTargetable;
+            IsSkillTargetable = src.IsSkillTargetable;
+            CanBeAttacked = src.CanBeAttacked;
+            Gold = src.Gold;
+            CrimeNum = src.CrimeNum;
+            HasProblemStudentMark = src.HasProblemStudentMark;
+            HasMandarinDuckMark = src.HasMandarinDuckMark;
+        }
     }
 
     public sealed class PlanOptions

@@ -510,17 +510,47 @@ namespace MonsterPathPredictor.Core
             if (player == null)
             {
                 minDmg = 0;
-                maxDmg = CraneTeleportDamageVulnMax;
+                maxDmg = CraneTeleportDamage + 2 + 2; // unobserved 2000801 (+2) + True Culprit (+2)
                 return;
             }
-            int minusMin = player.HasSkillDamageMinusOne ? 1 : 0;
-            int minusMax = (!player.HasCompleteBuffInventory || player.HasSkillDamageMinusOne || player.HasSkillDamageMinusOneConditional) ? 1 : 0;
-            GetFeasibleCraneDamageBoundsCore(
-                player.HasCompleteBuffInventory,
-                player.HasSkillDamageInvuln,
-                minusMin,
-                minusMax,
-                player.HasSkillDamageVuln,
+            // R2-M6: Delegate directly to the shared full modifier rules so multi-stack Berserk (2000801),
+            // True Culprit (+2), map -2 shield, Whetstone, Nancy, Partner 306, and extra flat reductions
+            // match actual direct-damage simulation 100%!
+            bool hasUncondMinus = player.HasSkillDamageMinusOne &&
+                                  !player.HasWhetstoneBuff &&
+                                  !player.HasWhetstoneActiveBuff &&
+                                  !player.HasNancyFirewallBuff;
+            int baseExtraFlat = player.SkillDamageExtraFlatReduction > 0 ? player.SkillDamageExtraFlatReduction : 0;
+            int extraFlatMin = baseExtraFlat;
+            int extraFlatMax = baseExtraFlat;
+            if (player.HasPartner306ReduceBuff) extraFlatMax += 1;
+            if (player.HasSkillDamageMinusOneConditional && !player.HasWhetstoneBuff && !player.HasNancyFirewallBuff)
+                extraFlatMax += 1;
+            int vulnStacks = player.SkillDamageVulnStacks > 0
+                ? player.SkillDamageVulnStacks
+                : (player.HasSkillDamageVuln ? 1 : 0);
+            int preHp = player.HasHp ? player.Hp : 0;
+            GetFeasibleSkillDamageBounds(
+                CraneTeleportDamage,
+                hasCompleteBuffInventory: player.HasCompleteBuffInventory,
+                hasActiveShield1071101: player.HasSkillDamageInvuln,
+                hasMapMinusTwo8000001: player.HasMapDamageMinusTwo,
+                hasUnconditionalMinusOne: hasUncondMinus,
+                hasWhetstone50082: player.HasWhetstoneBuff,
+                hasWhetstoneActive5008202: player.HasWhetstoneActiveBuff,
+                preHpMin: preHp,
+                preHpMax: preHp,
+                maxHp: player.MaxHp,
+                hasNancyFirewall1201202: player.HasNancyFirewallBuff,
+                hasNancyPassive1201301: player.HasNancyPvePassiveBuff,
+                distanceSteps: -1,
+                hasVulnPlusOne2000801: player.HasSkillDamageVuln,
+                hasTrueCulpritPlusTwo10671302: player.HasTrueCulpritMark,
+                allowUnobservedTrueCulprit: !player.HasCompleteBuffInventory,
+                allowUnobservedMapMinusTwo: !player.HasCompleteBuffInventory,
+                extraFlatReductionMin: extraFlatMin,
+                extraFlatReductionMax: extraFlatMax,
+                vulnPlusOneStacks: vulnStacks,
                 out minDmg,
                 out maxDmg);
         }

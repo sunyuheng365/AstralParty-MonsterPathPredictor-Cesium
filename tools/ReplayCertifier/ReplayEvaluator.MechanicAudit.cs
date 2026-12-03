@@ -1073,6 +1073,19 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 int skillId = (int)rawSkillId;
 
+                // R2-H9: Check contradictory modeled 5056 skill casts (including shared 103701 and Gawu 107111/107113
+                // which may not resolve against an unrelated active caster!) BEFORE early-return filters!
+                if (_ddTurn != null && !_ddTurn.Finalized && _ddTurn.ActorId == casterId &&
+                    _ddTurn.SkillId > 0 && skillId != _ddTurn.SkillId &&
+                    (MonsterDiceModel.IsModeledActiveSkillId(skillId) ||
+                     skillId == MonsterDiceModel.SkillIdGawuLowDiff_107111 ||
+                     skillId == MonsterDiceModel.SkillIdGawuHighDiff_107113 ||
+                     skillId == MonsterDiceModel.SkillIdPinataPass_104011))
+                {
+                    OnDirectDamageUseEffectCardS2C(casterId, skillId, 0, monsters);
+                    return;
+                }
+
                 if (!MonsterDiceModel.IsModeledActiveSkillId(skillId)) return;
                 int casterHeroHint = (monsters != null && monsters.TryGetValue(casterId, out var casterUnit)) ? casterUnit.HeroId : 0;
                 int skillHeroId = MonsterDiceModel.ResolveHeroIdForActiveSkill(skillId, casterHeroHint);
@@ -1094,6 +1107,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                         string key = _turnPendingNoCastHeroId == MonsterDiceModel.HeroIdSwallow_1043 ? "swallow1043" : "crane1045";
                         _summary.MechanicAudit.Mechanics[key].RecordMismatch(
                             $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={_turnPendingNoCastHeroId} observed post-roll 5056 cast ({skillId}) after no-cast roll");
+                    }
+                    // R2-H9: If a direct-damage turn is open for this caster, a contradictory Swallow/Crane 5056
+                    // MUST still be reported to the direct-damage auditor as a mismatch!
+                    if (_ddTurn != null && !_ddTurn.Finalized && _ddTurn.ActorId == casterId)
+                    {
+                        OnDirectDamageUseEffectCardS2C(casterId, skillId, skillHeroId, monsters);
                     }
                 }
                 else
@@ -1185,10 +1204,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                 out bool hasRawMaxHp,
                 out bool victimDied,
                 out CraneDamageAuditOutcome earlyOutcome,
-                out string detail)
+                out string detail,
+                int shadowPreHp = -1,
+                int shadowMaxHp = -1)
             {
-                preHp = victim != null ? victim.Hp : 0;
-                auditMaxHp = victim != null ? victim.MaxHp : 0;
+                int baseVictimHp = shadowPreHp >= 0 ? shadowPreHp : (victim != null ? victim.Hp : 0);
+                int baseVictimMaxHp = shadowMaxHp > 0 ? shadowMaxHp : (victim != null ? victim.MaxHp : 0);
+                preHp = baseVictimHp;
+                auditMaxHp = baseVictimMaxHp;
                 nextHp = preHp;
                 changeHp = 0;
                 realChangeHp = 0;
@@ -1224,20 +1247,20 @@ namespace MonsterPathPredictor.ReplayCertifier
                     earlyOutcome = CraneDamageAuditOutcome.Unresolved;
                     return false;
                 }
-                if (oriHp > 0 && victim.Hp > 0 && oriHp != victim.Hp)
+                if (oriHp > 0 && baseVictimHp > 0 && oriHp != baseVictimHp)
                 {
-                    detail = $"preHp contradiction victim={victim.Hp} ori={oriHp}";
+                    detail = $"preHp contradiction victim={baseVictimHp} ori={oriHp}";
                     earlyOutcome = CraneDamageAuditOutcome.Mismatch;
                     return false;
                 }
 
-                preHp = oriHp > 0 ? oriHp : victim.Hp;
+                preHp = oriHp > 0 ? oriHp : baseVictimHp;
                 auditMaxHp = maxHp > 0
                     ? maxHp
-                    : (victim.MaxHp > 0 ? victim.MaxHp : Math.Max(preHp, Math.Max(realHp, currHp)));
+                    : (baseVictimMaxHp > 0 ? baseVictimMaxHp : Math.Max(preHp, Math.Max(realHp, currHp)));
                 nextHp = hasRealFields
-                    ? LiveHpFormula.Apply(victim.Hp, auditMaxHp, realHp, realChangeHp, auditMaxHp)
-                    : (maxHp > 0 || oriHp > 0 || changeHp != 0 || currHp > 0 ? Math.Max(0, currHp) : victim.Hp);
+                    ? LiveHpFormula.Apply(baseVictimHp, auditMaxHp, realHp, realChangeHp, auditMaxHp)
+                    : (maxHp > 0 || oriHp > 0 || changeHp != 0 || currHp > 0 ? Math.Max(0, currHp) : baseVictimHp);
                 if (hasRealFields && realHp > 0 && currHp > 0 && realHp != currHp)
                 {
                     detail = $"postHp contradiction realHp={realHp} currHp={currHp}";
@@ -2661,12 +2684,25 @@ namespace MonsterPathPredictor.ReplayCertifier
                 for (int i = pStartIdx; i < nodeIds.Length; i++)
                 {
                     int tile = nodeIds[i];
-                    if (tile != prevStepTile) { stepsToTile++; prevStepTile = tile; }
+                    // R2-M4: Require an actual arrival step onto a roadblock (never score repeated starting node [1,1,1] as an arrival!).
+                    if (tile == prevStepTile) continue;
+                    stepsToTile++;
+                    prevStepTile = tile;
                     if (!_roadblockNodes.TryGetValue(tile, out var forcedFlags)) continue;
-                    bool isLastInPacket = (i == nodeIds.Length - 1);
+                    // R2-M4: Require an actual observed departure edge to a DIFFERENT tile (not repeated terminal
+                    // duplicate nodes like [0, 1, 1]) before classifying as a roadblock bypass!
+                    bool departedRoadblock = false;
+                    for (int k = i + 1; k < nodeIds.Length; k++)
+                    {
+                        if (nodeIds[k] != tile)
+                        {
+                            departedRoadblock = true;
+                            break;
+                        }
+                    }
                     if (!floating)
                     {
-                        if (!isLastInPacket)
+                        if (departedRoadblock)
                         {
                             counter.RecordMismatch($"{_replayId} R{_curRound} non-floating h={p.HeroId} passed roadblock tile={tile}!");
                         }
@@ -2693,7 +2729,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             _pendingRoadblockStopTileByPlayer[actorId] = (tile, p.Incarnation, forcedFlags, hasKnownBudget, remainingAfter);
                         }
                     }
-                    else if (!isLastInPacket)
+                    else if (departedRoadblock)
                     {
                         counter.RecordMatch("roadblockFloatingBypass");
                     }

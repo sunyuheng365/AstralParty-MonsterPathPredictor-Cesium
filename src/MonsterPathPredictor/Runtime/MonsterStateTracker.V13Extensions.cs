@@ -16,9 +16,7 @@ namespace MonsterPathPredictor.Runtime
             public int InitialMovePoint;
             public int LayoutGeneration;
             public int LastNodeId;
-            public int LastPacketFirstNode;
-            public int LastPacketLastNode;
-            public int LastPacketCount;
+            public int[] LastPacketNodeIds;
             public long RollEventSeq;
             public bool ConsumedAnyEdge;
             public bool Valid;
@@ -41,9 +39,12 @@ namespace MonsterPathPredictor.Runtime
             public void RecordDisablingHit(long seq, int postHp)
             {
                 if (postHp <= 0) return;
+                // R2-H5: When multiple qualifying >20 hits share one 1040 packet (same seq, e.g. 100->75->50),
+                // keep the MAXIMUM qualifying post-hit HP for that seq so restoring 75 HP retains the disabling hit!
                 if (DisablingHits.Count > 0 && DisablingHits[DisablingHits.Count - 1].Seq == seq)
                 {
-                    DisablingHits[DisablingHits.Count - 1] = (seq, postHp);
+                    int bestPostHp = Math.Max(DisablingHits[DisablingHits.Count - 1].PostHp, postHp);
+                    DisablingHits[DisablingHits.Count - 1] = (seq, bestPostHp);
                     return;
                 }
                 DisablingHits.Add((seq, postHp));
@@ -738,9 +739,7 @@ namespace MonsterPathPredictor.Runtime
                 InitialMovePoint = movePoint,
                 LayoutGeneration = layoutGen,
                 LastNodeId = standLand,
-                LastPacketFirstNode = -1,
-                LastPacketLastNode = -1,
-                LastPacketCount = 0,
+                LastPacketNodeIds = null,
                 RollEventSeq = eventSeq,
                 ConsumedAnyEdge = false,
                 Valid = true
@@ -769,12 +768,14 @@ namespace MonsterPathPredictor.Runtime
             }
             if (mv.NodeIds == null || mv.NodeIds.Count == 0) return;
 
-            int firstNode = mv.NodeIds[0];
-            int lastNode = mv.NodeIds[mv.NodeIds.Count - 1];
-            // Ignore exact duplicate packet retransmission without double-subtracting steps.
-            if (st.LastPacketCount == mv.NodeIds.Count &&
-                st.LastPacketFirstNode == firstNode &&
-                st.LastPacketLastNode == lastNode &&
+            int[] curPacketNodes = new int[mv.NodeIds.Count];
+            for (int i = 0; i < mv.NodeIds.Count; i++) curPacketNodes[i] = mv.NodeIds[i];
+            int firstNode = curPacketNodes[0];
+            int lastNode = curPacketNodes[curPacketNodes.Length - 1];
+            // R2-M3: Compare the FULL ordered NodeIds sequence (not just count + endpoints!) so distinct equal-length
+            // loops such as [0,1,2,0] and [0,3,4,0] each consume their own edges while exact retransmissions deduplicate!
+            if (st.LastPacketNodeIds != null &&
+                AreIntArraysEqual(st.LastPacketNodeIds, curPacketNodes) &&
                 st.LastNodeId == lastNode)
             {
                 return;
@@ -784,7 +785,7 @@ namespace MonsterPathPredictor.Runtime
             int prev = st.LastNodeId;
             if (prev < 0)
             {
-                if (mv.NodeIds.Count <= 1)
+                if (curPacketNodes.Length <= 1)
                 {
                     // Ambiguous single-node packet without known starting node: keep invalidated marker so duplicate 5022 cannot reinstate!
                     st.RemainingSteps = 0;
@@ -794,9 +795,9 @@ namespace MonsterPathPredictor.Runtime
                     return;
                 }
                 prev = firstNode;
-                for (int i = 1; i < mv.NodeIds.Count; i++)
+                for (int i = 1; i < curPacketNodes.Length; i++)
                 {
-                    int nid = mv.NodeIds[i];
+                    int nid = curPacketNodes[i];
                     if (nid != prev)
                     {
                         consumed++;
@@ -806,18 +807,16 @@ namespace MonsterPathPredictor.Runtime
             }
             else
             {
-                for (int i = 0; i < mv.NodeIds.Count; i++)
+                for (int i = 0; i < curPacketNodes.Length; i++)
                 {
-                    int nid = mv.NodeIds[i];
+                    int nid = curPacketNodes[i];
                     if (nid == prev) continue;
                     consumed++;
                     prev = nid;
                 }
             }
 
-            st.LastPacketFirstNode = firstNode;
-            st.LastPacketLastNode = lastNode;
-            st.LastPacketCount = mv.NodeIds.Count;
+            st.LastPacketNodeIds = curPacketNodes;
             if (consumed > 0)
             {
                 st.RemainingSteps = Math.Max(0, st.RemainingSteps - consumed);
@@ -894,7 +893,9 @@ namespace MonsterPathPredictor.Runtime
             long matchRoomId,
             long matchStartTime,
             int matchGen,
-            int requireCollectionEpoch = -1)
+            int requireCollectionEpoch = -1,
+            long overrideEventSeq = 0,
+            long overrideOrderSeq = 0)
         {
             if (attr == null || attr.EffectDatas == null) return;
             long ownerId = attr.PlayerId;
@@ -915,7 +916,11 @@ namespace MonsterPathPredictor.Runtime
                 }
                 if (effRound <= 0) effRound = Math.Max(1, _roundTracker.EffectiveRoundNumber);
 
-                long attrSeq = ++_nextEventSeq;
+                // R2-M2: Deferred 1096 effects execute at flush order (overrideOrderSeq), NOT bundle receipt
+                // (overrideEventSeq), so flushed ModifyNum/Card/Atk/LandType properly supersede earlier ordinary 1040s!
+                long attrSeq = overrideOrderSeq > 0
+                    ? overrideOrderSeq
+                    : (overrideEventSeq > 0 ? overrideEventSeq : ++_nextEventSeq);
                 for (int i = 0; i < attr.EffectDatas.Count; i++)
                 {
                     var eff = attr.EffectDatas[i];
@@ -1033,7 +1038,9 @@ namespace MonsterPathPredictor.Runtime
                                 CapturedRound = effRound,
                                 CasterPlayerId = ownerId,
                                 SkillId = causeId,
-                                HasExplicitCdPayload = true,
+                                // R2-H8: Fallback 1040 receipt MUST NOT claim HasExplicitCdPayload so an explicit
+                                // wire 5056 SkillCds value (e.g. CD=1) always retains precedence over guessed default CD=3!
+                                HasExplicitCdPayload = false,
                                 AppliedCd = defCd,
                                 IsSentinelCd = false,
                                 FromRawProtocol = true,
@@ -1168,6 +1175,7 @@ namespace MonsterPathPredictor.Runtime
 
         private void OverlayProtocolLandTypesIntoTileStops(Dictionary<int, TileStopFlags> nextStops, BoardGraph board, int curLayoutGen)
         {
+            const TileStopFlags LandTypeDerivedMask = TileStopFlags.OptionalFillingStation | TileStopFlags.BornTile;
             lock (_eventOrderLock)
             {
                 if (_protocolLandTypeLayoutGen != curLayoutGen || _protocolLandTypeByLand.Count == 0) return;
@@ -1175,16 +1183,16 @@ namespace MonsterPathPredictor.Runtime
                 {
                     if (board != null && !board.Contains(kv.Key)) continue;
                     nextStops.TryGetValue(kv.Key, out var existing);
+                    // R2-M10: Replace ALL mutually exclusive land-type-derived flags (FillingStation + BornTile)
+                    // while preserving independent forced-stop land buffs (Roadblock / Gourd / Immortal Brew)!
+                    var updated = existing & ~LandTypeDerivedMask;
                     if (kv.Value.Type == LandType.FillingStation)
-                    {
-                        nextStops[kv.Key] = existing | TileStopFlags.OptionalFillingStation;
-                    }
-                    else
-                    {
-                        var cleared = existing & ~TileStopFlags.OptionalFillingStation;
-                        if (cleared == TileStopFlags.None) nextStops.Remove(kv.Key);
-                        else nextStops[kv.Key] = cleared;
-                    }
+                        updated |= TileStopFlags.OptionalFillingStation;
+                    else if (kv.Value.Type == LandType.Born)
+                        updated |= TileStopFlags.BornTile;
+
+                    if (updated == TileStopFlags.None) nextStops.Remove(kv.Key);
+                    else nextStops[kv.Key] = updated;
                 }
             }
         }

@@ -188,20 +188,26 @@ namespace MonsterPathPredictor.Core
             public readonly string DisplayName;
             public readonly bool CanInitiateCombat;
             public readonly bool IsUnplacedCombatant;
+            public readonly int SourceMonsterIndex;
 
             public EligibleMonsterEval(
                 MonsterState evalState,
                 MonsterStepDistribution distribution,
                 string displayName,
                 bool canInitiateCombat,
-                bool isUnplacedCombatant = false)
+                bool isUnplacedCombatant = false,
+                int sourceMonsterIndex = -1)
             {
                 EvalState = evalState;
                 Distribution = distribution;
                 DisplayName = displayName;
                 CanInitiateCombat = canInitiateCombat;
                 IsUnplacedCombatant = isUnplacedCombatant;
+                SourceMonsterIndex = sourceMonsterIndex;
             }
+
+            public EligibleMonsterEval WithSourceIndex(int idx) =>
+                new EligibleMonsterEval(EvalState, Distribution, DisplayName, CanInitiateCombat, IsUnplacedCombatant, idx);
         }
 
         private static List<EligibleMonsterEval> CollectEligibleUpcomingMonsters(
@@ -259,6 +265,8 @@ namespace MonsterPathPredictor.Core
             }
 
             list.Sort(CompareMonsterActionOrder);
+            for (int idx = 0; idx < list.Count; idx++)
+                list[idx] = list[idx].WithSourceIndex(idx);
             return list;
         }
 

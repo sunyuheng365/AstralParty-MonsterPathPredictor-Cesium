@@ -607,6 +607,9 @@ namespace MonsterPathPredictor.Runtime
             public int CurrDecMove;
             public long AddMoveCauseId;
             public bool AddMoveOverflowed;
+            public bool HasAtk;
+            public long AtkUnitId;
+            public int CurrAtk;
             public bool HasBuff;
             public int BuffOp;
             public long BuffCauseId;

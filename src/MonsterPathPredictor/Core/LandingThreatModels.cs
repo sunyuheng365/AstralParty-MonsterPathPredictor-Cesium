@@ -262,6 +262,7 @@ namespace MonsterPathPredictor.Core
         public string SkillProvenanceNote { get; }
         public bool EvaluatesAfterCraneTeleport { get; }
         public IReadOnlyList<LandingThreatDistanceBreakdown> DistanceBreakdowns { get; }
+        internal int SourceMonsterIndex { get; set; } = -1;
 
         /// <summary>Binary-compatible v1.1.6 constructor forwarding overload (R2-M17).</summary>
         public LandingMonsterThreatEntry(
@@ -392,6 +393,7 @@ namespace MonsterPathPredictor.Core
         public string BlockingTeammatesLabel { get; }
         public string SkillProvenanceNote { get; }
         public IReadOnlyList<LandingThreatDistanceBreakdown> DistanceBreakdowns { get; }
+        internal int SourceMonsterIndex { get; set; } = -1;
 
         /// <summary>Binary-compatible v1.1.6 constructor forwarding overload (R2-M17).</summary>
         public LandingConditionalThreatEntry(

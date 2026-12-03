@@ -420,31 +420,9 @@ namespace MonsterPathPredictor.Core
                     effectiveLand = virtLand;
                 }
 
-                result.Add(new TrackedPlayer
-                {
-                    PlayerId = p.PlayerId,
-                    Slot = p.Slot,
-                    Name = p.Name,
-                    LandId = effectiveLand,
-                    BornLandId = p.BornLandId,
-                    Hp = p.Hp,
-                    HasHp = p.HasHp,
-                    IgnoresRoadblocks = p.IgnoresRoadblocks,
-                    HasCompleteBuffInventory = p.HasCompleteBuffInventory,
-                    HasSkillDamageInvuln = p.HasSkillDamageInvuln,
-                    HasSkillDamageMinusOne = p.HasSkillDamageMinusOne,
-                    HasSkillDamageMinusOneConditional = p.HasSkillDamageMinusOneConditional,
-                    HasSkillDamageVuln = p.HasSkillDamageVuln,
-                    IsAlive = p.IsAlive,
-                    IsTargetable = p.IsTargetable,
-                    CanBeAttacked = p.CanBeAttacked,
-                    Gold = p.Gold,
-                    CrimeNum = p.CrimeNum,
-                    HasProblemStudentMark = p.HasProblemStudentMark,
-                    HasMandarinDuckMark = p.HasMandarinDuckMark,
-                    IsPresenceQuarantined = p.IsPresenceQuarantined,
-                    IsConfirmedAbsent = p.IsConfirmedAbsent
-                });
+                var cloned = p.Clone();
+                cloned.LandId = effectiveLand;
+                result.Add(cloned);
             }
 
             return result;

@@ -790,31 +790,9 @@ namespace MonsterPathPredictor.Runtime
                             existing.BornLandId = upd.BornLandId;
                         else if (_board != null && existing.BornLandId >= 0 && !_board.Contains(existing.BornLandId))
                             existing.BornLandId = -1;
-                        if (upd.HasHp)
-                        {
-                            existing.Hp = upd.Hp;
-                            existing.HasHp = true;
-                        }
-                        else
-                        {
-                            existing.Hp = 0;
-                            existing.HasHp = false;
-                        }
-                        existing.IgnoresRoadblocks = upd.IgnoresRoadblocks;
-                        existing.HasCompleteBuffInventory = upd.HasCompleteBuffInventory;
-                        existing.HasSkillDamageInvuln = upd.HasSkillDamageInvuln;
-                        existing.HasSkillDamageMinusOne = upd.HasSkillDamageMinusOne;
-                        existing.HasSkillDamageMinusOneConditional = upd.HasSkillDamageMinusOneConditional;
-                        existing.HasSkillDamageVuln = upd.HasSkillDamageVuln;
-                        existing.IsAlive = upd.IsAlive;
-                        existing.IsConfirmedAbsent = upd.IsConfirmedAbsent;
-                        existing.IsPresenceQuarantined = upd.IsPresenceQuarantined;
-                        existing.IsTargetable = upd.IsTargetable;
-                        existing.CanBeAttacked = upd.CanBeAttacked;
-                        existing.Gold = upd.Gold;
-                        existing.CrimeNum = upd.CrimeNum;
-                        existing.HasProblemStudentMark = upd.HasProblemStudentMark;
-                        existing.HasMandarinDuckMark = upd.HasMandarinDuckMark;
+                        // R2-H7: Copy ALL prediction input fields (including v1.3 Remold, Gawu attention, hand cards,
+                        // multi-stack vuln, Partner 306, Whetstone, Nancy, True Culprit, Map -2, IsSkillTargetable)!
+                        existing.CopyPredictionInputsFrom(upd);
                         changed = true;
                         break;
                     }

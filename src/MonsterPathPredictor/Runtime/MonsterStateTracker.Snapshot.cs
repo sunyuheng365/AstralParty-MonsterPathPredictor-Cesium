@@ -2605,13 +2605,21 @@ namespace MonsterPathPredictor.Runtime
                     }
                     else
                     {
-                        bool keepOffBoardSkillCaster =
+                        bool aliveUpcomingNonDormant =
                             !lm.State.IsDormantSleeping &&
                             !lm.State.IsCurrentlyActing &&
                             !lm.State.HasActedThisRound &&
-                            (!lm.State.HasHp || lm.State.Hp > 0) &&
+                            (!lm.State.HasHp || lm.State.Hp > 0);
+                        bool keepOffBoardSkillCaster =
+                            aliveUpcomingNonDormant &&
                             (MonsterDiceModel.HasUpcomingModeledActiveSkill(lm.State.HeroId) ||
                              MonsterDiceModel.HasModeledDirectDamageAbility(lm.State.HeroId));
+                        bool keepOffBoardCombatant =
+                            aliveUpcomingNonDormant &&
+                            !lm.State.HasUnresolvedCombatState &&
+                            lm.State.InitiatesMovementCombat &&
+                            MonsterDiceModel.CanInitiateMovementCombat(
+                                lm.State.HeroId, lm.State.IsNormalAggressive, lm.State.IsThief, lm.State.DiceMode);
                         if (keepOffBoardSkillCaster)
                         {
                             // R4-H2 + v1.3: Preserve off-board active-skill / direct-damage casters in the logical threat roster
@@ -2619,9 +2627,18 @@ namespace MonsterPathPredictor.Runtime
                             _latestLogicalThreatMonsters.Add(lm.State);
                             threatRosterIncomplete = true;
                         }
+                        else if (keepOffBoardCombatant)
+                        {
+                            // R4-H2 + R4-M4 (Recheck #2): Carry known off-board movement-only combatants (e.g. unplaced Guard)
+                            // through in LatestLogicalThreatMonsters at their exact ActionOrderRank WITHOUT setting global
+                            // threatRosterIncomplete=true so LandingThreatPredictor evaluates their unplaced encounters
+                            // and flags unresolved threats ONLY at their action rank while the actor can still survive!
+                            _latestLogicalThreatMonsters.Add(lm.State);
+                        }
                         else if (ShouldFlagOffBoardMonsterIncomplete(lm.State))
                         {
-                            // D4-H8 / D5-H9: Preserve off-board living attackers with unresolved combat fields (e.g. unplaced 1032)!
+                            // D4-H8 / D5-H9: Preserve off-board living attackers with unresolved combat fields (e.g. unplaced 1032)
+                            // or currently acting off-board attackers!
                             threatRosterIncomplete = true;
                         }
                     }

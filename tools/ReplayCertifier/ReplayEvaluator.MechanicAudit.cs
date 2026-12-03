@@ -54,6 +54,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             private readonly MonsterSkillCooldownTracker _cdTracker = new();
             private readonly Dictionary<int, TileStopFlags> _roadblockNodes = new();
             private readonly Dictionary<int, HashSet<long>> _roadblockUidsByTile = new();
+            private readonly Dictionary<int, Dictionary<long, TileStopFlags>> _roadblockUidFlagsByTile = new();
             private readonly Dictionary<long, int> _lastMonsterIncarnationById = new();
             private int _difficulty = -1;
             private int _mapDifficultyId = -1;
@@ -99,6 +100,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             private readonly HashSet<long> _lonelyAmbiguousExpiryBeforeAction = new();
             private readonly HashSet<long> _lonelyStateUncertain = new();
             private long _lonelyDiceCheckActorId;
+            private int _lonelyDiceCheckIncarnation;
             private bool _lonelyDiceExpectedHeld;
             private readonly Dictionary<long, int> _lastAddMoveByMonster = new();
             private readonly Dictionary<long, long> _phoenixPassiveUidByMonster = new();
@@ -116,7 +118,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             private bool _pendingPhoenixConflictingSource;
             private bool _turnNonAttackMonsterEncounteredPlayer;
             private bool _turnNonAttackMonsterInitiatedBattle;
-            private readonly Dictionary<long, (int Tile, int Incarnation, TileStopFlags ForcedFlags, bool HasKnownRemaining, int RemainingAfter)> _pendingRoadblockStopTileByPlayer = new();
+            private readonly Dictionary<long, (int Tile, int Incarnation, TileStopFlags ForcedFlags, bool HasKnownRemaining, int RemainingAfter, Dictionary<long, TileStopFlags> SurvivingUidFlags, bool HadUids)> _pendingRoadblockStopTileByPlayer = new();
             private readonly Dictionary<long, (int Tile, int Incarnation, HashSet<long> SurvivingUids, bool HadUids)> _pendingFloatingRoadblockByPlayer = new();
             private readonly Dictionary<long, (int Tile, int Incarnation, bool HasKnownRemaining, int RemainingAfter)> _openOptionalStopOpportunityByPlayer = new();
 
@@ -139,6 +141,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     _landBuffStreamCorrupt = true;
                     _roadblockNodes.Clear();
+                    _roadblockUidsByTile.Clear();
+                    _roadblockUidFlagsByTile.Clear();
                     // R3-M12: Close any open End=false roadblock arrival immediately as Unresolved on 1013 corruption!
                     if (_pendingRoadblockStopTileByPlayer.Count > 0)
                     {
@@ -159,6 +163,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             public void OnLayoutChanged()
             {
                 _roadblockNodes.Clear();
+                _roadblockUidsByTile.Clear();
+                _roadblockUidFlagsByTile.Clear();
                 ExpirePreTurnPhoenixBurnsAsUnresolved();
                 ClosePendingTurnOpportunities(asUnresolved: true, closeRoadblockAsUnresolved: true, abortPendingNoCast: true);
                 ClearOccurrenceScopedState();
@@ -223,6 +229,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 _lonelyExpiryObservedBeforeAction.Clear();
                 _lonelyAmbiguousExpiryBeforeAction.Clear();
                 _lonelyDiceCheckActorId = 0;
+                _lonelyDiceCheckIncarnation = 0;
                 _phoenixPreTurnBurnByMonster.Clear();
                 _pendingPhoenixCrossMonsterId = 0;
                 _pendingPhoenixCrossIncarnation = 0;
@@ -345,6 +352,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 _turnNonAttackMonsterEncounteredPlayer = false;
                 _turnNonAttackMonsterInitiatedBattle = false;
                 _lonelyDiceCheckActorId = 0;
+                _lonelyDiceCheckIncarnation = 0;
             }
 
             public void FlushOnReplayEnd()
@@ -420,6 +428,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 _roadblockNodes.Clear();
                 _roadblockUidsByTile.Clear();
+                _roadblockUidFlagsByTile.Clear();
                 _landBuffStreamCorrupt = false;
                 _skillStreamCorrupt = false;
                 try
@@ -432,6 +441,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             if (nodeId < 0 || kv.Value?.Buffs == null) continue;
                             TileStopFlags fFlags = TileStopFlags.None;
                             HashSet<long> uids = null;
+                            Dictionary<long, TileStopFlags> uidFlags = null;
                             foreach (dynamic bkv in (IEnumerable)kv.Value.Buffs)
                             {
                                 dynamic b = bkv?.Value;
@@ -444,7 +454,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                                         long buid = 0;
                                         try { buid = (long)b.UniqueId; } catch { }
                                         if (buid == 0) { try { buid = Convert.ToInt64(bkv.Key); } catch { } }
-                                        if (buid != 0) (uids ??= new HashSet<long>()).Add(buid);
+                                        if (buid != 0)
+                                        {
+                                            (uids ??= new HashSet<long>()).Add(buid);
+                                            uidFlags ??= new Dictionary<long, TileStopFlags>();
+                                            uidFlags[buid] = uidFlags.TryGetValue(buid, out var prevFl) ? (prevFl | fl) : fl;
+                                        }
                                     }
                                 }
                             }
@@ -452,6 +467,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             {
                                 _roadblockNodes[nodeId] = fFlags;
                                 if (uids != null) _roadblockUidsByTile[nodeId] = uids;
+                                if (uidFlags != null) _roadblockUidFlagsByTile[nodeId] = uidFlags;
                             }
                         }
                     }
@@ -489,14 +505,35 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (droppedFloat != null)
                         for (int i = 0; i < droppedFloat.Count; i++) _pendingFloatingRoadblockByPlayer.Remove(droppedFloat[i]);
                 }
-                // R3-M12 + R4-M11: Reconcile any pending roadblock arrival against BOTH the block's continued
-                // presence AND the player's continued presence (and incarnation) on that exact roadblock tile!
+                // R3-M12 + R4-M11 + R4-M2: Reconcile any pending roadblock arrival against BOTH the original
+                // obstacle's surviving UIDs & kinds (or compatible flags if UID-less) AND the player's continued presence!
                 if (_pendingRoadblockStopTileByPlayer.Count > 0)
                 {
                     List<long> droppedPending = null;
                     foreach (var kv in _pendingRoadblockStopTileByPlayer)
                     {
-                        bool blockPresent = _roadblockNodes.ContainsKey(kv.Value.Tile);
+                        bool blockPresent = _roadblockNodes.TryGetValue(kv.Value.Tile, out var curSnapFlags);
+                        if (blockPresent)
+                        {
+                            if (kv.Value.HadUids)
+                            {
+                                if (kv.Value.SurvivingUidFlags == null ||
+                                    !_roadblockUidFlagsByTile.TryGetValue(kv.Value.Tile, out var curSnapUidFlags) ||
+                                    curSnapUidFlags == null || curSnapUidFlags.Count == 0)
+                                {
+                                    blockPresent = false;
+                                }
+                                else
+                                {
+                                    PruneSurvivingUidFlags(kv.Value.SurvivingUidFlags, curSnapUidFlags);
+                                    blockPresent = kv.Value.SurvivingUidFlags.Count > 0;
+                                }
+                            }
+                            else if ((kv.Value.ForcedFlags & curSnapFlags) == TileStopFlags.None)
+                            {
+                                blockPresent = false;
+                            }
+                        }
                         bool playerStillOnBlock = players != null &&
                             players.TryGetValue(kv.Key, out var sp) &&
                             sp != null &&
@@ -730,12 +767,29 @@ namespace MonsterPathPredictor.ReplayCertifier
                 _swallowActiveUidsByMonster.Remove(spawned.Id);
                 if (spawned.BuffMap.TryFindBuffUniqueId(MonsterDiceModel.BuffIdSwallowHaste_1043, out long swUid))
                     _swallowActiveUidsByMonster[spawned.Id] = new HashSet<long> { swUid };
+                // R4-M8: Unconditionally clear per-unit Lonely & Phoenix buff/state mappings before reading the
+                // replacement incarnation's buffs so stale passive UIDs NEVER survive 1018 same-ID replacement!
+                _lonelyPassiveUidByMonster.Remove(spawned.Id);
+                _lonelyHasteUidByMonster.Remove(spawned.Id);
+                _lonelyHeldByMonster.Remove(spawned.Id);
+                _lonelyOtherAddMoveByMonster.Remove(spawned.Id);
+                _lonelyGrantObservedBeforeAction.Remove(spawned.Id);
+                _lonelyExpiryObservedBeforeAction.Remove(spawned.Id);
+                _lonelyAmbiguousExpiryBeforeAction.Remove(spawned.Id);
+                _lonelyStateUncertain.Remove(spawned.Id);
+                if (_lonelyDiceCheckActorId == spawned.Id)
+                {
+                    _lonelyDiceCheckActorId = 0;
+                _lonelyDiceCheckIncarnation = 0;
+                    _lonelyDiceCheckIncarnation = 0;
+                }
+                if (_phoenixPassiveUidByMonster.TryGetValue(spawned.Id, out long prevPhSpawnUid))
+                {
+                    if (prevPhSpawnUid > 0) _retiredPhoenixPassiveUids.Add(prevPhSpawnUid);
+                    _phoenixPassiveUidByMonster.Remove(spawned.Id);
+                }
                 if (spawned.HeroId == MonsterDiceModel.HeroIdLonelyBoss_1048 && spawned.MonsterType != MonsterClassifier.TypePveAllyMonster)
                 {
-                    _lonelyGrantObservedBeforeAction.Remove(spawned.Id);
-                    _lonelyExpiryObservedBeforeAction.Remove(spawned.Id);
-                    _lonelyAmbiguousExpiryBeforeAction.Remove(spawned.Id);
-                    _lonelyStateUncertain.Remove(spawned.Id);
                     bool hasHaste = spawned.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdLonelyHaste_1048);
                     _lonelyHeldByMonster[spawned.Id] = hasHaste;
                     _lonelyOtherAddMoveByMonster[spawned.Id] = spawned.ExtraAddMove - (hasHaste ? MonsterDiceModel.LonelyMoveBonus : 0);
@@ -743,15 +797,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                         _lonelyPassiveUidByMonster[spawned.Id] = buid;
                     if (spawned.BuffMap.TryFindBuffUniqueId(MonsterDiceModel.BuffIdLonelyHaste_1048, out long huid))
                         _lonelyHasteUidByMonster[spawned.Id] = huid;
-                    else
-                        _lonelyHasteUidByMonster.Remove(spawned.Id);
                 }
                 else if (spawned.HeroId == MonsterDiceModel.HeroIdPhoenix_1053)
                 {
                     if (spawned.BuffMap.TryFindBuffUniqueId(10531101, out long phUid))
+                    {
+                        _retiredPhoenixPassiveUids.Remove(phUid);
                         _phoenixPassiveUidByMonster[spawned.Id] = phUid;
-                    else
-                        _phoenixPassiveUidByMonster.Remove(spawned.Id);
+                    }
                 }
                 if (MonsterDiceModel.HasUpcomingModeledActiveSkill(spawned.HeroId))
                 {
@@ -785,6 +838,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         if (nodeId < 0) continue;
                         TileStopFlags fFlags = TileStopFlags.None;
                         HashSet<long> newUids = null;
+                        Dictionary<long, TileStopFlags> newUidFlags = null;
                         if (wrap.BuffArr?.Buffs != null)
                         {
                             foreach (dynamic bkv in (IEnumerable)wrap.BuffArr.Buffs)
@@ -799,7 +853,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                                         long buid = 0;
                                         try { buid = (long)b.UniqueId; } catch { }
                                         if (buid == 0) { try { buid = Convert.ToInt64(bkv.Key); } catch { } }
-                                        if (buid != 0) (newUids ??= new HashSet<long>()).Add(buid);
+                                        if (buid != 0)
+                                        {
+                                            (newUids ??= new HashSet<long>()).Add(buid);
+                                            newUidFlags ??= new Dictionary<long, TileStopFlags>();
+                                            newUidFlags[buid] = newUidFlags.TryGetValue(buid, out var prevFl) ? (prevFl | fl) : fl;
+                                        }
                                     }
                                 }
                             }
@@ -809,6 +868,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                             _roadblockNodes[nodeId] = fFlags;
                             if (newUids != null) _roadblockUidsByTile[nodeId] = newUids;
                             else _roadblockUidsByTile.Remove(nodeId);
+                            if (newUidFlags != null) _roadblockUidFlagsByTile[nodeId] = newUidFlags;
+                            else _roadblockUidFlagsByTile.Remove(nodeId);
                             if (_pendingFloatingRoadblockByPlayer.Count > 0)
                             {
                                 List<long> staleFloat = null;
@@ -832,11 +893,48 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 if (staleFloat != null)
                                     for (int i = 0; i < staleFloat.Count; i++) _pendingFloatingRoadblockByPlayer.Remove(staleFloat[i]);
                             }
+                            // R4-M2: Reconcile pending non-floating forced-stop arrivals on atomic 1013 replacement
+                            // identically to split remove+add AND prune removed obstacle kinds from SurvivingUidFlags!
+                            if (_pendingRoadblockStopTileByPlayer.Count > 0)
+                            {
+                                List<long> stalePending = null;
+                                foreach (var kv in _pendingRoadblockStopTileByPlayer)
+                                {
+                                    if (kv.Value.Tile != nodeId) continue;
+                                    if (kv.Value.HadUids)
+                                    {
+                                        if (kv.Value.SurvivingUidFlags == null || newUidFlags == null || newUidFlags.Count == 0)
+                                        {
+                                            (stalePending ??= new List<long>()).Add(kv.Key);
+                                        }
+                                        else
+                                        {
+                                            PruneSurvivingUidFlags(kv.Value.SurvivingUidFlags, newUidFlags);
+                                            if (kv.Value.SurvivingUidFlags.Count == 0)
+                                                (stalePending ??= new List<long>()).Add(kv.Key);
+                                        }
+                                    }
+                                    else if ((kv.Value.ForcedFlags & fFlags) == TileStopFlags.None)
+                                    {
+                                        (stalePending ??= new List<long>()).Add(kv.Key);
+                                    }
+                                }
+                                if (stalePending != null)
+                                {
+                                    var spCounter = _summary.MechanicAudit.Mechanics["specialStopsHero"];
+                                    for (int i = 0; i < stalePending.Count; i++)
+                                    {
+                                        _pendingRoadblockStopTileByPlayer.Remove(stalePending[i]);
+                                        spCounter.RecordUnresolved();
+                                    }
+                                }
+                            }
                         }
                         else
                         {
                             _roadblockNodes.Remove(nodeId);
                             _roadblockUidsByTile.Remove(nodeId);
+                            _roadblockUidFlagsByTile.Remove(nodeId);
                             if (_pendingFloatingRoadblockByPlayer.Count > 0)
                             {
                                 List<long> staleFloat = null;
@@ -1001,6 +1099,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 _turnObservedCraneTpDest.Clear();
                 _turnObservedCraneHpOutcome.Clear();
                 _lonelyDiceCheckActorId = 0;
+                _lonelyDiceCheckIncarnation = 0;
 
                 if (actorId == 0 || board == null || !monsters.TryGetValue(actorId, out var m)) return;
                 if (m.Hp <= 0 || m.IsConfirmedAbsent || m.LayoutGeneration != curLayoutGen || !board.Contains(m.NodeId)) return;
@@ -1028,6 +1127,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         _lonelyGrantObservedBeforeAction.Remove(m.Id);
                         _lonelyHeldByMonster[m.Id] = false;
                         _lonelyDiceCheckActorId = 0;
+                _lonelyDiceCheckIncarnation = 0;
                         counter.RecordUnresolved();
                         return;
                     }
@@ -1056,6 +1156,7 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                     _lonelyHeldByMonster[m.Id] = observedGrant || (prevHeld && !observedExpiry);
                     _lonelyDiceCheckActorId = m.Id;
+                    _lonelyDiceCheckIncarnation = m.Incarnation;
                     _lonelyDiceExpectedHeld = expectedGrant;
                 }
                 // 3. Audit 1053 (Phoenix): open opportunity from turn state so missing burn is caught (R1-M17 / R2-H8).
@@ -1157,6 +1258,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 _turnObservedCraneTpDest.Clear();
                 _turnObservedCraneHpOutcome.Clear();
                 _lonelyDiceCheckActorId = 0;
+                _lonelyDiceCheckIncarnation = 0;
 
                 if (actorId == 0 || board == null || monsters == null || !monsters.TryGetValue(actorId, out var m))
                     return;
@@ -1544,10 +1646,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                 long rawCauseId = 0;
                 int rawCauseSource = -1;
                 long casterId = 0;
-                // R4-H11 + R3-H3 + R3-H4: Compare Cause.Id at full 64-bit width AND preserve Cause.S origin kind!
+                // R4-H11 + R3-H3 + R3-H4 + R4-M1: Compare Cause.Id at full 64-bit width AND enforce Cause.S origin kind!
                 try { if (attr.Cause != null) rawCauseId = (long)attr.Cause.Id; } catch { }
                 try { if (attr.Cause != null) rawCauseSource = Convert.ToInt32(attr.Cause.S); } catch { }
                 try { casterId = (long)attr.PlayerId; } catch { }
+                bool isSkillCauseSource = rawCauseSource == CauseSourceSkill;
+                bool isHeroBuffCauseSource = rawCauseSource == CauseSourceHeroBuff;
+                bool isSwallowSkillCause = isSkillCauseSource && rawCauseId == (long)MonsterDiceModel.SkillIdSwallowHaste_104301;
+                bool isCraneSkillCause = isSkillCauseSource && rawCauseId == (long)MonsterDiceModel.SkillIdCraneTeleport_104501;
+                bool isPhoenixSkillCause = isSkillCauseSource && rawCauseId == 105311L;
                 OnDirectDamageAttrEffectsBeforeApply(attr, rawCauseId, rawCauseSource, casterId, board, players, monsters, curLayoutGen);
 
                 // R1-M17 + R3-H5: Capture pre-batch AddMove baselines AND active Swallow 10430101 UIDs BEFORE Pass 0
@@ -1670,7 +1777,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             if (rBid == MonsterDiceModel.BuffIdSwallowHaste_1043)
                             {
                                 long effUid = rUid > 0 ? rUid : -1;
-                                if (!(rawCauseId == (long)MonsterDiceModel.SkillIdSwallowHaste_104301 && buffPid == casterId))
+                                if (!(isSwallowSkillCause && buffPid == casterId))
                                 {
                                     if (!_swallowActiveUidsByMonster.TryGetValue(buffPid, out var rSw))
                                         _swallowActiveUidsByMonster[buffPid] = rSw = new HashSet<long>();
@@ -1829,9 +1936,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                 }
 
-                // Pass 1: Process 1053 Phoenix self-burn HP effects using the shared LiveHpFormula reducer (R1-M17 / R4-H10 / R4-H11 / R5-H10 / R6-H6 / R6-H7).
+                // Pass 1: Process 1053 Phoenix self-burn HP effects using the shared LiveHpFormula reducer (R1-M17 / R4-H10 / R4-H11 / R5-H10 / R6-H6 / R6-H7 / R4-M1).
                 long phCauseOwner = 0;
-                if (rawCauseId > 0)
+                if (isHeroBuffCauseSource && rawCauseId > 0)
                 {
                     foreach (var phKv in _phoenixPassiveUidByMonster)
                     {
@@ -1854,15 +1961,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                         mon.LayoutGeneration == curLayoutGen &&
                         mon.HeroId == MonsterDiceModel.HeroIdPhoenix_1053;
 
-                    // R6-H6 + R6-H7: Reject cross-unit self-burn identity conflicts:
+                    // R6-H6 + R6-H7 + R4-M1: Reject cross-unit self-burn identity conflicts:
                     // - Populated casterId disagrees with the passive 10531101 UID's owner (R6-H6), OR
-                    // - A Phoenix receives a 105311/passive burn attributed to a different unit/owner.
+                    // - A Phoenix receives a Skill/105311 or HeroBuff/passive burn attributed to a different unit/owner.
                     // Note: Phoenix's passive 10531101 legitimately deals AoE burn HP damage to non-Phoenix units with
                     // casterId == phCauseOwner; resolving nested Hp.PlayerId first ensures non-Phoenix targets never credit self-burn!
                     bool hasBurnIdentityConflict =
                         (phCauseOwner > 0 && casterId > 0 && casterId != phCauseOwner) ||
                         (isTargetLivingOnLayoutPhoenix &&
-                         ((rawCauseId == 105311L && casterId > 0 && casterId != hpPid) ||
+                         ((isPhoenixSkillCause && casterId > 0 && casterId != hpPid) ||
                           (phCauseOwner > 0 && phCauseOwner != hpPid)));
                     if (hasBurnIdentityConflict)
                     {
@@ -1873,9 +1980,9 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                     if (!isTargetLivingOnLayoutPhoenix) continue;
                     bool activePhPassiveBurn = phCauseOwner == hpPid && phCauseOwner > 0 && (casterId == 0 || casterId == hpPid);
-                    bool burnAttributed = (rawCauseId == 105311L && casterId == hpPid) || activePhPassiveBurn;
+                    bool burnAttributed = (isPhoenixSkillCause && casterId == hpPid) || activePhPassiveBurn;
                     if (mon.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 &&
-                        ((rawCauseId == 105311L && (casterId == 0 || casterId == hpPid)) || activePhPassiveBurn) &&
+                        ((isPhoenixSkillCause && (casterId == 0 || casterId == hpPid)) || activePhPassiveBurn) &&
                         mon.MaxHp > 0 && mon.Hp > 0)
                     {
                         int preHp = mon.Hp;
@@ -1930,9 +2037,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                     long amPid = pid;
                     try { long nested = (long)addMoveObj.PlayerId; if (nested > 0) amPid = nested; } catch { }
 
-                    // R6-H6 + R6-H7: Reject cross-unit Phoenix bonus identity conflicts even when outer/nested target is non-Phoenix!
+                    // R6-H6 + R6-H7 + R4-M1: Reject cross-unit Phoenix bonus identity conflicts even when outer/nested target is non-Phoenix!
                     bool hasPhoenixAmConflict =
-                        (rawCauseId == 105311L && casterId > 0 && casterId != amPid) ||
+                        (isPhoenixSkillCause && casterId > 0 && casterId != amPid) ||
                         (phCauseOwner > 0 && (phCauseOwner != amPid || (casterId > 0 && casterId != amPid)));
                     if (hasPhoenixAmConflict)
                     {
@@ -1946,8 +2053,8 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                     if (!monsters.TryGetValue(amPid, out var mon) || mon.LayoutGeneration != curLayoutGen)
                     {
-                        // R6-H12 + R6-H4: Catch Swallow 104301 AddMove targeting a player/non-monster or unattributed source!
-                        if (rawCauseId == (long)MonsterDiceModel.SkillIdSwallowHaste_104301)
+                        // R6-H12 + R6-H4 + R4-M1: Catch Swallow Skill/104301 AddMove targeting a player/non-monster or unattributed source!
+                        if (isSwallowSkillCause)
                         {
                             if (casterId <= 0)
                             {
@@ -1976,7 +2083,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     int delta = currAdd - prevAdd;
                     _lastAddMoveByMonster[amPid] = currAdd;
 
-                    if (rawCauseId == (long)MonsterDiceModel.SkillIdSwallowHaste_104301)
+                    if (isSwallowSkillCause)
                     {
                         if (casterId <= 0)
                         {
@@ -2047,14 +2154,14 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                     if (mon.HeroId == MonsterDiceModel.HeroIdLonelyBoss_1048 && mon.MonsterType != MonsterClassifier.TypePveAllyMonster)
                     {
-                        bool isPassiveCause = rawCauseId > 0 &&
+                        // R4-M1: Require Cause.S == HeroBuff (7) for Lonely 1048 passive grant & haste expiry receipts!
+                        bool isPassiveCause = isHeroBuffCauseSource && rawCauseId > 0 &&
                             _lonelyPassiveUidByMonster.TryGetValue(amPid, out long puid) &&
                             rawCauseId == puid;
                         bool hasKnownHasteUid = _lonelyHasteUidByMonster.TryGetValue(amPid, out long huid) && huid > 0;
-                        // R3-H7: NEVER accept an arbitrary unknown high UID as 10481102 expiry without held-instance
-                        // correlation! Require rawCauseId == huid (or Buff op=2 removal); leave unexplained -2 unresolved.
-                        bool isHasteExpiryCause = hasKnownHasteUid && rawCauseId == huid;
-                        bool isKnownVisibleUnrelated = rawCauseId > 0 && !isPassiveCause && mon.BuffMap.ContainsUniqueId(rawCauseId);
+                        // R3-H7 + R4-M1: NEVER accept an arbitrary unknown high UID or non-HeroBuff cause as 10481102 expiry!
+                        bool isHasteExpiryCause = isHeroBuffCauseSource && hasKnownHasteUid && rawCauseId == huid;
+                        bool isKnownVisibleUnrelated = isHeroBuffCauseSource && rawCauseId > 0 && !isPassiveCause && mon.BuffMap.ContainsUniqueId(rawCauseId);
                         bool prevHeld = _lonelyHeldByMonster.TryGetValue(amPid, out bool lph) && lph;
 
                         if (isPassiveCause && delta == MonsterDiceModel.LonelyMoveBonus)
@@ -2080,14 +2187,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                         }
                     }
 
-                    // R3-H8 + R4-H11 + R5-H10 + R6-H6: Require an identified caster (casterId == amPid) OR amPid's currently active passive UID
-                    // without cross-unit caster conflict; skill 105311 with caster 0 OR a retired passive UID with caster 0 is Unresolved!
+                    // R3-H8 + R4-H11 + R5-H10 + R6-H6 + R4-M1: Require Skill/105311 (casterId == amPid) OR HeroBuff/<active passive UID>
+                    // without cross-unit caster conflict; Skill/105311 with caster 0 OR HeroBuff/<retired passive UID> with caster 0 is Unresolved!
                     bool isPhoenixAttributed = !hasPhoenixAmConflict &&
-                        ((rawCauseId == 105311L && casterId == amPid) ||
+                        ((isPhoenixSkillCause && casterId == amPid) ||
                          (phCauseOwner == amPid && phCauseOwner > 0 && (casterId == 0 || casterId == amPid)));
                     bool isUnidentifiedPhoenixSource = !hasPhoenixAmConflict && !isPhoenixAttributed &&
-                        ((rawCauseId == 105311L && casterId == 0) ||
-                         (rawCauseId > 0 && _retiredPhoenixPassiveUids.Contains(rawCauseId) && (casterId == 0 || casterId == amPid)));
+                        ((isPhoenixSkillCause && casterId == 0) ||
+                         (isHeroBuffCauseSource && rawCauseId > 0 && _retiredPhoenixPassiveUids.Contains(rawCauseId) && (casterId == 0 || casterId == amPid)));
                     if (!hasPhoenixAmConflict)
                     {
                         if (_phoenixPreTurnBurnByMonster.TryGetValue(amPid, out var pbr))
@@ -2116,9 +2223,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                 }
 
-                // Pass 3: Process 1043 Swallow (R2-H5 / R4-H6 / R6-H11) & 1045 Crane (R2-H6 / R4-H8 / R4-H11 / R6-H4) skill-effect receipts.
-                if (rawCauseId != (long)MonsterDiceModel.SkillIdSwallowHaste_104301 &&
-                    rawCauseId != (long)MonsterDiceModel.SkillIdCraneTeleport_104501)
+                // Pass 3: Process 1043 Swallow (R2-H5 / R4-H6 / R6-H11 / R4-M1) & 1045 Crane (R2-H6 / R4-H8 / R4-H11 / R6-H4 / R4-M1) skill-effect receipts.
+                if (!isSwallowSkillCause && !isCraneSkillCause)
                 {
                     return;
                 }
@@ -2385,14 +2491,20 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                 if (_lonelyDiceCheckActorId == actorId && monsters.TryGetValue(actorId, out var lm))
                 {
+                    int expectedInc = _lonelyDiceCheckIncarnation;
                     _lonelyDiceCheckActorId = 0;
-                    var lCounter = _summary.MechanicAudit.Mechanics["lonely1048"];
-                    int curAm = _lastAddMoveByMonster.TryGetValue(actorId, out int cachedAm) ? cachedAm : lm.ExtraAddMove;
-                    // R2-H7: Derive expected signed movement independently from non-10481102 baseline + expected 10481102 bonus!
-                    int otherAm = _lonelyOtherAddMoveByMonster.TryGetValue(actorId, out int oa) ? oa : 0;
-                    int expectedAm = otherAm + (_lonelyDiceExpectedHeld ? MonsterDiceModel.LonelyMoveBonus : 0);
-                    if (curAm == expectedAm) lCounter.RecordMatch("diceAddMoveCheck");
-                    else lCounter.RecordMismatch($"{_replayId} R{_curRound} 1048 dice AddMove mismatch expectedHeld={_lonelyDiceExpectedHeld} other={otherAm} expected={expectedAm} obs={curAm}");
+                    _lonelyDiceCheckIncarnation = 0;
+                    // R4-M8: Require the rolling Lonely monster to match the exact incarnation that opened the action!
+                    if (lm != null && lm.Incarnation == expectedInc)
+                    {
+                        var lCounter = _summary.MechanicAudit.Mechanics["lonely1048"];
+                        int curAm = _lastAddMoveByMonster.TryGetValue(actorId, out int cachedAm) ? cachedAm : lm.ExtraAddMove;
+                        // R2-H7: Derive expected signed movement independently from non-10481102 baseline + expected 10481102 bonus!
+                        int otherAm = _lonelyOtherAddMoveByMonster.TryGetValue(actorId, out int oa) ? oa : 0;
+                        int expectedAm = otherAm + (_lonelyDiceExpectedHeld ? MonsterDiceModel.LonelyMoveBonus : 0);
+                        if (curAm == expectedAm) lCounter.RecordMatch("diceAddMoveCheck");
+                        else lCounter.RecordMismatch($"{_replayId} R{_curRound} 1048 dice AddMove mismatch expectedHeld={_lonelyDiceExpectedHeld} other={otherAm} expected={expectedAm} obs={curAm}");
+                    }
                 }
 
                 if (actorId != _turnActorId || !monsters.TryGetValue(actorId, out var m)) return;
@@ -2765,15 +2877,17 @@ namespace MonsterPathPredictor.ReplayCertifier
                         if (movedPastPending)
                         {
                             _pendingRoadblockStopTileByPlayer.Remove(actorId);
-                            if (p.NodeId != pendingRbTile)
+                            TileStopFlags survDepFlags = ComputeSurvivingObstacleFlags(
+                                pendingRb.HadUids, pendingRb.ForcedFlags, pendingRb.SurvivingUidFlags, pendingRbTile);
+                            if (p.NodeId != pendingRbTile || survDepFlags == TileStopFlags.None)
                             {
                                 counter.RecordUnresolved();
                             }
-                            else if (!floating && _roadblockNodes.ContainsKey(pendingRbTile))
+                            else if (!floating)
                             {
                                 counter.RecordMismatch($"{_replayId} R{_curRound} non-floating h={p.HeroId} continued past roadblock tile={pendingRbTile} across split packets!");
                             }
-                            else if (floating && _roadblockNodes.ContainsKey(pendingRbTile))
+                            else
                             {
                                 counter.RecordMatch("roadblockFloatingBypass");
                             }
@@ -2781,11 +2895,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                         else if (isEnd)
                         {
                             _pendingRoadblockStopTileByPlayer.Remove(actorId);
-                            if (p.NodeId == pendingRbTile && _roadblockNodes.ContainsKey(pendingRbTile))
+                            TileStopFlags survEndFlags = ComputeSurvivingObstacleFlags(
+                                pendingRb.HadUids, pendingRb.ForcedFlags, pendingRb.SurvivingUidFlags, pendingRbTile);
+                            if (p.NodeId == pendingRbTile && survEndFlags != TileStopFlags.None)
                             {
-                                // V13-R1-M22: Award forced-stop credit ONLY when frozen remaining budget proved >= 1 interrupted edge!
+                                // V13-R1-M22 + R4-M2: Award forced-stop credit ONLY for surviving obstacle kinds when
+                                // frozen remaining budget proved >= 1 interrupted edge (never credit a removed obstacle kind!).
                                 if (pendingRb.HasKnownRemaining && pendingRb.RemainingAfter > 0)
-                                    counter.RecordMatch(ForcedStopSubMatchKey(pendingRb.ForcedFlags));
+                                    counter.RecordMatch(ForcedStopSubMatchKey(survEndFlags));
                                 else if (!pendingRb.HasKnownRemaining)
                                     counter.RecordUnresolved();
                             }
@@ -2842,17 +2959,25 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return;
                 }
 
-                // R5-H12 + R6-H8 + R3-M7: Record an open optional stop opportunity ONLY on a non-terminal (End=false)
-                // arrival edge, freezing the remaining step budget so exhausted rolls (RemainingAfter <= 0) never earn credit!
+                // R5-H12 + R6-H8 + R3-M7 + R4-M7: Record an open optional stop opportunity ONLY on a non-terminal (End=false)
+                // arrival edge that is NOT overridden by a non-floating forced-stop obstacle (LandingChoiceResolver priority)!
                 if (isEnd)
                 {
                     _openOptionalStopOpportunityByPlayer.Remove(actorId);
                 }
                 else if (traversedAnyEdge)
                 {
-                    bool hasKnownOptBudget = p.RemainingRollSteps > 0;
-                    int optRemainingAfter = hasKnownOptBudget ? (p.RemainingRollSteps - traversedSteps) : -1;
-                    _openOptionalStopOpportunityByPlayer[actorId] = (nodeIds[nodeIds.Length - 1], p.Incarnation, hasKnownOptBudget, optRemainingAfter);
+                    int arriveTile = nodeIds[nodeIds.Length - 1];
+                    if (!floating && (_landBuffStreamCorrupt || _roadblockNodes.ContainsKey(arriveTile)))
+                    {
+                        _openOptionalStopOpportunityByPlayer.Remove(actorId);
+                    }
+                    else
+                    {
+                        bool hasKnownOptBudget = p.RemainingRollSteps > 0;
+                        int optRemainingAfter = hasKnownOptBudget ? (p.RemainingRollSteps - traversedSteps) : -1;
+                        _openOptionalStopOpportunityByPlayer[actorId] = (arriveTile, p.Incarnation, hasKnownOptBudget, optRemainingAfter);
+                    }
                 }
 
                 if (_landBuffStreamCorrupt)
@@ -2907,10 +3032,11 @@ namespace MonsterPathPredictor.ReplayCertifier
                         }
                         else
                         {
-                            // Wait for next packet or turn end before certifying forced stop (R1-M19 / R4-M11 / V13-R1-M22).
+                            // Wait for next packet or turn end before certifying forced stop (R1-M19 / R4-M11 / V13-R1-M22 / R4-M2).
                             bool hasKnownBudget = p.RemainingRollSteps > 0;
                             int remainingAfter = hasKnownBudget ? (p.RemainingRollSteps - stepsToTile) : -1;
-                            _pendingRoadblockStopTileByPlayer[actorId] = (tile, p.Incarnation, forcedFlags, hasKnownBudget, remainingAfter);
+                            bool hasUids = _roadblockUidFlagsByTile.TryGetValue(tile, out var curTileUidFlags) && curTileUidFlags != null && curTileUidFlags.Count > 0;
+                            _pendingRoadblockStopTileByPlayer[actorId] = (tile, p.Incarnation, forcedFlags, hasKnownBudget, remainingAfter, hasUids ? new Dictionary<long, TileStopFlags>(curTileUidFlags) : null, hasUids);
                         }
                     }
                     else if (departedRoadblock)
@@ -2971,12 +3097,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
 
                 var counter = _summary.MechanicAudit.Mechanics["specialStopsHero"];
-                // R5-H12 + R3-M7: Require a living, present player on curLayoutGen, an open non-terminal movement
-                // opportunity with spare remaining steps (> 0), and an explicit Stop decision!
+                bool isFloatingPlayer = p.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdFloatingPass_305);
+                bool blockedByForcedTile = !isFloatingPlayer && (_landBuffStreamCorrupt || _roadblockNodes.ContainsKey(p.NodeId));
+                // R5-H12 + R3-M7 + R4-M7: Require a living, present player on curLayoutGen, an open non-terminal movement
+                // opportunity with spare remaining steps (> 0), no non-floating forced-stop override on this tile, and an explicit Stop decision!
                 bool hasValidOpportunity =
                     p.Hp > 0 &&
                     !p.IsConfirmedAbsent &&
                     p.LayoutGeneration == curLayoutGen &&
+                    !blockedByForcedTile &&
                     hasStopField &&
                     _openOptionalStopOpportunityByPlayer.TryGetValue(pid, out var opp) &&
                     opp.Incarnation == p.Incarnation &&
@@ -3040,6 +3169,62 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return dict;
                 }
                 catch { return null; }
+            }
+
+            private static void PruneSurvivingUidFlags(
+                Dictionary<long, TileStopFlags> survivingUidFlags,
+                Dictionary<long, TileStopFlags> currentTileUidFlags)
+            {
+                if (survivingUidFlags == null || survivingUidFlags.Count == 0) return;
+                if (currentTileUidFlags == null || currentTileUidFlags.Count == 0)
+                {
+                    survivingUidFlags.Clear();
+                    return;
+                }
+                List<long> toRemove = null;
+                List<(long Uid, TileStopFlags Flags)> toUpdate = null;
+                foreach (var kv in survivingUidFlags)
+                {
+                    if (!currentTileUidFlags.TryGetValue(kv.Key, out var curFl))
+                    {
+                        (toRemove ??= new List<long>()).Add(kv.Key);
+                    }
+                    else
+                    {
+                        TileStopFlags kept = kv.Value & curFl;
+                        if (kept == TileStopFlags.None)
+                            (toRemove ??= new List<long>()).Add(kv.Key);
+                        else if (kept != kv.Value)
+                            (toUpdate ??= new List<(long, TileStopFlags)>()).Add((kv.Key, kept));
+                    }
+                }
+                if (toRemove != null)
+                    for (int i = 0; i < toRemove.Count; i++) survivingUidFlags.Remove(toRemove[i]);
+                if (toUpdate != null)
+                    for (int i = 0; i < toUpdate.Count; i++) survivingUidFlags[toUpdate[i].Uid] = toUpdate[i].Flags;
+            }
+
+            private TileStopFlags ComputeSurvivingObstacleFlags(
+                bool hadUids,
+                TileStopFlags origForcedFlags,
+                Dictionary<long, TileStopFlags> survivingUidFlags,
+                int tile)
+            {
+                if (!_roadblockNodes.TryGetValue(tile, out var curFlags)) return TileStopFlags.None;
+                if (!hadUids) return origForcedFlags & curFlags;
+                if (survivingUidFlags == null || survivingUidFlags.Count == 0 ||
+                    !_roadblockUidFlagsByTile.TryGetValue(tile, out var curUidFlags) ||
+                    curUidFlags == null || curUidFlags.Count == 0)
+                {
+                    return TileStopFlags.None;
+                }
+                TileStopFlags effective = TileStopFlags.None;
+                foreach (var kv in survivingUidFlags)
+                {
+                    if (curUidFlags.TryGetValue(kv.Key, out var curFl))
+                        effective |= (kv.Value & curFl);
+                }
+                return effective;
             }
 
             private static Dictionary<int, int> ExtractSkillCdDictFromMsg(dynamic msg)

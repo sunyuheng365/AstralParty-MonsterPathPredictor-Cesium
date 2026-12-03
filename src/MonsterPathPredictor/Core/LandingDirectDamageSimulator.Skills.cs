@@ -2402,8 +2402,9 @@ namespace MonsterPathPredictor.Core
             ulong guaranteedKo = 0UL;
             ulong possibleKo = 0UL;
             List<ulong> feasibleDirectKoMasks = null;
-            bool actorHasHp = ctx.Frontier.Count > 0 && ctx.PlayerMeta.Length > 0 && ctx.PlayerMeta[0].HasHp;
-            bool actorAllDead = actorHasHp && !ctx.FrontierOverflowUnresolved;
+            // R4-M4: Derive actorAllDead from IsGuaranteedDead (which covers BOTH known HP AND finite MaxHp caps!)
+            // so a finite-cap actor proven dead (e.g. MaxHp=3 taking 4-dmg Pirate) suppresses subsequent movement combat!
+            bool actorAllDead = ctx.Frontier.Count > 0 && ctx.PlayerMeta.Length > 0 && !ctx.FrontierOverflowUnresolved;
             bool actorAnyDead = false;
 
             if (ctx.Frontier.Count > 0 && ctx.PlayerMeta.Length > 0)
@@ -2412,7 +2413,7 @@ namespace MonsterPathPredictor.Core
                 {
                     var aps = ctx.Frontier[hi].Players[0];
                     if (!aps.IsGuaranteedDead) actorAllDead = false;
-                    if (aps.PossibleDead || (aps.HasHp && aps.MinHp <= 0)) actorAnyDead = true;
+                    if (aps.PossibleDead || aps.MinHp <= 0) actorAnyDead = true;
                 }
             }
 
@@ -2580,8 +2581,8 @@ namespace MonsterPathPredictor.Core
             int craneHitMax = 0;
             bool anyCraneLethalRisk = false;
             bool actorHasHp = ctx.PlayerMeta.Length > 0 && ctx.PlayerMeta[0].HasHp;
-            bool allHistoriesLethal = actorHasHp && !ctx.FrontierOverflowUnresolved;
-            bool allCraneLethalCertain = actorHasHp && !ctx.FrontierOverflowUnresolved;
+            bool allHistoriesLethal = ctx.Frontier.Count > 0 && !ctx.FrontierOverflowUnresolved;
+            bool allCraneLethalCertain = ctx.Frontier.Count > 0 && !ctx.FrontierOverflowUnresolved;
             bool anyHistoryLethal = false;
             for (int hi = 0; hi < ctx.Frontier.Count; hi++)
             {
@@ -2608,13 +2609,11 @@ namespace MonsterPathPredictor.Core
                 }
                 if (h.ActorCranePossibleLethal) anyCraneLethalRisk = true;
                 if (!h.ActorCraneGuaranteedLethal) allCraneLethalCertain = false;
-                // V13-R1-M5 + M3 + R3-H1 + R3-H2: Derive LethalCertain strictly from direct-damage actor death across
-                // all surviving histories; propagate LethalRisk from DirectDamagePossibleDead even when actor HasHp==false!
-                if (actorHasHp)
-                {
-                    bool deadByDirect = h.Players[0].IsGuaranteedDead && (!h.ActorCombatPossible || h.Players[0].DirectDamageGuaranteedDead);
-                    if (!deadByDirect) allHistoriesLethal = false;
-                }
+                // V13-R1-M5 + M3 + R3-H1 + R3-H2 + R4-M4: Derive LethalCertain strictly from direct-damage actor death
+                // across all surviving histories (including unknown-HP actors whose finite MaxHp cap reaches 0)!
+                bool deadByDirect = h.Players.Length > 0 && h.Players[0].IsGuaranteedDead &&
+                                    (!h.ActorCombatPossible || h.Players[0].DirectDamageGuaranteedDead);
+                if (!deadByDirect) allHistoriesLethal = false;
                 if (h.Players.Length > 0 && h.Players[0].DirectDamagePossibleDead && (h.ActorCumMaxDmg > 0 || h.ActorHasUnboundedDamage))
                 {
                     anyHistoryLethal = true;
@@ -2623,7 +2622,7 @@ namespace MonsterPathPredictor.Core
             }
             res.TotalMinDamage = totalMin == int.MaxValue ? 0 : totalMin;
             res.TotalMaxDamage = totalMax;
-            res.LethalCertain = actorHasHp && allHistoriesLethal && res.TotalMinDamage > 0;
+            res.LethalCertain = allHistoriesLethal && res.TotalMinDamage > 0;
             res.LethalRisk = anyHistoryLethal;
             res.HasCraneHit = anyCraneHit;
             res.CranePossibleTeleport = anyCraneHit;
@@ -2631,7 +2630,7 @@ namespace MonsterPathPredictor.Core
             res.CraneHitMinDamage = anyCraneHit && craneHitMin != int.MaxValue ? craneHitMin : 0;
             res.CraneHitMaxDamage = anyCraneHit ? craneHitMax : 0;
             res.CraneLethalRisk = anyCraneHit && craneHitMax > 0 && anyCraneLethalRisk;
-            res.CraneLethalCertain = actorHasHp && anyCraneHit && allCraneLethalCertain;
+            res.CraneLethalCertain = anyCraneHit && allCraneLethalCertain;
             if (res.HasUncertainDirectDamage) res.HasUnresolved = true;
             return res;
         }

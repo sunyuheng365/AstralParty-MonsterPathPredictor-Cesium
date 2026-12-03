@@ -261,13 +261,15 @@ namespace MonsterPathPredictor.Core
                 if (sm.SameIncarnation && prevCastStateByMonster != null &&
                     prevCastStateByMonster.TryGetValue(sm.MonsterId, out var pcr))
                 {
-                    if (valid && sm.RemainingCd > 0 && pcr.Known && sm.RemainingCd == pcr.ExpectedAtSnap)
+                    if (valid && sm.RemainingCd > 0 &&
+                        ((pcr.Known && sm.RemainingCd == pcr.ExpectedAtSnap) ||
+                         (pcr.CastRound == normRound && sm.PayloadKind == SnapshotSkillCdPayloadKind.ExplicitKnown)))
                     {
                         inheritedCastRound = pcr.CastRound;
                         inheritedExplicit = pcr.ExplicitPayload || sm.PayloadKind == SnapshotSkillCdPayloadKind.ExplicitKnown;
                     }
                     else if (!valid && sm.PayloadKind == SnapshotSkillCdPayloadKind.ExplicitSentinel &&
-                             !pcr.Known && pcr.CastRound == normRound && pcr.ExplicitPayload)
+                             pcr.CastRound == normRound)
                     {
                         inheritedCastRound = pcr.CastRound;
                         inheritedExplicit = true;

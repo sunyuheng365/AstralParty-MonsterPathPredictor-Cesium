@@ -421,21 +421,45 @@ namespace MonsterPathPredictor.Core
                                 : postStateAfterGuar;
                             hasOverflowMerged = true;
                         }
-                        if (!actorStealthNoCombat && item.IsUnplacedCombatant && br.EffectiveDistribution.CanMove)
+                        if (!actorStealthNoCombat && !preWalkActorGuarDead && item.IsUnplacedCombatant && br.EffectiveDistribution.CanMove)
                         {
                             hasUnresolved = true;
                         }
+                        // R4-H1 + R4-H2: Compute reachable unplaced living teammates (indices >= trackedTeammates.Count in ddTeammates)
+                        // for BOTH placed AND unplaced combatants BEFORE any CanInitiateCombat early exit so unplaced teammates can
+                        // fight either standalone OR stacked with placed defenders on the same tile!
+                        ulong unplacedExtraTmMask = 0UL;
+                        if ((item.CanInitiateCombat || item.IsUnplacedCombatant) &&
+                            br.EffectiveDistribution.CanMove && br.EffectiveDistribution.MaxSteps >= 1 &&
+                            ddTeammates.Count > trackedTeammates.Count)
+                        {
+                            bool monsterHasStep = item.IsUnplacedCombatant
+                                ? board.ActiveDirectedEdgeCount > 0
+                                : (board.Contains(item.EvalState.CurrentLandId) && board.GetValidNeighbors(item.EvalState.CurrentLandId).Count > 0);
+                            if (monsterHasStep)
+                            {
+                                for (int uti = trackedTeammates.Count; uti < ddTeammates.Count && uti < 63; uti++)
+                                {
+                                    var ut = ddTeammates[uti];
+                                    if (ut == null || !ut.IsAlive || ut.IsConfirmedAbsent || ut.IsPresenceQuarantined || !ut.CanBeAttacked) continue;
+                                    bool utTaunt = item.EvalState.IsTaunted && item.EvalState.TauntTargetPlayerId == ut.PlayerId;
+                                    if (item.EvalState.RequiresCrimeTarget && ut.CrimeNum <= 0 && !utTaunt) continue;
+                                    unplacedExtraTmMask |= (1UL << uti);
+                                }
+                            }
+                        }
                         if (item.IsUnplacedCombatant && br.EffectiveDistribution.CanMove)
                         {
-                            // R5-H13 + R6-M1 + V13-R1-H6 + R3-H1 (Recheck #3): Group reachable victims of an unplaced
-                            // combatant by effective tile so stacked defenders stay in the same encounter group!
+                            // R5-H13 + R6-M1 + V13-R1-H6 + R3-H1 + R4-H2: Group reachable victims of an unplaced
+                            // combatant by effective tile AND include unplaced teammates in unkPosTmMask so they can
+                            // fight either standalone OR stacked with placed defenders!
                             bool unplacedActorHit = !actorStealthNoCombat && !preWalkActorGuarDead &&
                                 CanUnplacedCombatantReachActor(
                                     board, item.EvalState, br.EffectiveDistribution, postStateAfterGuar,
                                     origSelf, br.EffectiveActorLandId, knownBornTiles);
                             var byTile = new Dictionary<int, (bool ActorHit, ulong TmMask)>(4);
                             bool unkPosActorHit = false;
-                            ulong unkPosTmMask = 0UL;
+                            ulong unkPosTmMask = unplacedExtraTmMask;
                             if (unplacedActorHit)
                             {
                                 if (postStateAfterGuar.IsActorTeleportDestinationUnknown || br.EffectiveActorLandId < 0)
@@ -473,10 +497,10 @@ namespace MonsterPathPredictor.Core
                             }
                             if (byTile.Count > 0 || unkPosActorHit || unkPosTmMask != 0UL)
                             {
-                                var encList = new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(byTile.Count + 1);
+                                var encList = new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(byTile.Count + 2);
                                 foreach (var ekv in byTile)
                                     encList.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(ekv.Value.ActorHit || unkPosActorHit, ekv.Value.TmMask | unkPosTmMask));
-                                if (encList.Count == 0 && (unkPosActorHit || unkPosTmMask != 0UL))
+                                if (unkPosActorHit || unkPosTmMask != 0UL)
                                     encList.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(unkPosActorHit, unkPosTmMask));
                                 RecordCombatWorldEncounters(postStateAfterGuar, br.EffectiveActorLandId, encList.ToArray());
                             }
@@ -517,29 +541,6 @@ namespace MonsterPathPredictor.Core
                         }
 
                         if (!item.CanInitiateCombat) continue;
-
-                        if (br.EffectiveDistribution.CanMove && br.EffectiveDistribution.MaxSteps >= 1 && ddTeammates.Count > trackedTeammates.Count)
-                        {
-                            // V13-R1-H6: Unplaced living teammates (indices >= trackedTeammates.Count in ddTeammates) could occupy
-                            // any reachable tile on the board and get attacked by this combatant before later direct-damage skills!
-                            bool monsterHasStep = item.IsUnplacedCombatant
-                                ? board.ActiveDirectedEdgeCount > 0
-                                : (board.Contains(item.EvalState.CurrentLandId) && board.GetValidNeighbors(item.EvalState.CurrentLandId).Count > 0);
-                            if (monsterHasStep)
-                            {
-                                ulong unplacedExtraTmMask = 0UL;
-                                for (int uti = trackedTeammates.Count; uti < ddTeammates.Count && uti < 63; uti++)
-                                {
-                                    var ut = ddTeammates[uti];
-                                    if (ut == null || !ut.IsAlive || ut.IsConfirmedAbsent || ut.IsPresenceQuarantined || !ut.CanBeAttacked) continue;
-                                    if (item.EvalState.RequiresCrimeTarget && ut.CrimeNum <= 0) continue;
-                                    unplacedExtraTmMask |= (1UL << uti);
-                                }
-                                if (unplacedExtraTmMask != 0UL)
-                                    RecordCombatWorldEncounters(postStateAfterGuar, br.EffectiveActorLandId,
-                                        new[] { new LandingDirectDamageSimulator.ExternalCombatEncounter(false, unplacedExtraTmMask) });
-                            }
-                        }
 
                         for (int wvi = 0; wvi < walkVariants.Count; wvi++)
                         {
@@ -669,7 +670,7 @@ namespace MonsterPathPredictor.Core
                                     var grp = eval.EncounterDefenderGroups[gi];
                                     if (grp == null || grp.Count == 0) continue;
                                     bool grpActorHit = false;
-                                    ulong grpTmMask = 0UL;
+                                    ulong grpTmMask = unplacedExtraTmMask;
                                     for (int di = 0; di < grp.Count; di++)
                                     {
                                         long dpid = grp[di];
@@ -683,15 +684,20 @@ namespace MonsterPathPredictor.Core
                                     if (grpActorHit || grpTmMask != 0UL)
                                     {
                                         if (grpActorHit) anyGrpActorHit = true;
-                                        walkEncounters ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(eval.EncounterDefenderGroups.Count);
+                                        walkEncounters ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(eval.EncounterDefenderGroups.Count + 1);
                                         walkEncounters.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(grpActorHit, grpTmMask));
                                     }
                                 }
                             }
                             if (grouped != null && grouped.HasPositiveSupport && !actorStealthNoCombat && !preWalkActorGuarDead && !anyGrpActorHit)
                             {
+                                walkEncounters ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(2);
+                                walkEncounters.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(true, unplacedExtraTmMask));
+                            }
+                            if (unplacedExtraTmMask != 0UL)
+                            {
                                 walkEncounters ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(1);
-                                walkEncounters.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(true, 0UL));
+                                walkEncounters.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(false, unplacedExtraTmMask));
                             }
                             if (unkBornEntry != null && unkBornEntry.HasPositiveSupport && !actorStealthNoCombat && !preWalkActorGuarDead)
                             {
@@ -704,7 +710,7 @@ namespace MonsterPathPredictor.Core
                             if (walkActorFromUnknownBorn)
                             {
                                 RecordCombatWorldEncounters(wState, br.EffectiveActorLandId,
-                                    new[] { new LandingDirectDamageSimulator.ExternalCombatEncounter(true, 0UL) },
+                                    new[] { new LandingDirectDamageSimulator.ExternalCombatEncounter(true, unplacedExtraTmMask) },
                                     forceActorUnk: true, actorKnownBornFallback: knownBornTiles != null && knownBornTiles.Count > 0);
                             }
 

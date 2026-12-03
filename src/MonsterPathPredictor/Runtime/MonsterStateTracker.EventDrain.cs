@@ -885,13 +885,15 @@ namespace MonsterPathPredictor.Runtime
                 return;
             }
 
-            // D3-H3: Include retirement markers (_retiredMonsterSec / _retiredZeroHpWardenIds) so a same-ID
-            // respawn after retirement ALWAYS opens a replacement incarnation with a pre-spawn cutoff and clears
-            // any late pre-spawn scalar/AddMove deltas from the outgoing monster.
+            // D3-H3 + R4-M5 + R4-M6: Include snapshot-only identities (_snapshotMonsterIdentityByUnit /
+            // _lastMonsterIncarnationByUnit) and retirement markers so a same-ID replacement after a room snapshot
+            // ALWAYS opens a new incarnation and clears stale live ATK / cooldown / V13 state!
             bool hasExistingIncarnation = pe.ClosesPriorIncarnation ||
                                           _memories.ContainsKey(pe.UnitId) ||
                                           _rosterAliveMonsterIds.Contains(pe.UnitId) ||
                                           _lastExplicitSpawnByUnit.ContainsKey(pe.UnitId) ||
+                                          _snapshotMonsterIdentityByUnit.ContainsKey(pe.UnitId) ||
+                                          _lastMonsterIncarnationByUnit.ContainsKey(pe.UnitId) ||
                                           _retiredLethalMonsterByUnit.ContainsKey(pe.UnitId) ||
                                           _retiredMonsterSec.ContainsKey(pe.UnitId) ||
                                           _retiredZeroHpWardenIds.Contains(pe.UnitId);

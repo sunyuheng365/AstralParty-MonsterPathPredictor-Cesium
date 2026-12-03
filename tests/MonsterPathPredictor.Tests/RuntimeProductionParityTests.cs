@@ -4400,6 +4400,265 @@ namespace MonsterPathPredictor.Tests
             string serialized = CesiumLoader.SDK.Manifests.SdkManifest.Serialize(modAttr, "MonsterPathPredictor");
             Assert.Contains("\"version\":\"" + expectedBaseVer + "\"", serialized, StringComparison.Ordinal);
         }
+
+        [Fact]
+        public void V13_R4_Batch4B_RuntimeReplacementHygieneAndManifestSync()
+        {
+            var tracker = CreateActiveTracker(roomId: 994, startTime: 995);
+            SetField(tracker, "_matchGeneration", 1);
+            SetField(tracker, "_capturedMapIndex", 0);
+            var ringNodes = new List<LandNodeSnapshot>();
+            for (int i = 0; i < 12; i++)
+                ringNodes.Add(new LandNodeSnapshot(i, new[] { (i + 1) % 12, (i + 11) % 12 }));
+            tracker.NotifyBoardTopologyChanged(new BoardGraph(ringNodes));
+            var cdTracker = GetField<MonsterSkillCooldownTracker>(tracker, "_skillCooldownTracker");
+            var liveAtkMap = GetField<Dictionary<long, (int Value, long Seq)>>(tracker, "_protocolLiveAtkByMonster");
+            var tryReadAtkMi = typeof(MonsterStateTracker).GetMethod("TryReadMonsterLiveAttack", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(tryReadAtkMi);
+
+            bool ReadLiveAtk(long monsterId, out int atkVal)
+            {
+                object[] args = new object[] { null, monsterId, 0 };
+                bool ok = (bool)tryReadAtkMi.Invoke(tracker, args);
+                atkVal = (int)args[2];
+                return ok;
+            }
+
+            UpdateHeroAttrS2C MakePirateCast(long id)
+            {
+                var attr = new UpdateHeroAttrS2C { PlayerId = id, Cause = new CauseOrigin { S = CauseOrigin.Types.source.Skill, Id = MonsterDiceModel.SkillIdPirateShot_100401 } };
+                attr.EffectDatas.Add(new HeroAttrEffect { PlayerId = 1, Hp = new HeroHpChangeS2C { PlayerId = 1, ChangeHp = -4, RealChangeHp = -4, CurrHp = 6, RealHp = 6, MaxHp = 10 } });
+                return attr;
+            }
+
+            // R4-M5: Start Round 5 with Pirate 44 (UniqueNum=1, PveBossActive=true) and Firecracker 55 (UniqueNum=1) via 1003 snapshot.
+            var initRoom = new Room { Id = 994, StartTime = 995, Round = 5, MapIndex = 0, Difficulty = 2, State = Room.Types.State.Running, PveBossActive = true };
+            initRoom.Monsters.Add(new Player { Id = 44, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 1, Hp = 100, MaxHp = 100, NodeId = 2 } });
+            initRoom.Monsters.Add(new Player { Id = 55, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdFirecracker_1016, UniqueNum = 1, Hp = 100, MaxHp = 100, NodeId = 4 } });
+            Invoke(tracker, "OnFullRoomSnapshotNotify", initRoom);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+
+            // Initial Pirate 44 cast via 1040 Skill/100401 -> CD 3 in R5, 2 in R6.
+            Invoke(tracker, "OnHeroAttrUpdated", MakePirateCast(44));
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(44, 5, out int cd1R5) && cd1R5 == 3);
+            Assert.True(cdTracker.TryGetRemaining(44, 6, out int cd1R6) && cd1R6 == 2);
+
+            // R4-M5a: Same-ID 1018 replacement (UniqueNum=2, omitted SkillCds) drained BEFORE new 1040 -> resets to 0, then new 1040 records 3/2!
+            Invoke(tracker, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = new Player { Id = 44, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 2, Hp = 100, MaxHp = 100, NodeId = 2 } } });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(44, 5, out int cdAfter1018) && cdAfter1018 == 0);
+            Invoke(tracker, "OnHeroAttrUpdated", MakePirateCast(44));
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(44, 5, out int cd2R5) && cd2R5 == 3);
+            Assert.True(cdTracker.TryGetRemaining(44, 6, out int cd2R6) && cd2R6 == 2);
+
+            // R4-M5b: Same-ID 1018 replacement (UniqueNum=3) + new 1040 delivered BEFORE a single drain -> MUST still record 3/2!
+            Invoke(tracker, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = new Player { Id = 44, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 3, Hp = 100, MaxHp = 100, NodeId = 2 } } });
+            Invoke(tracker, "OnHeroAttrUpdated", MakePirateCast(44));
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(44, 5, out int cd3R5) && cd3R5 == 3);
+            Assert.True(cdTracker.TryGetRemaining(44, 6, out int cd3R6) && cd3R6 == 2);
+
+            // R4-M5c (Control): Retransmitted duplicate 1018 (same UniqueNum=3) preserves 3/2!
+            Invoke(tracker, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = new Player { Id = 44, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 3, Hp = 100, MaxHp = 100, NodeId = 2 } } });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(44, 5, out int cdDupR5) && cdDupR5 == 3);
+            Assert.True(cdTracker.TryGetRemaining(44, 6, out int cdDupR6) && cdDupR6 == 2);
+
+            // R4-M5d: Same-ID 1113 replacement (UniqueNum=4, omitted SkillCds) + new 1040 delivered BEFORE a single drain -> MUST record 3/2!
+            var snapReplace = new Room { Id = 994, StartTime = 995, Round = 5, MapIndex = 0, Difficulty = 2, State = Room.Types.State.Running, PveBossActive = true };
+            snapReplace.Monsters.Add(new Player { Id = 44, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 4, Hp = 100, MaxHp = 100, NodeId = 2 } });
+            snapReplace.Monsters.Add(new Player { Id = 55, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdFirecracker_1016, UniqueNum = 1, Hp = 100, MaxHp = 100, NodeId = 4 } });
+            Invoke(tracker, "OnReplaySnapshotNotify", snapReplace);
+            Invoke(tracker, "OnHeroAttrUpdated", MakePirateCast(44));
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(cdTracker.TryGetRemaining(44, 5, out int cd4R5) && cd4R5 == 3);
+            Assert.True(cdTracker.TryGetRemaining(44, 6, out int cd4R6) && cd4R6 == 2);
+
+            // R4-M5e (Recheck Blocker 1): Same-incarnation 1003 & 1113 snapshot supplying explicit CD=1 or sentinel CD=98
+            // after 1040 Skill/100401 MUST preserve 1/0 (or unknown for 98) against a duplicate 1040 in BOTH single-drain
+            // AND drained-between orders!
+            void AssertSameIncSnapPreservesAuthoritativeCd(bool useFullRoomSnap, bool drainBetween, int authCd, bool expectKnown)
+            {
+                var t2 = CreateActiveTracker(roomId: 996, startTime: 997);
+                SetField(t2, "_matchGeneration", 1);
+                SetField(t2, "_capturedMapIndex", 0);
+                t2.NotifyBoardTopologyChanged(new BoardGraph(ringNodes));
+                var cd2 = GetField<MonsterSkillCooldownTracker>(t2, "_skillCooldownTracker");
+                var baseRoom = new Room { Id = 996, StartTime = 997, Round = 5, MapIndex = 0, Difficulty = 2, State = Room.Types.State.Running, PveBossActive = true };
+                baseRoom.Monsters.Add(new Player { Id = 44, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 1, Hp = 100, MaxHp = 100, NodeId = 2 } });
+                Invoke(t2, "OnFullRoomSnapshotNotify", baseRoom);
+                Invoke(t2, "DrainLiveAttrAndRelocationQueues");
+
+                Invoke(t2, "OnHeroAttrUpdated", MakePirateCast(44));
+                if (drainBetween) Invoke(t2, "DrainLiveAttrAndRelocationQueues");
+
+                var authRoom = new Room { Id = 996, StartTime = 997, Round = 5, MapIndex = 0, Difficulty = 2, State = Room.Types.State.Running, PveBossActive = true };
+                var authPir = new Player { Id = 44, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, UniqueNum = 1, Hp = 100, MaxHp = 100, NodeId = 2 } };
+                authPir.Hero.SkillCds[MonsterDiceModel.SkillIdPirateShot_100401] = authCd;
+                authRoom.Monsters.Add(authPir);
+                Invoke(t2, useFullRoomSnap ? "OnFullRoomSnapshotNotify" : "OnReplaySnapshotNotify", authRoom);
+                if (drainBetween) Invoke(t2, "DrainLiveAttrAndRelocationQueues");
+
+                Invoke(t2, "OnHeroAttrUpdated", MakePirateCast(44));
+                Invoke(t2, "DrainLiveAttrAndRelocationQueues");
+                if (expectKnown)
+                {
+                    Assert.True(cd2.TryGetRemaining(44, 5, out int r5Auth) && r5Auth == authCd);
+                    Assert.True(cd2.TryGetRemaining(44, 6, out int r6Auth) && r6Auth == Math.Max(0, authCd - 1));
+                }
+                else
+                {
+                    Assert.False(cd2.TryGetRemaining(44, 5, out _));
+                }
+            }
+            AssertSameIncSnapPreservesAuthoritativeCd(useFullRoomSnap: true, drainBetween: false, authCd: 1, expectKnown: true);
+            AssertSameIncSnapPreservesAuthoritativeCd(useFullRoomSnap: true, drainBetween: true, authCd: 1, expectKnown: true);
+            AssertSameIncSnapPreservesAuthoritativeCd(useFullRoomSnap: false, drainBetween: false, authCd: 1, expectKnown: true);
+            AssertSameIncSnapPreservesAuthoritativeCd(useFullRoomSnap: false, drainBetween: true, authCd: 1, expectKnown: true);
+            AssertSameIncSnapPreservesAuthoritativeCd(useFullRoomSnap: true, drainBetween: false, authCd: 98, expectKnown: false);
+            AssertSameIncSnapPreservesAuthoritativeCd(useFullRoomSnap: true, drainBetween: true, authCd: 98, expectKnown: false);
+            AssertSameIncSnapPreservesAuthoritativeCd(useFullRoomSnap: false, drainBetween: false, authCd: 98, expectKnown: false);
+            AssertSameIncSnapPreservesAuthoritativeCd(useFullRoomSnap: false, drainBetween: true, authCd: 98, expectKnown: false);
+
+            // R4-M6: Snapshot-only Firecracker 55 (UniqueNum=1) gets 1040 CurrAtk=9, then 1018 replacement (UniqueNum=2) MUST clear stale live ATK!
+            var fcAtk9 = new UpdateHeroAttrS2C { PlayerId = 55 };
+            fcAtk9.EffectDatas.Add(new HeroAttrEffect { PlayerId = 55, Atk = new HeroAtkChangeS2C { PlayerId = 55, CurrAtk = 9 } });
+            Invoke(tracker, "OnHeroAttrUpdated", fcAtk9);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(ReadLiveAtk(55, out int atkBefore) && atkBefore == 9);
+            Assert.True(liveAtkMap.ContainsKey(55L));
+
+            Invoke(tracker, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = new Player { Id = 55, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdFirecracker_1016, UniqueNum = 2, Hp = 100, MaxHp = 100, NodeId = 4 } } });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(ReadLiveAtk(55, out _));
+            Assert.False(liveAtkMap.ContainsKey(55L));
+
+            // R4-M6 (Control 1): Fresh 1040 CurrAtk=4 after replacement + duplicate 1018 (same UniqueNum=2) retains ATK=4!
+            var fcAtk4 = new UpdateHeroAttrS2C { PlayerId = 55 };
+            fcAtk4.EffectDatas.Add(new HeroAttrEffect { PlayerId = 55, Atk = new HeroAtkChangeS2C { PlayerId = 55, CurrAtk = 4 } });
+            Invoke(tracker, "OnHeroAttrUpdated", fcAtk4);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(ReadLiveAtk(55, out int atk4) && atk4 == 4);
+            Invoke(tracker, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = new Player { Id = 55, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdFirecracker_1016, UniqueNum = 2, Hp = 100, MaxHp = 100, NodeId = 4 } } });
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(ReadLiveAtk(55, out int atk4Dup) && atk4Dup == 4);
+
+            // R4-M6 (Control 2): Same-ID 1018 replacement (UniqueNum=3) + fresh 1040 CurrAtk=6 before single drain preserves new incarnation's ATK=6!
+            Invoke(tracker, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = new Player { Id = 55, Hero = new Hero { HeroId = MonsterDiceModel.HeroIdFirecracker_1016, UniqueNum = 3, Hp = 100, MaxHp = 100, NodeId = 4 } } });
+            var fcAtk6 = new UpdateHeroAttrS2C { PlayerId = 55 };
+            fcAtk6.EffectDatas.Add(new HeroAttrEffect { PlayerId = 55, Atk = new HeroAtkChangeS2C { PlayerId = 55, CurrAtk = 6 } });
+            Invoke(tracker, "OnHeroAttrUpdated", fcAtk6);
+            Invoke(tracker, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(ReadLiveAtk(55, out int atk6) && atk6 == 6);
+
+            // Round 4 version sync: [ModManifest] + AssemblyInformationalVersion + SdkManifest.Serialize MUST all report 1.3.3!
+            var modAsm = typeof(ModEntry).Assembly;
+            var modAttr = (CesiumLoader.SDK.Manifests.ModManifestAttribute)System.Attribute.GetCustomAttribute(modAsm, typeof(CesiumLoader.SDK.Manifests.ModManifestAttribute));
+            Assert.NotNull(modAttr);
+            Assert.Equal("1.3.3", modAttr.Version);
+            var infoVerAttr = (System.Reflection.AssemblyInformationalVersionAttribute)System.Attribute.GetCustomAttribute(modAsm, typeof(System.Reflection.AssemblyInformationalVersionAttribute));
+            Assert.NotNull(infoVerAttr);
+            Assert.Equal("1.3.3", infoVerAttr.InformationalVersion.Split('+')[0]);
+            string serialized = CesiumLoader.SDK.Manifests.SdkManifest.Serialize(modAttr, "MonsterPathPredictor");
+            Assert.Contains("\"version\":\"1.3.3\"", serialized, StringComparison.Ordinal);
+
+            // R4-H2 + R4-M4 (Recheck #2 runtime path): PopulateLogicalThreatRoster -> LandingThreatCache MUST carry
+            // known off-board movement-only Guard at its ActionOrderRank without setting global threatRosterIncomplete!
+            var rtBoardNodes = new List<LandNodeSnapshot>(16);
+            for (int i = 0; i < 16; i++)
+                rtBoardNodes.Add(new LandNodeSnapshot(i, new[] { (i + 1) % 16, (i + 15) % 16 }));
+            var rtBoard = new BoardGraph(rtBoardNodes);
+            var rtCache = new LandingThreatCache();
+            var rtCtx = new LandingEvaluationContext { Difficulty = 2 };
+
+            // 1) R4-H2 runtime path: unplaced Guard (rank 1) + placed Pirate (rank 2) + unplaced rival P2 (5/15 HP) + P1 (4/15 HP)
+            //    => Guard carried through, LandingThreatCache returns 0-4, Pirate present, possible KO, High, HasUnresolvedThreats=true!
+            var rtGuard = new LiveMonsterInfo
+            {
+                State = new MonsterState
+                {
+                    MonsterId = 701, HeroId = 1002, Name = "守卫", CurrentLandId = -1,
+                    Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                    ActionWeight = 10, SpawnSequence = 1, IsNormalAggressive = true, InitiatesMovementCombat = true,
+                    DiceMode = MonsterDiceMode.StandardUniform1To10
+                }
+            };
+            var rtPirate = new LiveMonsterInfo
+            {
+                State = new MonsterState
+                {
+                    MonsterId = 702, HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, Name = "海盗王嘎呜", CurrentLandId = 12,
+                    Hp = 100, MaxHp = 100, HasHp = true, HasCompleteBuffInventory = true,
+                    ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0,
+                    ActionWeight = 10, SpawnSequence = 2, IsNormalAggressive = false, InitiatesMovementCombat = false,
+                    DiceMode = MonsterDiceMode.ImmovableZero
+                }
+            };
+            var h2Roster = new List<LiveMonsterInfo> { rtGuard, rtPirate };
+            MonsterActionOrder.SortAndAssign(h2Roster, m => m.State);
+            bool h2Incomplete = false;
+            var h2Rendered = new List<LiveMonsterInfo>();
+            tracker.PopulateLogicalThreatRoster(h2Roster, h2Rendered, new HashSet<long>(), ref h2Incomplete);
+            Assert.False(h2Incomplete);
+            Assert.Equal(2, tracker.LatestLogicalThreatMonsters.Count);
+            Assert.Empty(h2Rendered);
+            var rtP1H2 = new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 1, Hp = 4, MaxHp = 15, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true };
+            var rtP2H2Unp = new TrackedPlayer { PlayerId = 2, Slot = 1, LandId = -1, BornLandId = 1, Hp = 5, MaxHp = 15, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true };
+            var h2Sums = rtCache.GetOrComputeWithRevision(rtBoard, tracker.LatestLogicalThreatMonsters, new[] { rtP1H2, rtP2H2Unp }, 1, new[] { 1 }, 1, 1, LandingThreatPredictor.DefaultMaxDisplayEntries, h2Incomplete, rtCtx);
+            Assert.Single(h2Sums);
+            Assert.Equal(0, h2Sums[0].TotalDirectDamageMin);
+            Assert.Equal(4, h2Sums[0].TotalDirectDamageMax);
+            Assert.True(h2Sums[0].DirectDamageLethalRisk);
+            Assert.Equal(LandingThreatSeverity.High, h2Sums[0].Severity);
+            Assert.True(h2Sums[0].HasUnresolvedThreats);
+            Assert.Contains(h2Sums[0].DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdPirateBoss_1004);
+
+            // 2) R4-M4 runtime path: Pirate (rank 1, placed) -> unplaced Guard (rank 2) on MaxHp=3 unknown-HP AND fixed 1..3 HP
+            //    => DirectDamageLethalCertain=true AND HasUnresolvedThreats=false; non-lethal MaxHp=10 => HasUnresolvedThreats=true!
+            var rtPirFirst = new LiveMonsterInfo
+            {
+                State = new MonsterState
+                {
+                    MonsterId = 703, HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, Name = "海盗王嘎呜", CurrentLandId = 0,
+                    Hp = 100, MaxHp = 100, HasHp = true, HasCompleteBuffInventory = true,
+                    ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0,
+                    ActionWeight = 10, SpawnSequence = 1, IsNormalAggressive = false, InitiatesMovementCombat = false,
+                    DiceMode = MonsterDiceMode.ImmovableZero
+                }
+            };
+            var rtGuardSecond = new LiveMonsterInfo
+            {
+                State = new MonsterState
+                {
+                    MonsterId = 704, HeroId = 1002, Name = "守卫", CurrentLandId = -1,
+                    Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                    ActionWeight = 10, SpawnSequence = 2, IsNormalAggressive = true, InitiatesMovementCombat = true,
+                    DiceMode = MonsterDiceMode.StandardUniform1To10
+                }
+            };
+            var m4Roster = new List<LiveMonsterInfo> { rtPirFirst, rtGuardSecond };
+            MonsterActionOrder.SortAndAssign(m4Roster, m => m.State);
+            bool m4Incomplete = false;
+            tracker.PopulateLogicalThreatRoster(m4Roster, new List<LiveMonsterInfo>(), new HashSet<long>(), ref m4Incomplete);
+            Assert.False(m4Incomplete);
+            var rtP1Cap3 = new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 1, Hp = 0, MaxHp = 3, HasHp = false, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true };
+            var m4UnkSum = rtCache.GetOrComputeWithRevision(rtBoard, tracker.LatestLogicalThreatMonsters, new[] { rtP1Cap3 }, 1, new[] { 1 }, 1, 2, LandingThreatPredictor.DefaultMaxDisplayEntries, m4Incomplete, rtCtx);
+            Assert.True(m4UnkSum[0].DirectDamageLethalCertain);
+            Assert.False(m4UnkSum[0].HasUnresolvedThreats);
+            for (int fhp = 1; fhp <= 3; fhp++)
+            {
+                var rtP1Fix = new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 1, Hp = fhp, MaxHp = 3, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true };
+                var m4FixSum = rtCache.GetOrComputeWithRevision(rtBoard, tracker.LatestLogicalThreatMonsters, new[] { rtP1Fix }, 1, new[] { 1 }, 1, 10 + fhp, LandingThreatPredictor.DefaultMaxDisplayEntries, m4Incomplete, rtCtx);
+                Assert.True(m4FixSum[0].DirectDamageLethalCertain);
+                Assert.False(m4FixSum[0].HasUnresolvedThreats);
+            }
+            var rtP1Surv = new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 1, Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true };
+            var m4SurvSum = rtCache.GetOrComputeWithRevision(rtBoard, tracker.LatestLogicalThreatMonsters, new[] { rtP1Surv }, 1, new[] { 1 }, 1, 20, LandingThreatPredictor.DefaultMaxDisplayEntries, m4Incomplete, rtCtx);
+            Assert.False(m4SurvSum[0].DirectDamageLethalCertain);
+            Assert.True(m4SurvSum[0].HasUnresolvedThreats);
+        }
     }
 }
 #endif

@@ -244,9 +244,9 @@ namespace MonsterPathPredictor.Core
                 if (matchedEncounters.Count == 1)
                 {
                     var enc = matchedEncounters[0];
-                    if (enc.ActorHit)
+                    if (enc.ActorHit && h.Players[0].MinHp > 1)
                     {
-                        if (h.Players[0].MinHp > 1) h.Players[0].MinHp = 1;
+                        h.Players[0].MinHp = 1;
                         h.ActorCombatPossible = true;
                     }
                     if (enc.TmMask != 0UL)
@@ -273,9 +273,9 @@ namespace MonsterPathPredictor.Core
                     var enc = matchedEncounters[mi];
                     var eh = h.Clone();
                     eh.ProbabilityWeight = splitW;
-                    if (enc.ActorHit)
+                    if (enc.ActorHit && eh.Players[0].MinHp > 1)
                     {
-                        if (eh.Players[0].MinHp > 1) eh.Players[0].MinHp = 1;
+                        eh.Players[0].MinHp = 1;
                         eh.ActorCombatPossible = true;
                     }
                     if (enc.TmMask != 0UL)
@@ -320,11 +320,14 @@ namespace MonsterPathPredictor.Core
                             : (actorPossibleCombatLands != null && actorPossibleCombatLands.Contains(h.Players[0].EffectiveLandId)));
                     if (actorHitInHistory)
                     {
-                        // R3-H1: Earlier movement combat can injure a surviving evaluated actor down to 1 HP while leaving
-                        // MaxHp unchanged (preserving surviving-actor movement/Crane semantics without reclassifying combat loss as direct damage).
+                        // R3-H1 + R4-M4: Earlier movement combat can injure a surviving evaluated actor down to 1 HP while leaving
+                        // MaxHp unchanged; only mark ActorCombatPossible when combat actually lowers MinHp (so combat
+                        // never masks an already-pure direct-damage KO when MinHp was already <= 1)!
                         if (h.Players[0].MinHp > 1)
+                        {
                             h.Players[0].MinHp = 1;
-                        h.ActorCombatPossible = true;
+                            h.ActorCombatPossible = true;
+                        }
                     }
                 }
                 for (int ti = 0; ti + 1 < h.Players.Length && ti < 63; ti++)
@@ -525,8 +528,10 @@ namespace MonsterPathPredictor.Core
             int totalExtraFlatRedMax = baseExtraFlat + Math.Max(extraPartnerReduceMin > 0 ? extraPartnerReduceMin : 0, extraPartnerReduceMax > 0 ? extraPartnerReduceMax : 0);
             int vulnStacks = meta.SkillDamageVulnStacks > 0 ? meta.SkillDamageVulnStacks : (meta.HasSkillDamageVuln ? 1 : 0);
 
-            int effPreHpMin = ps.HasHp ? Math.Max(1, ps.MinHp) : 0;
-            int effPreHpMax = ps.HasHp ? ps.MaxHp : 0;
+            // R4-M3 + R4-L1: Always pass tightened surviving HP bounds (even when HasHp == false!) so post-heal
+            // floors (Gourd Drink / Immortal Brew) and winner-comparison lower bounds accurately gate Whetstone <= 50%!
+            int effPreHpMin = Math.Max(1, ps.MinHp);
+            int effPreHpMax = ps.MaxHp < int.MaxValue ? ps.MaxHp : 0;
             MonsterDiceModel.GetFeasibleSkillDamageBounds(
                 effBaseMin,
                 hasCompleteBuffInventory: meta.HasCompleteBuffInventory,
@@ -578,25 +583,99 @@ namespace MonsterPathPredictor.Core
                     out maxDmg);
             }
 
+            bool forceZeroMin = false;
             if (ps.ShieldConsumed && !meta.HasCompleteBuffInventory)
             {
                 // V13-R1-M8: An incomplete buff inventory can legally carry arbitrary stacks of 5006001 (-2 per stack)
                 // alongside 5007002 (-1), Nancy (-1), Whetstone (-1), and Partner 306 (-1), so no positive damage
                 // floor can be guaranteed even after a single-hit 1071101 shield has been spent!
                 minDmg = 0;
+                forceZeroMin = true;
             }
             else if (ps.ShieldPossibleUnobserved)
             {
                 // V13-R1-M6: Folded complete-inventory histories can also carry an uncertain shield — preserve 0-dmg outcome!
                 minDmg = 0;
+                forceZeroMin = true;
                 ps.ShieldPossibleUnobserved = false;
                 ps.ShieldConsumed = true;
             }
 
+            // R4-M3: When pre-hit HP straddles Whetstone's <=50% threshold (whetThresh = MaxHpCap / 2), evaluate
+            // low [effPreHpMin..whetThresh] (Whetstone active) and high [whetThresh+1..effPreHpMax] (Whetstone inactive)
+            // separately so the high-HP damage max is NEVER subtracted from the low-HP floor to fabricate a bogus KO!
+            bool straddlesWhetstone = !unboundedUpper &&
+                                      meta.HasWhetstoneBuff &&
+                                      !meta.HasWhetstoneActiveBuff &&
+                                      ps.MaxHpCap > 0 &&
+                                      effPreHpMin <= (ps.MaxHpCap / 2) &&
+                                      (effPreHpMax == 0 || effPreHpMax > (ps.MaxHpCap / 2));
+            int whetThresh = straddlesWhetstone ? (ps.MaxHpCap / 2) : 0;
+            int lowMaxDmg = maxDmg;
+            int highMinDmg = minDmg;
+            if (straddlesWhetstone)
+            {
+                MonsterDiceModel.GetFeasibleSkillDamageBounds(
+                    effBaseMax,
+                    hasCompleteBuffInventory: meta.HasCompleteBuffInventory,
+                    hasActiveShield1071101: false,
+                    hasMapMinusTwo8000001: meta.HasMapDamageMinusTwo,
+                    hasUnconditionalMinusOne: hasUncondMinus,
+                    hasWhetstone50082: true,
+                    hasWhetstoneActive5008202: true,
+                    preHpMin: effPreHpMin,
+                    preHpMax: whetThresh,
+                    maxHp: ps.MaxHpCap,
+                    hasNancyFirewall1201202: meta.HasNancyFirewallBuff,
+                    hasNancyPassive1201301: meta.HasNancyPvePassiveBuff,
+                    distanceSteps: distanceSteps,
+                    hasVulnPlusOne2000801: meta.HasSkillDamageVuln,
+                    hasTrueCulpritPlusTwo10671302: meta.HasTrueCulpritMark,
+                    allowUnobservedTrueCulprit: allowUnobsTc,
+                    allowUnobservedMapMinusTwo: allowUnobsMapShield,
+                    extraFlatReductionMin: totalExtraFlatRedMin,
+                    extraFlatReductionMax: totalExtraFlatRedMax,
+                    vulnPlusOneStacks: vulnStacks,
+                    out _,
+                    out lowMaxDmg);
+                if (!forceZeroMin && effPreHpMax > whetThresh)
+                {
+                    MonsterDiceModel.GetFeasibleSkillDamageBounds(
+                        effBaseMin,
+                        hasCompleteBuffInventory: meta.HasCompleteBuffInventory,
+                        hasActiveShield1071101: false,
+                        hasMapMinusTwo8000001: meta.HasMapDamageMinusTwo,
+                        hasUnconditionalMinusOne: hasUncondMinus,
+                        hasWhetstone50082: false,
+                        hasWhetstoneActive5008202: false,
+                        preHpMin: whetThresh + 1,
+                        preHpMax: effPreHpMax,
+                        maxHp: ps.MaxHpCap,
+                        hasNancyFirewall1201202: meta.HasNancyFirewallBuff,
+                        hasNancyPassive1201301: meta.HasNancyPvePassiveBuff,
+                        distanceSteps: distanceSteps,
+                        hasVulnPlusOne2000801: meta.HasSkillDamageVuln,
+                        hasTrueCulpritPlusTwo10671302: meta.HasTrueCulpritMark,
+                        allowUnobservedTrueCulprit: allowUnobsTc,
+                        allowUnobservedMapMinusTwo: allowUnobsMapShield,
+                        extraFlatReductionMin: totalExtraFlatRedMin,
+                        extraFlatReductionMax: totalExtraFlatRedMax,
+                        vulnPlusOneStacks: vulnStacks,
+                        out highMinDmg,
+                        out _);
+                }
+            }
+
             if (ps.HasHp)
             {
-                int nextMin = unboundedUpper ? 0 : (ps.MinHp - maxDmg);
-                int nextMax = ps.MaxHp - minDmg;
+                int nextMin = unboundedUpper
+                    ? 0
+                    : (straddlesWhetstone && ps.MinHp > 0
+                        ? Math.Min(effPreHpMin - lowMaxDmg, (whetThresh + 1) - maxDmg)
+                        : (ps.MinHp - maxDmg));
+                int nextMax = (straddlesWhetstone && effPreHpMax > whetThresh)
+                    ? Math.Max(whetThresh - minDmg, effPreHpMax - highMinDmg)
+                    : (ps.MaxHp - minDmg);
                 ps.MinHp = nextMin > 0 ? nextMin : 0;
                 ps.MaxHp = nextMax > 0 ? nextMax : 0;
                 if (ps.MinHp <= 0)
@@ -611,23 +690,28 @@ namespace MonsterPathPredictor.Core
             }
             else if (maxDmg > 0 || unboundedUpper)
             {
-                // V13-R1-H5 + R3-H2 (Recheck #2): When winner-comparison tightening or a guaranteed landing heal
-                // proved an unknown-HP living player has pre-hit HP >= ps.MinHp, a hit with maxDmg < ps.MinHp CANNOT
-                // KO them; propagate both the surviving floor AND any finite MaxHp upper bound to later skills!
-                int knownMinPreHp = ps.MinHp > 1 ? ps.MinHp : 1;
-                if (unboundedUpper || maxDmg >= knownMinPreHp)
+                // V13-R1-H5 + R3-H2 + R4-M3: Propagate exact surviving floor (respecting Whetstone threshold split!)
+                // and finite MaxHp upper bound to subsequent skills!
+                int worstNextMin = unboundedUpper
+                    ? 0
+                    : (straddlesWhetstone
+                        ? Math.Min(effPreHpMin - lowMaxDmg, (whetThresh + 1) - maxDmg)
+                        : (effPreHpMin - maxDmg));
+                if (unboundedUpper || worstNextMin <= 0)
                 {
                     ps.PossibleDead = true;
                     ps.DirectDamagePossibleDead = true;
                     ps.MinHp = 0;
                 }
-                else
+                else if (!ps.PossibleDead)
                 {
-                    ps.MinHp = knownMinPreHp - maxDmg;
+                    ps.MinHp = worstNextMin;
                 }
                 if (ps.MaxHp < int.MaxValue)
                 {
-                    int nextMax = ps.MaxHp - minDmg;
+                    int nextMax = (straddlesWhetstone && effPreHpMax > whetThresh)
+                        ? Math.Max(whetThresh - minDmg, effPreHpMax - highMinDmg)
+                        : (ps.MaxHp - minDmg);
                     ps.MaxHp = nextMax > 0 ? nextMax : 0;
                     if (ps.MaxHp <= 0 && minDmg > 0)
                     {

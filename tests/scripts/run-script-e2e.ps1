@@ -5,7 +5,7 @@ param(
     [string]$CacheSourceDir = $env:MPP_CACHE_DIR,
     [string]$MapsSourceDir = $env:MPP_MAPS_DIR,
     [string]$GrayCorpusFile = $env:MPP_GRAY_CORPUS_FILE,
-    [string]$ExpectedVersion = '1.3.2'
+    [string]$ExpectedVersion = '1.3.3'
 )
 
 $ErrorActionPreference = 'Stop'

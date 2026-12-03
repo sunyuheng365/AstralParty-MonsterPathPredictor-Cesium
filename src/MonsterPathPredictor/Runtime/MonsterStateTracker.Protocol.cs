@@ -288,16 +288,19 @@ namespace MonsterPathPredictor.Runtime
         {
             // Caller MUST already hold _eventOrderLock!
             long pSeq = overrideSeq > 0 ? overrideSeq : ++_nextEventSeq;
-            // D6-H6: Advance overflow-coalescing epoch barriers strictly at snapshot and unit-incarnation boundaries
-            // so overflow HP transforms NEVER fold records across a full-snapshot reset or Disappear/Spawn boundary!
+            // D6-H6 + R4-M5: Advance overflow-coalescing epoch barriers AND clear enqueue-time 1040 cast dedup
+            // strictly at snapshot and unit-incarnation boundaries so replacement monsters' 1040 receipts are
+            // NEVER swallowed regardless of queue-drain timing!
             if (kind == PresenceEventKind.FullSnapshotReset)
             {
                 _enqueuedFullSnapshotEpoch++;
+                _last1040RecordedCastByMonster.Clear();
             }
             else if ((kind == PresenceEventKind.Disappear || kind == PresenceEventKind.Spawn) && unitId > 0)
             {
                 _enqueuedUnitIncarnationEpoch.TryGetValue(unitId, out long prevUnitEpoch);
                 _enqueuedUnitIncarnationEpoch[unitId] = prevUnitEpoch + 1L;
+                _last1040RecordedCastByMonster.Remove(unitId);
             }
             long payloadHash = kind == PresenceEventKind.Spawn
                 ? ComputeSpawnPayloadHash(spawnHeroId, spawnNodeId, spawnBackId, spawnHp, hasSpawnHp, spawnMaxHp, spawnMonsterIndex, spawnUniqueNum, spawnFrontIds)

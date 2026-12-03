@@ -318,7 +318,10 @@ namespace MonsterPathPredictor.Core
                             m.HeroId == MonsterDiceModel.HeroIdPhoenix_1053;
                         if (canOffBoardSkill || canMoveDirectlyOrViaPassive || m.DiceMode == MonsterDiceMode.StandardUniform1To10)
                         {
-                            if (canOffBoardSkill || canMoveDirectlyOrViaPassive)
+                            // R4-M4: Flag global unresolved roster only for off-board skill casters; unplaced
+                            // movement-combat-only monsters (e.g. unplaced Guard) flag unresolved at their exact
+                            // action rank in EvaluateCombatCandidateWithSkills ONLY if the actor can still survive!
+                            if (canOffBoardSkill)
                                 hasUnresolvedMonsterFields = true;
                             if (canOffBoardSkill && m.HeroId == MonsterDiceModel.HeroIdCrane_1045)
                                 hasUnplacedPossibleCrane = true;

@@ -787,6 +787,17 @@ namespace MonsterPathPredictor.Tests
             Assert.True(LandingGlassSurface.TryComputeCaptureDimensions(1920f, 1080f, LandingCardVisualStyle.LiquidGlassEnhanced, out int cw2, out int ch2));
             Assert.Equal(960, cw2);
             Assert.Equal(540, ch2);
+
+            // 5) Astra R6 Low #3: Public layout helpers strictly enforce caller-supplied maxTetherPx even when < sideGapPx!
+            var tightPt = new Point2(360f, 200f);
+            OverlayPlacement.FindLocalLandingCenter(
+                tightPt, 1, 100f, 40f, OverlayTokens.CardGap, 20f, 200f,
+                maxTetherPx: 10f, 720f, 400f, null, null, default, out _, out _, out bool tightSingleOv);
+            Assert.True(tightSingleOv, "FindLocalLandingCenter must reject when sideGapPx (20) exceeds caller maxTetherPx (10).");
+            bool tightStackOk = OverlayPlacement.PlaceSameTileStackGroup(
+                tightPt, 1, new[] { new Point2(100f, 40f) }, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, 200f,
+                maxTetherPx: 10f, 720f, 400f, null, null, default, centers, out _, out _, out _);
+            Assert.False(tightStackOk, "PlaceSameTileStackGroup must reject when sideGapPx (20) exceeds caller maxTetherPx (10).");
         }
     }
 }

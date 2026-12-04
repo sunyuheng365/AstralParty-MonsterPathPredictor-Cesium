@@ -67,6 +67,10 @@ namespace MonsterPathPredictor.Runtime
         private int _lastOpaqueFloatFailH;
         private int _lastOpaqueFloatFailStageW;
         private int _lastOpaqueFloatFailStageH;
+        private float _lastOpaqueFloatFailVpX = float.NaN;
+        private float _lastOpaqueFloatFailVpY = float.NaN;
+        private float _lastOpaqueFloatFailVpW = float.NaN;
+        private float _lastOpaqueFloatFailVpH = float.NaN;
         private int _liveBackdropVersion;
 
         private const float NineSliceUploadCooldownSeconds = 1.0f;
@@ -490,7 +494,11 @@ namespace MonsterPathPredictor.Runtime
                     Math.Abs(camRect.x - _lastCamRect.x) > 0.0005f ||
                     Math.Abs(camRect.y - _lastCamRect.y) > 0.0005f ||
                     Math.Abs(camRect.width - _lastCamRect.width) > 0.0005f ||
-                    Math.Abs(camRect.height - _lastCamRect.height) > 0.0005f;
+                    Math.Abs(camRect.height - _lastCamRect.height) > 0.0005f ||
+                    Math.Abs(vpX - BackdropViewportX) >= 0.5f ||
+                    Math.Abs(vpY - BackdropViewportY) >= 0.5f ||
+                    Math.Abs(vpW - BackdropViewportW) >= 0.5f ||
+                    Math.Abs(vpH - BackdropViewportH) >= 0.5f;
                 bool camRefChanged = !ReferenceEquals(mainCamera, _cachedUrpCheckCam);
                 bool sizeOrStyleChanged = sw != _lastStageW || sh != _lastStageH || rectChanged || norm != _lastBlurStyle || camRefChanged || !HasLiveBackdrop;
                 bool camMoved = (camPos - _lastCamPos).sqrMagnitude > 0.0002f ||
@@ -542,15 +550,15 @@ namespace MonsterPathPredictor.Runtime
                 int finalW = isStrongBlur ? pyr1W : capW;
                 int finalH = isStrongBlur ? pyr1H : capH;
 
-                bool okCap = EnsureRenderTarget(ref _captureRt, ref _captureRtReqFormat, capW, capH, depthBits: 16, RenderTextureFormat.Default, requireExactFormat: false, out _, out _);
+                bool okCap = EnsureRenderTarget(ref _captureRt, ref _captureRtReqFormat, capW, capH, depthBits: 16, RenderTextureFormat.Default, requireExactFormat: false, preserveExistingOnFailure: false, out _, out _);
                 bool okP1 = true;
                 bool okP2 = true;
                 if (!isCrispPrism)
                 {
-                    okP1 = okCap && EnsureRenderTarget(ref _pyr1Rt, ref _pyr1RtReqFormat, pyr1W, pyr1H, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, out _, out _);
+                    okP1 = okCap && EnsureRenderTarget(ref _pyr1Rt, ref _pyr1RtReqFormat, pyr1W, pyr1H, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, preserveExistingOnFailure: false, out _, out _);
                     if (isStrongBlur)
                     {
-                        okP2 = okP1 && EnsureRenderTarget(ref _pyr2Rt, ref _pyr2RtReqFormat, pyr2W, pyr2H, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, out _, out _);
+                        okP2 = okP1 && EnsureRenderTarget(ref _pyr2Rt, ref _pyr2RtReqFormat, pyr2W, pyr2H, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, preserveExistingOnFailure: false, out _, out _);
                     }
                     else
                     {
@@ -573,13 +581,19 @@ namespace MonsterPathPredictor.Runtime
                     // For LiquidGlassEnhanced 3-pass RGB dispersion (Normal + Add + Add), require an alpha-free
                     // RGB111110Float target verified AFTER Create() so GPU samplers guarantee aR == aG == aB == 1.0!
                     // Keep transient query/allocation failures separate from permanent format incapability/substitution
-                    // so resize (including capped-RT viewport resize), Liquid->Enhanced transitions, or cooldown expiry recover chroma cleanly.
+                    // and compare pixel viewport bounds against the FAILED attempt so any resize/viewport shift retries immediately.
+                    bool vpChangedSinceFail =
+                        float.IsNaN(_lastOpaqueFloatFailVpW) ||
+                        Math.Abs(vpX - _lastOpaqueFloatFailVpX) >= 0.5f ||
+                        Math.Abs(vpY - _lastOpaqueFloatFailVpY) >= 0.5f ||
+                        Math.Abs(vpW - _lastOpaqueFloatFailVpW) >= 0.5f ||
+                        Math.Abs(vpH - _lastOpaqueFloatFailVpH) >= 0.5f;
                     bool resourceTransition =
                         finalW != _lastOpaqueFloatFailW ||
                         finalH != _lastOpaqueFloatFailH ||
                         sw != _lastOpaqueFloatFailStageW ||
                         sh != _lastOpaqueFloatFailStageH ||
-                        rectChanged ||
+                        vpChangedSinceFail ||
                         _lastBlurStyle != norm;
                     bool allowOpaqueFloatAttempt =
                         now >= _opaqueFloatRetryAfterTime || resourceTransition;
@@ -588,20 +602,23 @@ namespace MonsterPathPredictor.Runtime
                         bool floatSupported = SupportsOpaqueFloatRenderTarget(out bool transientQueryFailure);
                         if (floatSupported)
                         {
+                            // Preserve a working same-size Default target during opportunistic float upgrade retries,
+                            // while reclaiming incompatible sizes FIRST on required resizes to avoid peak VRAM spikes!
+                            bool preserveExistingFinal =
+                                !ReferenceEquals(_finalRt, null) && _finalRt != null &&
+                                _finalRt.width == finalW && _finalRt.height == finalH &&
+                                _finalRt.IsCreated();
                             try
                             {
                                 okFinal = EnsureRenderTarget(
                                     ref _finalRt, ref _finalRtReqFormat, finalW, finalH, depthBits: 0,
                                     RenderTextureFormat.RGB111110Float, requireExactFormat: true,
+                                    preserveExistingOnFailure: preserveExistingFinal,
                                     out finalRecreated, out bool formatSubstituted);
                                 if (okFinal)
                                 {
                                     finalGuaranteedOpaque = true;
-                                    _opaqueFloatRetryAfterTime = -999f;
-                                    _lastOpaqueFloatFailW = 0;
-                                    _lastOpaqueFloatFailH = 0;
-                                    _lastOpaqueFloatFailStageW = 0;
-                                    _lastOpaqueFloatFailStageH = 0;
+                                    ClearOpaqueFloatTransientFailure();
                                 }
                                 else if (formatSubstituted)
                                 {
@@ -611,37 +628,25 @@ namespace MonsterPathPredictor.Runtime
                                 else
                                 {
                                     // Transient Create() failure (e.g. temporary OOM / device reset): retry on transition or cooldown.
-                                    _opaqueFloatRetryAfterTime = now + OpaqueFloatRetryCooldownSeconds;
-                                    _lastOpaqueFloatFailW = finalW;
-                                    _lastOpaqueFloatFailH = finalH;
-                                    _lastOpaqueFloatFailStageW = sw;
-                                    _lastOpaqueFloatFailStageH = sh;
+                                    RecordOpaqueFloatTransientFailure(now, finalW, finalH, sw, sh, vpX, vpY, vpW, vpH);
                                 }
                             }
                             catch (Exception floatEx)
                             {
                                 if (IsPermanentBindingException(floatEx)) throw;
-                                _opaqueFloatRetryAfterTime = now + OpaqueFloatRetryCooldownSeconds;
-                                _lastOpaqueFloatFailW = finalW;
-                                _lastOpaqueFloatFailH = finalH;
-                                _lastOpaqueFloatFailStageW = sw;
-                                _lastOpaqueFloatFailStageH = sh;
+                                RecordOpaqueFloatTransientFailure(now, finalW, finalH, sw, sh, vpX, vpY, vpW, vpH);
                                 okFinal = false;
                                 finalGuaranteedOpaque = false;
                             }
                         }
                         else if (transientQueryFailure)
                         {
-                            _opaqueFloatRetryAfterTime = now + OpaqueFloatRetryCooldownSeconds;
-                            _lastOpaqueFloatFailW = finalW;
-                            _lastOpaqueFloatFailH = finalH;
-                            _lastOpaqueFloatFailStageW = sw;
-                            _lastOpaqueFloatFailStageH = sh;
+                            RecordOpaqueFloatTransientFailure(now, finalW, finalH, sw, sh, vpX, vpY, vpW, vpH);
                         }
                     }
                     if (!okFinal)
                     {
-                        okFinal = EnsureRenderTarget(ref _finalRt, ref _finalRtReqFormat, finalW, finalH, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, out finalRecreated, out _);
+                        okFinal = EnsureRenderTarget(ref _finalRt, ref _finalRtReqFormat, finalW, finalH, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, preserveExistingOnFailure: false, out finalRecreated, out _);
                         finalGuaranteedOpaque = false;
                     }
                 }
@@ -798,6 +803,33 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        private void RecordOpaqueFloatTransientFailure(
+            float now, int finalW, int finalH, int stageW, int stageH, float vpX, float vpY, float vpW, float vpH)
+        {
+            _opaqueFloatRetryAfterTime = now + OpaqueFloatRetryCooldownSeconds;
+            _lastOpaqueFloatFailW = finalW;
+            _lastOpaqueFloatFailH = finalH;
+            _lastOpaqueFloatFailStageW = stageW;
+            _lastOpaqueFloatFailStageH = stageH;
+            _lastOpaqueFloatFailVpX = vpX;
+            _lastOpaqueFloatFailVpY = vpY;
+            _lastOpaqueFloatFailVpW = vpW;
+            _lastOpaqueFloatFailVpH = vpH;
+        }
+
+        private void ClearOpaqueFloatTransientFailure()
+        {
+            _opaqueFloatRetryAfterTime = -999f;
+            _lastOpaqueFloatFailW = 0;
+            _lastOpaqueFloatFailH = 0;
+            _lastOpaqueFloatFailStageW = 0;
+            _lastOpaqueFloatFailStageH = 0;
+            _lastOpaqueFloatFailVpX = float.NaN;
+            _lastOpaqueFloatFailVpY = float.NaN;
+            _lastOpaqueFloatFailVpW = float.NaN;
+            _lastOpaqueFloatFailVpH = float.NaN;
+        }
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         internal static bool EnsureRenderTarget(
             ref RenderTexture rt,
@@ -807,6 +839,7 @@ namespace MonsterPathPredictor.Runtime
             int depthBits,
             RenderTextureFormat requestedFormat,
             bool requireExactFormat,
+            bool preserveExistingOnFailure,
             out bool recreated,
             out bool formatSubstituted)
         {
@@ -821,8 +854,16 @@ namespace MonsterPathPredictor.Runtime
                 return true;
             }
 
-            // Allocate and validate the replacement BEFORE releasing the existing working target so a failed
-            // opportunistic upgrade (e.g. Default -> RGB111110Float retry) never destroys a usable live target!
+            if (!preserveExistingOnFailure)
+            {
+                // Required size/format allocation: reclaim the incompatible old RT BEFORE allocating the
+                // replacement so downsizing under tight VRAM budgets never spikes peak memory!
+                DestroyRenderTexture(ref rt);
+                storedReqFormat = (RenderTextureFormat)(-1);
+            }
+
+            // For opportunistic same-size upgrades (preserveExistingOnFailure == true), allocate and validate
+            // the replacement BEFORE releasing the existing working target so a failed retry keeps capture live!
             RenderTexture created = null;
             bool published = false;
             try
@@ -907,11 +948,7 @@ namespace MonsterPathPredictor.Runtime
             _lastStageH = 0;
             _lastCamRect = default;
             _lastBlurStyle = LandingCardVisualStyle.Default;
-            _opaqueFloatRetryAfterTime = -999f;
-            _lastOpaqueFloatFailW = 0;
-            _lastOpaqueFloatFailH = 0;
-            _lastOpaqueFloatFailStageW = 0;
-            _lastOpaqueFloatFailStageH = 0;
+            ClearOpaqueFloatTransientFailure();
         }
 
         public void ReleaseAll()

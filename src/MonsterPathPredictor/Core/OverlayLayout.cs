@@ -225,7 +225,7 @@ namespace MonsterPathPredictor.Core
             int firstSide = preferredSide < 0 ? -1 : 1;
             float sideOffset = sideGapPx + halfW;
             float vertOffset = Math.Max(14f, Math.Min(20f, sideGapPx)) + halfH;
-            float tetherLimit = Math.Max(sideGapPx + 12f, maxTetherPx);
+            float tetherLimit = Math.Max(0f, maxTetherPx);
 
             Point2 ClampCenter(float cx, float cy) => new Point2(
                 Math.Max(minX, Math.Min(maxX, cx)),

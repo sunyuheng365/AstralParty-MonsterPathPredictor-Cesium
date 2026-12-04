@@ -814,15 +814,17 @@ namespace MonsterPathPredictor.Tests
             Assert.False((bool)denseFlag.GetValue(renderer));
             Assert.Empty(lastVisIds);
 
-            // 2) Astra R3 HIGH & MEDIUM (R1-5) + R4-3: EnsureRenderTarget tracks storedReqFormat, reads back rt.format AFTER Create(),
+            // 2) Astra R3 HIGH & MEDIUM (R1-5) + R4-3 + R6-1: EnsureRenderTarget tracks storedReqFormat, reads back rt.format AFTER Create(),
+            //    supports preserveExistingOnFailure (reclaim-first for required resizes vs transactional swap for opportunistic upgrades),
             //    and reports formatSubstituted separately from transient allocation failure!
             var ensureRtMi = typeof(LandingGlassBackdrop).GetMethod("EnsureRenderTarget", AnyStatic);
             Assert.NotNull(ensureRtMi);
             var rtParams = ensureRtMi.GetParameters();
-            Assert.Equal(9, rtParams.Length);
+            Assert.Equal(10, rtParams.Length);
             Assert.True(rtParams[1].ParameterType.IsByRef && rtParams[1].ParameterType.GetElementType() == typeof(RenderTextureFormat));
             Assert.Equal(typeof(bool), rtParams[6].ParameterType);
-            Assert.True(rtParams[8].IsOut && rtParams[8].ParameterType.GetElementType() == typeof(bool));
+            Assert.Equal(typeof(bool), rtParams[7].ParameterType);
+            Assert.True(rtParams[9].IsOut && rtParams[9].ParameterType.GetElementType() == typeof(bool));
 
             // Decode IL of EnsureRenderTarget and verify RenderTexture.Create() occurs BEFORE a post-Create get_format call!
             var opcodes = new Dictionary<int, OpCode>();
@@ -838,7 +840,8 @@ namespace MonsterPathPredictor.Tests
             var module = ensureRtMi.Module;
             int createOffset = -1;
             int postCreateGetFormatOffset = -1;
-            int destroyPrevOffset = -1;
+            int preCreateDestroyOffset = -1;
+            int postCreateDestroyOffset = -1;
             int ip = 0;
             while (ip < il.Length)
             {
@@ -859,7 +862,8 @@ namespace MonsterPathPredictor.Tests
                         }
                         else if (called != null && called.DeclaringType == typeof(LandingGlassBackdrop) && called.Name == "DestroyRenderTexture")
                         {
-                            destroyPrevOffset = opStart;
+                            if (createOffset < 0) preCreateDestroyOffset = opStart;
+                            else postCreateDestroyOffset = opStart;
                         }
                     }
                     catch { }
@@ -881,8 +885,9 @@ namespace MonsterPathPredictor.Tests
                 }
             }
             Assert.True(createOffset >= 0, "EnsureRenderTarget must call RenderTexture.Create().");
+            Assert.True(preCreateDestroyOffset >= 0 && preCreateDestroyOffset < createOffset, "EnsureRenderTarget must reclaim old RT before Create() when preserveExistingOnFailure is false.");
             Assert.True(postCreateGetFormatOffset > createOffset, "EnsureRenderTarget must read back created.format AFTER Create().");
-            Assert.True(destroyPrevOffset > postCreateGetFormatOffset, "EnsureRenderTarget must keep existing RT alive until replacement Create() + format verification succeed.");
+            Assert.True(postCreateDestroyOffset > postCreateGetFormatOffset, "EnsureRenderTarget must destroy previous RT AFTER Create() + format verification when preserveExistingOnFailure is true.");
 
             // 3) Astra R3 MEDIUM (R1-7): Exact-key cache lookup + per-card retry backoff + 0 newobj in PrepareLandingCard!
             var prepMi = typeof(DashedOverlayRenderer).GetMethod("PrepareLandingCard", AnyInstance);
@@ -1134,10 +1139,14 @@ namespace MonsterPathPredictor.Tests
             opaqueRetryField.SetValue(backdrop, 99f);
             opaqueFailStageW.SetValue(backdrop, 1920);
             opaqueFailStageH.SetValue(backdrop, 1080);
+            var opaqueFailVpW = typeof(LandingGlassBackdrop).GetField("_lastOpaqueFloatFailVpW", AnyInstance);
+            Assert.NotNull(opaqueFailVpW);
+            opaqueFailVpW.SetValue(backdrop, 3840f);
             backdrop.ReleaseLiveBackdrop();
             Assert.True((float)opaqueRetryField.GetValue(backdrop) < 0f);
             Assert.Equal(0, (int)opaqueFailStageW.GetValue(backdrop));
             Assert.Equal(0, (int)opaqueFailStageH.GetValue(backdrop));
+            Assert.True(float.IsNaN((float)opaqueFailVpW.GetValue(backdrop)));
             Assert.Equal(1, (int)opaqueSupportField.GetValue(backdrop));
 
             // 9) Astra R4-4: Dense legend equivalence compares expected attack-count min/max bounds!

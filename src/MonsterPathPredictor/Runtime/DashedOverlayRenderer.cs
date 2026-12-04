@@ -681,6 +681,14 @@ namespace MonsterPathPredictor.Runtime
             _hasVisibleWidgets = false;
         }
 
+        private void InvalidateCachedDenseFallback()
+        {
+            _cachedLayoutFellBackToDense = false;
+            _cachedLayoutAnchors.Clear();
+            _cachedLayoutOccupiedRects.Clear();
+            _cachedLayoutReservedRects.Clear();
+        }
+
         private void ClearLandingZoomPlacementState()
         {
             _landingCardLastSlot.Clear();
@@ -696,6 +704,7 @@ namespace MonsterPathPredictor.Runtime
             _denseModeHysteresisActive = false;
             _landingChoiceSetSyncedThisFrame = false;
             _landingChoiceSetChangedThisFrame = false;
+            InvalidateCachedDenseFallback();
         }
 
         private bool SyncLandingInputChoiceSet(IReadOnlyList<LandingTileThreatSummary> landingThreats)
@@ -727,6 +736,7 @@ namespace MonsterPathPredictor.Runtime
                 foreach (var pk in _curInputPlacementKeys) _lastInputPlacementKeys.Add(pk);
                 _lastVisibleLandingIds.Clear();
                 _denseModeHysteresisActive = false;
+                InvalidateCachedDenseFallback();
             }
             _landingChoiceSetSyncedThisFrame = true;
             _landingChoiceSetChangedThisFrame = inputChoiceSetChanged;
@@ -2031,6 +2041,7 @@ namespace MonsterPathPredictor.Runtime
                 a.TotalDirectDamageMax != b.TotalDirectDamageMax ||
                 a.HasUncertainDirectDamage != b.HasUncertainDirectDamage ||
                 a.HasReachableUnplacedCombatant != b.HasReachableUnplacedCombatant ||
+                a.HasOtherUnresolvedThreats != b.HasOtherUnresolvedThreats ||
                 a.HasUnresolvedThreats != b.HasUnresolvedThreats ||
                 a.HasEarlierStackedDefender != b.HasEarlierStackedDefender ||
                 a.HasEarlierCombatReduction != b.HasEarlierCombatReduction ||
@@ -2042,11 +2053,15 @@ namespace MonsterPathPredictor.Runtime
                 aConds != bConds ||
                 a.AnyAttackProbability != b.AnyAttackProbability ||
                 a.MinAnyAttackProbability != b.MinAnyAttackProbability ||
+                a.ExpectedAttackCount != b.ExpectedAttackCount ||
+                a.ExpectedAttackCountMin != b.ExpectedAttackCountMin ||
+                a.CraneTeleportProbability != b.CraneTeleportProbability ||
                 LandingBadgeFormatter.HasAnyUnresolvedDirectDamageUpperBound(a) != LandingBadgeFormatter.HasAnyUnresolvedDirectDamageUpperBound(b) ||
                 HasAttentionMarkDirectDamage(a) != HasAttentionMarkDirectDamage(b) ||
                 HasNonCraneDirectDamageEntry(a) != HasNonCraneDirectDamageEntry(b) ||
                 !string.Equals(a.ActorDisplayLabel, b.ActorDisplayLabel, StringComparison.Ordinal) ||
                 !string.Equals(a.CraneTeleportNote, b.CraneTeleportNote, StringComparison.Ordinal) ||
+                !string.Equals(a.ReachableUnplacedCombatantLabel, b.ReachableUnplacedCombatantLabel, StringComparison.Ordinal) ||
                 !string.Equals(a.QualificationNote, b.QualificationNote, StringComparison.Ordinal) ||
                 !string.Equals(a.FullCardText, b.FullCardText, StringComparison.Ordinal))
             {
@@ -2786,7 +2801,7 @@ namespace MonsterPathPredictor.Runtime
                 bool isCompact = LandingGlassSurface.IsCompactCard(h);
                 bool useLiveBackdrop = _activeGlassLiveBackdrop && _glassBackdrop.LiveBackdropTexture != null;
                 var entry = _glassBackdrop.GetOrCreateNineSlice(
-                    visualStyle, glassTone, severity, quietStyle, useLiveBackdrop, isCompact, _activeGlassPixelScale);
+                    visualStyle, glassTone, severity, quietStyle, useLiveBackdrop, isCompact, _activeGlassPixelScale, _activeRenderTime);
                 if (entry != null && entry.NTex != null && !entry.NTex.disposed)
                 {
                     bool glassApplied = false;

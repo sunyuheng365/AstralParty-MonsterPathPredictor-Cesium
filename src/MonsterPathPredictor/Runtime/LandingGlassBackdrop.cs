@@ -30,6 +30,7 @@ namespace MonsterPathPredictor.Runtime
         }
 
         private readonly Dictionary<int, CachedGlassTexture> _proceduralCache = new Dictionary<int, CachedGlassTexture>(24);
+        private readonly Dictionary<int, float> _nineSliceUploadCooldownUntil = new Dictionary<int, float>(16);
         private GameObject _captureCamGo;
         private Camera _captureCam;
         private RenderTexture _captureRt;
@@ -60,8 +61,14 @@ namespace MonsterPathPredictor.Runtime
         private bool _bindingFailedPermanently;
         private bool _hasValidBackdrop;
         private bool _finalRtGuaranteedOpaque;
-        private int _supportsOpaqueFloatRtState; // 0 = unchecked, 1 = supported, -1 = unsupported
+        private int _supportsOpaqueFloatRtState; // 0 = unchecked, 1 = supported, -1 = permanently unsupported/substituted
+        private float _opaqueFloatRetryAfterTime = -999f;
+        private int _lastOpaqueFloatFailW;
+        private int _lastOpaqueFloatFailH;
         private int _liveBackdropVersion;
+
+        private const float NineSliceUploadCooldownSeconds = 1.0f;
+        private const float OpaqueFloatRetryCooldownSeconds = 5.0f;
 
         public float BackdropViewportX { get; private set; }
         public float BackdropViewportY { get; private set; }
@@ -70,6 +77,14 @@ namespace MonsterPathPredictor.Runtime
 
         public bool HasProceduralTextures => _proceduralCache.Count > 0;
         public bool HasGuaranteedOpaqueBackdrop => HasLiveBackdrop && _finalRtGuaranteedOpaque;
+
+        private static bool IsCachedNineSliceValid(CachedGlassTexture entry)
+        {
+            return entry != null &&
+                   IsAliveUnityObject(entry.Texture) &&
+                   entry.NTex != null &&
+                   !entry.NTex.disposed;
+        }
 
         public bool HasCachedNineSlice(
             LandingCardVisualStyle style,
@@ -84,8 +99,7 @@ namespace MonsterPathPredictor.Runtime
             if (norm == LandingCardVisualStyle.Default) return false;
             var normTone = PredictorSettings.NormalizeLandingCardGlassTone(tone);
             int key = MakeKey(norm, normTone, severity, isQuiet, hasLiveBackdrop, isCompact, pixelScale >= 2 ? 2 : 1);
-            return _proceduralCache.TryGetValue(key, out var existing) &&
-                   existing != null && existing.NTex != null && !existing.NTex.disposed;
+            return _proceduralCache.TryGetValue(key, out var existing) && IsCachedNineSliceValid(existing);
         }
         public bool HasAnyResources =>
             _hasValidBackdrop ||
@@ -167,31 +181,60 @@ namespace MonsterPathPredictor.Runtime
             bool isCompact = false,
             int pixelScale = 1)
         {
+            return GetOrCreateNineSlice(
+                style, tone, severity, isQuiet, hasLiveBackdrop, isCompact, pixelScale, float.NaN);
+        }
+
+        public CachedGlassTexture GetOrCreateNineSlice(
+            LandingCardVisualStyle style,
+            LandingCardGlassTone tone,
+            LandingThreatSeverity severity,
+            bool isQuiet,
+            bool hasLiveBackdrop,
+            bool isCompact,
+            int pixelScale,
+            float currentTime)
+        {
             var norm = PredictorSettings.NormalizeLandingCardStyle(style);
             if (norm == LandingCardVisualStyle.Default) return null;
             var normTone = PredictorSettings.NormalizeLandingCardGlassTone(tone);
 
             int scale = pixelScale >= 2 ? 2 : 1;
             int key = MakeKey(norm, normTone, severity, isQuiet, hasLiveBackdrop, isCompact, scale);
-            if (_proceduralCache.TryGetValue(key, out var cached) &&
-                cached != null &&
-                IsAliveUnityObject(cached.Texture) &&
-                cached.NTex != null &&
-                !cached.NTex.disposed)
+            if (_proceduralCache.TryGetValue(key, out var cached) && IsCachedNineSliceValid(cached))
             {
                 return cached;
+            }
+
+            float now = float.IsNaN(currentTime) ? ReadUnscaledTimeSafe() : currentTime;
+            if (_nineSliceUploadCooldownUntil.TryGetValue(key, out float retryAfter) && now < retryAfter)
+            {
+                return null;
             }
 
             try
             {
                 var bmp = LandingGlassSurface.GenerateNineSlice(norm, severity, isQuiet, hasLiveBackdrop, normTone, isCompact, scale);
-                if (bmp == null || bmp.Rgba == null) return null;
+                if (bmp == null || bmp.Rgba == null)
+                {
+                    _nineSliceUploadCooldownUntil[key] = now + NineSliceUploadCooldownSeconds;
+                    return null;
+                }
                 var entry = UploadNineSliceTextureCore(bmp);
-                if (entry != null) _proceduralCache[key] = entry;
+                if (entry != null)
+                {
+                    _proceduralCache[key] = entry;
+                    _nineSliceUploadCooldownUntil.Remove(key);
+                }
+                else
+                {
+                    _nineSliceUploadCooldownUntil[key] = now + NineSliceUploadCooldownSeconds;
+                }
                 return entry;
             }
             catch
             {
+                _nineSliceUploadCooldownUntil[key] = now + NineSliceUploadCooldownSeconds;
                 return null;
             }
         }
@@ -328,8 +371,11 @@ namespace MonsterPathPredictor.Runtime
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static float ReadUnscaledTimeSafe()
         {
-            try { return Time.unscaledTime; } catch { return 0f; }
+            try { return ReadUnscaledTimeCore(); } catch { return 0f; }
         }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static float ReadUnscaledTimeCore() => Time.unscaledTime;
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static bool IsUrpCompositionSupported(Camera mainCamera, int uiLayer)
@@ -494,15 +540,15 @@ namespace MonsterPathPredictor.Runtime
                 int finalW = isStrongBlur ? pyr1W : capW;
                 int finalH = isStrongBlur ? pyr1H : capH;
 
-                bool okCap = EnsureRenderTarget(ref _captureRt, ref _captureRtReqFormat, capW, capH, depthBits: 16, RenderTextureFormat.Default, requireExactFormat: false, out _);
+                bool okCap = EnsureRenderTarget(ref _captureRt, ref _captureRtReqFormat, capW, capH, depthBits: 16, RenderTextureFormat.Default, requireExactFormat: false, out _, out _);
                 bool okP1 = true;
                 bool okP2 = true;
                 if (!isCrispPrism)
                 {
-                    okP1 = okCap && EnsureRenderTarget(ref _pyr1Rt, ref _pyr1RtReqFormat, pyr1W, pyr1H, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, out _);
+                    okP1 = okCap && EnsureRenderTarget(ref _pyr1Rt, ref _pyr1RtReqFormat, pyr1W, pyr1H, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, out _, out _);
                     if (isStrongBlur)
                     {
-                        okP2 = okP1 && EnsureRenderTarget(ref _pyr2Rt, ref _pyr2RtReqFormat, pyr2W, pyr2H, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, out _);
+                        okP2 = okP1 && EnsureRenderTarget(ref _pyr2Rt, ref _pyr2RtReqFormat, pyr2W, pyr2H, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, out _, out _);
                     }
                     else
                     {
@@ -524,31 +570,55 @@ namespace MonsterPathPredictor.Runtime
                 {
                     // For LiquidGlassEnhanced 3-pass RGB dispersion (Normal + Add + Add), require an alpha-free
                     // RGB111110Float target verified AFTER Create() so GPU samplers guarantee aR == aG == aB == 1.0!
-                    if (isCrispPrism && SupportsOpaqueFloatRenderTarget())
+                    // Keep transient allocation failures separate from permanent format incapability/substitution
+                    // so resize, Liquid->Enhanced transitions, or cooldown expiry can recover chroma cleanly.
+                    bool resourceTransition =
+                        finalW != _lastOpaqueFloatFailW ||
+                        finalH != _lastOpaqueFloatFailH ||
+                        _lastBlurStyle != norm;
+                    bool allowOpaqueFloatAttempt =
+                        now >= _opaqueFloatRetryAfterTime || resourceTransition;
+                    if (isCrispPrism && SupportsOpaqueFloatRenderTarget() && allowOpaqueFloatAttempt)
                     {
                         try
                         {
-                            okFinal = EnsureRenderTarget(ref _finalRt, ref _finalRtReqFormat, finalW, finalH, depthBits: 0, RenderTextureFormat.RGB111110Float, requireExactFormat: true, out finalRecreated);
+                            okFinal = EnsureRenderTarget(
+                                ref _finalRt, ref _finalRtReqFormat, finalW, finalH, depthBits: 0,
+                                RenderTextureFormat.RGB111110Float, requireExactFormat: true,
+                                out finalRecreated, out bool formatSubstituted);
                             if (okFinal)
                             {
                                 finalGuaranteedOpaque = true;
+                                _opaqueFloatRetryAfterTime = -999f;
+                                _lastOpaqueFloatFailW = 0;
+                                _lastOpaqueFloatFailH = 0;
+                            }
+                            else if (formatSubstituted)
+                            {
+                                // Driver/Unity created an alpha-bearing substitute (e.g. ARGB32): permanent incapability.
+                                _supportsOpaqueFloatRtState = -1;
                             }
                             else
                             {
-                                _supportsOpaqueFloatRtState = -1;
+                                // Transient Create() failure (e.g. temporary OOM / device reset): retry on transition or cooldown.
+                                _opaqueFloatRetryAfterTime = now + OpaqueFloatRetryCooldownSeconds;
+                                _lastOpaqueFloatFailW = finalW;
+                                _lastOpaqueFloatFailH = finalH;
                             }
                         }
                         catch (Exception floatEx)
                         {
                             if (IsPermanentBindingException(floatEx)) throw;
-                            _supportsOpaqueFloatRtState = -1;
+                            _opaqueFloatRetryAfterTime = now + OpaqueFloatRetryCooldownSeconds;
+                            _lastOpaqueFloatFailW = finalW;
+                            _lastOpaqueFloatFailH = finalH;
                             okFinal = false;
                             finalGuaranteedOpaque = false;
                         }
                     }
                     if (!okFinal)
                     {
-                        okFinal = EnsureRenderTarget(ref _finalRt, ref _finalRtReqFormat, finalW, finalH, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, out finalRecreated);
+                        okFinal = EnsureRenderTarget(ref _finalRt, ref _finalRtReqFormat, finalW, finalH, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, out finalRecreated, out _);
                         finalGuaranteedOpaque = false;
                     }
                 }
@@ -701,9 +771,11 @@ namespace MonsterPathPredictor.Runtime
             int depthBits,
             RenderTextureFormat requestedFormat,
             bool requireExactFormat,
-            out bool recreated)
+            out bool recreated,
+            out bool formatSubstituted)
         {
             recreated = false;
+            formatSubstituted = false;
             if (!ReferenceEquals(rt, null) && rt != null &&
                 rt.width == width && rt.height == height &&
                 storedReqFormat == requestedFormat &&
@@ -731,6 +803,7 @@ namespace MonsterPathPredictor.Runtime
                 // because Unity's constructor can silently substitute an alpha-bearing compatible format (e.g. ARGB32)!
                 if (requireExactFormat && created.format != requestedFormat)
                 {
+                    formatSubstituted = true;
                     return false;
                 }
                 rt = created;
@@ -793,6 +866,9 @@ namespace MonsterPathPredictor.Runtime
             _lastStageH = 0;
             _lastCamRect = default;
             _lastBlurStyle = LandingCardVisualStyle.Default;
+            _opaqueFloatRetryAfterTime = -999f;
+            _lastOpaqueFloatFailW = 0;
+            _lastOpaqueFloatFailH = 0;
         }
 
         public void ReleaseAll()
@@ -810,6 +886,7 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
             _proceduralCache.Clear();
+            _nineSliceUploadCooldownUntil.Clear();
         }
 
         public void Dispose()

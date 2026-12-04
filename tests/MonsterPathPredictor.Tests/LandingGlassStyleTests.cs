@@ -814,13 +814,15 @@ namespace MonsterPathPredictor.Tests
             Assert.False((bool)denseFlag.GetValue(renderer));
             Assert.Empty(lastVisIds);
 
-            // 2) Astra R3 HIGH & MEDIUM (R1-5): EnsureRenderTarget tracks storedReqFormat + reads back rt.format AFTER Create()!
+            // 2) Astra R3 HIGH & MEDIUM (R1-5) + R4-3: EnsureRenderTarget tracks storedReqFormat, reads back rt.format AFTER Create(),
+            //    and reports formatSubstituted separately from transient allocation failure!
             var ensureRtMi = typeof(LandingGlassBackdrop).GetMethod("EnsureRenderTarget", AnyStatic);
             Assert.NotNull(ensureRtMi);
             var rtParams = ensureRtMi.GetParameters();
-            Assert.Equal(8, rtParams.Length);
+            Assert.Equal(9, rtParams.Length);
             Assert.True(rtParams[1].ParameterType.IsByRef && rtParams[1].ParameterType.GetElementType() == typeof(RenderTextureFormat));
             Assert.Equal(typeof(bool), rtParams[6].ParameterType);
+            Assert.True(rtParams[8].IsOut && rtParams[8].ParameterType.GetElementType() == typeof(bool));
 
             // Decode IL of EnsureRenderTarget and verify RenderTexture.Create() occurs BEFORE a post-Create get_format call!
             var opcodes = new Dictionary<int, OpCode>();
@@ -892,6 +894,11 @@ namespace MonsterPathPredictor.Tests
 
             int keyA = (int)makeKeyMi.Invoke(null, new object[] { LandingCardVisualStyle.LiquidGlass, LandingCardGlassTone.White, LandingThreatSeverity.Low, false, false, false, 1 });
             procCache[keyA] = dummyEntry;
+            // Astra R4-2: Entry with null Unity Texture must be rejected identically by HasCachedNineSlice and GetOrCreateNineSlice!
+            Assert.False(backdrop.HasCachedNineSlice(LandingCardVisualStyle.LiquidGlass, LandingCardGlassTone.White, LandingThreatSeverity.Low, false, false, false, 1));
+            var dummyTex = (Texture2D)RuntimeHelpers.GetUninitializedObject(typeof(Texture2D));
+            typeof(UnityEngine.Object).GetField("m_CachedPtr", AnyInstance).SetValue(dummyTex, new IntPtr(1));
+            entryType.GetField("Texture", AnyInstance).SetValue(dummyEntry, dummyTex);
             Assert.True(backdrop.HasCachedNineSlice(LandingCardVisualStyle.LiquidGlass, LandingCardGlassTone.White, LandingThreatSeverity.Low, false, false, false, 1));
             Assert.False(backdrop.HasCachedNineSlice(LandingCardVisualStyle.LiquidGlass, LandingCardGlassTone.White, LandingThreatSeverity.High, false, false, false, 1));
             Assert.False(backdrop.HasCachedNineSlice(LandingCardVisualStyle.FrostedGlass, LandingCardGlassTone.White, LandingThreatSeverity.Low, false, false, false, 1));
@@ -1017,6 +1024,76 @@ namespace MonsterPathPredictor.Tests
             Assert.False((bool)findArgs[6]);
             var headerRect = new LayoutRect((float)Math.Round(chosenHeader.X - 55f), (float)Math.Round(chosenHeader.Y - 12f), 110f, 24f);
             Assert.False(headerRect.Intersects(markerRect), "Step 0 monster header must not obscure a precomputed landing marker.");
+
+            // 6) Astra R4-1: Real choice-set change & ClearLandingZoomPlacementState invalidate stale cached dense fallback!
+            var recordDenseMi = typeof(DashedOverlayRenderer).GetMethod("RecordCachedDenseFallback", AnyInstance);
+            var matchDenseMi = typeof(DashedOverlayRenderer).GetMethod("MatchesCachedDenseFallback", AnyInstance);
+            var clearZoomMi = typeof(DashedOverlayRenderer).GetMethod("ClearLandingZoomPlacementState", AnyInstance);
+            Assert.NotNull(recordDenseMi);
+            Assert.NotNull(matchDenseMi);
+            Assert.NotNull(clearZoomMi);
+            var visSame = new List<(LandingTileThreatSummary Summary, Point2 TilePt, Color Accent, int Tag)>
+            {
+                (sA, new Point2(546f, 80f), accent, 1),
+                (sB, new Point2(546f, 80f), accent, 2)
+            };
+            syncChoiceMi.Invoke(renderer, new object[] { new[] { sA, sB } });
+            recordDenseMi.Invoke(renderer, new object[] { visSame, 13, 720, 400, 0, 0 });
+            Assert.True((bool)matchDenseMi.Invoke(renderer, new object[] { visSame, 13, 720, 400, 0, 0 }));
+            // Adding a 3rd off-screen choice changes the full input choice set -> cached dense fallback MUST invalidate!
+            var sC = new LandingTileThreatSummary(12, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0.30, true, false, false, false, false, "", "t", false, "t", 0.30, true, false);
+            Assert.True((bool)syncChoiceMi.Invoke(renderer, new object[] { new[] { sA, sB, sC } }));
+            Assert.False((bool)matchDenseMi.Invoke(renderer, new object[] { visSame, 13, 720, 400, 0, 0 }));
+            // Clearing placement state also invalidates cached dense fallback!
+            recordDenseMi.Invoke(renderer, new object[] { visSame, 13, 720, 400, 0, 0 });
+            Assert.True((bool)matchDenseMi.Invoke(renderer, new object[] { visSame, 13, 720, 400, 0, 0 }));
+            clearZoomMi.Invoke(renderer, Array.Empty<object>());
+            Assert.False((bool)matchDenseMi.Invoke(renderer, new object[] { visSame, 13, 720, 400, 0, 0 }));
+
+            // 7) Astra R4-2: Per-key upload cooldown inside GetOrCreateNineSlice holds across badge text/font changes!
+            var cooldownDict = (Dictionary<int, float>)typeof(LandingGlassBackdrop).GetField("_nineSliceUploadCooldownUntil", AnyInstance).GetValue(backdrop);
+            cooldownDict.Clear();
+            int keyMedium = (int)makeKeyMi.Invoke(null, new object[] { LandingCardVisualStyle.FrostedGlass, LandingCardGlassTone.Gray, LandingThreatSeverity.Medium, false, false, true, 1 });
+            Assert.Null(backdrop.GetOrCreateNineSlice(LandingCardVisualStyle.FrostedGlass, LandingCardGlassTone.Gray, LandingThreatSeverity.Medium, false, false, true, 1, 10.0f));
+            Assert.True(cooldownDict.TryGetValue(keyMedium, out float retryAt0));
+            Assert.Equal(11.0f, retryAt0, 3);
+            // Calling repeatedly at 10.1s..10.4s (e.g. primary/fallback text alternation) MUST NOT re-attempt upload or push retryAt!
+            Assert.Null(backdrop.GetOrCreateNineSlice(LandingCardVisualStyle.FrostedGlass, LandingCardGlassTone.Gray, LandingThreatSeverity.Medium, false, false, true, 1, 10.1f));
+            Assert.Null(backdrop.GetOrCreateNineSlice(LandingCardVisualStyle.FrostedGlass, LandingCardGlassTone.Gray, LandingThreatSeverity.Medium, false, false, true, 1, 10.4f));
+            Assert.Equal(11.0f, cooldownDict[keyMedium], 3);
+            // After 1.0s expires (11.01s), upload IS re-attempted and sets the new cooldown window (12.01s)!
+            Assert.Null(backdrop.GetOrCreateNineSlice(LandingCardVisualStyle.FrostedGlass, LandingCardGlassTone.Gray, LandingThreatSeverity.Medium, false, false, true, 1, 11.01f));
+            Assert.Equal(12.01f, cooldownDict[keyMedium], 3);
+
+            // 8) Astra R4-3: Transient opaque-float retry state is separate from permanent format capability and resets on ReleaseLiveBackdrop!
+            var opaqueRetryField = typeof(LandingGlassBackdrop).GetField("_opaqueFloatRetryAfterTime", AnyInstance);
+            var opaqueSupportField = typeof(LandingGlassBackdrop).GetField("_supportsOpaqueFloatRtState", AnyInstance);
+            Assert.NotNull(opaqueRetryField);
+            Assert.NotNull(opaqueSupportField);
+            opaqueSupportField.SetValue(backdrop, 1);
+            opaqueRetryField.SetValue(backdrop, 99f);
+            backdrop.ReleaseLiveBackdrop();
+            Assert.True((float)opaqueRetryField.GetValue(backdrop) < 0f);
+            Assert.Equal(1, (int)opaqueSupportField.GetValue(backdrop));
+
+            // 9) Astra R4-4: Dense legend equivalence compares expected attack-count min/max bounds!
+            var expLo = new LandingTileThreatSummary(1, new[] { e1 }, Array.Empty<LandingConditionalThreatEntry>(), 0.5, true, false, false, false, false, "", "same", false, "same", 0.5, true, false)
+            {
+                ExpectedAttackCountMinOverride = 0.50,
+                ExpectedAttackCountMaxOverride = 1.00
+            };
+            var expHi = new LandingTileThreatSummary(1, new[] { e1 }, Array.Empty<LandingConditionalThreatEntry>(), 0.5, true, false, false, false, false, "", "same", false, "same", 0.5, true, false)
+            {
+                ExpectedAttackCountMinOverride = 0.90,
+                ExpectedAttackCountMaxOverride = 1.00
+            };
+            var expHiMax = new LandingTileThreatSummary(1, new[] { e1 }, Array.Empty<LandingConditionalThreatEntry>(), 0.5, true, false, false, false, false, "", "same", false, "same", 0.5, true, false)
+            {
+                ExpectedAttackCountMinOverride = 0.50,
+                ExpectedAttackCountMaxOverride = 1.20
+            };
+            Assert.False((bool)eqMi.Invoke(null, new object[] { expLo, expHi }));
+            Assert.False((bool)eqMi.Invoke(null, new object[] { expLo, expHiMax }));
         }
 #endif
     }

@@ -750,7 +750,9 @@ namespace MonsterPathPredictor.Runtime
                     optSkin.LabelInsetLeft = insetL;
                     optSkin.LabelInsetRight = 4f;
                     optSkin.ApplyLabelLayout();
-                    FitBestCandidate(optSkin.Label, new[] { shown, label }, Math.Max(4f, optW - insetL - 4f));
+                    string shortOpt = FormatShortCardStyleLabel(optStyle);
+                    string shownShort = selected ? ("✓ " + shortOpt) : shortOpt;
+                    FitBestCandidate(optSkin.Label, new[] { shown, label, shownShort, shortOpt }, Math.Max(4f, optW - insetL - 4f));
                 }
 
                 optBtn.SetXY(padXOpt, padY + i * (optH + gap));

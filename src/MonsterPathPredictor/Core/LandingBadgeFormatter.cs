@@ -217,57 +217,90 @@ namespace MonsterPathPredictor.Core
                 }
                 else if (summary.WillBeTeleportedByCrane)
                 {
-                    AddUnique("[" + tag + "]" + spacedSeat + " 鹤传!");
-                    AddUnique("[" + tag + "]" + compactSeat + "鹤!");
-                    if (!hasVisibleLegend) { AddUnique(compactSeat + "鹤!"); AddUnique("鹤!"); }
+                    if (summary.HasReachableUnplacedCombatant)
+                    {
+                        AddUnique("[" + tag + "]" + spacedSeat + " 鹤传! 未落位?");
+                        AddUnique("[" + tag + "]" + spacedSeat + " 鹤传+?");
+                        AddUnique("[" + tag + "]" + compactSeat + "鹤+?");
+                        if (!hasVisibleLegend) { AddUnique(compactSeat + "鹤+?"); AddUnique("鹤+?"); }
+                        AppendUnplacedCombatantFallbacks(tag, spacedSeat, summary, AddUnique);
+                    }
+                    else
+                    {
+                        AddUnique("[" + tag + "]" + spacedSeat + " 鹤传!");
+                        AddUnique("[" + tag + "]" + compactSeat + "鹤!");
+                        if (!hasVisibleLegend) { AddUnique(compactSeat + "鹤!"); AddUnique("鹤!"); }
+                    }
                 }
                 else if (summary.CraneTeleportUncertain)
                 {
-                    AddUnique("[" + tag + "]" + spacedSeat + " 鹤传?");
-                    AddUnique("[" + tag + "]" + compactSeat + "鹤?");
-                    if (!hasVisibleLegend) { AddUnique(compactSeat + "鹤?"); AddUnique("鹤?"); }
+                    if (summary.HasReachableUnplacedCombatant)
+                    {
+                        AddUnique("[" + tag + "]" + spacedSeat + " 鹤传? 未落位?");
+                        AddUnique("[" + tag + "]" + spacedSeat + " 鹤传+?");
+                        AddUnique("[" + tag + "]" + compactSeat + "鹤+?");
+                        if (!hasVisibleLegend) { AddUnique(compactSeat + "鹤+?"); AddUnique("鹤+?"); }
+                        AppendUnplacedCombatantFallbacks(tag, spacedSeat, summary, AddUnique);
+                    }
+                    else
+                    {
+                        AddUnique("[" + tag + "]" + spacedSeat + " 鹤传?");
+                        AddUnique("[" + tag + "]" + compactSeat + "鹤?");
+                        if (!hasVisibleLegend) { AddUnique(compactSeat + "鹤?"); AddUnique("鹤?"); }
+                    }
                 }
                 else if (!hideDirectDamage && summary.HasAnyDirectDamage && HasAnyUnresolvedDirectDamageUpperBound(summary))
                 {
-                    AddUnique("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMin + "~?");
-                    if (!hasVisibleLegend) AddUnique(compactSeat + "直伤" + summary.TotalDirectDamageMin + "~?");
+                    string uncSuffix = summary.HasReachableUnplacedCombatant ? " 未落位?" : string.Empty;
+                    AddUnique("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMin + "~?" + uncSuffix);
+                    if (summary.HasReachableUnplacedCombatant)
+                    {
+                        AppendUnplacedCombatantFallbacks(tag, spacedSeat, summary, AddUnique);
+                        if (!hasVisibleLegend) AddUnique(compactSeat + "直伤" + summary.TotalDirectDamageMin + "~?");
+                    }
+                    else if (!hasVisibleLegend)
+                    {
+                        AddUnique(compactSeat + "直伤" + summary.TotalDirectDamageMin + "~?");
+                    }
                 }
                 else if (!hideDirectDamage && summary.HasAnyDirectDamage && summary.TotalDirectDamageMax > 0)
                 {
                     // R6-M4: Preserve damage range (or explicit upper-bound qualifier) on squeezed badges
                     // instead of collapsing e.g. 3..4 into an exact-looking "直伤4!".
-                    string ddSuffix = summary.HasUncertainDirectDamage ? "?" : "!";
+                    string ddSuffix = (summary.HasUncertainDirectDamage || summary.HasReachableUnplacedCombatant) ? "?" : "!";
                     if (summary.TotalDirectDamageMin != summary.TotalDirectDamageMax)
                     {
                         AddUnique("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMin + "~" + summary.TotalDirectDamageMax + ddSuffix);
                         AddUnique("[" + tag + "]" + spacedSeat + " 直伤≤" + summary.TotalDirectDamageMax + ddSuffix);
+                        if (summary.HasReachableUnplacedCombatant)
+                            AppendUnplacedCombatantFallbacks(tag, spacedSeat, summary, AddUnique);
                         if (!hasVisibleLegend) AddUnique(compactSeat + "直伤≤" + summary.TotalDirectDamageMax + ddSuffix);
                     }
                     else
                     {
                         AddUnique("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMax + ddSuffix);
+                        if (summary.HasReachableUnplacedCombatant)
+                            AppendUnplacedCombatantFallbacks(tag, spacedSeat, summary, AddUnique);
                         if (!hasVisibleLegend) AddUnique(compactSeat + "直伤" + summary.TotalDirectDamageMax + ddSuffix);
                     }
                 }
                 else if (summary.Severity == LandingThreatSeverity.High)
                 {
-                    AddUnique("[" + tag + "]" + spacedSeat + " 危!");
-                    if (!hasVisibleLegend) { AddUnique(compactSeat + "危!"); AddUnique("危!"); }
+                    if (summary.HasReachableUnplacedCombatant)
+                    {
+                        AppendUnplacedCombatantFallbacks(tag, spacedSeat, summary, AddUnique);
+                        AddUnique("[" + tag + "]" + spacedSeat + " 危+?");
+                        if (!hasVisibleLegend) { AddUnique(compactSeat + "危+?"); AddUnique("危+?"); }
+                    }
+                    else
+                    {
+                        AddUnique("[" + tag + "]" + spacedSeat + " 危!");
+                        if (!hasVisibleLegend) { AddUnique(compactSeat + "危!"); AddUnique("危!"); }
+                    }
                 }
                 else if (summary.HasReachableUnplacedCombatant)
                 {
-                    if (summary.HasAnyPositiveSupport &&
-                        (summary.Entries.Count > 0 || summary.AnyAttackProbability > 0.0) &&
-                        !summary.IsAnyAttackExactCertain)
-                    {
-                        // R6-M3: Never round positive sub-percent known support down to "0%" or non-certain >=99.5% up to "100%"!
-                        int knownRounded = (int)Math.Round(summary.AnyAttackProbability * 100.0, MidpointRounding.AwayFromZero);
-                        string knownPctText = (summary.AnyAttackProbability < 0.01 || knownRounded <= 0)
-                            ? "<1%"
-                            : (Math.Min(99, knownRounded).ToString(CultureInfo.InvariantCulture) + "%");
-                        AddUnique("[" + tag + "]" + spacedSeat + " 已知" + knownPctText + "+?");
-                    }
-                    AddUnique("[" + tag + "]" + spacedSeat + " 未落位?");
+                    AppendUnplacedCombatantFallbacks(tag, spacedSeat, summary, AddUnique);
                 }
                 else if (summary.HasUnresolvedThreats)
                 {
@@ -291,6 +324,26 @@ namespace MonsterPathPredictor.Core
                 AddUnique("[" + tag + "]" + squeezeUncSuffix);
             }
             return list;
+        }
+
+        private static void AppendUnplacedCombatantFallbacks(
+            int tag,
+            string spacedSeat,
+            LandingTileThreatSummary summary,
+            Action<string> addUnique)
+        {
+            if (summary.HasAnyPositiveSupport &&
+                (summary.Entries.Count > 0 || summary.AnyAttackProbability > 0.0) &&
+                !summary.IsAnyAttackExactCertain)
+            {
+                // R6-M3: Never round positive sub-percent known support down to "0%" or non-certain >=99.5% up to "100%"!
+                int knownRounded = (int)Math.Round(summary.AnyAttackProbability * 100.0, MidpointRounding.AwayFromZero);
+                string knownPctText = (summary.AnyAttackProbability < 0.01 || knownRounded <= 0)
+                    ? "<1%"
+                    : (Math.Min(99, knownRounded).ToString(CultureInfo.InvariantCulture) + "%");
+                addUnique("[" + tag + "]" + spacedSeat + " 已知" + knownPctText + "+?");
+            }
+            addUnique("[" + tag + "]" + spacedSeat + " 未落位?");
         }
     }
 }

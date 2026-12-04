@@ -35,6 +35,39 @@ namespace MonsterPathPredictor.Core
         }
     }
 
+    public enum PlacementSlotKind : byte
+    {
+        None = 0,
+        TightSide = 1,
+        Above = 2,
+        Below = 3,
+        FarSide = 4
+    }
+
+    /// <summary>
+    /// Semantic anchor-relative placement slot retained across frames so a card or same-tile stack
+    /// never jumps 300px between sides/above/below or re-triggers dense oscillation on a 1px pan/zoom.
+    /// </summary>
+    public readonly struct PlacementSlot : IEquatable<PlacementSlot>
+    {
+        public readonly PlacementSlotKind Kind;
+        public readonly int Side;
+        public readonly int ShiftIndex;
+
+        public bool IsValid => Kind != PlacementSlotKind.None;
+
+        public PlacementSlot(PlacementSlotKind kind, int side, int shiftIndex)
+        {
+            Kind = kind;
+            Side = side < 0 ? -1 : 1;
+            ShiftIndex = shiftIndex;
+        }
+
+        public bool Equals(PlacementSlot other) => Kind == other.Kind && Side == other.Side && ShiftIndex == other.ShiftIndex;
+        public override bool Equals(object obj) => obj is PlacementSlot other && Equals(other);
+        public override int GetHashCode() => unchecked((((int)Kind * 397) ^ Side) * 397 ^ ShiftIndex);
+    }
+
     /// <summary>
     /// Pure, allocation-free non-overlapping label placement shared by <c>DashedOverlayRenderer</c> and the
     /// offline preview. Behaviour is a verbatim transcription of the v1.4.0 renderer search order.
@@ -130,6 +163,56 @@ namespace MonsterPathPredictor.Core
             out int chosenSide,
             out bool hasOverlap)
         {
+            return FindLocalLandingCenterCore(
+                tilePt, preferredSide, w, h, gapPx, sideGapPx, preferredY, maxTetherPx,
+                viewW, viewH, placed, reserved, previousSlot: default, stackMemberSizes: null, stackMemberGap: 0f,
+                out chosenSide, out _, out hasOverlap);
+        }
+
+        public static Point2 FindLocalLandingCenter(
+            Point2 tilePt,
+            int preferredSide,
+            float w,
+            float h,
+            float gapPx,
+            float sideGapPx,
+            float preferredY,
+            float maxTetherPx,
+            float viewW,
+            float viewH,
+            IReadOnlyList<LayoutRect> placed,
+            IReadOnlyList<LayoutRect> reserved,
+            PlacementSlot previousSlot,
+            out int chosenSide,
+            out PlacementSlot chosenSlot,
+            out bool hasOverlap)
+        {
+            return FindLocalLandingCenterCore(
+                tilePt, preferredSide, w, h, gapPx, sideGapPx, preferredY, maxTetherPx,
+                viewW, viewH, placed, reserved, previousSlot, stackMemberSizes: null, stackMemberGap: 0f,
+                out chosenSide, out chosenSlot, out hasOverlap);
+        }
+
+        private static Point2 FindLocalLandingCenterCore(
+            Point2 tilePt,
+            int preferredSide,
+            float w,
+            float h,
+            float gapPx,
+            float sideGapPx,
+            float preferredY,
+            float maxTetherPx,
+            float viewW,
+            float viewH,
+            IReadOnlyList<LayoutRect> placed,
+            IReadOnlyList<LayoutRect> reserved,
+            PlacementSlot previousSlot,
+            IReadOnlyList<Point2> stackMemberSizes,
+            float stackMemberGap,
+            out int chosenSide,
+            out PlacementSlot chosenSlot,
+            out bool hasOverlap)
+        {
             const float Pad = ViewportPad;
             float halfW = w * 0.5f;
             float halfH = h * 0.5f;
@@ -149,6 +232,7 @@ namespace MonsterPathPredictor.Core
                 Math.Max(minY, Math.Min(maxY, cy)));
 
             chosenSide = firstSide;
+            chosenSlot = default;
             Point2 fallbackCenter = ClampCenter(tilePt.X + firstSide * sideOffset, preferredY);
             if (w > viewW - Pad * 2f + 0.01f || h > viewH - Pad * 2f + 0.01f)
             {
@@ -177,29 +261,105 @@ namespace MonsterPathPredictor.Core
                 return false;
             }
 
+            bool MembersWithinTether(Point2 groupCenter)
+            {
+                if (EdgeDistanceToPoint(groupCenter, w, h, tilePt) > tetherLimit)
+                    return false;
+                if (stackMemberSizes != null && stackMemberSizes.Count > 1)
+                {
+                    float groupLeft = (float)Math.Round(groupCenter.X - halfW);
+                    float cursorY = (float)Math.Round(groupCenter.Y - halfH);
+                    for (int i = 0; i < stackMemberSizes.Count; i++)
+                    {
+                        float cw = stackMemberSizes[i].X;
+                        float ch = stackMemberSizes[i].Y;
+                        var mc = new Point2(groupLeft + cw * 0.5f, cursorY + ch * 0.5f);
+                        if (EdgeDistanceToPoint(mc, cw, ch, tilePt) > tetherLimit)
+                            return false;
+                        cursorY += ch + stackMemberGap;
+                    }
+                }
+                return true;
+            }
+
             Point2 accepted = fallbackCenter;
             int acceptedSide = firstSide;
-            bool TryLocal(float cx, float cy, int sideTag)
+            PlacementSlot acceptedSlot = default;
+            bool TryLocal(float cx, float cy, int sideTag, PlacementSlot slot)
             {
                 var cand = ClampCenter(cx, cy);
-                if (EdgeDistanceToPoint(cand, w, h, tilePt) > tetherLimit)
+                if (!MembersWithinTether(cand))
                     return false;
                 if (OverlapsAny(cand))
                     return false;
                 accepted = cand;
                 acceptedSide = sideTag;
+                acceptedSlot = slot;
                 return true;
             }
 
             float shiftUnitY = h + gapPx;
+            float shiftUnitX = w + 6f;
+            float aboveY = tilePt.Y - vertOffset;
+            float belowY = tilePt.Y + vertOffset;
+
+            // 0) Retain previous accepted semantic slot while still valid & tethered (eliminates 1px obstacle jumps & dense-exit oscillation!)
+            if (previousSlot.IsValid)
+            {
+                float prevX = 0f, prevY = 0f;
+                bool validPrevIdx = false;
+                switch (previousSlot.Kind)
+                {
+                    case PlacementSlotKind.TightSide:
+                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalTightYShifts.Length)
+                        {
+                            prevX = tilePt.X + previousSlot.Side * sideOffset;
+                            prevY = preferredY + LocalTightYShifts[previousSlot.ShiftIndex] * shiftUnitY;
+                            validPrevIdx = true;
+                        }
+                        break;
+                    case PlacementSlotKind.Above:
+                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalHorizShifts.Length)
+                        {
+                            prevX = tilePt.X + (previousSlot.Side * LocalHorizShifts[previousSlot.ShiftIndex]) * shiftUnitX;
+                            prevY = aboveY;
+                            validPrevIdx = true;
+                        }
+                        break;
+                    case PlacementSlotKind.Below:
+                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalHorizShifts.Length)
+                        {
+                            prevX = tilePt.X + (previousSlot.Side * LocalHorizShifts[previousSlot.ShiftIndex]) * shiftUnitX;
+                            prevY = belowY;
+                            validPrevIdx = true;
+                        }
+                        break;
+                    case PlacementSlotKind.FarSide:
+                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalFarYShifts.Length)
+                        {
+                            prevX = tilePt.X + previousSlot.Side * sideOffset;
+                            prevY = preferredY + LocalFarYShifts[previousSlot.ShiftIndex] * shiftUnitY;
+                            validPrevIdx = true;
+                        }
+                        break;
+                }
+                if (validPrevIdx && TryLocal(prevX, prevY, previousSlot.Side, previousSlot))
+                {
+                    chosenSide = acceptedSide;
+                    chosenSlot = acceptedSlot;
+                    hasOverlap = false;
+                    return accepted;
+                }
+            }
 
             // 1) Preferred side of tile (tight vertical alignment preserves zoom/pan side continuity)
             float prefSideX = tilePt.X + firstSide * sideOffset;
             for (int i = 0; i < LocalTightYShifts.Length; i++)
             {
-                if (TryLocal(prefSideX, preferredY + LocalTightYShifts[i] * shiftUnitY, firstSide))
+                if (TryLocal(prefSideX, preferredY + LocalTightYShifts[i] * shiftUnitY, firstSide, new PlacementSlot(PlacementSlotKind.TightSide, firstSide, i)))
                 {
                     chosenSide = acceptedSide;
+                    chosenSlot = acceptedSlot;
                     hasOverlap = false;
                     return accepted;
                 }
@@ -210,33 +370,33 @@ namespace MonsterPathPredictor.Core
             float oppSideX = tilePt.X + oppSide * sideOffset;
             for (int i = 0; i < LocalTightYShifts.Length; i++)
             {
-                if (TryLocal(oppSideX, preferredY + LocalTightYShifts[i] * shiftUnitY, oppSide))
+                if (TryLocal(oppSideX, preferredY + LocalTightYShifts[i] * shiftUnitY, oppSide, new PlacementSlot(PlacementSlotKind.TightSide, oppSide, i)))
                 {
                     chosenSide = acceptedSide;
+                    chosenSlot = acceptedSlot;
                     hasOverlap = false;
                     return accepted;
                 }
             }
 
             // 3) Directly above or below the tile with tight horizontal nudges
-            float shiftUnitX = w + 6f;
-            float aboveY = tilePt.Y - vertOffset;
             for (int i = 0; i < LocalHorizShifts.Length; i++)
             {
-                if (TryLocal(tilePt.X + (firstSide * LocalHorizShifts[i]) * shiftUnitX, aboveY, firstSide))
+                if (TryLocal(tilePt.X + (firstSide * LocalHorizShifts[i]) * shiftUnitX, aboveY, firstSide, new PlacementSlot(PlacementSlotKind.Above, firstSide, i)))
                 {
                     chosenSide = acceptedSide;
+                    chosenSlot = acceptedSlot;
                     hasOverlap = false;
                     return accepted;
                 }
             }
 
-            float belowY = tilePt.Y + vertOffset;
             for (int i = 0; i < LocalHorizShifts.Length; i++)
             {
-                if (TryLocal(tilePt.X + (firstSide * LocalHorizShifts[i]) * shiftUnitX, belowY, firstSide))
+                if (TryLocal(tilePt.X + (firstSide * LocalHorizShifts[i]) * shiftUnitX, belowY, firstSide, new PlacementSlot(PlacementSlotKind.Below, firstSide, i)))
                 {
                     chosenSide = acceptedSide;
+                    chosenSlot = acceptedSlot;
                     hasOverlap = false;
                     return accepted;
                 }
@@ -245,24 +405,27 @@ namespace MonsterPathPredictor.Core
             // 4) Larger still-tethered vertical offsets on preferred side, then opposite side
             for (int i = 0; i < LocalFarYShifts.Length; i++)
             {
-                if (TryLocal(prefSideX, preferredY + LocalFarYShifts[i] * shiftUnitY, firstSide))
+                if (TryLocal(prefSideX, preferredY + LocalFarYShifts[i] * shiftUnitY, firstSide, new PlacementSlot(PlacementSlotKind.FarSide, firstSide, i)))
                 {
                     chosenSide = acceptedSide;
+                    chosenSlot = acceptedSlot;
                     hasOverlap = false;
                     return accepted;
                 }
             }
             for (int i = 0; i < LocalFarYShifts.Length; i++)
             {
-                if (TryLocal(oppSideX, preferredY + LocalFarYShifts[i] * shiftUnitY, oppSide))
+                if (TryLocal(oppSideX, preferredY + LocalFarYShifts[i] * shiftUnitY, oppSide, new PlacementSlot(PlacementSlotKind.FarSide, oppSide, i)))
                 {
                     chosenSide = acceptedSide;
+                    chosenSlot = acceptedSlot;
                     hasOverlap = false;
                     return accepted;
                 }
             }
 
             chosenSide = firstSide;
+            chosenSlot = default;
             hasOverlap = true;
             return fallbackCenter;
         }
@@ -270,9 +433,6 @@ namespace MonsterPathPredictor.Core
         /// <summary>
         /// Evaluates whether a set of already-placed landing tile groups (computed with the normal
         /// non-hysteresis gap and tether) ALSO satisfies the stricter dense-mode exit margin.
-        /// Because candidate positions are identical in both modes and this check is strictly stronger
-        /// than normal acceptance, exiting dense mode is mathematically guaranteed never to oscillate
-        /// on 1 px camera motion.
         /// </summary>
         public static bool SatisfiesDenseExitMargin(
             IReadOnlyList<LayoutRect> placedGroups,
@@ -283,6 +443,25 @@ namespace MonsterPathPredictor.Core
             float extraClearancePx,
             float exitMaxTetherPx)
         {
+            return SatisfiesDenseExitMargin(
+                placedGroups, groupAnchors, preExistingPlaced, reserved,
+                baseGapPx, extraClearancePx, exitMaxTetherPx,
+                memberRects: null, memberAnchors: null, markerRects: null, groupMarkerIndices: null);
+        }
+
+        public static bool SatisfiesDenseExitMargin(
+            IReadOnlyList<LayoutRect> placedGroups,
+            IReadOnlyList<Point2> groupAnchors,
+            IReadOnlyList<LayoutRect> preExistingPlaced,
+            IReadOnlyList<LayoutRect> reserved,
+            float baseGapPx,
+            float extraClearancePx,
+            float exitMaxTetherPx,
+            IReadOnlyList<LayoutRect> memberRects,
+            IReadOnlyList<Point2> memberAnchors,
+            IReadOnlyList<LayoutRect> markerRects,
+            IReadOnlyList<int> groupMarkerIndices)
+        {
             if (placedGroups == null || groupAnchors == null || placedGroups.Count != groupAnchors.Count)
                 return false;
             float padX = 2f + Math.Max(0f, extraClearancePx);
@@ -290,6 +469,17 @@ namespace MonsterPathPredictor.Core
             int groupCount = placedGroups.Count;
             int preCount = preExistingPlaced != null ? preExistingPlaced.Count : 0;
             int resCount = reserved != null ? reserved.Count : 0;
+            int markerCount = markerRects != null ? markerRects.Count : 0;
+
+            if (memberRects != null && memberAnchors != null && memberRects.Count == memberAnchors.Count)
+            {
+                for (int m = 0; m < memberRects.Count; m++)
+                {
+                    var mr = memberRects[m];
+                    if (EdgeDistanceToPoint(new Point2(mr.CenterX, mr.CenterY), mr.Width, mr.Height, memberAnchors[m]) > exitMaxTetherPx)
+                        return false;
+                }
+            }
 
             for (int i = 0; i < groupCount; i++)
             {
@@ -318,14 +508,23 @@ namespace MonsterPathPredictor.Core
                         g.YMin < r.YMax + padY && g.YMax > r.YMin - padY)
                         return false;
                 }
+                int ownMarkerIdx = (groupMarkerIndices != null && i < groupMarkerIndices.Count) ? groupMarkerIndices[i] : -1;
+                for (int j = 0; j < markerCount; j++)
+                {
+                    var mk = markerRects[j];
+                    float mx = j == ownMarkerIdx ? 2f : padX;
+                    float my = j == ownMarkerIdx ? baseGapPx : padY;
+                    if (g.XMin < mk.XMax + mx && g.XMax > mk.XMin - mx &&
+                        g.YMin < mk.YMax + my && g.YMax > mk.YMin - my)
+                        return false;
+                }
             }
             return true;
         }
 
         /// <summary>
-        /// Places all cards belonging to the same landing tile as ONE rigid vertical stack unit within
-        /// <paramref name="maxTetherPx"/> so panning or zooming near viewport edges smoothly slides the
-        /// whole stack together with zero 300px flip-jumps and zero unbounded tether growth.
+        /// Places all cards belonging to the same landing tile as ONE rigid vertical stack unit where
+        /// EVERY member card stays strictly within <paramref name="maxTetherPx"/> of <paramref name="tilePt"/>.
         /// </summary>
         public static bool PlaceSameTileStackGroup(
             Point2 tilePt,
@@ -344,9 +543,34 @@ namespace MonsterPathPredictor.Core
             out LayoutRect groupBounds,
             out int chosenSide)
         {
+            return PlaceSameTileStackGroup(
+                tilePt, preferredSide, cardSizes, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx,
+                viewW, viewH, placed, reserved, previousSlot: default, outCenters, out groupBounds, out chosenSide, out _);
+        }
+
+        public static bool PlaceSameTileStackGroup(
+            Point2 tilePt,
+            int preferredSide,
+            IReadOnlyList<Point2> cardSizes,
+            float stackGap,
+            float cardGap,
+            float sideGapPx,
+            float card0PrefY,
+            float maxTetherPx,
+            float viewW,
+            float viewH,
+            IReadOnlyList<LayoutRect> placed,
+            IReadOnlyList<LayoutRect> reserved,
+            PlacementSlot previousSlot,
+            List<Point2> outCenters,
+            out LayoutRect groupBounds,
+            out int chosenSide,
+            out PlacementSlot chosenSlot)
+        {
             outCenters.Clear();
             groupBounds = default;
             chosenSide = preferredSide < 0 ? -1 : 1;
+            chosenSlot = default;
             if (cardSizes == null || cardSizes.Count == 0)
                 return false;
 
@@ -360,7 +584,7 @@ namespace MonsterPathPredictor.Core
             }
 
             float groupPrefY = card0PrefY - cardSizes[0].Y * 0.5f + stackH * 0.5f;
-            var groupCenter = FindLocalLandingCenter(
+            var groupCenter = FindLocalLandingCenterCore(
                 tilePt,
                 preferredSide,
                 stackW,
@@ -373,7 +597,11 @@ namespace MonsterPathPredictor.Core
                 viewH,
                 placed,
                 reserved,
+                previousSlot,
+                cardSizes,
+                stackGap,
                 out chosenSide,
+                out chosenSlot,
                 out bool hasOverlap);
             if (hasOverlap)
                 return false;

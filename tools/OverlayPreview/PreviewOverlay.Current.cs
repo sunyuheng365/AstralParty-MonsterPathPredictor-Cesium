@@ -117,13 +117,18 @@ namespace MonsterPathPredictor.OverlayPreview
                 if (!s.IsSafe) riskCount++;
                 visible.Add((s, pt, accent, visible.Count + 1));
             }
-            foreach (var m in markers) Marker(m.Pt, m.Sev, m.Accent);
+            var markerReserved = new List<LayoutRect>(markers.Count);
+            foreach (var m in markers)
+            {
+                Marker(m.Pt, m.Sev, m.Accent);
+                markerReserved.Add(new LayoutRect(m.Pt.X - 8f, m.Pt.Y - 8f, 16f, 16f));
+            }
             int cardFont = OverlayTokens.CardBodyFont(SettingsFontSize, tier);
             Log.Add("tier=" + tier + " cardFont=" + cardFont + " visible=" + visible.Count + " risk=" + riskCount);
             if (OverlayTokens.PreferDenseLayout(tier, visible.Count, riskCount))
             {
                 Log.Add("current: quiet dense layout (many landing options)");
-                CurrentDense(visible, cardFont);
+                CurrentDense(visible, cardFont, markerReserved);
                 return;
             }
 
@@ -172,7 +177,7 @@ namespace MonsterPathPredictor.OverlayPreview
                     int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(pt.X, maxW, 20f, _viewW, 0, preferLeftDefault: false);
                     bool ok = OverlayPlacement.PlaceSameTileStackGroup(
                         new Point2(pt.X, pt.Y), prefSide, sizes, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, prefY0,
-                        maxTether, _viewW, _viewH, _placed, null, centers, out LayoutRect bounds, out _);
+                        maxTether, _viewW, _viewH, _placed, markerReserved, centers, out LayoutRect bounds, out _);
                     if (!ok) { fallback = true; break; }
                     for (int i = 0; i < idxs.Count; i++) PlaceBox(prepared[idxs[i]].Card, centers[i]);
                     var gc = new Point2(bounds.CenterX, bounds.CenterY);
@@ -185,10 +190,10 @@ namespace MonsterPathPredictor.OverlayPreview
             _lineOps.RemoveRange(lineMark, _lineOps.Count - lineMark);
             _pillOps.RemoveRange(pillMark, _pillOps.Count - pillMark);
             _placed.RemoveRange(placedMark, _placed.Count - placedMark);
-            CurrentDense(visible, cardFont);
+            CurrentDense(visible, cardFont, markerReserved);
         }
 
-        private void CurrentDense(List<(LandingTileThreatSummary S, PointF Pt, Color Accent, int Tag)> visible, int cardFont)
+        private void CurrentDense(List<(LandingTileThreatSummary S, PointF Pt, Color Accent, int Tag)> visible, int cardFont, List<LayoutRect> markerReserved)
         {
             var entries = new List<DenseLegendEntry>();
             var badgeTexts = new List<string>();
@@ -225,17 +230,17 @@ namespace MonsterPathPredictor.OverlayPreview
             {
                 var item = visible[i];
                 string shown = LandingCardStyler.BuildDenseBadgeText(badgeTexts[i], item.S, activeBanner);
-                if (TryCurrentBadge(item, shown, badgeFont, maxBadgeW, maxBadgeH)) continue;
+                if (TryCurrentBadge(item, shown, badgeFont, maxBadgeW, maxBadgeH, markerReserved)) continue;
                 bool tagVisible = visibleLegendTags.Contains(item.Tag);
                 foreach (var fb in LandingBadgeFormatter.BuildCompactBadgeFallbacks(item.Tag, item.S, hasVisibleLegend: tagVisible, hideDirectDamage: _hideDirectDamage))
                 {
                     if (smallFont == badgeFont && fb == shown) continue;
-                    if (TryCurrentBadge(item, fb, smallFont, maxBadgeW, maxBadgeH)) break;
+                    if (TryCurrentBadge(item, fb, smallFont, maxBadgeW, maxBadgeH, markerReserved)) break;
                 }
             }
         }
 
-        private bool TryCurrentBadge((LandingTileThreatSummary S, PointF Pt, Color Accent, int Tag) item, string text, int font, float maxW, float maxH)
+        private bool TryCurrentBadge((LandingTileThreatSummary S, PointF Pt, Color Accent, int Tag) item, string text, int font, float maxW, float maxH, List<LayoutRect> markerReserved)
         {
             bool quiet = item.S.IsSafe;
             var badge = StyledCard(text, font, item.Accent, true, maxW, maxH, quiet ? Style.QuietBadge : Style.Badge, item.S.Severity, false);
@@ -243,7 +248,7 @@ namespace MonsterPathPredictor.OverlayPreview
             var tilePt = new Point2(item.Pt.X, item.Pt.Y);
             int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(item.Pt.X, badge.W, 14f, _viewW, 0, preferLeftDefault: true);
             float badgeTether = OverlayPlacement.MaxLandingBadgeTetherPx(_viewW, _viewH);
-            var chosen = OverlayPlacement.FindLocalLandingCenter(tilePt, prefSide, badge.W, badge.H, OverlayTokens.BadgeGap, 14f, item.Pt.Y - 4f, badgeTether, _viewW, _viewH, _placed, null, out _, out bool overlap);
+            var chosen = OverlayPlacement.FindLocalLandingCenter(tilePt, prefSide, badge.W, badge.H, OverlayTokens.BadgeGap, 14f, item.Pt.Y - 4f, badgeTether, _viewW, _viewH, _placed, markerReserved, out _, out bool overlap);
             if (overlap) return false;
             PlaceBox(badge, chosen);
             if (quiet) Leader(item.Pt, chosen, badge.W, badge.H, item.Accent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);

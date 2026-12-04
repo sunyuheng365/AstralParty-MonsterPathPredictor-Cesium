@@ -467,7 +467,7 @@ namespace MonsterPathPredictor.Tests
         }
 
 #if HAS_GAME_REFS
-        private static int CountNewObjInstructions(MethodInfo method)
+        internal static int CountNewObjInstructions(MethodInfo method)
         {
             var opcodes = new Dictionary<int, OpCode>();
             foreach (var f in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
@@ -617,31 +617,93 @@ namespace MonsterPathPredictor.Tests
 
             // 1) Forced HideAll releases procedural cache to 0 AND clears map-zoom hysteresis caches.
             cacheDict[1] = dummyEntry;
-            var cardSideDict = (IDictionary)typeof(DashedOverlayRenderer).GetField("_landingCardLastSide", AnyInstance).GetValue(renderer);
-            var badgeSideDict = (IDictionary)typeof(DashedOverlayRenderer).GetField("_landingBadgeLastSide", AnyInstance).GetValue(renderer);
+            var cardSlotDict = (IDictionary)typeof(DashedOverlayRenderer).GetField("_landingCardLastSlot", AnyInstance).GetValue(renderer);
+            var badgeSlotDict = (IDictionary)typeof(DashedOverlayRenderer).GetField("_landingBadgeLastSlot", AnyInstance).GetValue(renderer);
             var denseHystField = typeof(DashedOverlayRenderer).GetField("_denseModeHysteresisActive", AnyInstance);
-            cardSideDict[12] = -1;
-            badgeSideDict[12L] = 1;
+            cardSlotDict[12] = new PlacementSlot(PlacementSlotKind.TightSide, -1, 0);
+            var dummyKey = DashedOverlayRenderer.MakeLandingPlacementKey(null, 0);
+            badgeSlotDict[dummyKey] = new PlacementSlot(PlacementSlotKind.TightSide, 1, 0);
             denseHystField.SetValue(renderer, true);
             Assert.Single(cacheDict);
             renderer.HideAll(force: true);
             Assert.Empty(cacheDict);
-            Assert.Empty(cardSideDict);
-            Assert.Empty(badgeSideDict);
+            Assert.Empty(cardSlotDict);
+            Assert.Empty(badgeSlotDict);
             Assert.False((bool)denseHystField.GetValue(renderer));
 
-            // Astra R1-1: Two actors on the same tile receive distinct placement keys so siblings NEVER overwrite each other's side!
+            // Astra R2-1: Exact structural placement keys NEVER alias even on colliding labels ("P5849" vs "P40844") or ordinal 0 vs 16!
             var p1Sum = new LandingTileThreatSummary(12, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0, false, false, false, false, false, "", "", false, "", 0, false, false, LandingCandidateKind.Terminal, isTeammateActor: false, actorDisplayLabel: "");
             var p2Sum = new LandingTileThreatSummary(12, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0, false, false, false, false, false, "", "", false, "", 0, false, false, LandingCandidateKind.Terminal, isTeammateActor: true, actorDisplayLabel: "P2");
-            var p3Sum = new LandingTileThreatSummary(12, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0, false, false, false, false, false, "", "", false, "", 0, false, false, LandingCandidateKind.Terminal, isTeammateActor: true, actorDisplayLabel: "P3");
-            long k1 = DashedOverlayRenderer.MakeLandingPlacementKey(p1Sum, 0);
-            long k2 = DashedOverlayRenderer.MakeLandingPlacementKey(p2Sum, 0);
-            long k3 = DashedOverlayRenderer.MakeLandingPlacementKey(p3Sum, 0);
-            long k2Dup = DashedOverlayRenderer.MakeLandingPlacementKey(p2Sum, 1);
+            var p5849 = new LandingTileThreatSummary(12, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0, false, false, false, false, false, "", "", false, "", 0, false, false, LandingCandidateKind.Terminal, isTeammateActor: true, actorDisplayLabel: "P5849");
+            var p40844 = new LandingTileThreatSummary(12, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0, false, false, false, false, false, "", "", false, "", 0, false, false, LandingCandidateKind.Terminal, isTeammateActor: true, actorDisplayLabel: "P40844");
+            var k1 = DashedOverlayRenderer.MakeLandingPlacementKey(p1Sum, 0);
+            var k2 = DashedOverlayRenderer.MakeLandingPlacementKey(p2Sum, 0);
+            var k5849 = DashedOverlayRenderer.MakeLandingPlacementKey(p5849, 0);
+            var k40844 = DashedOverlayRenderer.MakeLandingPlacementKey(p40844, 0);
+            var k2Ord16 = DashedOverlayRenderer.MakeLandingPlacementKey(p2Sum, 16);
             Assert.NotEqual(k1, k2);
-            Assert.NotEqual(k2, k3);
-            Assert.NotEqual(k1, k3);
-            Assert.NotEqual(k2, k2Dup);
+            Assert.NotEqual(k5849, k40844);
+            Assert.NotEqual(k2, k2Ord16);
+
+            // Astra R2-7 & R2-5: PooledPill tracks applied glass surface/retry state and opaque-backdrop chroma gate.
+            Assert.NotNull(pooledPillType.GetField("LastGlassSurfaceApplied"));
+            Assert.NotNull(pooledPillType.GetField("LastGlassRetryTime"));
+            Assert.NotNull(pooledPillType.GetField("ActiveGlassLensStyle"));
+            Assert.NotNull(typeof(LandingGlassBackdrop).GetProperty("HasGuaranteedOpaqueBackdrop"));
+
+            // Astra R2-2b: Obstruction hash collision ((404,289,107,31) vs (403,320,107,31)) MUST NOT falsely match cached dense fallback!
+            var recordDenseMi = typeof(DashedOverlayRenderer).GetMethod("RecordCachedDenseFallback", AnyInstance);
+            var matchDenseMi = typeof(DashedOverlayRenderer).GetMethod("MatchesCachedDenseFallback", AnyInstance);
+            var hashMi = typeof(DashedOverlayRenderer).GetMethod("ComputePlacedRectsHash", AnyInstance);
+            var visDummy = new List<(LandingTileThreatSummary, Point2, Color, int)> { (p1Sum, new Point2(200f, 200f), Color.white, 1) };
+            renderer.SetReservedUiRect(new Rect(404f, 289f, 107f, 31f));
+            int hA = (int)hashMi.Invoke(renderer, new object[] { 0 });
+            recordDenseMi.Invoke(renderer, new object[] { visDummy, 13, 720, 400, 0, hA });
+            Assert.True((bool)matchDenseMi.Invoke(renderer, new object[] { visDummy, 13, 720, 400, 0, hA }));
+            renderer.SetReservedUiRect(new Rect(403f, 320f, 107f, 31f));
+            int hB = (int)hashMi.Invoke(renderer, new object[] { 0 });
+            Assert.Equal(hA, hB); // confirms the exact hash collision Astra discovered!
+            Assert.False((bool)matchDenseMi.Invoke(renderer, new object[] { visDummy, 13, 720, 400, 0, hB }));
+            renderer.SetReservedUiRect(null);
+
+            // Astra R2-9: Dense legend cache rejects fallback-diverging summary (待确认? vs 已知60%+?) AND adopts equivalent replacement ref!
+            var unresA = new LandingTileThreatSummary(12, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0.0, false, false, false, true, false, "", "待确认", false, "待确认", 0.0, false, false);
+            var unplB = new LandingTileThreatSummary(12, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0.6, true, false, false, true, false, "", "待确认", false, "待确认", 0.6, true, false) { HasReachableUnplacedCombatant = true };
+            var unresAClone = new LandingTileThreatSummary(12, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0.0, false, false, false, true, false, "", "待确认", false, "待确认", 0.0, false, false);
+            var matchLegendMi = typeof(DashedOverlayRenderer).GetMethod("MatchesDenseLegendCache", AnyInstance);
+            typeof(DashedOverlayRenderer).GetField("_hasCachedDensePlan", AnyInstance).SetValue(renderer, true);
+            typeof(DashedOverlayRenderer).GetField("_cachedDenseHideDirectDamage", AnyInstance).SetValue(renderer, false);
+            typeof(DashedOverlayRenderer).GetField("_cachedDenseCardFont", AnyInstance).SetValue(renderer, 14);
+            typeof(DashedOverlayRenderer).GetField("_cachedDenseViewW", AnyInstance).SetValue(renderer, 1280);
+            typeof(DashedOverlayRenderer).GetField("_cachedDenseViewH", AnyInstance).SetValue(renderer, 720);
+            typeof(DashedOverlayRenderer).GetField("_cachedDenseLegendMaxW", AnyInstance).SetValue(renderer, 400f);
+            var denseSums = (List<LandingTileThreatSummary>)typeof(DashedOverlayRenderer).GetField("_cachedDenseSummaries", AnyInstance).GetValue(renderer);
+            var denseTags = (List<int>)typeof(DashedOverlayRenderer).GetField("_cachedDenseSummaryTags", AnyInstance).GetValue(renderer);
+            var denseTexts = (List<string>)typeof(DashedOverlayRenderer).GetField("_cachedDenseSummaryTexts", AnyInstance).GetValue(renderer);
+            var denseLids = (List<int>)typeof(DashedOverlayRenderer).GetField("_cachedDenseSummaryLandIds", AnyInstance).GetValue(renderer);
+            var denseSevs = (List<LandingThreatSeverity>)typeof(DashedOverlayRenderer).GetField("_cachedDenseSummarySeverities", AnyInstance).GetValue(renderer);
+            denseSums.Clear(); denseTags.Clear(); denseTexts.Clear(); denseLids.Clear(); denseSevs.Clear();
+            denseSums.Add(unresA); denseTags.Add(1); denseTexts.Add(unresA.FullCardText); denseLids.Add(12); denseSevs.Add(unresA.Severity);
+            var visB = new List<(LandingTileThreatSummary, Point2, Color, int)> { (unplB, new Point2(200f, 200f), Color.white, 1) };
+            Assert.False((bool)matchLegendMi.Invoke(renderer, new object[] { visB, 14, 1280, 720, 400f }));
+            var visAClone = new List<(LandingTileThreatSummary, Point2, Color, int)> { (unresAClone, new Point2(200f, 200f), Color.white, 1) };
+            Assert.True((bool)matchLegendMi.Invoke(renderer, new object[] { visAClone, 14, 1280, 720, 400f }));
+            Assert.Same(unresAClone, denseSums[0]); // adopted replacement reference -> 0 bytes allocated on subsequent frames!
+
+            // Astra R2-4b: Endpoint-only plan with ShowStepNumbers=true and TileSteps.Count==0 populates _cachedEndpointLabels!
+            var ensurePlanMi = typeof(DashedOverlayRenderer).GetMethod("EnsurePlanLabelCache", AnyInstance);
+            var epOnlyPlan = new PathPlan { MonsterId = 1, MonsterName = "Test", StartLandId = 10 };
+            epOnlyPlan.Endpoints.Add(new PredictedEndpoint { LandId = 12, StepIndex = 3, Probability = 1.0 });
+            ensurePlanMi.Invoke(renderer, new object[] { epOnlyPlan, false, new PredictorSettings { ShowStepNumbers = true } });
+            var epLabels = (List<string>)typeof(DashedOverlayRenderer).GetField("_cachedEndpointLabels", AnyInstance).GetValue(renderer);
+            Assert.Single(epLabels);
+
+            // Astra R2-ABI: Existing StyleRowKind integer values preserved!
+            Assert.Equal(3, (int)PopupPagination.StyleRowKind.LineWidth);
+            Assert.Equal(10, (int)PopupPagination.StyleRowKind.LandingThreatToggle);
+            Assert.Equal(25, (int)PopupPagination.StyleRowKind.SectionDisplay);
+            Assert.Equal(26, (int)PopupPagination.StyleRowKind.LandingCardGlassToneRow);
+            Assert.Equal(27, (int)PopupPagination.StyleRowKind.HideDirectDamageToggle);
 
             // 2) Idle HideAll (force: false) also releases any lingering glass cache.
             cacheDict[2] = dummyEntry;

@@ -5629,12 +5629,11 @@ namespace MonsterPathPredictor.Tests
             Assert.NotNull(typeof(DashedOverlayRenderer).GetField("_cachedDenseFallbacksWithLegend", AnyInstance));
             Assert.NotNull(typeof(DashedOverlayRenderer).GetField("_cachedDenseFallbacksNoLegend", AnyInstance));
 
-            // Confirming re-review #9: PrepareLandingCard isolates closure inside RebuildLandingCardContent so its IL has NO newobj!
+            // Confirming re-review #9: PrepareLandingCard isolates closure inside RebuildLandingCardContent so its decoded IL has NO newobj!
             var prepMi = typeof(DashedOverlayRenderer).GetMethod("PrepareLandingCard", AnyInstance);
             Assert.NotNull(prepMi);
             Assert.NotNull(typeof(DashedOverlayRenderer).GetMethod("RebuildLandingCardContent", AnyInstance));
-            byte[] prepIl = prepMi.GetMethodBody().GetILAsByteArray();
-            Assert.DoesNotContain((byte)0x73, prepIl); // 0x73 = newobj: warm PrepareLandingCard fast path cannot allocate a closure!
+            Assert.Equal(0, LandingGlassStyleTests.CountNewObjInstructions(prepMi));
 
             // A12: Tag-severity cache detects boundary flip (0.39999 Low -> 0.40001 Medium with identical "40.00%" text)
             // and PooledPill carries LastLegendVersion so Legend cards refresh tag colors on revision bump!

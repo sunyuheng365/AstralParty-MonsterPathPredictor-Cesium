@@ -136,7 +136,27 @@ namespace MonsterPathPredictor.OverlayPreview
                     cmpDd.Save(Path.Combine(outDir, sc.Id + ".hide-dd-compare.png"), ImageFormat.Png);
                 }
 
-                report.AppendLine("- " + sc.Id + ": generated 5-way white, 5-way gray, and hide-dd comparison.");
+                // Restore procedural-only fallback (no live RenderTexture) comparison for all 4 glass materials!
+                var procItems = new List<(string Title, string Sub, Bitmap Bmp)>(4);
+                try
+                {
+                    for (int mi = 1; mi < modes.Length; mi++)
+                    {
+                        var m = modes[mi];
+                        var bmp = RenderSceneGlass(te, sc, m.Style, simulateLiveBackdrop: false, tone: LandingCardGlassTone.White, hideDirectDamage: false);
+                        procItems.Add((m.Title + "（纯程序回退）", "无实时抓屏回退外观 · 白色基调", bmp));
+                    }
+                    using (var cmpProc = MultiWayCompare(te, sc, procItems))
+                    {
+                        cmpProc.Save(Path.Combine(outDir, sc.Id + ".procedural-fallback-white.png"), ImageFormat.Png);
+                    }
+                }
+                finally
+                {
+                    foreach (var it in procItems) it.Bmp.Dispose();
+                }
+
+                report.AppendLine("- " + sc.Id + ": generated 5-way white, 5-way gray, procedural fallback, and hide-dd comparison.");
             }
         }
 
@@ -186,18 +206,22 @@ namespace MonsterPathPredictor.OverlayPreview
         private static Bitmap BuildBlurPyramid(Bitmap src, LandingCardVisualStyle style)
         {
             int w = src.Width, h = src.Height;
-            if (style == LandingCardVisualStyle.LiquidGlassEnhanced)
-            {
-                // HTML `prism` uses crisp unblurred board capture for clear prismatic edge refraction + dispersion.
-                return new Bitmap(src);
-            }
-
-            int capW = Math.Max(160, Math.Min(style == LandingCardVisualStyle.LiquidGlass ? 640 : 480, w / (style == LandingCardVisualStyle.LiquidGlass ? 3 : 4)));
-            int capH = Math.Max(90, Math.Min(style == LandingCardVisualStyle.LiquidGlass ? 360 : 270, h / (style == LandingCardVisualStyle.LiquidGlass ? 3 : 4)));
-            int p1W = Math.Max(80, capW / 2);
-            int p1H = Math.Max(45, capH / 2);
-            int p2W = Math.Max(40, p1W / 2);
-            int p2H = Math.Max(24, p1H / 2);
+            var norm = PredictorSettings.NormalizeLandingCardStyle(style);
+            // Match runtime LandingGlassBackdrop.TryComputeCaptureDimensions exactly (480x270, 640x360, 960x540)
+            // with bilinear filtering so preview sharpness matches live Unity GPU sampling!
+            float maxW = norm == LandingCardVisualStyle.LiquidGlassEnhanced ? 960f
+                : (norm == LandingCardVisualStyle.LiquidGlass ? 640f : 480f);
+            float maxH = norm == LandingCardVisualStyle.LiquidGlassEnhanced ? 540f
+                : (norm == LandingCardVisualStyle.LiquidGlass ? 360f : 270f);
+            float baseScale = norm == LandingCardVisualStyle.LiquidGlassEnhanced ? 0.50f
+                : (norm == LandingCardVisualStyle.LiquidGlass ? 0.34f : 0.25f);
+            float scale = Math.Min(baseScale, Math.Min(maxW / Math.Max(1, w), maxH / Math.Max(1, h)));
+            int capW = Math.Max(32, (int)Math.Round(w * scale));
+            int capH = Math.Max(32, (int)Math.Round(h * scale));
+            int p1W = Math.Max(16, capW / 2);
+            int p1H = Math.Max(16, capH / 2);
+            int p2W = Math.Max(8, p1W / 2);
+            int p2H = Math.Max(8, p1H / 2);
 
             Bitmap ResizeBilinear(Bitmap input, int tw, int th)
             {
@@ -213,19 +237,25 @@ namespace MonsterPathPredictor.OverlayPreview
             }
 
             using (var cap = ResizeBilinear(src, capW, capH))
-            using (var p1 = ResizeBilinear(cap, p1W, p1H))
             {
-                if (style == LandingCardVisualStyle.FrostedGlass || style == LandingCardVisualStyle.GaussianBlur)
+                if (norm == LandingCardVisualStyle.LiquidGlassEnhanced)
                 {
-                    using (var p2 = ResizeBilinear(p1, p2W, p2H))
-                    using (var up = ResizeBilinear(p2, p1W, p1H))
+                    return ResizeBilinear(cap, w, h);
+                }
+                using (var p1 = ResizeBilinear(cap, p1W, p1H))
+                {
+                    if (norm == LandingCardVisualStyle.FrostedGlass || norm == LandingCardVisualStyle.GaussianBlur)
+                    {
+                        using (var p2 = ResizeBilinear(p1, p2W, p2H))
+                        using (var up = ResizeBilinear(p2, p1W, p1H))
+                        {
+                            return ResizeBilinear(up, w, h);
+                        }
+                    }
+                    using (var up = ResizeBilinear(p1, capW, capH))
                     {
                         return ResizeBilinear(up, w, h);
                     }
-                }
-                using (var up = ResizeBilinear(p1, capW, capH))
-                {
-                    return ResizeBilinear(up, w, h);
                 }
             }
         }

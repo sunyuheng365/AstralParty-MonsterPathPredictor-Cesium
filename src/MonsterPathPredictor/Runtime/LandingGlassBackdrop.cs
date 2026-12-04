@@ -55,6 +55,8 @@ namespace MonsterPathPredictor.Runtime
         private bool _cachedUrpSupported = true;
         private bool _bindingFailedPermanently;
         private bool _hasValidBackdrop;
+        private bool _finalRtGuaranteedOpaque;
+        private int _supportsOpaqueFloatRtState; // 0 = unchecked, 1 = supported, -1 = unsupported
         private int _liveBackdropVersion;
 
         public float BackdropViewportX { get; private set; }
@@ -63,6 +65,7 @@ namespace MonsterPathPredictor.Runtime
         public float BackdropViewportH { get; private set; }
 
         public bool HasProceduralTextures => _proceduralCache.Count > 0;
+        public bool HasGuaranteedOpaqueBackdrop => HasLiveBackdrop && _finalRtGuaranteedOpaque;
         public bool HasAnyResources =>
             _hasValidBackdrop ||
             _proceduralCache.Count > 0 ||
@@ -497,15 +500,15 @@ namespace MonsterPathPredictor.Runtime
                 int finalW = isStrongBlur ? pyr1W : capW;
                 int finalH = isStrongBlur ? pyr1H : capH;
 
-                bool okCap = EnsureRenderTarget(ref _captureRt, capW, capH, depthBits: 16, out _);
+                bool okCap = EnsureRenderTarget(ref _captureRt, capW, capH, depthBits: 16, RenderTextureFormat.Default, out _);
                 bool okP1 = true;
                 bool okP2 = true;
                 if (!isCrispPrism)
                 {
-                    okP1 = okCap && EnsureRenderTarget(ref _pyr1Rt, pyr1W, pyr1H, depthBits: 0, out _);
+                    okP1 = okCap && EnsureRenderTarget(ref _pyr1Rt, pyr1W, pyr1H, depthBits: 0, RenderTextureFormat.Default, out _);
                     if (isStrongBlur)
                     {
-                        okP2 = okP1 && EnsureRenderTarget(ref _pyr2Rt, pyr2W, pyr2H, depthBits: 0, out _);
+                        okP2 = okP1 && EnsureRenderTarget(ref _pyr2Rt, pyr2W, pyr2H, depthBits: 0, RenderTextureFormat.Default, out _);
                     }
                     else
                     {
@@ -518,13 +521,37 @@ namespace MonsterPathPredictor.Runtime
                     DestroyRenderTexture(ref _pyr2Rt);
                 }
                 bool finalRecreated = false;
-                bool okFinal = okCap && okP1 && okP2 && EnsureRenderTarget(ref _finalRt, finalW, finalH, depthBits: 0, out finalRecreated);
+                bool okFinal = false;
+                bool finalGuaranteedOpaque = false;
+                if (okCap && okP1 && okP2)
+                {
+                    // For LiquidGlassEnhanced 3-pass RGB dispersion (Normal + Add + Add), prefer an alpha-free
+                    // RGB111110Float target so GPU samplers guarantee aR == aG == aB == 1.0 under ANY parent opacity!
+                    if (isCrispPrism && SupportsOpaqueFloatRenderTarget())
+                    {
+                        okFinal = EnsureRenderTarget(ref _finalRt, finalW, finalH, depthBits: 0, RenderTextureFormat.RGB111110Float, out finalRecreated);
+                        if (okFinal)
+                        {
+                            finalGuaranteedOpaque = true;
+                        }
+                        else
+                        {
+                            _supportsOpaqueFloatRtState = -1;
+                        }
+                    }
+                    if (!okFinal)
+                    {
+                        okFinal = EnsureRenderTarget(ref _finalRt, finalW, finalH, depthBits: 0, RenderTextureFormat.Default, out finalRecreated);
+                        finalGuaranteedOpaque = false;
+                    }
+                }
                 if (!okCap || !okP1 || !okP2 || !okFinal)
                 {
                     ReleaseLiveBackdrop();
                     _disabledUntilTime = now + 10f;
                     return false;
                 }
+                _finalRtGuaranteedOpaque = finalGuaranteedOpaque;
 
                 if (ReferenceEquals(_captureCamGo, null) || _captureCamGo == null || ReferenceEquals(_captureCam, null) || _captureCam == null)
                 {
@@ -641,10 +668,28 @@ namespace MonsterPathPredictor.Runtime
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static bool EnsureRenderTarget(ref RenderTexture rt, int width, int height, int depthBits, out bool recreated)
+        private bool SupportsOpaqueFloatRenderTarget()
+        {
+            if (_supportsOpaqueFloatRtState != 0)
+                return _supportsOpaqueFloatRtState > 0;
+            try
+            {
+                bool ok = SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.RGB111110Float);
+                _supportsOpaqueFloatRtState = ok ? 1 : -1;
+                return ok;
+            }
+            catch
+            {
+                _supportsOpaqueFloatRtState = -1;
+                return false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool EnsureRenderTarget(ref RenderTexture rt, int width, int height, int depthBits, RenderTextureFormat format, out bool recreated)
         {
             recreated = false;
-            if (!ReferenceEquals(rt, null) && rt != null && rt.width == width && rt.height == height && rt.IsCreated())
+            if (!ReferenceEquals(rt, null) && rt != null && rt.width == width && rt.height == height && rt.format == format && rt.IsCreated())
                 return true;
 
             DestroyRenderTexture(ref rt);
@@ -652,7 +697,7 @@ namespace MonsterPathPredictor.Runtime
             bool published = false;
             try
             {
-                created = new RenderTexture(width, height, depthBits, RenderTextureFormat.Default);
+                created = new RenderTexture(width, height, depthBits, format);
                 created.hideFlags = HideFlags.HideAndDontSave;
                 created.wrapMode = TextureWrapMode.Clamp;
                 created.filterMode = FilterMode.Bilinear;
@@ -680,6 +725,7 @@ namespace MonsterPathPredictor.Runtime
                 !ReferenceEquals(_captureRt, null) || !ReferenceEquals(_pyr1Rt, null) ||
                 !ReferenceEquals(_pyr2Rt, null) || !ReferenceEquals(_finalRt, null);
             _hasValidBackdrop = false;
+            _finalRtGuaranteedOpaque = false;
             if (_backdropNTex != null)
             {
                 try { _backdropNTex.Dispose(); } catch { }

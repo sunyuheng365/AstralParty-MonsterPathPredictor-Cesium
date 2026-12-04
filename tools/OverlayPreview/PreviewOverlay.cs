@@ -187,9 +187,22 @@ namespace MonsterPathPredictor.OverlayPreview
 
                 byte SampleChannel(float sx, float sy, int chOff)
                 {
-                    int ix = Math.Max(0, Math.Min(sw - 1, (int)Math.Round(sx)));
-                    int iy = Math.Max(0, Math.Min(sh - 1, (int)Math.Round(sy)));
-                    return srcBytes[iy * srcStride + ix * 4 + chOff];
+                    float cx = Math.Max(0f, Math.Min(sw - 1f, sx));
+                    float cy = Math.Max(0f, Math.Min(sh - 1f, sy));
+                    int x0 = (int)Math.Floor(cx);
+                    int y0 = (int)Math.Floor(cy);
+                    int x1 = Math.Min(sw - 1, x0 + 1);
+                    int y1 = Math.Min(sh - 1, y0 + 1);
+                    float fx = cx - x0;
+                    float fy = cy - y0;
+                    float v00 = srcBytes[y0 * srcStride + x0 * 4 + chOff];
+                    float v10 = srcBytes[y0 * srcStride + x1 * 4 + chOff];
+                    float v01 = srcBytes[y1 * srcStride + x0 * 4 + chOff];
+                    float v11 = srcBytes[y1 * srcStride + x1 * 4 + chOff];
+                    float top = v00 + (v10 - v00) * fx;
+                    float bot = v01 + (v11 - v01) * fx;
+                    int res = (int)Math.Round(top + (bot - top) * fy);
+                    return (byte)(res < 0 ? 0 : (res > 255 ? 255 : res));
                 }
 
                 for (int y = 0; y < ch; y++)

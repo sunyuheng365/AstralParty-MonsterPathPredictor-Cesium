@@ -3010,7 +3010,7 @@ namespace MonsterPathPredictor.Runtime
                                 try
                                 {
                                     var procOnly = _glassBackdrop.GetOrCreateNineSlice(
-                                        visualStyle, glassTone, severity, quietStyle, hasLiveBackdrop: false, isCompact, _activeGlassPixelScale);
+                                        visualStyle, glassTone, severity, quietStyle, hasLiveBackdrop: false, isCompact, _activeGlassPixelScale, _activeRenderTime);
                                     if (procOnly != null && procOnly.NTex != null && !procOnly.NTex.disposed &&
                                         pill.GlassBg != null && !pill.GlassBg.isDisposed)
                                     {

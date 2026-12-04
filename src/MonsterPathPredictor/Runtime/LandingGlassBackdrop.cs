@@ -65,6 +65,8 @@ namespace MonsterPathPredictor.Runtime
         private float _opaqueFloatRetryAfterTime = -999f;
         private int _lastOpaqueFloatFailW;
         private int _lastOpaqueFloatFailH;
+        private int _lastOpaqueFloatFailStageW;
+        private int _lastOpaqueFloatFailStageH;
         private int _liveBackdropVersion;
 
         private const float NineSliceUploadCooldownSeconds = 1.0f;
@@ -570,50 +572,71 @@ namespace MonsterPathPredictor.Runtime
                 {
                     // For LiquidGlassEnhanced 3-pass RGB dispersion (Normal + Add + Add), require an alpha-free
                     // RGB111110Float target verified AFTER Create() so GPU samplers guarantee aR == aG == aB == 1.0!
-                    // Keep transient allocation failures separate from permanent format incapability/substitution
-                    // so resize, Liquid->Enhanced transitions, or cooldown expiry can recover chroma cleanly.
+                    // Keep transient query/allocation failures separate from permanent format incapability/substitution
+                    // so resize (including capped-RT viewport resize), Liquid->Enhanced transitions, or cooldown expiry recover chroma cleanly.
                     bool resourceTransition =
                         finalW != _lastOpaqueFloatFailW ||
                         finalH != _lastOpaqueFloatFailH ||
+                        sw != _lastOpaqueFloatFailStageW ||
+                        sh != _lastOpaqueFloatFailStageH ||
+                        rectChanged ||
                         _lastBlurStyle != norm;
                     bool allowOpaqueFloatAttempt =
                         now >= _opaqueFloatRetryAfterTime || resourceTransition;
-                    if (isCrispPrism && SupportsOpaqueFloatRenderTarget() && allowOpaqueFloatAttempt)
+                    if (isCrispPrism && allowOpaqueFloatAttempt)
                     {
-                        try
+                        bool floatSupported = SupportsOpaqueFloatRenderTarget(out bool transientQueryFailure);
+                        if (floatSupported)
                         {
-                            okFinal = EnsureRenderTarget(
-                                ref _finalRt, ref _finalRtReqFormat, finalW, finalH, depthBits: 0,
-                                RenderTextureFormat.RGB111110Float, requireExactFormat: true,
-                                out finalRecreated, out bool formatSubstituted);
-                            if (okFinal)
+                            try
                             {
-                                finalGuaranteedOpaque = true;
-                                _opaqueFloatRetryAfterTime = -999f;
-                                _lastOpaqueFloatFailW = 0;
-                                _lastOpaqueFloatFailH = 0;
+                                okFinal = EnsureRenderTarget(
+                                    ref _finalRt, ref _finalRtReqFormat, finalW, finalH, depthBits: 0,
+                                    RenderTextureFormat.RGB111110Float, requireExactFormat: true,
+                                    out finalRecreated, out bool formatSubstituted);
+                                if (okFinal)
+                                {
+                                    finalGuaranteedOpaque = true;
+                                    _opaqueFloatRetryAfterTime = -999f;
+                                    _lastOpaqueFloatFailW = 0;
+                                    _lastOpaqueFloatFailH = 0;
+                                    _lastOpaqueFloatFailStageW = 0;
+                                    _lastOpaqueFloatFailStageH = 0;
+                                }
+                                else if (formatSubstituted)
+                                {
+                                    // Driver/Unity created an alpha-bearing substitute (e.g. ARGB32): permanent incapability.
+                                    _supportsOpaqueFloatRtState = -1;
+                                }
+                                else
+                                {
+                                    // Transient Create() failure (e.g. temporary OOM / device reset): retry on transition or cooldown.
+                                    _opaqueFloatRetryAfterTime = now + OpaqueFloatRetryCooldownSeconds;
+                                    _lastOpaqueFloatFailW = finalW;
+                                    _lastOpaqueFloatFailH = finalH;
+                                    _lastOpaqueFloatFailStageW = sw;
+                                    _lastOpaqueFloatFailStageH = sh;
+                                }
                             }
-                            else if (formatSubstituted)
+                            catch (Exception floatEx)
                             {
-                                // Driver/Unity created an alpha-bearing substitute (e.g. ARGB32): permanent incapability.
-                                _supportsOpaqueFloatRtState = -1;
-                            }
-                            else
-                            {
-                                // Transient Create() failure (e.g. temporary OOM / device reset): retry on transition or cooldown.
+                                if (IsPermanentBindingException(floatEx)) throw;
                                 _opaqueFloatRetryAfterTime = now + OpaqueFloatRetryCooldownSeconds;
                                 _lastOpaqueFloatFailW = finalW;
                                 _lastOpaqueFloatFailH = finalH;
+                                _lastOpaqueFloatFailStageW = sw;
+                                _lastOpaqueFloatFailStageH = sh;
+                                okFinal = false;
+                                finalGuaranteedOpaque = false;
                             }
                         }
-                        catch (Exception floatEx)
+                        else if (transientQueryFailure)
                         {
-                            if (IsPermanentBindingException(floatEx)) throw;
                             _opaqueFloatRetryAfterTime = now + OpaqueFloatRetryCooldownSeconds;
                             _lastOpaqueFloatFailW = finalW;
                             _lastOpaqueFloatFailH = finalH;
-                            okFinal = false;
-                            finalGuaranteedOpaque = false;
+                            _lastOpaqueFloatFailStageW = sw;
+                            _lastOpaqueFloatFailStageH = sh;
                         }
                     }
                     if (!okFinal)
@@ -745,19 +768,32 @@ namespace MonsterPathPredictor.Runtime
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private bool SupportsOpaqueFloatRenderTarget()
+        private static bool QueryOpaqueFloatSupportCore()
         {
+            return SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.RGB111110Float);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool SupportsOpaqueFloatRenderTarget(out bool transientQueryFailure)
+        {
+            transientQueryFailure = false;
             if (_supportsOpaqueFloatRtState != 0)
                 return _supportsOpaqueFloatRtState > 0;
             try
             {
-                bool ok = SystemInfo.SupportsRenderTextureFormat(RenderTextureFormat.RGB111110Float);
+                bool ok = QueryOpaqueFloatSupportCore();
                 _supportsOpaqueFloatRtState = ok ? 1 : -1;
                 return ok;
             }
-            catch
+            catch (Exception ex)
             {
-                _supportsOpaqueFloatRtState = -1;
+                if (IsPermanentBindingException(ex))
+                {
+                    _supportsOpaqueFloatRtState = -1;
+                    return false;
+                }
+                // Transient query failure leaves capability unchecked (0) so cooldown/transition can retry cleanly.
+                transientQueryFailure = true;
                 return false;
             }
         }
@@ -785,8 +821,8 @@ namespace MonsterPathPredictor.Runtime
                 return true;
             }
 
-            DestroyRenderTexture(ref rt);
-            storedReqFormat = (RenderTextureFormat)(-1);
+            // Allocate and validate the replacement BEFORE releasing the existing working target so a failed
+            // opportunistic upgrade (e.g. Default -> RGB111110Float retry) never destroys a usable live target!
             RenderTexture created = null;
             bool published = false;
             try
@@ -806,10 +842,15 @@ namespace MonsterPathPredictor.Runtime
                     formatSubstituted = true;
                     return false;
                 }
+                var previous = rt;
                 rt = created;
                 storedReqFormat = requestedFormat;
                 recreated = true;
                 published = true;
+                if (!ReferenceEquals(previous, null) && !ReferenceEquals(previous, created))
+                {
+                    DestroyRenderTexture(ref previous);
+                }
                 return true;
             }
             finally
@@ -869,6 +910,8 @@ namespace MonsterPathPredictor.Runtime
             _opaqueFloatRetryAfterTime = -999f;
             _lastOpaqueFloatFailW = 0;
             _lastOpaqueFloatFailH = 0;
+            _lastOpaqueFloatFailStageW = 0;
+            _lastOpaqueFloatFailStageH = 0;
         }
 
         public void ReleaseAll()

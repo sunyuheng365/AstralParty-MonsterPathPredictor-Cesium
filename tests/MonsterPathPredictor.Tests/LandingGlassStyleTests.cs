@@ -838,6 +838,7 @@ namespace MonsterPathPredictor.Tests
             var module = ensureRtMi.Module;
             int createOffset = -1;
             int postCreateGetFormatOffset = -1;
+            int destroyPrevOffset = -1;
             int ip = 0;
             while (ip < il.Length)
             {
@@ -855,6 +856,10 @@ namespace MonsterPathPredictor.Tests
                         {
                             if (called.Name == "Create") createOffset = opStart;
                             else if (called.Name == "get_format" && createOffset >= 0) postCreateGetFormatOffset = opStart;
+                        }
+                        else if (called != null && called.DeclaringType == typeof(LandingGlassBackdrop) && called.Name == "DestroyRenderTexture")
+                        {
+                            destroyPrevOffset = opStart;
                         }
                     }
                     catch { }
@@ -877,6 +882,7 @@ namespace MonsterPathPredictor.Tests
             }
             Assert.True(createOffset >= 0, "EnsureRenderTarget must call RenderTexture.Create().");
             Assert.True(postCreateGetFormatOffset > createOffset, "EnsureRenderTarget must read back created.format AFTER Create().");
+            Assert.True(destroyPrevOffset > postCreateGetFormatOffset, "EnsureRenderTarget must keep existing RT alive until replacement Create() + format verification succeed.");
 
             // 3) Astra R3 MEDIUM (R1-7): Exact-key cache lookup + per-card retry backoff + 0 newobj in PrepareLandingCard!
             var prepMi = typeof(DashedOverlayRenderer).GetMethod("PrepareLandingCard", AnyInstance);
@@ -1065,15 +1071,73 @@ namespace MonsterPathPredictor.Tests
             Assert.Null(backdrop.GetOrCreateNineSlice(LandingCardVisualStyle.FrostedGlass, LandingCardGlassTone.Gray, LandingThreatSeverity.Medium, false, false, true, 1, 11.01f));
             Assert.Equal(12.01f, cooldownDict[keyMedium], 3);
 
-            // 8) Astra R4-3: Transient opaque-float retry state is separate from permanent format capability and resets on ReleaseLiveBackdrop!
+            // 8) Astra R4-3 & R5-1/2/3: Transient opaque-float query/alloc failures leave capability eligible for retry,
+            //    viewport stage resize dimensions are tracked, and ReleaseLiveBackdrop resets transient retry state!
             var opaqueRetryField = typeof(LandingGlassBackdrop).GetField("_opaqueFloatRetryAfterTime", AnyInstance);
             var opaqueSupportField = typeof(LandingGlassBackdrop).GetField("_supportsOpaqueFloatRtState", AnyInstance);
+            var opaqueFailStageW = typeof(LandingGlassBackdrop).GetField("_lastOpaqueFloatFailStageW", AnyInstance);
+            var opaqueFailStageH = typeof(LandingGlassBackdrop).GetField("_lastOpaqueFloatFailStageH", AnyInstance);
+            var supportsFloatMi = typeof(LandingGlassBackdrop).GetMethod("SupportsOpaqueFloatRenderTarget", AnyInstance);
             Assert.NotNull(opaqueRetryField);
             Assert.NotNull(opaqueSupportField);
+            Assert.NotNull(opaqueFailStageW);
+            Assert.NotNull(opaqueFailStageH);
+            Assert.NotNull(supportsFloatMi);
+
+            // Permanent binding exception (ECall SecurityException in headless test) caches -1 and does not flag transient;
+            // verify compiled IL checks IsPermanentBindingException so recoverable exceptions leave state == 0 and flag transient!
+            opaqueSupportField.SetValue(backdrop, 0);
+            var queryArgs = new object[] { false };
+            bool queryOk = (bool)supportsFloatMi.Invoke(backdrop, queryArgs);
+            Assert.False(queryOk);
+            Assert.False((bool)queryArgs[0]);
+            Assert.Equal(-1, (int)opaqueSupportField.GetValue(backdrop));
+
+            var supIl = supportsFloatMi.GetMethodBody().GetILAsByteArray();
+            var supMod = supportsFloatMi.Module;
+            bool callsPermCheck = false;
+            int sip = 0;
+            while (sip < supIl.Length)
+            {
+                int opId = supIl[sip] == 0xFE ? (0xFE00 + supIl[++sip]) : supIl[sip];
+                sip++;
+                var sop = opcodes[opId];
+                if (sop.OperandType == OperandType.InlineMethod && sip + 4 <= supIl.Length)
+                {
+                    int tok = BitConverter.ToInt32(supIl, sip);
+                    try
+                    {
+                        var m = supMod.ResolveMethod(tok);
+                        if (m != null && m.Name == "IsPermanentBindingException") callsPermCheck = true;
+                    }
+                    catch { }
+                }
+                switch (sop.OperandType)
+                {
+                    case OperandType.InlineNone: break;
+                    case OperandType.ShortInlineBrTarget:
+                    case OperandType.ShortInlineI:
+                    case OperandType.ShortInlineVar: sip += 1; break;
+                    case OperandType.InlineVar: sip += 2; break;
+                    case OperandType.InlineI8:
+                    case OperandType.InlineR: sip += 8; break;
+                    case OperandType.InlineSwitch:
+                        int n = BitConverter.ToInt32(supIl, sip);
+                        sip += 4 + n * 4;
+                        break;
+                    default: sip += 4; break;
+                }
+            }
+            Assert.True(callsPermCheck, "SupportsOpaqueFloatRenderTarget must guard permanent -1 caching with IsPermanentBindingException.");
+
             opaqueSupportField.SetValue(backdrop, 1);
             opaqueRetryField.SetValue(backdrop, 99f);
+            opaqueFailStageW.SetValue(backdrop, 1920);
+            opaqueFailStageH.SetValue(backdrop, 1080);
             backdrop.ReleaseLiveBackdrop();
             Assert.True((float)opaqueRetryField.GetValue(backdrop) < 0f);
+            Assert.Equal(0, (int)opaqueFailStageW.GetValue(backdrop));
+            Assert.Equal(0, (int)opaqueFailStageH.GetValue(backdrop));
             Assert.Equal(1, (int)opaqueSupportField.GetValue(backdrop));
 
             // 9) Astra R4-4: Dense legend equivalence compares expected attack-count min/max bounds!

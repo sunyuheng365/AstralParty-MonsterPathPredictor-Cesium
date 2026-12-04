@@ -831,14 +831,48 @@ namespace MonsterPathPredictor.Core
             return !string.IsNullOrEmpty(summaryLine) && visibleDirectDamageLineCount >= 2;
         }
 
+        /// <summary>
+        /// Formats <see cref="LandingTileThreatSummary.CraneTeleportNote"/> for display.
+        /// When <paramref name="hideDirectDamage"/> is true, keeps the Crane teleport identity and any probability/uncertainty
+        /// qualifier while stripping the direct-damage phrase (e.g. "铜盏仙鹤 传送 2伤 (50.00%)" -> "铜盏仙鹤 传送 (50.00%)").
+        /// </summary>
+        public static string FormatCraneTeleportNoteForDisplay(string craneTeleportNote, bool hideDirectDamage)
+        {
+            if (string.IsNullOrEmpty(craneTeleportNote)) return string.Empty;
+            if (!hideDirectDamage) return craneTeleportNote;
+
+            const string marker = " 传送";
+            int idx = craneTeleportNote.IndexOf(marker, StringComparison.Ordinal);
+            if (idx < 0) return craneTeleportNote;
+
+            int afterMarker = idx + marker.Length;
+            string prefix = craneTeleportNote.Substring(0, afterMarker);
+            if (afterMarker >= craneTeleportNote.Length) return prefix;
+
+            int parenIdx = craneTeleportNote.IndexOf(" (", afterMarker, StringComparison.Ordinal);
+            if (parenIdx >= 0)
+            {
+                return prefix + craneTeleportNote.Substring(parenIdx);
+            }
+            return prefix;
+        }
+
         public static List<string> GetAllThreatLines(LandingTileThreatSummary summary)
+        {
+            return GetAllThreatLines(summary, hideDirectDamage: false);
+        }
+
+        public static List<string> GetAllThreatLines(LandingTileThreatSummary summary, bool hideDirectDamage)
         {
             var lines = new List<string>();
             if (summary == null) return lines;
-            var ddLines = GetDirectDamageDisplayLines(summary);
-            for (int i = 0; i < ddLines.Count; i++)
+            if (!hideDirectDamage)
             {
-                lines.Add(ddLines[i]);
+                var ddLines = GetDirectDamageDisplayLines(summary);
+                for (int i = 0; i < ddLines.Count; i++)
+                {
+                    lines.Add(ddLines[i]);
+                }
             }
             for (int i = 0; i < summary.Entries.Count; i++)
             {
@@ -895,6 +929,11 @@ namespace MonsterPathPredictor.Core
 
         public static string FormatCardText(LandingTileThreatSummary summary, int maxDisplayEntries = DefaultMaxDisplayEntries)
         {
+            return FormatCardText(summary, maxDisplayEntries, hideDirectDamage: false);
+        }
+
+        public static string FormatCardText(LandingTileThreatSummary summary, int maxDisplayEntries, bool hideDirectDamage)
+        {
             if (summary == null) return "安全";
             if (summary.IsSafe)
             {
@@ -913,14 +952,18 @@ namespace MonsterPathPredictor.Core
 
             if (!string.IsNullOrEmpty(summary.CraneTeleportNote))
             {
-                if (hasLines) sb.Append('\n');
-                sb.Append('!').Append(summary.CraneTeleportNote);
-                hasLines = true;
-                hasBodyLines = true;
+                string craneDisplay = FormatCraneTeleportNoteForDisplay(summary.CraneTeleportNote, hideDirectDamage);
+                if (!string.IsNullOrEmpty(craneDisplay))
+                {
+                    if (hasLines) sb.Append('\n');
+                    sb.Append('!').Append(craneDisplay);
+                    hasLines = true;
+                    hasBodyLines = true;
+                }
             }
 
-            var ddLines = GetDirectDamageDisplayLines(summary);
-            var allDetailLines = GetAllThreatLines(summary);
+            var ddLines = hideDirectDamage ? null : GetDirectDamageDisplayLines(summary);
+            var allDetailLines = GetAllThreatLines(summary, hideDirectDamage);
             int totalDetailCount = allDetailLines.Count;
             int shownDetails = maxDisplayEntries <= 0 ? totalDetailCount : Math.Min(maxDisplayEntries, totalDetailCount);
             for (int i = 0; i < shownDetails; i++)
@@ -941,13 +984,16 @@ namespace MonsterPathPredictor.Core
                 hasBodyLines = true;
             }
 
-            int displayedDdCount = Math.Min(shownDetails, ddLines.Count);
-            if (ShouldShowDirectDamageSummaryLine(summary, displayedDdCount, out string ddSumLine))
+            if (!hideDirectDamage)
             {
-                if (hasLines) sb.Append('\n');
-                sb.Append(ddSumLine);
-                hasLines = true;
-                hasBodyLines = true;
+                int displayedDdCount = Math.Min(shownDetails, ddLines.Count);
+                if (ShouldShowDirectDamageSummaryLine(summary, displayedDdCount, out string ddSumLine))
+                {
+                    if (hasLines) sb.Append('\n');
+                    sb.Append(ddSumLine);
+                    hasLines = true;
+                    hasBodyLines = true;
+                }
             }
             if (summary.Entries.Count >= 2)
             {
@@ -960,6 +1006,15 @@ namespace MonsterPathPredictor.Core
             {
                 if (hasLines) sb.Append('\n');
                 sb.Append("!风险待确认");
+                hasLines = true;
+                hasBodyLines = true;
+            }
+            if (!hasBodyLines && hideDirectDamage)
+            {
+                // Preserve tile severity rating even when direct-damage lines are hidden (never mislabel as "安全").
+                if (hasLines) sb.Append('\n');
+                sb.Append(OverlayTokens.SeverityGlyph(summary.Severity))
+                  .Append(OverlayTokens.SeverityLabel(summary.Severity));
                 hasLines = true;
                 hasBodyLines = true;
             }
@@ -984,13 +1039,23 @@ namespace MonsterPathPredictor.Core
             int pageSize,
             out int totalPages)
         {
-            var ddLines = GetDirectDamageDisplayLines(summary);
-            var allLines = GetAllThreatLines(summary);
+            return FormatCardPage(summary, pageIndex, pageSize, out totalPages, hideDirectDamage: false);
+        }
+
+        public static string FormatCardPage(
+            LandingTileThreatSummary summary,
+            int pageIndex,
+            int pageSize,
+            out int totalPages,
+            bool hideDirectDamage)
+        {
+            var ddLines = hideDirectDamage ? null : GetDirectDamageDisplayLines(summary);
+            var allLines = GetAllThreatLines(summary, hideDirectDamage);
             int size = Math.Max(1, pageSize);
             totalPages = allLines.Count == 0 ? 1 : (((allLines.Count - 1) / size) + 1);
             int clampedPage = Math.Max(0, Math.Min(totalPages - 1, pageIndex));
 
-            if (allLines.Count == 0) return FormatCardText(summary, maxDisplayEntries: 0);
+            if (allLines.Count == 0) return FormatCardText(summary, maxDisplayEntries: 0, hideDirectDamage: hideDirectDamage);
 
             int start = clampedPage * size;
             int end = Math.Min(allLines.Count, start + size);
@@ -1004,9 +1069,13 @@ namespace MonsterPathPredictor.Core
             }
             if (summary != null && !string.IsNullOrEmpty(summary.CraneTeleportNote))
             {
-                if (hasLines) sb.Append('\n');
-                sb.Append('!').Append(summary.CraneTeleportNote);
-                hasLines = true;
+                string craneDisplay = FormatCraneTeleportNoteForDisplay(summary.CraneTeleportNote, hideDirectDamage);
+                if (!string.IsNullOrEmpty(craneDisplay))
+                {
+                    if (hasLines) sb.Append('\n');
+                    sb.Append('!').Append(craneDisplay);
+                    hasLines = true;
+                }
             }
             for (int i = start; i < end; i++)
             {
@@ -1022,10 +1091,13 @@ namespace MonsterPathPredictor.Core
                   .Append(totalPages.ToString(CultureInfo.InvariantCulture))
                   .Append(" 页");
             }
-            int displayedPageDdCount = Math.Max(0, Math.Min(end, ddLines.Count) - start);
-            if (ShouldShowDirectDamageSummaryLine(summary, displayedPageDdCount, out string ddSumLine))
+            if (!hideDirectDamage)
             {
-                sb.Append('\n').Append(ddSumLine);
+                int displayedPageDdCount = Math.Max(0, Math.Min(end, ddLines.Count) - start);
+                if (ShouldShowDirectDamageSummaryLine(summary, displayedPageDdCount, out string ddSumLine))
+                {
+                    sb.Append('\n').Append(ddSumLine);
+                }
             }
             if (summary.Entries.Count >= 2)
             {

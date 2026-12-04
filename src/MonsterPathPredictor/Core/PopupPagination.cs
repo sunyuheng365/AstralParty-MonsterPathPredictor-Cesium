@@ -362,6 +362,7 @@ namespace MonsterPathPredictor.Core
             SaveWarning,
             ExperimentalCardStyleHeader,
             LandingCardStyleDropdown,
+            LandingCardGlassToneRow,
             LineWidth,
             DashSpeed,
             DashLength,
@@ -370,6 +371,7 @@ namespace MonsterPathPredictor.Core
             HeightOffset,
             Toggles,
             LandingThreatToggle,
+            HideDirectDamageToggle,
             ColorHeader,
             ColorRolesRow1,
             ColorRolesRow2,
@@ -415,7 +417,7 @@ namespace MonsterPathPredictor.Core
             float sectionH = Math.Min(capH, 18f);
             rowGap = capH < 24f ? 1f : 3f;
 
-            var items = new List<StyleRowItem>(28);
+            var items = new List<StyleRowItem>(30);
             bool combinedCompactDropdown = capH < (sectionH + rowGap + rowH);
             if (combinedCompactDropdown)
             {
@@ -428,6 +430,7 @@ namespace MonsterPathPredictor.Core
                 items.Add(new StyleRowItem(StyleRowKind.ExperimentalCardStyleHeader, sectionH));
                 items.Add(new StyleRowItem(StyleRowKind.LandingCardStyleDropdown, rowH));
             }
+            items.Add(new StyleRowItem(StyleRowKind.LandingCardGlassToneRow, chipH));
             if (hasSaveWarn) items.Add(new StyleRowItem(StyleRowKind.SaveWarning, warnH));
             if (sections) items.Add(new StyleRowItem(StyleRowKind.SectionLine, sectionH));
             items.Add(new StyleRowItem(StyleRowKind.LineWidth, stepperH));
@@ -444,6 +447,7 @@ namespace MonsterPathPredictor.Core
                 items.Add(new StyleRowItem(StyleRowKind.Toggles, rowH, start, Math.Min(toggleCols, 4 - start)));
             }
             items.Add(new StyleRowItem(StyleRowKind.LandingThreatToggle, rowH));
+            items.Add(new StyleRowItem(StyleRowKind.HideDirectDamageToggle, rowH));
 
             items.Add(new StyleRowItem(StyleRowKind.ColorHeader, headerH));
 

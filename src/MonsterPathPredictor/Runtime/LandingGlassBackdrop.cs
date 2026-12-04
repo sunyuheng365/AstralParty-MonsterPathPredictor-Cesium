@@ -106,6 +106,7 @@ namespace MonsterPathPredictor.Runtime
 
         private static int MakeKey(
             LandingCardVisualStyle style,
+            LandingCardGlassTone tone,
             LandingThreatSeverity severity,
             bool isQuiet,
             bool hasLiveBackdrop,
@@ -113,7 +114,8 @@ namespace MonsterPathPredictor.Runtime
             int pixelScale)
         {
             int scaleBit = pixelScale >= 2 ? 1 : 0;
-            return ((int)style << 10) | ((int)severity << 5) | (isQuiet ? 8 : 0) | (hasLiveBackdrop ? 4 : 0) | (isCompact ? 2 : 0) | scaleBit;
+            int toneBit = tone == LandingCardGlassTone.Gray ? 1 : 0;
+            return ((int)style << 12) | (toneBit << 10) | ((int)severity << 5) | (isQuiet ? 8 : 0) | (hasLiveBackdrop ? 4 : 0) | (isCompact ? 2 : 0) | scaleBit;
         }
 
         public CachedGlassTexture GetOrCreateNineSlice(
@@ -124,11 +126,25 @@ namespace MonsterPathPredictor.Runtime
             bool isCompact = false,
             int pixelScale = 1)
         {
+            return GetOrCreateNineSlice(
+                style, LandingCardGlassTone.White, severity, isQuiet, hasLiveBackdrop, isCompact, pixelScale);
+        }
+
+        public CachedGlassTexture GetOrCreateNineSlice(
+            LandingCardVisualStyle style,
+            LandingCardGlassTone tone,
+            LandingThreatSeverity severity,
+            bool isQuiet,
+            bool hasLiveBackdrop,
+            bool isCompact = false,
+            int pixelScale = 1)
+        {
             var norm = PredictorSettings.NormalizeLandingCardStyle(style);
             if (norm == LandingCardVisualStyle.Default) return null;
+            var normTone = PredictorSettings.NormalizeLandingCardGlassTone(tone);
 
             int scale = pixelScale >= 2 ? 2 : 1;
-            int key = MakeKey(norm, severity, isQuiet, hasLiveBackdrop, isCompact, scale);
+            int key = MakeKey(norm, normTone, severity, isQuiet, hasLiveBackdrop, isCompact, scale);
             if (_proceduralCache.TryGetValue(key, out var cached) &&
                 cached != null &&
                 IsAliveUnityObject(cached.Texture) &&
@@ -140,7 +156,7 @@ namespace MonsterPathPredictor.Runtime
 
             try
             {
-                var bmp = LandingGlassSurface.GenerateNineSlice(norm, severity, isQuiet, hasLiveBackdrop, isCompact, scale);
+                var bmp = LandingGlassSurface.GenerateNineSlice(norm, severity, isQuiet, hasLiveBackdrop, normTone, isCompact, scale);
                 if (bmp == null || bmp.Rgba == null) return null;
                 var entry = UploadNineSliceTextureCore(bmp);
                 if (entry != null) _proceduralCache[key] = entry;
@@ -234,13 +250,26 @@ namespace MonsterPathPredictor.Runtime
 
         internal static bool TryComputeCaptureDimensions(float vpW, float vpH, out int capW, out int capH)
         {
+            return TryComputeCaptureDimensions(vpW, vpH, LandingCardVisualStyle.FrostedGlass, out capW, out capH);
+        }
+
+        internal static bool TryComputeCaptureDimensions(float vpW, float vpH, LandingCardVisualStyle style, out int capW, out int capH)
+        {
             capW = 0;
             capH = 0;
             if (vpW < 64f || vpH < 64f || float.IsNaN(vpW) || float.IsNaN(vpH) || float.IsInfinity(vpW) || float.IsInfinity(vpH))
                 return false;
 
-            float maxFitScale = Math.Min(480f / vpW, 270f / vpH);
-            float scale = Math.Min(0.25f, maxFitScale);
+            var norm = PredictorSettings.NormalizeLandingCardStyle(style);
+            float maxW = norm == LandingCardVisualStyle.LiquidGlassEnhanced ? 960f
+                : (norm == LandingCardVisualStyle.LiquidGlass ? 640f : 480f);
+            float maxH = norm == LandingCardVisualStyle.LiquidGlassEnhanced ? 540f
+                : (norm == LandingCardVisualStyle.LiquidGlass ? 360f : 270f);
+            float baseScale = norm == LandingCardVisualStyle.LiquidGlassEnhanced ? 0.50f
+                : (norm == LandingCardVisualStyle.LiquidGlass ? 0.34f : 0.25f);
+
+            float maxFitScale = Math.Min(maxW / vpW, maxH / vpH);
+            float scale = Math.Min(baseScale, maxFitScale);
             float minDim = Math.Min(vpW, vpH);
             if (minDim * scale < 32f)
             {
@@ -422,47 +451,60 @@ namespace MonsterPathPredictor.Runtime
                     Math.Abs(camRect.width - _lastCamRect.width) > 0.0005f ||
                     Math.Abs(camRect.height - _lastCamRect.height) > 0.0005f;
                 bool sizeOrStyleChanged = sw != _lastStageW || sh != _lastStageH || rectChanged || norm != _lastBlurStyle || !HasLiveBackdrop;
-                bool camMoved = (camPos - _lastCamPos).sqrMagnitude > 0.0004f ||
-                                Quaternion.Angle(camRot, _lastCamRot) > 0.05f ||
+                bool camMoved = (camPos - _lastCamPos).sqrMagnitude > 0.0002f ||
+                                Quaternion.Angle(camRot, _lastCamRot) > 0.03f ||
                                 camOrtho != _lastCamOrtho ||
-                                Math.Abs(camFov - _lastCamFov) > 0.05f ||
-                                Math.Abs(camOrthoSize - _lastCamOrthoSize) > 0.01f;
+                                Math.Abs(camFov - _lastCamFov) > 0.01f ||
+                                Math.Abs(camOrthoSize - _lastCamOrthoSize) > 0.005f;
 
-                // Enforce a minimum 50ms (~20 Hz) capture budget even during continuous panning, while allowing
-                // immediate recapture when resizing or changing style.
+                // Track active camera zoom/pan smoothly (~60 Hz during motion), while keeping an economical
+                // 100ms idle recapture cadence when the camera is stationary.
                 float elapsed = now - _lastCaptureTime;
-                if (!sizeOrStyleChanged && (elapsed < 0.05f || (!camMoved && elapsed < 0.10f)))
+                if (!sizeOrStyleChanged && (elapsed < 0.016f || (!camMoved && elapsed < 0.10f)))
                 {
                     return HasLiveBackdrop;
                 }
 
-                // Aspect-preserving low-resolution pyramid sizing matching the source camera viewport.
-                if (!TryComputeCaptureDimensions(vpW, vpH, out int capW, out int capH))
+                // Per-material HTML capture & blur resolution:
+                // - FrostedGlass & GaussianBlur: strong multi-pass blur pyramid (HTML `blur`)
+                // - LiquidGlass: softer single-pass blur (HTML `soft`)
+                // - LiquidGlassEnhanced: crisp unblurred capture (HTML `home`) for clean prismatic refraction
+                if (!TryComputeCaptureDimensions(vpW, vpH, norm, out int capW, out int capH))
                 {
                     ReleaseLiveBackdrop();
                     return false;
                 }
+                bool isCrispPrism = norm == LandingCardVisualStyle.LiquidGlassEnhanced;
+                bool isStrongBlur = norm == LandingCardVisualStyle.FrostedGlass || norm == LandingCardVisualStyle.GaussianBlur;
                 int pyr1W = Math.Max(16, capW / 2);
                 int pyr1H = Math.Max(16, capH / 2);
                 int pyr2W = Math.Max(8, pyr1W / 2);
                 int pyr2H = Math.Max(8, pyr1H / 2);
-                bool needPyr2 = norm == LandingCardVisualStyle.FrostedGlass;
-                int finalW = needPyr2 ? pyr1W : capW;
-                int finalH = needPyr2 ? pyr1H : capH;
+                int finalW = isStrongBlur ? pyr1W : capW;
+                int finalH = isStrongBlur ? pyr1H : capH;
 
                 bool okCap = EnsureRenderTarget(ref _captureRt, capW, capH, depthBits: 16, out _);
-                bool okP1 = okCap && EnsureRenderTarget(ref _pyr1Rt, pyr1W, pyr1H, depthBits: 0, out _);
+                bool okP1 = true;
                 bool okP2 = true;
-                if (needPyr2)
+                if (!isCrispPrism)
                 {
-                    okP2 = okP1 && EnsureRenderTarget(ref _pyr2Rt, pyr2W, pyr2H, depthBits: 0, out _);
+                    okP1 = okCap && EnsureRenderTarget(ref _pyr1Rt, pyr1W, pyr1H, depthBits: 0, out _);
+                    if (isStrongBlur)
+                    {
+                        okP2 = okP1 && EnsureRenderTarget(ref _pyr2Rt, pyr2W, pyr2H, depthBits: 0, out _);
+                    }
+                    else
+                    {
+                        DestroyRenderTexture(ref _pyr2Rt);
+                    }
                 }
                 else
                 {
+                    DestroyRenderTexture(ref _pyr1Rt);
                     DestroyRenderTexture(ref _pyr2Rt);
                 }
                 bool finalRecreated = false;
-                bool okFinal = okP1 && okP2 && EnsureRenderTarget(ref _finalRt, finalW, finalH, depthBits: 0, out finalRecreated);
+                bool okFinal = okCap && okP1 && okP2 && EnsureRenderTarget(ref _finalRt, finalW, finalH, depthBits: 0, out finalRecreated);
                 if (!okCap || !okP1 || !okP2 || !okFinal)
                 {
                     ReleaseLiveBackdrop();
@@ -517,15 +559,21 @@ namespace MonsterPathPredictor.Runtime
 
                     // Pure hardware bilinear blur pyramid: works identically on DX11/DX12/GLES3/Vulkan with
                     // zero custom shader uniform dependencies or shader-stripping risk.
-                    if (needPyr2)
+                    if (isCrispPrism)
                     {
+                        // Liquid Glass Enhanced: crisp unblurred board copy for clear lens refraction + dispersion.
+                        Graphics.Blit(_captureRt, _finalRt);
+                    }
+                    else if (isStrongBlur)
+                    {
+                        // Frosted Glass & Gaussian Blur: strong smooth multi-pass blur pyramid.
                         Graphics.Blit(_captureRt, _pyr1Rt);
                         Graphics.Blit(_pyr1Rt, _pyr2Rt);
                         Graphics.Blit(_pyr2Rt, _finalRt);
                     }
                     else
                     {
-                        // Liquid Glass: lighter optical softening so underlying board hues remain lively and clear.
+                        // Liquid Glass: lighter optical softening (HTML `soft`) before edge refraction.
                         Graphics.Blit(_captureRt, _pyr1Rt);
                         Graphics.Blit(_pyr1Rt, _finalRt);
                     }
@@ -702,6 +750,95 @@ namespace MonsterPathPredictor.Runtime
             catch { }
             try { if (rt != null && rt.IsCreated()) rt.Release(); } catch { }
             try { if (rt != null) UnityEngine.Object.Destroy(rt); } catch { }
+        }
+    }
+
+    /// <summary>
+    /// Zero-shader FairyGUI <see cref="IMeshFactory"/> adapter that builds per-vertex SDF edge refraction
+    /// and RGB chromatic dispersion meshes for <see cref="LandingCardVisualStyle.LiquidGlass"/> and
+    /// <see cref="LandingCardVisualStyle.LiquidGlassEnhanced"/> using <see cref="LandingGlassLensMesh"/>.
+    /// </summary>
+    internal sealed class GlassLensMeshFactory : IMeshFactory
+    {
+        private readonly List<GlassLensVertex> _vertBuf = new List<GlassLensVertex>(220);
+        private readonly List<int> _triBuf = new List<int>(900);
+
+        public float CardLeft;
+        public float CardTop;
+        public float CardW;
+        public float CardH;
+        public float CornerRadius;
+        public LandingCardVisualStyle Style = LandingCardVisualStyle.Default;
+        public GlassLensChannelPass ChannelPass = GlassLensChannelPass.Base;
+        public float ViewportX;
+        public float ViewportY;
+        public float ViewportW;
+        public float ViewportH;
+
+        public bool Configure(
+            float cardLeft,
+            float cardTop,
+            float cardW,
+            float cardH,
+            float cornerRadius,
+            LandingCardVisualStyle style,
+            GlassLensChannelPass pass,
+            float vpX,
+            float vpY,
+            float vpW,
+            float vpH)
+        {
+            bool changed =
+                Math.Abs(CardLeft - cardLeft) >= 0.5f ||
+                Math.Abs(CardTop - cardTop) >= 0.5f ||
+                Math.Abs(CardW - cardW) >= 0.5f ||
+                Math.Abs(CardH - cardH) >= 0.5f ||
+                Math.Abs(CornerRadius - cornerRadius) >= 0.25f ||
+                Style != style ||
+                ChannelPass != pass ||
+                Math.Abs(ViewportX - vpX) >= 0.5f ||
+                Math.Abs(ViewportY - vpY) >= 0.5f ||
+                Math.Abs(ViewportW - vpW) >= 0.5f ||
+                Math.Abs(ViewportH - vpH) >= 0.5f;
+            if (!changed) return false;
+
+            CardLeft = cardLeft;
+            CardTop = cardTop;
+            CardW = cardW;
+            CardH = cardH;
+            CornerRadius = cornerRadius;
+            Style = style;
+            ChannelPass = pass;
+            ViewportX = vpX;
+            ViewportY = vpY;
+            ViewportW = vpW;
+            ViewportH = vpH;
+            return true;
+        }
+
+        public void OnPopulateMesh(VertexBuffer vb)
+        {
+            if (vb == null || CardW < 2f || CardH < 2f || ViewportW < 2f || ViewportH < 2f) return;
+
+            LandingGlassLensMesh.BuildLensMesh(
+                CardLeft, CardTop, CardW, CardH, CornerRadius, Style, ChannelPass,
+                ViewportX, ViewportY, ViewportW, ViewportH,
+                _vertBuf, _triBuf);
+
+            int vCount = _vertBuf.Count;
+            if (vCount == 0 || _triBuf.Count < 3) return;
+
+            for (int i = 0; i < vCount; i++)
+            {
+                var v = _vertBuf[i];
+                var uv = vb.GetUVAtPosition(new Vector2(v.SampleX, v.SampleY), true);
+                vb.AddVert(new Vector3(v.X, v.Y, 0f), new Color32(v.R, v.G, v.B, v.A), uv);
+            }
+            int tCount = _triBuf.Count;
+            for (int i = 0; i + 2 < tCount; i += 3)
+            {
+                vb.AddTriangle(_triBuf[i], _triBuf[i + 1], _triBuf[i + 2]);
+            }
         }
     }
 }

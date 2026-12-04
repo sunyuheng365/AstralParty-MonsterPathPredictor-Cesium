@@ -67,24 +67,45 @@ namespace MonsterPathPredictor.Core
 
         public static int GetShadowOutset(LandingCardVisualStyle style, bool isQuiet, bool isCompact = false)
         {
-            if (style == LandingCardVisualStyle.LiquidGlass)
-                return isCompact ? 5 : (isQuiet ? 7 : 9);
-            if (style == LandingCardVisualStyle.FrostedGlass)
-                return isCompact ? 4 : (isQuiet ? 5 : 7);
-            return 0;
+            switch (PredictorSettings.NormalizeLandingCardStyle(style))
+            {
+                case LandingCardVisualStyle.LiquidGlassEnhanced:
+                    return isCompact ? 5 : (isQuiet ? 7 : 10);
+                case LandingCardVisualStyle.LiquidGlass:
+                    return isCompact ? 5 : (isQuiet ? 7 : 9);
+                case LandingCardVisualStyle.FrostedGlass:
+                    return isCompact ? 4 : (isQuiet ? 5 : 7);
+                case LandingCardVisualStyle.GaussianBlur:
+                    return isCompact ? 4 : (isQuiet ? 5 : 6);
+                default:
+                    return 0;
+            }
         }
 
         public static float GetCornerRadius(LandingCardVisualStyle style, bool isQuiet, float cardW, float cardH, bool isCompact = false)
         {
             float maxR = Math.Max(0f, Math.Min(cardW, cardH) * 0.5f);
-            float pref = style == LandingCardVisualStyle.LiquidGlass
-                ? (isCompact ? 8f : (isQuiet ? 12f : 16f))
-                : (style == LandingCardVisualStyle.FrostedGlass
-                    ? (isCompact ? 7f : (isQuiet ? 10f : 12f))
-                    : 6f);
+            float pref;
+            switch (PredictorSettings.NormalizeLandingCardStyle(style))
+            {
+                case LandingCardVisualStyle.LiquidGlassEnhanced:
+                    pref = isCompact ? 8f : (isQuiet ? 13f : 18f);
+                    break;
+                case LandingCardVisualStyle.LiquidGlass:
+                    pref = isCompact ? 8f : (isQuiet ? 12f : 16f);
+                    break;
+                case LandingCardVisualStyle.FrostedGlass:
+                case LandingCardVisualStyle.GaussianBlur:
+                    pref = isCompact ? 7f : (isQuiet ? 10f : 12f);
+                    break;
+                default:
+                    pref = 6f;
+                    break;
+            }
             return Math.Min(pref, maxR);
         }
 
+        /// <summary>Binary-compatible forwarding overload defaulting to White glass base tone.</summary>
         public static GlassSurfaceBitmap GenerateNineSlice(
             LandingCardVisualStyle style,
             LandingThreatSeverity severity,
@@ -93,9 +114,24 @@ namespace MonsterPathPredictor.Core
             bool isCompact = false,
             int pixelScale = 1)
         {
+            return GenerateNineSlice(
+                style, severity, isQuiet, hasLiveBackdrop,
+                LandingCardGlassTone.White, isCompact, pixelScale);
+        }
+
+        public static GlassSurfaceBitmap GenerateNineSlice(
+            LandingCardVisualStyle style,
+            LandingThreatSeverity severity,
+            bool isQuiet,
+            bool hasLiveBackdrop,
+            LandingCardGlassTone tone,
+            bool isCompact = false,
+            int pixelScale = 1)
+        {
             var normStyle = PredictorSettings.NormalizeLandingCardStyle(style);
             if (normStyle == LandingCardVisualStyle.Default)
                 return null;
+            var normTone = PredictorSettings.NormalizeLandingCardGlassTone(tone);
 
             int scale = pixelScale >= 2 ? 2 : 1;
             int outset = GetShadowOutset(normStyle, isQuiet, isCompact);
@@ -104,7 +140,7 @@ namespace MonsterPathPredictor.Core
             int marginPad = isCompact ? 1 : 4;
             int sliceMargin = Math.Min(NineSliceTextureSize / 2 - 4, outset + (int)Math.Ceiling(radius) + marginPad);
             int sliceCenter = NineSliceTextureSize - sliceMargin * 2;
-            var rgba = RenderPixelsInternal(cardSize, cardSize, outset, radius, normStyle, severity, isQuiet, hasLiveBackdrop, scale);
+            var rgba = RenderPixelsInternal(cardSize, cardSize, outset, radius, normStyle, normTone, severity, isQuiet, hasLiveBackdrop, isCompact, scale);
             return new GlassSurfaceBitmap(
                 NineSliceTextureSize * scale, NineSliceTextureSize * scale,
                 outset, radius,
@@ -113,6 +149,7 @@ namespace MonsterPathPredictor.Core
                 scale);
         }
 
+        /// <summary>Binary-compatible forwarding overload defaulting to White glass base tone.</summary>
         public static GlassSurfaceBitmap RenderExactCard(
             int cardWidth,
             int cardHeight,
@@ -122,9 +159,25 @@ namespace MonsterPathPredictor.Core
             bool hasLiveBackdrop,
             int pixelScale = 1)
         {
+            return RenderExactCard(
+                cardWidth, cardHeight, style, severity, isQuiet, hasLiveBackdrop,
+                LandingCardGlassTone.White, pixelScale);
+        }
+
+        public static GlassSurfaceBitmap RenderExactCard(
+            int cardWidth,
+            int cardHeight,
+            LandingCardVisualStyle style,
+            LandingThreatSeverity severity,
+            bool isQuiet,
+            bool hasLiveBackdrop,
+            LandingCardGlassTone tone,
+            int pixelScale = 1)
+        {
             var normStyle = PredictorSettings.NormalizeLandingCardStyle(style);
             if (normStyle == LandingCardVisualStyle.Default || cardWidth <= 0 || cardHeight <= 0)
                 return null;
+            var normTone = PredictorSettings.NormalizeLandingCardGlassTone(tone);
 
             int scale = pixelScale >= 2 ? 2 : 1;
             bool isCompact = IsCompactCard(cardHeight);
@@ -132,7 +185,7 @@ namespace MonsterPathPredictor.Core
             float radius = GetCornerRadius(normStyle, isQuiet, cardWidth, cardHeight, isCompact);
             int texW = (cardWidth + outset * 2) * scale;
             int texH = (cardHeight + outset * 2) * scale;
-            var rgba = RenderPixelsInternal(cardWidth, cardHeight, outset, radius, normStyle, severity, isQuiet, hasLiveBackdrop, scale);
+            var rgba = RenderPixelsInternal(cardWidth, cardHeight, outset, radius, normStyle, normTone, severity, isQuiet, hasLiveBackdrop, isCompact, scale);
             return new GlassSurfaceBitmap(texW, texH, outset, radius, 0, 0, texW, texH, rgba, scale);
         }
 
@@ -142,9 +195,11 @@ namespace MonsterPathPredictor.Core
             int logicalOutset,
             float radius,
             LandingCardVisualStyle style,
+            LandingCardGlassTone tone,
             LandingThreatSeverity severity,
             bool isQuiet,
             bool hasLiveBackdrop,
+            bool isCompact,
             int pixelScale)
         {
             int scale = pixelScale >= 2 ? 2 : 1;
@@ -154,16 +209,17 @@ namespace MonsterPathPredictor.Core
             int texW = (logicalCardW + logicalOutset * 2) * scale;
             int texH = (logicalCardH + logicalOutset * 2) * scale;
             var buf = new byte[texW * texH * 4];
-            var accent = OverlayTokens.SeverityColor(severity);
-            bool isLiquid = style == LandingCardVisualStyle.LiquidGlass;
+            bool isWhiteTone = tone == LandingCardGlassTone.White;
+            var accent = OverlayTokens.SeverityColor(severity, lightSurface: isWhiteTone);
+            bool isLiquidFamily = style == LandingCardVisualStyle.LiquidGlass || style == LandingCardVisualStyle.LiquidGlassEnhanced;
 
             float halfW = logicalCardW * 0.5f;
             float halfH = logicalCardH * 0.5f;
             float centerX = logicalOutset + halfW;
             float centerY = logicalOutset + halfH;
-            float shadowOffsetY = isLiquid ? Math.Min(3.2f, logicalOutset * 0.40f) : Math.Min(2.2f, logicalOutset * 0.36f);
-            float shadowSigma = isLiquid ? Math.Min(3.8f, logicalOutset * 0.45f) : Math.Min(2.8f, logicalOutset * 0.44f);
-            float shadowMaxA = isQuiet ? (isLiquid ? 0.28f : 0.22f) : (isLiquid ? 0.42f : 0.34f);
+            float shadowOffsetY = isLiquidFamily ? Math.Min(3.2f, logicalOutset * 0.40f) : Math.Min(2.2f, logicalOutset * 0.36f);
+            float shadowSigma = isLiquidFamily ? Math.Min(3.8f, logicalOutset * 0.45f) : Math.Min(2.8f, logicalOutset * 0.44f);
+            float shadowMaxA = isQuiet ? (isLiquidFamily ? 0.24f : 0.20f) : (isLiquidFamily ? 0.36f : 0.30f);
             float aaHalfWidth = 0.5f * invScale;
 
             for (int y = 0; y < texH; y++)
@@ -180,45 +236,40 @@ namespace MonsterPathPredictor.Core
                     float u = Clamp01((lx - logicalOutset) / Math.Max(1f, logicalCardW));
                     float sdf = RoundedBoxSdf(px, py, halfW, halfH, radius);
 
-                    // Outer soft ambient shadow + subtle liquid bottom caustic glow (computed outside/along card edge;
-                    // borderFade guarantees smooth fade to 0 at the 9-slice quad boundary with zero hard-clip seam).
+                    // Card interior coverage (analytical 1 physical-pixel AA)
+                    float cov = Clamp01((aaHalfWidth - sdf) / (aaHalfWidth * 2f));
                     float outR = 0f, outG = 0f, outB = 0f, outA = 0f;
-                    if (sdf > -1.0f)
+                    // Keep drop shadow strictly outside the translucent glass surface (masked by 1 - cov)
+                    // so dark shadow never muddies the bright luminous rim of White-base glass!
+                    if (cov < 0.999f)
                     {
                         float sSdf = RoundedBoxSdf(px, py - shadowOffsetY, halfW, halfH, radius);
                         float dPos = Math.Max(0f, sSdf);
                         float distToBorder = Math.Min(Math.Min(lx, logicalTexW - lx), Math.Min(ly, logicalTexH - ly));
                         float borderFade = Clamp01((distToBorder - 0.5f * invScale) * 0.55f);
                         float falloff = (float)Math.Exp(-(dPos * dPos) / (2f * shadowSigma * shadowSigma)) * borderFade;
-                        outA = shadowMaxA * falloff;
-                        if (isLiquid && v > 0.52f && dPos < shadowSigma * 2.0f)
-                        {
-                            float caustic = (1f - dPos / (shadowSigma * 2.0f)) * Clamp01((v - 0.52f) / 0.48f) * (isQuiet ? 0.10f : 0.16f) * borderFade;
-                            outR = accent.R * caustic;
-                            outG = accent.G * caustic;
-                            outB = accent.B * caustic;
-                            outA = Math.Max(outA, caustic * 0.85f);
-                        }
+                        outA = shadowMaxA * falloff * (1f - cov);
                     }
 
-                    // Card interior coverage (analytical 1 physical-pixel AA)
-                    float cov = Clamp01((aaHalfWidth - sdf) / (aaHalfWidth * 2f));
                     float r = outR, g = outG, b = outB, a = outA;
 
                     if (cov > 0.001f)
                     {
                         float inR, inG, inB, inA;
-                        if (isLiquid)
+                        switch (style)
                         {
-                            ShadeLiquidGlassPixel(
-                                u, v, sdf, accent, isQuiet, hasLiveBackdrop,
-                                out inR, out inG, out inB, out inA);
-                        }
-                        else
-                        {
-                            ShadeFrostedGlassPixel(
-                                x, y, u, v, sdf, accent, isQuiet, hasLiveBackdrop,
-                                out inR, out inG, out inB, out inA);
+                            case LandingCardVisualStyle.GaussianBlur:
+                                ShadeGaussianBlurPixel(u, v, sdf, isWhiteTone, accent, isQuiet, hasLiveBackdrop, out inR, out inG, out inB, out inA);
+                                break;
+                            case LandingCardVisualStyle.LiquidGlass:
+                                ShadeLiquidGlassPixel(u, v, sdf, isWhiteTone, accent, isQuiet, hasLiveBackdrop, out inR, out inG, out inB, out inA);
+                                break;
+                            case LandingCardVisualStyle.LiquidGlassEnhanced:
+                                ShadeLiquidGlassEnhancedPixel(u, v, sdf, isWhiteTone, accent, isQuiet, hasLiveBackdrop, isCompact, out inR, out inG, out inB, out inA);
+                                break;
+                            default:
+                                ShadeFrostedGlassPixel(x, y, u, v, sdf, isWhiteTone, accent, isQuiet, hasLiveBackdrop, out inR, out inG, out inB, out inA);
+                                break;
                         }
 
                         // Composite antialiased glass over outer drop shadow (standard Porter-Duff over)
@@ -255,6 +306,7 @@ namespace MonsterPathPredictor.Core
             float u,
             float v,
             float sdf,
+            bool isWhiteTone,
             OverlayRgba accent,
             bool isQuiet,
             bool hasLiveBackdrop,
@@ -263,52 +315,121 @@ namespace MonsterPathPredictor.Core
             out float b,
             out float a)
         {
-            // Matte dark iOS frosted slate vertical gradient + gentle semantic wash
-            float topR = 0.135f, topG = 0.165f, topB = 0.230f;
-            float botR = 0.055f, botG = 0.072f, botB = 0.115f;
-            r = Lerp(topR, botR, v);
-            g = Lerp(topG, botG, v);
-            b = Lerp(topB, botB, v);
+            // HTML `frost`: strong blur blended with cool white (222,235,235) or smoky gray tint + fine micro-grain + 1.4px crisp rim.
+            if (isWhiteTone)
+            {
+                r = Lerp(0.935f, 0.875f, v);
+                g = Lerp(0.965f, 0.922f, v);
+                b = Lerp(0.968f, 0.932f, v);
+                float tintStrength = (isQuiet ? 0.05f : 0.075f) * (1.10f - 0.25f * v);
+                r = Lerp(r, accent.R, tintStrength);
+                g = Lerp(g, accent.G, tintStrength);
+                b = Lerp(b, accent.B, tintStrength);
+                a = isQuiet
+                    ? (hasLiveBackdrop ? 0.50f : 0.78f)
+                    : (hasLiveBackdrop ? 0.60f : 0.88f);
+            }
+            else
+            {
+                r = Lerp(0.245f, 0.165f, v);
+                g = Lerp(0.265f, 0.180f, v);
+                b = Lerp(0.295f, 0.205f, v);
+                float tintStrength = (isQuiet ? 0.06f : 0.09f) * (1.10f - 0.25f * v);
+                r = Lerp(r, accent.R, tintStrength);
+                g = Lerp(g, accent.G, tintStrength);
+                b = Lerp(b, accent.B, tintStrength);
+                a = isQuiet
+                    ? (hasLiveBackdrop ? 0.48f : 0.74f)
+                    : (hasLiveBackdrop ? 0.62f : 0.85f);
+            }
 
-            float tintStrength = (isQuiet ? 0.07f : 0.11f) * (1.15f - 0.35f * v);
-            r = Lerp(r, accent.R, tintStrength);
-            g = Lerp(g, accent.G, tintStrength);
-            b = Lerp(b, accent.B, tintStrength);
-
-            // Deterministic frosted micro-grain texture (±2.4% luminance)
-            float grain = (HashSigned(ix, iy) * 0.024f);
+            // Fine frosted micro-grain texture (matching HTML LCG `(rand - 0.5) * 6`)
+            float grain = HashSigned(ix, iy) * 0.024f;
             r = Clamp01(r + grain);
             g = Clamp01(g + grain);
             b = Clamp01(b + grain);
 
-            a = isQuiet
-                ? (hasLiveBackdrop ? 0.48f : 0.62f)
-                : (hasLiveBackdrop ? 0.66f : 0.82f);
-
-            // Soft satin top-edge inner sheen
-            float innerDepth = Math.Max(0f, -sdf);
-            if (v < 0.25f && innerDepth < 6f)
-            {
-                float sheen = (1f - v / 0.25f) * (1f - innerDepth / 6f) * 0.11f;
-                r = Clamp01(r + sheen);
-                g = Clamp01(g + sheen);
-                b = Clamp01(b + sheen * 1.08f);
-            }
-
-            // Crisp directional iOS frosted specular rim (1.35px)
-            float rimDist = Math.Abs(sdf + 0.65f);
+            // Crisp 1.4px frosted border rim (HTML: rgba(239, 253, 252, 0.48) on white; soft silver on gray)
+            float rimDist = Math.Abs(sdf + 0.70f);
             if (rimDist < 1.15f)
             {
                 float rimMask = 1f - rimDist / 1.15f;
-                float topBias = Clamp01(1.10f - v * 0.95f);
-                float rimR = Lerp(accent.R, 0.94f, 0.58f + 0.25f * topBias);
-                float rimG = Lerp(accent.G, 0.97f, 0.58f + 0.25f * topBias);
-                float rimB = Lerp(accent.B, 1.00f, 0.62f + 0.25f * topBias);
-                float rimA = rimMask * (isQuiet ? (0.18f + 0.24f * topBias) : (0.24f + 0.34f * topBias));
-                r = Lerp(r, rimR, rimA);
-                g = Lerp(g, rimG, rimA);
-                b = Lerp(b, rimB, rimA);
-                a = Math.Max(a, Math.Min(0.95f, a + rimA * 0.45f));
+                float topBias = Clamp01(1.08f - v * 0.85f);
+                if (isWhiteTone)
+                {
+                    float rimA = rimMask * (0.48f + 0.34f * topBias);
+                    r = Lerp(r, 0.99f, rimA);
+                    g = Lerp(g, 1.00f, rimA);
+                    b = Lerp(b, 1.00f, rimA);
+                    a = Math.Max(a, Math.Min(0.95f, a + rimA * 0.40f));
+                }
+                else
+                {
+                    float rimR = Lerp(accent.R, 0.90f, 0.68f + 0.20f * topBias);
+                    float rimG = Lerp(accent.G, 0.93f, 0.68f + 0.20f * topBias);
+                    float rimB = Lerp(accent.B, 0.96f, 0.70f + 0.20f * topBias);
+                    float rimA = rimMask * (0.28f + 0.36f * topBias);
+                    r = Lerp(r, rimR, rimA);
+                    g = Lerp(g, rimG, rimA);
+                    b = Lerp(b, rimB, rimA);
+                    a = Math.Max(a, Math.Min(0.94f, a + rimA * 0.42f));
+                }
+            }
+        }
+
+        private static void ShadeGaussianBlurPixel(
+            float u,
+            float v,
+            float sdf,
+            bool isWhiteTone,
+            OverlayRgba accent,
+            bool isQuiet,
+            bool hasLiveBackdrop,
+            out float r,
+            out float g,
+            out float b,
+            out float a)
+        {
+            // HTML `gauss`: pure smooth Gaussian blur with NO grain noise and NO glossy rim — only a clean
+            // translucent base wash (white or gray) so blurred board colors spread cleanly with legible text.
+            _ = u;
+            _ = v;
+            if (isWhiteTone)
+            {
+                r = 0.960f;
+                g = 0.972f;
+                b = 0.980f;
+                float tintStrength = isQuiet ? 0.03f : 0.05f;
+                r = Lerp(r, accent.R, tintStrength);
+                g = Lerp(g, accent.G, tintStrength);
+                b = Lerp(b, accent.B, tintStrength);
+                a = isQuiet
+                    ? (hasLiveBackdrop ? 0.40f : 0.72f)
+                    : (hasLiveBackdrop ? 0.48f : 0.80f);
+            }
+            else
+            {
+                r = 0.165f;
+                g = 0.180f;
+                b = 0.205f;
+                float tintStrength = isQuiet ? 0.04f : 0.06f;
+                r = Lerp(r, accent.R, tintStrength);
+                g = Lerp(g, accent.G, tintStrength);
+                b = Lerp(b, accent.B, tintStrength);
+                a = isQuiet
+                    ? (hasLiveBackdrop ? 0.36f : 0.68f)
+                    : (hasLiveBackdrop ? 0.46f : 0.78f);
+            }
+
+            // Ultra-soft edge fade only (no specular/glossy border)
+            float edgeDist = Math.Abs(sdf + 0.45f);
+            if (edgeDist < 0.75f)
+            {
+                float edgeMask = (1f - edgeDist / 0.75f) * 0.14f;
+                float edgeCol = isWhiteTone ? 0.92f : 0.32f;
+                r = Lerp(r, edgeCol, edgeMask);
+                g = Lerp(g, edgeCol, edgeMask);
+                b = Lerp(b, edgeCol, edgeMask);
             }
         }
 
@@ -316,6 +437,7 @@ namespace MonsterPathPredictor.Core
             float u,
             float v,
             float sdf,
+            bool isWhiteTone,
             OverlayRgba accent,
             bool isQuiet,
             bool hasLiveBackdrop,
@@ -324,70 +446,201 @@ namespace MonsterPathPredictor.Core
             out float b,
             out float a)
         {
-            // Crystal-clear deep tinted liquid glass (smooth, zero matte noise)
-            float midWeight = 1f - Math.Abs(v - 0.55f) * 1.4f;
-            float baseR = Lerp(0.145f, 0.058f, Clamp01(v * 1.15f)) + Math.Max(0f, v - 0.68f) * 0.16f;
-            float baseG = Lerp(0.195f, 0.088f, Clamp01(v * 1.15f)) + Math.Max(0f, v - 0.68f) * 0.19f;
-            float baseB = Lerp(0.285f, 0.148f, Clamp01(v * 1.15f)) + Math.Max(0f, v - 0.68f) * 0.24f;
-            if (midWeight > 0f)
+            // HTML `liquid`: watery clear wash (white/gray) + diagonal glass sheen + luminous 3.5px specular gradient border.
+            if (isWhiteTone)
             {
-                baseR *= 1f - midWeight * 0.10f;
-                baseG *= 1f - midWeight * 0.08f;
-                baseB *= 1f - midWeight * 0.06f;
+                r = 0.885f;
+                g = 0.955f;
+                b = 0.968f;
+                float tintStrength = isQuiet ? 0.04f : 0.06f;
+                r = Lerp(r, accent.R, tintStrength);
+                g = Lerp(g, accent.G, tintStrength);
+                b = Lerp(b, accent.B, tintStrength);
+                a = isQuiet
+                    ? (hasLiveBackdrop ? 0.34f : 0.68f)
+                    : (hasLiveBackdrop ? 0.42f : 0.78f);
+            }
+            else
+            {
+                r = 0.175f;
+                g = 0.200f;
+                b = 0.240f;
+                float tintStrength = isQuiet ? 0.06f : 0.09f;
+                r = Lerp(r, accent.R, tintStrength);
+                g = Lerp(g, accent.G, tintStrength);
+                b = Lerp(b, accent.B, tintStrength);
+                a = isQuiet
+                    ? (hasLiveBackdrop ? 0.30f : 0.64f)
+                    : (hasLiveBackdrop ? 0.38f : 0.76f);
             }
 
-            float tintStrength = isQuiet ? 0.09f : 0.14f;
-            r = Lerp(baseR, accent.R, tintStrength);
-            g = Lerp(baseG, accent.G, tintStrength);
-            b = Lerp(baseB, accent.B, tintStrength);
+            // Diagonal sheen matching HTML stops: 0:0.24 -> 0.25:0.06 -> 0.52:0 -> 0.78:0.05 -> 1.0:0.15
+            float diag = Clamp01((u + v) * 0.5f);
+            float sheen;
+            if (diag < 0.25f) sheen = Lerp(0.24f, 0.06f, diag / 0.25f);
+            else if (diag < 0.52f) sheen = Lerp(0.06f, 0.00f, (diag - 0.25f) / 0.27f);
+            else if (diag < 0.78f) sheen = Lerp(0.00f, 0.05f, (diag - 0.52f) / 0.26f);
+            else sheen = Lerp(0.05f, 0.15f, (diag - 0.78f) / 0.22f);
 
-            a = isQuiet
-                ? (hasLiveBackdrop ? 0.36f : 0.54f)
-                : (hasLiveBackdrop ? 0.52f : 0.70f);
+            float sheenScale = isWhiteTone ? 0.72f : 0.60f;
+            float sheenAdd = sheen * sheenScale;
+            r = Lerp(r, 0.99f, sheenAdd);
+            g = Lerp(g, 1.00f, sheenAdd);
+            b = Lerp(b, 1.00f, sheenAdd);
+            a = Math.Min(0.92f, a + sheenAdd * 0.45f);
+
+            // Luminous 3.5px specular gradient border (HTML: 0:0.87 -> 0.3:0.24 -> 0.65:0.17 -> 0.95:0.90 -> 1.0:0.60)
+            float rimDist = Math.Abs(sdf + 1.40f);
+            if (rimDist < 2.20f)
+            {
+                float rimMask = 1f - rimDist / 2.20f;
+                float rimProfile = rimMask * rimMask * (3f - 2f * rimMask);
+                float edgeGrad;
+                if (diag < 0.30f) edgeGrad = Lerp(0.87f, 0.24f, diag / 0.30f);
+                else if (diag < 0.65f) edgeGrad = Lerp(0.24f, 0.17f, (diag - 0.30f) / 0.35f);
+                else if (diag < 0.95f) edgeGrad = Lerp(0.17f, 0.90f, (diag - 0.65f) / 0.30f);
+                else edgeGrad = Lerp(0.90f, 0.60f, (diag - 0.95f) / 0.05f);
+
+                float rimA = Clamp01(rimProfile * (isWhiteTone ? (0.34f + 0.62f * edgeGrad) : (0.26f + 0.62f * edgeGrad)));
+                r = Lerp(r, 0.97f, rimA);
+                g = Lerp(g, 1.00f, rimA);
+                b = Lerp(b, 1.00f, rimA);
+                a = Math.Max(a, Math.Min(0.98f, a + rimA * 0.68f));
+            }
+        }
+
+        // Exact 10 rainbow stops from HTML `drawPrismaticEdge`:
+        // #8da9ff, #9efaff, #7297ff, #f1aaff, #ffb0a9, #ffeca5, #adf9ea, #7fc8ff, #d9acff, #fff5e3
+        private static readonly float[] PrismStopPos = { 0.00f, 0.12f, 0.24f, 0.38f, 0.50f, 0.62f, 0.74f, 0.86f, 0.95f, 1.00f };
+        private static readonly float[] PrismStopR = { 0.553f, 0.620f, 0.447f, 0.945f, 1.000f, 1.000f, 0.678f, 0.498f, 0.851f, 1.000f };
+        private static readonly float[] PrismStopG = { 0.663f, 0.980f, 0.592f, 0.667f, 0.690f, 0.925f, 0.976f, 0.784f, 0.675f, 0.961f };
+        private static readonly float[] PrismStopB = { 1.000f, 1.000f, 1.000f, 1.000f, 0.663f, 0.647f, 0.918f, 1.000f, 1.000f, 0.890f };
+
+        private static void SamplePrismaticSpectrum(float t, out float r, out float g, out float b)
+        {
+            float ct = Clamp01(t);
+            for (int i = 0; i + 1 < PrismStopPos.Length; i++)
+            {
+                if (ct <= PrismStopPos[i + 1] || i == PrismStopPos.Length - 2)
+                {
+                    float span = Math.Max(0.0001f, PrismStopPos[i + 1] - PrismStopPos[i]);
+                    float f = Clamp01((ct - PrismStopPos[i]) / span);
+                    r = PrismStopR[i] + (PrismStopR[i + 1] - PrismStopR[i]) * f;
+                    g = PrismStopG[i] + (PrismStopG[i + 1] - PrismStopG[i]) * f;
+                    b = PrismStopB[i] + (PrismStopB[i + 1] - PrismStopB[i]) * f;
+                    return;
+                }
+            }
+            int last = PrismStopPos.Length - 1;
+            r = PrismStopR[last];
+            g = PrismStopG[last];
+            b = PrismStopB[last];
+        }
+
+        private static void ShadeLiquidGlassEnhancedPixel(
+            float u,
+            float v,
+            float sdf,
+            bool isWhiteTone,
+            OverlayRgba accent,
+            bool isQuiet,
+            bool hasLiveBackdrop,
+            bool isCompact,
+            out float r,
+            out float g,
+            out float b,
+            out float a)
+        {
+            // HTML `prism`: crystal-clear base scrim (white/gray) + 3-layer concentric rainbow prismatic rim + 2px bright glint.
+            if (isWhiteTone)
+            {
+                r = 0.945f;
+                g = 0.972f;
+                b = 0.992f;
+                float tintStrength = isQuiet ? 0.03f : 0.05f;
+                r = Lerp(r, accent.R, tintStrength);
+                g = Lerp(g, accent.G, tintStrength);
+                b = Lerp(b, accent.B, tintStrength);
+                a = isQuiet
+                    ? (hasLiveBackdrop ? 0.34f : 0.68f)
+                    : (hasLiveBackdrop ? 0.42f : 0.76f);
+            }
+            else
+            {
+                r = 0.145f;
+                g = 0.168f;
+                b = 0.208f;
+                float tintStrength = isQuiet ? 0.05f : 0.07f;
+                r = Lerp(r, accent.R, tintStrength);
+                g = Lerp(g, accent.G, tintStrength);
+                b = Lerp(b, accent.B, tintStrength);
+                a = isQuiet
+                    ? (hasLiveBackdrop ? 0.28f : 0.64f)
+                    : (hasLiveBackdrop ? 0.36f : 0.74f);
+            }
 
             float innerDepth = Math.Max(0f, -sdf);
+            float bwScale = isCompact ? 0.62f : 1.0f;
 
-            // 1) Curved upper-left liquid meniscus glossy dome highlight
-            if (v < 0.36f)
+            // Gentle upper-left crystal highlight
+            float diag = Clamp01(0.56f * u + 0.44f * v);
+            if (v < 0.34f)
             {
-                float vy = 1f - v / 0.36f;
-                float ux = 1f - Math.Abs(u - 0.36f) * 0.75f;
-                float dome = vy * vy * Clamp01(ux) * (isQuiet ? 0.18f : 0.24f);
-                r = Clamp01(r + dome * 0.92f);
-                g = Clamp01(g + dome * 0.98f);
-                b = Clamp01(b + dome * 1.06f);
-                a = Math.Min(0.92f, a + dome * 0.28f);
+                float dome = (1f - v / 0.34f) * (1f - v / 0.34f) * Clamp01(1f - u * 0.65f) * 0.14f;
+                r = Lerp(r, 1f, dome);
+                g = Lerp(g, 1f, dome);
+                b = Lerp(b, 1f, dome);
+                a = Math.Min(0.92f, a + dome * 0.25f);
             }
 
-            // 2) Convex Fresnel inner edge brightening + diagonal bottom-right internal refraction bounce
-            if (innerDepth < 7.5f)
+            // 3 concentric rainbow spectrum bands (matching HTML widths [17, 10, 5.8] & alphas [0.12, 0.29, 0.86])
+            SamplePrismaticSpectrum(diag, out float pr, out float pg, out float pb);
+            float prismAlpha = 0f;
+            float wideW = 8.5f * bwScale;
+            if (innerDepth < wideW)
             {
-                float fresnel = 1f - innerDepth / 7.5f;
-                float fresnel2 = fresnel * fresnel;
-                float diagBounce = Clamp01(u * 0.52f + v * 0.72f - 0.22f);
-                float lift = fresnel2 * (0.10f + 0.22f * diagBounce);
-                r = Clamp01(Lerp(r, Lerp(accent.R, 0.95f, 0.55f), lift));
-                g = Clamp01(Lerp(g, Lerp(accent.G, 0.98f, 0.55f), lift));
-                b = Clamp01(Lerp(b, Lerp(accent.B, 1.00f, 0.62f), lift));
-                a = Math.Min(0.95f, a + lift * 0.32f);
+                float tWide = 1f - innerDepth / wideW;
+                prismAlpha = Math.Max(prismAlpha, 0.16f * tWide * tWide);
+            }
+            float midW = 5.0f * bwScale;
+            if (innerDepth < midW)
+            {
+                float tMid = 1f - innerDepth / midW;
+                prismAlpha = Math.Max(prismAlpha, 0.34f * tMid);
+            }
+            float coreCenter = 1.45f * bwScale;
+            float coreHalf = 2.25f * bwScale;
+            float coreDist = Math.Abs(sdf + coreCenter);
+            if (coreDist < coreHalf)
+            {
+                float cm = 1f - coreDist / coreHalf;
+                prismAlpha = Math.Max(prismAlpha, 0.88f * cm * cm * (3f - 2f * cm));
+            }
+            if (prismAlpha > 0.001f)
+            {
+                r = Lerp(r, pr, prismAlpha);
+                g = Lerp(g, pg, prismAlpha);
+                b = Lerp(b, pb, prismAlpha);
+                a = Math.Max(a, Math.Min(0.98f, a + prismAlpha * 0.72f));
             }
 
-            // 3) Strong crisp liquid specular rim with subtle top-left cool / bottom-right chromatic edge
-            float outerRim = Math.Abs(sdf + 0.75f);
-            if (outerRim < 1.35f)
+            // Crisp 2.0px bright white specular glint along outer rim (HTML stops: 0:0.9, 0.22:0.14, 0.5:0.2, 0.78:1.0, 0.9:0.2, 1.0:0.75)
+            float glintDist = Math.Abs(sdf + 0.80f);
+            if (glintDist < 1.25f)
             {
-                float rimMask = 1f - outerRim / 1.35f;
-                float crest = Clamp01(1.25f - (u * 0.45f + v * 0.95f));
-                float botCorner = Clamp01(u * 0.55f + v * 0.75f - 0.35f);
-                float rimR = Lerp(accent.R, 0.96f, 0.45f + 0.50f * crest);
-                float rimG = Lerp(accent.G, 0.99f, 0.48f + 0.48f * crest);
-                float rimB = Lerp(accent.B, 1.00f, 0.55f + 0.45f * crest);
-                float rimA = rimMask * (0.30f + 0.56f * crest + 0.24f * botCorner);
-                rimA = Clamp01(rimA);
-                r = Lerp(r, rimR, rimA);
-                g = Lerp(g, rimG, rimA);
-                b = Lerp(b, rimB, rimA);
-                a = Math.Max(a, Math.Min(0.98f, a + rimA * 0.55f));
+                float gm = 1f - glintDist / 1.25f;
+                float gInt;
+                if (diag < 0.22f) gInt = Lerp(0.90f, 0.14f, diag / 0.22f);
+                else if (diag < 0.50f) gInt = Lerp(0.14f, 0.20f, (diag - 0.22f) / 0.28f);
+                else if (diag < 0.78f) gInt = Lerp(0.20f, 1.00f, (diag - 0.50f) / 0.28f);
+                else if (diag < 0.90f) gInt = Lerp(1.00f, 0.20f, (diag - 0.78f) / 0.12f);
+                else gInt = Lerp(0.20f, 0.75f, (diag - 0.90f) / 0.10f);
+
+                float glintA = Clamp01(gm * (0.28f + 0.70f * gInt));
+                r = Lerp(r, 1f, glintA);
+                g = Lerp(g, 1f, glintA);
+                b = Lerp(b, 1f, glintA);
+                a = Math.Max(a, Math.Min(0.99f, a + glintA * 0.65f));
             }
         }
 

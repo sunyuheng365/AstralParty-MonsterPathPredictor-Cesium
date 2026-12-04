@@ -51,16 +51,29 @@ namespace MonsterPathPredictor.Tests
         [InlineData("默认", LandingCardVisualStyle.Default)]
         [InlineData("0", LandingCardVisualStyle.Default)]
         [InlineData("frosted", LandingCardVisualStyle.FrostedGlass)]
+        [InlineData("frost", LandingCardVisualStyle.FrostedGlass)]
         [InlineData("frosted_glass", LandingCardVisualStyle.FrostedGlass)]
         [InlineData("frostedglass", LandingCardVisualStyle.FrostedGlass)]
         [InlineData("磨砂玻璃", LandingCardVisualStyle.FrostedGlass)]
         [InlineData("毛玻璃", LandingCardVisualStyle.FrostedGlass)]
         [InlineData("1", LandingCardVisualStyle.FrostedGlass)]
+        [InlineData("gaussian", LandingCardVisualStyle.GaussianBlur)]
+        [InlineData("gauss", LandingCardVisualStyle.GaussianBlur)]
+        [InlineData("gaussian_blur", LandingCardVisualStyle.GaussianBlur)]
+        [InlineData("gaussianblur", LandingCardVisualStyle.GaussianBlur)]
+        [InlineData("高斯模糊", LandingCardVisualStyle.GaussianBlur)]
+        [InlineData("3", LandingCardVisualStyle.GaussianBlur)]
         [InlineData("liquid", LandingCardVisualStyle.LiquidGlass)]
         [InlineData("liquid_glass", LandingCardVisualStyle.LiquidGlass)]
         [InlineData("liquidglass", LandingCardVisualStyle.LiquidGlass)]
         [InlineData("液态玻璃", LandingCardVisualStyle.LiquidGlass)]
         [InlineData("2", LandingCardVisualStyle.LiquidGlass)]
+        [InlineData("liquid_enhanced", LandingCardVisualStyle.LiquidGlassEnhanced)]
+        [InlineData("liquidenhanced", LandingCardVisualStyle.LiquidGlassEnhanced)]
+        [InlineData("prism", LandingCardVisualStyle.LiquidGlassEnhanced)]
+        [InlineData("enhanced", LandingCardVisualStyle.LiquidGlassEnhanced)]
+        [InlineData("液态玻璃增强", LandingCardVisualStyle.LiquidGlassEnhanced)]
+        [InlineData("4", LandingCardVisualStyle.LiquidGlassEnhanced)]
         [InlineData("", LandingCardVisualStyle.Default)]
         [InlineData("unknown-style", LandingCardVisualStyle.Default)]
         public void ParseLandingCardStyle_RecognizesCanonicalAliasesAndFallsBackSafely(string raw, LandingCardVisualStyle expected)
@@ -68,20 +81,46 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(expected, PredictorSettings.ParseLandingCardStyle(raw));
         }
 
+        [Theory]
+        [InlineData("white", LandingCardGlassTone.White)]
+        [InlineData("WHITE", LandingCardGlassTone.White)]
+        [InlineData("白色", LandingCardGlassTone.White)]
+        [InlineData("0", LandingCardGlassTone.White)]
+        [InlineData("", LandingCardGlassTone.White)]
+        [InlineData("unknown", LandingCardGlassTone.White)]
+        [InlineData("gray", LandingCardGlassTone.Gray)]
+        [InlineData("grey", LandingCardGlassTone.Gray)]
+        [InlineData("dark", LandingCardGlassTone.Gray)]
+        [InlineData("灰色", LandingCardGlassTone.Gray)]
+        [InlineData("灰", LandingCardGlassTone.Gray)]
+        [InlineData("1", LandingCardGlassTone.Gray)]
+        public void ParseLandingCardGlassTone_RecognizesAliases(string raw, LandingCardGlassTone expected)
+        {
+            Assert.Equal(expected, PredictorSettings.ParseLandingCardGlassTone(raw));
+        }
+
         [Fact]
         public void Settings_RoundTripCloneClampEqualityAndReset()
         {
             var s = new PredictorSettings();
             Assert.Equal(LandingCardVisualStyle.Default, s.LandingCardStyle);
+            Assert.Equal(LandingCardGlassTone.White, s.LandingCardGlassTone);
+            Assert.False(s.HideDirectDamageHints);
             Assert.Equal("默认", PredictorSettings.FormatLandingCardStyleLabel(LandingCardVisualStyle.Default));
             Assert.Equal("磨砂玻璃", PredictorSettings.FormatLandingCardStyleLabel(LandingCardVisualStyle.FrostedGlass));
+            Assert.Equal("高斯模糊", PredictorSettings.FormatLandingCardStyleLabel(LandingCardVisualStyle.GaussianBlur));
             Assert.Equal("液态玻璃", PredictorSettings.FormatLandingCardStyleLabel(LandingCardVisualStyle.LiquidGlass));
+            Assert.Equal("液态玻璃增强", PredictorSettings.FormatLandingCardStyleLabel(LandingCardVisualStyle.LiquidGlassEnhanced));
+            Assert.Equal("白色", PredictorSettings.FormatLandingCardGlassToneLabel(LandingCardGlassTone.White));
+            Assert.Equal("灰色", PredictorSettings.FormatLandingCardGlassToneLabel(LandingCardGlassTone.Gray));
 
             foreach (LandingCardVisualStyle mode in new[]
             {
                 LandingCardVisualStyle.Default,
                 LandingCardVisualStyle.FrostedGlass,
-                LandingCardVisualStyle.LiquidGlass
+                LandingCardVisualStyle.GaussianBlur,
+                LandingCardVisualStyle.LiquidGlass,
+                LandingCardVisualStyle.LiquidGlassEnhanced
             })
             {
                 string key = PredictorSettings.FormatLandingCardStyle(mode);
@@ -142,16 +181,19 @@ namespace MonsterPathPredictor.Tests
         public void StyleTab_PlacesExperimentalHeaderAndDropdownAtVeryTop_AndDropdownFitsBounds()
         {
             var rowsNoWarn = PopupPagination.BuildStyleRows(maxContentH: 420f, contentW: 320f, hasSaveWarn: false, out _);
-            Assert.True(rowsNoWarn.Count >= 3);
+            Assert.True(rowsNoWarn.Count >= 4);
             Assert.Equal(PopupPagination.StyleRowKind.ExperimentalCardStyleHeader, rowsNoWarn[0].Kind);
             Assert.Equal(PopupPagination.StyleRowKind.LandingCardStyleDropdown, rowsNoWarn[1].Kind);
-            Assert.Equal(PopupPagination.StyleRowKind.SectionLine, rowsNoWarn[2].Kind);
+            Assert.Equal(PopupPagination.StyleRowKind.LandingCardGlassToneRow, rowsNoWarn[2].Kind);
+            Assert.Equal(PopupPagination.StyleRowKind.SectionLine, rowsNoWarn[3].Kind);
+            Assert.Contains(rowsNoWarn, r => r.Kind == PopupPagination.StyleRowKind.HideDirectDamageToggle);
 
             var rowsWithWarn = PopupPagination.BuildStyleRows(maxContentH: 420f, contentW: 320f, hasSaveWarn: true, out _);
             Assert.Equal(PopupPagination.StyleRowKind.ExperimentalCardStyleHeader, rowsWithWarn[0].Kind);
             Assert.Equal(PopupPagination.StyleRowKind.LandingCardStyleDropdown, rowsWithWarn[1].Kind);
-            Assert.Equal(PopupPagination.StyleRowKind.SaveWarning, rowsWithWarn[2].Kind);
-            Assert.Equal(PopupPagination.StyleRowKind.SectionLine, rowsWithWarn[3].Kind);
+            Assert.Equal(PopupPagination.StyleRowKind.LandingCardGlassToneRow, rowsWithWarn[2].Kind);
+            Assert.Equal(PopupPagination.StyleRowKind.SaveWarning, rowsWithWarn[3].Kind);
+            Assert.Equal(PopupPagination.StyleRowKind.SectionLine, rowsWithWarn[4].Kind);
 
             // Ultra-cramped panel height (e.g. 80-100px panel -> maxContentH 24..32px):
             // Page 1 must keep the interactive dropdown row (combined compact mode) rather than stranding an orphan header.
@@ -275,6 +317,118 @@ namespace MonsterPathPredictor.Tests
                 $"Expected 2*margin ({logicalMargin * 2}) <= compact badge image height ({24 + compactLiquid.OutsetPx * 2}).");
         }
 
+        [Fact]
+        public void FourHtmlGlassMaterials_WhiteAndGrayTones_LensMeshAndLightInkContrast()
+        {
+            // 1) All 4 glass presets x 2 base tones generate valid surfaces with unmistakable visual separation.
+            var styles = new[]
+            {
+                LandingCardVisualStyle.FrostedGlass,
+                LandingCardVisualStyle.GaussianBlur,
+                LandingCardVisualStyle.LiquidGlass,
+                LandingCardVisualStyle.LiquidGlassEnhanced
+            };
+            int centerIdx = (64 * 128 + 64) * 4;
+            foreach (var st in styles)
+            {
+                var whiteBmp = LandingGlassSurface.GenerateNineSlice(st, LandingThreatSeverity.High, false, true, LandingCardGlassTone.White);
+                var grayBmp = LandingGlassSurface.GenerateNineSlice(st, LandingThreatSeverity.High, false, true, LandingCardGlassTone.Gray);
+                Assert.NotNull(whiteBmp);
+                Assert.NotNull(grayBmp);
+
+                int whiteLum = whiteBmp.Rgba[centerIdx] + whiteBmp.Rgba[centerIdx + 1] + whiteBmp.Rgba[centerIdx + 2];
+                int grayLum = grayBmp.Rgba[centerIdx] + grayBmp.Rgba[centerIdx + 1] + grayBmp.Rgba[centerIdx + 2];
+                Assert.True(whiteLum > 550, $"Expected {st} White tone bright interior ({whiteLum}).");
+                Assert.True(grayLum < 260, $"Expected {st} Gray tone dark interior ({grayLum}).");
+
+                // Compact badge 9-slice margin must never compress vertically on 24px badges.
+                var compact = LandingGlassSurface.GenerateNineSlice(st, LandingThreatSeverity.Medium, false, true, LandingCardGlassTone.White, isCompact: true, pixelScale: 2);
+                Assert.NotNull(compact);
+                int logicalMargin = compact.Scale9Y / compact.PixelScale;
+                Assert.True(logicalMargin * 2 <= 24 + compact.OutsetPx * 2,
+                    $"Expected 2*margin ({logicalMargin * 2}) <= 24+2*outset ({24 + compact.OutsetPx * 2}) for {st}.");
+            }
+
+            // 2) GaussianBlur has ZERO micro-grain noise and NO glossy rim, unlike FrostedGlass.
+            var frostedGray = LandingGlassSurface.GenerateNineSlice(LandingCardVisualStyle.FrostedGlass, LandingThreatSeverity.Low, false, false, LandingCardGlassTone.Gray);
+            var gaussGray = LandingGlassSurface.GenerateNineSlice(LandingCardVisualStyle.GaussianBlur, LandingThreatSeverity.Low, false, false, LandingCardGlassTone.Gray);
+            double frostedNoise = MeasureHorizontalLumaDelta(frostedGray, y: 64, x0: 44, x1: 84);
+            double gaussNoise = MeasureHorizontalLumaDelta(gaussGray, y: 64, x0: 44, x1: 84);
+            Assert.True(frostedNoise > 2.5, $"Expected FrostedGlass grain ({frostedNoise:F2}).");
+            Assert.True(gaussNoise < 0.1, $"Expected GaussianBlur optically smooth ({gaussNoise:F2}).");
+            int gaussRimIdx = (gaussGray.OutsetPx * 128 + 64) * 4;
+            int gaussRimLum = gaussGray.Rgba[gaussRimIdx] + gaussGray.Rgba[gaussRimIdx + 1] + gaussGray.Rgba[gaussRimIdx + 2];
+            int gaussMidLum = gaussGray.Rgba[centerIdx] + gaussGray.Rgba[centerIdx + 1] + gaussGray.Rgba[centerIdx + 2];
+            Assert.True(gaussRimLum - gaussMidLum < 45, $"GaussianBlur must not render a bright glossy rim ({gaussRimLum} vs {gaussMidLum}).");
+
+            // 3) LiquidGlassEnhanced renders a prismatic multi-hue rainbow border (cool blue top-left vs warm coral/gold mid-right).
+            var prismExact = LandingGlassSurface.RenderExactCard(220, 140, LandingCardVisualStyle.LiquidGlassEnhanced, LandingThreatSeverity.Low, false, true, LandingCardGlassTone.Gray);
+            Assert.NotNull(prismExact);
+            int pW = prismExact.Width;
+            int topLeftRim = ((prismExact.OutsetPx + 2) * pW + (prismExact.OutsetPx + 28)) * 4;
+            int midRightRim = ((prismExact.OutsetPx + 22) * pW + (pW - prismExact.OutsetPx - 3)) * 4;
+            int tlBlueMinusRed = prismExact.Rgba[topLeftRim + 2] - prismExact.Rgba[topLeftRim];
+            int mrRedMinusBlue = prismExact.Rgba[midRightRim] - prismExact.Rgba[midRightRim + 2];
+            Assert.True(tlBlueMinusRed > 15, $"Expected prismatic cool blue hue at top-left ({tlBlueMinusRed}).");
+            Assert.True(mrRedMinusBlue > 20, $"Expected warm coral/gold prismatic spectrum on mid-right rim ({mrRedMinusBlue}).");
+
+            // 4) LandingGlassLensMesh optical & non-folding geometry invariants (including band=28 > radius=18!).
+            var liquidSpec = LandingGlassLensMesh.GetLensSpec(LandingCardVisualStyle.LiquidGlass, 220f, 140f);
+            Assert.True(liquidSpec.HasRefraction && !liquidSpec.HasDispersion);
+            var prismSpec = LandingGlassLensMesh.GetLensSpec(LandingCardVisualStyle.LiquidGlassEnhanced, 220f, 140f);
+            Assert.True(prismSpec.HasRefraction && prismSpec.HasDispersion);
+            Assert.False(LandingGlassLensMesh.GetLensSpec(LandingCardVisualStyle.FrostedGlass, 220f, 140f).HasRefraction);
+            Assert.False(LandingGlassLensMesh.GetLensSpec(LandingCardVisualStyle.GaussianBlur, 220f, 140f).HasRefraction);
+
+            var verts = new List<GlassLensVertex>();
+            var tris = new List<int>();
+            foreach (var pass in new[] { GlassLensChannelPass.Base, GlassLensChannelPass.ChromaRed, GlassLensChannelPass.ChromaBlue })
+            {
+                LandingGlassLensMesh.BuildLensMesh(
+                    cardLeft: 300f, cardTop: 200f, cardW: 220f, cardH: 140f, cornerRadius: 18f,
+                    LandingCardVisualStyle.LiquidGlassEnhanced, pass,
+                    vpX: 0f, vpY: 0f, vpW: 1280f, vpH: 720f,
+                    verts, tris);
+                Assert.True(verts.Count > 40);
+                Assert.True(tris.Count >= 60 && tris.Count % 3 == 0);
+                for (int vi = 0; vi < verts.Count; vi++)
+                {
+                    var v = verts[vi];
+                    Assert.False(float.IsNaN(v.X) || float.IsNaN(v.Y) || float.IsNaN(v.SampleX) || float.IsNaN(v.SampleY));
+                    Assert.InRange(v.X, -0.01f, 220.01f);
+                    Assert.InRange(v.Y, -0.01f, 140.01f);
+                    Assert.InRange(v.SampleX, 0f, 1f);
+                    Assert.InRange(v.SampleY, 0f, 1f);
+                }
+                // Verify ZERO folded/inverted triangles (in UI +Y-down space, clockwise winding has cross2D <= 0? Wait:
+                // (v1-v0)x(v2-v0) in UI +Y-down: left=(-1,0), top=(0,-1) => (-1)*(-1) - 0 = +1 >= 0!).
+                for (int ti = 0; ti + 2 < tris.Count; ti += 3)
+                {
+                    var a = verts[tris[ti]];
+                    var b = verts[tris[ti + 1]];
+                    var c = verts[tris[ti + 2]];
+                    float cross = (b.X - a.X) * (c.Y - a.Y) - (b.Y - a.Y) * (c.X - a.X);
+                    Assert.True(cross >= -1e-3f, $"Folded/inverted lens triangle detected at tri {ti / 3} (cross={cross:F4}).");
+                }
+            }
+
+            // Verify ChromaRed and ChromaBlue displace differently along the outer rim (real dispersion).
+            LandingGlassLensMesh.EvaluateRefractionOffset(0f, 1f, 0f, prismSpec, -1, out float rx, out _);
+            LandingGlassLensMesh.EvaluateRefractionOffset(0f, 1f, 0f, prismSpec, 0, out float gx, out _);
+            LandingGlassLensMesh.EvaluateRefractionOffset(0f, 1f, 0f, prismSpec, 1, out float bx, out _);
+            Assert.True(rx < gx && gx < bx, $"Expected R({rx}) < G({gx}) < B({bx}) dispersion offsets.");
+
+            // 5) Light-surface dark-ink palette activates ONLY for non-Default + White tone.
+            Assert.False(OverlayTokens.IsLightGlassSurface(LandingCardVisualStyle.Default, LandingCardGlassTone.White));
+            Assert.True(OverlayTokens.IsLightGlassSurface(LandingCardVisualStyle.FrostedGlass, LandingCardGlassTone.White));
+            Assert.True(OverlayTokens.IsLightGlassSurface(LandingCardVisualStyle.LiquidGlassEnhanced, LandingCardGlassTone.White));
+            Assert.False(OverlayTokens.IsLightGlassSurface(LandingCardVisualStyle.LiquidGlassEnhanced, LandingCardGlassTone.Gray));
+
+            var styledLight = LandingCardStyler.StyleCard("▲高危\n采集小熊 追 3 格：50.00%", LandingThreatSeverity.High, hasTitleRow: true, lightSurface: true);
+            Assert.Equal("▲高危\n采集小熊 追 3 格：50.00%", LandingCardStyler.ToPlainText(styledLight));
+            Assert.True(styledLight[1].Segments[0].Color.R < 0.30f && styledLight[1].Segments[0].Color.G < 0.30f, "Expected dark ink body text on white glass.");
+        }
+
         private static double MeasureHorizontalLumaDelta(GlassSurfaceBitmap bmp, int y, int x0, int x1)
         {
             double sum = 0.0;
@@ -347,14 +501,34 @@ namespace MonsterPathPredictor.Tests
             Assert.NotNull(pooledPillType.GetField("GlassBg"));
             Assert.NotNull(pooledPillType.GetField("BackdropClipHost"));
             Assert.NotNull(pooledPillType.GetField("BackdropHost"));
+            Assert.NotNull(pooledPillType.GetField("BackdropChromaR"));
+            Assert.NotNull(pooledPillType.GetField("BackdropChromaB"));
             Assert.NotNull(pooledPillType.GetField("LastCardVisualStyle"));
+            Assert.NotNull(pooledPillType.GetField("LastCardGlassTone"));
+            Assert.NotNull(pooledPillType.GetField("ActiveGlassLensMesh"));
+            Assert.NotNull(pooledPillType.GetField("ActiveGlassChroma"));
             Assert.NotNull(pooledPillType.GetField("LastGlassBackdropVersion"));
             Assert.NotNull(pooledPillType.GetField("LastGlassPixelScale"));
 
-            // Aspect-preserving capture dimensions on standard, ultrawide, narrow (320x128), and extreme slit viewports.
+            var lensFactory = new GlassLensMeshFactory();
+            Assert.IsAssignableFrom<FairyGUI.IMeshFactory>(lensFactory);
+            Assert.True(lensFactory.Configure(100f, 80f, 220f, 140f, 18f, LandingCardVisualStyle.LiquidGlass, GlassLensChannelPass.Base, 0f, 0f, 1280f, 720f));
+            Assert.False(lensFactory.Configure(100.1f, 80.1f, 220f, 140f, 18f, LandingCardVisualStyle.LiquidGlass, GlassLensChannelPass.Base, 0f, 0f, 1280f, 720f));
+            Assert.True(lensFactory.Configure(100f, 80f, 220f, 140f, 18f, LandingCardVisualStyle.LiquidGlassEnhanced, GlassLensChannelPass.ChromaRed, 0f, 0f, 1280f, 720f));
+
+            // Aspect-preserving capture dimensions per glass style on standard, narrow, and extreme slit viewports.
             Assert.True(LandingGlassBackdrop.TryComputeCaptureDimensions(1920f, 1080f, out int w1080, out int h1080));
             Assert.Equal(480, w1080);
             Assert.Equal(270, h1080);
+            Assert.True(LandingGlassBackdrop.TryComputeCaptureDimensions(1920f, 1080f, LandingCardVisualStyle.GaussianBlur, out int wGauss, out int hGauss));
+            Assert.Equal(480, wGauss);
+            Assert.Equal(270, hGauss);
+            Assert.True(LandingGlassBackdrop.TryComputeCaptureDimensions(1920f, 1080f, LandingCardVisualStyle.LiquidGlass, out int wLiquid, out int hLiquid));
+            Assert.Equal(640, wLiquid);
+            Assert.Equal(360, hLiquid);
+            Assert.True(LandingGlassBackdrop.TryComputeCaptureDimensions(1920f, 1080f, LandingCardVisualStyle.LiquidGlassEnhanced, out int wPrism, out int hPrism));
+            Assert.Equal(960, wPrism);
+            Assert.Equal(540, hPrism);
             Assert.True(LandingGlassBackdrop.TryComputeCaptureDimensions(320f, 128f, out int wNarrow, out int hNarrow));
             Assert.Equal(80, wNarrow);
             Assert.Equal(32, hNarrow);
@@ -397,11 +571,20 @@ namespace MonsterPathPredictor.Tests
             var cachedType = typeof(LandingGlassBackdrop).GetNestedType("CachedGlassTexture", AnyInstance);
             var dummyEntry = Activator.CreateInstance(cachedType);
 
-            // 1) Forced HideAll releases procedural cache to 0.
+            // 1) Forced HideAll releases procedural cache to 0 AND clears map-zoom hysteresis caches.
             cacheDict[1] = dummyEntry;
+            var cardSideDict = (IDictionary)typeof(DashedOverlayRenderer).GetField("_landingCardLastSide", AnyInstance).GetValue(renderer);
+            var badgeSideDict = (IDictionary)typeof(DashedOverlayRenderer).GetField("_landingBadgeLastSide", AnyInstance).GetValue(renderer);
+            var denseHystField = typeof(DashedOverlayRenderer).GetField("_denseModeHysteresisActive", AnyInstance);
+            cardSideDict[12] = -1;
+            badgeSideDict[12] = 1;
+            denseHystField.SetValue(renderer, true);
             Assert.Single(cacheDict);
             renderer.HideAll(force: true);
             Assert.Empty(cacheDict);
+            Assert.Empty(cardSideDict);
+            Assert.Empty(badgeSideDict);
+            Assert.False((bool)denseHystField.GetValue(renderer));
 
             // 2) Idle HideAll (force: false) also releases any lingering glass cache.
             cacheDict[2] = dummyEntry;

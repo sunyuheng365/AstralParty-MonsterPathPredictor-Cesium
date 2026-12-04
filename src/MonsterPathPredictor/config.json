@@ -8,6 +8,7 @@
   "showStepNumbers": true,
   "showDeterministicPercent": false,
   "showLandingThreatHints": true,
+  "hideDirectDamageHints": false,
   "showIdleAllPlayerThreats": false,
   "hideIdleThreatsOnTeammateMove": false,
   "simulateCombatOnFork": true,
@@ -18,6 +19,7 @@
   "clearHotkey": "Escape",
   "excludedPlayerBuffIds": "",
   "landingCardStyle": "default",
+  "landingCardGlassTone": "white",
   "dashLength": 12.0,
   "gapLength": 8.0,
   "dashSpeed": 26.0,
@@ -63,6 +65,10 @@
       "zh-Hans": "己方掷完骰子选择落点时，在每个可选落点旁自动显示会被怪物追击攻击的概率提示",
       "en": "Automatically display per-tile monster attack probability hints next to each selectable landing tile after rolling dice"
     },
+    "hideDirectDamageHints": {
+      "zh-Hans": "在怪物攻击概率框与简标中隐藏所有直伤明细与直伤合计（保留铜盏仙鹤传送提示及直伤对格子安全/低/中/高危等级的影响）",
+      "en": "Hide all direct-damage lines and totals in landing threat cards/badges while keeping Crane teleport hints and tile severity tiers"
+    },
     "showIdleAllPlayerThreats": {
       "zh-Hans": "在玩家非移动时也显示怪物对所有玩家当前位置的攻击概率（默认 false）",
       "en": "Show monster attack probabilities for all players' current tiles while idle (default false)"
@@ -100,8 +106,12 @@
       "en": "Extra comma-separated player Buff IDs excluded from monster tracking"
     },
     "landingCardStyle": {
-      "zh-Hans": "【实验性】怪物攻击概率样式框材质：default（默认）/ frosted（磨砂玻璃）/ liquid（液态玻璃）",
-      "en": "Experimental landing attack-probability card style: default | frosted | liquid"
+      "zh-Hans": "【实验性】怪物攻击概率样式框材质：default（默认）/ frosted（磨砂玻璃）/ gaussian（高斯模糊）/ liquid（液态玻璃）/ liquid_enhanced（液态玻璃增强）",
+      "en": "Experimental landing attack-probability card style: default | frosted | gaussian | liquid | liquid_enhanced"
+    },
+    "landingCardGlassTone": {
+      "zh-Hans": "玻璃样式框的背景基色：white（白色基调，配深色文字）/ gray（灰色基调，配浅色文字）",
+      "en": "Glass card background base tone: white (light glass) | gray (smoky dark glass)"
     },
     "dashLength": {
       "zh-Hans": "虚线单段长度（像素，范围 4-40）",

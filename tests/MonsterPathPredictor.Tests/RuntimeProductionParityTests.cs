@@ -5310,13 +5310,13 @@ namespace MonsterPathPredictor.Tests
         {
             string[] expectedTrailing =
             {
-                "landingCardStyle",
+                "landingCardStyle", "landingCardGlassTone",
                 "dashLength", "gapLength", "dashSpeed", "lineWidth", "heightOffset", "fontSize",
                 "deterministicColor", "majorBranchColor", "minorBranchColor",
                 "postCombatColor", "guideRedColor", "guideBlueColor"
             };
 
-            // 1) Repo default config.json has both new toggles default false AND all 13 trailing style keys right before _comments!
+            // 1) Repo default config.json has new toggles default false AND all 14 trailing style keys right before _comments!
             string repoRoot = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
             string cfgPath = System.IO.Path.Combine(repoRoot, "src", "MonsterPathPredictor", "config.json");
             Assert.True(System.IO.File.Exists(cfgPath), $"Missing {cfgPath}");
@@ -5329,6 +5329,8 @@ namespace MonsterPathPredictor.Tests
                 var actualTrailing = rootKeys.GetRange(rootKeys.Count - 1 - expectedTrailing.Length, expectedTrailing.Length);
                 Assert.Equal(expectedTrailing, actualTrailing);
                 Assert.Equal("default", doc.RootElement.GetProperty("landingCardStyle").GetString());
+                Assert.Equal("white", doc.RootElement.GetProperty("landingCardGlassTone").GetString());
+                Assert.False(doc.RootElement.GetProperty("hideDirectDamageHints").GetBoolean());
                 Assert.False(doc.RootElement.GetProperty("showIdleAllPlayerThreats").GetBoolean());
                 Assert.False(doc.RootElement.GetProperty("hideIdleThreatsOnTeammateMove").GetBoolean());
 

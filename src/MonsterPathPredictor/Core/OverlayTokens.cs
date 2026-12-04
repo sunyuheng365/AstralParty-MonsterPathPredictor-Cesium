@@ -51,6 +51,18 @@ namespace MonsterPathPredictor.Core
         public static readonly OverlayRgba TextSummary = new OverlayRgba(0.80f, 0.87f, 0.96f, 0.98f);
         public static readonly OverlayRgba TextMeta = new OverlayRgba(0.62f, 0.68f, 0.77f, 0.96f);
 
+        // High-contrast dark-ink palette for White-base glass cards so text stays crisp on bright frosted/liquid surfaces.
+        public static readonly OverlayRgba LightSafe = new OverlayRgba(0.06f, 0.46f, 0.24f, 1.00f);
+        public static readonly OverlayRgba LightLow = new OverlayRgba(0.60f, 0.39f, 0.00f, 1.00f);
+        public static readonly OverlayRgba LightMedium = new OverlayRgba(0.76f, 0.30f, 0.00f, 1.00f);
+        public static readonly OverlayRgba LightHigh = new OverlayRgba(0.77f, 0.11f, 0.15f, 1.00f);
+        public static readonly OverlayRgba LightUncertain = new OverlayRgba(0.42f, 0.18f, 0.70f, 1.00f);
+
+        public static readonly OverlayRgba LightTextBright = new OverlayRgba(0.05f, 0.09f, 0.13f, 1.00f);
+        public static readonly OverlayRgba LightTextBody = new OverlayRgba(0.11f, 0.17f, 0.22f, 1.00f);
+        public static readonly OverlayRgba LightTextSummary = new OverlayRgba(0.08f, 0.22f, 0.35f, 1.00f);
+        public static readonly OverlayRgba LightTextMeta = new OverlayRgba(0.28f, 0.35f, 0.42f, 0.96f);
+
         public static readonly OverlayRgba CardBg = new OverlayRgba(0.04f, 0.06f, 0.10f, 0.90f);
         public static readonly OverlayRgba QuietBg = new OverlayRgba(0.04f, 0.06f, 0.10f, 0.62f);
         public static readonly OverlayRgba MarkerCore = new OverlayRgba(0.04f, 0.06f, 0.10f, 0.92f);
@@ -75,8 +87,30 @@ namespace MonsterPathPredictor.Core
         public const float QuietLeaderWidth = 1.2f;
         public const float QuietLeaderAlpha = 0.40f;
 
+        public static bool IsLightGlassSurface(LandingCardVisualStyle style, LandingCardGlassTone tone)
+        {
+            return PredictorSettings.NormalizeLandingCardStyle(style) != LandingCardVisualStyle.Default &&
+                   PredictorSettings.NormalizeLandingCardGlassTone(tone) == LandingCardGlassTone.White;
+        }
+
         public static OverlayRgba SeverityColor(LandingThreatSeverity s)
         {
+            return SeverityColor(s, lightSurface: false);
+        }
+
+        public static OverlayRgba SeverityColor(LandingThreatSeverity s, bool lightSurface)
+        {
+            if (lightSurface)
+            {
+                switch (s)
+                {
+                    case LandingThreatSeverity.High: return LightHigh;
+                    case LandingThreatSeverity.Medium: return LightMedium;
+                    case LandingThreatSeverity.Low: return LightLow;
+                    case LandingThreatSeverity.Uncertain: return LightUncertain;
+                    default: return LightSafe;
+                }
+            }
             switch (s)
             {
                 case LandingThreatSeverity.High: return High;

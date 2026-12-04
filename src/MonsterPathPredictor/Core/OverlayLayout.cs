@@ -42,6 +42,298 @@ namespace MonsterPathPredictor.Core
     public static class OverlayPlacement
     {
         public const float ViewportPad = 4f;
+        public const float SideHysteresisPx = 28f;
+        public const float DenseExitHysteresisGapPx = 12f;
+        private static readonly float[] LocalTightYShifts = { 0f, -0.40f, 0.40f };
+        private static readonly float[] LocalFarYShifts = { -0.85f, 0.85f, -1.25f, 1.25f };
+        private static readonly float[] LocalHorizShifts = { 0f, 0.35f, -0.35f, 0.70f, -0.70f };
+
+        /// <summary>Maximum allowed edge-to-anchor tether distance for an expanded landing threat card.</summary>
+        public static float MaxLandingCardTetherPx(float viewW, float viewH)
+        {
+            return Math.Min(136f, Math.Max(76f, Math.Min(viewW, viewH) * 0.16f));
+        }
+
+        /// <summary>Maximum allowed edge-to-anchor tether distance for a compact dense-mode tile badge.</summary>
+        public static float MaxLandingBadgeTetherPx(float viewW, float viewH)
+        {
+            return Math.Min(64f, Math.Max(42f, Math.Min(viewW, viewH) * 0.08f));
+        }
+
+        /// <summary>Euclidean distance from <paramref name="anchor"/> to the nearest point on a rectangle centered at <paramref name="center"/>.</summary>
+        public static float EdgeDistanceToPoint(Point2 center, float w, float h, Point2 anchor)
+        {
+            float halfW = w * 0.5f;
+            float halfH = h * 0.5f;
+            float dx = Math.Max(0f, Math.Abs(anchor.X - center.X) - halfW);
+            float dy = Math.Max(0f, Math.Abs(anchor.Y - center.Y) - halfH);
+            return (float)Math.Sqrt(dx * dx + dy * dy);
+        }
+
+        /// <summary>
+        /// Chooses preferred horizontal placement side (+1 = right of tile, -1 = left of tile) with viewport-edge
+        /// hysteresis so continuous map zooming or panning never flip-flops a card 300px left/right at a 1px boundary.
+        /// </summary>
+        public static int ResolvePreferredHorizontalSide(
+            float tileX,
+            float cardW,
+            float sideGapPx,
+            float viewW,
+            int previousSide,
+            bool preferLeftDefault = false,
+            float hysteresisPx = SideHysteresisPx)
+        {
+            const float EdgeMargin = 6f;
+            float rightReach = tileX + sideGapPx + cardW;
+            float leftReach = tileX - sideGapPx - cardW;
+            bool rightFits = rightReach <= viewW - EdgeMargin;
+            bool leftFits = leftReach >= EdgeMargin;
+
+            if (previousSide > 0)
+            {
+                // Keep right side until it clearly overflows beyond hysteresis (or left fits cleanly while right overflows).
+                if (rightReach <= viewW - EdgeMargin + hysteresisPx || !leftFits)
+                    return 1;
+                return -1;
+            }
+            if (previousSide < 0)
+            {
+                if (leftReach >= EdgeMargin - hysteresisPx || !rightFits)
+                    return -1;
+                return 1;
+            }
+
+            if (preferLeftDefault)
+                return leftFits ? -1 : (rightFits ? 1 : -1);
+            return rightFits ? 1 : (leftFits ? -1 : 1);
+        }
+
+        /// <summary>
+        /// Local anchor-tethered non-overlapping placement for landing threat cards and compact badges.
+        /// Searches tight local positions around <paramref name="tilePt"/> (preferred side -> opposite side -> above -> below)
+        /// and rejects any candidate whose edge drifts farther than <paramref name="maxTetherPx"/> from the tile,
+        /// guaranteeing cards NEVER fly across the map when zooming out.
+        /// </summary>
+        public static Point2 FindLocalLandingCenter(
+            Point2 tilePt,
+            int preferredSide,
+            float w,
+            float h,
+            float gapPx,
+            float sideGapPx,
+            float preferredY,
+            float maxTetherPx,
+            float viewW,
+            float viewH,
+            IReadOnlyList<LayoutRect> placed,
+            IReadOnlyList<LayoutRect> reserved,
+            out int chosenSide,
+            out bool hasOverlap)
+        {
+            const float Pad = ViewportPad;
+            float halfW = w * 0.5f;
+            float halfH = h * 0.5f;
+            float minX = Pad + halfW;
+            float maxX = Math.Max(minX, viewW - Pad - halfW);
+            float minY = Pad + halfH;
+            float maxY = Math.Max(minY, viewH - Pad - halfH);
+            int placedCount = placed != null ? placed.Count : 0;
+            int reservedCount = reserved != null ? reserved.Count : 0;
+            int firstSide = preferredSide < 0 ? -1 : 1;
+            float sideOffset = sideGapPx + halfW;
+            float vertOffset = Math.Max(14f, Math.Min(20f, sideGapPx)) + halfH;
+            float tetherLimit = Math.Max(sideGapPx + 12f, maxTetherPx);
+
+            Point2 ClampCenter(float cx, float cy) => new Point2(
+                Math.Max(minX, Math.Min(maxX, cx)),
+                Math.Max(minY, Math.Min(maxY, cy)));
+
+            chosenSide = firstSide;
+            Point2 fallbackCenter = ClampCenter(tilePt.X + firstSide * sideOffset, preferredY);
+            if (w > viewW - Pad * 2f + 0.01f || h > viewH - Pad * 2f + 0.01f)
+            {
+                hasOverlap = true;
+                return fallbackCenter;
+            }
+
+            bool OverlapsAny(Point2 c)
+            {
+                float l = (float)Math.Round(c.X - halfW);
+                float t = (float)Math.Round(c.Y - halfH);
+                float r = l + w;
+                float b = t + h;
+                for (int i = 0; i < placedCount; i++)
+                {
+                    var pr = placed[i];
+                    if (l < pr.XMax + 2f && r > pr.XMin - 2f && t < pr.YMax + gapPx && b > pr.YMin - gapPx)
+                        return true;
+                }
+                for (int i = 0; i < reservedCount; i++)
+                {
+                    var rr = reserved[i];
+                    if (l < rr.XMax + 2f && r > rr.XMin - 2f && t < rr.YMax + gapPx && b > rr.YMin - gapPx)
+                        return true;
+                }
+                return false;
+            }
+
+            Point2 accepted = fallbackCenter;
+            int acceptedSide = firstSide;
+            bool TryLocal(float cx, float cy, int sideTag)
+            {
+                var cand = ClampCenter(cx, cy);
+                if (EdgeDistanceToPoint(cand, w, h, tilePt) > tetherLimit)
+                    return false;
+                if (OverlapsAny(cand))
+                    return false;
+                accepted = cand;
+                acceptedSide = sideTag;
+                return true;
+            }
+
+            float shiftUnitY = h + gapPx;
+
+            // 1) Preferred side of tile (tight vertical alignment preserves zoom/pan side continuity)
+            float prefSideX = tilePt.X + firstSide * sideOffset;
+            for (int i = 0; i < LocalTightYShifts.Length; i++)
+            {
+                if (TryLocal(prefSideX, preferredY + LocalTightYShifts[i] * shiftUnitY, firstSide))
+                {
+                    chosenSide = acceptedSide;
+                    hasOverlap = false;
+                    return accepted;
+                }
+            }
+
+            // 2) Opposite side of tile (tightly aligned horizontally before trying vertical displacements)
+            int oppSide = -firstSide;
+            float oppSideX = tilePt.X + oppSide * sideOffset;
+            for (int i = 0; i < LocalTightYShifts.Length; i++)
+            {
+                if (TryLocal(oppSideX, preferredY + LocalTightYShifts[i] * shiftUnitY, oppSide))
+                {
+                    chosenSide = acceptedSide;
+                    hasOverlap = false;
+                    return accepted;
+                }
+            }
+
+            // 3) Directly above or below the tile with tight horizontal nudges
+            float shiftUnitX = w + 6f;
+            float aboveY = tilePt.Y - vertOffset;
+            for (int i = 0; i < LocalHorizShifts.Length; i++)
+            {
+                if (TryLocal(tilePt.X + (firstSide * LocalHorizShifts[i]) * shiftUnitX, aboveY, firstSide))
+                {
+                    chosenSide = acceptedSide;
+                    hasOverlap = false;
+                    return accepted;
+                }
+            }
+
+            float belowY = tilePt.Y + vertOffset;
+            for (int i = 0; i < LocalHorizShifts.Length; i++)
+            {
+                if (TryLocal(tilePt.X + (firstSide * LocalHorizShifts[i]) * shiftUnitX, belowY, firstSide))
+                {
+                    chosenSide = acceptedSide;
+                    hasOverlap = false;
+                    return accepted;
+                }
+            }
+
+            // 4) Larger still-tethered vertical offsets on preferred side, then opposite side
+            for (int i = 0; i < LocalFarYShifts.Length; i++)
+            {
+                if (TryLocal(prefSideX, preferredY + LocalFarYShifts[i] * shiftUnitY, firstSide))
+                {
+                    chosenSide = acceptedSide;
+                    hasOverlap = false;
+                    return accepted;
+                }
+            }
+            for (int i = 0; i < LocalFarYShifts.Length; i++)
+            {
+                if (TryLocal(oppSideX, preferredY + LocalFarYShifts[i] * shiftUnitY, oppSide))
+                {
+                    chosenSide = acceptedSide;
+                    hasOverlap = false;
+                    return accepted;
+                }
+            }
+
+            chosenSide = firstSide;
+            hasOverlap = true;
+            return fallbackCenter;
+        }
+
+        /// <summary>
+        /// Bounded same-tile sibling stacking that stays tethered to <paramref name="tilePt"/>:
+        /// tries directly below <paramref name="bottomRect"/>, then directly above <paramref name="topRect"/>,
+        /// and falls back to <see cref="FindLocalLandingCenter"/> rather than flinging the card across the viewport.
+        /// </summary>
+        public static Point2 PlaceSameTileStackedLocal(
+            Point2 tilePt,
+            int preferredSide,
+            LayoutRect topRect,
+            LayoutRect bottomRect,
+            float w,
+            float h,
+            float gap,
+            float sideGapPx,
+            float maxTetherPx,
+            float viewW,
+            float viewH,
+            IReadOnlyList<LayoutRect> placed,
+            IReadOnlyList<LayoutRect> reserved,
+            out int chosenSide,
+            out bool attachedToStack,
+            out bool hasOverlap)
+        {
+            float stackTether = maxTetherPx + (bottomRect.YMax - topRect.YMin) + gap;
+            Point2 belowPref = StackBelowCenter(bottomRect, w, h, gap);
+            Point2 belowChosen = FindNonOverlappingCenter(belowPref, w, h, gap, viewW, viewH, placed, reserved, out bool belowOverlap);
+            if (!belowOverlap &&
+                Math.Abs(belowChosen.X - belowPref.X) < 0.5f &&
+                Math.Abs(belowChosen.Y - belowPref.Y) < 0.5f &&
+                EdgeDistanceToPoint(belowChosen, w, h, tilePt) <= stackTether)
+            {
+                chosenSide = belowChosen.X >= tilePt.X ? 1 : -1;
+                attachedToStack = true;
+                hasOverlap = false;
+                return belowChosen;
+            }
+
+            Point2 abovePref = StackAboveCenter(topRect, w, h, gap);
+            Point2 aboveChosen = FindNonOverlappingCenter(abovePref, w, h, gap, viewW, viewH, placed, reserved, out bool aboveOverlap);
+            if (!aboveOverlap &&
+                Math.Abs(aboveChosen.X - abovePref.X) < 0.5f &&
+                Math.Abs(aboveChosen.Y - abovePref.Y) < 0.5f &&
+                EdgeDistanceToPoint(aboveChosen, w, h, tilePt) <= stackTether)
+            {
+                chosenSide = aboveChosen.X >= tilePt.X ? 1 : -1;
+                attachedToStack = true;
+                hasOverlap = false;
+                return aboveChosen;
+            }
+
+            attachedToStack = false;
+            return FindLocalLandingCenter(
+                tilePt,
+                preferredSide,
+                w,
+                h,
+                gap,
+                sideGapPx,
+                tilePt.Y,
+                maxTetherPx,
+                viewW,
+                viewH,
+                placed,
+                reserved,
+                out chosenSide,
+                out hasOverlap);
+        }
 
         /// <summary>
         /// Preferred centre for the next card anchored on the SAME tile as <paramref name="previous"/>: directly

@@ -669,6 +669,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 sb.Append("ST:")
                   .Append((int)settings.LandingCardStyle).Append(':')
+                  .Append((int)settings.LandingCardGlassTone).Append(':')
                   .Append(_cardStyleDropdownOpen ? '1' : '0').Append(':')
                   .Append((int)Math.Round(settings.LineWidth * 10f)).Append(':')
                   .Append((int)Math.Round(settings.DashSpeed)).Append(':')
@@ -680,7 +681,8 @@ namespace MonsterPathPredictor.Runtime
                   .Append(settings.ShowStepNumbers ? '1' : '0')
                   .Append(settings.ShowReasonTag ? '1' : '0')
                   .Append(settings.ShowDeterministicPercent ? '1' : '0')
-                  .Append(settings.ShowLandingThreatHints ? '1' : '0').Append(':')
+                  .Append(settings.ShowLandingThreatHints ? '1' : '0')
+                  .Append(settings.HideDirectDamageHints ? '1' : '0').Append(':')
                   .Append(settings.DeterministicColorHex).Append(':')
                   .Append(settings.MajorBranchColorHex).Append(':')
                   .Append(settings.MinorBranchColorHex).Append(':')

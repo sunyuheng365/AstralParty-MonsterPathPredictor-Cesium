@@ -17,12 +17,19 @@ namespace MonsterPathPredictor.Core
         /// </summary>
         public static string FormatThreatCore(LandingTileThreatSummary summary)
         {
+            return FormatThreatCore(summary, hideDirectDamage: false);
+        }
+
+        public static string FormatThreatCore(LandingTileThreatSummary summary, bool hideDirectDamage)
+        {
             if (summary == null || summary.IsSafe) return string.Empty;
             string craneShort = summary.WillBeTeleportedByCrane
                 ? "鹤传!"
                 : (summary.CraneTeleportUncertain ? "鹤传?" : string.Empty);
 
-            string directShort = FormatCompactDirectDamageShort(summary, !string.IsNullOrEmpty(craneShort));
+            string directShort = hideDirectDamage
+                ? string.Empty
+                : FormatCompactDirectDamageShort(summary, !string.IsNullOrEmpty(craneShort));
             string hazardParts = string.Empty;
             if (!string.IsNullOrEmpty(craneShort)) hazardParts = craneShort;
             if (!string.IsNullOrEmpty(directShort))
@@ -58,7 +65,9 @@ namespace MonsterPathPredictor.Core
                 return pctStr + hazardSuffix;
             }
             if (!string.IsNullOrEmpty(hazardParts)) return hazardParts;
-            return summary.HasUnresolvedThreats ? "待确认?" : string.Empty;
+            if (summary.HasUnresolvedThreats) return "待确认?";
+            if (hideDirectDamage) return OverlayTokens.SeverityLabel(summary.Severity);
+            return string.Empty;
         }
 
         internal static string FormatCanonicalSafeLabel(LandingTileThreatSummary summary)
@@ -76,6 +85,11 @@ namespace MonsterPathPredictor.Core
         }
 
         public static string FormatCompactTileBadge(int tag, LandingTileThreatSummary summary)
+        {
+            return FormatCompactTileBadge(tag, summary, hideDirectDamage: false);
+        }
+
+        public static string FormatCompactTileBadge(int tag, LandingTileThreatSummary summary, bool hideDirectDamage)
         {
             if (summary == null) return "[" + tag + "] 安全";
 
@@ -95,8 +109,8 @@ namespace MonsterPathPredictor.Core
             {
                 prefix += stopTag + " ";
             }
-            string core = FormatThreatCore(summary);
-            return prefix + (string.IsNullOrEmpty(core) ? "安全" : core);
+            string core = FormatThreatCore(summary, hideDirectDamage);
+            return prefix + (string.IsNullOrEmpty(core) ? OverlayTokens.SeverityLabel(summary.Severity) : core);
         }
 
         internal static bool HasAnyUnresolvedDirectDamageUpperBound(LandingTileThreatSummary summary)
@@ -160,9 +174,12 @@ namespace MonsterPathPredictor.Core
         }
 
         public static List<string> BuildCompactBadgeFallbacks(int tag, LandingTileThreatSummary summary)
-            => BuildCompactBadgeFallbacks(tag, summary, hasVisibleLegend: true);
+            => BuildCompactBadgeFallbacks(tag, summary, hasVisibleLegend: true, hideDirectDamage: false);
 
         public static List<string> BuildCompactBadgeFallbacks(int tag, LandingTileThreatSummary summary, bool hasVisibleLegend)
+            => BuildCompactBadgeFallbacks(tag, summary, hasVisibleLegend, hideDirectDamage: false);
+
+        public static List<string> BuildCompactBadgeFallbacks(int tag, LandingTileThreatSummary summary, bool hasVisibleLegend, bool hideDirectDamage)
         {
             var list = new List<string>(8);
             void AddUnique(string candidate)
@@ -210,12 +227,12 @@ namespace MonsterPathPredictor.Core
                     AddUnique("[" + tag + "]" + compactSeat + "鹤?");
                     if (!hasVisibleLegend) { AddUnique(compactSeat + "鹤?"); AddUnique("鹤?"); }
                 }
-                else if (summary.HasAnyDirectDamage && HasAnyUnresolvedDirectDamageUpperBound(summary))
+                else if (!hideDirectDamage && summary.HasAnyDirectDamage && HasAnyUnresolvedDirectDamageUpperBound(summary))
                 {
                     AddUnique("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMin + "~?");
                     if (!hasVisibleLegend) AddUnique(compactSeat + "直伤" + summary.TotalDirectDamageMin + "~?");
                 }
-                else if (summary.HasAnyDirectDamage && summary.TotalDirectDamageMax > 0)
+                else if (!hideDirectDamage && summary.HasAnyDirectDamage && summary.TotalDirectDamageMax > 0)
                 {
                     // R6-M4: Preserve damage range (or explicit upper-bound qualifier) on squeezed badges
                     // instead of collapsing e.g. 3..4 into an exact-looking "直伤4!".
@@ -236,6 +253,12 @@ namespace MonsterPathPredictor.Core
                 {
                     AddUnique("[" + tag + "]" + spacedSeat + " 危!");
                     if (!hasVisibleLegend) { AddUnique(compactSeat + "危!"); AddUnique("危!"); }
+                }
+                else if (hideDirectDamage && (summary.Severity == LandingThreatSeverity.Medium || summary.Severity == LandingThreatSeverity.Low))
+                {
+                    string sevLbl = OverlayTokens.SeverityLabel(summary.Severity);
+                    AddUnique("[" + tag + "]" + spacedSeat + " " + sevLbl);
+                    if (!hasVisibleLegend) { AddUnique(compactSeat + sevLbl); AddUnique(sevLbl); }
                 }
                 else if (summary.HasReachableUnplacedCombatant)
                 {

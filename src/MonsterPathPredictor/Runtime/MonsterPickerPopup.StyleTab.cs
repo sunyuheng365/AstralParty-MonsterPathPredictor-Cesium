@@ -332,6 +332,71 @@ namespace MonsterPathPredictor.Runtime
                         _cardStyleDropdownItemH = Math.Max(20f, Math.Min(26f, item.Height));
                         break;
                     }
+                    case PopupPagination.StyleRowKind.LandingCardGlassToneRow:
+                    {
+                        var curTone = settings != null
+                            ? PredictorSettings.NormalizeLandingCardGlassTone(settings.LandingCardGlassTone)
+                            : LandingCardGlassTone.White;
+                        var curStyle = settings != null
+                            ? PredictorSettings.NormalizeLandingCardStyle(settings.LandingCardStyle)
+                            : LandingCardVisualStyle.Default;
+                        bool glassActive = curStyle != LandingCardVisualStyle.Default;
+                        int toneFont = (contentW < 100f || item.Height < 14f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, item.Height - 2f))) : 11;
+                        float gap = contentW < 100f ? 2f : 4f;
+                        float labelW = contentW < 84f ? 0f : (contentW < 140f ? 32f : 62f);
+                        if (labelW > 0f)
+                        {
+                            var lbl = new GTextField
+                            {
+                                touchable = false,
+                                autoSize = AutoSizeType.None,
+                                singleLine = true,
+                                verticalAlign = VertAlignType.Middle,
+                                textFormat = CreateTextFormat(toneFont, glassActive ? TextSecondary : TextMuted, bold: false, align: AlignType.Left)
+                            };
+                            lbl.SetXY(2f, y);
+                            lbl.SetSize(labelW - 2f, item.Height);
+                            FitBestCandidate(lbl, new[] { "玻璃基色", "基色" }, Math.Max(4f, labelW - 4f));
+                            _contentHost.AddChild(lbl);
+                        }
+
+                        float btnStartX = labelW > 0f ? (labelW + gap) : 0f;
+                        float btnAvail = Math.Max(16f, contentW - btnStartX);
+                        float btnW = Math.Max(6f, (btnAvail - gap) * 0.5f);
+
+                        void AddToneChip(LandingCardGlassTone toneOption, float bx)
+                        {
+                            bool selected = curTone == toneOption;
+                            string baseName = PredictorSettings.FormatLandingCardGlassToneLabel(toneOption);
+                            string labelText = btnW < 42f
+                                ? (selected ? (baseName.Substring(0, 1) + "✓") : baseName.Substring(0, 1))
+                                : ((selected ? "● " : "○ ") + baseName);
+                            var capturedTone = toneOption;
+                            var btn = CreateStyledButton(
+                                labelText,
+                                btnW,
+                                item.Height,
+                                selected ? (glassActive ? AccentSoft : new Color(1f, 1f, 1f, 0.08f)) : new Color(1f, 1f, 1f, 0.03f),
+                                selected ? (glassActive ? WithAlpha(Accent, 0.72f) : HairlineStrong) : Hairline,
+                                selected ? (glassActive ? Accent : TextPrimary) : TextSecondary,
+                                () =>
+                                {
+                                    CloseCardStyleDropdown();
+                                    StyleMutationRequested?.Invoke(s => s.LandingCardGlassTone = capturedTone);
+                                },
+                                fontSize: toneFont,
+                                radius: RadiusButton,
+                                hoverFill: selected ? AccentSoft : new Color(1f, 1f, 1f, 0.06f),
+                                hoverBorder: WithAlpha(Accent, 0.75f),
+                                hoverText: selected && glassActive ? Accent : TextPrimary);
+                            btn.SetXY(bx, y);
+                            _contentHost.AddChild(btn);
+                        }
+
+                        AddToneChip(LandingCardGlassTone.White, btnStartX);
+                        AddToneChip(LandingCardGlassTone.Gray, btnStartX + btnW + gap);
+                        break;
+                    }
                     case PopupPagination.StyleRowKind.SectionLine:
                         AddSectionHeader("路线线条", item.Height);
                         break;
@@ -449,6 +514,14 @@ namespace MonsterPathPredictor.Runtime
                         int ltFont = (contentW < 96f || item.Height < 14f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, item.Height - 2f))) : 11;
                         string ltLabel = contentW < 96f ? "威胁" : (contentW < 160f ? "落点威胁" : "落点受击概率提示");
                         AddToggleChip(ltLabel, settings.ShowLandingThreatHints, 0f, y, contentW, item.Height, ltFont, () => StyleMutationRequested?.Invoke(s => s.ShowLandingThreatHints = desired));
+                        break;
+                    }
+                    case PopupPagination.StyleRowKind.HideDirectDamageToggle:
+                    {
+                        bool desired = !settings.HideDirectDamageHints;
+                        int ddFont = (contentW < 96f || item.Height < 14f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, item.Height - 2f))) : 11;
+                        string ddLabel = contentW < 96f ? "隐直伤" : (contentW < 190f ? "隐藏直伤显示" : "隐藏直伤显示（保留仙鹤与危险度）");
+                        AddToggleChip(ddLabel, settings.HideDirectDamageHints, 0f, y, contentW, item.Height, ddFont, () => StyleMutationRequested?.Invoke(s => s.HideDirectDamageHints = desired));
                         break;
                     }
                     case PopupPagination.StyleRowKind.ColorHeader:
@@ -571,7 +644,9 @@ namespace MonsterPathPredictor.Runtime
         {
             LandingCardVisualStyle.Default,
             LandingCardVisualStyle.FrostedGlass,
-            LandingCardVisualStyle.LiquidGlass
+            LandingCardVisualStyle.GaussianBlur,
+            LandingCardVisualStyle.LiquidGlass,
+            LandingCardVisualStyle.LiquidGlassEnhanced
         };
 
         private void SyncCardStyleDropdownOverlay(

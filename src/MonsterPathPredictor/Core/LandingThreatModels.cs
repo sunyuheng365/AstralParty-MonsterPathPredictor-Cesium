@@ -650,6 +650,9 @@ namespace MonsterPathPredictor.Core
         internal string CachedRiskCardText;
         internal bool CachedRiskCardHasTitle;
         internal bool HasCachedRiskCard;
+        internal string CachedRiskCardTextHideDd;
+        internal bool CachedRiskCardHasTitleHideDd;
+        internal bool HasCachedRiskCardHideDd;
         internal string CachedQuietSafeText;
         public LandingCandidateKind CandidateKind { get; }
         public bool IsTeammateActor { get; }

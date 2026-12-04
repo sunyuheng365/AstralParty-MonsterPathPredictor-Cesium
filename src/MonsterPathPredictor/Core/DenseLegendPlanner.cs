@@ -493,6 +493,19 @@ namespace MonsterPathPredictor.Core
             CardBoxProbe probe,
             bool groupSafeEntries = false)
         {
+            return Plan(entries, badgeTexts, cardFont, legendMaxW, legendMaxH, probe, groupSafeEntries, hideDirectDamage: false);
+        }
+
+        public static DenseLegendPlan Plan(
+            IReadOnlyList<DenseLegendEntry> entries,
+            IReadOnlyList<string> badgeTexts,
+            int cardFont,
+            float legendMaxW,
+            float legendMaxH,
+            CardBoxProbe probe,
+            bool groupSafeEntries,
+            bool hideDirectDamage)
+        {
             var plan = new DenseLegendPlan { LegendMaxW = legendMaxW, LegendMaxH = legendMaxH };
             string sharedBanner = ResolveSharedTeammateBanner(entries);
             // A11: Expose SharedBanner ONLY when the returned legend plan actually renders a visible banner line.
@@ -504,7 +517,7 @@ namespace MonsterPathPredictor.Core
             {
                 var s = entries[i].Summary;
                 if (groupSafeEntries && IsGroupableSafe(s)) continue;
-                string detail = s != null && !string.IsNullOrEmpty(s.FullCardText) ? s.FullCardText : "安全";
+                string detail = ResolveEntryDetailText(s, hideDirectDamage);
                 if (groupSafeEntries) AppendEntryLinesQuiet(allLegendLines, entries[i].Tag, s, detail, sharedBanner);
                 else AppendEntryLines(allLegendLines, entries[i].Tag, s, detail);
             }
@@ -547,7 +560,7 @@ namespace MonsterPathPredictor.Core
             {
                 var s = entries[vi].Summary;
                 if (groupSafeEntries && IsGroupableSafe(s)) continue;
-                string rawText = s != null && !string.IsNullOrEmpty(s.FullCardText) ? s.FullCardText : "安全";
+                string rawText = ResolveEntryDetailText(s, hideDirectDamage);
                 string formatted = LandingCardTextFormatter.FitCardTextPreservingPercentages(rawText, wrapUnits);
                 if (string.IsNullOrEmpty(formatted)) formatted = "安全";
                 if (groupSafeEntries) AppendEntryLinesQuiet(wrappedLines, entries[vi].Tag, s, formatted, sharedBanner);
@@ -734,6 +747,17 @@ namespace MonsterPathPredictor.Core
             }
             plan.UseCompactFooter = useCompactFooter;
             return plan;
+        }
+
+        private static string ResolveEntryDetailText(LandingTileThreatSummary s, bool hideDirectDamage)
+        {
+            if (s == null) return "安全";
+            if (hideDirectDamage)
+            {
+                string filtered = LandingThreatPredictor.FormatCardText(s, maxDisplayEntries: 0, hideDirectDamage: true);
+                return !string.IsNullOrEmpty(filtered) ? filtered : OverlayTokens.SeverityGlyph(s.Severity) + OverlayTokens.SeverityLabel(s.Severity);
+            }
+            return !string.IsNullOrEmpty(s.FullCardText) ? s.FullCardText : "安全";
         }
 
         public static string ResolveSharedTeammateBanner(IReadOnlyList<DenseLegendEntry> entries)

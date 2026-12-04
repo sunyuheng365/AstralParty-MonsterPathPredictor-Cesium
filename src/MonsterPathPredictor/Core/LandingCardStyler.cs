@@ -54,20 +54,46 @@ namespace MonsterPathPredictor.Core
         /// </summary>
         public static string BuildRiskCardText(LandingTileThreatSummary s, out bool hasTitleRow)
         {
-            if (s != null && s.HasCachedRiskCard)
+            return BuildRiskCardText(s, out hasTitleRow, hideDirectDamage: false);
+        }
+
+        public static string BuildRiskCardText(LandingTileThreatSummary s, out bool hasTitleRow, bool hideDirectDamage)
+        {
+            if (s != null)
             {
-                hasTitleRow = s.CachedRiskCardHasTitle;
-                return s.CachedRiskCardText;
+                if (!hideDirectDamage && s.HasCachedRiskCard)
+                {
+                    hasTitleRow = s.CachedRiskCardHasTitle;
+                    return s.CachedRiskCardText;
+                }
+                if (hideDirectDamage && s.HasCachedRiskCardHideDd)
+                {
+                    hasTitleRow = s.CachedRiskCardHasTitleHideDd;
+                    return s.CachedRiskCardTextHideDd;
+                }
             }
             hasTitleRow = false;
-            string full = s != null && !string.IsNullOrEmpty(s.FullCardText) ? s.FullCardText : "安全";
+            string full = s != null
+                ? (hideDirectDamage
+                    ? LandingThreatPredictor.FormatCardText(s, maxDisplayEntries: 0, hideDirectDamage: true)
+                    : (!string.IsNullOrEmpty(s.FullCardText) ? s.FullCardText : "安全"))
+                : "安全";
             if (s == null || s.IsSafe)
             {
                 if (s != null)
                 {
-                    s.CachedRiskCardText = full;
-                    s.CachedRiskCardHasTitle = false;
-                    s.HasCachedRiskCard = true;
+                    if (hideDirectDamage)
+                    {
+                        s.CachedRiskCardTextHideDd = full;
+                        s.CachedRiskCardHasTitleHideDd = false;
+                        s.HasCachedRiskCardHideDd = true;
+                    }
+                    else
+                    {
+                        s.CachedRiskCardText = full;
+                        s.CachedRiskCardHasTitle = false;
+                        s.HasCachedRiskCard = true;
+                    }
                 }
                 return full;
             }
@@ -78,11 +104,27 @@ namespace MonsterPathPredictor.Core
                 if (string.Equals(full, header, StringComparison.Ordinal)) body = string.Empty;
                 else if (full.StartsWith(header + "\n", StringComparison.Ordinal)) body = full.Substring(header.Length + 1);
             }
+            if (hideDirectDamage)
+            {
+                // Avoid duplicating the pure severity rating line below the title row on pure-direct-damage tiles.
+                string sevLine = OverlayTokens.SeverityGlyph(s.Severity) + OverlayTokens.SeverityLabel(s.Severity);
+                if (string.Equals(body, sevLine, StringComparison.Ordinal)) body = string.Empty;
+                else if (body.StartsWith(sevLine + "\n", StringComparison.Ordinal)) body = body.Substring(sevLine.Length + 1);
+            }
             hasTitleRow = true;
             string result = BuildTitleRow(s, header) + (string.IsNullOrEmpty(body) ? string.Empty : ("\n" + body));
-            s.CachedRiskCardText = result;
-            s.CachedRiskCardHasTitle = true;
-            s.HasCachedRiskCard = true;
+            if (hideDirectDamage)
+            {
+                s.CachedRiskCardTextHideDd = result;
+                s.CachedRiskCardHasTitleHideDd = true;
+                s.HasCachedRiskCardHideDd = true;
+            }
+            else
+            {
+                s.CachedRiskCardText = result;
+                s.CachedRiskCardHasTitle = true;
+                s.HasCachedRiskCard = true;
+            }
             return result;
         }
 
@@ -199,12 +241,19 @@ namespace MonsterPathPredictor.Core
             OverlayRgba sevColor,
             ref CardTextRole activeRole,
             ref bool activeLethal,
-            bool forceResetRole = false)
+            bool forceResetRole = false,
+            bool lightSurface = false)
         {
+            var textBody = lightSurface ? OverlayTokens.LightTextBody : OverlayTokens.TextBody;
+            var textBright = lightSurface ? OverlayTokens.LightTextBright : OverlayTokens.TextBright;
+            var textSummary = lightSurface ? OverlayTokens.LightTextSummary : OverlayTokens.TextSummary;
+            var textMeta = lightSurface ? OverlayTokens.LightTextMeta : OverlayTokens.TextMeta;
+            var safeCol = lightSurface ? OverlayTokens.LightSafe : OverlayTokens.Safe;
+
             if (string.IsNullOrEmpty(line)) return;
             int lead = 0;
             while (lead < line.Length && line[lead] == ' ') lead++;
-            if (lead > 0) l.Add(line.Substring(0, lead), CardTextRole.Plain, false, OverlayTokens.TextBody);
+            if (lead > 0) l.Add(line.Substring(0, lead), CardTextRole.Plain, false, textBody);
             string t = line.Substring(lead);
             if (t.Length == 0) return;
 
@@ -224,12 +273,13 @@ namespace MonsterPathPredictor.Core
                 bool lethal = t.IndexOf("致死", StringComparison.Ordinal) >= 0;
                 activeRole = CardTextRole.Summary;
                 activeLethal = lethal;
-                l.Add(t, CardTextRole.Summary, true, lethal ? sevColor : OverlayTokens.TextSummary);
+                l.Add(t, CardTextRole.Summary, true, lethal ? sevColor : textSummary);
             }
             else if (t[0] == '!' ||
                      t.IndexOf("致死", StringComparison.Ordinal) >= 0 ||
                      t.StartsWith("（可能", StringComparison.Ordinal) ||
                      t.StartsWith("传送 ", StringComparison.Ordinal) ||
+                     string.Equals(t, "传送", StringComparison.Ordinal) ||
                      t.StartsWith("直伤 ", StringComparison.Ordinal))
             {
                 activeRole = CardTextRole.Hazard;
@@ -250,26 +300,32 @@ namespace MonsterPathPredictor.Core
             {
                 activeRole = CardTextRole.Summary;
                 activeLethal = false;
-                l.Add(t, CardTextRole.Summary, true, OverlayTokens.TextSummary);
+                l.Add(t, CardTextRole.Summary, true, textSummary);
             }
             else if (IsFooterLine(t))
             {
                 activeRole = CardTextRole.Footer;
                 activeLethal = false;
-                l.Add(t, CardTextRole.Footer, false, OverlayTokens.TextMeta, OverlayTokens.MetaSizeDelta);
+                l.Add(t, CardTextRole.Footer, false, textMeta, OverlayTokens.MetaSizeDelta);
             }
             else if (t.StartsWith("○ ", StringComparison.Ordinal))
             {
                 activeRole = CardTextRole.SafeGroup;
                 activeLethal = false;
-                l.Add(t, CardTextRole.SafeGroup, true, OverlayTokens.Safe);
+                l.Add(t, CardTextRole.SafeGroup, true, safeCol);
+            }
+            else if (t.Length >= 2 && IsSeverityGlyph(t[0]))
+            {
+                activeRole = CardTextRole.Title;
+                activeLethal = false;
+                l.Add(t, CardTextRole.Title, true, sevColor);
             }
             else if (t[0] == '【' && t[t.Length - 1] == '】')
             {
                 bool safeHeader = t.IndexOf("安全", StringComparison.Ordinal) >= 0;
                 activeRole = safeHeader ? CardTextRole.SafeGroup : CardTextRole.Header;
                 activeLethal = false;
-                l.Add(t, activeRole, true, safeHeader ? OverlayTokens.Safe : OverlayTokens.TextBright);
+                l.Add(t, activeRole, true, safeHeader ? safeCol : textBright);
             }
             else if (isContinuation && activeRole == CardTextRole.Hazard)
             {
@@ -279,7 +335,7 @@ namespace MonsterPathPredictor.Core
             {
                 bool lethal = activeLethal || t.IndexOf("致死", StringComparison.Ordinal) >= 0;
                 activeLethal = lethal;
-                l.Add(t, CardTextRole.Summary, true, lethal ? sevColor : OverlayTokens.TextSummary);
+                l.Add(t, CardTextRole.Summary, true, lethal ? sevColor : textSummary);
             }
             else
             {
@@ -290,16 +346,16 @@ namespace MonsterPathPredictor.Core
                     (t[t.Length - 1] == '%' ||
                      (t[t.Length - 1] == '~' && IsStandalonePercentToken(t.Substring(colon + 1)))))
                 {
-                    l.Add(t.Substring(0, colon + 1), CardTextRole.Threat, false, OverlayTokens.TextBody);
-                    l.Add(t.Substring(colon + 1), CardTextRole.Number, true, OverlayTokens.TextBright);
+                    l.Add(t.Substring(0, colon + 1), CardTextRole.Threat, false, textBody);
+                    l.Add(t.Substring(colon + 1), CardTextRole.Number, true, textBright);
                 }
                 else if (IsStandalonePercentToken(t))
                 {
-                    l.Add(t, CardTextRole.Number, true, OverlayTokens.TextBright);
+                    l.Add(t, CardTextRole.Number, true, textBright);
                 }
                 else
                 {
-                    l.Add(t, CardTextRole.Threat, false, OverlayTokens.TextBody);
+                    l.Add(t, CardTextRole.Threat, false, textBody);
                 }
             }
         }
@@ -307,7 +363,13 @@ namespace MonsterPathPredictor.Core
         /// <summary>Expanded risk card: first line is the title row when <paramref name="hasTitleRow"/>.</summary>
         public static List<StyledLine> StyleCard(string plainText, LandingThreatSeverity severity, bool hasTitleRow)
         {
-            var sevColor = OverlayTokens.SeverityColor(severity);
+            return StyleCard(plainText, severity, hasTitleRow, lightSurface: false);
+        }
+
+        public static List<StyledLine> StyleCard(string plainText, LandingThreatSeverity severity, bool hasTitleRow, bool lightSurface)
+        {
+            var sevColor = OverlayTokens.SeverityColor(severity, lightSurface);
+            var textBright = lightSurface ? OverlayTokens.LightTextBright : OverlayTokens.TextBright;
             var lines = (plainText ?? string.Empty).Split('\n');
             var result = new List<StyledLine>(lines.Length);
             CardTextRole activeRole = CardTextRole.Plain;
@@ -321,7 +383,7 @@ namespace MonsterPathPredictor.Core
                     int close = line.StartsWith("【", StringComparison.Ordinal) ? line.IndexOf("】 ", StringComparison.Ordinal) : -1;
                     if (close > 0)
                     {
-                        l.Add(line.Substring(0, close + 2), CardTextRole.Header, true, OverlayTokens.TextBright, OverlayTokens.TitleSizeDelta);
+                        l.Add(line.Substring(0, close + 2), CardTextRole.Header, true, textBright, OverlayTokens.TitleSizeDelta);
                         l.Add(line.Substring(close + 2), CardTextRole.Title, true, sevColor, OverlayTokens.TitleSizeDelta);
                     }
                     else
@@ -333,7 +395,7 @@ namespace MonsterPathPredictor.Core
                 }
                 else
                 {
-                    StyleDetailInto(l, line, sevColor, ref activeRole, ref activeLethal);
+                    StyleDetailInto(l, line, sevColor, ref activeRole, ref activeLethal, lightSurface: lightSurface);
                 }
                 result.Add(l);
             }
@@ -343,12 +405,18 @@ namespace MonsterPathPredictor.Core
         /// <summary>Quiet pill (safe tiles): uniform colour, footers dimmed.</summary>
         public static List<StyledLine> StyleQuiet(string plainText, OverlayRgba color)
         {
+            return StyleQuiet(plainText, color, lightSurface: false);
+        }
+
+        public static List<StyledLine> StyleQuiet(string plainText, OverlayRgba color, bool lightSurface)
+        {
+            var textMeta = lightSurface ? OverlayTokens.LightTextMeta : OverlayTokens.TextMeta;
             var lines = (plainText ?? string.Empty).Split('\n');
             var result = new List<StyledLine>(lines.Length);
             for (int i = 0; i < lines.Length; i++)
             {
                 var l = new StyledLine();
-                if (i > 0 && IsFooterLine(lines[i])) l.Add(lines[i], CardTextRole.Footer, false, OverlayTokens.TextMeta, OverlayTokens.MetaSizeDelta);
+                if (i > 0 && IsFooterLine(lines[i])) l.Add(lines[i], CardTextRole.Footer, false, textMeta, OverlayTokens.MetaSizeDelta);
                 else l.Add(lines[i], CardTextRole.SafeGroup, true, color);
                 result.Add(l);
             }
@@ -358,7 +426,13 @@ namespace MonsterPathPredictor.Core
         /// <summary>Compact tile badge: "[n]" in bright, the rest in the severity colour.</summary>
         public static List<StyledLine> StyleBadge(string plainText, LandingThreatSeverity severity)
         {
-            var sevColor = OverlayTokens.SeverityColor(severity);
+            return StyleBadge(plainText, severity, lightSurface: false);
+        }
+
+        public static List<StyledLine> StyleBadge(string plainText, LandingThreatSeverity severity, bool lightSurface)
+        {
+            var sevColor = OverlayTokens.SeverityColor(severity, lightSurface);
+            var textBright = lightSurface ? OverlayTokens.LightTextBright : OverlayTokens.TextBright;
             var result = new List<StyledLine>(1);
             foreach (var line in (plainText ?? string.Empty).Split('\n'))
             {
@@ -370,7 +444,7 @@ namespace MonsterPathPredictor.Core
                 int tag = ParseEntryTag(rest, out string after);
                 if (tag >= 0)
                 {
-                    l.Add(rest.Substring(0, rest.Length - after.Length), CardTextRole.EntryTag, true, OverlayTokens.TextBright);
+                    l.Add(rest.Substring(0, rest.Length - after.Length), CardTextRole.EntryTag, true, textBright);
                     l.Add(after, CardTextRole.Title, true, sevColor);
                 }
                 else
@@ -387,9 +461,16 @@ namespace MonsterPathPredictor.Core
         /// <summary>Dense side legend: entry heads "[n] …" coloured by that entry's severity; detail lines inherit it.</summary>
         public static List<StyledLine> StyleLegend(string plainText, Func<int, LandingThreatSeverity> tagSeverity)
         {
+            return StyleLegend(plainText, tagSeverity, lightSurface: false);
+        }
+
+        public static List<StyledLine> StyleLegend(string plainText, Func<int, LandingThreatSeverity> tagSeverity, bool lightSurface)
+        {
+            var textBody = lightSurface ? OverlayTokens.LightTextBody : OverlayTokens.TextBody;
+            var textBright = lightSurface ? OverlayTokens.LightTextBright : OverlayTokens.TextBright;
             var lines = (plainText ?? string.Empty).Split('\n');
             var result = new List<StyledLine>(lines.Length);
-            var current = OverlayTokens.TextBody;
+            var current = textBody;
             CardTextRole activeRole = CardTextRole.Plain;
             bool activeLethal = false;
             for (int i = 0; i < lines.Length; i++)
@@ -400,7 +481,7 @@ namespace MonsterPathPredictor.Core
                 int tag = IsFooterLine(line) ? -1 : ParseEntryTag(line, out rest);
                 if (tag >= 0)
                 {
-                    current = OverlayTokens.SeverityColor(tagSeverity != null ? tagSeverity(tag) : LandingThreatSeverity.Low);
+                    current = OverlayTokens.SeverityColor(tagSeverity != null ? tagSeverity(tag) : LandingThreatSeverity.Low, lightSurface);
                     string tagText = line.Substring(0, line.Length - rest.Length);
                     l.Add(tagText, CardTextRole.EntryTag, true, current);
                     string restTrim = rest.TrimStart(' ');
@@ -409,16 +490,16 @@ namespace MonsterPathPredictor.Core
                     {
                         activeRole = CardTextRole.Header;
                         activeLethal = false;
-                        l.Add(rest, CardTextRole.Header, true, OverlayTokens.TextBright);
+                        l.Add(rest, CardTextRole.Header, true, textBright);
                     }
                     else
                     {
-                        StyleDetailInto(l, rest, current, ref activeRole, ref activeLethal, forceResetRole: true);
+                        StyleDetailInto(l, rest, current, ref activeRole, ref activeLethal, forceResetRole: true, lightSurface: lightSurface);
                     }
                 }
                 else
                 {
-                    StyleDetailInto(l, line, current, ref activeRole, ref activeLethal);
+                    StyleDetailInto(l, line, current, ref activeRole, ref activeLethal, lightSurface: lightSurface);
                 }
                 result.Add(l);
             }

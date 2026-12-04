@@ -1082,7 +1082,7 @@ namespace MonsterPathPredictor.Config
             // right before "_comments". Add any future dashed-line/style keys to TrailingStyleKeys below.
             internal static readonly string[] TrailingStyleKeys =
             {
-                "landingCardStyle",
+                "landingCardStyle", "landingCardGlassTone",
                 "dashLength", "gapLength", "dashSpeed", "lineWidth", "heightOffset", "fontSize",
                 "deterministicColor", "majorBranchColor", "minorBranchColor",
                 "postCombatColor", "guideRedColor", "guideBlueColor"
@@ -1538,6 +1538,11 @@ namespace MonsterPathPredictor.Config
                 "己方擲完骰子選擇落點時，在每個可選落點旁自動顯示會被怪物追擊攻擊的機率提示",
                 "Automatically display per-tile monster attack probability hints next to each selectable landing tile after rolling dice"));
 
+            RegisterDefault(cfg, "hideDirectDamageHints", false, ConfigDoc.Of(
+                "在怪物攻击概率框与简标中隐藏所有直伤明细与直伤合计（保留铜盏仙鹤传送提示及直伤对格子安全/低/中/高危等级的影响）",
+                "在怪物攻擊機率框與簡標中隱藏所有直傷明細與直傷合計（保留銅盞仙鶴傳送提示及直傷對格子安全/低/中/高危等級的影響）",
+                "Hide all direct-damage lines and totals in landing threat cards/badges while keeping Crane teleport hints and tile severity tiers"));
+
             RegisterDefault(cfg, "showIdleAllPlayerThreats", false, ConfigDoc.Of(
                 "在玩家非移动时也显示怪物对所有玩家当前位置的攻击概率（默认 false）",
                 "在玩家非移動時也顯示怪物對所有玩家目前位置的攻擊機率（預設 false）",
@@ -1586,9 +1591,14 @@ namespace MonsterPathPredictor.Config
             // NOTE FOR MAINTAINERS: Keep ALL dashed-line & visual style keys grouped at the very end of config.json
             // right before "_comments" (matching ModConfigStoreAdapter.TrailingStyleKeys).
             RegisterDefault(cfg, "landingCardStyle", "default", ConfigDoc.Of(
-                "【实验性】怪物攻击概率样式框材质：default（默认）/ frosted（磨砂玻璃）/ liquid（液态玻璃）",
-                "【實驗性】怪物攻擊機率樣式框材質：default（預設）/ frosted（磨砂玻璃）/ liquid（液態玻璃）",
-                "Experimental landing attack-probability card style: default | frosted | liquid"));
+                "【实验性】怪物攻击概率样式框材质：default（默认）/ frosted（磨砂玻璃）/ gaussian（高斯模糊）/ liquid（液态玻璃）/ liquid_enhanced（液态玻璃增强）",
+                "【實驗性】怪物攻擊機率樣式框材質：default（預設）/ frosted（磨砂玻璃）/ gaussian（高斯模糊）/ liquid（液態玻璃）/ liquid_enhanced（液態玻璃增強）",
+                "Experimental landing attack-probability card style: default | frosted | gaussian | liquid | liquid_enhanced"));
+
+            RegisterDefault(cfg, "landingCardGlassTone", "white", ConfigDoc.Of(
+                "玻璃样式框的背景基色：white（白色基调，配深色文字）/ gray（灰色基调，配浅色文字）",
+                "玻璃樣式框的背景基色：white（白色基調，配深色文字）/ gray（灰色基調，配淺色文字）",
+                "Glass card background base tone: white (light glass) | gray (smoky dark glass)"));
 
             RegisterDefault(cfg, "dashLength", 12.0f, ConfigDoc.Of(
                 "虚线单段长度（像素，范围 4-40）",

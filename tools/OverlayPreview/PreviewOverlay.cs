@@ -46,6 +46,8 @@ namespace MonsterPathPredictor.OverlayPreview
         private readonly PreviewProfile _profile;
         private readonly float _viewW, _viewH;
         private readonly LandingCardVisualStyle _visualStyle;
+        private readonly LandingCardGlassTone _glassTone;
+        private readonly bool _hideDirectDamage;
         private readonly Bitmap _blurredBackdrop;
         private readonly List<LayoutRect> _placed = new List<LayoutRect>(32);
         private readonly List<Action<Graphics>> _lineOps = new List<Action<Graphics>>();
@@ -58,13 +60,17 @@ namespace MonsterPathPredictor.OverlayPreview
             float viewW,
             float viewH,
             LandingCardVisualStyle visualStyle = LandingCardVisualStyle.Default,
-            Bitmap blurredBackdrop = null)
+            Bitmap blurredBackdrop = null,
+            LandingCardGlassTone glassTone = LandingCardGlassTone.White,
+            bool hideDirectDamage = false)
         {
             _te = te;
             _profile = profile;
             _viewW = viewW;
             _viewH = viewH;
             _visualStyle = PredictorSettings.NormalizeLandingCardStyle(visualStyle);
+            _glassTone = PredictorSettings.NormalizeLandingCardGlassTone(glassTone);
+            _hideDirectDamage = hideDirectDamage;
             _blurredBackdrop = blurredBackdrop;
         }
 
@@ -115,15 +121,26 @@ namespace MonsterPathPredictor.OverlayPreview
                 float glassR = LandingGlassSurface.GetCornerRadius(_visualStyle, box.Quiet, cw, ch, isCompact);
                 if (_blurredBackdrop != null)
                 {
+                    var lensSpec = LandingGlassLensMesh.GetLensSpec(_visualStyle, cw, ch);
                     var clipState = g.Save();
                     using (var clipPath = RoundRect(left, top, box.W, box.H, glassR))
                     {
                         g.SetClip(clipPath, CombineMode.Intersect);
-                        g.DrawImage(_blurredBackdrop, 0f, 0f, _viewW, _viewH);
+                        if (lensSpec.HasRefraction)
+                        {
+                            using (var refracted = RenderRefractedBackdropPatch(_blurredBackdrop, (int)Math.Round(left), (int)Math.Round(top), cw, ch, glassR, lensSpec))
+                            {
+                                g.DrawImage(refracted, left, top, cw, ch);
+                            }
+                        }
+                        else
+                        {
+                            g.DrawImage(_blurredBackdrop, 0f, 0f, _viewW, _viewH);
+                        }
                     }
                     g.Restore(clipState);
                 }
-                var glass = LandingGlassSurface.RenderExactCard(cw, ch, _visualStyle, box.Severity, box.Quiet, _blurredBackdrop != null);
+                var glass = LandingGlassSurface.RenderExactCard(cw, ch, _visualStyle, box.Severity, box.Quiet, _blurredBackdrop != null, _glassTone);
                 if (glass != null)
                 {
                     using (var bmp = GlassBitmapToGdi(glass))
@@ -146,8 +163,71 @@ namespace MonsterPathPredictor.OverlayPreview
             float ty = (float)Math.Round(Math.Max(box.PadY, (box.H - box.TextH) * 0.5f));
             var state = g.Save();
             g.SetClip(new RectangleF(left, top, box.W, box.H));
-            _te.Draw(g, box.Lines, box.EffFont, box.LineSpacing, left + tx, top + ty, box.TextW, box.Compact, box.Outline);
+            bool lightSurface = OverlayTokens.IsLightGlassSurface(_visualStyle, _glassTone);
+            _te.Draw(g, box.Lines, box.EffFont, box.LineSpacing, left + tx, top + ty, box.TextW, box.Compact, lightSurface ? 0f : box.Outline);
             g.Restore(state);
+        }
+
+        private static Bitmap RenderRefractedBackdropPatch(Bitmap src, int cardLeft, int cardTop, int cw, int ch, float radius, GlassLensSpec spec)
+        {
+            var dst = new Bitmap(cw, ch, PixelFormat.Format32bppArgb);
+            int sw = src.Width;
+            int sh = src.Height;
+            var srcData = src.LockBits(new Rectangle(0, 0, sw, sh), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            var dstData = dst.LockBits(new Rectangle(0, 0, cw, ch), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                byte[] srcBytes = new byte[Math.Abs(srcData.Stride) * sh];
+                Marshal.Copy(srcData.Scan0, srcBytes, 0, srcBytes.Length);
+                int srcStride = srcData.Stride;
+                int dstStride = dstData.Stride;
+                byte[] dstRow = new byte[cw * 4];
+                float halfW = cw * 0.5f;
+                float halfH = ch * 0.5f;
+
+                byte SampleChannel(float sx, float sy, int chOff)
+                {
+                    int ix = Math.Max(0, Math.Min(sw - 1, (int)Math.Round(sx)));
+                    int iy = Math.Max(0, Math.Min(sh - 1, (int)Math.Round(sy)));
+                    return srcBytes[iy * srcStride + ix * 4 + chOff];
+                }
+
+                for (int y = 0; y < ch; y++)
+                {
+                    float py = (y + 0.5f) - halfH;
+                    for (int x = 0; x < cw; x++)
+                    {
+                        float px = (x + 0.5f) - halfW;
+                        float sdf = LandingGlassLensMesh.EvaluateRoundedBoxSdfAndNormal(px, py, halfW, halfH, radius, out float nx, out float ny);
+                        LandingGlassLensMesh.EvaluateRefractionOffset(sdf, nx, ny, spec, 0, out float gx, out float gy);
+                        float sxG = cardLeft + x - gx;
+                        float syG = cardTop + y - gy;
+                        int di = x * 4;
+                        if (spec.HasDispersion)
+                        {
+                            LandingGlassLensMesh.EvaluateRefractionOffset(sdf, nx, ny, spec, -1, out float rx, out float ry);
+                            LandingGlassLensMesh.EvaluateRefractionOffset(sdf, nx, ny, spec, 1, out float bx, out float by);
+                            dstRow[di] = SampleChannel(cardLeft + x - bx, cardTop + y - by, 0);     // B
+                            dstRow[di + 1] = SampleChannel(sxG, syG, 1);                           // G
+                            dstRow[di + 2] = SampleChannel(cardLeft + x - rx, cardTop + y - ry, 2);// R
+                        }
+                        else
+                        {
+                            dstRow[di] = SampleChannel(sxG, syG, 0);
+                            dstRow[di + 1] = SampleChannel(sxG, syG, 1);
+                            dstRow[di + 2] = SampleChannel(sxG, syG, 2);
+                        }
+                        dstRow[di + 3] = 255;
+                    }
+                    Marshal.Copy(dstRow, 0, IntPtr.Add(dstData.Scan0, y * dstStride), cw * 4);
+                }
+            }
+            finally
+            {
+                src.UnlockBits(srcData);
+                dst.UnlockBits(dstData);
+            }
+            return dst;
         }
 
         private static Bitmap GlassBitmapToGdi(GlassSurfaceBitmap glass)

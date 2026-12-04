@@ -91,44 +91,62 @@ namespace MonsterPathPredictor.OverlayPreview
 
         private static void RenderGlassComparisonSuite(TextEngine te, string outDir, StringBuilder report)
         {
-            report.AppendLine("## v1.4.3 Experimental Glass Card Style Comparison");
+            report.AppendLine("## v1.4.3 Glass Card Styles (5 presets × 2 base tones) & HideDirectDamage Comparison");
             report.AppendLine();
+            var modes = new (LandingCardVisualStyle Style, string Key, string Title, string Sub)[]
+            {
+                (LandingCardVisualStyle.Default, "default", "默认", "传统深色卡片 + 语义描边"),
+                (LandingCardVisualStyle.FrostedGlass, "frosted", "磨砂玻璃", "强高斯模糊 + 微细磨砂颗粒 + 1.4px 亮边"),
+                (LandingCardVisualStyle.GaussianBlur, "gaussian", "高斯模糊", "纯柔和强高斯模糊，无颗粒无亮边"),
+                (LandingCardVisualStyle.LiquidGlass, "liquid", "液态玻璃", "轻模糊 + 边缘折射透镜 + 斜向高光 + 3.5px 亮边"),
+                (LandingCardVisualStyle.LiquidGlassEnhanced, "prism", "液态玻璃增强", "清晰原图 + 强边缘折射 + RGB色散 + 三层彩虹棱镜边")
+            };
+
             foreach (var sc in Scenarios.BuildAll())
             {
-                using (var defBmp = RenderSceneGlass(te, sc, LandingCardVisualStyle.Default, simulateLiveBackdrop: false))
-                using (var frostedLive = RenderSceneGlass(te, sc, LandingCardVisualStyle.FrostedGlass, simulateLiveBackdrop: true))
-                using (var liquidLive = RenderSceneGlass(te, sc, LandingCardVisualStyle.LiquidGlass, simulateLiveBackdrop: true))
-                using (var frostedFallback = RenderSceneGlass(te, sc, LandingCardVisualStyle.FrostedGlass, simulateLiveBackdrop: false))
-                using (var liquidFallback = RenderSceneGlass(te, sc, LandingCardVisualStyle.LiquidGlass, simulateLiveBackdrop: false))
+                foreach (var tone in new[] { LandingCardGlassTone.White, LandingCardGlassTone.Gray })
                 {
-                    defBmp.Save(Path.Combine(outDir, sc.Id + ".default.png"), ImageFormat.Png);
-                    frostedLive.Save(Path.Combine(outDir, sc.Id + ".frosted-live.png"), ImageFormat.Png);
-                    liquidLive.Save(Path.Combine(outDir, sc.Id + ".liquid-live.png"), ImageFormat.Png);
-                    frostedFallback.Save(Path.Combine(outDir, sc.Id + ".frosted-fallback.png"), ImageFormat.Png);
-                    liquidFallback.Save(Path.Combine(outDir, sc.Id + ".liquid-fallback.png"), ImageFormat.Png);
-
-                    using (var cmpLive = ThreeWayCompare(
-                        te, sc,
-                        ("默认", "传统高对比深色卡片 + 边框", defBmp),
-                        ("磨砂玻璃（实时模糊底图）", "iOS 哑光磨砂颗粒 + 顶部高光描边 + 棋盘背景模糊", frostedLive),
-                        ("液态玻璃（实时模糊底图）", "更通透大圆角 + 上半弧面光泽 + 边缘折射亮边", liquidLive)))
+                    string toneKey = PredictorSettings.FormatLandingCardGlassTone(tone);
+                    string toneLbl = PredictorSettings.FormatLandingCardGlassToneLabel(tone);
+                    var items = new List<(string Title, string Sub, Bitmap Bmp)>(modes.Length);
+                    try
                     {
-                        cmpLive.Save(Path.Combine(outDir, sc.Id + ".glass-3way-live.png"), ImageFormat.Png);
+                        foreach (var m in modes)
+                        {
+                            var bmp = RenderSceneGlass(te, sc, m.Style, simulateLiveBackdrop: m.Style != LandingCardVisualStyle.Default, tone: tone, hideDirectDamage: false);
+                            bmp.Save(Path.Combine(outDir, sc.Id + "." + m.Key + "." + toneKey + ".png"), ImageFormat.Png);
+                            items.Add((m.Title + (m.Style == LandingCardVisualStyle.Default ? "" : "（" + toneLbl + "基调）"), m.Sub, bmp));
+                        }
+                        using (var cmp = MultiWayCompare(te, sc, items))
+                        {
+                            cmp.Save(Path.Combine(outDir, sc.Id + ".glass-5way-" + toneKey + ".png"), ImageFormat.Png);
+                        }
                     }
-                    using (var cmpFallback = ThreeWayCompare(
-                        te, sc,
-                        ("默认", "传统高对比深色卡片 + 边框", defBmp),
-                        ("磨砂玻璃（纯程序化回退）", "设备不支持实时截图时的自动回退质感", frostedFallback),
-                        ("液态玻璃（纯程序化回退）", "设备不支持实时截图时的自动回退质感", liquidFallback)))
+                    finally
                     {
-                        cmpFallback.Save(Path.Combine(outDir, sc.Id + ".glass-3way-fallback.png"), ImageFormat.Png);
+                        foreach (var it in items) it.Bmp.Dispose();
                     }
-                    report.AppendLine("- " + sc.Id + ": generated default, frosted-live, liquid-live, frosted-fallback, liquid-fallback, 3way-live, 3way-fallback.");
                 }
+
+                // Also compare normal vs HideDirectDamageHints side-by-side on each scenario.
+                using (var normalDd = RenderSceneGlass(te, sc, LandingCardVisualStyle.FrostedGlass, simulateLiveBackdrop: true, tone: LandingCardGlassTone.White, hideDirectDamage: false))
+                using (var hiddenDd = RenderSceneGlass(te, sc, LandingCardVisualStyle.FrostedGlass, simulateLiveBackdrop: true, tone: LandingCardGlassTone.White, hideDirectDamage: true))
+                using (var cmpDd = SimpleSideBySide(te, normalDd, hiddenDd, sc.Title + " · 显示直伤（默认）", "展示全部直伤明细与直伤合计", sc.Title + " · 隐藏直伤开启", "隐藏全部直伤与合计，保留仙鹤传送与危险度"))
+                {
+                    cmpDd.Save(Path.Combine(outDir, sc.Id + ".hide-dd-compare.png"), ImageFormat.Png);
+                }
+
+                report.AppendLine("- " + sc.Id + ": generated 5-way white, 5-way gray, and hide-dd comparison.");
             }
         }
 
-        private static Bitmap RenderSceneGlass(TextEngine te, Scenario sc, LandingCardVisualStyle style, bool simulateLiveBackdrop)
+        private static Bitmap RenderSceneGlass(
+            TextEngine te,
+            Scenario sc,
+            LandingCardVisualStyle style,
+            bool simulateLiveBackdrop,
+            LandingCardGlassTone tone = LandingCardGlassTone.White,
+            bool hideDirectDamage = false)
         {
             var bmp = new Bitmap(sc.ViewW, sc.ViewH, PixelFormat.Format32bppArgb);
             Bitmap blurred = null;
@@ -148,7 +166,7 @@ namespace MonsterPathPredictor.OverlayPreview
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                     g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-                    var ov = new PreviewOverlay(te, PreviewProfile.Current, sc.ViewW, sc.ViewH, style, blurred);
+                    var ov = new PreviewOverlay(te, PreviewProfile.Current, sc.ViewW, sc.ViewH, style, blurred, tone, hideDirectDamage);
                     ov.RenderCurrent(sc);
                     ov.Flush(g);
                 }
@@ -168,8 +186,14 @@ namespace MonsterPathPredictor.OverlayPreview
         private static Bitmap BuildBlurPyramid(Bitmap src, LandingCardVisualStyle style)
         {
             int w = src.Width, h = src.Height;
-            int capW = Math.Max(160, Math.Min(480, w / 4));
-            int capH = Math.Max(90, Math.Min(270, h / 4));
+            if (style == LandingCardVisualStyle.LiquidGlassEnhanced)
+            {
+                // HTML `prism` uses crisp unblurred board capture for clear prismatic edge refraction + dispersion.
+                return new Bitmap(src);
+            }
+
+            int capW = Math.Max(160, Math.Min(style == LandingCardVisualStyle.LiquidGlass ? 640 : 480, w / (style == LandingCardVisualStyle.LiquidGlass ? 3 : 4)));
+            int capH = Math.Max(90, Math.Min(style == LandingCardVisualStyle.LiquidGlass ? 360 : 270, h / (style == LandingCardVisualStyle.LiquidGlass ? 3 : 4)));
             int p1W = Math.Max(80, capW / 2);
             int p1H = Math.Max(45, capH / 2);
             int p2W = Math.Max(40, p1W / 2);
@@ -191,7 +215,7 @@ namespace MonsterPathPredictor.OverlayPreview
             using (var cap = ResizeBilinear(src, capW, capH))
             using (var p1 = ResizeBilinear(cap, p1W, p1H))
             {
-                if (style == LandingCardVisualStyle.FrostedGlass)
+                if (style == LandingCardVisualStyle.FrostedGlass || style == LandingCardVisualStyle.GaussianBlur)
                 {
                     using (var p2 = ResizeBilinear(p1, p2W, p2H))
                     using (var up = ResizeBilinear(p2, p1W, p1H))
@@ -206,23 +230,20 @@ namespace MonsterPathPredictor.OverlayPreview
             }
         }
 
-        private static Bitmap ThreeWayCompare(
+        private static Bitmap MultiWayCompare(
             TextEngine te,
             Scenario sc,
-            (string Title, string Sub, Bitmap Bmp) a,
-            (string Title, string Sub, Bitmap Bmp) b,
-            (string Title, string Sub, Bitmap Bmp) c)
+            IReadOnlyList<(string Title, string Sub, Bitmap Bmp)> items)
         {
             const int Gap = 16;
-            int cellW = Math.Max(a.Bmp.Width, 640);
-            int cellH = a.Bmp.Height;
-            var bmp = new Bitmap(cellW + Gap * 2, (cellH + CaptionH) * 3 + Gap * 4, PixelFormat.Format32bppArgb);
+            int cellW = Math.Max(items[0].Bmp.Width, 640);
+            int cellH = items[0].Bmp.Height;
+            var bmp = new Bitmap(cellW + Gap * 2, (cellH + CaptionH) * items.Count + Gap * (items.Count + 1), PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.Clear(Color.FromArgb(255, 18, 20, 26));
-                var items = new[] { a, b, c };
-                for (int i = 0; i < items.Length; i++)
+                for (int i = 0; i < items.Count; i++)
                 {
                     int y = Gap + i * (cellH + CaptionH + Gap);
                     DrawCaption(te, g, Gap, y, sc.Title + " · " + items[i].Title, items[i].Sub);

@@ -133,7 +133,7 @@ namespace MonsterPathPredictor.Core
 
                 if (!anyActionBeforeLastHighestHp && allRivalsKnownHp)
                 {
-                    var eqPts = new SortedSet<int>();
+                    var eqPts = new HashSet<int>();
                     long upperLim = cap > 0L ? Math.Min(cap, (long)int.MaxValue) : (long)int.MaxValue;
                     void AddEq(long v)
                     {
@@ -183,7 +183,11 @@ namespace MonsterPathPredictor.Core
                     }
                     AddEq(cap > 0L ? cap : Math.Min((long)int.MaxValue, maxRival + 2L));
                     if (eqPts.Count > 0 && (cap <= 0L || eqPts.Count < cap))
-                        return new List<int>(eqPts);
+                    {
+                        var sortedEqPts = new List<int>(eqPts);
+                        sortedEqPts.Sort();
+                        return sortedEqPts;
+                    }
                 }
             }
 
@@ -320,7 +324,7 @@ namespace MonsterPathPredictor.Core
 
             const int MaxSubsetSums = 512;
             const int MaxCriticalHpSamples = 320;
-            var pts = new SortedSet<int>();
+            var pts = new HashSet<int>();
             bool AddPoint(long v)
             {
                 if (v < 1L || v > int.MaxValue) return true;
@@ -491,7 +495,9 @@ namespace MonsterPathPredictor.Core
                     return new List<int>(0);
                 }
             }
-            return new List<int>(pts);
+            var sortedPts = new List<int>(pts);
+            sortedPts.Sort();
+            return sortedPts;
         }
 
         /// <summary>
@@ -5786,7 +5792,7 @@ namespace MonsterPathPredictor.Core
             var entryMinAllExact = new Dictionary<(long, int, int, string, int), bool>();
             var entryAllExact = new Dictionary<(long, int, int, string, int), bool>();
             var entryAllBaselineExact = new Dictionary<(long, int, int, string, int), bool>();
-            var entryDistStats = new Dictionary<(long, int, int, string, int), SortedDictionary<int, (double PathMass, double HitMass, bool AnyPos, bool AllExact, int Count)>>();
+            var entryDistStats = new Dictionary<(long, int, int, string, int), Dictionary<int, (double PathMass, double HitMass, bool AnyPos, bool AllExact, int Count)>>();
             var ddAccum = new Dictionary<(int, int, long, int, string), (LandingDirectDamageEntry T, int ResolvedSkillId, int MinD, int MaxD, double SumMinP, double SumMaxP, bool AllExact, bool AnyUnresU, int MinDist, bool AllCert, bool AnyUnc, bool Pass, bool Attn, bool Uncond, bool Tp, int Cnt)>();
 
             for (int i = 0; i < n; i++)
@@ -5863,7 +5869,7 @@ namespace MonsterPathPredictor.Core
                     entryAllBaselineExact[ek] = (entryAllBaselineExact.TryGetValue(ek, out bool curBaseEx) ? curBaseEx : true) && (e.IsExactCertain || e.BaselineIsExactCertain);
                     if (!entryDistStats.TryGetValue(ek, out var dMap))
                     {
-                        dMap = new SortedDictionary<int, (double, double, bool, bool, int)>();
+                        dMap = new Dictionary<int, (double, double, bool, bool, int)>();
                         entryDistStats[ek] = dMap;
                     }
                     // A06: Accumulate exact per-distance path mass and hit mass across portal exits.
@@ -5943,19 +5949,26 @@ namespace MonsterPathPredictor.Core
                 var bds = new List<LandingThreatDistanceBreakdown>(dMap.Count);
                 int firstDist = e.DistanceSteps;
                 double totalPathProb = 0.0;
-                foreach (var dkv in dMap)
+                if (dMap.Count > 0)
                 {
-                    int d = dkv.Key;
-                    var st = dkv.Value;
-                    if (bds.Count == 0) firstDist = d;
-                    double dPathProb = Math.Max(0.0, Math.Min(1.0, st.PathMass * invN));
-                    double dAttackProb = Math.Max(0.0, Math.Min(1.0, st.HitMass * invN));
-                    double dRollProb = dPathProb > 0.0 ? Math.Max(0.0, Math.Min(1.0, dAttackProb / dPathProb)) : 0.0;
-                    double dLog = dAttackProb > 0.0 ? Math.Log(dAttackProb) : double.NegativeInfinity;
-                    bool dExact = st.Count == n && st.AllExact;
-                    if (dExact) { dPathProb = 1.0; dRollProb = 1.0; dAttackProb = 1.0; dLog = 0.0; }
-                    totalPathProb += dPathProb;
-                    bds.Add(new LandingThreatDistanceBreakdown(d, dPathProb, dRollProb, dAttackProb, dLog, dAttackProb > 0.0 || st.AnyPos, dExact));
+                    var sortedDists = new List<int>(dMap.Count);
+                    foreach (var dkv in dMap)
+                        sortedDists.Add(dkv.Key);
+                    sortedDists.Sort();
+                    for (int sdi = 0; sdi < sortedDists.Count; sdi++)
+                    {
+                        int d = sortedDists[sdi];
+                        var st = dMap[d];
+                        if (bds.Count == 0) firstDist = d;
+                        double dPathProb = Math.Max(0.0, Math.Min(1.0, st.PathMass * invN));
+                        double dAttackProb = Math.Max(0.0, Math.Min(1.0, st.HitMass * invN));
+                        double dRollProb = dPathProb > 0.0 ? Math.Max(0.0, Math.Min(1.0, dAttackProb / dPathProb)) : 0.0;
+                        double dLog = dAttackProb > 0.0 ? Math.Log(dAttackProb) : double.NegativeInfinity;
+                        bool dExact = st.Count == n && st.AllExact;
+                        if (dExact) { dPathProb = 1.0; dRollProb = 1.0; dAttackProb = 1.0; dLog = 0.0; }
+                        totalPathProb += dPathProb;
+                        bds.Add(new LandingThreatDistanceBreakdown(d, dPathProb, dRollProb, dAttackProb, dLog, dAttackProb > 0.0 || st.AnyPos, dExact));
+                    }
                 }
                 // A06: Derive parent PathProbability and RollReachProbability consistently from the merged distance rows.
                 double parentPathProb = bds.Count > 0

@@ -2177,33 +2177,14 @@ namespace MonsterPathPredictor.Core
                                     bool isBornUnk = unkSkillOnlyTeammates[uki].IsBornUnknown;
                                     if (!branch.Players[tpi].CanBeAlive) continue;
 
-                                    var tilesByHitCount = new SortedDictionary<int, HashSet<int>>();
-                                    void ObserveCandidateTile(int tid)
-                                    {
-                                        int cnt = stepTileCounts.TryGetValue(tid, out int vc) ? vc : 0;
-                                        if (!tilesByHitCount.TryGetValue(cnt, out var bucketSet))
-                                        {
-                                            bucketSet = new HashSet<int>();
-                                            tilesByHitCount[cnt] = bucketSet;
-                                        }
-                                        bucketSet.Add(tid);
-                                    }
+                                    var buckets = BuildSortedPinataHitCountBuckets(
+                                        stepTileCounts,
+                                        branch.Players[tpi].FeasibleUnknownTiles,
+                                        isBornUnk,
+                                        ctx.KnownBornTiles,
+                                        ctx.Board);
 
-                                    var existingFeasible = branch.Players[tpi].FeasibleUnknownTiles;
-                                    if (existingFeasible != null && existingFeasible.Count > 0)
-                                    {
-                                        foreach (int tid in existingFeasible) ObserveCandidateTile(tid);
-                                    }
-                                    else if (isBornUnk && ctx.KnownBornTiles != null && ctx.KnownBornTiles.Count > 0)
-                                    {
-                                        for (int bi = 0; bi < ctx.KnownBornTiles.Count; bi++) ObserveCandidateTile(ctx.KnownBornTiles[bi]);
-                                    }
-                                    else if (ctx.Board != null)
-                                    {
-                                        foreach (var bNode in ctx.Board.ActiveNodes()) ObserveCandidateTile(bNode.Id);
-                                    }
-
-                                    if (tilesByHitCount.Count == 0)
+                                    if (buckets.Count == 0)
                                     {
                                         var hitRouteTilesAll = new HashSet<int>();
                                         foreach (var kv in stepTileCounts)
@@ -2216,24 +2197,19 @@ namespace MonsterPathPredictor.Core
                                             (maxTileVisits, hitRouteTilesAll)
                                         }));
                                     }
-                                    else if (tilesByHitCount.Count == 1)
+                                    else if (buckets.Count == 1)
                                     {
-                                        foreach (var kv in tilesByHitCount)
+                                        var onlyBucket = buckets[0];
+                                        branch.Players[tpi].FeasibleUnknownTiles = onlyBucket.Tiles;
+                                        if (onlyBucket.Hits > 0)
                                         {
-                                            branch.Players[tpi].FeasibleUnknownTiles = kv.Value;
-                                            if (kv.Key > 0)
-                                            {
-                                                ResolvePartner306ReduceBounds(ctx, branch, tpi, out int rMin, out int rMax, hitConditionAllowedTiles: kv.Value);
-                                                for (int hk = 0; hk < kv.Key; hk++)
-                                                    ApplySingleHitToPlayer(ctx.PlayerMeta[tpi], ref branch.Players[tpi], MonsterDiceModel.PinataPassDamage, 0, ctx.MapId, out _, out _, rMin, rMax, assumeSurvivesRound: tpi > 0);
-                                            }
+                                            ResolvePartner306ReduceBounds(ctx, branch, tpi, out int rMin, out int rMax, hitConditionAllowedTiles: onlyBucket.Tiles);
+                                            for (int hk = 0; hk < onlyBucket.Hits; hk++)
+                                                ApplySingleHitToPlayer(ctx.PlayerMeta[tpi], ref branch.Players[tpi], MonsterDiceModel.PinataPassDamage, 0, ctx.MapId, out _, out _, rMin, rMax, assumeSurvivesRound: tpi > 0);
                                         }
                                     }
                                     else
                                     {
-                                        var buckets = new List<(int Hits, HashSet<int> Tiles)>(tilesByHitCount.Count);
-                                        foreach (var kv in tilesByHitCount)
-                                            buckets.Add((kv.Key, kv.Value));
                                         optionalPartitions.Add((tpi, buckets));
                                     }
                                 }
@@ -2286,6 +2262,46 @@ namespace MonsterPathPredictor.Core
                     RecordStochasticWorldProb(acc, worldActorHitProb);
                 }
             }
+        }
+
+        internal static List<(int Hits, HashSet<int> Tiles)> BuildSortedPinataHitCountBuckets(
+            Dictionary<int, int> stepTileCounts,
+            HashSet<int> existingFeasible,
+            bool isBornUnk,
+            IReadOnlyList<int> knownBornTiles,
+            BoardGraph board)
+        {
+            var tilesByHitCount = new Dictionary<int, HashSet<int>>();
+            void ObserveCandidateTile(int tid)
+            {
+                int cnt = stepTileCounts != null && stepTileCounts.TryGetValue(tid, out int vc) ? vc : 0;
+                if (!tilesByHitCount.TryGetValue(cnt, out var bucketSet))
+                {
+                    bucketSet = new HashSet<int>();
+                    tilesByHitCount[cnt] = bucketSet;
+                }
+                bucketSet.Add(tid);
+            }
+
+            if (existingFeasible != null && existingFeasible.Count > 0)
+            {
+                foreach (int tid in existingFeasible) ObserveCandidateTile(tid);
+            }
+            else if (isBornUnk && knownBornTiles != null && knownBornTiles.Count > 0)
+            {
+                for (int bi = 0; bi < knownBornTiles.Count; bi++) ObserveCandidateTile(knownBornTiles[bi]);
+            }
+            else if (board != null)
+            {
+                foreach (var bNode in board.ActiveNodes()) ObserveCandidateTile(bNode.Id);
+            }
+
+            var buckets = new List<(int Hits, HashSet<int> Tiles)>(tilesByHitCount.Count);
+            foreach (var kv in tilesByHitCount)
+                buckets.Add((kv.Key, kv.Value));
+            if (buckets.Count > 1)
+                buckets.Sort((a, b) => a.Hits.CompareTo(b.Hits));
+            return buckets;
         }
 
         private static void EmitConservativePinataOverflowHits(

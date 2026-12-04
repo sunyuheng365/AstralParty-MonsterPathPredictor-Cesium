@@ -187,7 +187,7 @@ namespace MonsterPathPredictor.Core
             {
                 var p = players[i];
                 if (p == null || p.PlayerId != localPlayerId) continue;
-                if (!p.IsAlive || p.IsConfirmedAbsent || p.IsPresenceQuarantined) return -1;
+                if (!p.IsAlive || p.IsConfirmedAbsent || p.IsPresenceQuarantined || (p.HasHp && p.Hp <= 0)) return -1;
                 return i;
             }
             return -1;
@@ -654,10 +654,28 @@ namespace MonsterPathPredictor.Core
         {
             if (entry == null) return string.Empty;
             string name = !string.IsNullOrEmpty(entry.MonsterName) ? entry.MonsterName : "未知怪物";
-            string probText = FormatProbabilityPercent2(
-                entry.AttackProbability,
-                entry.HasPositiveSupport,
-                entry.IsExactCertain || entry.BaselineIsExactCertain);
+            string probText;
+            if (!entry.IsExactCertain &&
+                (entry.MinAttackProbabilityAcrossReachableStates < entry.AttackProbability - 1e-12 ||
+                 entry.BaselineIsExactCertain))
+            {
+                string minStr = FormatProbabilityPercent2(
+                    entry.MinAttackProbabilityAcrossReachableStates,
+                    entry.MinAcrossReachableHasPositiveSupport,
+                    entry.MinAcrossReachableIsExactCertain);
+                string maxStr = FormatProbabilityPercent2(
+                    entry.AttackProbability,
+                    entry.HasPositiveSupport,
+                    entry.BaselineIsExactCertain);
+                probText = string.Equals(minStr, maxStr, StringComparison.Ordinal) ? maxStr : (minStr + "~" + maxStr);
+            }
+            else
+            {
+                probText = FormatProbabilityPercent2(
+                    entry.AttackProbability,
+                    entry.HasPositiveSupport,
+                    entry.IsExactCertain);
+            }
             AppendDistanceSpec(entry.DistanceSteps, entry.DistanceBreakdowns, out string distText, out _);
             return name + " 追 " + distText + " 格：" + probText;
         }
@@ -713,7 +731,19 @@ namespace MonsterPathPredictor.Core
             }
             else if (dd.IsUncertain || (!dd.IsCertain && dd.HitProbability < 1.0 - 1e-12))
             {
-                probSuffix = " (可能)";
+                if (dd.HitProbabilityMax - dd.HitProbabilityMin > 1e-12 &&
+                    (dd.HitProbabilityMin > 1e-12 || dd.HitProbabilityMax < 1.0 - 1e-12))
+                {
+                    string minP = FormatProbabilityPercent2(dd.HitProbabilityMin, dd.HitProbabilityMin > 0.0, false);
+                    string maxP = FormatProbabilityPercent2(dd.HitProbabilityMax, dd.HitProbabilityMax > 0.0, dd.HitProbabilityMax >= 1.0 - 1e-12);
+                    probSuffix = string.Equals(minP, maxP, StringComparison.Ordinal)
+                        ? " (" + maxP + ")"
+                        : " (" + minP + "~" + maxP + ")";
+                }
+                else
+                {
+                    probSuffix = " (可能)";
+                }
             }
             return "!" + name + " 直伤 " + dmgStr + probSuffix;
         }
@@ -956,11 +986,35 @@ namespace MonsterPathPredictor.Core
 
         private static string FormatCombinedSummaryLine(LandingTileThreatSummary summary)
         {
-            string hitPct = FormatProbabilityPercent2(
-                summary.AnyAttackProbability,
-                hasPositiveSupport: summary.HasAnyPositiveSupport,
-                isExactCertain: summary.IsAnyAttackExactCertain || summary.BaselineAnyAttackIsExactCertain);
-            string expectedStr = summary.ExpectedAttackCount.ToString("0.00", CultureInfo.InvariantCulture);
+            string hitPct;
+            if (!summary.IsAnyAttackExactCertain &&
+                (summary.MinAnyAttackProbability < summary.AnyAttackProbability - 1e-12 ||
+                 summary.BaselineAnyAttackIsExactCertain))
+            {
+                string minPct = FormatProbabilityPercent2(
+                    summary.MinAnyAttackProbability,
+                    hasPositiveSupport: summary.MinAnyAttackHasPositiveSupport,
+                    isExactCertain: false);
+                string maxPct = FormatProbabilityPercent2(
+                    summary.AnyAttackProbability,
+                    hasPositiveSupport: summary.HasAnyPositiveSupport,
+                    isExactCertain: summary.BaselineAnyAttackIsExactCertain);
+                hitPct = string.Equals(minPct, maxPct, StringComparison.Ordinal) ? maxPct : (minPct + "~" + maxPct);
+            }
+            else
+            {
+                hitPct = FormatProbabilityPercent2(
+                    summary.AnyAttackProbability,
+                    hasPositiveSupport: summary.HasAnyPositiveSupport,
+                    isExactCertain: summary.IsAnyAttackExactCertain);
+            }
+            double expMin = summary.ExpectedAttackCountMin;
+            double expMax = summary.ExpectedAttackCount;
+            string expMinStr = expMin.ToString("0.00", CultureInfo.InvariantCulture);
+            string expMaxStr = expMax.ToString("0.00", CultureInfo.InvariantCulture);
+            string expectedStr = (expMax - expMin > 1e-9 && !string.Equals(expMinStr, expMaxStr, StringComparison.Ordinal))
+                ? (expMinStr + "~" + expMaxStr)
+                : expMaxStr;
             return "受击率：" + hitPct + "，次数期望：" + expectedStr;
         }
 
@@ -1011,7 +1065,9 @@ namespace MonsterPathPredictor.Core
                 ReachableUnplacedCombatantLabel = s.ReachableUnplacedCombatantLabel,
                 HasOtherUnresolvedThreats = s.HasOtherUnresolvedThreats,
                 IsPortalLanding = s.IsPortalLanding,
-                CraneTeleportProbability = s.CraneTeleportProbability
+                CraneTeleportProbability = s.CraneTeleportProbability,
+                ExpectedAttackCountMinOverride = s.ExpectedAttackCountMinOverride,
+                ExpectedAttackCountMaxOverride = s.ExpectedAttackCountMaxOverride
             };
         }
 
@@ -1154,7 +1210,7 @@ namespace MonsterPathPredictor.Core
                       .Append(':').Append(p.SkillDamageVulnStacks)
                       .Append(':').Append(p.SkillDamageExtraFlatReduction)
                       .Append(p.HasPartner306ReduceBuff ? '1' : '0')
-                      .Append(p.IsAlive ? '1' : '0')
+                      .Append((p.IsAlive && (!p.HasHp || p.Hp > 0)) ? '1' : '0')
                       .Append(p.IsConfirmedAbsent ? '1' : '0')
                       .Append(p.IsTargetable ? '1' : '0')
                       .Append(p.IsSkillTargetable ? '1' : '0')

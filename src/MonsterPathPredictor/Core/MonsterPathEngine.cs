@@ -202,7 +202,7 @@ namespace MonsterPathPredictor.Core
                     sb.Append(p.PlayerId).Append(':')
                       .Append(p.Slot).Append(':')
                       .Append(p.LandId).Append(':')
-                      .Append(p.IsAlive ? '1' : '0')
+                      .Append((p.IsAlive && (!p.HasHp || p.Hp > 0)) ? '1' : '0')
                       .Append(p.IsConfirmedAbsent ? '1' : '0')
                       .Append(p.IsTargetable ? '1' : '0')
                       .Append(p.CanBeAttacked ? '1' : '0')
@@ -1944,7 +1944,7 @@ namespace MonsterPathPredictor.Core
             for (int i = 0; i < players.Count; i++)
             {
                 var p = players[i];
-                if (p == null || !p.IsAlive || p.IsConfirmedAbsent || p.IsPresenceQuarantined) continue;
+                if (p == null || !p.IsAlive || p.IsConfirmedAbsent || p.IsPresenceQuarantined || (p.HasHp && p.Hp <= 0)) continue;
                 if (!board.Contains(p.LandId)) continue;
                 result.Add(p);
             }
@@ -1958,7 +1958,7 @@ namespace MonsterPathPredictor.Core
             for (int i = 0; i < players.Count; i++)
             {
                 var p = players[i];
-                if (p == null || !p.IsAlive || !p.IsTargetable || p.IsConfirmedAbsent || p.IsPresenceQuarantined) continue;
+                if (p == null || !p.IsAlive || !p.IsTargetable || p.IsConfirmedAbsent || p.IsPresenceQuarantined || (p.HasHp && p.Hp <= 0)) continue;
                 if (!board.Contains(p.LandId)) continue;
                 result.Add(p);
             }

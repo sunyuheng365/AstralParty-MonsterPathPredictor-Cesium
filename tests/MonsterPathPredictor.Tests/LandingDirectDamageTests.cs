@@ -624,7 +624,9 @@ namespace MonsterPathPredictor.Tests
         {
             var line = BuildLineBoard(10);
 
-            // H5: 2-HP actor with 3061301 + nearby Partner 306 exposed to earlier movement-combat monster + Loudmouth -> 1..2, not certain KO!
+            // H5 (v1.4.0 / A03): Under the surviving-teammate assumption, earlier movement combat does NOT KO living
+            // Partner 306, so Partner 306's -1 reduction holds (Loudmouth deals 1..1, non-lethal on 2-HP actor);
+            // direct-damage KO of a 2-HP Partner 306 (control below) still drops the -1 reduction (1..2).
             var actor2Hp = MakePlayer(1, 0, landId: 6, hp: 2, maxHp: 10);
             actor2Hp.HeroId = 305;
             actor2Hp.HasPartner306ReduceBuff = true;
@@ -634,9 +636,30 @@ namespace MonsterPathPredictor.Tests
             var loud = MakeMonster(911, MonsterDiceModel.HeroIdLoudmouth_1031, landId: 5, weight: 20);
             var resH5 = LandingThreatPredictor.EvaluateCandidate(line, new[] { attacker, loud }, new[] { actor2Hp, partner306 }, 1, candidateLandId: 6);
             Assert.Equal(1, resH5.TotalDirectDamageMin);
-            Assert.Equal(2, resH5.TotalDirectDamageMax);
-            Assert.True(resH5.DirectDamageLethalRisk);
+            Assert.Equal(1, resH5.TotalDirectDamageMax);
+            Assert.False(resH5.DirectDamageLethalRisk);
             Assert.False(resH5.DirectDamageLethalCertain);
+
+            // v1.4.0 surviving-teammate rule: initially living Partner 306 survives direct damage (Bear 1073 at 3)
+            // at >= 1 HP and keeps its -1 aura -> Loudmouth still deals 1..1 (non-lethal); only an initially dead
+            // Partner 306 (IsAlive = false) drops the aura -> Loudmouth deals 2 (lethal)!
+            var partner2Hp = MakePlayer(2, 1, landId: 3, hp: 2, maxHp: 10);
+            partner2Hp.HeroId = MonsterDiceModel.HeroIdPartner306;
+            var bearAt3 = MakeMonster(9101, MonsterDiceModel.HeroIdCollectorBear_1073, landId: 3, weight: 10);
+            bearAt3.IsNormalAggressive = false; bearAt3.InitiatesMovementCombat = false; bearAt3.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resH5DirectAlive = LandingThreatPredictor.EvaluateCandidate(line, new[] { bearAt3, loud }, new[] { actor2Hp, partner2Hp }, 1, candidateLandId: 6,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(1, resH5DirectAlive.TotalDirectDamageMin);
+            Assert.Equal(1, resH5DirectAlive.TotalDirectDamageMax);
+            Assert.False(resH5DirectAlive.DirectDamageLethalRisk);
+
+            var partnerDead = MakePlayer(2, 1, landId: 3, hp: 0, maxHp: 10);
+            partnerDead.IsAlive = false;
+            partnerDead.HeroId = MonsterDiceModel.HeroIdPartner306;
+            var resH5InitiallyDead = LandingThreatPredictor.EvaluateCandidate(line, new[] { bearAt3, loud }, new[] { actor2Hp, partnerDead }, 1, candidateLandId: 6,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(2, resH5InitiallyDead.TotalDirectDamageMax);
+            Assert.True(resH5InitiallyDead.DirectDamageLethalCertain);
 
             // M2: Unknown MaxHp (0) + Whetstone 5008201 on 2-HP actor vs Loudmouth -> 1..2 (Whetstone may be active), not certain KO!
             var pUnkMax = MakePlayer(1, 0, landId: 2, hp: 2, maxHp: 0);
@@ -680,11 +703,17 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(1, resActorFirst.TotalDirectDamageMin);
             Assert.Equal(1, resActorFirst.TotalDirectDamageMax);
 
+            // v1.4.0 surviving-teammate rule: initially living 2-HP Partner 306 survives Piñata pass-through on step 1
+            // at >= 1 HP and keeps its -1 aura for step 3 (actor still takes 1); an initially dead Partner 306 does NOT!
             actor.LandId = 3;
             partner.LandId = 1;
             var resPartnerFirst = LandingThreatPredictor.EvaluateCandidate(line, new[] { pinata }, new[] { actor, partner }, 1, candidateLandId: 3);
-            Assert.Equal(2, resPartnerFirst.TotalDirectDamageMin);
-            Assert.Equal(2, resPartnerFirst.TotalDirectDamageMax);
+            Assert.Equal(1, resPartnerFirst.TotalDirectDamageMin);
+            Assert.Equal(1, resPartnerFirst.TotalDirectDamageMax);
+            partner.IsAlive = false;
+            var resPartnerDead = LandingThreatPredictor.EvaluateCandidate(line, new[] { pinata }, new[] { actor, partner }, 1, candidateLandId: 3);
+            Assert.Equal(2, resPartnerDead.TotalDirectDamageMin);
+            Assert.Equal(2, resPartnerDead.TotalDirectDamageMax);
 
             // M4 part 2: Revisit loop 0->1->2->0->1 hits teammate on tile 1 TWICE (killing 4-HP teammate so later 1004 hits 3-HP actor!).
             var loop = new BoardGraph(new[]
@@ -899,7 +928,8 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(4, resH4.TotalDirectDamageMin);
             Assert.Equal(7, resH4.TotalDirectDamageMax);
 
-            // H5: 2-HP actor with 3061301 on 6, unknown-HP Partner 306 on 3, Loudmouths on 0 and 6 -> max 2, lethal risk!
+            // H5 (v1.4.0): Initially living unknown-HP Partner 306 on 3 survives Loudmouth@0 at >= 1 HP and keeps its
+            // -1 aura for Loudmouth@6 -> 1 dmg (non-lethal); initially dead Partner 306 does not revive -> 2 dmg (lethal)!
             var actorH5 = MakePlayer(1, 0, landId: 6, hp: 2, maxHp: 10);
             actorH5.HasPartner306ReduceBuff = true;
             var p306Unk = MakePlayer(2, 1, landId: 3, hp: 0, maxHp: 0);
@@ -908,8 +938,13 @@ namespace MonsterPathPredictor.Tests
             var lmA = MakeMonster(1008, MonsterDiceModel.HeroIdLoudmouth_1031, landId: 0, weight: 10);
             var lmB = MakeMonster(1009, MonsterDiceModel.HeroIdLoudmouth_1031, landId: 6, weight: 20);
             var resH5 = LandingThreatPredictor.EvaluateCandidate(line, new[] { lmA, lmB }, new[] { actorH5, p306Unk }, 1, candidateLandId: 6);
-            Assert.Equal(2, resH5.TotalDirectDamageMax);
-            Assert.True(resH5.DirectDamageLethalRisk);
+            Assert.Equal(1, resH5.TotalDirectDamageMin);
+            Assert.Equal(1, resH5.TotalDirectDamageMax);
+            Assert.False(resH5.DirectDamageLethalRisk);
+            p306Unk.IsAlive = false;
+            var resH5Dead = LandingThreatPredictor.EvaluateCandidate(line, new[] { lmA, lmB }, new[] { actorH5, p306Unk }, 1, candidateLandId: 6);
+            Assert.Equal(2, resH5Dead.TotalDirectDamageMax);
+            Assert.True(resH5Dead.DirectDamageLethalCertain);
 
             // H6 (v1.4.0): Off-board unplaced 1002 (-1) omitted; placed 1002 at 0 still widens teammate HP so 1010 threatens stealth actor!
             var stActor = MakePlayer(1, 0, landId: 6, hp: 5, maxHp: 10);
@@ -1138,7 +1173,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(2, resM5.TotalDirectDamageMax);
             Assert.True(resM5.DirectDamageLethalCertain);
 
-            // M7: 10-HP actor on 1, Born {1,10}, Crane on 0 + two MonsterId=0 Loudmouths on 0 and 11 -> two uncertain 0..2 Loudmouths!
+            // M7: 10-HP actor on 1, Born {1,10}, Crane on 0 + two MonsterId=0 Loudmouths on 0 and 11 -> two uncertain 2-dmg (0%~100%) Loudmouths!
             var m7Actor = MakePlayer(1, 0, 1, hp: 10, maxHp: 10);
             m7Actor.BornLandId = -1;
             var m7Crane = MakeMonster(2018, 1045, 0, 10, cdKnown: true, cdRem: 0);
@@ -1158,8 +1193,9 @@ namespace MonsterPathPredictor.Tests
                 if (d.HeroId == 1031)
                 {
                     loudCnt++;
-                    Assert.Equal(0, d.MinDamage);
+                    Assert.Equal(2, d.MinDamage);
                     Assert.Equal(2, d.MaxDamage);
+                    Assert.Equal(0.0, d.HitProbabilityMin, 6);
                     Assert.True(d.IsUncertain);
                     Assert.False(d.IsCertain);
                 }
@@ -3899,6 +3935,2651 @@ namespace MonsterPathPredictor.Tests
             var resIdle = LandingThreatPredictor.EvaluateCandidate(line25, Array.Empty<MonsterState>(), new[] { p1Blood2 }, 1, candidateLandId: 5,
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = bloodLt, SuppressLandingTileEffects = true });
             Assert.True(resIdle.IsSafe);
+        }
+
+        [Fact]
+        public void V14_R1_A02_UnknownHpBloodLossLethalityAndPostDeathGuardSuppression()
+        {
+            var line12 = BuildLineBoard(12);
+            var bloodLt = new Dictionary<int, int> { [4] = LandingEvaluationContext.LandTypeBloodLoss };
+            var ctx = new LandingEvaluationContext { Difficulty = 4, TileLandTypes = bloodLt };
+
+            // Exact A02 counterexample: living actor with HasHp=false, MaxHp=2 on BloodLoss tile 4 (no heal) -> guaranteed lethal!
+            var p1UnkMax2 = MakePlayer(1, slot: 0, landId: 4, hp: 0, maxHp: 2);
+            p1UnkMax2.HasHp = false;
+
+            var emptyRes = LandingThreatPredictor.EvaluateCandidate(line12, Array.Empty<MonsterState>(), new[] { p1UnkMax2 }, 1, candidateLandId: 4, context: ctx);
+            Assert.True(emptyRes.DirectDamageLethalRisk);
+            Assert.True(emptyRes.DirectDamageLethalCertain);
+            Assert.Contains("!天降横祸 直伤 2伤", emptyRes.FormattedCardText);
+            Assert.Contains("致死!", emptyRes.FormattedCardText);
+
+            // Adding a guard at tile 1 (arriving from 0) MUST NOT show a post-death movement attack!
+            var guard = new MonsterState
+            {
+                MonsterId = 201, HeroId = 1002, Name = "Guard", CurrentLandId = 1, FromLandId = 0,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionWeight = 10, SpawnSequence = 1
+            };
+            var withGuard = LandingThreatPredictor.EvaluateCandidate(line12, new[] { guard }, new[] { p1UnkMax2 }, 1, candidateLandId: 4, context: ctx);
+            Assert.True(withGuard.DirectDamageLethalRisk);
+            Assert.True(withGuard.DirectDamageLethalCertain);
+            Assert.Empty(withGuard.Entries);
+            Assert.Equal(0.0, withGuard.AnyAttackProbability, precision: 6);
+            Assert.DoesNotContain("Guard 追", withGuard.FormattedCardText);
+
+            // Control: living actor with HasHp=false, MaxHp=10 on BloodLoss -> possible death (pre-HP could be 1..2), NOT certain!
+            var p1UnkMax10 = MakePlayer(1, slot: 0, landId: 4, hp: 0, maxHp: 10);
+            p1UnkMax10.HasHp = false;
+            var emptyMax10 = LandingThreatPredictor.EvaluateCandidate(line12, Array.Empty<MonsterState>(), new[] { p1UnkMax10 }, 1, candidateLandId: 4, context: ctx);
+            Assert.True(emptyMax10.DirectDamageLethalRisk);
+            Assert.False(emptyMax10.DirectDamageLethalCertain);
+            Assert.Contains("可能致死!", emptyMax10.FormattedCardText);
+        }
+
+        [Fact]
+        public void V14_R1_A03_SurvivingTeammateRetainedAtMovementToSkillHandoff()
+        {
+            // Exact A03 counterexample: 0..15 line at difficulty 4, P1 at 4 (2/10), P2 at 2 (1/10),
+            // Guard 1002 at 1 from 0, then ready immobile Collector Bear 1073 at 2.
+            var line16 = BuildLineBoard(16);
+            var ctx4 = new LandingEvaluationContext { Difficulty = 4 };
+            var p1 = MakePlayer(1, slot: 0, landId: 4, hp: 2, maxHp: 10);
+            var p2 = MakePlayer(2, slot: 1, landId: 2, hp: 1, maxHp: 10);
+            var guard = new MonsterState
+            {
+                MonsterId = 301, HeroId = 1002, Name = "守卫", CurrentLandId = 1, FromLandId = 0,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionWeight = 10, SpawnSequence = 1
+            };
+            var bear = MakeMonster(302, MonsterDiceModel.HeroIdCollectorBear_1073, 2, weight: 20, cdRem: 0, cdKnown: true);
+            bear.Name = bear.DisplayName = "收集熊";
+            bear.IsNormalAggressive = false;
+            bear.InitiatesMovementCombat = false;
+            bear.DiceMode = MonsterDiceMode.ImmovableZero;
+
+            var bearOnly = LandingThreatPredictor.EvaluateCandidate(line16, new[] { bear }, new[] { p1, p2 }, 1, candidateLandId: 4, context: ctx4);
+            Assert.True(bearOnly.IsSafe);
+
+            var guardThenBear = LandingThreatPredictor.EvaluateCandidate(line16, new[] { guard, bear }, new[] { p1, p2 }, 1, candidateLandId: 4, context: ctx4);
+            Assert.False(guardThenBear.HasAnyDirectDamage);
+            Assert.False(guardThenBear.DirectDamageLethalRisk);
+            Assert.DoesNotContain("收集熊", guardThenBear.FormattedCardText);
+        }
+
+        [Fact]
+        public void V14_R1_A04_A05_A06_UnknownBornExpectedAttacks_MultiCranePortal_AndPortalBreakdowns()
+        {
+            // A04: 0..30 line, ready immobile Crane + 10/10 actor at 15, unknown Born in {2, 28},
+            // Chaser A at 1 from 0, Chaser B at 29 from 30. Every destination has expected attacks = 1.00 (NOT 2.00!).
+            var line31 = BuildLineBoard(31);
+            var p1UnkBorn = MakePlayer(1, slot: 0, landId: 15, hp: 10, maxHp: 10);
+            p1UnkBorn.BornLandId = -1;
+            var crane15 = MakeMonster(401, MonsterDiceModel.HeroIdCrane_1045, 15, weight: 10, cdRem: 0, cdKnown: true);
+            crane15.Name = crane15.DisplayName = "铜盏仙鹤";
+            crane15.IsNormalAggressive = false; crane15.InitiatesMovementCombat = false; crane15.DiceMode = MonsterDiceMode.ImmovableZero;
+            var chaserA = new MonsterState
+            {
+                MonsterId = 402, HeroId = 1002, Name = "追击A", CurrentLandId = 1, FromLandId = 0,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionWeight = 20, SpawnSequence = 2
+            };
+            var chaserB = new MonsterState
+            {
+                MonsterId = 403, HeroId = 1002, Name = "追击B", CurrentLandId = 29, FromLandId = 30,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionWeight = 30, SpawnSequence = 3
+            };
+            var ctxBornSet = new LandingEvaluationContext
+            {
+                Difficulty = 4,
+                TileStops = new Dictionary<int, TileStopFlags>
+                {
+                    [2] = TileStopFlags.BornTile,
+                    [28] = TileStopFlags.BornTile
+                }
+            };
+            var resA04 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { crane15, chaserA, chaserB }, new[] { p1UnkBorn }, 1, candidateLandId: 15, context: ctxBornSet);
+            Assert.Equal(2, resA04.Entries.Count);
+            Assert.Equal(1.0, resA04.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.0, resA04.ExpectedAttackCount, precision: 6);
+            Assert.Contains("次数期望：1.00", resA04.FormattedCardText);
+            Assert.DoesNotContain("次数期望：2.00", resA04.FormattedCardText);
+
+            // A04 range case: if chaserB is further away (d=4 -> 70%), expectations differ (1.00 vs 0.70) -> range 0.70~1.00!
+            chaserB.CurrentLandId = 24; chaserB.FromLandId = 23;
+            var resA04Range = LandingThreatPredictor.EvaluateCandidate(line31, new[] { crane15, chaserA, chaserB }, new[] { p1UnkBorn }, 1, candidateLandId: 15, context: ctxBornSet);
+            Assert.Equal(0.70, resA04Range.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.00, resA04Range.ExpectedAttackCount, precision: 6);
+            Assert.Contains("次数期望：0.70~1.00", resA04Range.FormattedCardText);
+
+            // A05: Portal 15 with two equally likely exits {2, 28}, different ready Crane at each exit (CraneA at 2, CraneB at 28) ->
+            // MUST NOT attribute the 100% joint teleport solely to CraneA!
+            var p1Portal = MakePlayer(1, slot: 0, landId: 15, hp: 10, maxHp: 10);
+            p1Portal.BornLandId = 10;
+            var portal2 = new Dictionary<int, int>
+            {
+                [15] = LandingEvaluationContext.LandTypePortal,
+                [2] = LandingEvaluationContext.LandTypePortal,
+                [28] = LandingEvaluationContext.LandTypePortal
+            };
+            var craneA = MakeMonster(404, MonsterDiceModel.HeroIdCrane_1045, 2, weight: 10, cdRem: 0, cdKnown: true);
+            craneA.Name = craneA.DisplayName = "CraneA";
+            craneA.IsNormalAggressive = false; craneA.InitiatesMovementCombat = false; craneA.DiceMode = MonsterDiceMode.ImmovableZero;
+            var craneB = MakeMonster(405, MonsterDiceModel.HeroIdCrane_1045, 28, weight: 20, cdRem: 0, cdKnown: true);
+            craneB.Name = craneB.DisplayName = "CraneB";
+            craneB.IsNormalAggressive = false; craneB.InitiatesMovementCombat = false; craneB.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resA05 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { craneA, craneB }, new[] { p1Portal }, 1, candidateLandId: 15,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal2 });
+            Assert.True(resA05.WillBeTeleportedByCrane);
+            Assert.Contains("!多只铜盏仙鹤 传送 2伤", resA05.FormattedCardText);
+            Assert.DoesNotContain("!CraneA 传送", resA05.FormattedCardText);
+
+            // A06: Guard at 8 from 7, portal 2 with 3 uniform exits {10, 18, 24} ->
+            // distance-2 breakdown has Path=1/3, Roll=0.90, Attack=0.30; distance-10 breakdown has Path=1/3, Roll=0.10, Attack=0.10/3!
+            var portal3 = new Dictionary<int, int>
+            {
+                [2] = LandingEvaluationContext.LandTypePortal,
+                [10] = LandingEvaluationContext.LandTypePortal,
+                [18] = LandingEvaluationContext.LandTypePortal,
+                [24] = LandingEvaluationContext.LandTypePortal
+            };
+            var guard8 = new MonsterState
+            {
+                MonsterId = 406, HeroId = 1002, Name = "守卫", CurrentLandId = 8, FromLandId = 7,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionWeight = 10, SpawnSequence = 1
+            };
+            var resA06 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { guard8 }, new[] { p1Portal }, 1, candidateLandId: 2,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal3 });
+            Assert.Single(resA06.Entries);
+            Assert.Equal(2, resA06.Entries[0].DistanceBreakdowns.Count);
+            var bd2 = resA06.Entries[0].DistanceBreakdowns[0];
+            var bd10 = resA06.Entries[0].DistanceBreakdowns[1];
+            Assert.Equal(2, bd2.DistanceSteps);
+            Assert.Equal(1.0 / 3.0, bd2.PathProbability, precision: 6);
+            Assert.Equal(0.90, bd2.RollReachProbability, precision: 6);
+            Assert.Equal(0.30, bd2.AttackProbability, precision: 6);
+            Assert.Equal(10, bd10.DistanceSteps);
+            Assert.Equal(1.0 / 3.0, bd10.PathProbability, precision: 6);
+            Assert.Equal(0.10, bd10.RollReachProbability, precision: 6);
+            Assert.Equal(0.10 / 3.0, bd10.AttackProbability, precision: 6);
+            // Astra re-review #6 (A06): Parent PathProbability & RollReachProbability agree with merged breakdowns!
+            Assert.Equal(2.0 / 3.0, resA06.Entries[0].PathProbability, precision: 6);
+            Assert.Equal(0.90, resA06.Entries[0].RollReachProbability, precision: 6);
+
+            // Astra re-review #5 (A05): Noncontributing Crane at exit 28 (Loudmouth kills 2-HP actor first) MUST NOT trigger "多只铜盏仙鹤"!
+            var p1TwoHp = MakePlayer(1, slot: 0, landId: 15, hp: 2, maxHp: 10);
+            p1TwoHp.BornLandId = 10;
+            var lm28 = MakeMonster(407, MonsterDiceModel.HeroIdLoudmouth_1031, 28, weight: 30, cdRem: 0, cdKnown: true);
+            lm28.ActionOrderRank = 1;
+            lm28.IsNormalAggressive = false; lm28.InitiatesMovementCombat = false; lm28.DiceMode = MonsterDiceMode.ImmovableZero;
+            craneA.ActionOrderRank = 2;
+            craneB.ActionOrderRank = 3;
+            var resA05NonContrib = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm28, craneA, craneB }, new[] { p1TwoHp }, 1, candidateLandId: 15,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal2 });
+            Assert.Contains("!CraneA 传送", resA05NonContrib.FormattedCardText);
+            Assert.DoesNotContain("多只铜盏仙鹤", resA05NonContrib.FormattedCardText);
+
+            // Astra re-review #3 (A02): Whetstone P1 with unknown HP capped at 6 on BloodLoss tile 1 + 2-HP P2 on tile 1;
+            // Bear -> Halberd -> Pirate at tile 2 (diff 4) -> exact starting-HP totals are {2, 2, 3, 6, 4, 5}, max MUST be 6 (not 7)!
+            var line6 = BuildLineBoard(6);
+            var p1Whet = MakePlayer(1, slot: 0, landId: 1, hp: 0, maxHp: 6);
+            p1Whet.HasHp = false;
+            p1Whet.HasWhetstoneBuff = true;
+            var p2Same = MakePlayer(2, slot: 1, landId: 1, hp: 2, maxHp: 10);
+            var bear2 = MakeMonster(408, MonsterDiceModel.HeroIdCollectorBear_1073, 2, weight: 30, cdRem: 0, cdKnown: true);
+            bear2.ActionOrderRank = 1;
+            bear2.IsNormalAggressive = false; bear2.InitiatesMovementCombat = false; bear2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var halb2 = MakeMonster(409, MonsterDiceModel.HeroIdHalberd_1010, 2, weight: 20, cdRem: 0, cdKnown: true);
+            halb2.ActionOrderRank = 2;
+            halb2.IsNormalAggressive = false; halb2.InitiatesMovementCombat = false; halb2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var pir2 = MakeMonster(410, MonsterDiceModel.HeroIdPirateBoss_1004, 2, weight: 10, cdRem: 0, cdKnown: true);
+            pir2.ActionOrderRank = 3;
+            pir2.IsNormalAggressive = false; pir2.InitiatesMovementCombat = false; pir2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resWhet = LandingThreatPredictor.EvaluateCandidate(line6, new[] { bear2, halb2, pir2 }, new[] { p1Whet, p2Same }, 1, candidateLandId: 1,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = new Dictionary<int, int> { [1] = LandingEvaluationContext.LandTypeBloodLoss } });
+            Assert.Equal(2, resWhet.TotalDirectDamageMin);
+            Assert.Equal(6, resWhet.TotalDirectDamageMax);
+            Assert.True(resWhet.DirectDamageLethalRisk);
+            Assert.False(resWhet.DirectDamageLethalCertain);
+
+            // Astra re-review #4 (A04): Portal 15 exits {2,28}, unknown Born {3,27}, 10-HP actor;
+            // Crane@2 -> Guard@1(from 0) -> Crane@28 -> Guard@23(from 22):
+            // Born=3 -> 0.45, Born=27 -> 0.70 -> MUST report 0.45~0.70 and 70.00% (NEVER 0.35~0.80 / 80.00%)!
+            var p1PortBorn = MakePlayer(1, slot: 0, landId: 15, hp: 10, maxHp: 10);
+            p1PortBorn.BornLandId = -1;
+            var crP2 = MakeMonster(411, MonsterDiceModel.HeroIdCrane_1045, 2, weight: 40, cdRem: 0, cdKnown: true);
+            crP2.ActionOrderRank = 1;
+            crP2.IsNormalAggressive = false; crP2.InitiatesMovementCombat = false; crP2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var gdP1 = new MonsterState
+            {
+                MonsterId = 412, HeroId = 1002, Name = "Guard1", CurrentLandId = 1, FromLandId = 0,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 30, SpawnSequence = 2
+            };
+            var crP28 = MakeMonster(413, MonsterDiceModel.HeroIdCrane_1045, 28, weight: 20, cdRem: 0, cdKnown: true);
+            crP28.ActionOrderRank = 3;
+            crP28.IsNormalAggressive = false; crP28.InitiatesMovementCombat = false; crP28.DiceMode = MonsterDiceMode.ImmovableZero;
+            var gdP23 = new MonsterState
+            {
+                MonsterId = 414, HeroId = 1002, Name = "Guard23", CurrentLandId = 23, FromLandId = 22,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 4, ActionWeight = 10, SpawnSequence = 4
+            };
+            var ctxPortBorn = new LandingEvaluationContext
+            {
+                Difficulty = 4,
+                TileLandTypes = portal2,
+                TileStops = new Dictionary<int, TileStopFlags> { [3] = TileStopFlags.BornTile, [27] = TileStopFlags.BornTile }
+            };
+            var resPortBorn = LandingThreatPredictor.EvaluateCandidate(line31, new[] { crP2, gdP1, crP28, gdP23 }, new[] { p1PortBorn }, 1, candidateLandId: 15, context: ctxPortBorn);
+            Assert.True(resPortBorn.IsPortalLanding);
+            Assert.Equal(0.70, resPortBorn.AnyAttackProbability, precision: 6);
+            Assert.Equal(0.45, resPortBorn.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(0.70, resPortBorn.ExpectedAttackCount, precision: 6);
+            Assert.Contains("次数期望：0.45~0.70", resPortBorn.FormattedCardText);
+            Assert.Contains("传送门", resPortBorn.FormattedCardText);
+        }
+
+        [Fact]
+        public void V14_R1_ReReview2_BloodLossUncertainMove_UnknownDiffCrane_AndPortalDirectBounds()
+        {
+            var line31 = BuildLineBoard(31);
+
+            // #2 (High): BloodLoss tile 4 with unknown HP capped at 3 + guards at 3 (from 2) and 5 (from 6):
+            // HP 1,2 die on BloodLoss (0 attacks); HP 3 survives (2 attacks) -> NOT exact certain, expected 0.00~2.00!
+            var p1Bl3 = MakePlayer(1, slot: 0, landId: 4, hp: 0, maxHp: 3);
+            p1Bl3.HasHp = false;
+            var g3 = new MonsterState
+            {
+                MonsterId = 501, HeroId = 1002, Name = "Guard3", CurrentLandId = 3, FromLandId = 2,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 20, SpawnSequence = 1
+            };
+            var g5 = new MonsterState
+            {
+                MonsterId = 502, HeroId = 1002, Name = "Guard5", CurrentLandId = 5, FromLandId = 6,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var resBlMove = LandingThreatPredictor.EvaluateCandidate(line31, new[] { g3, g5 }, new[] { p1Bl3 }, 1, candidateLandId: 4,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = new Dictionary<int, int> { [4] = LandingEvaluationContext.LandTypeBloodLoss } });
+            Assert.False(resBlMove.IsAnyAttackExactCertain);
+            Assert.Equal(0.0, resBlMove.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.0, resBlMove.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.0, resBlMove.ExpectedAttackCount, precision: 6);
+            Assert.Contains("0.00%~100.00%", resBlMove.FormattedCardText);
+            Assert.Contains("次数期望：0.00~2.00", resBlMove.FormattedCardText);
+
+            // #3 (High): Unknown difficulty (-1) MUST keep Crane cast uncertain (NOT guaranteed lethal teleport)!
+            var p1Low2 = MakePlayer(1, slot: 0, landId: 4, hp: 2, maxHp: 10);
+            p1Low2.BornLandId = 10;
+            var craneReady = MakeMonster(503, MonsterDiceModel.HeroIdCrane_1045, 5, weight: 10, cdRem: 0, cdKnown: true);
+            craneReady.IsNormalAggressive = false; craneReady.InitiatesMovementCombat = false; craneReady.DiceMode = MonsterDiceMode.ImmovableZero;
+            Assert.Equal(SkillCastCertainty.Uncertain, LandingThreatSkillSimulator.ResolveCraneCastCertainty(craneReady, difficulty: -1));
+            var resUnkDiff = LandingThreatPredictor.EvaluateCandidate(line31, new[] { craneReady }, new[] { p1Low2 }, 1, candidateLandId: 4,
+                context: new LandingEvaluationContext { Difficulty = -1 });
+            Assert.False(resUnkDiff.WillBeTeleportedByCrane);
+            Assert.True(resUnkDiff.CraneTeleportUncertain);
+            Assert.False(resUnkDiff.CraneTeleportLethalCertain);
+            Assert.True(resUnkDiff.CraneTeleportLethalRisk);
+
+            // #4 (Medium): Portal 15 exits {2,28}, Crane@2 -> Bear@28, Born {3,27} -> Bear hit bounds [0.5, 1.0] stays uncertain & qualified!
+            var portal2 = new Dictionary<int, int>
+            {
+                [15] = LandingEvaluationContext.LandTypePortal,
+                [2] = LandingEvaluationContext.LandTypePortal,
+                [28] = LandingEvaluationContext.LandTypePortal
+            };
+            var p1UnkBorn10 = MakePlayer(1, slot: 0, landId: 15, hp: 10, maxHp: 10);
+            p1UnkBorn10.BornLandId = -1;
+            var cr2 = MakeMonster(504, MonsterDiceModel.HeroIdCrane_1045, 2, weight: 20, cdRem: 0, cdKnown: true);
+            cr2.ActionOrderRank = 1; cr2.IsNormalAggressive = false; cr2.InitiatesMovementCombat = false; cr2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var bear28 = MakeMonster(505, MonsterDiceModel.HeroIdCollectorBear_1073, 28, weight: 10, cdRem: 0, cdKnown: true);
+            bear28.ActionOrderRank = 2; bear28.IsNormalAggressive = false; bear28.InitiatesMovementCombat = false; bear28.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resBearUnkBorn = LandingThreatPredictor.EvaluateCandidate(line31, new[] { cr2, bear28 }, new[] { p1UnkBorn10 }, 1, candidateLandId: 15,
+                context: new LandingEvaluationContext
+                {
+                    Difficulty = 4,
+                    TileLandTypes = portal2,
+                    TileStops = new Dictionary<int, TileStopFlags> { [3] = TileStopFlags.BornTile, [27] = TileStopFlags.BornTile }
+                });
+            var bearDd = Assert.Single(resBearUnkBorn.DirectDamageEntries, d => d.HeroId == MonsterDiceModel.HeroIdCollectorBear_1073);
+            Assert.True(bearDd.IsUncertain);
+            Assert.Equal(0.5, bearDd.HitProbabilityMin, precision: 6);
+            Assert.Equal(1.0, bearDd.HitProbabilityMax, precision: 6);
+            Assert.Contains("50.00%~100.00%", resBearUnkBorn.FormattedCardText);
+
+            // #5 (Medium): Single-exit portal 15 -> 2 preserves MinAnyAttackProbability (0.70, not overwritten with 0.90)!
+            var portal1 = new Dictionary<int, int>
+            {
+                [15] = LandingEvaluationContext.LandTypePortal,
+                [2] = LandingEvaluationContext.LandTypePortal
+            };
+            var gd1 = new MonsterState
+            {
+                MonsterId = 506, HeroId = 1002, Name = "Guard1", CurrentLandId = 1, FromLandId = 0,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 20, SpawnSequence = 2
+            };
+            var gd23 = new MonsterState
+            {
+                MonsterId = 507, HeroId = 1002, Name = "Guard23", CurrentLandId = 23, FromLandId = 22,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 10, SpawnSequence = 3
+            };
+            var ctxBorn327 = new LandingEvaluationContext
+            {
+                Difficulty = 4,
+                TileLandTypes = portal1,
+                TileStops = new Dictionary<int, TileStopFlags> { [3] = TileStopFlags.BornTile, [27] = TileStopFlags.BornTile }
+            };
+            var resDirect2 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { cr2, gd1, gd23 }, new[] { p1UnkBorn10 }, 1, candidateLandId: 2,
+                context: new LandingEvaluationContext { Difficulty = 4, TileStops = ctxBorn327.TileStops });
+            var resPort15 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { cr2, gd1, gd23 }, new[] { p1UnkBorn10 }, 1, candidateLandId: 15, context: ctxBorn327);
+            Assert.Equal(resDirect2.MinAnyAttackProbability, resPort15.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.70, resPort15.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.90, resPort15.AnyAttackProbability, precision: 6);
+
+            // #6 (Medium): Portal averaging preserves uncertain direct-damage bounds [0, 0.5] (Halberd@2, 8-HP tm@2, unknown-HP <=10 actor)!
+            var p1Unk10 = MakePlayer(1, slot: 0, landId: 15, hp: 0, maxHp: 10);
+            p1Unk10.HasHp = false;
+            var p2Eight = MakePlayer(2, slot: 1, landId: 2, hp: 8, maxHp: 10);
+            var halb2 = MakeMonster(508, MonsterDiceModel.HeroIdHalberd_1010, 2, weight: 10, cdRem: 0, cdKnown: true);
+            halb2.IsNormalAggressive = false; halb2.InitiatesMovementCombat = false; halb2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resHalbPort = LandingThreatPredictor.EvaluateCandidate(line31, new[] { halb2 }, new[] { p1Unk10, p2Eight }, 1, candidateLandId: 15,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal2 });
+            var halbDd = Assert.Single(resHalbPort.DirectDamageEntries, d => d.HeroId == MonsterDiceModel.HeroIdHalberd_1010);
+            Assert.Equal(0.0, halbDd.HitProbabilityMin, precision: 6);
+            Assert.Equal(0.5, halbDd.HitProbabilityMax, precision: 6);
+            Assert.True(halbDd.IsUncertain);
+
+            // #7 (Medium): One ready Loudmouth at each exit (2 & 28) on 10-HP actor -> guaranteed 2 damage -> Medium severity (NOT Low)!
+            var p1Hp10 = MakePlayer(1, slot: 0, landId: 15, hp: 10, maxHp: 10);
+            var lm2 = MakeMonster(509, MonsterDiceModel.HeroIdLoudmouth_1031, 2, weight: 20, cdRem: 0, cdKnown: true);
+            lm2.ActionOrderRank = 1; lm2.IsNormalAggressive = false; lm2.InitiatesMovementCombat = false; lm2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var lm28 = MakeMonster(510, MonsterDiceModel.HeroIdLoudmouth_1031, 28, weight: 10, cdRem: 0, cdKnown: true);
+            lm28.ActionOrderRank = 2; lm28.IsNormalAggressive = false; lm28.InitiatesMovementCombat = false; lm28.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resLmPort = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm2, lm28 }, new[] { p1Hp10 }, 1, candidateLandId: 15,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal2 });
+            Assert.Equal(2, resLmPort.TotalDirectDamageMin);
+            Assert.Equal(2, resLmPort.TotalDirectDamageMax);
+            Assert.True(resLmPort.HasCertainDirectDamage);
+            Assert.Equal(LandingThreatSeverity.Medium, resLmPort.Severity);
+            Assert.Equal(2, resLmPort.DirectDamageEntries.Count);
+            Assert.All(resLmPort.DirectDamageEntries, d => Assert.Equal(0.5, d.HitProbability, precision: 6));
+        }
+
+        [Fact]
+        public void V14_R1_ReReview3_SwallowUnknownDiff_PortalBounds_CraneExpectedAndBloodLossBadge()
+        {
+            var lineNodes = new LandNodeSnapshot[31];
+            for (int i = 0; i < 31; i++)
+            {
+                var nbrs = new List<int>(2);
+                if (i > 0) nbrs.Add(i - 1);
+                if (i < 30) nbrs.Add(i + 1);
+                lineNodes[i] = new LandNodeSnapshot(i, nbrs.ToArray());
+            }
+            var line31 = new BoardGraph(lineNodes);
+
+            // 1) High (#3): Ready Swallow@0 + Guard@1 facing tile 12 at difficulty = -1 MUST NOT return Safe!
+            var p1At12 = MakePlayer(1, slot: 0, landId: 12, hp: 10, maxHp: 10);
+            var swallow0 = MakeMonster(601, MonsterDiceModel.HeroIdSwallow_1043, 0, weight: 20, cdRem: 0, cdKnown: true);
+            swallow0.ActionOrderRank = 1; swallow0.IsNormalAggressive = false; swallow0.InitiatesMovementCombat = false; swallow0.DiceMode = MonsterDiceMode.ImmovableZero;
+            var guard1 = new MonsterState
+            {
+                MonsterId = 602, HeroId = 1002, Name = "Guard1", CurrentLandId = 1, FromLandId = 0,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var swDiff0 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { swallow0, guard1 }, new[] { p1At12 }, 1, candidateLandId: 12,
+                context: new LandingEvaluationContext { Difficulty = 0 });
+            var swDiff1 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { swallow0, guard1 }, new[] { p1At12 }, 1, candidateLandId: 12,
+                context: new LandingEvaluationContext { Difficulty = 1 });
+            var swDiffUnk = LandingThreatPredictor.EvaluateCandidate(line31, new[] { swallow0, guard1 }, new[] { p1At12 }, 1, candidateLandId: 12,
+                context: new LandingEvaluationContext { Difficulty = -1 });
+            Assert.True(swDiff0.IsSafe);
+            Assert.Equal(0.20, swDiff1.AnyAttackProbability, precision: 6);
+            Assert.False(swDiffUnk.IsSafe);
+            Assert.True(swDiffUnk.HasAnyPositiveSupport);
+            Assert.Equal(0.0, swDiffUnk.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.20, swDiffUnk.AnyAttackProbability, precision: 6);
+            var swEntry = Assert.Single(swDiffUnk.Entries);
+            Assert.Equal(0.0, swEntry.MinAttackProbabilityAcrossReachableStates, precision: 6);
+            Assert.Equal(0.20, swEntry.AttackProbability, precision: 6);
+            Assert.Contains("0.00%~20.00%", swDiffUnk.FormattedCardText);
+            Assert.Equal("[1] 0.00%~20.00%", LandingBadgeFormatter.FormatCompactTileBadge(1, swDiffUnk));
+
+            // 2) High (#2/#5): Multi-exit portal 15 -> {2, 28}, Loudmouth@2 -> Guard@1, unknown HP capped at 3 -> [0.0, 0.50]!
+            var portal2 = new Dictionary<int, int>
+            {
+                [15] = LandingEvaluationContext.LandTypePortal,
+                [2] = LandingEvaluationContext.LandTypePortal,
+                [28] = LandingEvaluationContext.LandTypePortal
+            };
+            var lm2 = MakeMonster(603, MonsterDiceModel.HeroIdLoudmouth_1031, 2, weight: 20, cdRem: 0, cdKnown: true);
+            lm2.ActionOrderRank = 1; lm2.IsNormalAggressive = false; lm2.InitiatesMovementCombat = false; lm2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var guard1Port = new MonsterState
+            {
+                MonsterId = 604, HeroId = 1002, Name = "GuardPort", CurrentLandId = 1, FromLandId = 0,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var p1Hp2 = MakePlayer(1, slot: 0, landId: 15, hp: 2, maxHp: 3);
+            var p1Hp3 = MakePlayer(1, slot: 0, landId: 15, hp: 3, maxHp: 3);
+            var p1Unk3 = MakePlayer(1, slot: 0, landId: 15, hp: 0, maxHp: 3); p1Unk3.HasHp = false;
+            var portCtx = new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal2 };
+            var resPortHp2 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm2, guard1Port }, new[] { p1Hp2 }, 1, candidateLandId: 15, context: portCtx);
+            var resPortHp3 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm2, guard1Port }, new[] { p1Hp3 }, 1, candidateLandId: 15, context: portCtx);
+            var resPortUnk3 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm2, guard1Port }, new[] { p1Unk3 }, 1, candidateLandId: 15, context: portCtx);
+            Assert.Equal(0.0, resPortHp2.AnyAttackProbability, precision: 6);
+            Assert.Equal(0.50, resPortHp3.AnyAttackProbability, precision: 6);
+            Assert.Equal(0.0, resPortUnk3.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.50, resPortUnk3.AnyAttackProbability, precision: 6);
+            var portGuard = Assert.Single(resPortUnk3.Entries);
+            Assert.Equal(0.0, portGuard.MinAttackProbabilityAcrossReachableStates, precision: 6);
+            Assert.Equal(0.50, portGuard.AttackProbability, precision: 6);
+            Assert.Contains("0.00%~50.00%", resPortUnk3.FormattedCardText);
+            Assert.Contains("0.00%~50.00%", LandingBadgeFormatter.FormatCompactTileBadge(1, resPortUnk3));
+
+            // 3) Medium (#2): Ready Crane@2, cand 3, Born 10, inward Guards@0,13 -> every known difficulty AND difficulty -1 give 0.90 expected attacks!
+            var p1Born10 = MakePlayer(1, slot: 0, landId: 3, hp: 10, maxHp: 10); p1Born10.BornLandId = 10;
+            var cr2 = MakeMonster(605, MonsterDiceModel.HeroIdCrane_1045, 2, weight: 30, cdRem: 0, cdKnown: true);
+            cr2.ActionOrderRank = 1; cr2.IsNormalAggressive = false; cr2.InitiatesMovementCombat = false; cr2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var gLeft = new MonsterState
+            {
+                MonsterId = 606, HeroId = 1002, Name = "GuardL", CurrentLandId = 0, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 20, SpawnSequence = 2
+            };
+            var gRight = new MonsterState
+            {
+                MonsterId = 607, HeroId = 1002, Name = "GuardR", CurrentLandId = 13, FromLandId = 14,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 10, SpawnSequence = 3
+            };
+            var crKnown0 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { cr2, gLeft, gRight }, new[] { p1Born10 }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = 0 });
+            var crKnown2 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { cr2, gLeft, gRight }, new[] { p1Born10 }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = 2 });
+            var crUnk = LandingThreatPredictor.EvaluateCandidate(line31, new[] { cr2, gLeft, gRight }, new[] { p1Born10 }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = -1 });
+            Assert.Equal(0.90, crKnown0.ExpectedAttackCount, precision: 6);
+            Assert.Equal(0.90, crKnown2.ExpectedAttackCount, precision: 6);
+            Assert.Equal(0.90, crUnk.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(0.90, crUnk.ExpectedAttackCount, precision: 6);
+            Assert.Equal(0.82, crUnk.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.82, crUnk.AnyAttackProbability, precision: 6);
+            Assert.Contains("受击率：82.00%，次数期望：0.90", crUnk.FormattedCardText);
+            Assert.DoesNotContain("0.20~0.90", crUnk.FormattedCardText);
+
+            // 4) Medium (#2): BloodLoss two-guard badge MUST show 0.00%~100.00%, NOT >99.99%!
+            var p1BloodUnk = MakePlayer(1, slot: 0, landId: 2, hp: 0, maxHp: 3); p1BloodUnk.HasHp = false;
+            var lmBl = MakeMonster(608, MonsterDiceModel.HeroIdLoudmouth_1031, 2, weight: 30, cdRem: 0, cdKnown: true);
+            lmBl.ActionOrderRank = 1; lmBl.IsNormalAggressive = false; lmBl.InitiatesMovementCombat = false; lmBl.DiceMode = MonsterDiceMode.ImmovableZero;
+            var gBl1 = new MonsterState
+            {
+                MonsterId = 609, HeroId = 1002, Name = "GuardA", CurrentLandId = 1, FromLandId = 0,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 20, SpawnSequence = 2
+            };
+            var gBl2 = new MonsterState
+            {
+                MonsterId = 610, HeroId = 1002, Name = "GuardB", CurrentLandId = 1, FromLandId = 0,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 10, SpawnSequence = 3
+            };
+            var resBlood = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lmBl, gBl1, gBl2 }, new[] { p1BloodUnk }, 1, candidateLandId: 2,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Contains("0.00%~100.00%", resBlood.FormattedCardText);
+            string bloodBadge = LandingBadgeFormatter.FormatCompactTileBadge(1, resBlood);
+            Assert.Equal("[1] 0.00%~100.00% 直伤可能致死!", bloodBadge);
+            Assert.DoesNotContain(">99.99%", bloodBadge);
+        }
+
+        [Fact]
+        public void V14_R1_ReReview4_JointMissHit_PortalFixedHp_GawuDiffMerge_AndPortalCertaintyFlags()
+        {
+            var lineNodes = new LandNodeSnapshot[31];
+            for (int i = 0; i < 31; i++)
+            {
+                var nbrs = new List<int>(2);
+                if (i > 0) nbrs.Add(i - 1);
+                if (i < 30) nbrs.Add(i + 1);
+                lineNodes[i] = new LandNodeSnapshot(i, nbrs.ToArray());
+            }
+            var line31 = new BoardGraph(lineNodes);
+
+            // 1) High (#1): 3/10 HP actor@10, Guard@0 -> immobile Loudmouth@10 -> Guard@9 facing 10:
+            //    If Guard@0 hits -> 1 hit already; if Guard@0 misses -> actor keeps 3 HP, survives Loudmouth (2 dmg), Guard@9 hits!
+            //    Exact hit probability = 100%, minimum expected count = 1.00, max = 1.10 -> "受击率：100.00%，次数期望：1.00~1.10"!
+            var p1Hp3 = MakePlayer(1, slot: 0, landId: 10, hp: 3, maxHp: 10);
+            var g0 = new MonsterState
+            {
+                MonsterId = 701, HeroId = 1002, Name = "Guard0", CurrentLandId = 0, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 30, SpawnSequence = 1
+            };
+            var lm10 = MakeMonster(702, MonsterDiceModel.HeroIdLoudmouth_1031, 10, weight: 20, cdRem: 0, cdKnown: true);
+            lm10.ActionOrderRank = 2; lm10.IsNormalAggressive = false; lm10.InitiatesMovementCombat = false; lm10.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g9 = new MonsterState
+            {
+                MonsterId = 703, HeroId = 1002, Name = "Guard9", CurrentLandId = 9, FromLandId = 8,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 10, SpawnSequence = 3
+            };
+            var resJoint = LandingThreatPredictor.EvaluateCandidate(line31, new[] { g0, lm10, g9 }, new[] { p1Hp3 }, 1, candidateLandId: 10,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.True(resJoint.IsAnyAttackExactCertain);
+            Assert.Equal(1.0, resJoint.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.0, resJoint.AnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resJoint.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.10, resJoint.ExpectedAttackCount, precision: 6);
+            Assert.Contains("受击率：100.00%，次数期望：1.00~1.10", resJoint.FormattedCardText);
+            Assert.Equal("[1] 100.00% 直伤可能致死!", LandingBadgeFormatter.FormatCompactTileBadge(1, resJoint));
+
+            // 2) High (#2): Portal 15 -> {2, 28}, P1 slot 0 unknown HP <= 3, P2 slot 1 at 27 (3 HP),
+            //    immobile Loudmouth@2, immobile Firecracker@28 (LiveAttack=3), inward Guards@1 and @29:
+            //    Every feasible starting HP (1, 2, 3) gives exact 50% and 0.50 expected attacks!
+            var portal2 = new Dictionary<int, int>
+            {
+                [15] = LandingEvaluationContext.LandTypePortal,
+                [2] = LandingEvaluationContext.LandTypePortal,
+                [28] = LandingEvaluationContext.LandTypePortal
+            };
+            var p1Unk3 = MakePlayer(1, slot: 0, landId: 15, hp: 0, maxHp: 3); p1Unk3.HasHp = false;
+            var p2At27 = MakePlayer(2, slot: 1, landId: 27, hp: 3, maxHp: 10);
+            var lm2 = MakeMonster(704, MonsterDiceModel.HeroIdLoudmouth_1031, 2, weight: 40, cdRem: 0, cdKnown: true);
+            lm2.ActionOrderRank = 1; lm2.IsNormalAggressive = false; lm2.InitiatesMovementCombat = false; lm2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var fc28 = MakeMonster(705, MonsterDiceModel.HeroIdFirecracker_1016, 28, weight: 30, cdRem: 0, cdKnown: true);
+            fc28.ActionOrderRank = 2; fc28.HasLiveAttack = true; fc28.LiveAttack = 3;
+            fc28.IsNormalAggressive = false; fc28.InitiatesMovementCombat = false; fc28.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g1In = new MonsterState
+            {
+                MonsterId = 706, HeroId = 1002, Name = "Guard1", CurrentLandId = 1, FromLandId = 0,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 20, SpawnSequence = 3
+            };
+            var g29In = new MonsterState
+            {
+                MonsterId = 707, HeroId = 1002, Name = "Guard29", CurrentLandId = 29, FromLandId = 30,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 4, ActionWeight = 10, SpawnSequence = 4
+            };
+            var resPortFixedHp = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm2, fc28, g1In, g29In }, new[] { p1Unk3, p2At27 }, 1, candidateLandId: 15,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal2 });
+            Assert.Equal(0.50, resPortFixedHp.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.50, resPortFixedHp.AnyAttackProbability, precision: 6);
+            Assert.Equal(0.50, resPortFixedHp.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(0.50, resPortFixedHp.ExpectedAttackCount, precision: 6);
+            Assert.Contains("受击率：50.00%，次数期望：0.50", resPortFixedHp.FormattedCardText);
+            Assert.DoesNotContain("0.00%~100.00%", resPortFixedHp.FormattedCardText);
+
+            // 3) Medium (#3): Full-HP immobile GawuKid@4 (incomplete buffs, no high-diff passive) + attention-marked actor@5:
+            //    Difficulty -1 MUST merge into ONE guaranteed 3-dmg entry (SkillId = 0), badge "[1] 直伤3!" (NOT two entries / "直伤3~3?")!
+            var p1Attn = MakePlayer(1, slot: 0, landId: 5, hp: 10, maxHp: 10);
+            p1Attn.HasGawuAttentionMark = true;
+            var gawu4 = MakeMonster(708, MonsterDiceModel.HeroIdGawuKid_1071, 4, weight: 20, cdRem: 0, cdKnown: true);
+            gawu4.HasCompleteBuffInventory = false;
+            gawu4.Has1071HighDiffPassive = false;
+            gawu4.IsNormalAggressive = false; gawu4.InitiatesMovementCombat = false; gawu4.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resGawuUnkDiff = LandingThreatPredictor.EvaluateCandidate(line31, new[] { gawu4 }, new[] { p1Attn }, 1, candidateLandId: 5,
+                context: new LandingEvaluationContext { Difficulty = -1 });
+            var singleGawu = Assert.Single(resGawuUnkDiff.DirectDamageEntries);
+            Assert.Equal(0, singleGawu.SkillId);
+            Assert.Equal(3, singleGawu.MinDamage);
+            Assert.Equal(3, singleGawu.MaxDamage);
+            Assert.True(singleGawu.IsCertain);
+            Assert.False(singleGawu.IsUncertain);
+            Assert.Equal("[1] 直伤3!", LandingBadgeFormatter.FormatCompactTileBadge(1, resGawuUnkDiff));
+
+            // 4) Medium (#4): Portal 0 -> {6, 7} with 12 Guards@5 facing away from tile 4 -> exit 7 can miss (roll 1):
+            //    Both card and badge MUST display ">99.99%", NEVER "100.00%"!
+            var portal067 = new Dictionary<int, int>
+            {
+                [0] = LandingEvaluationContext.LandTypePortal,
+                [6] = LandingEvaluationContext.LandTypePortal,
+                [7] = LandingEvaluationContext.LandTypePortal
+            };
+            var guards12 = new List<MonsterState>(12);
+            for (int k = 0; k < 12; k++)
+            {
+                guards12.Add(new MonsterState
+                {
+                    MonsterId = 710 + k, HeroId = 1002, Name = "G" + (k + 1), CurrentLandId = 5, FromLandId = 4,
+                    Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                    IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                    ActionOrderRank = k + 1, ActionWeight = 100 - k, SpawnSequence = k + 1
+                });
+            }
+            var p1At0 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            var resTwelve = LandingThreatPredictor.EvaluateCandidate(line31, guards12, new[] { p1At0 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal067 });
+            Assert.False(resTwelve.IsAnyAttackExactCertain);
+            Assert.False(resTwelve.BaselineAnyAttackIsExactCertain);
+            Assert.Contains("受击率：>99.99%", resTwelve.FormattedCardText);
+            Assert.DoesNotContain("受击率：100.00%", resTwelve.FormattedCardText);
+            Assert.StartsWith("[1] >99.99%", LandingBadgeFormatter.FormatCompactTileBadge(1, resTwelve));
+
+            // 5) Medium (#5): Portal 3 -> {1, 2}, unknown actor HP (both capped at 3 and unbounded MaxHp=0), immobile Loudmouth@1,
+            //    Guard@0 with ExtraAddMovePoint=1 -> Guard row MUST preserve attainable 100.00% upper endpoint (NEVER ">99.99%")!
+            var portal312 = new Dictionary<int, int>
+            {
+                [3] = LandingEvaluationContext.LandTypePortal,
+                [1] = LandingEvaluationContext.LandTypePortal,
+                [2] = LandingEvaluationContext.LandTypePortal
+            };
+            var lm1 = MakeMonster(730, MonsterDiceModel.HeroIdLoudmouth_1031, 1, weight: 20, cdRem: 0, cdKnown: true);
+            lm1.ActionOrderRank = 1; lm1.IsNormalAggressive = false; lm1.InitiatesMovementCombat = false; lm1.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g0Boost = new MonsterState
+            {
+                MonsterId = 731, HeroId = 1002, Name = "GuardBoost", CurrentLandId = 0, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ExtraAddMovePoint = 1, ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var p1Cap3 = MakePlayer(1, slot: 0, landId: 3, hp: 0, maxHp: 3); p1Cap3.HasHp = false;
+            var resPortCap3 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm1, g0Boost }, new[] { p1Cap3 }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal312 });
+            var gCap3 = Assert.Single(resPortCap3.Entries);
+            Assert.True(gCap3.BaselineIsExactCertain);
+            Assert.Contains("0.00%~100.00%", resPortCap3.FormattedCardText);
+            Assert.DoesNotContain(">99.99%", resPortCap3.FormattedCardText);
+            Assert.Contains("0.00%~100.00%", LandingBadgeFormatter.FormatCompactTileBadge(1, resPortCap3));
+
+            var p1Unbounded = MakePlayer(1, slot: 0, landId: 3, hp: 0, maxHp: 0); p1Unbounded.HasHp = false;
+            var resPortUnb = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm1, g0Boost }, new[] { p1Unbounded }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal312 });
+            var gUnb = Assert.Single(resPortUnb.Entries);
+            Assert.True(gUnb.BaselineIsExactCertain);
+            Assert.Contains("0.00%~100.00%", resPortUnb.FormattedCardText);
+            Assert.DoesNotContain(">99.99%", resPortUnb.FormattedCardText);
+        }
+
+        [Fact]
+        public void V14_R1_ReReview5_StochasticPinata_WeightedTeammateCombat_LargeCapPortal_AndCardBadgeParity()
+        {
+            // 1) High (#1): Stochastic 50% lethal Piñata followed by guaranteed Guard@6 -> exact 50% / 0.50!
+            //    Board: 0-1-2-0, 1-3-4-5, 6-0; 2-HP actor at 0; Piñata at 0 arriving from 2; Guard at 6.
+            var pinBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1, 2, 6 }),
+                new LandNodeSnapshot(1, new[] { 0, 2, 3 }),
+                new LandNodeSnapshot(2, new[] { 1, 0 }),
+                new LandNodeSnapshot(3, new[] { 1, 4 }),
+                new LandNodeSnapshot(4, new[] { 3, 5 }),
+                new LandNodeSnapshot(5, new[] { 4 }),
+                new LandNodeSnapshot(6, new[] { 0 })
+            });
+            var p1Hp2 = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10);
+            var pin0 = MakeMonster(801, MonsterDiceModel.HeroIdPinata_1040, 0, weight: 20, cdRem: 0, cdKnown: true);
+            pin0.FromLandId = 2; pin0.ActionOrderRank = 1;
+            pin0.IsNormalAggressive = false; pin0.InitiatesMovementCombat = false;
+            pin0.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var g6 = new MonsterState
+            {
+                MonsterId = 802, HeroId = 1002, Name = "Guard6", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var resPin = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, g6 }, new[] { p1Hp2 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.50, resPin.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.50, resPin.AnyAttackProbability, precision: 6);
+            Assert.Equal(0.50, resPin.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(0.50, resPin.ExpectedAttackCount, precision: 6);
+            var pinGuardEntry = Assert.Single(resPin.Entries);
+            Assert.Equal(0.50, pinGuardEntry.MinAttackProbabilityAcrossReachableStates, precision: 6);
+            Assert.Equal(0.50, pinGuardEntry.AttackProbability, precision: 6);
+            Assert.Contains("50.00%", resPin.FormattedCardText);
+            Assert.DoesNotContain("0.00%~100.00%", resPin.FormattedCardText);
+            Assert.Equal("[1] 50.00% 直伤可能致死!", LandingBadgeFormatter.FormatCompactTileBadge(1, resPin));
+
+            // 2) High (#2): Missed attack cannot injure teammate: P1@11 (3 HP), P2@10 (4 HP),
+            //    Guard@0 (10% hits P2, 90% misses) -> immobile Firecracker@10 (atk 3) -> Guard@12 facing 11:
+            //    P1 lower bounds MUST be >= 90% and >= 0.90 (NOT 0%)!
+            var lineNodes = new LandNodeSnapshot[31];
+            for (int i = 0; i < 31; i++)
+            {
+                var nbrs = new List<int>(2);
+                if (i > 0) nbrs.Add(i - 1);
+                if (i < 30) nbrs.Add(i + 1);
+                lineNodes[i] = new LandNodeSnapshot(i, nbrs.ToArray());
+            }
+            var line31 = new BoardGraph(lineNodes);
+            var p1At11 = MakePlayer(1, slot: 0, landId: 11, hp: 3, maxHp: 10);
+            var p2At10 = MakePlayer(2, slot: 1, landId: 10, hp: 4, maxHp: 10);
+            var g0Miss = new MonsterState
+            {
+                MonsterId = 803, HeroId = 1002, Name = "Guard0", CurrentLandId = 0, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 30, SpawnSequence = 1
+            };
+            var fc10 = MakeMonster(804, MonsterDiceModel.HeroIdFirecracker_1016, 10, weight: 20, cdRem: 0, cdKnown: true);
+            fc10.ActionOrderRank = 2; fc10.HasLiveAttack = true; fc10.LiveAttack = 3;
+            fc10.IsNormalAggressive = false; fc10.InitiatesMovementCombat = false; fc10.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g12 = new MonsterState
+            {
+                MonsterId = 805, HeroId = 1002, Name = "Guard12", CurrentLandId = 12, FromLandId = 13,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 10, SpawnSequence = 3
+            };
+            var resTmMiss = LandingThreatPredictor.EvaluateCandidate(line31, new[] { g0Miss, fc10, g12 }, new[] { p1At11, p2At10 }, 1, candidateLandId: 11,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.90, resTmMiss.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resTmMiss.AnyAttackProbability, precision: 6);
+            Assert.Equal(0.90, resTmMiss.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.00, resTmMiss.ExpectedAttackCount, precision: 6);
+            Assert.Contains("90.00%~100.00%", resTmMiss.FormattedCardText);
+            Assert.Contains("90.00%~100.00%", LandingBadgeFormatter.FormatCompactTileBadge(1, resTmMiss));
+
+            // 3) High (#3): Shared-HP portal holds for MaxHp = 65 AND unbounded MaxHp = 0 (NOT capped at 64)!
+            var portal2 = new Dictionary<int, int>
+            {
+                [15] = LandingEvaluationContext.LandTypePortal,
+                [2] = LandingEvaluationContext.LandTypePortal,
+                [28] = LandingEvaluationContext.LandTypePortal
+            };
+            var p2At27 = MakePlayer(2, slot: 1, landId: 27, hp: 3, maxHp: 10);
+            var lm2 = MakeMonster(806, MonsterDiceModel.HeroIdLoudmouth_1031, 2, weight: 40, cdRem: 0, cdKnown: true);
+            lm2.ActionOrderRank = 1; lm2.IsNormalAggressive = false; lm2.InitiatesMovementCombat = false; lm2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var fc28 = MakeMonster(807, MonsterDiceModel.HeroIdFirecracker_1016, 28, weight: 30, cdRem: 0, cdKnown: true);
+            fc28.ActionOrderRank = 2; fc28.HasLiveAttack = true; fc28.LiveAttack = 3;
+            fc28.IsNormalAggressive = false; fc28.InitiatesMovementCombat = false; fc28.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g1In = new MonsterState
+            {
+                MonsterId = 808, HeroId = 1002, Name = "Guard1", CurrentLandId = 1, FromLandId = 0,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 20, SpawnSequence = 3
+            };
+            var g29In = new MonsterState
+            {
+                MonsterId = 809, HeroId = 1002, Name = "Guard29", CurrentLandId = 29, FromLandId = 30,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 4, ActionWeight = 10, SpawnSequence = 4
+            };
+            var p1Cap65 = MakePlayer(1, slot: 0, landId: 15, hp: 0, maxHp: 65); p1Cap65.HasHp = false;
+            var resCap65 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm2, fc28, g1In, g29In }, new[] { p1Cap65, p2At27 }, 1, candidateLandId: 15,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal2 });
+            Assert.Equal(0.50, resCap65.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resCap65.AnyAttackProbability, precision: 6);
+            Assert.Equal(0.50, resCap65.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.00, resCap65.ExpectedAttackCount, precision: 6);
+
+            var p1UnbCap = MakePlayer(1, slot: 0, landId: 15, hp: 0, maxHp: 0); p1UnbCap.HasHp = false;
+            var resUnbCap = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm2, fc28, g1In, g29In }, new[] { p1UnbCap, p2At27 }, 1, candidateLandId: 15,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal2 });
+            Assert.Equal(0.50, resUnbCap.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resUnbCap.AnyAttackProbability, precision: 6);
+            Assert.Equal(0.50, resUnbCap.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.00, resUnbCap.ExpectedAttackCount, precision: 6);
+
+            // 4) Medium (#4): Swallow@4 + 13 Guards@5 facing tile 7 at difficulty -1:
+            //    diff 0 = 1 - 1e-13, diff 1 = exact 1 -> card and badge MUST agree on ">99.99%~100.00%"!
+            var sw4 = MakeMonster(810, MonsterDiceModel.HeroIdSwallow_1043, 4, weight: 100, cdRem: 0, cdKnown: true);
+            sw4.ActionOrderRank = 1; sw4.IsNormalAggressive = false; sw4.InitiatesMovementCombat = false; sw4.DiceMode = MonsterDiceMode.ImmovableZero;
+            var swList = new List<MonsterState>(14) { sw4 };
+            for (int k = 0; k < 13; k++)
+            {
+                swList.Add(new MonsterState
+                {
+                    MonsterId = 811 + k, HeroId = 1002, Name = "SG" + (k + 1), CurrentLandId = 5, FromLandId = 4,
+                    Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                    IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                    ActionOrderRank = k + 2, ActionWeight = 90 - k, SpawnSequence = k + 2
+                });
+            }
+            var p1At7 = MakePlayer(1, slot: 0, landId: 7, hp: 10, maxHp: 10);
+            var resSw13 = LandingThreatPredictor.EvaluateCandidate(line31, swList, new[] { p1At7 }, 1, candidateLandId: 7,
+                context: new LandingEvaluationContext { Difficulty = -1 });
+            Assert.False(resSw13.IsAnyAttackExactCertain);
+            Assert.True(resSw13.BaselineAnyAttackIsExactCertain);
+            Assert.Contains("受击率：>99.99%~100.00%", resSw13.FormattedCardText);
+            Assert.Equal("[1] >99.99%~100.00%", LandingBadgeFormatter.FormatCompactTileBadge(1, resSw13));
+        }
+
+        [Fact]
+        public void V14_R1_ReReview6_PortalLargeDmgSurvival_StackedMiss_NoDoubleCount_UnknownHpPinata_AndExpectedParity()
+        {
+            var lineNodes = new LandNodeSnapshot[31];
+            for (int i = 0; i < 31; i++)
+            {
+                var nbrs = new List<int>(2);
+                if (i > 0) nbrs.Add(i - 1);
+                if (i < 30) nbrs.Add(i + 1);
+                lineNodes[i] = new LandNodeSnapshot(i, nbrs.ToArray());
+            }
+            var line31 = new BoardGraph(lineNodes);
+
+            // 1) High (#1): Portal 12 -> {4, 5}, 3-HP teammate@7, Firecrackers@1 (atk 35) and @6 (atk 30), inward Guard@3:
+            //    HP 36 & 37 survive -> Guard risk 95% (both MaxHp=64 AND unbounded MaxHp=0 must NOT declare certain death / 0%)!
+            var portal1245 = new Dictionary<int, int>
+            {
+                [12] = LandingEvaluationContext.LandTypePortal,
+                [4] = LandingEvaluationContext.LandTypePortal,
+                [5] = LandingEvaluationContext.LandTypePortal
+            };
+            var p2At7 = MakePlayer(2, slot: 1, landId: 7, hp: 3, maxHp: 10);
+            var fc1 = MakeMonster(901, MonsterDiceModel.HeroIdFirecracker_1016, 1, weight: 30, cdRem: 0, cdKnown: true);
+            fc1.ActionOrderRank = 1; fc1.HasLiveAttack = true; fc1.LiveAttack = 35;
+            fc1.IsNormalAggressive = false; fc1.InitiatesMovementCombat = false; fc1.DiceMode = MonsterDiceMode.ImmovableZero;
+            var fc6 = MakeMonster(902, MonsterDiceModel.HeroIdFirecracker_1016, 6, weight: 20, cdRem: 0, cdKnown: true);
+            fc6.ActionOrderRank = 2; fc6.HasLiveAttack = true; fc6.LiveAttack = 30;
+            fc6.IsNormalAggressive = false; fc6.InitiatesMovementCombat = false; fc6.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g3 = new MonsterState
+            {
+                MonsterId = 903, HeroId = 1002, Name = "Guard3", CurrentLandId = 3, FromLandId = 2,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 10, SpawnSequence = 3
+            };
+            var p1Cap64 = MakePlayer(1, slot: 0, landId: 12, hp: 0, maxHp: 64); p1Cap64.HasHp = false;
+            var resPort64 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { fc1, fc6, g3 }, new[] { p1Cap64, p2At7 }, 1, candidateLandId: 12,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal1245 });
+            Assert.False(resPort64.DirectDamageLethalCertain);
+            Assert.Equal(0.95, resPort64.AnyAttackProbability, precision: 6);
+
+            var p1Unb70 = MakePlayer(1, slot: 0, landId: 12, hp: 0, maxHp: 0); p1Unb70.HasHp = false;
+            var resPortUnb70 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { fc1, fc6, g3 }, new[] { p1Unb70, p2At7 }, 1, candidateLandId: 12,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal1245 });
+            Assert.False(resPortUnb70.DirectDamageLethalCertain);
+            Assert.Equal(0.95, resPortUnb70.AnyAttackProbability, precision: 6);
+
+            // 2) High (#2): Stacked P1 (slot 0, 3 HP) & P2 (slot 1, 4 HP) at tile 10; Guard@0 -> Firecracker@10 (atk 3) -> Guard@9:
+            //    When Guard@0 misses P1 (90%), it did NOT fight P2 either -> P2 draws Firecracker -> Guard@9 hits P1!
+            //    Any-hit probability MUST be 100% and ExpectedAttackCountMin MUST be 1.00!
+            var p1Stack = MakePlayer(1, slot: 0, landId: 10, hp: 3, maxHp: 10);
+            var p2Stack = MakePlayer(2, slot: 1, landId: 10, hp: 4, maxHp: 10);
+            var g0St = new MonsterState
+            {
+                MonsterId = 904, HeroId = 1002, Name = "Guard0", CurrentLandId = 0, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 30, SpawnSequence = 1
+            };
+            var fc10St = MakeMonster(905, MonsterDiceModel.HeroIdFirecracker_1016, 10, weight: 20, cdRem: 0, cdKnown: true);
+            fc10St.ActionOrderRank = 2; fc10St.HasLiveAttack = true; fc10St.LiveAttack = 3;
+            fc10St.IsNormalAggressive = false; fc10St.InitiatesMovementCombat = false; fc10St.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g9St = new MonsterState
+            {
+                MonsterId = 906, HeroId = 1002, Name = "Guard9", CurrentLandId = 9, FromLandId = 8,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 10, SpawnSequence = 3
+            };
+            var resStack = LandingThreatPredictor.EvaluateCandidate(line31, new[] { g0St, fc10St, g9St }, new[] { p1Stack, p2Stack }, 1, candidateLandId: 10,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.True(resStack.IsAnyAttackExactCertain);
+            Assert.Equal(1.00, resStack.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resStack.AnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resStack.ExpectedAttackCountMin, precision: 6);
+
+            // 3) High (#3): Any-hit upper bound must not double-count first hits:
+            //    4-HP P1@10, 3-HP P2@11; Guard@0 -> Firecracker@10 (atk 4) -> Guard@9:
+            //    If Guard@0 misses (90%), Firecracker kills P1 -> Guard@9 can ONLY hit after Guard@0 hit -> exact 10%!
+            var p1Dc = MakePlayer(1, slot: 0, landId: 10, hp: 4, maxHp: 10);
+            var p2Dc = MakePlayer(2, slot: 1, landId: 11, hp: 3, maxHp: 10);
+            var fc10Dc = MakeMonster(907, MonsterDiceModel.HeroIdFirecracker_1016, 10, weight: 20, cdRem: 0, cdKnown: true);
+            fc10Dc.ActionOrderRank = 2; fc10Dc.HasLiveAttack = true; fc10Dc.LiveAttack = 4;
+            fc10Dc.IsNormalAggressive = false; fc10Dc.InitiatesMovementCombat = false; fc10Dc.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resNoDouble = LandingThreatPredictor.EvaluateCandidate(line31, new[] { g0St, fc10Dc, g9St }, new[] { p1Dc, p2Dc }, 1, candidateLandId: 10,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.10, resNoDouble.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.10, resNoDouble.AnyAttackProbability, precision: 6);
+            Assert.Contains("受击率：10.00%", resNoDouble.FormattedCardText);
+            Assert.DoesNotContain("19.00%", resNoDouble.FormattedCardText);
+
+            // 4) High (#4): Unknown HP capped at 2 on Piñata board preserves exact 50% / 0.50!
+            var pinBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1, 2, 6 }),
+                new LandNodeSnapshot(1, new[] { 0, 2, 3 }),
+                new LandNodeSnapshot(2, new[] { 1, 0 }),
+                new LandNodeSnapshot(3, new[] { 1, 4 }),
+                new LandNodeSnapshot(4, new[] { 3, 5 }),
+                new LandNodeSnapshot(5, new[] { 4 }),
+                new LandNodeSnapshot(6, new[] { 0 })
+            });
+            var p1Unk2Pin = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: 2); p1Unk2Pin.HasHp = false;
+            var pin0 = MakeMonster(908, MonsterDiceModel.HeroIdPinata_1040, 0, weight: 20, cdRem: 0, cdKnown: true);
+            pin0.FromLandId = 2; pin0.ActionOrderRank = 1;
+            pin0.IsNormalAggressive = false; pin0.InitiatesMovementCombat = false;
+            pin0.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var g6After = new MonsterState
+            {
+                MonsterId = 909, HeroId = 1002, Name = "Guard6", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var resUnk2Pin = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, g6After }, new[] { p1Unk2Pin }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.50, resUnk2Pin.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.50, resUnk2Pin.AnyAttackProbability, precision: 6);
+            Assert.Equal(0.50, resUnk2Pin.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(0.50, resUnk2Pin.ExpectedAttackCount, precision: 6);
+
+            // 5) Medium (#5): 1-HP actor, GuardBefore (100%) -> 50%-lethal Piñata -> GuardAfter (50%):
+            //    Expected attacks MUST be exact 1.50 (NOT 1.00~1.50)!
+            var p1Hp1Pin = MakePlayer(1, slot: 0, landId: 0, hp: 1, maxHp: 10);
+            var g6Before = new MonsterState
+            {
+                MonsterId = 910, HeroId = 1002, Name = "GuardBefore", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 30, SpawnSequence = 1
+            };
+            pin0.ActionOrderRank = 2;
+            g6After.ActionOrderRank = 3;
+            var resPinMid = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { g6Before, pin0, g6After }, new[] { p1Hp1Pin }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.True(resPinMid.IsAnyAttackExactCertain);
+            Assert.Equal(1.50, resPinMid.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.50, resPinMid.ExpectedAttackCount, precision: 6);
+            Assert.Contains("次数期望：1.50", resPinMid.FormattedCardText);
+            Assert.DoesNotContain("1.00~1.50", resPinMid.FormattedCardText);
+        }
+
+        [Fact]
+        public void V14_R1_ReReview7_PortalFlatRed_StackedMiddle_PinataFirecrackerBounds_FurtherGuard_AndBreakdownParity()
+        {
+            var lineNodes = new LandNodeSnapshot[31];
+            for (int i = 0; i < 31; i++)
+            {
+                var nbrs = new List<int>(2);
+                if (i > 0) nbrs.Add(i - 1);
+                if (i < 30) nbrs.Add(i + 1);
+                lineNodes[i] = new LandNodeSnapshot(i, nbrs.ToArray());
+            }
+            var line31 = new BoardGraph(lineNodes);
+
+            // 1) High (#1): Portal 12 -> {4, 5}, both Firecrackers 100 ATK, actor 8 flat damage reduction, MaxHp = 129:
+            //    HP 93 & 94 survive -> Guard risk 95% (MUST NOT report certain death / 0%)!
+            var portal1245 = new Dictionary<int, int>
+            {
+                [12] = LandingEvaluationContext.LandTypePortal,
+                [4] = LandingEvaluationContext.LandTypePortal,
+                [5] = LandingEvaluationContext.LandTypePortal
+            };
+            var p2At7 = MakePlayer(2, slot: 1, landId: 7, hp: 3, maxHp: 10);
+            var fc1 = MakeMonster(951, MonsterDiceModel.HeroIdFirecracker_1016, 1, weight: 30, cdRem: 0, cdKnown: true);
+            fc1.ActionOrderRank = 1; fc1.HasLiveAttack = true; fc1.LiveAttack = 100;
+            fc1.IsNormalAggressive = false; fc1.InitiatesMovementCombat = false; fc1.DiceMode = MonsterDiceMode.ImmovableZero;
+            var fc6 = MakeMonster(952, MonsterDiceModel.HeroIdFirecracker_1016, 6, weight: 20, cdRem: 0, cdKnown: true);
+            fc6.ActionOrderRank = 2; fc6.HasLiveAttack = true; fc6.LiveAttack = 100;
+            fc6.IsNormalAggressive = false; fc6.InitiatesMovementCombat = false; fc6.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g3 = new MonsterState
+            {
+                MonsterId = 953, HeroId = 1002, Name = "Guard3", CurrentLandId = 3, FromLandId = 2,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 10, SpawnSequence = 3
+            };
+            var p1Red129 = MakePlayer(1, slot: 0, landId: 12, hp: 0, maxHp: 129);
+            p1Red129.HasHp = false;
+            p1Red129.SkillDamageExtraFlatReduction = 8;
+            var resPort129 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { fc1, fc6, g3 }, new[] { p1Red129, p2At7 }, 1, candidateLandId: 12,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal1245 });
+            Assert.False(resPort129.DirectDamageLethalCertain);
+            Assert.Equal(0.95, resPort129.AnyAttackProbability, precision: 6);
+
+            // 2) High (#2): Stacked [P1 (slot 0, 1 HP), Actor P2 (slot 1, 3 HP, Crime), P3 (slot 2, 4 HP)] on tile 10:
+            //    Guard@0 -> 3-dmg Firecracker@10 -> crime-restricted Guard@9 facing 10:
+            //    If Guard@0 misses P2, P3 (behind P2!) cannot have been fought -> P3 keeps 4 HP & draws Firecracker -> Guard@9 hits P2 -> exact 100%!
+            var p1Front = MakePlayer(1, slot: 0, landId: 10, hp: 1, maxHp: 10); p1Front.CrimeNum = 0;
+            var p2Mid = MakePlayer(2, slot: 1, landId: 10, hp: 3, maxHp: 10); p2Mid.CrimeNum = 1;
+            var p3Back = MakePlayer(3, slot: 2, landId: 10, hp: 4, maxHp: 10); p3Back.CrimeNum = 0;
+            var g0St = new MonsterState
+            {
+                MonsterId = 954, HeroId = 1002, Name = "Guard0", CurrentLandId = 0, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 30, SpawnSequence = 1
+            };
+            var fc10 = MakeMonster(955, MonsterDiceModel.HeroIdFirecracker_1016, 10, weight: 20, cdRem: 0, cdKnown: true);
+            fc10.ActionOrderRank = 2; fc10.HasLiveAttack = true; fc10.LiveAttack = 3;
+            fc10.IsNormalAggressive = false; fc10.InitiatesMovementCombat = false; fc10.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g9Crime = new MonsterState
+            {
+                MonsterId = 956, HeroId = 1002, Name = "GuardCrime", CurrentLandId = 9, FromLandId = 8,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, RequiresCrimeTarget = true,
+                DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 10, SpawnSequence = 3
+            };
+            var resMidStack = LandingThreatPredictor.EvaluateCandidate(line31, new[] { g0St, fc10, g9Crime }, new[] { p1Front, p2Mid, p3Back }, 2, candidateLandId: 10,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.True(resMidStack.IsAnyAttackExactCertain);
+            Assert.Equal(1.00, resMidStack.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resMidStack.AnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resMidStack.ExpectedAttackCountMin, precision: 6);
+
+            // 3) High (#3): Unknown HP <= 2 on Piñata board with 1-dmg Firecracker BEFORE Piñata -> Piñata is [0%, 50%] (NOT fake exact 25%);
+            //    with 1-dmg Firecracker AFTER Piñata -> Firecracker is exact 50% (NOT 0%~100%)!
+            var pinBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1, 2, 6 }),
+                new LandNodeSnapshot(1, new[] { 0, 2, 3 }),
+                new LandNodeSnapshot(2, new[] { 1, 0 }),
+                new LandNodeSnapshot(3, new[] { 1, 4 }),
+                new LandNodeSnapshot(4, new[] { 3, 5 }),
+                new LandNodeSnapshot(5, new[] { 4 }),
+                new LandNodeSnapshot(6, new[] { 0 })
+            });
+            var p1Unk2 = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: 2); p1Unk2.HasHp = false;
+            var fc1Dmg = MakeMonster(957, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 30, cdRem: 0, cdKnown: true);
+            fc1Dmg.ActionOrderRank = 1; fc1Dmg.HasLiveAttack = true; fc1Dmg.LiveAttack = 1;
+            fc1Dmg.IsNormalAggressive = false; fc1Dmg.InitiatesMovementCombat = false; fc1Dmg.DiceMode = MonsterDiceMode.ImmovableZero;
+            var pin0 = MakeMonster(958, MonsterDiceModel.HeroIdPinata_1040, 0, weight: 20, cdRem: 0, cdKnown: true);
+            pin0.FromLandId = 2; pin0.ActionOrderRank = 2;
+            pin0.IsNormalAggressive = false; pin0.InitiatesMovementCombat = false;
+            pin0.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var resFcBeforePin = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { fc1Dmg, pin0 }, new[] { p1Unk2 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var pinDd = Assert.Single(resFcBeforePin.DirectDamageEntries, d => d.HeroId == MonsterDiceModel.HeroIdPinata_1040);
+            Assert.False(pinDd.HasExactHitProbability);
+            Assert.True(pinDd.IsUncertain);
+            Assert.Equal(0.0, pinDd.HitProbabilityMin, precision: 6);
+            Assert.Equal(0.50, pinDd.HitProbabilityMax, precision: 6);
+            Assert.DoesNotContain("25.00%", resFcBeforePin.FormattedCardText);
+
+            pin0.ActionOrderRank = 1;
+            fc1Dmg.ActionOrderRank = 2;
+            var resPinBeforeFc = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, fc1Dmg }, new[] { p1Unk2 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var fcDd = Assert.Single(resPinBeforeFc.DirectDamageEntries, d => d.HeroId == MonsterDiceModel.HeroIdFirecracker_1016);
+            Assert.True(fcDd.HasExactHitProbability);
+            Assert.Equal(0.50, fcDd.HitProbabilityMin, precision: 6);
+            Assert.Equal(0.50, fcDd.HitProbabilityMax, precision: 6);
+            Assert.Contains("50.00%", LandingThreatPredictor.FormatDirectDamageLine(fcDd));
+
+            // 4) Medium (#4): 2-HP actor, Guard1 -> 50%-lethal Piñata -> Guard2 -> Guard3 -> exact 2.00 expected attacks & Guard3 = 50%!
+            var p1Hp2 = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10);
+            var gA = new MonsterState
+            {
+                MonsterId = 960, HeroId = 1002, Name = "GuardA", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 40, SpawnSequence = 1
+            };
+            pin0.ActionOrderRank = 2;
+            var gB = new MonsterState
+            {
+                MonsterId = 961, HeroId = 1002, Name = "GuardB", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 20, SpawnSequence = 3
+            };
+            var gC = new MonsterState
+            {
+                MonsterId = 962, HeroId = 1002, Name = "GuardC", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 4, ActionWeight = 10, SpawnSequence = 4
+            };
+            var resTripleGuard = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { gA, pin0, gB, gC }, new[] { p1Hp2 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(2.00, resTripleGuard.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.00, resTripleGuard.ExpectedAttackCount, precision: 6);
+            var gCEntry = Assert.Single(resTripleGuard.Entries, e => e.MonsterId == 962);
+            Assert.Equal(0.50, gCEntry.AttackProbability, precision: 6);
+            Assert.Equal(0.50, gCEntry.MinAttackProbabilityAcrossReachableStates, precision: 6);
+
+            // 5) Medium (#5): Distance breakdowns match parent attack probability on both direct (50%) and portal 5->{0,4} (25%)!
+            var p1Hp1 = MakePlayer(1, slot: 0, landId: 0, hp: 1, maxHp: 10);
+            pin0.ActionOrderRank = 1;
+            gB.ActionOrderRank = 2;
+            var resDirectBd = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, gB }, new[] { p1Hp1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var directG = Assert.Single(resDirectBd.Entries);
+            Assert.Equal(0.50, directG.AttackProbability, precision: 6);
+            var directRow = Assert.Single(directG.DistanceBreakdowns);
+            Assert.Equal(0.50, directRow.AttackProbability, precision: 6);
+            Assert.False(directRow.IsExactCertain);
+
+            var portal504 = new Dictionary<int, int>
+            {
+                [5] = LandingEvaluationContext.LandTypePortal,
+                [0] = LandingEvaluationContext.LandTypePortal,
+                [4] = LandingEvaluationContext.LandTypePortal
+            };
+            var p1At5 = MakePlayer(1, slot: 0, landId: 5, hp: 1, maxHp: 10);
+            var resPortBd = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, gB }, new[] { p1At5 }, 1, candidateLandId: 5,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal504 });
+            var portG = Assert.Single(resPortBd.Entries);
+            Assert.Equal(0.25, portG.AttackProbability, precision: 6);
+            var portRow = Assert.Single(portG.DistanceBreakdowns);
+            Assert.Equal(0.25, portRow.AttackProbability, precision: 6);
+            Assert.False(portRow.IsExactCertain);
+        }
+
+        [Fact]
+        public void V14_R1_ReReview8_PortalPinata257_InterleavedPinataGuard_AndEarlierOverflowPreservation()
+        {
+            // 1) High (#1): 31-tile line, portal 12 -> {4, 5}, unknown-HP actor (MaxHp = 257) vs 2-HP teammate@9,
+            //    Firecracker(128)@1 -> Piñata@3(from 2) -> Firecracker(128)@6 -> Guard@3(from 2).
+            //    HP 131 survives (128 + single 2-dmg Piñata pass = 130 -> 1 HP < 2-HP teammate -> Guard 95%).
+            var line31 = BuildLineBoard(31);
+            var portal12 = new Dictionary<int, int>
+            {
+                [12] = LandingEvaluationContext.LandTypePortal,
+                [4] = LandingEvaluationContext.LandTypePortal,
+                [5] = LandingEvaluationContext.LandTypePortal
+            };
+            var p1Unk257 = MakePlayer(1, slot: 0, landId: 12, hp: 0, maxHp: 257);
+            p1Unk257.HasHp = false;
+            var tm2 = MakePlayer(2, slot: 1, landId: 9, hp: 2, maxHp: 10);
+            var fc1 = MakeMonster(970, MonsterDiceModel.HeroIdFirecracker_1016, 1, weight: 40, cdRem: 0, cdKnown: true);
+            fc1.ActionOrderRank = 1; fc1.HasLiveAttack = true; fc1.LiveAttack = 128;
+            fc1.IsNormalAggressive = false; fc1.InitiatesMovementCombat = false; fc1.DiceMode = MonsterDiceMode.ImmovableZero;
+            var pin3 = MakeMonster(971, MonsterDiceModel.HeroIdPinata_1040, 3, weight: 30, cdRem: 0, cdKnown: true);
+            pin3.FromLandId = 2; pin3.ActionOrderRank = 2;
+            pin3.IsNormalAggressive = false; pin3.InitiatesMovementCombat = false;
+            pin3.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var fc2 = MakeMonster(972, MonsterDiceModel.HeroIdFirecracker_1016, 6, weight: 20, cdRem: 0, cdKnown: true);
+            fc2.ActionOrderRank = 3; fc2.HasLiveAttack = true; fc2.LiveAttack = 128;
+            fc2.IsNormalAggressive = false; fc2.InitiatesMovementCombat = false; fc2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var gd3 = new MonsterState
+            {
+                MonsterId = 973, HeroId = 1002, Name = "Guard3", CurrentLandId = 3, FromLandId = 2,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 4, ActionWeight = 10, SpawnSequence = 4
+            };
+            var resPort257 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { fc1, pin3, fc2, gd3 }, new[] { p1Unk257, tm2 }, 1, candidateLandId: 12,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal12 });
+            Assert.False(resPort257.DirectDamageLethalCertain);
+            Assert.Equal(0.95, resPort257.AnyAttackProbability, precision: 6);
+
+            // Also verify large-rival variant (rVal = 20 > 16 -> sound interval / full range fallback, still 95% survival!)
+            var tm20 = MakePlayer(2, slot: 1, landId: 9, hp: 20, maxHp: 20);
+            var resPort257Rival20 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { fc1, pin3, fc2, gd3 }, new[] { p1Unk257, tm20 }, 1, candidateLandId: 12,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal12 });
+            Assert.False(resPort257Rival20.DirectDamageLethalCertain);
+            Assert.Equal(0.95, resPort257Rival20.AnyAttackProbability, precision: 6);
+
+            // 2a) Medium (#2a): Known 2-HP actor on Piñata board: Piñata1 -> Guard1@6 -> Piñata2 -> Guard2@6
+            //     -> exact 25% for Piñata2 & Guard2, exact 0.75 expected movement attacks!
+            var pinBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1, 2, 6 }),
+                new LandNodeSnapshot(1, new[] { 0, 2, 3 }),
+                new LandNodeSnapshot(2, new[] { 1, 0 }),
+                new LandNodeSnapshot(3, new[] { 1, 4 }),
+                new LandNodeSnapshot(4, new[] { 3, 5 }),
+                new LandNodeSnapshot(5, new[] { 4 }),
+                new LandNodeSnapshot(6, new[] { 0 })
+            });
+            var p1Hp2 = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10);
+            var pinA = MakeMonster(974, MonsterDiceModel.HeroIdPinata_1040, 0, weight: 40, cdRem: 0, cdKnown: true);
+            pinA.FromLandId = 2; pinA.ActionOrderRank = 1;
+            pinA.IsNormalAggressive = false; pinA.InitiatesMovementCombat = false;
+            pinA.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var g1 = new MonsterState
+            {
+                MonsterId = 975, HeroId = 1002, Name = "Guard1", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 30, SpawnSequence = 2
+            };
+            var pinB = MakeMonster(976, MonsterDiceModel.HeroIdPinata_1040, 0, weight: 20, cdRem: 0, cdKnown: true);
+            pinB.FromLandId = 2; pinB.ActionOrderRank = 3;
+            pinB.IsNormalAggressive = false; pinB.InitiatesMovementCombat = false;
+            pinB.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var g2 = new MonsterState
+            {
+                MonsterId = 977, HeroId = 1002, Name = "Guard2", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 4, ActionWeight = 10, SpawnSequence = 4
+            };
+            var resInterleaved = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pinA, g1, pinB, g2 }, new[] { p1Hp2 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var pinBDd = Assert.Single(resInterleaved.DirectDamageEntries, d => d.MonsterId == 976);
+            Assert.True(pinBDd.HasExactHitProbability);
+            Assert.Equal(0.25, pinBDd.HitProbabilityMin, precision: 6);
+            Assert.Equal(0.25, pinBDd.HitProbabilityMax, precision: 6);
+            var g2Entry = Assert.Single(resInterleaved.Entries, e => e.MonsterId == 977);
+            Assert.Equal(0.25, g2Entry.MinAttackProbabilityAcrossReachableStates, precision: 6);
+            Assert.Equal(0.25, g2Entry.AttackProbability, precision: 6);
+            Assert.Equal(0.75, resInterleaved.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(0.75, resInterleaved.ExpectedAttackCount, precision: 6);
+
+            // 2b) Medium (#2b): Unknown HP capped at 25 (> 24 expansion budget): Firecracker(1) -> Piñata -> [0%, 50%] (NOT 0%~100%)!
+            var p1Unk25 = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: 25);
+            p1Unk25.HasHp = false;
+            var fc1Dmg = MakeMonster(978, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 30, cdRem: 0, cdKnown: true);
+            fc1Dmg.ActionOrderRank = 1; fc1Dmg.HasLiveAttack = true; fc1Dmg.LiveAttack = 1;
+            fc1Dmg.IsNormalAggressive = false; fc1Dmg.InitiatesMovementCombat = false; fc1Dmg.DiceMode = MonsterDiceMode.ImmovableZero;
+            pinA.ActionOrderRank = 2;
+            var resUnk25 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { fc1Dmg, pinA }, new[] { p1Unk25 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var pin25Dd = Assert.Single(resUnk25.DirectDamageEntries, d => d.MonsterId == 974);
+            Assert.False(pin25Dd.HasExactHitProbability);
+            Assert.Equal(0.0, pin25Dd.HitProbabilityMin, precision: 6);
+            Assert.Equal(0.50, pin25Dd.HitProbabilityMax, precision: 6);
+
+            // 3) Medium (#3): Unknown HP capped at 24 with two identical Piñatas (2nd Piñata overflows frontier 96 > 64):
+            //    1st Piñata STILL retains its already-computed exact 50% hit probability!
+            var p1Unk24 = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: 24);
+            p1Unk24.HasHp = false;
+            pinA.ActionOrderRank = 1;
+            pinB.ActionOrderRank = 2;
+            var resTwoPin24 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pinA, pinB }, new[] { p1Unk24 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var firstPinDd = Assert.Single(resTwoPin24.DirectDamageEntries, d => d.MonsterId == 974);
+            Assert.True(firstPinDd.HasExactHitProbability);
+            Assert.False(firstPinDd.IsUncertain);
+            Assert.Equal(0.50, firstPinDd.HitProbabilityMin, precision: 6);
+            Assert.Equal(0.50, firstPinDd.HitProbabilityMax, precision: 6);
+            var secondPinDd = Assert.Single(resTwoPin24.DirectDamageEntries, d => d.MonsterId == 976);
+            Assert.Equal(0.25, secondPinDd.HitProbabilityMin, precision: 6);
+            Assert.Equal(0.50, secondPinDd.HitProbabilityMax, precision: 6);
+        }
+
+        [Fact]
+        public void V14_R1_ReReview9_JointHadHitExpected_MaxHp25Exact_PortalTeammateHp_Guard13Pinata_AndIntMaxFirecracker()
+        {
+            var pinBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1, 2, 6 }),
+                new LandNodeSnapshot(1, new[] { 0, 2, 3 }),
+                new LandNodeSnapshot(2, new[] { 1, 0 }),
+                new LandNodeSnapshot(3, new[] { 1, 4 }),
+                new LandNodeSnapshot(4, new[] { 3, 5 }),
+                new LandNodeSnapshot(5, new[] { 4 }),
+                new LandNodeSnapshot(6, new[] { 0 })
+            });
+
+            // 1) Medium (#1): 3-HP actor: Piñata1 -> Piñata2 -> Guard1@6 -> Piñata3 -> Guard2@6
+            //    -> Guard1 = 75%, Guard2 = 37.5%~50%, expected attacks = 1.125~1.25 (NOT falsely exact 1.25)!
+            var p1Hp3 = MakePlayer(1, slot: 0, landId: 0, hp: 3, maxHp: 10);
+            var pin1 = MakeMonster(980, MonsterDiceModel.HeroIdPinata_1040, 0, weight: 50, cdRem: 0, cdKnown: true);
+            pin1.FromLandId = 2; pin1.ActionOrderRank = 1; pin1.IsNormalAggressive = false; pin1.InitiatesMovementCombat = false; pin1.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var pin2 = MakeMonster(981, MonsterDiceModel.HeroIdPinata_1040, 0, weight: 40, cdRem: 0, cdKnown: true);
+            pin2.FromLandId = 2; pin2.ActionOrderRank = 2; pin2.IsNormalAggressive = false; pin2.InitiatesMovementCombat = false; pin2.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var g1 = new MonsterState
+            {
+                MonsterId = 982, HeroId = 1002, Name = "Guard1", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 30, SpawnSequence = 3
+            };
+            var pin3 = MakeMonster(983, MonsterDiceModel.HeroIdPinata_1040, 0, weight: 20, cdRem: 0, cdKnown: true);
+            pin3.FromLandId = 2; pin3.ActionOrderRank = 4; pin3.IsNormalAggressive = false; pin3.InitiatesMovementCombat = false; pin3.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var g2 = new MonsterState
+            {
+                MonsterId = 984, HeroId = 1002, Name = "Guard2", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 5, ActionWeight = 10, SpawnSequence = 5
+            };
+            var resExp1125 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin1, pin2, g1, pin3, g2 }, new[] { p1Hp3 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var eG1 = Assert.Single(resExp1125.Entries, e => e.MonsterId == 982);
+            var eG2 = Assert.Single(resExp1125.Entries, e => e.MonsterId == 984);
+            Assert.Equal(0.75, eG1.AttackProbability, precision: 6);
+            Assert.Equal(0.375, eG2.MinAttackProbabilityAcrossReachableStates, precision: 6);
+            Assert.Equal(0.50, eG2.AttackProbability, precision: 6);
+            Assert.Equal(1.125, resExp1125.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.25, resExp1125.ExpectedAttackCount, precision: 6);
+
+            // 2) Medium (#2): Unknown actor HP capped at 25 (> 24 budget), shielded 2-HP teammate@6,
+            //    Firecracker(12)@5 -> Piñata -> Firecracker(25)@0 -> Guard@6 -> max 50% (NOT 100% / BaselineExactCertain)!
+            var p1Unk25 = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: 25);
+            p1Unk25.HasHp = false;
+            var tmSh2 = MakePlayer(2, slot: 1, landId: 6, hp: 2, maxHp: 10);
+            tmSh2.HasSkillDamageInvuln = true;
+            var fc12 = MakeMonster(985, MonsterDiceModel.HeroIdFirecracker_1016, 5, weight: 40, cdRem: 0, cdKnown: true);
+            fc12.ActionOrderRank = 1; fc12.HasLiveAttack = true; fc12.LiveAttack = 12;
+            fc12.IsNormalAggressive = false; fc12.InitiatesMovementCombat = false; fc12.DiceMode = MonsterDiceMode.ImmovableZero;
+            pin1.ActionOrderRank = 2;
+            var fc25 = MakeMonster(986, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 20, cdRem: 0, cdKnown: true);
+            fc25.ActionOrderRank = 3; fc25.HasLiveAttack = true; fc25.LiveAttack = 25;
+            fc25.IsNormalAggressive = false; fc25.InitiatesMovementCombat = false; fc25.DiceMode = MonsterDiceMode.ImmovableZero;
+            g1.ActionOrderRank = 4;
+            var resMax25 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { fc12, pin1, fc25, g1 }, new[] { p1Unk25, tmSh2 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.0, resMax25.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.50, resMax25.AnyAttackProbability, precision: 6);
+            Assert.False(resMax25.BaselineAnyAttackIsExactCertain);
+
+            // 3) Medium (#3): Line 0-6, portal 0 -> {1, 2}, 2-HP actor (slot 0), teammate@1 (slot 1) with unknown HP <= 2,
+            //    three 1-dmg Firecrackers at 6, 2, 2 -> 3rd Firecracker is exact 50% (NOT 0%~100%)!
+            var line7 = BuildLineBoard(7);
+            var portal012 = new Dictionary<int, int>
+            {
+                [0] = LandingEvaluationContext.LandTypePortal,
+                [1] = LandingEvaluationContext.LandTypePortal,
+                [2] = LandingEvaluationContext.LandTypePortal
+            };
+            var p1Two = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10);
+            var tmUnk2 = MakePlayer(2, slot: 1, landId: 1, hp: 0, maxHp: 2);
+            tmUnk2.HasHp = false;
+            var fca = MakeMonster(987, MonsterDiceModel.HeroIdFirecracker_1016, 6, weight: 30, cdRem: 0, cdKnown: true);
+            fca.ActionOrderRank = 1; fca.HasLiveAttack = true; fca.LiveAttack = 1;
+            fca.IsNormalAggressive = false; fca.InitiatesMovementCombat = false; fca.DiceMode = MonsterDiceMode.ImmovableZero;
+            var fcb = MakeMonster(988, MonsterDiceModel.HeroIdFirecracker_1016, 2, weight: 20, cdRem: 0, cdKnown: true);
+            fcb.ActionOrderRank = 2; fcb.HasLiveAttack = true; fcb.LiveAttack = 1;
+            fcb.IsNormalAggressive = false; fcb.InitiatesMovementCombat = false; fcb.DiceMode = MonsterDiceMode.ImmovableZero;
+            var fcc = MakeMonster(989, MonsterDiceModel.HeroIdFirecracker_1016, 2, weight: 10, cdRem: 0, cdKnown: true);
+            fcc.ActionOrderRank = 3; fcc.HasLiveAttack = true; fcc.LiveAttack = 1;
+            fcc.IsNormalAggressive = false; fcc.InitiatesMovementCombat = false; fcc.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resPortTmHp = LandingThreatPredictor.EvaluateCandidate(line7, new[] { fca, fcb, fcc }, new[] { p1Two, tmUnk2 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal012 });
+            var fccDd = Assert.Single(resPortTmHp.DirectDamageEntries, d => d.MonsterId == 989);
+            Assert.True(fccDd.HasExactHitProbability);
+            Assert.Equal(0.50, fccDd.HitProbabilityMin, precision: 6);
+            Assert.Equal(0.50, fccDd.HitProbabilityMax, precision: 6);
+
+            // 4) Medium (#4): Guard@6 -> Piñata on 13-HP actor retains exact 50.00% (same as 12 HP)!
+            var p1Hp13 = MakePlayer(1, slot: 0, landId: 0, hp: 13, maxHp: 13);
+            g1.ActionOrderRank = 1;
+            pin1.ActionOrderRank = 2;
+            var resGuard13Pin = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { g1, pin1 }, new[] { p1Hp13 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var pin13Dd = Assert.Single(resGuard13Pin.DirectDamageEntries, d => d.MonsterId == 980);
+            Assert.True(pin13Dd.HasExactHitProbability);
+            Assert.Equal(0.50, pin13Dd.HitProbabilityMin, precision: 6);
+            Assert.Equal(0.50, pin13Dd.HitProbabilityMax, precision: 6);
+            Assert.Contains("50.00%", resGuard13Pin.FormattedCardText);
+
+            // 5) Low (#5): LiveAttack = int.MaxValue on portal (both cap <= 256 and cap > 256) never throws!
+            var fcMax = MakeMonster(990, MonsterDiceModel.HeroIdFirecracker_1016, 1, weight: 10, cdRem: 0, cdKnown: true);
+            fcMax.ActionOrderRank = 1; fcMax.HasLiveAttack = true; fcMax.LiveAttack = int.MaxValue;
+            fcMax.IsNormalAggressive = false; fcMax.InitiatesMovementCombat = false; fcMax.DiceMode = MonsterDiceMode.ImmovableZero;
+            var p1Unk10 = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: 10); p1Unk10.HasHp = false;
+            var resIntMax10 = LandingThreatPredictor.EvaluateCandidate(line7, new[] { fcMax }, new[] { p1Unk10 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal012 });
+            Assert.True(resIntMax10.DirectDamageLethalCertain);
+            var p1Unk300 = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: 300); p1Unk300.HasHp = false;
+            var resIntMax300 = LandingThreatPredictor.EvaluateCandidate(line7, new[] { fcMax }, new[] { p1Unk300 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal012 });
+            Assert.True(resIntMax300.DirectDamageLethalCertain);
+        }
+
+        [Fact]
+        public void V14_R1_ReReview10_SymmetricTeammateBounds_EpistemicExpectedAttacks_WhetstoneExactProb_AndOverflowHardening()
+        {
+            var pinBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1, 2, 6 }),
+                new LandNodeSnapshot(1, new[] { 0, 2, 3 }),
+                new LandNodeSnapshot(2, new[] { 1, 0 }),
+                new LandNodeSnapshot(3, new[] { 1, 4 }),
+                new LandNodeSnapshot(4, new[] { 3, 5 }),
+                new LandNodeSnapshot(5, new[] { 4 }),
+                new LandNodeSnapshot(6, new[] { 0 })
+            });
+
+            // 1) High (#1): 1-HP actor@0, 1-HP teammate@1, Piñata -> Guard@2 (and two Guards@2):
+            //    Surviving-teammate assumption applies symmetrically to MinAnyAttackProbability and AnyAttackProbability!
+            var p1Hp1 = MakePlayer(1, slot: 0, landId: 0, hp: 1, maxHp: 10);
+            var tmHp1At1 = MakePlayer(2, slot: 1, landId: 1, hp: 1, maxHp: 10);
+            var pin0 = MakeMonster(991, MonsterDiceModel.HeroIdPinata_1040, 0, weight: 40, cdRem: 0, cdKnown: true);
+            pin0.FromLandId = 2; pin0.ActionOrderRank = 1; pin0.IsNormalAggressive = false; pin0.InitiatesMovementCombat = false; pin0.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var g2a = new MonsterState
+            {
+                MonsterId = 992, HeroId = 1002, Name = "Guard2A", CurrentLandId = 2, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 30, SpawnSequence = 2
+            };
+            var resOneGuard = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, g2a }, new[] { p1Hp1, tmHp1At1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.25, resOneGuard.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.25, resOneGuard.AnyAttackProbability, precision: 6);
+            Assert.True(resOneGuard.MinAnyAttackProbability <= resOneGuard.AnyAttackProbability + 1e-12);
+
+            var g2b = new MonsterState
+            {
+                MonsterId = 993, HeroId = 1002, Name = "Guard2B", CurrentLandId = 2, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 20, SpawnSequence = 3
+            };
+            var resTwoGuards = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, g2a, g2b }, new[] { p1Hp1, tmHp1At1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.375, resTwoGuards.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.375, resTwoGuards.AnyAttackProbability, precision: 6);
+            Assert.True(resTwoGuards.MinAnyAttackProbability <= resTwoGuards.AnyAttackProbability + 1e-12);
+
+            // 2) Medium (#2): 3/4-HP actor@0, shielded 3-HP teammate@6: Guard1@6 -> Piñata -> Guard2@6 -> FC(6)@0 -> Guard3@6
+            //    Check fixed-HP continuations (hp=1 -> 1.0, hp=2 -> 1.0, hp=3 -> 1.5~2.0) AND combined 2.00~3.00 (NOT 1.75)!
+            var tmSh3 = MakePlayer(2, slot: 1, landId: 6, hp: 3, maxHp: 10);
+            tmSh3.HasSkillDamageInvuln = true;
+            var g6a = new MonsterState
+            {
+                MonsterId = 994, HeroId = 1002, Name = "G6A", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 50, SpawnSequence = 1
+            };
+            pin0.ActionOrderRank = 2;
+            var g6b = new MonsterState
+            {
+                MonsterId = 995, HeroId = 1002, Name = "G6B", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 30, SpawnSequence = 3
+            };
+            var fc6 = MakeMonster(996, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 20, cdRem: 0, cdKnown: true);
+            fc6.ActionOrderRank = 4; fc6.HasLiveAttack = true; fc6.LiveAttack = 6;
+            fc6.IsNormalAggressive = false; fc6.InitiatesMovementCombat = false; fc6.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g6c = new MonsterState
+            {
+                MonsterId = 997, HeroId = 1002, Name = "G6C", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 5, ActionWeight = 10, SpawnSequence = 5
+            };
+            var cont1 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, g6b, fc6, g6c }, new[] { MakePlayer(1, 0, 0, hp: 1, maxHp: 4), tmSh3 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            var cont2 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, g6b, fc6, g6c }, new[] { MakePlayer(1, 0, 0, hp: 2, maxHp: 4), tmSh3 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            var cont3 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, g6b, fc6, g6c }, new[] { MakePlayer(1, 0, 0, hp: 3, maxHp: 4), tmSh3 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(1.00, cont1.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.00, cont2.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.50, cont3.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.00, cont3.ExpectedAttackCount, precision: 6);
+
+            var resFullSeq = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { g6a, pin0, g6b, fc6, g6c }, new[] { MakePlayer(1, 0, 0, hp: 3, maxHp: 4), tmSh3 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(2.00, resFullSeq.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(3.00, resFullSeq.ExpectedAttackCount, precision: 6);
+
+            // 3) Medium (#3): Whetstone + unknown HP MaxHp=25 + Piñata -> exact 50.00% hit prob with 1~2伤!
+            var p1Whet25 = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: 25);
+            p1Whet25.HasHp = false;
+            p1Whet25.HasWhetstoneBuff = true;
+            pin0.ActionOrderRank = 1;
+            var resWhet25 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0 }, new[] { p1Whet25 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var whetDd = Assert.Single(resWhet25.DirectDamageEntries);
+            Assert.True(whetDd.HasExactHitProbability);
+            Assert.Equal(0.50, whetDd.HitProbabilityMin, precision: 6);
+            Assert.Equal(0.50, whetDd.HitProbabilityMax, precision: 6);
+            Assert.Equal(1, whetDd.MinDamage);
+            Assert.Equal(2, whetDd.MaxDamage);
+            Assert.Contains("1~2伤 (50.00%)", resWhet25.FormattedCardText);
+
+            // 4) Low (#4): Line 0-6, unknown-HP actor@0 (MaxHp=25), 10-HP tm@1, 2-dmg FC@1 -> entry stays 2伤 (可能), total 0~2!
+            var line7 = BuildLineBoard(7);
+            var p1Unk25 = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: 25); p1Unk25.HasHp = false;
+            var tm10 = MakePlayer(2, slot: 1, landId: 1, hp: 10, maxHp: 10);
+            var fc2Dmg = MakeMonster(998, MonsterDiceModel.HeroIdFirecracker_1016, 1, weight: 10, cdRem: 0, cdKnown: true);
+            fc2Dmg.ActionOrderRank = 1; fc2Dmg.HasLiveAttack = true; fc2Dmg.LiveAttack = 2;
+            fc2Dmg.IsNormalAggressive = false; fc2Dmg.InitiatesMovementCombat = false; fc2Dmg.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resCap25PerHit = LandingThreatPredictor.EvaluateCandidate(line7, new[] { fc2Dmg }, new[] { p1Unk25, tm10 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var fc2Entry = Assert.Single(resCap25PerHit.DirectDamageEntries);
+            Assert.Equal(2, fc2Entry.MinDamage);
+            Assert.Equal(2, fc2Entry.MaxDamage);
+            Assert.Equal(0, resCap25PerHit.TotalDirectDamageMin);
+            Assert.Equal(2, resCap25PerHit.TotalDirectDamageMax);
+            Assert.Contains("2伤 (可能)", resCap25PerHit.FormattedCardText);
+
+            // 5) Low (#5): Consecutive 1-dmg + int.MaxValue-dmg Firecrackers saturate at int.MaxValue (NOT wrapping to 10)!
+            var fcOne = MakeMonster(999, MonsterDiceModel.HeroIdFirecracker_1016, 1, weight: 20, cdRem: 0, cdKnown: true);
+            fcOne.ActionOrderRank = 1; fcOne.HasLiveAttack = true; fcOne.LiveAttack = 1;
+            fcOne.IsNormalAggressive = false; fcOne.InitiatesMovementCombat = false; fcOne.DiceMode = MonsterDiceMode.ImmovableZero;
+            var fcIntMax = MakeMonster(1000, MonsterDiceModel.HeroIdFirecracker_1016, 1, weight: 10, cdRem: 0, cdKnown: true);
+            fcIntMax.ActionOrderRank = 2; fcIntMax.HasLiveAttack = true; fcIntMax.LiveAttack = int.MaxValue;
+            fcIntMax.IsNormalAggressive = false; fcIntMax.InitiatesMovementCombat = false; fcIntMax.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resSat = LandingThreatPredictor.EvaluateCandidate(line7, new[] { fcOne, fcIntMax }, new[] { MakePlayer(1, 0, 0, hp: 10, maxHp: 10) }, 1, 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(int.MaxValue, resSat.TotalDirectDamageMin);
+            Assert.Equal(int.MaxValue, resSat.TotalDirectDamageMax);
+
+            // 6) Low (#6): int.MaxValue vuln stacks + TrueCulprit stays lethal; int.MaxValue flat red + MapMinusTwo stays 0 dmg!
+            var p1VulnMax = MakePlayer(1, 0, 0, hp: 5, maxHp: 5);
+            p1VulnMax.SkillDamageVulnStacks = int.MaxValue;
+            p1VulnMax.HasTrueCulpritMark = true;
+            var resVulnMax = LandingThreatPredictor.EvaluateCandidate(line7, new[] { fcOne }, new[] { p1VulnMax }, 1, 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.True(resVulnMax.DirectDamageLethalCertain);
+            Assert.False(resVulnMax.IsSafe);
+
+            var p1RedMax = MakePlayer(1, 0, 0, hp: 5, maxHp: 5);
+            p1RedMax.SkillDamageExtraFlatReduction = int.MaxValue;
+            p1RedMax.HasMapDamageMinusTwo = true;
+            var resRedMax = LandingThreatPredictor.EvaluateCandidate(line7, new[] { fcOne }, new[] { p1RedMax }, 1, 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.True(resRedMax.IsSafe);
+            Assert.Equal(0, resRedMax.TotalDirectDamageMax);
+
+            // 7) Low (#7): int.MaxValue-HP actor on +2 Heal tile facing 1-dmg Firecracker stays 1伤 (NOT overflowing to 安全)!
+            var p1MaxHp = MakePlayer(1, 0, 0, hp: int.MaxValue, maxHp: int.MaxValue);
+            var resHealOverflow = LandingThreatPredictor.EvaluateCandidate(line7, new[] { fcOne }, new[] { p1MaxHp }, 1, 0,
+                context: new LandingEvaluationContext
+                {
+                    Difficulty = 4,
+                    TileLandTypes = new Dictionary<int, int> { [0] = LandingEvaluationContext.LandTypeHeal }
+                });
+            Assert.False(resHealOverflow.IsSafe);
+            Assert.Equal(1, resHealOverflow.TotalDirectDamageMin);
+            Assert.Equal(1, resHealOverflow.TotalDirectDamageMax);
+
+            // 8) Low (#8): Unknown uncapped HP + 200,000 brew heal aborts AddRange early at 320 samples (no runaway allocation)!
+            var p1UnkUnb = MakePlayer(1, 0, 0, hp: 0, maxHp: 0); p1UnkUnb.HasHp = false;
+            var resHugeHeal = LandingThreatPredictor.EvaluateCandidate(line7, new[] { fcOne }, new[] { p1UnkUnb }, 1, 0,
+                context: new LandingEvaluationContext
+                {
+                    Difficulty = 4,
+                    TileBrewHealTotals = new Dictionary<int, int> { [0] = 200_000 }
+                });
+            Assert.Equal(1, resHugeHeal.TotalDirectDamageMin);
+            Assert.Equal(1, resHugeHeal.TotalDirectDamageMax);
+        }
+
+        [Fact]
+        public void V14_R1_ReReview11_SurvivingTeammateExplicitRule_JointMaxExpected_And64BitEdgeCases()
+        {
+            // 1a) High (#1) under explicit v1.4.0 surviving-teammate rule:
+            //     Line 0-1-2, 3/3-HP actor (slot 0) at 0, 5/5-HP living teammate (slot 1) at 2:
+            //     FC(5)@2 -> Guard1@1(from 2) -> FC(1)@0 -> Guard2@1(from 2).
+            //     Teammate survives FC(5) at 1 HP (NOT dead!). Guard1 matches cleanly and drops actor to {1, 2, 3}.
+            //     At actor hp = 1, slot 0 ties slot 1 (1 HP) -> FC(1) kills actor -> LethalRisk = true, 1.00~2.00!
+            var line3 = BuildLineBoard(3);
+            var fc5At2 = MakeMonster(1101, MonsterDiceModel.HeroIdFirecracker_1016, 2, weight: 40, cdRem: 0, cdKnown: true);
+            fc5At2.ActionOrderRank = 1; fc5At2.HasLiveAttack = true; fc5At2.LiveAttack = 5;
+            fc5At2.IsNormalAggressive = false; fc5At2.InitiatesMovementCombat = false; fc5At2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g1At1 = new MonsterState
+            {
+                MonsterId = 1102, HeroId = 1002, Name = "Guard1", CurrentLandId = 1, FromLandId = 2,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 30, SpawnSequence = 2
+            };
+            var fc1At0 = MakeMonster(1103, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 20, cdRem: 0, cdKnown: true);
+            fc1At0.ActionOrderRank = 3; fc1At0.HasLiveAttack = true; fc1At0.LiveAttack = 1;
+            fc1At0.IsNormalAggressive = false; fc1At0.InitiatesMovementCombat = false; fc1At0.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g2At1 = new MonsterState
+            {
+                MonsterId = 1104, HeroId = 1002, Name = "Guard2", CurrentLandId = 1, FromLandId = 2,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 4, ActionWeight = 10, SpawnSequence = 4
+            };
+            var resSlot0Actor = LandingThreatPredictor.EvaluateCandidate(
+                line3, new[] { fc5At2, g1At1, fc1At0, g2At1 },
+                new[] { MakePlayer(1, slot: 0, landId: 0, hp: 3, maxHp: 3), MakePlayer(2, slot: 1, landId: 2, hp: 5, maxHp: 5) },
+                1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.True(resSlot0Actor.DirectDamageLethalRisk);
+            Assert.False(resSlot0Actor.DirectDamageLethalCertain);
+            Assert.Equal(1.00, resSlot0Actor.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.00, resSlot0Actor.ExpectedAttackCount, precision: 6);
+
+            // 1b) Direct-damage surviving-teammate influence assertion: flip seats so teammate is slot 0 (5/5 HP at 2)
+            //     and actor is slot 1 (3/3 HP at 0). Teammate survives FC(5) at 1 HP (slot 0) and STILL participates
+            //     in FC(1)'s target selection: when Guard1 drops actor (slot 1) to 1 HP, surviving slot-0 teammate wins
+            //     the 1-HP tie and absorbs FC(1) -> actor CANNOT die (LethalRisk = false) and takes exact 2.00 attacks!
+            var resSlot1Actor = LandingThreatPredictor.EvaluateCandidate(
+                line3, new[] { fc5At2, g1At1, fc1At0, g2At1 },
+                new[] { MakePlayer(2, slot: 0, landId: 2, hp: 5, maxHp: 5), MakePlayer(1, slot: 1, landId: 0, hp: 3, maxHp: 3) },
+                1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.False(resSlot1Actor.DirectDamageLethalRisk);
+            Assert.Equal(2.00, resSlot1Actor.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.00, resSlot1Actor.ExpectedAttackCount, precision: 6);
+
+            // Control: initially dead teammate (IsAlive = false) does NOT revive -> FC(5) kills actor immediately!
+            var deadTm0 = MakePlayer(2, slot: 0, landId: 2, hp: 0, maxHp: 5);
+            deadTm0.IsAlive = false;
+            var resDeadTmControl = LandingThreatPredictor.EvaluateCandidate(
+                line3, new[] { fc5At2, g1At1, fc1At0, g2At1 },
+                new[] { deadTm0, MakePlayer(1, slot: 1, landId: 0, hp: 3, maxHp: 3) },
+                1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.True(resDeadTmControl.DirectDamageLethalCertain);
+            Assert.Equal(0.0, resDeadTmControl.ExpectedAttackCount, precision: 6);
+
+            // 1c) Movement-combat (normal attack) surviving-teammate influence assertion:
+            //     Line 0..5, 2-HP actor (slot 1) at 0, 2-HP living teammate (slot 0) at 2:
+            //     Guard1@3(from 4) attacks teammate@2 -> Firecracker(2)@1 -> Guard2@4(from 5).
+            //     Teammate survives Guard1 with HP in [1, 2], still blocks Guard2 (0% movement threat to actor) AND
+            //     still competes for Firecracker(2) (so Firecracker is NOT certain to hit actor: 0%~100%, LethalRisk=true, LethalCertain=false)!
+            var line6 = BuildLineBoard(6);
+            var gHitTm = new MonsterState
+            {
+                MonsterId = 1105, HeroId = 1002, Name = "GuardHitTm", CurrentLandId = 3, FromLandId = 4,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 30, SpawnSequence = 1
+            };
+            var fc2Mid = MakeMonster(1106, MonsterDiceModel.HeroIdFirecracker_1016, 1, weight: 20, cdRem: 0, cdKnown: true);
+            fc2Mid.ActionOrderRank = 2; fc2Mid.HasLiveAttack = true; fc2Mid.LiveAttack = 2;
+            fc2Mid.IsNormalAggressive = false; fc2Mid.InitiatesMovementCombat = false; fc2Mid.DiceMode = MonsterDiceMode.ImmovableZero;
+            var gBlocked = new MonsterState
+            {
+                MonsterId = 1107, HeroId = 1002, Name = "GuardBlocked", CurrentLandId = 4, FromLandId = 5,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 10, SpawnSequence = 3
+            };
+            var resAfterNormalAtk = LandingThreatPredictor.EvaluateCandidate(
+                line6, new[] { gHitTm, fc2Mid, gBlocked },
+                new[] { MakePlayer(2, slot: 0, landId: 2, hp: 2, maxHp: 2), MakePlayer(1, slot: 1, landId: 0, hp: 2, maxHp: 2) },
+                1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.0, resAfterNormalAtk.AnyAttackProbability, precision: 6);
+            Assert.Empty(resAfterNormalAtk.Entries);
+            Assert.True(resAfterNormalAtk.DirectDamageLethalRisk);
+            Assert.False(resAfterNormalAtk.DirectDamageLethalCertain);
+            var fc2MidEntry = Assert.Single(resAfterNormalAtk.DirectDamageEntries);
+            Assert.Equal(0.0, fc2MidEntry.HitProbabilityMin, precision: 6);
+            Assert.Equal(1.0, fc2MidEntry.HitProbabilityMax, precision: 6);
+
+            // 2) Medium (#2): Joint expected-count upper bound does NOT sum incompatible surviving HPs:
+            //    pinBoard, 3/4-HP actor@0, unshielded 2-HP teammate@6: Guard1@6 -> Piñata@0(from 2) -> Guard2@2 -> FC(4)@0 -> Guard3@6.
+            var pinBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1, 2, 6 }),
+                new LandNodeSnapshot(1, new[] { 0, 2, 3 }),
+                new LandNodeSnapshot(2, new[] { 1, 0 }),
+                new LandNodeSnapshot(3, new[] { 1, 4 }),
+                new LandNodeSnapshot(4, new[] { 3, 5 }),
+                new LandNodeSnapshot(5, new[] { 4 }),
+                new LandNodeSnapshot(6, new[] { 0 })
+            });
+            var tm2At6 = MakePlayer(2, slot: 1, landId: 6, hp: 2, maxHp: 10);
+            var g6First = new MonsterState
+            {
+                MonsterId = 1108, HeroId = 1002, Name = "G6First", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 50, SpawnSequence = 1
+            };
+            var pinMid = MakeMonster(1109, MonsterDiceModel.HeroIdPinata_1040, 0, weight: 40, cdRem: 0, cdKnown: true);
+            pinMid.FromLandId = 2; pinMid.ActionOrderRank = 2; pinMid.IsNormalAggressive = false; pinMid.InitiatesMovementCombat = false; pinMid.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var g2Mid = new MonsterState
+            {
+                MonsterId = 1110, HeroId = 1002, Name = "G2Mid", CurrentLandId = 2, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 30, SpawnSequence = 3
+            };
+            var fc4At0 = MakeMonster(1111, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 20, cdRem: 0, cdKnown: true);
+            fc4At0.ActionOrderRank = 4; fc4At0.HasLiveAttack = true; fc4At0.LiveAttack = 4;
+            fc4At0.IsNormalAggressive = false; fc4At0.InitiatesMovementCombat = false; fc4At0.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g6Last = new MonsterState
+            {
+                MonsterId = 1112, HeroId = 1002, Name = "G6Last", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 5, ActionWeight = 10, SpawnSequence = 5
+            };
+            var c1 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pinMid, g2Mid, fc4At0, g6Last }, new[] { MakePlayer(1, 0, 0, hp: 1, maxHp: 4), tm2At6 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            var c2 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pinMid, g2Mid, fc4At0, g6Last }, new[] { MakePlayer(1, 0, 0, hp: 2, maxHp: 4), tm2At6 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            var c3 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pinMid, g2Mid, fc4At0, g6Last }, new[] { MakePlayer(1, 0, 0, hp: 3, maxHp: 4), tm2At6 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            double exactMaxJoint = 1.0 + Math.Max(c1.ExpectedAttackCount, Math.Max(c2.ExpectedAttackCount, c3.ExpectedAttackCount));
+            double exactMinJoint = 1.0 + Math.Min(c1.ExpectedAttackCountMin, Math.Min(c2.ExpectedAttackCountMin, c3.ExpectedAttackCountMin));
+            var resJointMax = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { g6First, pinMid, g2Mid, fc4At0, g6Last }, new[] { MakePlayer(1, 0, 0, hp: 3, maxHp: 4), tm2At6 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(exactMinJoint, resJointMax.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(exactMaxJoint, resJointMax.ExpectedAttackCount, precision: 6);
+            Assert.Equal(1.475, resJointMax.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.425, resJointMax.ExpectedAttackCount, precision: 6);
+
+            // 3) Low (#3): Partner 306 + SkillDamageExtraFlatReduction = int.MaxValue stays 0 dmg (safe, no wrap)!
+            var p306Actor = MakePlayer(1, 0, 0, hp: 5, maxHp: 5);
+            p306Actor.HasPartner306ReduceBuff = true;
+            p306Actor.SkillDamageExtraFlatReduction = int.MaxValue;
+            var p306Tm = MakePlayer(2, 1, 1, hp: 1, maxHp: 5);
+            p306Tm.HeroId = MonsterDiceModel.HeroIdPartner306;
+            var fc5At0 = MakeMonster(1113, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 10, cdRem: 0, cdKnown: true);
+            fc5At0.ActionOrderRank = 1; fc5At0.HasLiveAttack = true; fc5At0.LiveAttack = 5;
+            fc5At0.IsNormalAggressive = false; fc5At0.InitiatesMovementCombat = false; fc5At0.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resP306Max = LandingThreatPredictor.EvaluateCandidate(line3, new[] { fc5At0 }, new[] { p306Actor, p306Tm }, 1, 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.True(resP306Max.IsSafe);
+            Assert.Equal(0, resP306Max.TotalDirectDamageMax);
+
+            // 4) Low (#4): Brew 2,147,483,646 + +2 Heal tile does NOT wrap -> 1/10-HP actor heals to 10 HP & survives 2-dmg FC!
+            var fc2At0 = MakeMonster(1114, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 10, cdRem: 0, cdKnown: true);
+            fc2At0.ActionOrderRank = 1; fc2At0.HasLiveAttack = true; fc2At0.LiveAttack = 2;
+            fc2At0.IsNormalAggressive = false; fc2At0.InitiatesMovementCombat = false; fc2At0.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resBrewLandHeal = LandingThreatPredictor.EvaluateCandidate(
+                line3, new[] { fc2At0 }, new[] { MakePlayer(1, 0, 0, hp: 1, maxHp: 10) }, 1, 0,
+                context: new LandingEvaluationContext
+                {
+                    Difficulty = 4,
+                    TileLandTypes = new Dictionary<int, int> { [0] = LandingEvaluationContext.LandTypeHeal },
+                    TileBrewHealTotals = new Dictionary<int, int> { [0] = 2_147_483_646 }
+                });
+            Assert.False(resBrewLandHeal.DirectDamageLethalRisk);
+            Assert.False(resBrewLandHeal.DirectDamageLethalCertain);
+
+            // 5) Low (#5): Triangle 0-1-2-0, Piñata@2(from 1), int.MaxValue-HP actor@0 with 1,073,741,822 vuln stacks -> saturates to int.MaxValue (NOT 0伤)!
+            var tri = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1, 2 }),
+                new LandNodeSnapshot(1, new[] { 0, 2 }),
+                new LandNodeSnapshot(2, new[] { 0, 1 })
+            });
+            var pTri = MakePlayer(1, 0, 0, hp: int.MaxValue, maxHp: int.MaxValue);
+            pTri.SkillDamageVulnStacks = 1_073_741_822;
+            var pinTri = MakeMonster(1115, MonsterDiceModel.HeroIdPinata_1040, 2, weight: 10, cdRem: 0, cdKnown: true);
+            pinTri.FromLandId = 1; pinTri.ActionOrderRank = 1; pinTri.IsNormalAggressive = false; pinTri.InitiatesMovementCombat = false; pinTri.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var resTriPin = LandingThreatPredictor.EvaluateCandidate(tri, new[] { pinTri }, new[] { pTri }, 1, 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            var triDd = Assert.Single(resTriPin.DirectDamageEntries);
+            Assert.Equal(int.MaxValue, triDd.MinDamage);
+            Assert.Equal(int.MaxValue, triDd.MaxDamage);
+            Assert.Equal(int.MaxValue, resTriPin.TotalDirectDamageMin);
+
+            // 6) Low (#6): Known int.MaxValue-HP actor on -2 BloodLoss tile + 2,147,483,645-dmg FC + Guard@1 -> certain lethal & 0 Guard attacks!
+            var fcExhaust = MakeMonster(1116, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 20, cdRem: 0, cdKnown: true);
+            fcExhaust.ActionOrderRank = 1; fcExhaust.HasLiveAttack = true; fcExhaust.LiveAttack = 2_147_483_645;
+            fcExhaust.IsNormalAggressive = false; fcExhaust.InitiatesMovementCombat = false; fcExhaust.DiceMode = MonsterDiceMode.ImmovableZero;
+            var gAfterBlood = new MonsterState
+            {
+                MonsterId = 1117, HeroId = 1002, Name = "GuardAfterBlood", CurrentLandId = 1, FromLandId = 2,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var resBloodMax = LandingThreatPredictor.EvaluateCandidate(
+                line3, new[] { fcExhaust, gAfterBlood }, new[] { MakePlayer(1, 0, 0, hp: int.MaxValue, maxHp: int.MaxValue) }, 1, 0,
+                context: new LandingEvaluationContext
+                {
+                    Difficulty = 4,
+                    TileLandTypes = new Dictionary<int, int> { [0] = LandingEvaluationContext.LandTypeBloodLoss }
+                });
+            Assert.True(resBloodMax.DirectDamageLethalCertain);
+            Assert.Equal(0.0, resBloodMax.AnyAttackProbability, precision: 6);
+            Assert.Equal(0.0, resBloodMax.ExpectedAttackCount, precision: 6);
+        }
+
+        [Fact]
+        public void V14_R1_ReReview12_CraneUnplacedTm_PinataDisjointTiles_UntargetableP306_Combat13Hp_AndRemainingEdgeCases()
+        {
+            // 1) High (#1): Unplaced living teammate teleported by Crane to known Born tile MUST block subsequent movement!
+            //    Line 0..3, 5-HP actor@0 (Born 0), living 2-HP teammate at -1 (Born 1), ready Crane@1(from 0) -> Guard@2(from 3).
+            //    Every tile 0..3 is within Crane range <= 3 -> teammate survives at 1 HP on tile 1 and blocks Guard@2 -> 0%!
+            var line4 = BuildLineBoard(4);
+            var actorCrane = MakePlayer(1, slot: 0, landId: 0, hp: 5, maxHp: 10);
+            actorCrane.BornLandId = 0;
+            var tmUnplacedBorn1 = MakePlayer(2, slot: 1, landId: -1, hp: 2, maxHp: 10);
+            tmUnplacedBorn1.BornLandId = 1;
+            var crane1 = MakeMonster(1201, MonsterDiceModel.HeroIdCrane_1045, 1, weight: 20, cdRem: 0, cdKnown: true);
+            crane1.FromLandId = 0; crane1.ActionOrderRank = 1;
+            var guard2 = new MonsterState
+            {
+                MonsterId = 1202, HeroId = 1002, Name = "Guard2", CurrentLandId = 2, FromLandId = 3,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var resCraneUnp = LandingThreatPredictor.EvaluateCandidate(
+                line4, new[] { crane1, guard2 }, new[] { actorCrane, tmUnplacedBorn1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.0, resCraneUnp.AnyAttackProbability, precision: 6);
+            Assert.Empty(resCraneUnp.Entries);
+            // Cross-check against all 4 concrete starting tiles:
+            for (int tStart = 0; tStart < 4; tStart++)
+            {
+                var tmConcrete = MakePlayer(2, slot: 1, landId: tStart, hp: 2, maxHp: 10);
+                tmConcrete.BornLandId = 1;
+                var resConcrete = LandingThreatPredictor.EvaluateCandidate(
+                    line4, new[] { crane1, guard2 }, new[] { actorCrane, tmConcrete }, 1, candidateLandId: 0,
+                    context: new LandingEvaluationContext { Difficulty = 4 });
+                Assert.Equal(0.0, resConcrete.AnyAttackProbability, precision: 6);
+            }
+            // Partial-range control (Line 0..6): teammate could start on 5/6 (out of Crane range) -> 0%..90%!
+            var line7 = BuildLineBoard(7);
+            var resCranePartial = LandingThreatPredictor.EvaluateCandidate(
+                line7, new[] { crane1, guard2 }, new[] { actorCrane, tmUnplacedBorn1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.0, resCranePartial.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.90, resCranePartial.AnyAttackProbability, precision: 6);
+
+            // 2) High (#2): Disjoint Piñata routes MUST intersect feasible unknown tiles for a stationary skill-only teammate!
+            //    Line 0..10, 2-HP actor@5, living 5-HP teammate@-1 (IsTargetable=false, IsSkillTargetable=true):
+            //    Piñata@0 -> Piñata@10 -> Pirate@5 -> routes {1..4} & {9..6} are disjoint -> teammate stays 3..5 HP > 2 -> 0 dmg!
+            var line11 = BuildLineBoard(11);
+            var actorAt5 = MakePlayer(1, slot: 0, landId: 5, hp: 2, maxHp: 10);
+            var tmSkillOnly = MakePlayer(2, slot: 1, landId: -1, hp: 5, maxHp: 10);
+            tmSkillOnly.IsTargetable = false;
+            tmSkillOnly.IsSkillTargetable = true;
+            tmSkillOnly.CanBeAttacked = false;
+            var pin0 = MakeMonster(1203, MonsterDiceModel.HeroIdPinata_1040, 0, weight: 30, cdRem: 0, cdKnown: true);
+            pin0.ActionOrderRank = 1; pin0.IsNormalAggressive = false; pin0.InitiatesMovementCombat = false; pin0.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var pin10 = MakeMonster(1204, MonsterDiceModel.HeroIdPinata_1040, 10, weight: 20, cdRem: 0, cdKnown: true);
+            pin10.ActionOrderRank = 2; pin10.IsNormalAggressive = false; pin10.InitiatesMovementCombat = false; pin10.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var pirate5 = MakeMonster(1205, MonsterDiceModel.HeroIdPirateBoss_1004, 5, weight: 10, cdRem: 0, cdKnown: true);
+            pirate5.ActionOrderRank = 3; pirate5.IsNormalAggressive = false; pirate5.InitiatesMovementCombat = false; pirate5.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resDisjointPin = LandingThreatPredictor.EvaluateCandidate(
+                line11, new[] { pin0, pin10, pirate5 }, new[] { actorAt5, tmSkillOnly }, 1, candidateLandId: 5,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0, resDisjointPin.TotalDirectDamageMax);
+            Assert.False(resDisjointPin.DirectDamageLethalRisk);
+            Assert.True(resDisjointPin.IsSafe);
+
+            // 3) High (#3): Living untargetable unplaced Partner 306 MUST be retained for passive aura resolution!
+            //    Line 0..2, 2-HP actor@0 (HasPartner306ReduceBuff=true), living Partner 306@-1 (all 3 target flags false):
+            //    FC(2)@0 -> Guard@1(from 2) -> every tile in aura range -> 1 dmg (survives!), 1 Guard attack!
+            var line3 = BuildLineBoard(3);
+            var actorP306 = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10);
+            actorP306.HasPartner306ReduceBuff = true;
+            var p306Untargetable = MakePlayer(2, slot: 1, landId: -1, hp: 5, maxHp: 10);
+            p306Untargetable.HeroId = MonsterDiceModel.HeroIdPartner306;
+            p306Untargetable.IsTargetable = false;
+            p306Untargetable.IsSkillTargetable = false;
+            p306Untargetable.CanBeAttacked = false;
+            var fc2 = MakeMonster(1206, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 20, cdRem: 0, cdKnown: true);
+            fc2.ActionOrderRank = 1; fc2.HasLiveAttack = true; fc2.LiveAttack = 2;
+            fc2.IsNormalAggressive = false; fc2.InitiatesMovementCombat = false; fc2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g1From2 = new MonsterState
+            {
+                MonsterId = 1207, HeroId = 1002, Name = "Guard1", CurrentLandId = 1, FromLandId = 2,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var resUntargetP306 = LandingThreatPredictor.EvaluateCandidate(
+                line3, new[] { fc2, g1From2 }, new[] { actorP306, p306Untargetable }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(1, resUntargetP306.TotalDirectDamageMin);
+            Assert.Equal(1, resUntargetP306.TotalDirectDamageMax);
+            Assert.False(resUntargetP306.DirectDamageLethalRisk);
+            Assert.False(resUntargetP306.DirectDamageLethalCertain);
+            Assert.Equal(1.0, resUntargetP306.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.0, resUntargetP306.ExpectedAttackCount, precision: 6);
+
+            // 4) Medium (#4): Expected-count upper bound at 13 HP (and 25 HP!) preserves fixed combat surviving HP!
+            //    pinBoard, 13/13 actor (slot 1) at 0, 1/1 teammate (slot 0) at 6:
+            //    Guard@6 -> Piñata@0(from 2) -> FC(12)@0 -> Guard@6 -> exact 1.00..1.50 (NOT 1.00..2.00)!
+            var pinBoard = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1, 2, 6 }),
+                new LandNodeSnapshot(1, new[] { 0, 2, 3 }),
+                new LandNodeSnapshot(2, new[] { 1, 0 }),
+                new LandNodeSnapshot(3, new[] { 1, 4 }),
+                new LandNodeSnapshot(4, new[] { 3, 5 }),
+                new LandNodeSnapshot(5, new[] { 4 }),
+                new LandNodeSnapshot(6, new[] { 0 })
+            });
+            var tm1At6 = MakePlayer(2, slot: 0, landId: 6, hp: 1, maxHp: 1);
+            var g6Start = new MonsterState
+            {
+                MonsterId = 1208, HeroId = 1002, Name = "G6Start", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 40, SpawnSequence = 1
+            };
+            var pinMid13 = MakeMonster(1209, MonsterDiceModel.HeroIdPinata_1040, 0, weight: 30, cdRem: 0, cdKnown: true);
+            pinMid13.FromLandId = 2; pinMid13.ActionOrderRank = 2; pinMid13.IsNormalAggressive = false; pinMid13.InitiatesMovementCombat = false; pinMid13.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var fc12At0 = MakeMonster(1210, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 20, cdRem: 0, cdKnown: true);
+            fc12At0.ActionOrderRank = 3; fc12At0.HasLiveAttack = true; fc12At0.LiveAttack = 12;
+            fc12At0.IsNormalAggressive = false; fc12At0.InitiatesMovementCombat = false; fc12At0.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g6End = new MonsterState
+            {
+                MonsterId = 1211, HeroId = 1002, Name = "G6End", CurrentLandId = 6, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 4, ActionWeight = 10, SpawnSequence = 4
+            };
+            var resHp13 = LandingThreatPredictor.EvaluateCandidate(
+                pinBoard, new[] { g6Start, pinMid13, fc12At0, g6End },
+                new[] { tm1At6, MakePlayer(1, slot: 1, landId: 0, hp: 13, maxHp: 13) },
+                1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(1.00, resHp13.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.50, resHp13.ExpectedAttackCount, precision: 6);
+            // High-HP (> 24) compact critical-HP control: 25/25 actor + FC(24) -> also exact 1.00..1.50!
+            var fc24At0 = MakeMonster(1212, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 20, cdRem: 0, cdKnown: true);
+            fc24At0.ActionOrderRank = 3; fc24At0.HasLiveAttack = true; fc24At0.LiveAttack = 24;
+            fc24At0.IsNormalAggressive = false; fc24At0.InitiatesMovementCombat = false; fc24At0.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resHp25 = LandingThreatPredictor.EvaluateCandidate(
+                pinBoard, new[] { g6Start, pinMid13, fc24At0, g6End },
+                new[] { tm1At6, MakePlayer(1, slot: 1, landId: 0, hp: 25, maxHp: 25) },
+                1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(1.00, resHp25.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.50, resHp25.ExpectedAttackCount, precision: 6);
+
+            // 5) Low (#5): Known MaxHp = int.MaxValue with HasHp = false MUST stay finite (certain death / 0 attacks)
+            //    both with an inactive unknown-ATK FC (CD=2) AND when interval fallback is forced by an active unknown-ATK FC!
+            var soleActorUnkIntMax = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: int.MaxValue);
+            soleActorUnkIntMax.HasHp = false;
+            var fcIntMax = MakeMonster(1213, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 30, cdRem: 0, cdKnown: true);
+            fcIntMax.ActionOrderRank = 1; fcIntMax.HasLiveAttack = true; fcIntMax.LiveAttack = int.MaxValue;
+            fcIntMax.IsNormalAggressive = false; fcIntMax.InitiatesMovementCombat = false; fcIntMax.DiceMode = MonsterDiceMode.ImmovableZero;
+            var fcInactiveUnk = MakeMonster(1214, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 5, cdRem: 2, cdKnown: true);
+            fcInactiveUnk.ActionOrderRank = 3; fcInactiveUnk.HasLiveAttack = false;
+            fcInactiveUnk.IsNormalAggressive = false; fcInactiveUnk.InitiatesMovementCombat = false; fcInactiveUnk.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resFiniteMaxInactive = LandingThreatPredictor.EvaluateCandidate(
+                line3, new[] { fcIntMax, g1From2, fcInactiveUnk }, new[] { soleActorUnkIntMax },
+                1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.True(resFiniteMaxInactive.DirectDamageLethalCertain);
+            Assert.Equal(0.0, resFiniteMaxInactive.ExpectedAttackCount, precision: 6);
+            var fcActiveUnk = MakeMonster(1215, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 5, cdRem: 0, cdKnown: true);
+            fcActiveUnk.ActionOrderRank = 3; fcActiveUnk.HasLiveAttack = false;
+            fcActiveUnk.IsNormalAggressive = false; fcActiveUnk.InitiatesMovementCombat = false; fcActiveUnk.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resFiniteMaxFallback = LandingThreatPredictor.EvaluateCandidate(
+                line3, new[] { fcIntMax, g1From2, fcActiveUnk }, new[] { soleActorUnkIntMax },
+                1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.True(resFiniteMaxFallback.DirectDamageLethalCertain);
+            Assert.Equal(0.0, resFiniteMaxFallback.ExpectedAttackCount, precision: 6);
+
+            // 6) Low (#6): Contradictory zero-HP teammate (IsAlive=true, HasHp=true, Hp=0) MUST NOT block movement (matches IsAlive=false -> 80%)!
+            var line6 = BuildLineBoard(6);
+            var tmZeroHpFlagTrue = MakePlayer(2, slot: 1, landId: 2, hp: 0, maxHp: 10);
+            tmZeroHpFlagTrue.IsAlive = true;
+            var tmDeadFlagFalse = MakePlayer(2, slot: 1, landId: 2, hp: 0, maxHp: 10);
+            tmDeadFlagFalse.IsAlive = false;
+            var g3From4 = new MonsterState
+            {
+                MonsterId = 1216, HeroId = 1002, Name = "Guard3", CurrentLandId = 3, FromLandId = 4,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 10, SpawnSequence = 1
+            };
+            var resZeroHpTrue = LandingThreatPredictor.EvaluateCandidate(
+                line6, new[] { g3From4 }, new[] { MakePlayer(1, 0, 0, hp: 10, maxHp: 10), tmZeroHpFlagTrue },
+                1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            var resDeadFalse = LandingThreatPredictor.EvaluateCandidate(
+                line6, new[] { g3From4 }, new[] { MakePlayer(1, 0, 0, hp: 10, maxHp: 10), tmDeadFlagFalse },
+                1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.80, resDeadFalse.AnyAttackProbability, precision: 6);
+            Assert.Equal(0.80, resZeroHpTrue.AnyAttackProbability, precision: 6);
+
+            // 7) Low (#7): Public long reduction overload saturates on long.MaxValue + map(-2) + uncond(-1) -> 0 dmg!
+            MonsterDiceModel.GetFeasibleSkillDamageBounds(
+                baseDamage: 1,
+                hasCompleteBuffInventory: true,
+                hasActiveShield1071101: false,
+                hasMapMinusTwo8000001: true,
+                hasUnconditionalMinusOne: true,
+                hasWhetstone50082: false,
+                hasWhetstoneActive5008202: false,
+                preHpMin: 10,
+                preHpMax: 10,
+                maxHp: 10,
+                hasNancyFirewall1201202: false,
+                hasNancyPassive1201301: false,
+                distanceSteps: 1,
+                hasVulnPlusOne2000801: false,
+                hasTrueCulpritPlusTwo10671302: false,
+                allowUnobservedTrueCulprit: false,
+                allowUnobservedMapMinusTwo: false,
+                extraFlatReductionMin: long.MaxValue,
+                extraFlatReductionMax: long.MaxValue,
+                vulnPlusOneStacks: 0,
+                out int minLongRedDmg,
+                out int maxLongRedDmg);
+            Assert.Equal(0, minLongRedDmg);
+            Assert.Equal(0, maxLongRedDmg);
+        }
+
+        [Fact]
+        public void V14_R1_ReReview13_UnplacedPursuit_Combat30Hp_TwoCranes_DisjointDinos_PinataPreRoute_IntMaxOom_IdleZeroHp_AndActorUntargetableCrane()
+        {
+            // 1) High (#1): Unplaced living targetable teammate can draw Guard through untargetable actor (0%..90%, NOT Safe)!
+            //    Bidirectional board: 0-1-2-5-6 and 1-3-4; Guard@0, P1@3 (IsTargetable=false, CanBeAttacked=true), P3@6, P2@-1 (targetable).
+            var forkDraw = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1 }),
+                new LandNodeSnapshot(1, new[] { 0, 2, 3 }),
+                new LandNodeSnapshot(2, new[] { 1, 5 }),
+                new LandNodeSnapshot(3, new[] { 1, 4 }),
+                new LandNodeSnapshot(4, new[] { 3 }),
+                new LandNodeSnapshot(5, new[] { 2, 6 }),
+                new LandNodeSnapshot(6, new[] { 5 })
+            });
+            var p1Untarget = MakePlayer(1, slot: 0, landId: 3, hp: 10, maxHp: 10);
+            p1Untarget.IsTargetable = false;
+            p1Untarget.CanBeAttacked = true;
+            var p2Unplaced = MakePlayer(2, slot: 1, landId: -1, hp: 10, maxHp: 10);
+            p2Unplaced.IsTargetable = true;
+            p2Unplaced.CanBeAttacked = true;
+            var p3At6 = MakePlayer(3, slot: 2, landId: 6, hp: 10, maxHp: 10);
+            var gDraw = new MonsterState
+            {
+                MonsterId = 1301, HeroId = 1002, Name = "GuardDraw", CurrentLandId = 0, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 10, SpawnSequence = 1
+            };
+            var resDraw = LandingThreatPredictor.EvaluateCandidate(
+                forkDraw, new[] { gDraw }, new[] { p1Untarget, p2Unplaced, p3At6 }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.False(resDraw.IsSafe);
+            Assert.Equal(0.0, resDraw.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.90, resDraw.AnyAttackProbability, precision: 6);
+            // Large-board (>96 nodes) fallback control: same fork with 95-tile tail attached to node 6 -> STILL 0%..90%!
+            var bigNodes = new List<LandNodeSnapshot>(102)
+            {
+                new LandNodeSnapshot(0, new[] { 1 }),
+                new LandNodeSnapshot(1, new[] { 0, 2, 3 }),
+                new LandNodeSnapshot(2, new[] { 1, 5 }),
+                new LandNodeSnapshot(3, new[] { 1, 4 }),
+                new LandNodeSnapshot(4, new[] { 3 }),
+                new LandNodeSnapshot(5, new[] { 2, 6 }),
+                new LandNodeSnapshot(6, new[] { 5, 7 })
+            };
+            for (int nid = 7; nid < 102; nid++)
+            {
+                bigNodes.Add(nid < 101
+                    ? new LandNodeSnapshot(nid, new[] { nid - 1, nid + 1 })
+                    : new LandNodeSnapshot(nid, new[] { nid - 1 }));
+            }
+            var bigForkDraw = new BoardGraph(bigNodes);
+            var resBigDraw = LandingThreatPredictor.EvaluateCandidate(
+                bigForkDraw, new[] { gDraw }, new[] { p1Untarget, p2Unplaced, p3At6 }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.False(resBigDraw.IsSafe);
+            Assert.Equal(0.0, resBigDraw.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.90, resBigDraw.AnyAttackProbability, precision: 6);
+
+            // 2) High (#2): Post-combat surviving HP sampling MUST NOT drop reachable 100-damage hit at 30 HP (or 60 HP)!
+            //    Line 0..6, 30-HP P1@0, 25-HP P2@6 with 28 flat skill reduction:
+            //    FC(38)@6 -> Guard@1(facing 0) -> FC(30)@3 -> FC(100)@3 -> P1 can take 100 dmg (0..100, LethalRisk=true)!
+            var line7 = BuildLineBoard(7);
+            var p1Hp30 = MakePlayer(1, slot: 0, landId: 0, hp: 30, maxHp: 30);
+            var p2Red28 = MakePlayer(2, slot: 1, landId: 6, hp: 25, maxHp: 25);
+            p2Red28.SkillDamageExtraFlatReduction = 28;
+            var fc38 = MakeMonster(1302, MonsterDiceModel.HeroIdFirecracker_1016, 6, weight: 40, cdRem: 0, cdKnown: true);
+            fc38.ActionOrderRank = 1; fc38.HasLiveAttack = true; fc38.LiveAttack = 38;
+            fc38.IsNormalAggressive = false; fc38.InitiatesMovementCombat = false; fc38.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g1To0 = new MonsterState
+            {
+                MonsterId = 1303, HeroId = 1002, Name = "Guard1", CurrentLandId = 1, FromLandId = 2,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 30, SpawnSequence = 2
+            };
+            var fc30 = MakeMonster(1304, MonsterDiceModel.HeroIdFirecracker_1016, 3, weight: 20, cdRem: 0, cdKnown: true);
+            fc30.ActionOrderRank = 3; fc30.HasLiveAttack = true; fc30.LiveAttack = 30;
+            fc30.IsNormalAggressive = false; fc30.InitiatesMovementCombat = false; fc30.DiceMode = MonsterDiceMode.ImmovableZero;
+            var fc100 = MakeMonster(1305, MonsterDiceModel.HeroIdFirecracker_1016, 3, weight: 10, cdRem: 0, cdKnown: true);
+            fc100.ActionOrderRank = 4; fc100.HasLiveAttack = true; fc100.LiveAttack = 100;
+            fc100.IsNormalAggressive = false; fc100.InitiatesMovementCombat = false; fc100.DiceMode = MonsterDiceMode.ImmovableZero;
+            var res30 = LandingThreatPredictor.EvaluateCandidate(
+                line7, new[] { fc38, g1To0, fc30, fc100 }, new[] { p1Hp30, p2Red28 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(100, res30.TotalDirectDamageMax);
+            Assert.True(res30.DirectDamageLethalRisk);
+            Assert.Contains(res30.DirectDamageEntries, e => e.MonsterId == 1305 && e.MaxDamage == 100);
+            // Above-30 sound-interval control: 60-HP P1 + 55-HP P2 (28 reduction) -> STILL preserves 100-dmg hit!
+            var p1Hp60 = MakePlayer(1, slot: 0, landId: 0, hp: 60, maxHp: 60);
+            var p2Hp55 = MakePlayer(2, slot: 1, landId: 6, hp: 55, maxHp: 55);
+            p2Hp55.SkillDamageExtraFlatReduction = 28;
+            var res60 = LandingThreatPredictor.EvaluateCandidate(
+                line7, new[] { fc38, g1To0, fc30, fc100 }, new[] { p1Hp60, p2Hp55 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(100, res60.TotalDirectDamageMax);
+            Assert.True(res60.DirectDamageLethalRisk);
+            Assert.Contains(res60.DirectDamageEntries, e => e.MonsterId == 1305 && e.MaxDamage == 100);
+
+            // 3) High (#3): Two Cranes covering the board MUST NOT both miss an unplaced teammate with known Born 1!
+            //    Line 0..6, 10-HP P1@0 (Born 0), living 2-HP P2@-1 (Born 1), stationary ready Crane@1 -> Crane@6 -> Guard@2(facing 1) -> 0%!
+            var p1TwoCr = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10); p1TwoCr.BornLandId = 0;
+            var p2TwoCr = MakePlayer(2, slot: 1, landId: -1, hp: 2, maxHp: 10); p2TwoCr.BornLandId = 1;
+            var crA = MakeMonster(1306, MonsterDiceModel.HeroIdCrane_1045, 1, weight: 30, cdRem: 0, cdKnown: true);
+            crA.ActionOrderRank = 1; crA.IsNormalAggressive = false; crA.InitiatesMovementCombat = false; crA.DiceMode = MonsterDiceMode.ImmovableZero;
+            var crB = MakeMonster(1307, MonsterDiceModel.HeroIdCrane_1045, 6, weight: 20, cdRem: 0, cdKnown: true);
+            crB.ActionOrderRank = 2; crB.IsNormalAggressive = false; crB.InitiatesMovementCombat = false; crB.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g2To1 = new MonsterState
+            {
+                MonsterId = 1308, HeroId = 1002, Name = "Guard2", CurrentLandId = 2, FromLandId = 3,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 10, SpawnSequence = 3
+            };
+            var resTwoCr = LandingThreatPredictor.EvaluateCandidate(
+                line7, new[] { crA, crB, g2To1 }, new[] { p1TwoCr, p2TwoCr }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.0, resTwoCr.AnyAttackProbability, precision: 6);
+            Assert.Empty(resTwoCr.Entries);
+            // Direct simulator check (bypassing concrete placement split via two unplaced teammates on 11-node board -> 121 > 96):
+            // 11-node line 0..10 covered by Crane@1 ({0..4}), Crane@5 ({2..8}), Crane@9 ({6..10}) -> STILL 0% Guard!
+            var line11 = BuildLineBoard(11);
+            var crM = MakeMonster(1309, MonsterDiceModel.HeroIdCrane_1045, 5, weight: 25, cdRem: 0, cdKnown: true);
+            crM.ActionOrderRank = 2; crM.IsNormalAggressive = false; crM.InitiatesMovementCombat = false; crM.DiceMode = MonsterDiceMode.ImmovableZero;
+            var crR = MakeMonster(1310, MonsterDiceModel.HeroIdCrane_1045, 9, weight: 20, cdRem: 0, cdKnown: true);
+            crR.ActionOrderRank = 3; crR.IsNormalAggressive = false; crR.InitiatesMovementCombat = false; crR.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g2Late = new MonsterState
+            {
+                MonsterId = 1311, HeroId = 1002, Name = "Guard2Late", CurrentLandId = 2, FromLandId = 3,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 4, ActionWeight = 10, SpawnSequence = 4
+            };
+            var p3Dummy = MakePlayer(3, slot: 2, landId: -1, hp: 5, maxHp: 10); p3Dummy.IsTargetable = false; p3Dummy.CanBeAttacked = false; p3Dummy.IsSkillTargetable = true;
+            var resThreeCrDirect = LandingThreatPredictor.EvaluateCandidate(
+                line11, new[] { crA, crM, crR, g2Late }, new[] { p1TwoCr, p2TwoCr, p3Dummy }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.0, resThreeCrDirect.AnyAttackProbability, precision: 6);
+            Assert.Empty(resThreeCrDirect.Entries);
+
+            // 4) High (#4): Disjoint ranged Toy Dinos at 0 and 10 MUST NOT both hit stationary skill-only 5-HP P2!
+            var p1Dino = MakePlayer(1, slot: 0, landId: 5, hp: 2, maxHp: 10);
+            var p2Dino = MakePlayer(2, slot: 1, landId: -1, hp: 5, maxHp: 10);
+            p2Dino.IsTargetable = false; p2Dino.CanBeAttacked = false; p2Dino.IsSkillTargetable = true;
+            var dino0 = MakeMonster(1312, MonsterDiceModel.HeroIdToyDino_1072, 0, weight: 30, cdRem: 0, cdKnown: true);
+            dino0.ActionOrderRank = 1; dino0.IsNormalAggressive = false; dino0.InitiatesMovementCombat = false; dino0.DiceMode = MonsterDiceMode.ImmovableZero;
+            var dino10 = MakeMonster(1313, MonsterDiceModel.HeroIdToyDino_1072, 10, weight: 20, cdRem: 0, cdKnown: true);
+            dino10.ActionOrderRank = 2; dino10.IsNormalAggressive = false; dino10.InitiatesMovementCombat = false; dino10.DiceMode = MonsterDiceMode.ImmovableZero;
+            var pir5 = MakeMonster(1314, MonsterDiceModel.HeroIdPirateBoss_1004, 5, weight: 10, cdRem: 0, cdKnown: true);
+            pir5.ActionOrderRank = 3; pir5.IsNormalAggressive = false; pir5.InitiatesMovementCombat = false; pir5.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resDisjointDino = LandingThreatPredictor.EvaluateCandidate(
+                line11, new[] { dino0, dino10, pir5 }, new[] { p1Dino, p2Dino }, 1, candidateLandId: 5,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0, resDisjointDino.TotalDirectDamageMax);
+            Assert.False(resDisjointDino.DirectDamageLethalRisk);
+            Assert.True(resDisjointDino.IsSafe);
+            // Direct simulator check (2 unplaced skill-only teammates on 11-node board -> 121 > 96): STILL 0 dmg & Safe!
+            var p3Dino = MakePlayer(3, slot: 2, landId: -1, hp: 5, maxHp: 10);
+            p3Dino.IsTargetable = false; p3Dino.CanBeAttacked = false; p3Dino.IsSkillTargetable = true;
+            var resDisjointDinoDirect = LandingThreatPredictor.EvaluateCandidate(
+                line11, new[] { dino0, dino10, pir5 }, new[] { p1Dino, p2Dino, p3Dino }, 1, candidateLandId: 5,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0, resDisjointDinoDirect.TotalDirectDamageMax);
+            Assert.False(resDisjointDinoDirect.DirectDamageLethalRisk);
+            Assert.True(resDisjointDinoDirect.IsSafe);
+
+            // 5) Medium (#5): 10-tile ring, 2-HP P1@5, skill-only 4-HP P2@-1, Piñata@0 taunted by P1 -> Pirate@5 -> Guard@6(facing 5):
+            //    Pirate MUST be 0%..50%, Guard MUST be 50%..100% (both concrete split AND >96 direct pre-route equivalence classes)!
+            var ring10Nodes = new LandNodeSnapshot[10];
+            for (int ri = 0; ri < 10; ri++)
+                ring10Nodes[ri] = new LandNodeSnapshot(ri, new[] { (ri + 9) % 10, (ri + 1) % 10 });
+            var ring10 = new BoardGraph(ring10Nodes);
+            var p1Ring = MakePlayer(1, slot: 0, landId: 5, hp: 2, maxHp: 10);
+            var p2Ring = MakePlayer(2, slot: 1, landId: -1, hp: 4, maxHp: 10);
+            p2Ring.IsTargetable = false; p2Ring.CanBeAttacked = false; p2Ring.IsSkillTargetable = true;
+            var pinRing = MakeMonster(1315, MonsterDiceModel.HeroIdPinata_1040, 0, weight: 30, cdRem: 0, cdKnown: true);
+            pinRing.ActionOrderRank = 1; pinRing.IsTaunted = true; pinRing.TauntTargetPlayerId = 1;
+            pinRing.IsNormalAggressive = false; pinRing.InitiatesMovementCombat = false; pinRing.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var pirRing = MakeMonster(1316, MonsterDiceModel.HeroIdPirateBoss_1004, 5, weight: 20, cdRem: 0, cdKnown: true);
+            pirRing.ActionOrderRank = 2; pirRing.IsNormalAggressive = false; pirRing.InitiatesMovementCombat = false; pirRing.DiceMode = MonsterDiceMode.ImmovableZero;
+            var gRing = new MonsterState
+            {
+                MonsterId = 1317, HeroId = 1002, Name = "GuardRing", CurrentLandId = 6, FromLandId = 7,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 10, SpawnSequence = 3
+            };
+            var resRing = LandingThreatPredictor.EvaluateCandidate(
+                ring10, new[] { pinRing, pirRing, gRing }, new[] { p1Ring, p2Ring }, 1, candidateLandId: 5,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var ringPirEntry = Assert.Single(resRing.DirectDamageEntries);
+            Assert.Equal(0.0, ringPirEntry.HitProbabilityMin, precision: 6);
+            Assert.Equal(0.50, ringPirEntry.HitProbabilityMax, precision: 6);
+            Assert.Equal(0.50, resRing.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resRing.AnyAttackProbability, precision: 6);
+            // Direct simulator check (2 unplaced skill-only teammates on 10-tile ring -> 100 > 96, exercises pre-route equivalence classes!):
+            var p3Ring = MakePlayer(3, slot: 2, landId: -1, hp: 1, maxHp: 10);
+            p3Ring.IsTargetable = false; p3Ring.CanBeAttacked = false; p3Ring.IsSkillTargetable = true;
+            var resRingDirect = LandingThreatPredictor.EvaluateCandidate(
+                ring10, new[] { pinRing, pirRing, gRing }, new[] { p1Ring, p2Ring, p3Ring }, 1, candidateLandId: 5,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var ringDirPir = Assert.Single(resRingDirect.DirectDamageEntries);
+            Assert.Equal(0.0, ringDirPir.HitProbabilityMin, precision: 6);
+            Assert.Equal(0.50, ringDirPir.HitProbabilityMax, precision: 6);
+            Assert.Equal(0.50, resRingDirect.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resRingDirect.AnyAttackProbability, precision: 6);
+
+            // 6) Medium (#6): Known-HP actor 2147483646/2147483647 on roadblock-contested Heal tile ([2147483646, int.MaxValue])
+            //    MUST NOT overflow or OOM in TryExpandInitialFiniteHpWorlds!
+            var pIntMaxNear = MakePlayer(1, slot: 0, landId: 0, hp: int.MaxValue - 1, maxHp: int.MaxValue);
+            var fcOne = MakeMonster(1318, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 10, cdRem: 0, cdKnown: true);
+            fcOne.ActionOrderRank = 1; fcOne.HasLiveAttack = true; fcOne.LiveAttack = 1;
+            fcOne.IsNormalAggressive = false; fcOne.InitiatesMovementCombat = false; fcOne.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resNearMax = LandingThreatPredictor.EvaluateCandidate(
+                line7, new[] { fcOne }, new[] { pIntMaxNear }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext
+                {
+                    Difficulty = 4,
+                    CandidateSpecs = new[] { new LandingCandidateSpec(0, LandingCandidateKind.ForcedRoadblock) },
+                    TileLandTypes = new Dictionary<int, int> { [0] = LandingEvaluationContext.LandTypeHeal }
+                });
+            Assert.NotNull(resNearMax);
+            Assert.Equal(1, resNearMax.TotalDirectDamageMin);
+            Assert.Equal(1, resNearMax.TotalDirectDamageMax);
+            Assert.False(resNearMax.DirectDamageLethalRisk);
+
+            // 7) Low (#7): Contradictory zero-HP player selected as actor returns null (not evaluated as living actor)!
+            var zeroActor = MakePlayer(2, slot: 1, landId: 2, hp: 0, maxHp: 10);
+            zeroActor.IsAlive = true;
+            var resZeroActor = LandingThreatPredictor.EvaluateCandidate(
+                line7, new[] { g1To0 }, new[] { MakePlayer(1, 0, 0, hp: 10, maxHp: 10), zeroActor },
+                localPlayerId: 2, candidateLandId: 2, context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Null(resZeroActor);
+
+            // 8) Low (#8): Actor with IsSkillTargetable=false, CanBeAttacked=true MUST NOT be teleported by Crane in movement!
+            //    Line 0..9, 7-HP P1@9 (Born 0, IsSkillTargetable=false, CanBeAttacked=true), stationary ready Crane@9, Guard@1(facing 0) -> 0%!
+            var line10 = BuildLineBoard(10);
+            var p1NoSkill = MakePlayer(1, slot: 0, landId: 9, hp: 7, maxHp: 10);
+            p1NoSkill.BornLandId = 0;
+            p1NoSkill.IsSkillTargetable = false;
+            p1NoSkill.CanBeAttacked = true;
+            var cr9Stat = MakeMonster(1319, MonsterDiceModel.HeroIdCrane_1045, 9, weight: 20, cdRem: 0, cdKnown: true);
+            cr9Stat.ActionOrderRank = 1; cr9Stat.IsNormalAggressive = false; cr9Stat.InitiatesMovementCombat = false; cr9Stat.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g1At0 = new MonsterState
+            {
+                MonsterId = 1320, HeroId = 1002, Name = "Guard1At0", CurrentLandId = 1, FromLandId = 2,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var resNoSkillCr = LandingThreatPredictor.EvaluateCandidate(
+                line10, new[] { cr9Stat, g1At0 }, new[] { p1NoSkill }, 1, candidateLandId: 9,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.False(resNoSkillCr.WillBeTeleportedByCrane);
+            Assert.Equal(0, resNoSkillCr.TotalDirectDamageMax);
+            Assert.Equal(0.0, resNoSkillCr.AnyAttackProbability, precision: 6);
+            Assert.Empty(resNoSkillCr.Entries);
+            Assert.True(resNoSkillCr.IsSafe);
+        }
+
+        [Fact]
+        public void V14_R1_ReReview14_CrimeFallback_PostCraneBornProbe_DisjointSkills_UnplacedBlocker_Pinata3Tm_CacheSig_SandboxZeroHp_AndCraneIntMax()
+        {
+            // 1) High (#1): Crime-restricted Warden 1067 fallback tests EVERY distinct pursuit-eligible unplaced teammate (P4 crime=1, not just P2 crime=0)!
+            var forkCrime = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1 }),
+                new LandNodeSnapshot(1, new[] { 0, 2, 3 }),
+                new LandNodeSnapshot(2, new[] { 1, 5 }),
+                new LandNodeSnapshot(3, new[] { 1, 4 }),
+                new LandNodeSnapshot(4, new[] { 3 }),
+                new LandNodeSnapshot(5, new[] { 2, 6 }),
+                new LandNodeSnapshot(6, new[] { 5, 7 }),
+                new LandNodeSnapshot(7, new[] { 6, 8 }),
+                new LandNodeSnapshot(8, new[] { 7, 9 }),
+                new LandNodeSnapshot(9, new[] { 8 })
+            });
+            var p1Crime = MakePlayer(1, 0, 3, hp: 10, maxHp: 10); p1Crime.IsTargetable = false; p1Crime.CanBeAttacked = true; p1Crime.CrimeNum = 1;
+            var p2NoCrime = MakePlayer(2, 1, -1, hp: 10, maxHp: 10); p2NoCrime.IsTargetable = true; p2NoCrime.CrimeNum = 0;
+            var p3Crime = MakePlayer(3, 2, 6, hp: 10, maxHp: 10); p3Crime.CrimeNum = 1;
+            var p4Crime = MakePlayer(4, 3, -1, hp: 10, maxHp: 10); p4Crime.IsTargetable = true; p4Crime.CrimeNum = 1;
+            var warden = new MonsterState
+            {
+                MonsterId = 1401, HeroId = 1067, Name = "狱卒", CurrentLandId = 0, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, RequiresCrimeTarget = true,
+                DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 10, SpawnSequence = 1
+            };
+            var resCrime = LandingThreatPredictor.EvaluateCandidate(
+                forkCrime, new[] { warden }, new[] { p1Crime, p2NoCrime, p3Crime, p4Crime }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.False(resCrime.IsSafe);
+            Assert.Equal(0.0, resCrime.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.90, resCrime.AnyAttackProbability, precision: 6);
+
+            // 2) High (#2): Post-Crane unknown Born probe restricted strictly to KnownBornTiles {6, 9} -> Safe 0%!
+            var p1NoSkill = MakePlayer(1, 0, 3, hp: 10, maxHp: 10); p1NoSkill.IsTargetable = false; p1NoSkill.CanBeAttacked = true; p1NoSkill.IsSkillTargetable = false;
+            var p2UnkBorn = MakePlayer(2, 1, 4, hp: 10, maxHp: 10); p2UnkBorn.BornLandId = -1;
+            var p3At6 = MakePlayer(3, 2, 6, hp: 10, maxHp: 10);
+            var cr3 = MakeMonster(1402, MonsterDiceModel.HeroIdCrane_1045, 3, weight: 20, cdRem: 0, cdKnown: true);
+            cr3.ActionOrderRank = 1; cr3.IsNormalAggressive = false; cr3.InitiatesMovementCombat = false; cr3.DiceMode = MonsterDiceMode.ImmovableZero;
+            var g0Fork = new MonsterState
+            {
+                MonsterId = 1403, HeroId = 1002, Name = "Guard0", CurrentLandId = 0, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var resBornProbe = LandingThreatPredictor.EvaluateCandidate(
+                forkCrime, new[] { cr3, g0Fork }, new[] { p1NoSkill, p2UnkBorn, p3At6 }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext
+                {
+                    Difficulty = 4,
+                    TileStops = new Dictionary<int, TileStopFlags> { [6] = TileStopFlags.BornTile, [9] = TileStopFlags.BornTile }
+                });
+            Assert.True(resBornProbe.IsSafe);
+            Assert.Equal(0.0, resBornProbe.AnyAttackProbability, precision: 6);
+
+            // 3) High (#3): Disjoint Firecrackers, Collector Bears, and low-HP high-diff Gawus with 2 unplaced skill-only teammates -> 0 actor dmg!
+            var line11 = BuildLineBoard(11);
+            var p1Mid5 = MakePlayer(1, 0, 5, hp: 2, maxHp: 10);
+            var tm5Unp = MakePlayer(2, 1, -1, hp: 5, maxHp: 10); tm5Unp.IsTargetable = false; tm5Unp.CanBeAttacked = false; tm5Unp.IsSkillTargetable = true;
+            var tm1Unp = MakePlayer(3, 2, -1, hp: 1, maxHp: 10); tm1Unp.IsTargetable = false; tm1Unp.CanBeAttacked = false; tm1Unp.IsSkillTargetable = true;
+            var fc0 = MakeMonster(1404, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 30, cdRem: 0, cdKnown: true);
+            fc0.ActionOrderRank = 1; fc0.HasLiveAttack = true; fc0.LiveAttack = 2; fc0.IsNormalAggressive = false; fc0.InitiatesMovementCombat = false; fc0.DiceMode = MonsterDiceMode.ImmovableZero;
+            var fc10 = MakeMonster(1405, MonsterDiceModel.HeroIdFirecracker_1016, 10, weight: 20, cdRem: 0, cdKnown: true);
+            fc10.ActionOrderRank = 2; fc10.HasLiveAttack = true; fc10.LiveAttack = 2; fc10.IsNormalAggressive = false; fc10.InitiatesMovementCombat = false; fc10.DiceMode = MonsterDiceMode.ImmovableZero;
+            var pir5 = MakeMonster(1406, MonsterDiceModel.HeroIdPirateBoss_1004, 5, weight: 10, cdRem: 0, cdKnown: true);
+            pir5.ActionOrderRank = 3; pir5.IsNormalAggressive = false; pir5.InitiatesMovementCombat = false; pir5.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resDisjointFc = LandingThreatPredictor.EvaluateCandidate(
+                line11, new[] { fc0, fc10, pir5 }, new[] { p1Mid5, tm5Unp, tm1Unp }, 1, candidateLandId: 5,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0, resDisjointFc.TotalDirectDamageMax);
+            Assert.False(resDisjointFc.DirectDamageLethalRisk);
+
+            var line13 = BuildLineBoard(13);
+            var p1Mid6 = MakePlayer(1, 0, 6, hp: 2, maxHp: 10);
+            var bear0 = MakeMonster(1407, MonsterDiceModel.HeroIdCollectorBear_1073, 0, weight: 30, cdRem: 0, cdKnown: true);
+            bear0.ActionOrderRank = 1; bear0.IsNormalAggressive = false; bear0.InitiatesMovementCombat = false; bear0.DiceMode = MonsterDiceMode.ImmovableZero;
+            var bear12 = MakeMonster(1408, MonsterDiceModel.HeroIdCollectorBear_1073, 12, weight: 20, cdRem: 0, cdKnown: true);
+            bear12.ActionOrderRank = 2; bear12.IsNormalAggressive = false; bear12.InitiatesMovementCombat = false; bear12.DiceMode = MonsterDiceMode.ImmovableZero;
+            var pir6 = MakeMonster(1409, MonsterDiceModel.HeroIdPirateBoss_1004, 6, weight: 10, cdRem: 0, cdKnown: true);
+            pir6.ActionOrderRank = 3; pir6.IsNormalAggressive = false; pir6.InitiatesMovementCombat = false; pir6.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resDisjointBear = LandingThreatPredictor.EvaluateCandidate(
+                line13, new[] { bear0, bear12, pir6 }, new[] { p1Mid6, tm5Unp, tm1Unp }, 1, candidateLandId: 6,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0, resDisjointBear.TotalDirectDamageMax);
+            Assert.False(resDisjointBear.DirectDamageLethalRisk);
+
+            var tm7Unp = MakePlayer(2, 1, -1, hp: 7, maxHp: 10); tm7Unp.IsTargetable = false; tm7Unp.CanBeAttacked = false; tm7Unp.IsSkillTargetable = true;
+            var gawu0 = MakeMonster(1410, MonsterDiceModel.HeroIdGawuKid_1071, 0, weight: 30, cdRem: 0, cdKnown: true);
+            gawu0.Hp = 4; gawu0.MaxHp = 10; gawu0.HasHp = true; gawu0.Has1071HighDiffPassive = true;
+            gawu0.ActionOrderRank = 1; gawu0.IsNormalAggressive = false; gawu0.InitiatesMovementCombat = false; gawu0.DiceMode = MonsterDiceMode.ImmovableZero;
+            var gawu12 = MakeMonster(1411, MonsterDiceModel.HeroIdGawuKid_1071, 12, weight: 20, cdRem: 0, cdKnown: true);
+            gawu12.Hp = 4; gawu12.MaxHp = 10; gawu12.HasHp = true; gawu12.Has1071HighDiffPassive = true;
+            gawu12.ActionOrderRank = 2; gawu12.IsNormalAggressive = false; gawu12.InitiatesMovementCombat = false; gawu12.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resDisjointGawu = LandingThreatPredictor.EvaluateCandidate(
+                line13, new[] { gawu0, gawu12, pir6 }, new[] { p1Mid6, tm7Unp, tm1Unp }, 1, candidateLandId: 6,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0, resDisjointGawu.TotalDirectDamageMax);
+            Assert.False(resDisjointGawu.DirectDamageLethalRisk);
+
+            // 4) Medium (#4): Unplaced attackable non-targetable teammate on line 0..96 (>96 nodes) blocks Guard@0 -> 0%..80%!
+            var line97 = BuildLineBoard(97);
+            var p1At3 = MakePlayer(1, 0, 3, hp: 10, maxHp: 10);
+            var tmBlockerOnly = MakePlayer(2, 1, -1, hp: 10, maxHp: 10);
+            tmBlockerOnly.IsTargetable = false; tmBlockerOnly.CanBeAttacked = true; tmBlockerOnly.IsSkillTargetable = false;
+            var g0Line97 = new MonsterState
+            {
+                MonsterId = 1412, HeroId = 1002, Name = "Guard97", CurrentLandId = 0, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 10, SpawnSequence = 1
+            };
+            var resBlocker97 = LandingThreatPredictor.EvaluateCandidate(
+                line97, new[] { g0Line97 }, new[] { p1At3, tmBlockerOnly }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.0, resBlocker97.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.80, resBlocker97.AnyAttackProbability, precision: 6);
+
+            // 5) Medium (#5): 10-tile ring with THREE unplaced skill-only teammates (4, 1, 1 HP) -> Pirate 0%..50%, Guard 50%..100%!
+            var ring10Nodes = new LandNodeSnapshot[10];
+            for (int ri = 0; ri < 10; ri++)
+                ring10Nodes[ri] = new LandNodeSnapshot(ri, new[] { (ri + 9) % 10, (ri + 1) % 10 });
+            var ring10 = new BoardGraph(ring10Nodes);
+            var p1Ring = MakePlayer(1, 0, 5, hp: 2, maxHp: 10);
+            var p2Ring4 = MakePlayer(2, 1, -1, hp: 4, maxHp: 10); p2Ring4.IsTargetable = false; p2Ring4.CanBeAttacked = false; p2Ring4.IsSkillTargetable = true;
+            var p3Ring1 = MakePlayer(3, 2, -1, hp: 1, maxHp: 10); p3Ring1.IsTargetable = false; p3Ring1.CanBeAttacked = false; p3Ring1.IsSkillTargetable = true;
+            var p4Ring1 = MakePlayer(4, 3, -1, hp: 1, maxHp: 10); p4Ring1.IsTargetable = false; p4Ring1.CanBeAttacked = false; p4Ring1.IsSkillTargetable = true;
+            var pinRing = MakeMonster(1413, MonsterDiceModel.HeroIdPinata_1040, 0, weight: 30, cdRem: 0, cdKnown: true);
+            pinRing.ActionOrderRank = 1; pinRing.IsTaunted = true; pinRing.TauntTargetPlayerId = 1;
+            pinRing.IsNormalAggressive = false; pinRing.InitiatesMovementCombat = false; pinRing.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var pirRing = MakeMonster(1414, MonsterDiceModel.HeroIdPirateBoss_1004, 5, weight: 20, cdRem: 0, cdKnown: true);
+            pirRing.ActionOrderRank = 2; pirRing.IsNormalAggressive = false; pirRing.InitiatesMovementCombat = false; pirRing.DiceMode = MonsterDiceMode.ImmovableZero;
+            var gRing = new MonsterState
+            {
+                MonsterId = 1415, HeroId = 1002, Name = "GuardRing", CurrentLandId = 6, FromLandId = 7,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 3, ActionWeight = 10, SpawnSequence = 3
+            };
+            var resRing3Tm = LandingThreatPredictor.EvaluateCandidate(
+                ring10, new[] { pinRing, pirRing, gRing }, new[] { p1Ring, p2Ring4, p3Ring1, p4Ring1 }, 1, candidateLandId: 5,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var pirRing3 = Assert.Single(resRing3Tm.DirectDamageEntries);
+            Assert.Equal(0.0, pirRing3.HitProbabilityMin, precision: 6);
+            Assert.Equal(0.50, pirRing3.HitProbabilityMax, precision: 6);
+            Assert.Equal(0.50, resRing3Tm.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resRing3Tm.AnyAttackProbability, precision: 6);
+            // Genuine overflow control: THREE 4-HP unplaced teammates (3^3 = 27 > 16) sets FrontierOverflowUnresolved
+            // so partial enumeration is never mistaken for a complete proof (soundly encloses [0..50%] and [50%..100%])!
+            var p3Ring4 = MakePlayer(3, 2, -1, hp: 4, maxHp: 10); p3Ring4.IsTargetable = false; p3Ring4.CanBeAttacked = false; p3Ring4.IsSkillTargetable = true;
+            var p4Ring4 = MakePlayer(4, 3, -1, hp: 4, maxHp: 10); p4Ring4.IsTargetable = false; p4Ring4.CanBeAttacked = false; p4Ring4.IsSkillTargetable = true;
+            var resRing3x4 = LandingThreatPredictor.EvaluateCandidate(
+                ring10, new[] { pinRing, pirRing, gRing }, new[] { p1Ring, p2Ring4, p3Ring4, p4Ring4 }, 1, candidateLandId: 5,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var pirRing3x4 = Assert.Single(resRing3x4.DirectDamageEntries);
+            Assert.True(pirRing3x4.HitProbabilityMin <= 0.0 + 1e-6);
+            Assert.True(pirRing3x4.HitProbabilityMax >= 0.50 - 1e-6);
+            Assert.True(resRing3x4.HasUncertainDirectDamage);
+            Assert.False(resRing3x4.DirectDamageLethalCertain);
+            Assert.True(resRing3x4.MinAnyAttackProbability <= 0.50 + 1e-6);
+            Assert.Equal(1.00, resRing3x4.AnyAttackProbability, precision: 6);
+
+            // 6) Medium (#6): Cached MonsterPathEngine plan MUST invalidate when defender crosses Hp=1 -> Hp=0 with IsAlive=true!
+            var line4 = BuildLineBoard(4);
+            var cache = new PlanSignatureCache();
+            var gCache = new MonsterState { MonsterId = 1416, HeroId = 1002, CurrentLandId = 0, FromLandId = -1, IsNormalAggressive = true, InitiatesMovementCombat = true };
+            var defMutable = MakePlayer(1, 0, 1, hp: 1, maxHp: 10);
+            var opts2 = new PlanOptions { MaxSteps = 2 };
+            var planAlive = cache.GetOrCompute(line4, gCache, new[] { defMutable }, opts2, layoutGeneration: 1);
+            Assert.NotEmpty(planAlive.Combats);
+            defMutable.Hp = 0; // HasHp=true, IsAlive=true
+            cache.MarkInputsMaybeChanged();
+            var planZeroHp = cache.GetOrCompute(line4, gCache, new[] { defMutable }, opts2, layoutGeneration: 1);
+            Assert.Empty(planZeroHp.Combats);
+
+            // 7) Low (#7): VirtualPlayerSandbox clears zero-HP teammate selection, override, and ghosts!
+            var sandbox = new VirtualPlayerSandbox();
+            var sbP1 = MakePlayer(1, 0, 0, hp: 10, maxHp: 10);
+            var sbP2 = MakePlayer(2, 1, 1, hp: 5, maxHp: 10);
+            sandbox.SelectPlayer(2);
+            Assert.True(sandbox.SetVirtualLand(2, 2, 1, line4));
+            Assert.Single(sandbox.BuildGhosts(new[] { sbP1, sbP2 }, line4, 1));
+            sbP2.Hp = 0; // HasHp=true, IsAlive=true
+            sandbox.Reconcile(new[] { sbP1, sbP2 }, line4, 1);
+            Assert.Equal(1L, sandbox.SelectedPlayerId);
+            Assert.Empty(sandbox.BuildGhosts(new[] { sbP1, sbP2 }, line4, 1));
+            Assert.False(sandbox.HasOverrides);
+
+            // 8) Low (#8): Guaranteed int.MaxValue Crane hit preserves MinDamage = int.MaxValue (NEVER "0~2147483647伤")!
+            var actorMaxVuln = MakePlayer(1, 0, 0, hp: 10, maxHp: 10);
+            actorMaxVuln.BornLandId = 0;
+            actorMaxVuln.SkillDamageVulnStacks = int.MaxValue;
+            var crMaxVuln = MakeMonster(1417, MonsterDiceModel.HeroIdCrane_1045, 0, weight: 10, cdRem: 0, cdKnown: true);
+            crMaxVuln.ActionOrderRank = 1; crMaxVuln.IsNormalAggressive = false; crMaxVuln.InitiatesMovementCombat = false; crMaxVuln.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resCraneIntMax = LandingThreatPredictor.EvaluateCandidate(
+                line4, new[] { crMaxVuln }, new[] { actorMaxVuln }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(int.MaxValue, resCraneIntMax.TotalDirectDamageMin);
+            Assert.Equal(int.MaxValue, resCraneIntMax.TotalDirectDamageMax);
+            Assert.DoesNotContain("0~2147483647", resCraneIntMax.FormattedCardText);
+            Assert.Contains("2147483647伤", resCraneIntMax.FormattedCardText);
+        }
+
+        [Fact]
+        public void V14_R1_ReReview15_BearMinDist_OffBoardGuardSpec_MarkedPursuitFallback_AndTwoGuardBlocker()
+        {
+            // 1) Re-review #15 (#1): Collector Bear must filter unknown competitors against w.MinDist (NOT w.MaxDist),
+            // preserving the legal lethal P2@0, P3@1 -> Bear->P2, FC->P3, Pirate->P1 (4 dmg) outcome!
+            var line13 = BuildLineBoard(13);
+            var p1Bear = MakePlayer(1, 0, 6, hp: 2, maxHp: 10);
+            var p2Bear = MakePlayer(2, 1, -1, hp: 4, maxHp: 10);
+            p2Bear.IsTargetable = false; p2Bear.CanBeAttacked = false; p2Bear.IsSkillTargetable = true;
+            var p3Bear = MakePlayer(3, 2, -1, hp: 4, maxHp: 10);
+            p3Bear.IsTargetable = false; p3Bear.CanBeAttacked = false; p3Bear.IsSkillTargetable = true;
+            var bear0 = MakeMonster(1501, MonsterDiceModel.HeroIdCollectorBear_1073, 0, weight: 30, cdRem: 0, cdKnown: true);
+            bear0.ActionOrderRank = 1; bear0.IsNormalAggressive = false; bear0.InitiatesMovementCombat = false; bear0.DiceMode = MonsterDiceMode.ImmovableZero;
+            var fc0 = MakeMonster(1502, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 20, cdRem: 0, cdKnown: true);
+            fc0.ActionOrderRank = 2; fc0.HasLiveAttack = true; fc0.LiveAttack = 2; fc0.IsNormalAggressive = false; fc0.InitiatesMovementCombat = false; fc0.DiceMode = MonsterDiceMode.ImmovableZero;
+            var pir6 = MakeMonster(1503, MonsterDiceModel.HeroIdPirateBoss_1004, 6, weight: 10, cdRem: 0, cdKnown: true);
+            pir6.ActionOrderRank = 3; pir6.IsNormalAggressive = false; pir6.InitiatesMovementCombat = false; pir6.DiceMode = MonsterDiceMode.ImmovableZero;
+
+            var resBearUnk = LandingThreatPredictor.EvaluateCandidate(
+                line13, new[] { bear0, fc0, pir6 }, new[] { p1Bear, p2Bear, p3Bear }, 1, candidateLandId: 6,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.False(resBearUnk.IsSafe);
+            Assert.Equal(0, resBearUnk.TotalDirectDamageMin);
+            Assert.Equal(4, resBearUnk.TotalDirectDamageMax);
+            Assert.True(resBearUnk.DirectDamageLethalRisk);
+
+            var p2At0 = MakePlayer(2, 1, 0, hp: 4, maxHp: 10);
+            p2At0.IsTargetable = false; p2At0.CanBeAttacked = false; p2At0.IsSkillTargetable = true;
+            var p3At1 = MakePlayer(3, 2, 1, hp: 4, maxHp: 10);
+            p3At1.IsTargetable = false; p3At1.CanBeAttacked = false; p3At1.IsSkillTargetable = true;
+            var resBearConcrete = LandingThreatPredictor.EvaluateCandidate(
+                line13, new[] { bear0, fc0, pir6 }, new[] { p1Bear, p2At0, p3At1 }, 1, candidateLandId: 6,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(4, resBearConcrete.TotalDirectDamageMin);
+            Assert.Equal(4, resBearConcrete.TotalDirectDamageMax);
+            Assert.True(resBearConcrete.DirectDamageLethalCertain);
+
+            // 2) Re-review #15 (#2) — Intentional v1.4 user-confirmed specification (deliberate change vs v1.3.4):
+            // An off-board unplaced ordinary monster (CurrentLandId = -1) cannot act immediately on the board and produces
+            // neither combat risk nor generic unresolved alerts; placing the same Guard on tile 0 is the on-board control!
+            var line97 = BuildLineBoard(97);
+            var p1At3 = MakePlayer(1, 0, 3, hp: 10, maxHp: 10);
+            var tmBlockerUnk = MakePlayer(2, 1, -1, hp: 10, maxHp: 10);
+            tmBlockerUnk.IsTargetable = false; tmBlockerUnk.CanBeAttacked = true; tmBlockerUnk.IsSkillTargetable = false;
+            var tmBlockerAt96 = MakePlayer(2, 1, 96, hp: 10, maxHp: 10);
+            tmBlockerAt96.IsTargetable = false; tmBlockerAt96.CanBeAttacked = true; tmBlockerAt96.IsSkillTargetable = false;
+            var offBoardGuard = new MonsterState
+            {
+                MonsterId = 1504, HeroId = 1002, Name = "OffBoardGuard", CurrentLandId = -1, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 10, SpawnSequence = 1
+            };
+            var resOffBoard = LandingThreatPredictor.EvaluateCandidate(
+                line97, new[] { offBoardGuard }, new[] { p1At3, tmBlockerUnk }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.True(resOffBoard.IsSafe);
+            Assert.False(resOffBoard.HasUnresolvedThreats);
+            Assert.Equal(0.0, resOffBoard.AnyAttackProbability, precision: 6);
+            Assert.Empty(resOffBoard.Entries);
+
+            var placedGuardAt0 = new MonsterState
+            {
+                MonsterId = 1504, HeroId = 1002, Name = "PlacedGuardAt0", CurrentLandId = 0, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 10, SpawnSequence = 1
+            };
+            var resPlacedAt0 = LandingThreatPredictor.EvaluateCandidate(
+                line97, new[] { placedGuardAt0 }, new[] { p1At3, tmBlockerAt96 }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.False(resPlacedAt0.IsSafe);
+            Assert.Equal(0.80, resPlacedAt0.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.80, resPlacedAt0.AnyAttackProbability, precision: 6);
+
+            // 3) Re-review #15 (#3): Fallback must distinguish marked vs unmarked unknown teammates (ChasesProblemStudent)!
+            var line10 = BuildLineBoard(10);
+            var p1Mark = MakePlayer(1, 0, 5, hp: 10, maxHp: 10);
+            var p2UnmarkedUnk = MakePlayer(2, 1, -1, hp: 10, maxHp: 10);
+            var p3At3 = MakePlayer(3, 2, 3, hp: 10, maxHp: 10);
+            var p4MarkedUnk = MakePlayer(4, 3, -1, hp: 10, maxHp: 10);
+            p4MarkedUnk.HasProblemStudentMark = true;
+            var chaser1018 = new MonsterState
+            {
+                MonsterId = 1505, HeroId = 1018, Name = "ProblemStudentChaser", CurrentLandId = 4, FromLandId = 5,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, ChasesProblemStudent = true,
+                DiceMode = MonsterDiceMode.StandardUniform1To10, ActionOrderRank = 1, ActionWeight = 10, SpawnSequence = 1
+            };
+            var resMarkedUnk = LandingThreatPredictor.EvaluateCandidate(
+                line10, new[] { chaser1018 }, new[] { p1Mark, p2UnmarkedUnk, p3At3, p4MarkedUnk }, 1, candidateLandId: 5,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.False(resMarkedUnk.IsSafe);
+            Assert.Equal(0.0, resMarkedUnk.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.0, resMarkedUnk.AnyAttackProbability, precision: 6);
+
+            var p2At0Mark = MakePlayer(2, 1, 0, hp: 10, maxHp: 10);
+            var p4At6Mark = MakePlayer(4, 3, 6, hp: 10, maxHp: 10);
+            p4At6Mark.HasProblemStudentMark = true;
+            var resMarkedConcrete = LandingThreatPredictor.EvaluateCandidate(
+                line10, new[] { chaser1018 }, new[] { p1Mark, p2At0Mark, p3At3, p4At6Mark }, 1, candidateLandId: 5,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(1.0, resMarkedConcrete.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.0, resMarkedConcrete.AnyAttackProbability, precision: 6);
+
+            // 4) Re-review #15 (#4): Two standard guards at 0 on 0..96 with P1@3 and one unplaced surviving blocker
+            // MUST report combined 0.00%..96.00% (blocker@1 stops both guards -> 0.00%, blocker@96 -> 96.00%),
+            // while opposite-side guards (0 and 6) with one later-slot blocker MUST stay 80.00%..96.00%!
+            var g1At0 = new MonsterState
+            {
+                MonsterId = 1506, HeroId = 1002, Name = "GuardA", CurrentLandId = 0, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 1, ActionWeight = 20, SpawnSequence = 1
+            };
+            var g2At0 = new MonsterState
+            {
+                MonsterId = 1507, HeroId = 1002, Name = "GuardB", CurrentLandId = 0, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var resTwoGuardsSameSide = LandingThreatPredictor.EvaluateCandidate(
+                line97, new[] { g1At0, g2At0 }, new[] { p1At3, tmBlockerUnk }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(2, resTwoGuardsSameSide.Entries.Count);
+            Assert.Equal(0.0, resTwoGuardsSameSide.Entries[0].MinAttackProbabilityAcrossReachableStates, precision: 6);
+            Assert.Equal(0.80, resTwoGuardsSameSide.Entries[0].AttackProbability, precision: 6);
+            Assert.Equal(0.0, resTwoGuardsSameSide.Entries[1].MinAttackProbabilityAcrossReachableStates, precision: 6);
+            Assert.Equal(0.80, resTwoGuardsSameSide.Entries[1].AttackProbability, precision: 6);
+            Assert.Equal(0.0, resTwoGuardsSameSide.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.96, resTwoGuardsSameSide.AnyAttackProbability, precision: 6);
+
+            var g2At6 = new MonsterState
+            {
+                MonsterId = 1508, HeroId = 1002, Name = "GuardOpp", CurrentLandId = 6, FromLandId = 7,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var resTwoGuardsOpposite = LandingThreatPredictor.EvaluateCandidate(
+                line97, new[] { g1At0, g2At6 }, new[] { p1At3, tmBlockerUnk }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.80, resTwoGuardsOpposite.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.96, resTwoGuardsOpposite.AnyAttackProbability, precision: 6);
+
+            // 5) Re-review #16: Two living unplaced blockers on opposite-side Guards (0..96 AND 0..9 with two ordinary
+            // targetable teammates, plus dual 100%-FixedFour Guards) MUST cover complementary approaches -> 0.00%..96.00%!
+            var tmBlockerUnk2 = MakePlayer(3, 2, -1, hp: 10, maxHp: 10);
+            tmBlockerUnk2.IsTargetable = false; tmBlockerUnk2.CanBeAttacked = true; tmBlockerUnk2.IsSkillTargetable = false;
+            var resTwoBlockersOpp97 = LandingThreatPredictor.EvaluateCandidate(
+                line97, new[] { g1At0, g2At6 }, new[] { p1At3, tmBlockerUnk, tmBlockerUnk2 }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.0, resTwoBlockersOpp97.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.96, resTwoBlockersOpp97.AnyAttackProbability, precision: 6);
+
+            var tmTargetUnk1 = MakePlayer(2, 1, -1, hp: 10, maxHp: 10);
+            var tmTargetUnk2 = MakePlayer(3, 2, -1, hp: 10, maxHp: 10);
+            var resTwoTargetableOpp10 = LandingThreatPredictor.EvaluateCandidate(
+                line10, new[] { g1At0, g2At6 }, new[] { p1At3, tmTargetUnk1, tmTargetUnk2 }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.0, resTwoTargetableOpp10.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.96, resTwoTargetableOpp10.AnyAttackProbability, precision: 6);
+
+            var g1Fixed4 = new MonsterState
+            {
+                MonsterId = 1509, HeroId = 1002, Name = "GuardFixedA", CurrentLandId = 0, FromLandId = -1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers,
+                ActionOrderRank = 1, ActionWeight = 20, SpawnSequence = 1
+            };
+            var g2Fixed4 = new MonsterState
+            {
+                MonsterId = 1510, HeroId = 1002, Name = "GuardFixedB", CurrentLandId = 6, FromLandId = 7,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers,
+                ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var resDualFixed4 = LandingThreatPredictor.EvaluateCandidate(
+                line97, new[] { g1Fixed4, g2Fixed4 }, new[] { p1At3, tmBlockerUnk, tmBlockerUnk2 }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Equal(0.0, resDualFixed4.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.0, resDualFixed4.AnyAttackProbability, precision: 6);
         }
     }
 }

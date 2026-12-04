@@ -494,22 +494,24 @@ namespace MonsterPathPredictor.Runtime
                     string cdPart = full ? cdFullPart : cdCompactPart;
                     float chosenW = measuredTileW;
                     bool chosenOk = full || TryMeasureFieldTextWidth(tileTf, chosenTile, out chosenW);
-                    if (chosenOk && chosenW <= finalTileW + 0.25f && TryMeasureFieldTextWidth(tileTf, prefix, out float prefixW) &&
-                        prefixW > 0f && prefixW < finalTileW)
+                    if (chosenOk &&
+                        TryMeasureFieldTextWidth(tileTf, prefix, out float prefixW) &&
+                        TryMeasureFieldTextWidth(tileTf, cdPart, out float cdPartW) &&
+                        PopupPagination.CanSplitMonsterRowCdFields(chosenW, prefixW, cdPartW, finalTileW))
                     {
                         Color cdColor = cdRem > 0 ? Gold : Green;
-                        tileTf.SetSize(prefixW + 1f, 16f);
-                        FitSingleLineText(tileTf, prefix, prefixW + 1f);
+                        tileTf.SetSize(prefixW, 16f);
+                        FitSingleLineText(tileTf, prefix, prefixW);
                         var cdTf = new GTextField
                         {
                             touchable = false,
                             autoSize = AutoSizeType.None,
                             singleLine = true,
                             verticalAlign = VertAlignType.Middle,
-                            // Same weight as the measured run so the split never needs ellipsis trimming.
+                            // Same weight as the measured run; verified prefixW + cdPartW <= finalTileW so CD never ellipsizes (A15).
                             textFormat = CreateTextFormat(11, cdColor, align: AlignType.Left)
                         };
-                        float cdW = Math.Max(1f, finalTileW - prefixW);
+                        float cdW = Math.Max(cdPartW, finalTileW - prefixW);
                         cdTf.SetXY(textX + prefixW, line2Y);
                         cdTf.SetSize(cdW, 16f);
                         FitSingleLineText(cdTf, cdPart, cdW);

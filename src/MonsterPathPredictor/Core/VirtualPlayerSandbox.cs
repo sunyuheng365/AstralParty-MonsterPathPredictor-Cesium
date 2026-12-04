@@ -67,6 +67,9 @@ namespace MonsterPathPredictor.Core
         public bool HasAnyState => _overrides.Count > 0 || _undoStacks.Count > 0;
         public int OverrideCount => _overrides.Count;
 
+        private static bool IsEffectivelyAlive(TrackedPlayer p)
+            => p != null && p.IsAlive && (!p.HasHp || p.Hp > 0);
+
         public bool SetBoardPickArmed(bool armed, IReadOnlyList<TrackedPlayer> livePlayers)
         {
             if (!armed)
@@ -86,7 +89,7 @@ namespace MonsterPathPredictor.Core
             for (int i = 0; i < livePlayers.Count; i++)
             {
                 var p = livePlayers[i];
-                if (p != null && p.PlayerId == SelectedPlayerId && p.IsAlive && !p.IsPresenceQuarantined)
+                if (IsEffectivelyAlive(p) && p.PlayerId == SelectedPlayerId && !p.IsPresenceQuarantined && !p.IsConfirmedAbsent)
                 {
                     ownerAlive = true;
                     break;
@@ -119,7 +122,7 @@ namespace MonsterPathPredictor.Core
             for (int i = 0; i < livePlayers.Count; i++)
             {
                 var p = livePlayers[i];
-                if (p == null || !p.IsAlive || p.IsPresenceQuarantined || p.IsConfirmedAbsent) continue;
+                if (!IsEffectivelyAlive(p) || p.IsPresenceQuarantined || p.IsConfirmedAbsent) continue;
                 if (_overrides.TryGetValue(p.PlayerId, out int virt) && virt != p.LandId)
                 {
                     count++;
@@ -136,7 +139,7 @@ namespace MonsterPathPredictor.Core
         public int GetEffectiveLandId(TrackedPlayer player)
         {
             if (player == null) return -1;
-            if (player.IsAlive && !player.IsPresenceQuarantined && _overrides.TryGetValue(player.PlayerId, out int virt))
+            if (IsEffectivelyAlive(player) && !player.IsPresenceQuarantined && !player.IsConfirmedAbsent && _overrides.TryGetValue(player.PlayerId, out int virt))
                 return virt;
             return player.LandId;
         }
@@ -280,7 +283,7 @@ namespace MonsterPathPredictor.Core
                 for (int i = 0; i < livePlayers.Count; i++)
                 {
                     var p = livePlayers[i];
-                    if (p != null && p.PlayerId != 0 && p.IsAlive && !p.IsConfirmedAbsent)
+                    if (IsEffectivelyAlive(p) && p.PlayerId != 0 && !p.IsConfirmedAbsent)
                     {
                         // Preserve overrides & undo history while a living hero is transiently hidden/quarantined
                         // (e.g. during reconnect), while suspending interactive editing & board-picking!
@@ -382,7 +385,7 @@ namespace MonsterPathPredictor.Core
                         for (int i = 0; i < livePlayers.Count; i++)
                         {
                             var p = livePlayers[i];
-                            if (p == null || p.PlayerId == 0 || !p.IsAlive || p.IsPresenceQuarantined) continue;
+                            if (!IsEffectivelyAlive(p) || p.PlayerId == 0 || p.IsPresenceQuarantined || p.IsConfirmedAbsent) continue;
                             if (best == null || p.Slot < best.Slot || (p.Slot == best.Slot && p.PlayerId < best.PlayerId))
                                 best = p;
                         }
@@ -409,7 +412,7 @@ namespace MonsterPathPredictor.Core
                 if (p == null) continue;
 
                 int effectiveLand = p.LandId;
-                if (p.IsAlive &&
+                if (IsEffectivelyAlive(p) &&
                     !p.IsPresenceQuarantined &&
                     !p.IsConfirmedAbsent &&
                     board != null &&
@@ -444,7 +447,7 @@ namespace MonsterPathPredictor.Core
             for (int i = 0; i < livePlayers.Count; i++)
             {
                 var p = livePlayers[i];
-                if (p == null || !p.IsAlive || p.IsPresenceQuarantined || p.IsConfirmedAbsent) continue;
+                if (!IsEffectivelyAlive(p) || p.IsPresenceQuarantined || p.IsConfirmedAbsent) continue;
                 if (!_overrides.TryGetValue(p.PlayerId, out int virtLand)) continue;
                 if (virtLand == p.LandId) continue;
                 if (!board.TryGetNode(virtLand, out var node) || node.Disabled) continue;

@@ -376,6 +376,55 @@ namespace MonsterPathPredictor.Core
             out int minDmg,
             out int maxDmg)
         {
+            GetFeasibleSkillDamageBounds(
+                baseDamage,
+                hasCompleteBuffInventory,
+                hasActiveShield1071101,
+                hasMapMinusTwo8000001,
+                hasUnconditionalMinusOne,
+                hasWhetstone50082,
+                hasWhetstoneActive5008202,
+                preHpMin,
+                preHpMax,
+                maxHp,
+                hasNancyFirewall1201202,
+                hasNancyPassive1201301,
+                distanceSteps,
+                hasVulnPlusOne2000801,
+                hasTrueCulpritPlusTwo10671302,
+                allowUnobservedTrueCulprit,
+                allowUnobservedMapMinusTwo,
+                (long)extraFlatReductionMin,
+                (long)extraFlatReductionMax,
+                vulnPlusOneStacks,
+                out minDmg,
+                out maxDmg);
+        }
+
+        public static void GetFeasibleSkillDamageBounds(
+            int baseDamage,
+            bool hasCompleteBuffInventory,
+            bool hasActiveShield1071101,
+            bool hasMapMinusTwo8000001,
+            bool hasUnconditionalMinusOne,
+            bool hasWhetstone50082,
+            bool hasWhetstoneActive5008202,
+            int preHpMin,
+            int preHpMax,
+            int maxHp,
+            bool hasNancyFirewall1201202,
+            bool hasNancyPassive1201301,
+            int distanceSteps,
+            bool hasVulnPlusOne2000801,
+            bool hasTrueCulpritPlusTwo10671302,
+            bool allowUnobservedTrueCulprit,
+            bool allowUnobservedMapMinusTwo,
+            long extraFlatReductionMin,
+            long extraFlatReductionMax,
+            int vulnPlusOneStacks,
+            out int minDmg,
+            out int maxDmg)
+        {
             if (baseDamage <= 0)
             {
                 minDmg = 0;
@@ -403,40 +452,54 @@ namespace MonsterPathPredictor.Core
             bool whetOrLegacyGuaranteed = hasUnconditionalMinusOne || whetGuaranteed;
             bool whetOrLegacyPossible = whetOrLegacyGuaranteed || whetPossible;
 
-            int extraRedMin = extraFlatReductionMin > 0 ? extraFlatReductionMin : 0;
-            int extraRedMax = Math.Max(extraRedMin, extraFlatReductionMax > 0 ? extraFlatReductionMax : 0);
-            int minusMin = extraRedMin;
-            if (hasMapMinusTwo8000001) minusMin += 2;
-            if (whetOrLegacyGuaranteed) minusMin += 1;
-            if (nancyGuaranteed) minusMin += 1;
+            long extraRedMin = extraFlatReductionMin > 0 ? extraFlatReductionMin : 0L;
+            long extraRedMax = Math.Max(extraRedMin, extraFlatReductionMax > 0 ? extraFlatReductionMax : 0L);
+            long minusMin = extraRedMin;
+            if (hasMapMinusTwo8000001) minusMin = SaturatingAddLong(minusMin, 2L);
+            if (whetOrLegacyGuaranteed) minusMin = SaturatingAddLong(minusMin, 1L);
+            if (nancyGuaranteed) minusMin = SaturatingAddLong(minusMin, 1L);
 
-            int minusMax = extraRedMax;
-            if (hasMapMinusTwo8000001 || (!hasCompleteBuffInventory && allowUnobservedMapMinusTwo)) minusMax += 2;
-            if (whetOrLegacyPossible || !hasCompleteBuffInventory) minusMax += 1;
-            if (nancyPossible || !hasCompleteBuffInventory) minusMax += 1;
-            if (!hasCompleteBuffInventory) minusMax += 4; // Unobserved 5006001 (-2*k) / 5007002 (-1) / 3061301 (-1)
+            long minusMax = extraRedMax;
+            if (hasMapMinusTwo8000001 || (!hasCompleteBuffInventory && allowUnobservedMapMinusTwo)) minusMax = SaturatingAddLong(minusMax, 2L);
+            if (whetOrLegacyPossible || !hasCompleteBuffInventory) minusMax = SaturatingAddLong(minusMax, 1L);
+            if (nancyPossible || !hasCompleteBuffInventory) minusMax = SaturatingAddLong(minusMax, 1L);
+            if (!hasCompleteBuffInventory) minusMax = SaturatingAddLong(minusMax, 4L); // Unobserved 5006001 (-2*k) / 5007002 (-1) / 3061301 (-1)
 
-            int effVulnStacks = Math.Max(hasVulnPlusOne2000801 ? 1 : 0, vulnPlusOneStacks > 0 ? vulnPlusOneStacks : 0);
-            int vulnMin = effVulnStacks + (hasTrueCulpritPlusTwo10671302 ? 2 : 0);
+            long effVulnStacks = Math.Max(hasVulnPlusOne2000801 ? 1L : 0L, vulnPlusOneStacks > 0 ? (long)vulnPlusOneStacks : 0L);
+            long vulnMin = SaturatingAddLong(effVulnStacks, hasTrueCulpritPlusTwo10671302 ? 2L : 0L);
             // V13-R1-M8: Partial inventory allows multi-stack unobserved 2000801 (empirically observed up to 2 stacks).
-            int maxVulnStacks = !hasCompleteBuffInventory ? Math.Max(effVulnStacks + 1, 2) : effVulnStacks;
-            int vulnMax = maxVulnStacks +
-                          ((hasTrueCulpritPlusTwo10671302 || (!hasCompleteBuffInventory && allowUnobservedTrueCulprit)) ? 2 : 0);
+            long maxVulnStacks = !hasCompleteBuffInventory ? Math.Max(SaturatingAddLong(effVulnStacks, 1L), 2L) : effVulnStacks;
+            long vulnMax = SaturatingAddLong(
+                maxVulnStacks,
+                (hasTrueCulpritPlusTwo10671302 || (!hasCompleteBuffInventory && allowUnobservedTrueCulprit)) ? 2L : 0L);
 
             int invStart = hasActiveShield1071101 ? 1 : 0;
             int invEnd = (!hasCompleteBuffInventory || hasActiveShield1071101) ? 1 : 0;
 
             int lo = int.MaxValue;
             int hi = 0;
+            bool anyCand = false;
             for (int inv = invStart; inv <= invEnd; inv++)
             {
-                int candLo = inv != 0 ? 0 : Math.Max(0, baseDamage + vulnMin - minusMax);
-                int candHi = inv != 0 ? 0 : Math.Max(0, baseDamage + vulnMax - minusMin);
-                if (candLo < lo) lo = candLo;
+                long preLo = SaturatingAddLong((long)baseDamage, vulnMin);
+                long preHi = SaturatingAddLong((long)baseDamage, vulnMax);
+                long rawLo = preLo > minusMax ? preLo - minusMax : 0L;
+                long rawHi = preHi > minusMin ? preHi - minusMin : 0L;
+                int candLo = inv != 0 ? 0 : (int)Math.Min((long)int.MaxValue, rawLo);
+                int candHi = inv != 0 ? 0 : (int)Math.Min((long)int.MaxValue, rawHi);
+                if (!anyCand || candLo < lo) lo = candLo;
                 if (candHi > hi) hi = candHi;
+                anyCand = true;
             }
-            minDmg = lo == int.MaxValue ? 0 : lo;
+            minDmg = anyCand ? lo : 0;
             maxDmg = hi;
+        }
+
+        private static long SaturatingAddLong(long a, long b)
+        {
+            if (b > 0L && a > long.MaxValue - b) return long.MaxValue;
+            if (b < 0L && a < long.MinValue - b) return long.MinValue;
+            return a + b;
         }
 
         public static void GetExactCraneStrikeDamageBounds(
@@ -520,12 +583,12 @@ namespace MonsterPathPredictor.Core
                                   !player.HasWhetstoneBuff &&
                                   !player.HasWhetstoneActiveBuff &&
                                   !player.HasNancyFirewallBuff;
-            int baseExtraFlat = player.SkillDamageExtraFlatReduction > 0 ? player.SkillDamageExtraFlatReduction : 0;
-            int extraFlatMin = baseExtraFlat;
-            int extraFlatMax = baseExtraFlat;
-            if (player.HasPartner306ReduceBuff) extraFlatMax += 1;
+            long baseExtraFlat = player.SkillDamageExtraFlatReduction > 0 ? player.SkillDamageExtraFlatReduction : 0L;
+            long extraFlatMin = baseExtraFlat;
+            long extraFlatMax = baseExtraFlat;
+            if (player.HasPartner306ReduceBuff) extraFlatMax += 1L;
             if (player.HasSkillDamageMinusOneConditional && !player.HasWhetstoneBuff && !player.HasNancyFirewallBuff)
-                extraFlatMax += 1;
+                extraFlatMax += 1L;
             int vulnStacks = player.SkillDamageVulnStacks > 0
                 ? player.SkillDamageVulnStacks
                 : (player.HasSkillDamageVuln ? 1 : 0);

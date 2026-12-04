@@ -241,7 +241,7 @@ namespace MonsterPathPredictor.OverlayPreview
                     width = probe.W;
                     return probe.Ok && !probe.Clipped;
                 });
-            PlaceLegend(plan, (t, f, mw, mh) => BaselineCard(t, f, legendAccent, false, mw, mh));
+            PlaceLegend(plan, (t, f, mw, mh) => BaselineCard(t, f, legendAccent, false, mw, mh), out _, out _);
 
             int badgeFont = Math.Max(10, Math.Min(13, cardFont - 1));
             float maxBadgeW = Math.Min(160f, _viewW - 12f);
@@ -285,8 +285,10 @@ namespace MonsterPathPredictor.OverlayPreview
         }
 
         /// <summary>Legend docking shared by both profiles (renderer RenderCompactLandingBadgesAndLegend step 1; page 0 shown).</summary>
-        private void PlaceLegend(DenseLegendPlan plan, Func<string, int, float, float, CardBox> makeCard)
+        private void PlaceLegend(DenseLegendPlan plan, Func<string, int, float, float, CardBox> makeCard, out HashSet<int> visibleTags, out bool legendBannerPlaced)
         {
+            visibleTags = new HashSet<int>();
+            legendBannerPlaced = false;
             float cursorRightX = _viewW - 8f;
             if (plan.IsSingleCard)
             {
@@ -295,21 +297,33 @@ namespace MonsterPathPredictor.OverlayPreview
                 float dockX = Math.Max(6f + card.W * 0.5f, cursorRightX - card.W * 0.5f);
                 float dockY = Math.Min(_viewH - 8f - card.H * 0.5f, Math.Max(6f + card.H * 0.5f, 48f + card.H * 0.5f));
                 var pos = Find(new Point2(dockX, dockY), card.W, card.H, 6f, out bool ov);
-                if (!ov) PlaceBox(card, pos);
+                if (!ov)
+                {
+                    PlaceBox(card, pos);
+                    foreach (int t in plan.SingleCardTags) visibleTags.Add(t);
+                    legendBannerPlaced = !string.IsNullOrEmpty(plan.SharedBanner);
+                }
                 Log.Add("legend: single card " + card.W + "x" + card.H);
                 return;
             }
             Log.Add("legend: " + plan.Pages.Count + " page(s), showing page 1");
             if (plan.Pages.Count == 0) return;
-            foreach (var col in plan.Pages[0])
+            var pageCols = plan.Pages[0];
+            var pageTagCols = plan.PageColumnTags.Count > 0 ? plan.PageColumnTags[0] : null;
+            for (int si = 0; si < pageCols.Count; si++)
             {
-                var card = makeCard(col, plan.ColFont, plan.ColMaxW, plan.LegendMaxH);
+                var card = makeCard(pageCols[si], plan.ColFont, plan.ColMaxW, plan.LegendMaxH);
                 if (!card.Ok || card.Clipped) continue;
                 float colX = Math.Max(6f + card.W * 0.5f, cursorRightX - card.W * 0.5f);
                 float colY = Math.Min(_viewH - 8f - card.H * 0.5f, Math.Max(6f + card.H * 0.5f, 20f + card.H * 0.5f));
                 var pos = Find(new Point2(colX, colY), card.W, card.H, 6f, out bool ov);
                 if (ov) continue;
                 PlaceBox(card, pos);
+                if (pageTagCols != null && si < pageTagCols.Count && pageTagCols[si] != null)
+                {
+                    foreach (int t in pageTagCols[si]) visibleTags.Add(t);
+                }
+                if (si == 0 && !string.IsNullOrEmpty(plan.SharedBanner)) legendBannerPlaced = true;
                 cursorRightX = pos.X - card.W * 0.5f - 6f;
             }
         }

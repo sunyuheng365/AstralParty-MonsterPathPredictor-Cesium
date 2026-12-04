@@ -33,6 +33,9 @@ namespace MonsterPathPredictor.Core
         /// <summary>"【P2】" when every legend entry belongs to the same teammate actor (shown once, not per entry).</summary>
         public string SharedBanner = string.Empty;
         public readonly List<List<string>> Pages = new List<List<string>>(4);
+        /// <summary>A11: Tags actually rendered in the single card or each page's columns (parallel to <see cref="Pages"/>).</summary>
+        public readonly HashSet<int> SingleCardTags = new HashSet<int>();
+        public readonly List<List<HashSet<int>>> PageColumnTags = new List<List<HashSet<int>>>(4);
     }
 
     /// <summary>
@@ -79,17 +82,317 @@ namespace MonsterPathPredictor.Core
             return worst;
         }
 
-        private static void AppendEntryLines(List<string> sink, int tag, LandingTileThreatSummary s, string detail)
+        private readonly struct LegendLine
         {
+            public readonly int Tag;
+            public readonly bool HasOwnPrefix;
+            public readonly string ContinuationPrefix;
+            public readonly string Text;
+            public readonly int[] ReferencedTags;
+
+            public LegendLine(int tag, bool hasOwnPrefix, string continuationPrefix, string text, int[] referencedTags = null)
+            {
+                Tag = tag;
+                HasOwnPrefix = hasOwnPrefix;
+                ContinuationPrefix = continuationPrefix ?? string.Empty;
+                Text = text ?? string.Empty;
+                ReferencedTags = referencedTags;
+            }
+        }
+
+        private static string BuildSliceText(List<LegendLine> lines, int start, int count)
+        {
+            if (count <= 0) return string.Empty;
+            var sb = new System.Text.StringBuilder(count * 24);
+            for (int k = 0; k < count; k++)
+            {
+                if (k > 0) sb.Append('\n');
+                var item = lines[start + k];
+                if (k == 0 && !item.HasOwnPrefix && !string.IsNullOrEmpty(item.ContinuationPrefix))
+                {
+                    // A09: Repeat entry tag or safe-group header on continuation columns/pages so attribution and color survive splits.
+                    sb.Append(item.ContinuationPrefix).Append(item.Text.TrimStart(' '));
+                }
+                else
+                {
+                    sb.Append(item.Text);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static HashSet<int> CollectSliceTags(List<LegendLine> lines, int start, int count)
+        {
+            var tags = new HashSet<int>();
+            for (int k = 0; k < count; k++)
+            {
+                var item = lines[start + k];
+                if (item.Tag >= 0) tags.Add(item.Tag);
+                if (item.ReferencedTags != null)
+                {
+                    for (int ri = 0; ri < item.ReferencedTags.Length; ri++) tags.Add(item.ReferencedTags[ri]);
+                }
+            }
+            return tags;
+        }
+
+        private static bool TrySplitLegendLineWithProgress(LegendLine curItem, int narrower, out List<LegendLine> replacement)
+        {
+            replacement = null;
+            string prefix = curItem.ContinuationPrefix ?? string.Empty;
+            string rawText = curItem.HasOwnPrefix ? curItem.Text : (prefix + curItem.Text.TrimStart(' '));
+
+            // Grouped safe line ("○ 【P2 安全】 [1] [2] ...") splits cleanly on tag boundaries keeping its group prefix on every line (A09).
+            if (curItem.ReferencedTags != null && curItem.ReferencedTags.Length >= 2 && !string.IsNullOrEmpty(prefix))
+            {
+                int half = curItem.ReferencedTags.Length / 2;
+                var leftTags = new int[half];
+                var rightTags = new int[curItem.ReferencedTags.Length - half];
+                Array.Copy(curItem.ReferencedTags, 0, leftTags, 0, half);
+                Array.Copy(curItem.ReferencedTags, half, rightTags, 0, rightTags.Length);
+                replacement = new List<LegendLine>(2)
+                {
+                    new LegendLine(-1, hasOwnPrefix: true, prefix, FormatSafeGroupLine(prefix, leftTags), leftTags),
+                    new LegendLine(-1, hasOwnPrefix: true, prefix, FormatSafeGroupLine(prefix, rightTags), rightTags)
+                };
+                return true;
+            }
+
+            string body = rawText;
+            if (!string.IsNullOrEmpty(prefix) && rawText.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                body = rawText.Substring(prefix.Length);
+            }
+            string trimmedBody = body.Trim();
+            if (trimmedBody.Length <= 1) return false;
+
+            int prefixUnits = LandingCardTextFormatter.EstimateVisualUnits(prefix);
+            int bodyBudget = Math.Max(4, narrower - prefixUnits);
+            int contBudget = Math.Max(4, narrower - 2);
+
+            // Re-review #6 (#6): Keep canonical summary headers ("直伤合计："/"受击率："/"次数期望：") intact
+            // rather than splitting mid-word ("直伤合"/"计：") when a multi-digit tag prefix ("[10] ") crowds them!
+            if (curItem.HasOwnPrefix && !string.IsNullOrEmpty(prefix))
+            {
+                string[] summaryHeaders = { "直伤合计：", "次数期望：", "受击率：" };
+                for (int shi = 0; shi < summaryHeaders.Length; shi++)
+                {
+                    string hdr = summaryHeaders[shi];
+                    if (trimmedBody.StartsWith(hdr, StringComparison.Ordinal))
+                    {
+                        string hdrNoColon = hdr.Substring(0, hdr.Length - 1);
+                        int hdrNoColonUnits = LandingCardTextFormatter.EstimateVisualUnits(hdrNoColon);
+                        int hdrUnits = hdrNoColonUnits + 2;
+                        string restAfterHdr = trimmedBody.Substring(hdr.Length);
+                        if (hdrNoColonUnits > bodyBudget && hdrNoColonUnits <= contBudget)
+                        {
+                            string headerOnly = prefix.TrimEnd();
+                            if (hdrUnits <= contBudget && restAfterHdr.Length > 0)
+                            {
+                                replacement = new List<LegendLine>(3)
+                                {
+                                    new LegendLine(curItem.Tag, hasOwnPrefix: true, prefix, headerOnly, curItem.ReferencedTags),
+                                    new LegendLine(curItem.Tag, hasOwnPrefix: false, prefix, "  " + hdr, curItem.ReferencedTags),
+                                    new LegendLine(curItem.Tag, hasOwnPrefix: false, prefix, "  " + restAfterHdr, curItem.ReferencedTags)
+                                };
+                                return true;
+                            }
+                            replacement = new List<LegendLine>(3)
+                            {
+                                new LegendLine(curItem.Tag, hasOwnPrefix: true, prefix, headerOnly, curItem.ReferencedTags),
+                                new LegendLine(curItem.Tag, hasOwnPrefix: false, prefix, "  " + hdrNoColon, curItem.ReferencedTags),
+                                new LegendLine(curItem.Tag, hasOwnPrefix: false, prefix, "  ：" + restAfterHdr, curItem.ReferencedTags)
+                            };
+                            return true;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            string resplit = LandingCardTextFormatter.FitCardTextPreservingPercentages(body, bodyBudget);
+            if (string.IsNullOrEmpty(resplit) || resplit.IndexOf('\n') < 0)
+            {
+                // Re-review #4/#5 (#6/#5): Allow splitting a '~' percent range using first-line budget for the leading
+                // half ("[1] 0.00%~") or a detached tag header ("[10]\n  0.00%~") for multi-digit tags, and continuation-line
+                // budget for the trailing half ("  100.00%"), keeping trailing punctuation ('，') decoupled!
+                int tildeIdx = trimmedBody.IndexOf('~');
+                if (tildeIdx > 0 && tildeIdx + 1 < trimmedBody.Length && trimmedBody[tildeIdx - 1] == '%')
+                {
+                    string lhs = trimmedBody.Substring(0, tildeIdx + 1);
+                    string rhs = trimmedBody.Substring(tildeIdx + 1);
+                    int lhsUnits = LandingCardTextFormatter.EstimateVisualUnits(lhs);
+                    string rhsMain = rhs;
+                    string rhsPunct = null;
+                    if (rhs.Length >= 2 && (rhs[rhs.Length - 1] == '，' || rhs[rhs.Length - 1] == ',' || rhs[rhs.Length - 1] == '；') &&
+                        rhs[rhs.Length - 2] == '%')
+                    {
+                        rhsMain = rhs.Substring(0, rhs.Length - 1);
+                        rhsPunct = rhs.Substring(rhs.Length - 1);
+                    }
+                    int rhsMainUnits = LandingCardTextFormatter.EstimateVisualUnits(rhsMain);
+                    if (lhsUnits <= bodyBudget && rhsMainUnits <= contBudget)
+                    {
+                        replacement = new List<LegendLine>(rhsPunct != null ? 3 : 2)
+                        {
+                            new LegendLine(curItem.Tag, hasOwnPrefix: !string.IsNullOrEmpty(prefix) || curItem.HasOwnPrefix, prefix, prefix + lhs, curItem.ReferencedTags),
+                            new LegendLine(curItem.Tag, hasOwnPrefix: false, prefix, "  " + rhsMain, curItem.ReferencedTags)
+                        };
+                        if (rhsPunct != null)
+                        {
+                            replacement.Add(new LegendLine(curItem.Tag, hasOwnPrefix: false, prefix, "  " + rhsPunct, curItem.ReferencedTags));
+                        }
+                        return true;
+                    }
+                    if (!string.IsNullOrEmpty(prefix) && lhsUnits <= contBudget && rhsMainUnits <= contBudget)
+                    {
+                        string headerOnly = prefix.TrimEnd();
+                        replacement = new List<LegendLine>(rhsPunct != null ? 4 : 3)
+                        {
+                            new LegendLine(curItem.Tag, hasOwnPrefix: true, prefix, headerOnly, curItem.ReferencedTags),
+                            new LegendLine(curItem.Tag, hasOwnPrefix: false, prefix, "  " + lhs, curItem.ReferencedTags),
+                            new LegendLine(curItem.Tag, hasOwnPrefix: false, prefix, "  " + rhsMain, curItem.ReferencedTags)
+                        };
+                        if (rhsPunct != null)
+                        {
+                            replacement.Add(new LegendLine(curItem.Tag, hasOwnPrefix: false, prefix, "  " + rhsPunct, curItem.ReferencedTags));
+                        }
+                        return true;
+                    }
+                }
+
+                // If semantic formatter couldn't split within bodyBudget (e.g. single long ASCII/emoji word),
+                // split strictly on grapheme (surrogate-pair) and atomic numeric-token boundaries so percentages
+                // like "100.00%" and emoji surrogate pairs are NEVER corrupted (A09 re-review #8)!
+                if (LandingCardTextFormatter.EstimateVisualUnits(trimmedBody) <= bodyBudget) return false;
+                int cut = 0;
+                int acc = 0;
+                while (cut < trimmedBody.Length)
+                {
+                    char c = trimmedBody[cut];
+                    if (c == '(' && cut + 2 < trimmedBody.Length &&
+                        (trimmedBody[cut + 1] == '<' || trimmedBody[cut + 1] == '>' || (trimmedBody[cut + 1] >= '0' && trimmedBody[cut + 1] <= '9')))
+                    {
+                        int innerLen = LandingCardTextFormatter.ScanAtomicNumericToken(trimmedBody, cut + 1, out bool innerAtomic);
+                        int closePos = cut + 1 + innerLen;
+                        if (innerAtomic && closePos < trimmedBody.Length && trimmedBody[closePos] == ')')
+                        {
+                            int tokLen = closePos - cut + 1;
+                            int tokUnits = LandingCardTextFormatter.EstimateVisualUnits(trimmedBody.Substring(cut, tokLen));
+                            if (acc + tokUnits > bodyBudget) break;
+                            acc += tokUnits;
+                            cut += tokLen;
+                            continue;
+                        }
+                    }
+                    if (c == '<' || c == '>' || (c >= '0' && c <= '9'))
+                    {
+                        int runLen = LandingCardTextFormatter.ScanAtomicNumericToken(trimmedBody, cut, out bool isAtomic);
+                        if (isAtomic)
+                        {
+                            int tokUnits = LandingCardTextFormatter.EstimateVisualUnits(trimmedBody.Substring(cut, runLen));
+                            if (acc + tokUnits > bodyBudget) break;
+                            acc += tokUnits;
+                            cut += runLen;
+                            continue;
+                        }
+                    }
+                    bool pair = char.IsHighSurrogate(c) && cut + 1 < trimmedBody.Length && char.IsLowSurrogate(trimmedBody[cut + 1]);
+                    int step = pair ? 2 : 1;
+                    int u = (pair || c > 0x7F) ? 2 : 1;
+                    if (acc + u > bodyBudget) break;
+                    acc += u;
+                    cut += step;
+                }
+                if (cut <= 0 || cut >= trimmedBody.Length) return false;
+                replacement = new List<LegendLine>(2)
+                {
+                    new LegendLine(curItem.Tag, hasOwnPrefix: !string.IsNullOrEmpty(prefix) || curItem.HasOwnPrefix, prefix, prefix + trimmedBody.Substring(0, cut), curItem.ReferencedTags),
+                    new LegendLine(curItem.Tag, hasOwnPrefix: false, prefix, "  " + trimmedBody.Substring(cut), curItem.ReferencedTags)
+                };
+                return true;
+            }
+
+            var parts = resplit.Split('\n');
+            var nonEmpty = new List<string>(parts.Length + 1);
+            for (int pi = 0; pi < parts.Length; pi++)
+            {
+                string pt = parts[pi].Trim();
+                if (pt.Length == 0) continue;
+                // Re-review #4 (#6): Decouple trailing '，' / ',' / '；' immediately following a '%' token when
+                // wrapping narrow ranges so "  100.00%" stays within tight budgets instead of overflowing by 2 units!
+                if (pt.Length >= 3 &&
+                    (pt[pt.Length - 1] == '，' || pt[pt.Length - 1] == ',' || pt[pt.Length - 1] == '；') &&
+                    pt[pt.Length - 2] == '%')
+                {
+                    nonEmpty.Add(pt.Substring(0, pt.Length - 1));
+                    nonEmpty.Add(pt.Substring(pt.Length - 1));
+                }
+                else
+                {
+                    nonEmpty.Add(pt);
+                }
+            }
+            // A09 progress invariant: MUST produce >= 2 non-empty body parts, each strictly shorter than the original body,
+            // and NEVER tear an atomic percentage or numeric token across adjacent parts (Re-review #3 #8)!
+            if (nonEmpty.Count < 2 || nonEmpty[0].Length >= trimmedBody.Length || HasCorruptedNumericSplit(nonEmpty))
+                return false;
+
+            replacement = new List<LegendLine>(nonEmpty.Count);
+            for (int pi = 0; pi < nonEmpty.Count; pi++)
+            {
+                if (pi == 0)
+                {
+                    replacement.Add(new LegendLine(curItem.Tag, hasOwnPrefix: !string.IsNullOrEmpty(prefix) || curItem.HasOwnPrefix, prefix, prefix + nonEmpty[pi], curItem.ReferencedTags));
+                }
+                else
+                {
+                    replacement.Add(new LegendLine(curItem.Tag, hasOwnPrefix: false, prefix, "  " + nonEmpty[pi], curItem.ReferencedTags));
+                }
+            }
+            return true;
+        }
+
+        private static bool HasCorruptedNumericSplit(List<string> parts)
+        {
+            for (int i = 0; i + 1 < parts.Count; i++)
+            {
+                string prev = parts[i];
+                string next = parts[i + 1];
+                if (prev.Length == 0 || next.Length == 0) continue;
+                char endCh = prev[prev.Length - 1];
+                char startCh = next[0];
+                bool prevEndsNumeric = (endCh >= '0' && endCh <= '9') || endCh == '.' || endCh == '<' || endCh == '>';
+                bool nextStartsNumericCont = (startCh >= '0' && startCh <= '9') || startCh == '.' || startCh == '%';
+                if (prevEndsNumeric && nextStartsNumericCont) return true;
+            }
+            return false;
+        }
+
+        private static string FormatSafeGroupLine(string prefixWithTrailingSpace, IReadOnlyList<int> groupTags)
+        {
+            var sb = new System.Text.StringBuilder(prefixWithTrailingSpace.Length + groupTags.Count * 5);
+            sb.Append(prefixWithTrailingSpace);
+            for (int i = 0; i < groupTags.Count; i++)
+            {
+                if (i > 0) sb.Append(' ');
+                sb.Append('[').Append(groupTags[i]).Append(']');
+            }
+            return sb.ToString();
+        }
+
+        private static void AppendEntryLines(List<LegendLine> sink, int tag, LandingTileThreatSummary s, string detail)
+        {
+            string tagPrefix = "[" + tag + "] ";
             if (detail.IndexOf('\n') < 0)
             {
-                sink.Add("[" + tag + "] " + detail);
+                sink.Add(new LegendLine(tag, hasOwnPrefix: true, tagPrefix, tagPrefix + detail));
                 return;
             }
             string kindLabel = s != null ? LandingThreatPredictor.FormatCandidateKindTag(s.CandidateKind) : string.Empty;
-            sink.Add("[" + tag + "] " + (string.IsNullOrEmpty(kindLabel) ? "候选落点" : kindLabel));
+            sink.Add(new LegendLine(tag, hasOwnPrefix: true, tagPrefix, tagPrefix + (string.IsNullOrEmpty(kindLabel) ? "候选落点" : kindLabel)));
             var split = detail.Split('\n');
-            for (int si = 0; si < split.Length; si++) sink.Add(split[si]);
+            for (int si = 0; si < split.Length; si++) sink.Add(new LegendLine(tag, hasOwnPrefix: false, tagPrefix, split[si]));
         }
 
         /// <summary>
@@ -97,8 +400,9 @@ namespace MonsterPathPredictor.Core
         /// the generic "候选落点" filler, and is dropped entirely when it equals the shared page banner shown once on top;
         /// header-less multi-line cards use their first line as the head. Every other line is kept verbatim.
         /// </summary>
-        private static void AppendEntryLinesQuiet(List<string> sink, int tag, LandingTileThreatSummary s, string detail, string sharedBanner)
+        private static void AppendEntryLinesQuiet(List<LegendLine> sink, int tag, LandingTileThreatSummary s, string detail, string sharedBanner)
         {
+            string tagPrefix = "[" + tag + "] ";
             string header = s != null ? LandingThreatPredictor.FormatCandidateHeader(s) : string.Empty;
             string body = detail;
             string head = null;
@@ -110,12 +414,12 @@ namespace MonsterPathPredictor.Core
             var split = body.Split('\n');
             if (head != null)
             {
-                sink.Add("[" + tag + "] " + head);
-                for (int si = 0; si < split.Length; si++) sink.Add(split[si]);
+                sink.Add(new LegendLine(tag, hasOwnPrefix: true, tagPrefix, tagPrefix + head));
+                for (int si = 0; si < split.Length; si++) sink.Add(new LegendLine(tag, hasOwnPrefix: false, tagPrefix, split[si]));
                 return;
             }
-            sink.Add("[" + tag + "] " + split[0]);
-            for (int si = 1; si < split.Length; si++) sink.Add(split[si]);
+            sink.Add(new LegendLine(tag, hasOwnPrefix: true, tagPrefix, tagPrefix + split[0]));
+            for (int si = 1; si < split.Length; si++) sink.Add(new LegendLine(tag, hasOwnPrefix: false, tagPrefix, split[si]));
         }
 
         /// <summary>
@@ -128,7 +432,7 @@ namespace MonsterPathPredictor.Core
                    (string.IsNullOrEmpty(s.FullCardText) || s.FullCardText.IndexOf('\n') < 0);
         }
 
-        internal static void AppendSafeGroups(List<string> sink, IReadOnlyList<DenseLegendEntry> entries)
+        private static void AppendSafeGroups(List<LegendLine> sink, IReadOnlyList<DenseLegendEntry> entries, int maxWrapUnits = 0)
         {
             var order = new List<string>(2);
             var tags = new Dictionary<string, List<int>>(StringComparer.Ordinal);
@@ -147,10 +451,36 @@ namespace MonsterPathPredictor.Core
             }
             for (int i = 0; i < order.Count; i++)
             {
-                var sb = new System.Text.StringBuilder(32);
-                sb.Append("○ ").Append(order[i]);
-                foreach (int t in tags[order[i]]) sb.Append(" [").Append(t).Append(']');
-                sink.Add(sb.ToString());
+                string groupPrefix = "○ " + order[i] + " ";
+                var groupTags = tags[order[i]];
+                if (maxWrapUnits <= 0)
+                {
+                    sink.Add(new LegendLine(-1, hasOwnPrefix: true, groupPrefix, FormatSafeGroupLine(groupPrefix, groupTags), groupTags.ToArray()));
+                    continue;
+                }
+                // A09: Wrap grouped safe tags across lines keeping "○ 【P2 安全】 " on EVERY continuation line/page!
+                int prefixUnits = LandingCardTextFormatter.EstimateVisualUnits(groupPrefix);
+                var curTags = new List<int>(groupTags.Count);
+                int curUnits = prefixUnits;
+                for (int ti = 0; ti < groupTags.Count; ti++)
+                {
+                    int t = groupTags[ti];
+                    int tokUnits = LandingCardTextFormatter.EstimateVisualUnits("[" + t + "]");
+                    int extra = (curTags.Count > 0 ? 1 : 0) + tokUnits;
+                    if (curTags.Count > 0 && curUnits + extra > maxWrapUnits)
+                    {
+                        sink.Add(new LegendLine(-1, hasOwnPrefix: true, groupPrefix, FormatSafeGroupLine(groupPrefix, curTags), curTags.ToArray()));
+                        curTags.Clear();
+                        curUnits = prefixUnits;
+                        extra = tokUnits;
+                    }
+                    curTags.Add(t);
+                    curUnits += extra;
+                }
+                if (curTags.Count > 0)
+                {
+                    sink.Add(new LegendLine(-1, hasOwnPrefix: true, groupPrefix, FormatSafeGroupLine(groupPrefix, curTags), curTags.ToArray()));
+                }
             }
         }
 
@@ -165,9 +495,11 @@ namespace MonsterPathPredictor.Core
         {
             var plan = new DenseLegendPlan { LegendMaxW = legendMaxW, LegendMaxH = legendMaxH };
             string sharedBanner = ResolveSharedTeammateBanner(entries);
-            plan.SharedBanner = sharedBanner;
-            var allLegendLines = new List<string>(entries.Count * 3);
-            if (groupSafeEntries && !string.IsNullOrEmpty(sharedBanner)) allLegendLines.Add(sharedBanner);
+            // A11: Expose SharedBanner ONLY when the returned legend plan actually renders a visible banner line.
+            plan.SharedBanner = string.Empty;
+            var allLegendLines = new List<LegendLine>(entries.Count * 3);
+            if (groupSafeEntries && !string.IsNullOrEmpty(sharedBanner))
+                allLegendLines.Add(new LegendLine(-1, hasOwnPrefix: true, string.Empty, sharedBanner));
             for (int i = 0; i < entries.Count; i++)
             {
                 var s = entries[i].Summary;
@@ -179,7 +511,7 @@ namespace MonsterPathPredictor.Core
             if (groupSafeEntries) AppendSafeGroups(allLegendLines, entries);
 
             int legendFont = Math.Max(10, cardFont - 1);
-            string fullLegendText = string.Join("\n", allLegendLines);
+            string fullLegendText = BuildSliceText(allLegendLines, 0, allLegendLines.Count);
 
             if (legendMaxW < 32f || legendMaxH < 20f || probe == null)
             {
@@ -195,6 +527,9 @@ namespace MonsterPathPredictor.Core
                 plan.SingleFont = legendFont;
                 plan.SingleMaxW = legendMaxW;
                 plan.SingleMaxH = legendMaxH;
+                for (int i = 0; i < entries.Count; i++) plan.SingleCardTags.Add(entries[i].Tag);
+                if (groupSafeEntries && !string.IsNullOrEmpty(sharedBanner))
+                    plan.SharedBanner = sharedBanner;
                 return plan;
             }
 
@@ -207,7 +542,7 @@ namespace MonsterPathPredictor.Core
             plan.ColMaxW = colMaxW;
 
             int wrapUnits = Math.Max(18, (int)Math.Floor(colMaxW / Math.Max(6f, colFont * 0.65f)));
-            var wrappedLines = new List<string>(entries.Count * 4);
+            var wrappedLines = new List<LegendLine>(entries.Count * 4);
             for (int vi = 0; vi < entries.Count; vi++)
             {
                 var s = entries[vi].Summary;
@@ -218,7 +553,7 @@ namespace MonsterPathPredictor.Core
                 if (groupSafeEntries) AppendEntryLinesQuiet(wrappedLines, entries[vi].Tag, s, formatted, sharedBanner);
                 else AppendEntryLines(wrappedLines, entries[vi].Tag, s, formatted);
             }
-            if (groupSafeEntries) AppendSafeGroups(wrappedLines, entries);
+            if (groupSafeEntries) AppendSafeGroups(wrappedLines, entries, wrapUnits);
 
             // Reserve measured space for teammate banner on continuation pages only when all visible summaries share one teammate actor.
             string pageBanner = sharedBanner;
@@ -227,11 +562,36 @@ namespace MonsterPathPredictor.Core
             bool useCompactFooter = !probe(FullFooterProbe.Substring(1), colFont, colMaxW, legendMaxH, out _);
             string footerProbe = useCompactFooter ? CompactFooterProbe : FullFooterProbe;
 
-            var slices = new List<(string Text, float Width)>(4);
+            DenseLegendPlan ReturnCompactFallback()
+            {
+                string compactLegend = string.Join("\n", badgeTexts ?? Array.Empty<string>());
+                if (!string.IsNullOrEmpty(compactLegend) && probe(compactLegend, colFont, legendMaxW, legendMaxH, out _))
+                {
+                    plan.IsSingleCard = true;
+                    plan.SingleText = compactLegend;
+                    plan.SingleFont = colFont;
+                    plan.SingleMaxW = legendMaxW;
+                    plan.SingleMaxH = legendMaxH;
+                    for (int i = 0; i < entries.Count; i++) plan.SingleCardTags.Add(entries[i].Tag);
+                }
+                plan.UseCompactFooter = useCompactFooter;
+                return plan;
+            }
+
+            var slices = new List<(string Text, float Width, HashSet<int> Tags)>(4);
             int cursor = 0;
             int splitAttempts = 0;
+            // A09 anti-stall bound: every split strictly shrinks body length, plus hard step cap prevents any pathological probe from stalling.
+            int loopSteps = 0;
+            int maxLoopSteps = Math.Max(96, entries.Count * 48 + wrappedLines.Count * 12);
             while (cursor < wrappedLines.Count)
             {
+                if (++loopSteps > maxLoopSteps)
+                {
+                    slices.Clear();
+                    return ReturnCompactFallback();
+                }
+
                 int lo = 1;
                 int hi = wrappedLines.Count - cursor;
                 int bestTake = 0;
@@ -239,7 +599,7 @@ namespace MonsterPathPredictor.Core
                 while (lo <= hi)
                 {
                     int mid = lo + ((hi - lo) >> 1);
-                    string trialText = pageHeaderProbe + string.Join("\n", wrappedLines.GetRange(cursor, mid)) + footerProbe;
+                    string trialText = pageHeaderProbe + BuildSliceText(wrappedLines, cursor, mid) + footerProbe;
                     if (probe(trialText, colFont, colMaxW, legendMaxH, out float probeW))
                     {
                         bestTake = mid;
@@ -252,20 +612,59 @@ namespace MonsterPathPredictor.Core
                     }
                 }
 
+                // Re-review #4 (#6): Never strand a '~'-ending range half (e.g. "[1] 0.00%~") at the bottom of a page
+                // when its indented continuation half ("  100.00%") immediately follows and belongs on the same page!
+                if (bestTake >= 2 &&
+                    cursor + bestTake < wrappedLines.Count &&
+                    !wrappedLines[cursor + bestTake].HasOwnPrefix &&
+                    wrappedLines[cursor + bestTake - 1].Text.TrimEnd().EndsWith("~", StringComparison.Ordinal))
+                {
+                    string prevTrial = pageHeaderProbe + BuildSliceText(wrappedLines, cursor, bestTake - 1) + footerProbe;
+                    if (probe(prevTrial, colFont, colMaxW, legendMaxH, out float prevW))
+                    {
+                        bestTake--;
+                        bestWidth = prevW;
+                    }
+                }
+
                 if (bestTake == 0)
                 {
-                    // Single line + footer did not fit: try narrower wrapping before falling back to compact footer / 1 line.
-                    if (splitAttempts < 3)
+                    // Single line + footer did not fit: step narrower width down until the body actually splits (A09).
+                    bool didSplit = false;
+                    while (splitAttempts < 5)
                     {
                         splitAttempts++;
-                        int narrower = Math.Max(12, wrapUnits - splitAttempts * 4);
-                        string resplit = LandingCardTextFormatter.FitCardTextPreservingPercentages(wrappedLines[cursor], narrower);
-                        if (!string.IsNullOrEmpty(resplit) && resplit.IndexOf('\n') >= 0)
+                        int narrower = Math.Max(8, wrapUnits - splitAttempts * 3);
+                        var curItem = wrappedLines[cursor];
+                        if (TrySplitLegendLineWithProgress(curItem, narrower, out var replacement))
                         {
-                            var parts = resplit.Split('\n');
                             wrappedLines.RemoveAt(cursor);
-                            wrappedLines.InsertRange(cursor, parts);
-                            continue;
+                            wrappedLines.InsertRange(cursor, replacement);
+                            didSplit = true;
+                            break;
+                        }
+                    }
+                    if (didSplit) continue;
+                    // Re-review #5 (#5): When a multi-digit tag prefix ("[10] ") + atomic token ("0.00%~" / "100.00%")
+                    // overflows narrow widths as one line, emit the tag header on its own line ("[10]\n  100.00%") so
+                    // attribution and intact percentages both fit without discarding accumulated pages!
+                    var stuckItem = wrappedLines[cursor];
+                    if (!string.IsNullOrEmpty(stuckItem.ContinuationPrefix))
+                    {
+                        string hdrOnly = stuckItem.ContinuationPrefix.TrimEnd();
+                        string bodyOnly = stuckItem.HasOwnPrefix && stuckItem.Text.StartsWith(stuckItem.ContinuationPrefix, StringComparison.Ordinal)
+                            ? stuckItem.Text.Substring(stuckItem.ContinuationPrefix.Length).Trim()
+                            : stuckItem.Text.Trim();
+                        if (hdrOnly.Length > 0 && bodyOnly.Length > 0 && !string.Equals(stuckItem.Text.Trim(), hdrOnly, StringComparison.Ordinal))
+                        {
+                            string detachedBody = hdrOnly + "\n  " + bodyOnly;
+                            if (probe(pageHeaderProbe + detachedBody + footerProbe, colFont, colMaxW, legendMaxH, out float detW))
+                            {
+                                splitAttempts = 0;
+                                slices.Add((detachedBody, detW, CollectSliceTags(wrappedLines, cursor, 1)));
+                                cursor++;
+                                continue;
+                            }
                         }
                     }
                     if (!useCompactFooter)
@@ -276,30 +675,22 @@ namespace MonsterPathPredictor.Core
                         continue;
                     }
                     // D5-M6: Even 1 detail line + compact footer clipped — never commit an unfit detail slice!
-                    // Fall back stably to compact badge-summary lines cached once (zero per-frame rebuild thrash).
                     slices.Clear();
-                    string compactLegend = string.Join("\n", badgeTexts ?? Array.Empty<string>());
-                    if (probe(compactLegend, colFont, legendMaxW, legendMaxH, out _))
-                    {
-                        plan.IsSingleCard = true;
-                        plan.SingleText = compactLegend;
-                        plan.SingleFont = colFont;
-                        plan.SingleMaxW = legendMaxW;
-                        plan.SingleMaxH = legendMaxH;
-                    }
-                    plan.UseCompactFooter = useCompactFooter;
-                    return plan;
+                    return ReturnCompactFallback();
                 }
 
                 splitAttempts = 0;
-                string sliceBody = string.Join("\n", wrappedLines.GetRange(cursor, bestTake));
-                slices.Add((sliceBody, bestWidth));
+                string sliceBody = BuildSliceText(wrappedLines, cursor, bestTake);
+                var sliceTags = CollectSliceTags(wrappedLines, cursor, bestTake);
+                slices.Add((sliceBody, bestWidth, sliceTags));
                 cursor += bestTake;
             }
 
             // Pack measured slices into non-overlapping pages strictly within reserved legendMaxW.
             var rawPages = new List<List<string>>(4);
+            var rawPageTags = new List<List<HashSet<int>>>(4);
             List<string> currentPage = null;
+            List<HashSet<int>> currentPageTags = null;
             float usedW = 0f;
             for (int si = 0; si < slices.Count; si++)
             {
@@ -309,10 +700,13 @@ namespace MonsterPathPredictor.Core
                     (currentPage.Count > 0 && usedW + 6f + sw > legendMaxW))
                 {
                     currentPage = new List<string>(maxCols);
+                    currentPageTags = new List<HashSet<int>>(maxCols);
                     rawPages.Add(currentPage);
+                    rawPageTags.Add(currentPageTags);
                     usedW = 0f;
                 }
                 currentPage.Add(slices[si].Text);
+                currentPageTags.Add(slices[si].Tags);
                 usedW += (currentPage.Count > 1 ? 6f : 0f) + sw;
             }
 
@@ -332,6 +726,11 @@ namespace MonsterPathPredictor.Core
                     page[page.Count - 1] = page[page.Count - 1] + footer;
                 }
                 plan.Pages.Add(page);
+                plan.PageColumnTags.Add(rawPageTags[pi]);
+            }
+            if (plan.Pages.Count > 0 && !string.IsNullOrEmpty(pageBanner))
+            {
+                plan.SharedBanner = pageBanner;
             }
             plan.UseCompactFooter = useCompactFooter;
             return plan;

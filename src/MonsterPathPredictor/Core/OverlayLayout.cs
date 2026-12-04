@@ -58,6 +58,52 @@ namespace MonsterPathPredictor.Core
             return new Point2(previous.XMin + w * 0.5f, previous.YMin - gap - h * 0.5f);
         }
 
+        /// <summary>
+        /// A13: Places a same-tile sibling card directly below <paramref name="bottomRect"/> when it fits cleanly,
+        /// otherwise directly above <paramref name="topRect"/> when that fits cleanly, sharing the stack's leader in
+        /// either exact adjacent case. Falls back to the general non-overlapping search with an independent leader.
+        /// </summary>
+        public static Point2 PlaceSameTileStacked(
+            LayoutRect topRect,
+            LayoutRect bottomRect,
+            float w,
+            float h,
+            float gap,
+            float viewW,
+            float viewH,
+            IReadOnlyList<LayoutRect> placed,
+            IReadOnlyList<LayoutRect> reserved,
+            out bool attachedToStack,
+            out bool hasOverlap)
+        {
+            Point2 belowPref = StackBelowCenter(bottomRect, w, h, gap);
+            Point2 belowChosen = FindNonOverlappingCenter(belowPref, w, h, gap, viewW, viewH, placed, reserved, out bool belowOverlap);
+            if (!belowOverlap && Math.Abs(belowChosen.X - belowPref.X) < 0.5f && Math.Abs(belowChosen.Y - belowPref.Y) < 0.5f)
+            {
+                attachedToStack = true;
+                hasOverlap = false;
+                return belowChosen;
+            }
+
+            Point2 abovePref = StackAboveCenter(topRect, w, h, gap);
+            Point2 aboveChosen = FindNonOverlappingCenter(abovePref, w, h, gap, viewW, viewH, placed, reserved, out bool aboveOverlap);
+            if (!aboveOverlap && Math.Abs(aboveChosen.X - abovePref.X) < 0.5f && Math.Abs(aboveChosen.Y - abovePref.Y) < 0.5f)
+            {
+                attachedToStack = true;
+                hasOverlap = false;
+                return aboveChosen;
+            }
+
+            attachedToStack = false;
+            if (belowOverlap && !aboveOverlap)
+            {
+                hasOverlap = false;
+                return aboveChosen;
+            }
+            hasOverlap = belowOverlap;
+            return belowChosen;
+        }
+
         public static Point2 FindNonOverlappingCenter(
             Point2 prefCenter,
             float w,

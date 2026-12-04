@@ -27,6 +27,8 @@ namespace MonsterPathPredictor.Core
         public readonly ushort ActorUnplacedCraneStrikes;
         public readonly int[] ActorUnknownBornCraneTiles;
         public readonly ulong TeammateCraneStrikeNibbles;
+        /// <summary>Sorted placed Crane tile IDs missed by still-unplaced teammates on this branch (Re-review #13 High #3).</summary>
+        public readonly int[] UnplacedTeammateMissedCraneLands;
 
         public SkillSimulationState(
             ulong aliveTeammatesMask,
@@ -54,7 +56,8 @@ namespace MonsterPathPredictor.Core
             uint unknownTeleportTeammatesBits = 0u,
             ushort actorCraneStrikesMaxRisk = 0,
             int[] actorUnknownBornCraneTiles = null,
-            ushort actorUnplacedCraneStrikes = 0)
+            ushort actorUnplacedCraneStrikes = 0,
+            int[] unplacedTeammateMissedCraneLands = null)
         {
             AliveTeammatesMask = aliveTeammatesMask;
             TeleportedPlayersBits = teleportedPlayersBits;
@@ -67,6 +70,7 @@ namespace MonsterPathPredictor.Core
             ActorCraneStrikesMaxRisk = actorCraneStrikesMaxRisk >= minRisk ? actorCraneStrikesMaxRisk : (ushort)minRisk;
             ActorUnknownBornCraneTiles = (actorUnknownBornCraneTiles != null && actorUnknownBornCraneTiles.Length > 0) ? actorUnknownBornCraneTiles : null;
             TeammateCraneStrikeNibbles = teammateCraneStrikeNibbles;
+            UnplacedTeammateMissedCraneLands = (unplacedTeammateMissedCraneLands != null && unplacedTeammateMissedCraneLands.Length > 0) ? unplacedTeammateMissedCraneLands : null;
         }
 
         public bool IsActorTeleported => (TeleportedPlayersBits & ActorTeleportedBit) != 0u;
@@ -99,7 +103,8 @@ namespace MonsterPathPredictor.Core
             return new SkillSimulationState(
                 AliveTeammatesMask, TeleportedPlayersBits, nextCert, nextUnk,
                 ActorCraneStrikes, TeammateCraneStrikeNibbles, UnknownTeleportTeammatesBits,
-                ActorCraneStrikesMaxRisk, ActorUnknownBornCraneTiles, ActorUnplacedCraneStrikes);
+                ActorCraneStrikesMaxRisk, ActorUnknownBornCraneTiles, ActorUnplacedCraneStrikes,
+                UnplacedTeammateMissedCraneLands);
         }
 
         public int GetTeammateCraneStrikes(int teammateBitIdx)
@@ -123,7 +128,8 @@ namespace MonsterPathPredictor.Core
             => new SkillSimulationState(
                 newMask, TeleportedPlayersBits, SwallowCertainFuture, SwallowUncertainFuture,
                 ActorCraneStrikes, TeammateCraneStrikeNibbles, UnknownTeleportTeammatesBits,
-                ActorCraneStrikesMaxRisk, ActorUnknownBornCraneTiles, ActorUnplacedCraneStrikes);
+                ActorCraneStrikesMaxRisk, ActorUnknownBornCraneTiles, ActorUnplacedCraneStrikes,
+                UnplacedTeammateMissedCraneLands);
 
         public static int[] InsertSortedMultiset(int[] a, int val, int maxLen = 128)
         {
@@ -284,7 +290,8 @@ namespace MonsterPathPredictor.Core
                TeammateCraneStrikeNibbles == other.TeammateCraneStrikeNibbles &&
                ArraysEqual(SwallowCertainFuture, other.SwallowCertainFuture) &&
                ArraysEqual(SwallowUncertainFuture, other.SwallowUncertainFuture) &&
-               ArraysEqual(ActorUnknownBornCraneTiles, other.ActorUnknownBornCraneTiles);
+               ArraysEqual(ActorUnknownBornCraneTiles, other.ActorUnknownBornCraneTiles) &&
+               ArraysEqual(UnplacedTeammateMissedCraneLands, other.UnplacedTeammateMissedCraneLands);
 
         public override bool Equals(object obj) => obj is SkillSimulationState other && Equals(other);
 
@@ -307,6 +314,9 @@ namespace MonsterPathPredictor.Core
                 h = (h * 397) ^ 31;
                 if (ActorUnknownBornCraneTiles != null)
                     for (int i = 0; i < ActorUnknownBornCraneTiles.Length; i++) h = (h * 397) ^ ActorUnknownBornCraneTiles[i];
+                h = (h * 397) ^ 47;
+                if (UnplacedTeammateMissedCraneLands != null)
+                    for (int i = 0; i < UnplacedTeammateMissedCraneLands.Length; i++) h = (h * 397) ^ UnplacedTeammateMissedCraneLands[i];
                 return h;
             }
         }
@@ -388,8 +398,11 @@ namespace MonsterPathPredictor.Core
                 return SkillCastCertainty.WillNotCast;
             if (monster.ActiveSkillCooldownKnown && monster.ActiveSkillCooldownRemaining > 0)
                 return SkillCastCertainty.WillNotCast;
+            // Unknown difficulty (< 0): preserve both cast and no-cast outcomes since difficulty 0 does not cast.
+            if (difficulty < 0)
+                return SkillCastCertainty.Uncertain;
             // v1.4.0: Known cooldown > 0 respects on-cooldown; unknown/unready defaults to ready (CD = 0).
-            if (difficulty < 0 || difficulty >= MonsterDiceModel.SwallowHasteMinDifficulty)
+            if (difficulty >= MonsterDiceModel.SwallowHasteMinDifficulty)
                 return SkillCastCertainty.WillCast;
             return SkillCastCertainty.WillNotCast;
         }
@@ -402,6 +415,10 @@ namespace MonsterPathPredictor.Core
                 return SkillCastCertainty.WillNotCast;
             if (monster.ActiveSkillCooldownKnown && monster.ActiveSkillCooldownRemaining > 0)
                 return SkillCastCertainty.WillNotCast;
+            // Unknown difficulty (< 0, e.g. -1 while room difficulty is unavailable): difficulties 0/1 do not cast
+            // while >= 2 do, so preserve both cast and no-cast outcomes until room difficulty is known!
+            if (difficulty < 0)
+                return SkillCastCertainty.Uncertain;
             // v1.4.0: Known cooldown > 0 respects on-cooldown; unknown/unready defaults to ready (CD = 0).
             return SkillCastCertainty.WillCast;
         }
@@ -583,7 +600,8 @@ namespace MonsterPathPredictor.Core
                     var postCast = new SkillSimulationState(
                         state.AliveTeammatesMask, state.TeleportedPlayersBits, certWithAll, nextUnk,
                         state.ActorCraneStrikes, state.TeammateCraneStrikeNibbles, state.UnknownTeleportTeammatesBits,
-                        state.ActorCraneStrikesMaxRisk, state.ActorUnknownBornCraneTiles, state.ActorUnplacedCraneStrikes);
+                        state.ActorCraneStrikesMaxRisk, state.ActorUnknownBornCraneTiles, state.ActorUnplacedCraneStrikes,
+                        state.UnplacedTeammateMissedCraneLands);
                     branches.Add(new TurnPreRollBranch(
                         postCast, dist, actorLandBefore, false, false, false, 0u,
                         hasUnresolvedPreRoll: forceUnresolved || hasPlacedUncertainRecipient,
@@ -606,7 +624,8 @@ namespace MonsterPathPredictor.Core
                         var postFolded = new SkillSimulationState(
                             state.AliveTeammatesMask, state.TeleportedPlayersBits, state.SwallowCertainFuture, foldedUnk,
                             state.ActorCraneStrikes, state.TeammateCraneStrikeNibbles, state.UnknownTeleportTeammatesBits,
-                            state.ActorCraneStrikesMaxRisk, state.ActorUnknownBornCraneTiles, state.ActorUnplacedCraneStrikes);
+                            state.ActorCraneStrikesMaxRisk, state.ActorUnknownBornCraneTiles, state.ActorUnplacedCraneStrikes,
+                            state.UnplacedTeammateMissedCraneLands);
                         branches.Add(new TurnPreRollBranch(
                             postFolded, dist, actorLandBefore, false, false, false, 0u,
                             hasUnresolvedPreRoll: forceUnresolved || anyPlacedRecipient, isPrimaryBaseline: allowPrimary, prov, string.Empty,
@@ -629,7 +648,8 @@ namespace MonsterPathPredictor.Core
                     var postCast = new SkillSimulationState(
                         state.AliveTeammatesMask, state.TeleportedPlayersBits, certWithAll, nextUnk,
                         state.ActorCraneStrikes, state.TeammateCraneStrikeNibbles, state.UnknownTeleportTeammatesBits,
-                        state.ActorCraneStrikesMaxRisk, state.ActorUnknownBornCraneTiles, state.ActorUnplacedCraneStrikes);
+                        state.ActorCraneStrikesMaxRisk, state.ActorUnknownBornCraneTiles, state.ActorUnplacedCraneStrikes,
+                        state.UnplacedTeammateMissedCraneLands);
                     branches.Add(new TurnPreRollBranch(
                         postCast, dist, actorLandBefore, false, false, false, 0u,
                         hasUnresolvedPreRoll: forceUnresolved || anyPlacedRecipient, isPrimaryBaseline: false, prov, string.Empty,
@@ -792,7 +812,8 @@ namespace MonsterPathPredictor.Core
                         var maskPost = new SkillSimulationState(
                             state.AliveTeammatesMask, maskTpBits, state.SwallowCertainFuture, state.SwallowUncertainFuture,
                             maskActorStrikes, maskTmStrikes, maskUnknownTmBits,
-                            Math.Max(state.ActorCraneStrikesMaxRisk, maskActorStrikes), state.ActorUnknownBornCraneTiles, 0);
+                            Math.Max(state.ActorCraneStrikesMaxRisk, maskActorStrikes), state.ActorUnknownBornCraneTiles, 0,
+                            state.UnplacedTeammateMissedCraneLands);
                         int maskActorLandAfter = ResolvePlayerEffectiveLand(board, actor, actorCandidateLandId, maskPost.IsActorTeleported);
                         string maskProv = BuildProvenance(gainedSwallow, 0, false, maskPost.IsActorTeleported || maskPost.IsActorTeleportDestinationUnknown);
                         bool isMaskPrimary = allowPrimary && !emittedPrimary;
@@ -822,7 +843,8 @@ namespace MonsterPathPredictor.Core
                     out bool actorStruckCertain, out bool actorStruckUncertain, out bool actorBornMissing,
                     out ushort postActorStrikesCertain, out ushort postActorStrikesMaxRisk,
                     out ushort postActorUnplacedStrikes, out int[] postUnknownBornCraneTiles, out ulong postTmStrikes,
-                    out uint koCandidateTeammateBits, out bool anyBornMissing, out bool anyEffectivePositionChange);
+                    out uint koCandidateTeammateBits, out bool anyBornMissing, out bool anyEffectivePositionChange,
+                    out uint uncertainUnplacedTmTpBits);
 
                 int placedPostDist = (actor != null && actor.BornLandId >= 0 && board.Contains(actor.BornLandId))
                     ? DirectedDistance(board, m.CurrentLandId, actor.BornLandId)
@@ -841,19 +863,73 @@ namespace MonsterPathPredictor.Core
                 bool craneChangedPositionOrInterception =
                     anyEffectivePositionChange ||
                     postUnknownTmBits != state.UnknownTeleportTeammatesBits ||
-                    koCandidateTeammateBits != 0u;
+                    uncertainUnplacedTmTpBits != 0u;
                 bool craneChangedOutcome = actorAnyStrikePossible || craneChangedPositionOrInterception;
                 // R5-L1: An in-place actor teleport (e.g. 15->15) changes zero effective positions; preserve Swallow cause!
                 string craneCause = craneChangedPositionOrInterception
                     ? "铜盏仙鹤传送触发"
                     : inheritedSwallowCause;
 
+                int[] missedCraneLandsWhenBaseMisses = uncertainUnplacedTmTpBits != 0u
+                    ? SkillSimulationState.UnionSorted(state.UnplacedTeammateMissedCraneLands, new[] { m.CurrentLandId })
+                    : state.UnplacedTeammateMissedCraneLands;
+
+                void EmitUncertainUnplacedTeammateSubsets(
+                    SkillSimulationState basePost, int baseActorLandAfter, string baseProv,
+                    bool baseActorStruck, bool baseActorTpUnc, bool baseLethalRisk, bool baseLethalCertain,
+                    string subCause)
+                {
+                    if (uncertainUnplacedTmTpBits == 0u || trackedTeammates == null) return;
+                    var uBits = new List<int>(4);
+                    int lim = Math.Min(trackedTeammates.Count, 10);
+                    for (int ti = 0; ti < lim && uBits.Count < 4; ti++)
+                    {
+                        if ((uncertainUnplacedTmTpBits & (1u << ti)) != 0u) uBits.Add(ti);
+                    }
+                    int totalSub = 1 << uBits.Count;
+                    for (int sub = 1; sub < totalSub; sub++)
+                    {
+                        uint subTp = basePost.TeleportedPlayersBits;
+                        uint subUnk = basePost.UnknownTeleportTeammatesBits;
+                        ulong subStrikes = basePost.TeammateCraneStrikeNibbles;
+                        for (int bi = 0; bi < uBits.Count; bi++)
+                        {
+                            if ((sub & (1 << bi)) == 0) continue;
+                            int ti = uBits[bi];
+                            var tm = trackedTeammates[ti];
+                            subStrikes = SkillSimulationState.IncrementTeammateCraneStrike(subStrikes, ti);
+                            if (tm.BornLandId >= 0 && board.Contains(tm.BornLandId))
+                                subTp |= (1u << (ti + 1));
+                            else
+                                subUnk |= (1u << ti);
+                        }
+                        bool anyStillMissed = sub != (totalSub - 1);
+                        int[] subMissedCranes = anyStillMissed ? missedCraneLandsWhenBaseMisses : state.UnplacedTeammateMissedCraneLands;
+                        var subPost = new SkillSimulationState(
+                            basePost.AliveTeammatesMask, subTp, basePost.SwallowCertainFuture, basePost.SwallowUncertainFuture,
+                            basePost.ActorCraneStrikes, subStrikes, subUnk,
+                            basePost.ActorCraneStrikesMaxRisk, basePost.ActorUnknownBornCraneTiles, basePost.ActorUnplacedCraneStrikes,
+                            subMissedCranes);
+                        AddCranePostCastBranches(
+                            branches, subPost, 0u, trackedTeammates,
+                            dist, baseActorLandAfter,
+                            actorStruck: baseActorStruck,
+                            actorTeleportUncertain: baseActorTpUnc,
+                            lethalRisk: baseLethalRisk, lethalCertain: baseLethalCertain,
+                            hasUnresolvedPreRoll: true,
+                            isPrimaryCast: false, baseProv, actorAnyStrikePossible ? displayName : string.Empty,
+                            branchCauseLabel: subCause,
+                            gainedSwallowHaste: gainedSwallow);
+                    }
+                }
+
                 if (cert == SkillCastCertainty.WillCast)
                 {
                     var postCast = new SkillSimulationState(
                         state.AliveTeammatesMask, postTpBits, state.SwallowCertainFuture, state.SwallowUncertainFuture,
                         postActorStrikesCertain, postTmStrikes, postUnknownTmBits,
-                        postActorStrikesMaxRisk, postUnknownBornCraneTiles, postActorUnplacedStrikes);
+                        postActorStrikesMaxRisk, postUnknownBornCraneTiles, postActorUnplacedStrikes,
+                        missedCraneLandsWhenBaseMisses);
                     int actorLandAfter = ResolvePlayerEffectiveLand(board, actor, actorCandidateLandId, postCast.IsActorTeleported);
                     string prov = BuildProvenance(gainedSwallow, 0, false, postCast.IsActorTeleported || postCast.IsActorTeleportDestinationUnknown);
                     AddCranePostCastBranches(
@@ -862,10 +938,17 @@ namespace MonsterPathPredictor.Core
                         actorStruck: actorStruckCertain,
                         actorTeleportUncertain: actorStruckUncertain,
                         lethalRisk: actorLethalRisk, lethalCertain: castGuaranteedKillsActor || actorLethalCertain,
-                        hasUnresolvedPreRoll: forceUnresolved || actorBornMissing || anyBornMissing || actorStruckUncertain,
+                        hasUnresolvedPreRoll: forceUnresolved || actorBornMissing || anyBornMissing || actorStruckUncertain || uncertainUnplacedTmTpBits != 0u,
                         isPrimaryCast: allowPrimary, prov, actorAnyStrikePossible ? displayName : string.Empty,
                         branchCauseLabel: craneCause,
                         gainedSwallowHaste: gainedSwallow);
+                    if (!castGuaranteedKillsActor)
+                    {
+                        EmitUncertainUnplacedTeammateSubsets(
+                            postCast, actorLandAfter, prov,
+                            actorStruckCertain, actorStruckUncertain, actorLethalRisk, actorLethalCertain,
+                            "铜盏仙鹤传送触发");
+                    }
                     return;
                 }
                 if (cert == SkillCastCertainty.Uncertain && craneChangedOutcome)
@@ -894,7 +977,8 @@ namespace MonsterPathPredictor.Core
                     var postCast = new SkillSimulationState(
                         state.AliveTeammatesMask, postTpBits, state.SwallowCertainFuture, state.SwallowUncertainFuture,
                         postActorStrikesCertain, postTmStrikes, postUnknownTmBits,
-                        postActorStrikesMaxRisk, postUnknownBornCraneTiles, postActorUnplacedStrikes);
+                        postActorStrikesMaxRisk, postUnknownBornCraneTiles, postActorUnplacedStrikes,
+                        missedCraneLandsWhenBaseMisses);
                     int actorLandAfter = ResolvePlayerEffectiveLand(board, actor, actorCandidateLandId, postCast.IsActorTeleported);
                     string castProv = BuildProvenance(gainedSwallow, 0, false, postCast.IsActorTeleported || postCast.IsActorTeleportDestinationUnknown);
                     AddCranePostCastBranches(
@@ -907,6 +991,10 @@ namespace MonsterPathPredictor.Core
                         isPrimaryCast: false, castProv, actorAnyStrikePossible ? displayName : string.Empty,
                         branchCauseLabel: craneChangedPositionOrInterception ? "铜盏仙鹤传送触发" : inheritedSwallowCause,
                         gainedSwallowHaste: gainedSwallow);
+                    EmitUncertainUnplacedTeammateSubsets(
+                        postCast, actorLandAfter, castProv,
+                        false, actorAnyStrikePossible, actorLethalRisk, false,
+                        "铜盏仙鹤传送触发");
                     return;
                 }
 
@@ -1132,41 +1220,9 @@ namespace MonsterPathPredictor.Core
                 gainedSwallowHaste: gainedSwallowHaste,
                 unplacedOriginConstraint: unplacedOriginConstraint));
 
-            if (koCandidateBits == 0u || trackedTeammates == null || trackedTeammates.Count == 0)
-                return;
-
-            var bits = new List<int>(4);
-            int limit = Math.Min(trackedTeammates.Count, 10);
-            for (int ti = 0; ti < limit; ti++)
-            {
-                if ((koCandidateBits & (1u << ti)) != 0u && (postCast.AliveTeammatesMask & (1UL << ti)) != 0UL)
-                    bits.Add(ti);
-            }
-            if (bits.Count == 0) return;
-
-            int subsetCount = 1 << Math.Min(bits.Count, 10);
-            for (int sub = 1; sub < subsetCount; sub++)
-            {
-                ulong koMask = 0UL;
-                for (int bi = 0; bi < bits.Count && bi < 10; bi++)
-                    if ((sub & (1 << bi)) != 0) koMask |= (1UL << bits[bi]);
-
-                branches.Add(new TurnPreRollBranch(
-                    postCast.WithAliveMask(postCast.AliveTeammatesMask & ~koMask),
-                    dist, actorLandAfter,
-                    actorTeleportedThisTurn: actorStruck,
-                    actorTeleportUncertainThisTurn: actorTeleportUncertain,
-                    actorTeleportLethalRisk: lethalRisk,
-                    craneStruckTeammateBits: 0u,
-                    hasUnresolvedPreRoll: hasUnresolvedPreRoll,
-                    isPrimaryBaseline: false,
-                    skillProvenanceNote: prov,
-                    craneCasterName: casterName,
-                    actorTeleportLethalCertain: lethalCertain,
-                    branchCauseLabel: branchCauseLabel,
-                    gainedSwallowHaste: gainedSwallowHaste,
-                    unplacedOriginConstraint: unplacedOriginConstraint));
-            }
+            // v1.4.0: Living teammates are assumed to survive the entire monster attack round at spawn (no teammate-KO branches).
+            _ = koCandidateBits;
+            _ = trackedTeammates;
         }
 
         private static void ComputeSwallowCastRecipients(
@@ -1263,7 +1319,8 @@ namespace MonsterPathPredictor.Core
             out ulong postTmStrikes,
             out uint koCandidateTeammateBits,
             out bool anyBornMissing,
-            out bool anyEffectivePositionChange)
+            out bool anyEffectivePositionChange,
+            out uint uncertainUnplacedTmTpBits)
         {
             postTpBits = state.TeleportedPlayersBits;
             postUnknownTmBits = state.UnknownTeleportTeammatesBits;
@@ -1278,8 +1335,14 @@ namespace MonsterPathPredictor.Core
             koCandidateTeammateBits = 0u;
             anyBornMissing = false;
             anyEffectivePositionChange = false;
+            uncertainUnplacedTmTpBits = 0u;
 
-            if (craneUnplaced)
+            bool actorSkillTargetable = actor == null || actor.IsSkillTargetable;
+            if (!actorSkillTargetable)
+            {
+                // Re-review #13 (Low #8): Untargetable actor (!IsSkillTargetable) cannot be teleported by Crane.
+            }
+            else if (craneUnplaced)
             {
                 actorStruckUncertain = true;
                 if (postActorUnplacedStrikes < ushort.MaxValue) postActorUnplacedStrikes++;
@@ -1346,29 +1409,59 @@ namespace MonsterPathPredictor.Core
                 {
                     if ((state.AliveTeammatesMask & (1UL << ti)) == 0UL) continue;
                     var tm = trackedTeammates[ti];
-                    int maxTmDmgPerStrike = MonsterDiceModel.GetMaxFeasibleCraneDamagePerStrike(tm);
+                    if (tm == null || !tm.IsSkillTargetable) continue;
                     if (state.IsTeammateTeleportDestinationUnknown(ti))
                     {
                         if (!craneUnplaced && !CanCraneReachAnyKnownBorn(board, craneLandId, knownBornTiles))
                             continue;
                         anyBornMissing = true;
                         postTmStrikes = SkillSimulationState.IncrementTeammateCraneStrike(postTmStrikes, ti);
-                        int maxStrikes = (int)((postTmStrikes >> (ti * 6)) & 0x3FUL);
-                        int maxDmg = maxStrikes * maxTmDmgPerStrike;
-                        if (maxTmDmgPerStrike > 0 && (!tm.HasHp || tm.Hp <= maxDmg))
-                            koCandidateTeammateBits |= (1u << ti);
                         continue;
                     }
                     int tmLand = ResolvePlayerEffectiveLand(board, tm, tm.LandId, state.IsTeammateTeleported(ti));
+                    if (!craneUnplaced && (tmLand < 0 || !board.Contains(tmLand)))
+                    {
+                        // Re-review #12 (High #1) + Re-review #13 (High #3): Check remaining feasible tiles (excluding
+                        // tiles within <= 3 of earlier placed Cranes missed on this branch!).
+                        bool anyNode = false;
+                        bool anyInRange = false;
+                        bool allInRange = true;
+                        foreach (var bNode in board.ActiveNodes())
+                        {
+                            if (IsTileExcludedByMissedCranes(board, bNode.Id, state.UnplacedTeammateMissedCraneLands))
+                                continue;
+                            anyNode = true;
+                            if (DirectedDistance(board, craneLandId, bNode.Id) <= MonsterDiceModel.CraneTeleportRange)
+                                anyInRange = true;
+                            else
+                                allInRange = false;
+                            if (anyInRange && !allInRange) break;
+                        }
+                        if (!anyNode || !anyInRange) continue;
+                        if (allInRange)
+                        {
+                            postTmStrikes = SkillSimulationState.IncrementTeammateCraneStrike(postTmStrikes, ti);
+                            if (tm.BornLandId >= 0 && board.Contains(tm.BornLandId))
+                            {
+                                anyEffectivePositionChange = true;
+                                postTpBits |= (1u << (ti + 1));
+                            }
+                            else
+                            {
+                                anyBornMissing = true;
+                                anyEffectivePositionChange = true;
+                                postUnknownTmBits |= (1u << ti);
+                            }
+                        }
+                        else
+                        {
+                            uncertainUnplacedTmTpBits |= (1u << ti);
+                        }
+                        continue;
+                    }
                     if (craneUnplaced || DirectedDistance(board, craneLandId, tmLand) <= MonsterDiceModel.CraneTeleportRange)
                     {
                         postTmStrikes = SkillSimulationState.IncrementTeammateCraneStrike(postTmStrikes, ti);
-                        int cumStrikes = (int)((postTmStrikes >> (ti * 6)) & 0x3FUL);
-                        int cumDmg = cumStrikes * maxTmDmgPerStrike;
-                        if (maxTmDmgPerStrike > 0 && (!tm.HasHp || tm.Hp <= cumDmg))
-                        {
-                            koCandidateTeammateBits |= (1u << ti);
-                        }
                         if (tm.BornLandId >= 0 && board.Contains(tm.BornLandId))
                         {
                             if (tm.BornLandId != tmLand) anyEffectivePositionChange = true;
@@ -1401,17 +1494,27 @@ namespace MonsterPathPredictor.Core
             if (board == null) return list;
 
             int tmCount = trackedTeammates != null ? Math.Min(trackedTeammates.Count, 10) : 0;
-            ShortestPathField actorField = (!state.IsActorTeleportDestinationUnknown && board.Contains(actorLandBefore))
+            bool actorSkillTargetable = actor == null || actor.IsSkillTargetable;
+            ShortestPathField actorField = (actorSkillTargetable && !state.IsActorTeleportDestinationUnknown && board.Contains(actorLandBefore))
                 ? board.ComputeShortestPathsTo(actorLandBefore)
                 : null;
             ShortestPathField[] tmFields = tmCount > 0 ? new ShortestPathField[tmCount] : null;
+            bool[] tmUnplacedSkillTarget = tmCount > 0 ? new bool[tmCount] : null;
+            bool anyUnplacedTrackedTm = false;
             for (int ti = 0; ti < tmCount; ti++)
             {
                 if ((state.AliveTeammatesMask & (1UL << ti)) == 0UL || state.IsTeammateTeleportDestinationUnknown(ti))
                     continue;
-                int tmLand = ResolvePlayerEffectiveLand(board, trackedTeammates[ti], trackedTeammates[ti].LandId, state.IsTeammateTeleported(ti));
+                var tm = trackedTeammates[ti];
+                if (tm == null || !tm.IsSkillTargetable) continue;
+                int tmLand = ResolvePlayerEffectiveLand(board, tm, tm.LandId, state.IsTeammateTeleported(ti));
                 if (board.Contains(tmLand))
                     tmFields[ti] = board.ComputeShortestPathsTo(tmLand);
+                else
+                {
+                    tmUnplacedSkillTarget[ti] = true;
+                    anyUnplacedTrackedTm = true;
+                }
             }
 
             void RecordMaskOrigin(uint mask, int originId)
@@ -1430,7 +1533,7 @@ namespace MonsterPathPredictor.Core
                 int cid = node.Id;
                 uint detMask = 0u;
                 uint optMask = 0u;
-                if (state.IsActorTeleportDestinationUnknown)
+                if (actorSkillTargetable && state.IsActorTeleportDestinationUnknown)
                 {
                     if (CanCraneReachAnyKnownBorn(board, cid, knownBornTiles)) optMask |= 1u;
                 }
@@ -1439,13 +1542,39 @@ namespace MonsterPathPredictor.Core
                     detMask |= 1u;
                 }
 
+                bool unpAnyIn = false;
+                bool unpAllIn = true;
+                if (anyUnplacedTrackedTm)
+                {
+                    bool anyBoardNode = false;
+                    foreach (var bNode in board.ActiveNodes())
+                    {
+                        if (IsTileExcludedByMissedCranes(board, bNode.Id, state.UnplacedTeammateMissedCraneLands))
+                            continue;
+                        anyBoardNode = true;
+                        if (DirectedDistance(board, cid, bNode.Id) <= MonsterDiceModel.CraneTeleportRange)
+                            unpAnyIn = true;
+                        else
+                            unpAllIn = false;
+                        if (unpAnyIn && !unpAllIn) break;
+                    }
+                    if (!anyBoardNode) unpAllIn = false;
+                }
+
                 for (int ti = 0; ti < tmCount; ti++)
                 {
                     if ((state.AliveTeammatesMask & (1UL << ti)) == 0UL) continue;
+                    var tm = trackedTeammates[ti];
+                    if (tm == null || !tm.IsSkillTargetable) continue;
                     if (state.IsTeammateTeleportDestinationUnknown(ti))
                     {
                         if (CanCraneReachAnyKnownBorn(board, cid, knownBornTiles))
                             optMask |= (1u << (ti + 1));
+                    }
+                    else if (tmUnplacedSkillTarget[ti])
+                    {
+                        if (unpAnyIn && unpAllIn) detMask |= (1u << (ti + 1));
+                        else if (unpAnyIn) optMask |= (1u << (ti + 1));
                     }
                     else if (tmFields[ti] != null && tmFields[ti].GetDistance(cid) <= MonsterDiceModel.CraneTeleportRange)
                     {
@@ -1492,7 +1621,7 @@ namespace MonsterPathPredictor.Core
         {
             postTpBits = state.TeleportedPlayersBits;
             postUnknownTmBits = state.UnknownTeleportTeammatesBits;
-            actorHit = (victimMask & 1u) != 0u;
+            actorHit = (victimMask & 1u) != 0u && (actor == null || actor.IsSkillTargetable);
             actorBornMissing = false;
             postActorStrikes = state.ActorCraneStrikes;
             postTmStrikes = state.TeammateCraneStrikeNibbles;
@@ -1524,12 +1653,8 @@ namespace MonsterPathPredictor.Core
                     if ((victimMask & (1u << (ti + 1))) == 0u) continue;
                     if ((state.AliveTeammatesMask & (1UL << ti)) == 0UL) continue;
                     var tm = trackedTeammates[ti];
-                    int maxTmDmgPerStrike = MonsterDiceModel.GetMaxFeasibleCraneDamagePerStrike(tm);
+                    if (tm == null || !tm.IsSkillTargetable) continue;
                     postTmStrikes = SkillSimulationState.IncrementTeammateCraneStrike(postTmStrikes, ti);
-                    int cumStrikes = (int)((postTmStrikes >> (ti * 6)) & 0x3FUL);
-                    long cumDmg = (long)cumStrikes * maxTmDmgPerStrike;
-                    if (maxTmDmgPerStrike > 0 && (!tm.HasHp || tm.Hp <= cumDmg))
-                        koCandidateTeammateBits |= (1u << ti);
 
                     if (state.IsTeammateTeleportDestinationUnknown(ti))
                     {
@@ -1596,6 +1721,8 @@ namespace MonsterPathPredictor.Core
             hasPositionUncertainty = false;
             hasCastGateUncertainty = false;
             if (board == null || orderedMonsters == null || orderedMonsters.Count == 0 || !board.Contains(actorCandidateLandId))
+                return;
+            if (actor != null && !actor.IsSkillTargetable)
                 return;
 
             bool hasValidBorn = actorBornLandId >= 0 && board.Contains(actorBornLandId);
@@ -1785,6 +1912,17 @@ namespace MonsterPathPredictor.Core
                 if (m.NameOrdinal > 0) return "未知怪物 " + m.NameOrdinal;
             }
             return "未知怪物";
+        }
+
+        internal static bool IsTileExcludedByMissedCranes(BoardGraph board, int tileId, int[] missedCraneLands)
+        {
+            if (board == null || missedCraneLands == null || missedCraneLands.Length == 0) return false;
+            for (int i = 0; i < missedCraneLands.Length; i++)
+            {
+                if (DirectedDistance(board, missedCraneLands[i], tileId) <= MonsterDiceModel.CraneTeleportRange)
+                    return true;
+            }
+            return false;
         }
 
         private static bool IsAnyLivingPlayerWithinDistance(

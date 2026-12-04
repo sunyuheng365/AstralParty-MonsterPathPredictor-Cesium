@@ -1690,6 +1690,31 @@ namespace MonsterPathPredictor.Runtime
             return 0;
         }
 
+        private static bool TryReadLivePropertyActiveCdForHero(BattlePlayerData pd, int expectedHeroId, out int liveCd)
+        {
+            liveCd = -1;
+            if (pd == null) return false;
+            try
+            {
+                Hero hero = null;
+                try { hero = pd.player != null ? pd.player.Hero : null; } catch { }
+                if (hero != null && hero.HeroId > 0 && expectedHeroId > 0 && hero.HeroId != expectedHeroId)
+                    return false;
+                var prop = pd.Property;
+                if (prop == null || prop.activeSkillCD == null)
+                    return false;
+                int raw = prop.activeSkillCD.Value;
+                if (raw < 0 || raw > MonsterSkillCooldownTracker.MaxPlausibleCooldown)
+                    return false;
+                liveCd = raw;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static bool TryReadCastSkillCdFromPlayerData(
             BattlePlayerData pd,
             int skillId,
@@ -1952,6 +1977,18 @@ namespace MonsterPathPredictor.Runtime
                     }
                 }
 
+                // A01: Honor live Property.activeSkillCD for the matching hero BEFORE lazy hero.SkillCds seeding or ready fallback,
+                // including when an unknown tracker entry exists (TryGetRemaining returned false above).
+                // Never seed into _skillCooldownTracker so later authoritative casts/snapshots or live updates remain live.
+                if (!awaitingHeroReplacement && pd != null &&
+                    TryReadLivePropertyActiveCdForHero(pd, heroId, out int livePropCd))
+                {
+                    remainingCd = livePropCd;
+                    cdKnown = true;
+                    if (livePropCd > cdCap) cdCap = livePropCd;
+                    return;
+                }
+
                 if (!awaitingHeroReplacement && pd != null && _hasSeenFreshFullSnapshot && !_skillCooldownTracker.ContainsEntry(monsterId))
                 {
                     try
@@ -1960,16 +1997,29 @@ namespace MonsterPathPredictor.Runtime
                         if (hero != null && hero.SkillCds != null &&
                             MonsterSkillCooldownTracker.TryExtractSnapshotSkillCd(heroId, hero.SkillCds, out int snapCd))
                         {
-                            int seedRound = _hasSnapshotBoundary && _lastSnapshotBoundaryRound > 0
-                                ? _lastSnapshotBoundaryRound
-                                : curRound;
-                            _skillCooldownTracker.SeedSingleFromSnapshotIfMissing(
-                                monsterId, heroId, snapCd, seedRound, _lastFullSnapshotResetSeq);
-                            if (_skillCooldownTracker.TryGetRemaining(monsterId, curRound, out int aged))
+                            // A01 re-review #1: Only seed _skillCooldownTracker when Hero.SkillCds contains an explicit key
+                            // (or positive CD); a lazy missing-key 0 from an empty map must stay unseeded so a delayed live
+                            // Property.activeSkillCD observation (e.g. 2) can supersede it!
+                            bool hasExplicitKey = hero.SkillCds.ContainsKey(modeledSkillId);
+                            if (hasExplicitKey || snapCd > 0)
                             {
-                                remainingCd = aged;
+                                int seedRound = _hasSnapshotBoundary && _lastSnapshotBoundaryRound > 0
+                                    ? _lastSnapshotBoundaryRound
+                                    : curRound;
+                                _skillCooldownTracker.SeedSingleFromSnapshotIfMissing(
+                                    monsterId, heroId, snapCd, seedRound, _lastFullSnapshotResetSeq);
+                                if (_skillCooldownTracker.TryGetRemaining(monsterId, curRound, out int aged))
+                                {
+                                    remainingCd = aged;
+                                    cdKnown = true;
+                                    if (aged > cdCap) cdCap = aged;
+                                    return;
+                                }
+                            }
+                            else
+                            {
+                                remainingCd = 0;
                                 cdKnown = true;
-                                if (aged > cdCap) cdCap = aged;
                                 return;
                             }
                         }
@@ -1977,14 +2027,10 @@ namespace MonsterPathPredictor.Runtime
                     catch { }
                 }
 
-                // v1.4.0: Default unseen/mid-match active-skill monsters to ready (CD = 0) like CombatOddsMod,
-                // recalibrating immediately on the next cast or full snapshot (known CD > 0 always respected above!).
-                if (!awaitingHeroReplacement && !_skillCooldownTracker.ContainsEntry(monsterId))
-                {
-                    _skillCooldownTracker.SeedSingleFromSnapshotIfMissing(monsterId, heroId, 0, curRound, 0);
-                }
+                // v1.4.0: Default unseen/mid-match active-skill monsters to ready (CD = 0) in display/prediction
+                // while keeping cdKnown=false so inferred zero stays distinguishable from an observed zero.
                 remainingCd = 0;
-                cdKnown = true;
+                cdKnown = false;
                 return;
             }
 
@@ -2014,8 +2060,16 @@ namespace MonsterPathPredictor.Runtime
                 return;
             }
 
+            if (TryReadLivePropertyActiveCdForHero(pd, heroId, out int liveExtraCd))
+            {
+                remainingCd = liveExtraCd;
+                cdKnown = true;
+                cdCap = Math.Max(extraCap, liveExtraCd);
+                return;
+            }
+
             remainingCd = 0;
-            cdKnown = true;
+            cdKnown = false;
             cdCap = extraCap;
         }
 

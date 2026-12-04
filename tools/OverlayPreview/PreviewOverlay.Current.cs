@@ -94,15 +94,27 @@ namespace MonsterPathPredictor.OverlayPreview
             float maxCardW = OverlayTokens.MaxCardWidth(_viewW, tier);
             float maxCardH = OverlayTokens.MaxCardHeight(_viewH);
             var visible = new List<(LandingTileThreatSummary S, PointF Pt, Color Accent, int Tag)>();
+            var markers = new List<(int LandId, PointF Pt, LandingThreatSeverity Sev, Color Accent)>();
             int riskCount = 0;
             foreach (var s in sc.Summaries)
             {
                 var pt = sc.TileScreen[s.CandidateLandId];
                 var accent = ToColor(OverlayTokens.SeverityColor(s.Severity));
-                Marker(pt, s.Severity, accent);
+                // A14: Single tile marker per tile keyed strictly by CandidateLandId using worst occupant severity.
+                int mi = markers.FindIndex(m => m.LandId == s.CandidateLandId);
+                if (mi >= 0)
+                {
+                    if (LandingTileThreatSummary.SeverityRank(s.Severity) > LandingTileThreatSummary.SeverityRank(markers[mi].Sev))
+                        markers[mi] = (s.CandidateLandId, pt, s.Severity, accent);
+                }
+                else
+                {
+                    markers.Add((s.CandidateLandId, pt, s.Severity, accent));
+                }
                 if (!s.IsSafe) riskCount++;
                 visible.Add((s, pt, accent, visible.Count + 1));
             }
+            foreach (var m in markers) Marker(m.Pt, m.Sev, m.Accent);
             int cardFont = OverlayTokens.CardBodyFont(SettingsFontSize, tier);
             Log.Add("tier=" + tier + " cardFont=" + cardFont + " visible=" + visible.Count + " risk=" + riskCount);
             if (OverlayTokens.PreferDenseLayout(tier, visible.Count, riskCount))
@@ -113,7 +125,7 @@ namespace MonsterPathPredictor.OverlayPreview
             }
 
             int lineMark = _lineOps.Count, pillMark = _pillOps.Count, placedMark = _placed.Count;
-            var stacks = new List<(PointF Anchor, LayoutRect Last)>();
+            var stacks = new List<(int LandId, LayoutRect Top, LayoutRect Bottom)>();
             bool fallback = false;
             foreach (var item in visible)
             {
@@ -123,27 +135,37 @@ namespace MonsterPathPredictor.OverlayPreview
                 var card = StyledCard(text, quiet ? Math.Max(10, cardFont - 1) : cardFont, item.Accent, quiet, maxCardW, maxCardH,
                     quiet ? Style.QuietSafe : Style.RiskCard, item.S.Severity, hasTitle);
                 if (!card.Ok) continue;
-                int stackIdx = stacks.FindIndex(a => Math.Abs(a.Anchor.X - item.Pt.X) <= 0.5f && Math.Abs(a.Anchor.Y - item.Pt.Y) <= 0.5f);
-                Point2 pref;
-                float gap = OverlayTokens.CardGap;
+                int stackIdx = stacks.FindIndex(a => a.LandId == item.S.CandidateLandId);
+                Point2 chosen;
+                bool overlapped;
+                bool attached = false;
                 if (stackIdx >= 0)
                 {
-                    pref = OverlayPlacement.StackBelowCenter(stacks[stackIdx].Last, card.W, card.H, OverlayTokens.StackGap);
-                    gap = OverlayTokens.StackGap;
+                    var st = stacks[stackIdx];
+                    chosen = OverlayPlacement.PlaceSameTileStacked(st.Top, st.Bottom, card.W, card.H, OverlayTokens.StackGap, _viewW, _viewH, _placed, null, out attached, out overlapped);
                 }
                 else
                 {
                     float side = 20f + card.W * 0.5f;
                     float prefX = (item.Pt.X + side + card.W * 0.5f <= _viewW - 6f) ? item.Pt.X + side : item.Pt.X - side;
                     float prefY = quiet ? item.Pt.Y - 6f : OverlayTokens.CardCenterYForTitleRow(item.Pt.Y, card.H, OverlayTokens.CardPadY, cardFont);
-                    pref = new Point2(prefX, prefY);
+                    chosen = Find(new Point2(prefX, prefY), card.W, card.H, OverlayTokens.CardGap, out overlapped);
                 }
-                var chosen = Find(pref, card.W, card.H, gap, out bool overlapped);
                 if (overlapped || card.Clipped) { fallback = true; break; }
                 PlaceBox(card, chosen);
                 var rect = new LayoutRect((float)Math.Round(chosen.X - card.W * 0.5f), (float)Math.Round(chosen.Y - card.H * 0.5f), card.W, card.H);
-                if (stackIdx >= 0) stacks[stackIdx] = (item.Pt, rect); else stacks.Add((item.Pt, rect));
-                bool attached = stackIdx >= 0 && Math.Abs(chosen.X - pref.X) < 0.5f && Math.Abs(chosen.Y - pref.Y) < 0.5f;
+                if (stackIdx >= 0)
+                {
+                    if (attached)
+                    {
+                        var prev = stacks[stackIdx];
+                        stacks[stackIdx] = (prev.LandId, rect.YMin < prev.Top.YMin ? rect : prev.Top, rect.YMax > prev.Bottom.YMax ? rect : prev.Bottom);
+                    }
+                }
+                else
+                {
+                    stacks.Add((item.S.CandidateLandId, rect, rect));
+                }
                 if (attached) continue;
                 if (quiet) Leader(item.Pt, chosen, card.W, card.H, item.Accent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
                 else Leader(item.Pt, chosen, card.W, card.H, item.Accent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
@@ -179,20 +201,24 @@ namespace MonsterPathPredictor.OverlayPreview
                     return probe.Ok && !probe.Clipped;
                 },
                 groupSafeEntries: true);
-            PlaceLegend(plan, (t, f, mw, mh) => StyledCard(t, f, legendAccent, false, mw, mh, Style.Legend, LandingThreatSeverity.Safe, false));
+            PlaceLegend(plan, (t, f, mw, mh) => StyledCard(t, f, legendAccent, false, mw, mh, Style.Legend, LandingThreatSeverity.Safe, false),
+                out var visibleLegendTags, out bool legendBannerPlaced);
 
             int badgeFont = OverlayTokens.BadgeFont(cardFont);
+            int smallFont = Math.Max(9, badgeFont - 1);
             float maxBadgeW = Math.Min(160f, _viewW - 12f);
             float maxBadgeH = Math.Min(36f, _viewH - 12f);
+            string activeBanner = legendBannerPlaced ? plan.SharedBanner : string.Empty;
             for (int i = 0; i < visible.Count; i++)
             {
                 var item = visible[i];
-                string shown = LandingCardStyler.BuildDenseBadgeText(badgeTexts[i], item.S, plan.SharedBanner);
+                string shown = LandingCardStyler.BuildDenseBadgeText(badgeTexts[i], item.S, activeBanner);
                 if (TryCurrentBadge(item, shown, badgeFont, maxBadgeW, maxBadgeH)) continue;
-                foreach (var fb in LandingBadgeFormatter.BuildCompactBadgeFallbacks(item.Tag, item.S))
+                bool tagVisible = visibleLegendTags.Contains(item.Tag);
+                foreach (var fb in LandingBadgeFormatter.BuildCompactBadgeFallbacks(item.Tag, item.S, hasVisibleLegend: tagVisible))
                 {
-                    if (fb == shown) continue;
-                    if (TryCurrentBadge(item, fb, Math.Max(9, badgeFont - 1), maxBadgeW, maxBadgeH)) break;
+                    if (smallFont == badgeFont && fb == shown) continue;
+                    if (TryCurrentBadge(item, fb, smallFont, maxBadgeW, maxBadgeH)) break;
                 }
             }
         }

@@ -5394,6 +5394,318 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(SkillCastCertainty.WillCast, LandingThreatSkillSimulator.ResolveCraneCastCertainty(craneReady, difficulty: 4));
             Assert.Equal(SkillCastCertainty.WillNotCast, LandingThreatSkillSimulator.ResolveCraneCastCertainty(craneOnCd, difficulty: 4));
         }
+
+        [Fact]
+        public void V14_R1_A01_LiveActiveSkillCdHonoredBeforeInferredZeroFallback()
+        {
+            var tracker = CreateActiveTracker(roomId: 1401, startTime: 1401);
+            var resolveMi = typeof(MonsterStateTracker).GetMethod("ResolveMonsterActiveSkillDisplayCd", AnyInstance);
+            Assert.NotNull(resolveMi);
+
+            GameLogic.BattlePlayerData MakeLivePd(long monsterId, int heroId, int? liveActiveCd)
+            {
+                var pd = (GameLogic.BattlePlayerData)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.BattlePlayerData));
+                var rp = (GameLogic.RoomPlayer)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.RoomPlayer));
+                var proto = new Player { Id = monsterId, Hero = new Hero { HeroId = heroId, Hp = 100, MaxHp = 100 } };
+                SetField(rp, "serverPlayer", proto);
+                if (liveActiveCd.HasValue)
+                {
+                    var bprop = (global::Core.Unit.BattleProperty)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(global::Core.Unit.BattleProperty));
+                    SetField(bprop, "activeSkillCD", new Tools.ReadOnlyReactiveProperty<int>(liveActiveCd.Value));
+                    rp.Property = bprop;
+                }
+                pd.player = rp;
+                return pd;
+            }
+
+            (int rem, bool known, int cap) CallResolve(GameLogic.BattlePlayerData pd, long mid, int hid, bool awaiting = false)
+            {
+                var args = new object[] { pd, mid, hid, awaiting, 0, false, 0 };
+                resolveMi.Invoke(tracker, args);
+                return ((int)args[4], (bool)args[5], (int)args[6]);
+            }
+
+            // 1) Untracked monster with no live property first -> inferred ready (rem=0, known=false), MUST NOT seed tracker!
+            var inferred = CallResolve(null, 501L, MonsterDiceModel.HeroIdCrane_1045);
+            Assert.Equal(0, inferred.rem);
+            Assert.False(inferred.known);
+            var cdTracker = GetField<MonsterSkillCooldownTracker>(tracker, "_skillCooldownTracker");
+            Assert.False(cdTracker.ContainsEntry(501L));
+
+            // 2) Exact A01 counterexample: live activeSkillCD.Value = 2 with no prior cast/snapshot -> rem=2, known=true!
+            var pdCooling = MakeLivePd(501L, MonsterDiceModel.HeroIdCrane_1045, 2);
+            var live2 = CallResolve(pdCooling, 501L, MonsterDiceModel.HeroIdCrane_1045);
+            Assert.Equal(2, live2.rem);
+            Assert.True(live2.known);
+            Assert.True(live2.cap >= 2);
+
+            // 3) Live activeSkillCD.Value = 0 observed -> rem=0, known=true, still NOT seeded so a later live=2 replaces it!
+            var pdZero = MakeLivePd(502L, MonsterDiceModel.HeroIdCrane_1045, 0);
+            var live0 = CallResolve(pdZero, 502L, MonsterDiceModel.HeroIdCrane_1045);
+            Assert.Equal(0, live0.rem);
+            Assert.True(live0.known);
+            Assert.False(cdTracker.ContainsEntry(502L));
+            var pdLater2 = MakeLivePd(502L, MonsterDiceModel.HeroIdCrane_1045, 2);
+            var later2 = CallResolve(pdLater2, 502L, MonsterDiceModel.HeroIdCrane_1045);
+            Assert.Equal(2, later2.rem);
+            Assert.True(later2.known);
+
+            // 4) Hero mismatch or awaitingHeroReplacement MUST NOT leak stale live CD!
+            var pdMismatch = MakeLivePd(503L, MonsterDiceModel.HeroIdPirateBoss_1004, 3);
+            var mismatch = CallResolve(pdMismatch, 503L, MonsterDiceModel.HeroIdCrane_1045);
+            Assert.Equal(0, mismatch.rem);
+            Assert.False(mismatch.known);
+            var awaitingRes = CallResolve(pdCooling, 501L, MonsterDiceModel.HeroIdCrane_1045, awaiting: true);
+            Assert.Equal(0, awaitingRes.rem);
+            Assert.False(awaitingRes.known);
+
+            // 5) Authoritative tracked entry takes precedence over live property!
+            cdTracker.SeedSingleFromSnapshotIfMissing(501L, MonsterDiceModel.HeroIdCrane_1045, 1, 1, 10);
+            var auth = CallResolve(pdCooling, 501L, MonsterDiceModel.HeroIdCrane_1045);
+            Assert.Equal(1, auth.rem);
+            Assert.True(auth.known);
+
+            // 6) Astra re-review #2a: Unknown tracked entry (ContainsEntry=true, TryGetRemaining=false) MUST STILL honor live CD 2!
+            cdTracker.RecordCast(504L, MonsterDiceModel.HeroIdPirateBoss_1004, MonsterDiceModel.GetModeledActiveSkillId(MonsterDiceModel.HeroIdPirateBoss_1004), -1, 1, 100, isSentinel: true);
+            Assert.True(cdTracker.ContainsEntry(504L));
+            var pdPirateLive2 = MakeLivePd(504L, MonsterDiceModel.HeroIdPirateBoss_1004, 2);
+            var unkTrackedLive = CallResolve(pdPirateLive2, 504L, MonsterDiceModel.HeroIdPirateBoss_1004);
+            Assert.Equal(2, unkTrackedLive.rem);
+            Assert.True(unkTrackedLive.known);
+
+            // 7) Astra re-review #2b: Untracked Crane with _hasSeenFreshFullSnapshot=true, empty Hero.SkillCds, and live CD 2
+            //    MUST return (2, true) and NOT lazily seed 0 from empty Hero.SkillCds!
+            SetField(tracker, "_hasSeenFreshFullSnapshot", true);
+            var pdCraneSnapEmptyLive2 = MakeLivePd(505L, MonsterDiceModel.HeroIdCrane_1045, 2);
+            var snapEmptyLive = CallResolve(pdCraneSnapEmptyLive2, 505L, MonsterDiceModel.HeroIdCrane_1045);
+            Assert.Equal(2, snapEmptyLive.rem);
+            Assert.True(snapEmptyLive.known);
+            Assert.False(cdTracker.ContainsEntry(505L));
+
+            // 8) Confirming re-review #1: Delayed live CD after initial empty Hero.SkillCds + null Property read!
+            //    First read returns (0, true) WITHOUT seeding _skillCooldownTracker; second read with live CD 2 returns (2, true)!
+            var pdCraneNoPropFirst = MakeLivePd(506L, MonsterDiceModel.HeroIdCrane_1045, null);
+            var firstEmptySnap = CallResolve(pdCraneNoPropFirst, 506L, MonsterDiceModel.HeroIdCrane_1045);
+            Assert.Equal(0, firstEmptySnap.rem);
+            Assert.False(cdTracker.ContainsEntry(506L));
+            var pdCraneLive2Later = MakeLivePd(506L, MonsterDiceModel.HeroIdCrane_1045, 2);
+            var delayedLive2 = CallResolve(pdCraneLive2Later, 506L, MonsterDiceModel.HeroIdCrane_1045);
+            Assert.Equal(2, delayedLive2.rem);
+            Assert.True(delayedLive2.known);
+        }
+
+        [Fact]
+        public void V14_R1_A07_RichTextHtmlParserPreservesBracketsBackslashAndEntities()
+        {
+            static string ParseFairyGuiHtml(string html, int baseFont, out int nonTextElementCount, out List<FairyGUI.Utils.HtmlElement> elements)
+            {
+                elements = new List<FairyGUI.Utils.HtmlElement>();
+                var fmt = new FairyGUI.TextFormat { size = baseFont, bold = false };
+                var opts = new FairyGUI.Utils.HtmlParseOptions();
+                FairyGUI.Utils.HtmlParser.inst.Parse(html, fmt, elements, opts);
+                var sb = new System.Text.StringBuilder();
+                nonTextElementCount = 0;
+                foreach (var el in elements)
+                {
+                    if (el.type == FairyGUI.Utils.HtmlElementType.Text)
+                        sb.Append(el.text);
+                    else
+                        nonTextElementCount++;
+                }
+                return sb.ToString();
+            }
+
+            // 1) Adversarial monster/actor names containing UBB tags, unmatched '[', trailing '\', and XML chars.
+            string[] styledSamples =
+            {
+                "【P2】 ▲高危\n[b]A[/b]\\ 追 4 格：<0.01%\n[color=#ff0000]X[/color] 追 5 格：>99.99%\n[url=x]Y[/url] & [img]foo[/img] 追 2 格：50.00%\n[size=30]A[B\\ 追 1 格：10.00%",
+                "[1] !铜盏[b]仙鹤[/b]\\ 传送 2伤\n[2] 守卫<A&B> 追 3 格：70.00%\n○ 【P2 安全】 [3]\n[第 1/2 页 · 自动轮播]"
+            };
+
+            foreach (var sample in styledSamples)
+            {
+                var cardLines = LandingCardStyler.StyleCard(sample, LandingThreatSeverity.High, hasTitleRow: true);
+                string cardHtml = LandingCardStyler.ToHtml(cardLines, 13);
+                string parsedCard = ParseFairyGuiHtml(cardHtml, 13, out int cardNonText, out var cardEls);
+                Assert.Equal(0, cardNonText); // No injected <img> / <a> / <object> elements!
+                Assert.Equal(sample, parsedCard);
+                Assert.True(cardEls.Exists(e => e.format != null && e.format.bold), "Styled HTML must preserve bold formatting.");
+
+                var legendLines = LandingCardStyler.StyleLegend(sample, _ => LandingThreatSeverity.High);
+                string legendHtml = LandingCardStyler.ToHtml(legendLines, 13);
+                string parsedLegend = ParseFairyGuiHtml(legendHtml, 13, out int legendNonText, out _);
+                Assert.Equal(0, legendNonText);
+                Assert.Equal(sample, parsedLegend);
+            }
+
+            // 2) Plain pill path (EscapeHtml on GRichTextField with UBBEnabled = false) preserves every character verbatim.
+            string[] plainSamples =
+            {
+                "[b]A[/b] [color=#ff0000]X [img]foo[/img] [url=x]Y [size=30]Z",
+                "A[B\\",
+                "<0.01% & >99.99% &lt;literal&gt;",
+                "【P2 安全】",
+                "[第 1/2 页 · 自动轮播]"
+            };
+            foreach (var plain in plainSamples)
+            {
+                string escaped = LandingCardStyler.EscapeHtml(plain);
+                string parsedPlain = ParseFairyGuiHtml(escaped, 14, out int plainNonText, out _);
+                Assert.Equal(0, plainNonText);
+                Assert.Equal(plain, parsedPlain);
+            }
+        }
+
+        [Fact]
+        public void V14_R1_A12_A14_LegendSeverityRevisionAndWorstSameTileMarker()
+        {
+            var renderer = new DashedOverlayRenderer();
+
+            // A14: Coalescing same-tile markers picks highest severity regardless of input order (Low + Safe == Safe + Low == Low).
+            var recordMi = typeof(DashedOverlayRenderer).GetMethod("RecordWorstTileMarker", AnyInstance);
+            Assert.NotNull(recordMi);
+            var scratchField = typeof(DashedOverlayRenderer).GetField("_tileMarkerScratch", AnyInstance);
+            Assert.NotNull(scratchField);
+            var tilePt = new Point2(240f, 180f);
+            var lowColor = new UnityEngine.Color(0.2f, 0.8f, 1f, 1f);
+            var safeColor = new UnityEngine.Color(0.3f, 0.9f, 0.5f, 1f);
+
+            var scratchList = (System.Collections.IList)scratchField.GetValue(renderer);
+            scratchList.Clear();
+            recordMi.Invoke(renderer, new object[] { 5, tilePt, LandingThreatSeverity.Low, lowColor });
+            recordMi.Invoke(renderer, new object[] { 5, tilePt, LandingThreatSeverity.Safe, safeColor });
+            Assert.Single(scratchList);
+            var item1 = ((int LandId, Point2 TilePt, LandingThreatSeverity Severity, UnityEngine.Color Accent))scratchList[0];
+            Assert.Equal(LandingThreatSeverity.Low, item1.Severity);
+
+            scratchList.Clear();
+            recordMi.Invoke(renderer, new object[] { 5, tilePt, LandingThreatSeverity.Safe, safeColor });
+            recordMi.Invoke(renderer, new object[] { 5, tilePt, LandingThreatSeverity.Low, lowColor });
+            Assert.Single(scratchList);
+            var item2 = ((int LandId, Point2 TilePt, LandingThreatSeverity Severity, UnityEngine.Color Accent))scratchList[0];
+            Assert.Equal(LandingThreatSeverity.Low, item2.Severity);
+
+            // Astra re-review #9 (A13/A14): Three distinct tiles at X = 100.0, 100.4, 100.8 MUST produce 3 markers in ANY order!
+            scratchList.Clear();
+            recordMi.Invoke(renderer, new object[] { 1, new Point2(100.0f, 180f), LandingThreatSeverity.Low, lowColor });
+            recordMi.Invoke(renderer, new object[] { 2, new Point2(100.4f, 180f), LandingThreatSeverity.Low, lowColor });
+            recordMi.Invoke(renderer, new object[] { 3, new Point2(100.8f, 180f), LandingThreatSeverity.Low, lowColor });
+            Assert.Equal(3, scratchList.Count);
+            scratchList.Clear();
+            recordMi.Invoke(renderer, new object[] { 2, new Point2(100.4f, 180f), LandingThreatSeverity.Low, lowColor });
+            recordMi.Invoke(renderer, new object[] { 1, new Point2(100.0f, 180f), LandingThreatSeverity.Low, lowColor });
+            recordMi.Invoke(renderer, new object[] { 3, new Point2(100.8f, 180f), LandingThreatSeverity.Low, lowColor });
+            Assert.Equal(3, scratchList.Count);
+
+            // FindStackAnchor keys strictly by CandidateLandId (distinct tiles with identical screen coords never share a stack)!
+            var findStackMi = typeof(DashedOverlayRenderer).GetMethod("FindStackAnchor", AnyInstance);
+            Assert.NotNull(findStackMi);
+            var stackField = typeof(DashedOverlayRenderer).GetField("_stackAnchorScratch", AnyInstance);
+            var stackList = (List<(int LandId, LayoutRect Top, LayoutRect Bottom)>)stackField.GetValue(renderer);
+            stackList.Clear();
+            var r0 = new LayoutRect(100f, 100f, 80f, 20f);
+            stackList.Add((10, r0, r0));
+            Assert.Equal(0, (int)findStackMi.Invoke(renderer, new object[] { 10 }));
+            Assert.Equal(-1, (int)findStackMi.Invoke(renderer, new object[] { 11 }));
+
+            // Astra re-review #10 (A17): Dense fallback lists are cached on DashedOverlayRenderer for both legend visibility states!
+            Assert.NotNull(typeof(DashedOverlayRenderer).GetField("_cachedDenseFallbacksWithLegend", AnyInstance));
+            Assert.NotNull(typeof(DashedOverlayRenderer).GetField("_cachedDenseFallbacksNoLegend", AnyInstance));
+
+            // Confirming re-review #9: PrepareLandingCard isolates closure inside RebuildLandingCardContent so its IL has NO newobj!
+            var prepMi = typeof(DashedOverlayRenderer).GetMethod("PrepareLandingCard", AnyInstance);
+            Assert.NotNull(prepMi);
+            Assert.NotNull(typeof(DashedOverlayRenderer).GetMethod("RebuildLandingCardContent", AnyInstance));
+            byte[] prepIl = prepMi.GetMethodBody().GetILAsByteArray();
+            Assert.DoesNotContain((byte)0x73, prepIl); // 0x73 = newobj: warm PrepareLandingCard fast path cannot allocate a closure!
+
+            // A12: Tag-severity cache detects boundary flip (0.39999 Low -> 0.40001 Medium with identical "40.00%" text)
+            // and PooledPill carries LastLegendVersion so Legend cards refresh tag colors on revision bump!
+            var low40 = new LandingTileThreatSummary(
+                candidateLandId: 5,
+                entries: Array.Empty<LandingMonsterThreatEntry>(),
+                conditionalThreats: Array.Empty<LandingConditionalThreatEntry>(),
+                anyAttackProbability: 0.39999,
+                hasAnyPositiveSupport: true,
+                isAnyAttackExactCertain: false,
+                hasEarlierStackedDefender: false,
+                hasUnresolvedThreats: false,
+                isConditionalOnCurrentStatus: false,
+                qualificationNote: string.Empty,
+                formattedCardText: "守卫 追 7 格：40.00%");
+            var med40 = new LandingTileThreatSummary(
+                candidateLandId: 5,
+                entries: Array.Empty<LandingMonsterThreatEntry>(),
+                conditionalThreats: Array.Empty<LandingConditionalThreatEntry>(),
+                anyAttackProbability: 0.40001,
+                hasAnyPositiveSupport: true,
+                isAnyAttackExactCertain: false,
+                hasEarlierStackedDefender: false,
+                hasUnresolvedThreats: false,
+                isConditionalOnCurrentStatus: false,
+                qualificationNote: string.Empty,
+                formattedCardText: "守卫 追 7 格：40.00%");
+            Assert.Equal(LandingThreatSeverity.Low, low40.Severity);
+            Assert.Equal(LandingThreatSeverity.Medium, med40.Severity);
+            Assert.Equal(low40.FullCardText, med40.FullCardText);
+            Assert.Equal(LandingBadgeFormatter.FormatCompactTileBadge(1, low40), LandingBadgeFormatter.FormatCompactTileBadge(1, med40));
+
+            // Verify MatchesDenseLegendCache returns false on Low -> Medium flip and PooledPill has LastLegendVersion!
+            var pooledPillType = typeof(DashedOverlayRenderer).GetNestedType("PooledPill", AnyInstance);
+            Assert.NotNull(pooledPillType);
+            Assert.NotNull(pooledPillType.GetField("LastLegendVersion"));
+            Assert.NotNull(typeof(DashedOverlayRenderer).GetField("_legendTagSeverityVersion", AnyInstance));
+
+            var visLow = new List<(LandingTileThreatSummary, Point2, UnityEngine.Color, int)> { (low40, tilePt, lowColor, 1) };
+            var visMed = new List<(LandingTileThreatSummary, Point2, UnityEngine.Color, int)> { (med40, tilePt, lowColor, 1) };
+            SetField(renderer, "_hasCachedDensePlan", true);
+            SetField(renderer, "_cachedDenseCardFont", 14);
+            SetField(renderer, "_cachedDenseViewW", 1280);
+            SetField(renderer, "_cachedDenseViewH", 720);
+            SetField(renderer, "_cachedDenseLegendMaxW", 460f);
+            GetField<List<LandingTileThreatSummary>>(renderer, "_cachedDenseSummaries").Add(low40);
+            GetField<List<int>>(renderer, "_cachedDenseSummaryTags").Add(1);
+            GetField<List<string>>(renderer, "_cachedDenseSummaryTexts").Add(low40.FullCardText);
+            GetField<List<int>>(renderer, "_cachedDenseSummaryLandIds").Add(5);
+            GetField<List<LandingThreatSeverity>>(renderer, "_cachedDenseSummarySeverities").Add(LandingThreatSeverity.Low);
+            GetField<List<string>>(renderer, "_cachedDenseBadgeTexts").Add(LandingBadgeFormatter.FormatCompactTileBadge(1, low40));
+            Assert.True((bool)Invoke(renderer, "MatchesDenseLegendCache", visLow, 14, 1280, 720, 460f));
+            Assert.False((bool)Invoke(renderer, "MatchesDenseLegendCache", visMed, 14, 1280, 720, 460f));
+
+            // BuildLandingCardMarkup emits Low color before and Medium color after _legendTagSeverity update!
+            var tagSev = GetField<Dictionary<int, LandingThreatSeverity>>(renderer, "_legendTagSeverity");
+            tagSev[1] = LandingThreatSeverity.Low;
+            string htmlLow = (string)Invoke(renderer, "BuildLandingCardMarkup", "[1] 守卫 追 7 格：40.00%", 12, Enum.ToObject(typeof(DashedOverlayRenderer).GetNestedType("LandingCardStyle", AnyInstance), 5), LandingThreatSeverity.High, false);
+            tagSev[1] = LandingThreatSeverity.Medium;
+            string htmlMed = (string)Invoke(renderer, "BuildLandingCardMarkup", "[1] 守卫 追 7 格：40.00%", 12, Enum.ToObject(typeof(DashedOverlayRenderer).GetNestedType("LandingCardStyle", AnyInstance), 5), LandingThreatSeverity.High, false);
+            Assert.Contains(OverlayTokens.Low.ToHexRgb(), htmlLow);
+            Assert.Contains(OverlayTokens.Medium.ToHexRgb(), htmlMed);
+            Assert.NotEqual(htmlLow, htmlMed);
+        }
+
+        [Fact]
+        public void V14_R1_ReReview13_IdleAllPlayerThreats_ExcludesContradictoryZeroHpTeammate()
+        {
+            var board = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(0, new[] { 1 }),
+                new LandNodeSnapshot(1, new[] { 0, 2 }),
+                new LandNodeSnapshot(2, new[] { 1 })
+            });
+            var p1 = new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 0, Hp = 10, MaxHp = 10, HasHp = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true, CanBeAttacked = true };
+            var p2ZeroHp = new TrackedPlayer { PlayerId = 2, Slot = 1, LandId = 2, Hp = 0, MaxHp = 10, HasHp = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true, CanBeAttacked = true };
+            var p2Dead = new TrackedPlayer { PlayerId = 2, Slot = 1, LandId = 2, Hp = 0, MaxHp = 10, HasHp = true, IsAlive = false, IsTargetable = true, IsSkillTargetable = true, CanBeAttacked = true };
+
+            var zeroCards = MonsterPathController.BuildIdleAllPlayerThreatSummaries(
+                board, Array.Empty<MonsterState>(), new[] { p1, p2ZeroHp }, excludePlayerId: 1,
+                difficulty: 4, mapId: 1, tileStops: null, tileLandTypes: null, tileBrewHealTotals: null);
+            var deadCards = MonsterPathController.BuildIdleAllPlayerThreatSummaries(
+                board, Array.Empty<MonsterState>(), new[] { p1, p2Dead }, excludePlayerId: 1,
+                difficulty: 4, mapId: 1, tileStops: null, tileLandTypes: null, tileBrewHealTotals: null);
+
+            Assert.Empty(deadCards);
+            Assert.Empty(zeroCards);
+        }
     }
 }
 #endif

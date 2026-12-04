@@ -1383,7 +1383,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 var p = players[i];
                 if (p == null || p.PlayerId == 0 || p.PlayerId == excludePlayerId) continue;
-                if (!p.IsAlive || p.IsConfirmedAbsent || p.IsPresenceQuarantined) continue;
+                if (!p.IsAlive || p.IsConfirmedAbsent || p.IsPresenceQuarantined || (p.HasHp && p.Hp <= 0)) continue;
                 if (!board.Contains(p.LandId)) continue;
                 sorted.Add(p);
             }
@@ -1423,7 +1423,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 var p = _players[i];
                 if (p == null || p.PlayerId == 0 || p.PlayerId == excludePlayerId) continue;
-                if (!p.IsAlive || p.IsConfirmedAbsent || p.IsPresenceQuarantined) continue;
+                if (!p.IsAlive || p.IsConfirmedAbsent || p.IsPresenceQuarantined || (p.HasHp && p.Hp <= 0)) continue;
                 if (!_board.Contains(p.LandId)) continue;
                 _idleSortedPlayersBuf.Add(p);
             }

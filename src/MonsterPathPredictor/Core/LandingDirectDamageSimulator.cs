@@ -9,9 +9,11 @@ namespace MonsterPathPredictor.Core
         public int MaxHp;
         public int MaxHpCap;
         public bool HasHp;
+        public bool HasFiniteMaxHp;
         public int EffectiveLandId;
         public bool BornUnknown;
         public bool UnknownCurrentTile;
+        public HashSet<int> FeasibleUnknownTiles;
         public bool ShieldActive;
         public bool ShieldConsumed;
         public bool ShieldPossibleUnobserved;
@@ -33,9 +35,11 @@ namespace MonsterPathPredictor.Core
                MaxHp == other.MaxHp &&
                MaxHpCap == other.MaxHpCap &&
                HasHp == other.HasHp &&
+               HasFiniteMaxHp == other.HasFiniteMaxHp &&
                EffectiveLandId == other.EffectiveLandId &&
                BornUnknown == other.BornUnknown &&
                UnknownCurrentTile == other.UnknownCurrentTile &&
+               LandingDirectDamageSimulator.AreOriginSetsEqual(FeasibleUnknownTiles, other.FeasibleUnknownTiles) &&
                ShieldActive == other.ShieldActive &&
                ShieldConsumed == other.ShieldConsumed &&
                ShieldPossibleUnobserved == other.ShieldPossibleUnobserved &&
@@ -55,9 +59,11 @@ namespace MonsterPathPredictor.Core
             {
                 int h = MinHp;
                 h = (h * 397) ^ MaxHp;
+                h = (h * 397) ^ (HasFiniteMaxHp ? 128 : 0);
                 h = (h * 397) ^ EffectiveLandId;
                 h = (h * 397) ^ (BornUnknown ? 1 : 0);
                 h = (h * 397) ^ (UnknownCurrentTile ? 64 : 0);
+                h = (h * 397) ^ (FeasibleUnknownTiles != null ? FeasibleUnknownTiles.Count : 0);
                 h = (h * 397) ^ (ShieldActive ? 2 : 0);
                 h = (h * 397) ^ (ShieldConsumed ? 4 : 0);
                 h = (h * 397) ^ (HasGawuAttention ? 8 : 0);
@@ -70,6 +76,22 @@ namespace MonsterPathPredictor.Core
         }
     }
 
+    internal readonly struct EpistemicStep : IEquatable<EpistemicStep>
+    {
+        public readonly int ForkId;
+        public readonly int ChoiceId;
+
+        public EpistemicStep(int forkId, int choiceId)
+        {
+            ForkId = forkId;
+            ChoiceId = choiceId;
+        }
+
+        public bool Equals(EpistemicStep other) => ForkId == other.ForkId && ChoiceId == other.ChoiceId;
+        public override bool Equals(object obj) => obj is EpistemicStep other && Equals(other);
+        public override int GetHashCode() => unchecked((ForkId * 397) ^ ChoiceId);
+    }
+
     internal sealed class DirectDamageHistory
     {
         public DirectDamagePlayerSim[] Players; // [0] = actor, [1..n-1] = teammates
@@ -78,7 +100,14 @@ namespace MonsterPathPredictor.Core
         public int ActorCraneCumMinDmg;
         public int ActorCraneCumMaxDmg;
         public double ProbabilityWeight;
+        public double StochasticProb = 1.0;
+        public double ActorCumExpectedAttacksMin;
+        public double ActorCumExpectedAttacksMax;
+        public EpistemicStep[] EpistemicPath;
         public bool HasUncertainty;
+        public bool HasWorldUncertainty;
+        public bool HasAnyUncertainty => HasUncertainty || HasWorldUncertainty;
+        public bool HitByCurrentMonster;
         public bool ActorAnyHit;
         public bool ActorHasUnboundedDamage;
         public bool ActorCraneAnyHit;
@@ -101,7 +130,13 @@ namespace MonsterPathPredictor.Core
                 ActorCraneCumMinDmg = ActorCraneCumMinDmg,
                 ActorCraneCumMaxDmg = ActorCraneCumMaxDmg,
                 ProbabilityWeight = ProbabilityWeight,
+                StochasticProb = StochasticProb,
+                ActorCumExpectedAttacksMin = ActorCumExpectedAttacksMin,
+                ActorCumExpectedAttacksMax = ActorCumExpectedAttacksMax,
+                EpistemicPath = EpistemicPath,
                 HasUncertainty = HasUncertainty,
+                HasWorldUncertainty = HasWorldUncertainty,
+                HitByCurrentMonster = HitByCurrentMonster,
                 ActorAnyHit = ActorAnyHit,
                 ActorHasUnboundedDamage = ActorHasUnboundedDamage,
                 ActorCraneAnyHit = ActorCraneAnyHit,
@@ -128,6 +163,10 @@ namespace MonsterPathPredictor.Core
         public double MinStochasticHitProb = 1.0;
         public double MaxStochasticHitProb;
         public bool HasStochasticSample;
+        public bool HasWorldHitBounds;
+        public double WorldHitProbMin;
+        public double WorldHitProbMax;
+        public bool WorldHitAllExact;
         public bool AnyHit;
         public bool AnyHitFromUncertainHistory;
         public bool AnyMiss;
@@ -157,6 +196,8 @@ namespace MonsterPathPredictor.Core
         public bool HasBloodLossLanding;
         public bool LandingTileHpChangeUncertain;
         public string LandingTileHpChangeNote;
+        public int NextEpistemicForkId;
+        public bool HasUnexpandedUnknownHpInterval;
     }
 
     internal readonly struct DirectDamageStepFeedback
@@ -167,6 +208,10 @@ namespace MonsterPathPredictor.Core
         public readonly bool HasAnyUncertainty;
         public readonly bool ActorGuaranteedDead;
         public readonly bool ActorPossibleDead;
+        public readonly double ActorMinAliveProbability;
+        public readonly double ActorMaxAliveProbability;
+        public readonly double ActorMinAliveGivenActorCombat;
+        public readonly double ActorMinAliveAndHadCombatProbability;
         public readonly int PreStepActorMaxHp;
         public readonly bool PreStepActorHasHp;
         public readonly bool PreStepActorMayHaveShield;
@@ -182,7 +227,11 @@ namespace MonsterPathPredictor.Core
             int preStepActorMaxHp = -1,
             bool preStepActorHasHp = false,
             bool preStepActorMayHaveShield = true,
-            IReadOnlyDictionary<int, (int MaxHp, bool MayHaveShield)> preStepActorBoundsByLand = null)
+            IReadOnlyDictionary<int, (int MaxHp, bool MayHaveShield)> preStepActorBoundsByLand = null,
+            double actorMinAliveProbability = -1.0,
+            double actorMaxAliveProbability = -1.0,
+            double actorMinAliveGivenActorCombat = -1.0,
+            double actorMinAliveAndHadCombatProbability = 0.0)
         {
             GuaranteedKoTeammateMask = guaranteedKoMask;
             PossibleKoTeammateMask = possibleKoMask;
@@ -190,6 +239,16 @@ namespace MonsterPathPredictor.Core
             HasAnyUncertainty = hasAnyUncertainty;
             ActorGuaranteedDead = actorGuaranteedDead;
             ActorPossibleDead = actorPossibleDead;
+            ActorMinAliveProbability = actorMinAliveProbability >= 0.0
+                ? Math.Max(0.0, Math.Min(1.0, actorMinAliveProbability))
+                : (actorGuaranteedDead || actorPossibleDead ? 0.0 : 1.0);
+            ActorMaxAliveProbability = actorMaxAliveProbability >= 0.0
+                ? Math.Max(ActorMinAliveProbability, Math.Min(1.0, actorMaxAliveProbability))
+                : (actorGuaranteedDead ? 0.0 : 1.0);
+            ActorMinAliveGivenActorCombat = actorMinAliveGivenActorCombat >= 0.0
+                ? Math.Max(0.0, Math.Min(1.0, actorMinAliveGivenActorCombat))
+                : ActorMinAliveProbability;
+            ActorMinAliveAndHadCombatProbability = Math.Max(0.0, Math.Min(1.0, actorMinAliveAndHadCombatProbability));
             PreStepActorMaxHp = preStepActorMaxHp;
             PreStepActorHasHp = preStepActorHasHp;
             PreStepActorMayHaveShield = preStepActorMayHaveShield;

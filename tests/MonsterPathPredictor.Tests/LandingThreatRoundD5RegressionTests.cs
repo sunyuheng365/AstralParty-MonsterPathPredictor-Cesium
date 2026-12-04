@@ -137,17 +137,26 @@ namespace MonsterPathPredictor.Tests
             Assert.Contains("受击率：100.00%，次数期望：2.00", sumA.FullCardText);
             Assert.DoesNotContain(">99.99%", sumA.FullCardText);
 
-            // Case B: One independently certain attacker + awake-assumed 1004 -> exact 100.00%, expected 2.00!
+            // Case B: One independently certain attacker + awake-assumed 1004 (on skill CD so pre-move direct damage cannot KO P2) -> exact 100.00%, expected 2.00!
             var playersB = new List<TrackedPlayer>
             {
-                new TrackedPlayer { PlayerId = 2, Slot = 1, Name = "P2", LandId = 3, IsAlive = true, IsTargetable = true, CanBeAttacked = true }
+                new TrackedPlayer { PlayerId = 2, Slot = 1, Name = "P2", LandId = 3, Hp = 10, MaxHp = 10, HasHp = true, IsAlive = true, IsTargetable = true, CanBeAttacked = true }
             };
-            var bossUnknown = new MonsterState { MonsterId = 12, Name = "海盗王嘎呜", DisplayName = "海盗王嘎呜", HeroId = 1004, Hp = 80, MaxHp = 80, HasHp = true, IsNormalAggressive = true, InitiatesMovementCombat = true, HasUnresolvedCombatState = true, CurrentLandId = 0, ActionOrderRank = 2 };
-            var sumB = LandingThreatPredictor.EvaluateCandidate(board, new[] { m1, bossUnknown }, playersB, localPlayerId: 2, candidateLandId: 1);
+            var bossUnknownOnCd = new MonsterState { MonsterId = 12, Name = "海盗王嘎呜", DisplayName = "海盗王嘎呜", HeroId = 1004, Hp = 80, MaxHp = 80, HasHp = true, IsNormalAggressive = true, InitiatesMovementCombat = true, HasUnresolvedCombatState = true, ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 2, CurrentLandId = 0, ActionOrderRank = 2 };
+            var sumB = LandingThreatPredictor.EvaluateCandidate(board, new[] { m1, bossUnknownOnCd }, playersB, localPlayerId: 2, candidateLandId: 1);
             Assert.Equal(1.0, sumB.AnyAttackProbability, 6);
             Assert.Equal(2.0, sumB.ExpectedAttackCount, 6);
             Assert.True(sumB.IsAnyAttackExactCertain);
             Assert.Contains("受击率：100.00%，次数期望：2.00", sumB.FullCardText);
+
+            // Case B2: When 1004's pre-move direct-damage skill is ready (0~8 dmg), it can KO P2 before 1004 rolls movement dice -> 1.00~2.00 expected attacks (Owl 1 still guarantees 100.00%!).
+            var bossUnknownReady = new MonsterState { MonsterId = 12, Name = "海盗王嘎呜", DisplayName = "海盗王嘎呜", HeroId = 1004, Hp = 80, MaxHp = 80, HasHp = true, IsNormalAggressive = true, InitiatesMovementCombat = true, HasUnresolvedCombatState = true, CurrentLandId = 0, ActionOrderRank = 2 };
+            var sumBReady = LandingThreatPredictor.EvaluateCandidate(board, new[] { m1, bossUnknownReady }, playersB, localPlayerId: 2, candidateLandId: 1);
+            Assert.Equal(1.0, sumBReady.AnyAttackProbability, 6);
+            Assert.Equal(1.0, sumBReady.ExpectedAttackCountMin, 6);
+            Assert.Equal(2.0, sumBReady.ExpectedAttackCount, 6);
+            Assert.True(sumBReady.IsAnyAttackExactCertain);
+            Assert.Contains("受击率：100.00%，次数期望：1.00~2.00", sumBReady.FullCardText);
         }
 
         [Fact]

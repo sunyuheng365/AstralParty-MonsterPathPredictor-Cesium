@@ -98,17 +98,21 @@ namespace MonsterPathPredictor.Tests
         }
 
         [Fact]
-        public void Ubb_IsBalancedAndKeepsLiteralBracketsVerbatim()
+        public void Html_IsBalancedAndEscapesHtmlWhileKeepingBracketsAndBackslashVerbatim()
         {
-            var lines = LandingCardStyler.StyleLegend("[3] 守卫 追 4 格：70.00%\n[第 1/2 页 · 自动轮播]", t => LandingThreatSeverity.High);
-            string ubb = LandingCardStyler.ToUbb(lines, 13);
-            Assert.Contains("[3]", ubb);
-            Assert.Contains("[第 1/2 页 · 自动轮播]", ubb);
-            Assert.Contains("[color=#FF5752]", ubb);
-            Assert.Equal(CountOf(ubb, "[color="), CountOf(ubb, "[/color]"));
-            Assert.Equal(CountOf(ubb, "[b]"), CountOf(ubb, "[/b]"));
-            Assert.Equal(CountOf(ubb, "[size="), CountOf(ubb, "[/size]"));
-            Assert.Contains("[size=12]", ubb); // footer one step smaller
+            var lines = LandingCardStyler.StyleLegend(
+                "[3] 守卫[b]A[/b]\\ 追 4 格：<0.01%\n[第 1/2 页 · 自动轮播]",
+                t => LandingThreatSeverity.High);
+            string html = LandingCardStyler.ToHtml(lines, 13);
+            Assert.Contains("[3]", html);
+            Assert.Contains("[b]A[/b]\\", html);
+            Assert.Contains("&lt;0.01%", html);
+            Assert.Contains("[第 1/2 页 · 自动轮播]", html);
+            Assert.Contains("<font color=\"#FF5752\">", html);
+            Assert.Equal(CountOf(html, "<font "), CountOf(html, "</font>"));
+            Assert.Equal(CountOf(html, "<b>"), CountOf(html, "</b>"));
+            Assert.Contains(" size=\"12\"", html); // footer one step smaller
+            Assert.Equal("A&amp;B &lt;0.01% &gt;99.99% [img]x[/img]\\", LandingCardStyler.EscapeHtml("A&B <0.01% >99.99% [img]x[/img]\\"));
         }
 
         private static int CountOf(string s, string sub)
@@ -143,8 +147,8 @@ namespace MonsterPathPredictor.Tests
                 string card = LandingCardStyler.BuildRiskCardText(s, out bool hasTitle);
                 Assert.True(hasTitle);
                 string[] cardLines = card.Split('\n');
-                Assert.StartsWith(OverlayTokens.SeverityGlyph(s.Severity) + OverlayTokens.SeverityLabel(s.Severity), cardLines[0]);
-                Assert.Contains(LandingBadgeFormatter.FormatThreatCore(s), cardLines[0]);
+                // A16: expanded title row carries only optional header + glyph + severity label (never repeats body percentages/hazards).
+                Assert.Equal(OverlayTokens.SeverityGlyph(s.Severity) + OverlayTokens.SeverityLabel(s.Severity), cardLines[0]);
                 // Every FullCardText line survives verbatim and in order after the title row.
                 var full = s.FullCardText.Split('\n');
                 Assert.Equal(full, cardLines[1..]);
@@ -176,9 +180,20 @@ namespace MonsterPathPredictor.Tests
             var risky = LandingThreatPredictor.EvaluateCandidate(board, new[] { guard }, new[] { p1, p2 }, 2, candidateLandId: 5, context: ctxSafe);
             string card = LandingCardStyler.BuildRiskCardText(risky, out bool hasTitle);
             Assert.True(hasTitle);
-            Assert.StartsWith("【P2】 ◆中危 70.00%", card);
+            // A16: single-monster expanded card shows header + severity in title and 70.00% exactly once (in body).
+            Assert.StartsWith("【P2】 ◆中危\n", card);
             Assert.Equal(1, CountOf(card, "【P2】"));
+            Assert.Equal(1, CountOf(card, "70.00%"));
             Assert.Contains("守卫 追 4 格：70.00%", card);
+
+            // A16: two-monster expanded card shows combined percentage exactly once (in 受击率 summary, not repeated in title).
+            var guard2 = Chaser(102, "守卫B", 8, 9, 20); // dist 3 to p2(5) vs dist 4 to p1(12) -> 80.00%; combined = 94.00%, E = 1.50
+            var multi = LandingThreatPredictor.EvaluateCandidate(board, new[] { guard, guard2 }, new[] { p1, p2 }, 2, candidateLandId: 5, context: ctxSafe);
+            string multiCard = LandingCardStyler.BuildRiskCardText(multi, out bool multiHasTitle);
+            Assert.True(multiHasTitle);
+            Assert.StartsWith("【P2】 ▲高危\n", multiCard);
+            Assert.Equal(1, CountOf(multiCard, "94.00%"));
+            Assert.Contains("受击率：94.00%，次数期望：1.50", multiCard);
         }
 
         [Fact]
@@ -295,6 +310,455 @@ namespace MonsterPathPredictor.Tests
             Assert.False(r1.Intersects(r2));
             Assert.Equal(r1.XMin, r2.XMin);
             Assert.Equal(r1.YMax + OverlayTokens.StackGap, r2.YMin);
+        }
+
+        [Fact]
+        public void V14_R1_A08_SemanticWrappingPreservesDecimalsChasesAndContinuationStyling()
+        {
+            // 1) Combined summary splits cleanly at comma — never tears "0.33" across lines!
+            string wrappedSummary = LandingCardTextFormatter.FitCardTextPreservingPercentages("受击率：30.00%，次数期望：0.33", 28);
+            Assert.Equal("受击率：30.00%，\n  次数期望：0.33", wrappedSummary);
+            Assert.DoesNotContain("0.\n", wrappedSummary);
+            Assert.Contains("0.33", wrappedSummary);
+
+            // Range expectation stays intact too (A04 + A08).
+            string wrappedRange = LandingCardTextFormatter.FitCardTextPreservingPercentages("受击率：100.00%，次数期望：0.70~1.00", 24);
+            Assert.Contains("0.70~1.00", wrappedRange);
+
+            // 2) v1.4 chase line keeps "追 4 格：6.67%" together instead of stranding "6.67%" alone.
+            string wrappedChase = LandingCardTextFormatter.FitCardTextPreservingPercentages("守卫A 追 4 格：6.67%", 18);
+            Assert.Equal("守卫A\n  追 4 格：6.67%", wrappedChase);
+
+            // 3) Wrapped continuation lines retain their semantic roles in StyleCard & StyleLegend.
+            string wrappedCard = "▲高危\n!超级长名称铜盏仙鹤\n  传送 2伤\n守卫A\n  追 4 格：6.67%\n受击率：30.00%，\n  次数期望：0.33";
+            var styled = LandingCardStyler.StyleCard(wrappedCard, LandingThreatSeverity.High, hasTitleRow: true);
+            Assert.Equal(wrappedCard, LandingCardStyler.ToPlainText(styled));
+            // Line 2 ("  传送 2伤") inherits Hazard role + High color.
+            Assert.Contains(styled[2].Segments, seg => seg.Role == CardTextRole.Hazard && seg.Bold && seg.Text == "传送 2伤");
+            // Line 4 ("  追 4 格：6.67%") highlights 6.67% as bold Number.
+            Assert.Contains(styled[4].Segments, seg => seg.Role == CardTextRole.Number && seg.Bold && seg.Text == "6.67%");
+            // Line 6 ("  次数期望：0.33") retains Summary role + bold TextSummary.
+            Assert.Contains(styled[6].Segments, seg => seg.Role == CardTextRole.Summary && seg.Bold && seg.Text == "次数期望：0.33");
+        }
+
+        [Fact]
+        public void V14_R1_A09_A10_A11_LegendContinuationsSafeFallbacksAndVisibleBannerGuard()
+        {
+            var board = Line(25);
+            var p1 = Player(1, 0, 23, hp: 10);
+            var p2 = Player(2, 1, 5, hp: 6);
+            var guardA = Chaser(101, "守卫A", 1, 0, 10);
+            var guardB = Chaser(102, "守卫B", 9, 10, 20);
+            var ctxP2 = new LandingEvaluationContext { Difficulty = 4, IsTeammateActor = true, ActorDisplayLabel = "P2" };
+
+            // A09: Two-chaser P2 entry split across 3-line pages MUST repeat "[1] " on continuation pages
+            // AND preserve entry severity color on continuation hazards!
+            var sTwo = LandingThreatPredictor.EvaluateCandidate(board, new[] { guardA, guardB }, new[] { p1, p2 }, 2, candidateLandId: 5, context: ctxP2);
+            var entriesA09 = new List<DenseLegendEntry> { new DenseLegendEntry(1, sTwo) };
+            CardBoxProbe maxThreeLines = (string text, int font, float mw, float mh, out float width) =>
+            {
+                width = 120f;
+                return text.Split('\n').Length <= 3;
+            };
+            var planA09 = DenseLegendPlanner.Plan(entriesA09, new[] { "[1] 【P2】94.00%" }, 13, 160f, 55f, maxThreeLines, groupSafeEntries: true);
+            Assert.False(planA09.IsSingleCard);
+            Assert.True(planA09.Pages.Count >= 2);
+            Assert.Equal("【P2】", planA09.SharedBanner);
+            for (int pi = 0; pi < planA09.Pages.Count; pi++)
+            {
+                string pageText = planA09.Pages[pi][0];
+                var lines = pageText.Split('\n');
+                Assert.True(lines.Length <= 3, "Every page must obey probe height including banner, continuation tag, and footer: " + pageText);
+                Assert.Equal("【P2】", lines[0]);
+                Assert.StartsWith("[1] ", lines[1]);
+                var styledPage = LandingCardStyler.StyleLegend(pageText, tag => tag == 1 ? LandingThreatSeverity.High : LandingThreatSeverity.Low);
+                Assert.Contains(styledPage[1].Segments, seg => seg.Role == CardTextRole.EntryTag && seg.Color.ToHexRgb() == OverlayTokens.High.ToHexRgb());
+            }
+
+            // A10: Safe P2 optional filling station preserves canonical "【P2 保障点 安全】" by dropping "[1]" FIRST!
+            var ctxFill = new LandingEvaluationContext
+            {
+                Difficulty = 4,
+                IsTeammateActor = true,
+                ActorDisplayLabel = "P2",
+                CandidateSpecs = new[] { new LandingCandidateSpec(5, LandingCandidateKind.OptionalFillingStation) }
+            };
+            var safeFill = LandingThreatPredictor.EvaluateCandidate(board, Array.Empty<MonsterState>(), new[] { p1, p2 }, 2, candidateLandId: 5, context: ctxFill);
+            Assert.True(safeFill.IsSafe);
+            Assert.Equal("[1] 【P2 保障点 安全】", LandingBadgeFormatter.FormatCompactTileBadge(1, safeFill));
+            var safeFallbacks = LandingBadgeFormatter.BuildCompactBadgeFallbacks(1, safeFill);
+            Assert.Equal("[1] 【P2 保障点 安全】", safeFallbacks[0]);
+            Assert.Equal("【P2 保障点 安全】", safeFallbacks[1]);
+
+            // A11: When legend does not fit (0 pages), SharedBanner MUST be empty so tile badges keep 【P2】,
+            // AND lethal fallback without visible legend drops bare "[1]P2" in favor of "P2致死!" / "致死!".
+            CardBoxProbe maxOneLine = (string text, int font, float mw, float mh, out float width) =>
+            {
+                width = 120f;
+                return text.Split('\n').Length <= 1;
+            };
+            var planNoFit = DenseLegendPlanner.Plan(
+                new[] { new DenseLegendEntry(1, sTwo), new DenseLegendEntry(2, sTwo), new DenseLegendEntry(3, sTwo) },
+                new[] { "[1] 【P2】94.00%", "[2] 【P2】94.00%", "[3] 【P2】94.00%" },
+                13, 160f, 30f, maxOneLine, groupSafeEntries: true);
+            Assert.False(planNoFit.IsSingleCard);
+            Assert.Empty(planNoFit.Pages);
+            Assert.Equal(string.Empty, planNoFit.SharedBanner);
+            string keptSeatBadge = LandingCardStyler.BuildDenseBadgeText("[1] 【P2】94.00%", sTwo, planNoFit.SharedBanner);
+            Assert.Contains("【P2】", keptSeatBadge);
+
+            var crane = Skill(103, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 4, 10, 0, true);
+            var p2LowHp = Player(2, 1, 5, hp: 2);
+            p2LowHp.BornLandId = 1;
+            var lethal = LandingThreatPredictor.EvaluateCandidate(board, new[] { crane }, new[] { p1, p2LowHp }, 2, candidateLandId: 5, context: ctxP2);
+            Assert.True(lethal.CraneTeleportLethalCertain);
+            var noLegendFallbacks = LandingBadgeFormatter.BuildCompactBadgeFallbacks(1, lethal, hasVisibleLegend: false);
+            Assert.Contains("P2致死!", noLegendFallbacks);
+            Assert.DoesNotContain("[1]P2", noLegendFallbacks);
+        }
+
+        [Fact]
+        public void V14_R1_A13_A15_A17_AboveStackFallback_CdSplitGuard_AndZeroAllocCardCache()
+        {
+            // A13: Exact counterexample — 320x180 viewport, prior (100,132,80,20), new 60x60, gap 4 -> exact above at y=98, shares leader!
+            var prior = new LayoutRect(100f, 132f, 80f, 20f);
+            var placed = new List<LayoutRect> { prior };
+            var chosen = OverlayPlacement.PlaceSameTileStacked(
+                prior, prior, 60f, 60f, 4f, 320f, 180f, placed, null,
+                out bool attached, out bool overlapped);
+            Assert.False(overlapped);
+            Assert.True(attached);
+            Assert.Equal(130f, chosen.X, 1);
+            Assert.Equal(98f, chosen.Y, 1);
+
+            // When both below and above are blocked, falls back to general placement with independent leader (attached == false).
+            placed.Add(new LayoutRect(100f, 68f, 60f, 60f));
+            var displaced = OverlayPlacement.PlaceSameTileStacked(
+                prior, prior, 60f, 60f, 4f, 320f, 180f, placed, null,
+                out bool attachedDisplaced, out bool overlappedDisplaced);
+            Assert.False(overlappedDisplaced);
+            Assert.False(attachedDisplaced);
+            Assert.True(Math.Abs(displaced.X - 130f) > 0.5f || Math.Abs(displaced.Y - 98f) > 0.5f);
+
+            // A15: Exact counterexample — combined 74 fits 76, but split 42 + 36 = 78 > 76 must NOT split!
+            Assert.False(PopupPagination.CanSplitMonsterRowCdFields(combinedW: 74f, prefixW: 42f, cdPartW: 36f, finalTileW: 76f));
+            Assert.True(PopupPagination.CanSplitMonsterRowCdFields(combinedW: 74f, prefixW: 40f, cdPartW: 36f, finalTileW: 76f));
+
+            // A17: Immutable summary caches expanded risk/safe display strings -> same reference, 0 steady-state bytes!
+            var board = Line(12);
+            var p1 = Player(1, 0, 5);
+            var guard = Chaser(101, "守卫A", 1, 0, 10);
+            var risk = LandingThreatPredictor.EvaluateCandidate(board, new[] { guard }, new[] { p1 }, 1, candidateLandId: 5);
+            var safe = LandingThreatPredictor.EvaluateCandidate(board, Array.Empty<MonsterState>(), new[] { p1 }, 1, candidateLandId: 5);
+            string r1 = LandingCardStyler.BuildRiskCardText(risk, out bool h1);
+            string q1 = LandingCardStyler.BuildQuietSafeText(safe);
+            bool allSame = true;
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 1000; i++)
+            {
+                string r2 = LandingCardStyler.BuildRiskCardText(risk, out bool h2);
+                string q2 = LandingCardStyler.BuildQuietSafeText(safe);
+                allSame &= ReferenceEquals(r1, r2) && h1 == h2 && ReferenceEquals(q1, q2);
+            }
+            long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.True(allSame);
+            Assert.Equal(0L, allocated);
+        }
+
+        [Fact]
+        public void V14_R1_ReReview_A08_A09_A11_NoPaginationStall_Width10_SafeGroupContinuations_AndPageTags()
+        {
+            var board = Line(25);
+            var p1 = Player(1, 0, 23, hp: 10);
+            var p2 = Player(2, 1, 5, hp: 2);
+            p2.BornLandId = 1;
+            var ctxP2 = new LandingEvaluationContext { Difficulty = 4, IsTeammateActor = true, ActorDisplayLabel = "P2" };
+
+            // 1) Finding #1 (High · A09): Narrow column with P2 chase entry "ABCDEFGHIJK" (3 lines x 14 visual units) MUST terminate cleanly!
+            var longChaser = Chaser(109, "ABCDEFGHIJK", 1, 0, 10);
+            var sLong = LandingThreatPredictor.EvaluateCandidate(board, new[] { longChaser }, new[] { p1, p2 }, 2, candidateLandId: 5, context: ctxP2);
+            int probeCalls = 0;
+            CardBoxProbe narrow14 = (string text, int font, float mw, float mh, out float width) =>
+            {
+                probeCalls++;
+                Assert.True(probeCalls <= 50, "DenseLegendPlanner stalled after " + probeCalls + " probe calls!");
+                width = 110f;
+                var lines = text.Split('\n');
+                if (lines.Length > 3) return false;
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    if (LandingCardTextFormatter.EstimateVisualUnits(lines[i]) > 14) return false;
+                }
+                return true;
+            };
+            var planNoStall = DenseLegendPlanner.Plan(
+                new[] { new DenseLegendEntry(1, sLong) },
+                new[] { "[1] 【P2】70.00%" },
+                13, 125f, 55f, narrow14, groupSafeEntries: true);
+            Assert.True(probeCalls <= 50);
+            Assert.True(planNoStall.IsSingleCard || planNoStall.Pages.Count > 0);
+
+            // 2) Finding #7 (Medium · A08): Width 10 keeps "0.70~1.00" intact AND keeps "  (100.00%)" <= 10 units!
+            string w10Range = LandingCardTextFormatter.FitCardTextPreservingPercentages("受击率：100.00%，次数期望：0.70~1.00", 10);
+            Assert.Contains("0.70~1.00", w10Range);
+            foreach (var ln in w10Range.Split('\n'))
+                Assert.True(LandingCardTextFormatter.EstimateVisualUnits(ln) <= 10, "Line exceeded 10 units: " + ln);
+
+            string w10Paren = LandingCardTextFormatter.FitCardTextPreservingPercentages("  (100.00%)", 10);
+            Assert.Contains("(100.00%)", w10Paren);
+            foreach (var ln in w10Paren.Split('\n'))
+                Assert.True(LandingCardTextFormatter.EstimateVisualUnits(ln) <= 10, "Paren line exceeded 10 units: " + ln);
+
+            // 3) Finding #7 (A09): Continuation "[1] （致死!）" retains Hazard role + High severity color!
+            var styledLethalCont = LandingCardStyler.StyleLegend("【P2】\n[1] （致死!）", tag => LandingThreatSeverity.High);
+            Assert.Contains(styledLethalCont[1].Segments, seg => seg.Role == CardTextRole.Hazard && seg.Bold && seg.Color.ToHexRgb() == OverlayTokens.High.ToHexRgb());
+
+            // 4) Finding #7 (A09): 9 grouped safe tags paginated across narrow pages keep "○ 【P2 安全】 " on EVERY continuation page!
+            var safeEntries = new List<DenseLegendEntry>();
+            var safeBadges = new List<string>();
+            for (int i = 1; i <= 9; i++)
+            {
+                var safe = LandingThreatPredictor.EvaluateCandidate(board, Array.Empty<MonsterState>(), new[] { p1, p2 }, 2, candidateLandId: i, context: ctxP2);
+                safeEntries.Add(new DenseLegendEntry(i, safe));
+                safeBadges.Add(LandingBadgeFormatter.FormatCompactTileBadge(i, safe));
+            }
+            CardBoxProbe narrowSafe = (string text, int font, float mw, float mh, out float width) =>
+            {
+                width = 140f;
+                var lines = text.Split('\n');
+                if (lines.Length > 3) return false;
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    if (LandingCardTextFormatter.EstimateVisualUnits(lines[i]) > 24) return false;
+                }
+                return true;
+            };
+            var safePlan = DenseLegendPlanner.Plan(safeEntries, safeBadges, 13, 160f, 55f, narrowSafe, groupSafeEntries: true);
+            Assert.True(safePlan.Pages.Count >= 2);
+            for (int pi = 0; pi < safePlan.Pages.Count; pi++)
+            {
+                string pageText = safePlan.Pages[pi][0];
+                Assert.Contains("○ 【P2 安全】", pageText);
+                Assert.NotEmpty(safePlan.PageColumnTags[pi][0]);
+            }
+
+            // 5) Finding #8 (A11): PageColumnTags tracks exact per-page tags so tag [2] on page 2 is NOT marked visible while page 1 ([1]) is shown!
+            var crane = Skill(103, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 4, 10, 0, true);
+            var sLethal = LandingThreatPredictor.EvaluateCandidate(board, new[] { crane }, new[] { p1, p2 }, 2, candidateLandId: 5, context: ctxP2);
+            CardBoxProbe oneDetailPerPage = (string text, int font, float mw, float mh, out float width) =>
+            {
+                width = 150f;
+                return text.Split('\n').Length <= 3;
+            };
+            var multiPage = DenseLegendPlanner.Plan(
+                new[] { new DenseLegendEntry(1, sLong), new DenseLegendEntry(2, sLethal), new DenseLegendEntry(3, sLong) },
+                new[] { "[1] 【P2】70.00%", "[2] 【P2】鹤传致死!", "[3] 【P2】70.00%" },
+                13, 160f, 55f, oneDetailPerPage, groupSafeEntries: true);
+            Assert.True(multiPage.Pages.Count >= 2);
+            Assert.Contains(1, multiPage.PageColumnTags[0][0]);
+            Assert.DoesNotContain(2, multiPage.PageColumnTags[0][0]);
+
+            // 6) Confirming re-review #8 (A08/A09): Never split "100.00%" into "100.0" / "0%", never split surrogate pair "😀",
+            //    and style standalone "[1] 70.00%" as bold Number!
+            var dist1 = Chaser(110, "守卫", 4, 3, 10);
+            var s100 = LandingThreatPredictor.EvaluateCandidate(board, new[] { dist1 }, new[] { p1, p2 }, 2, candidateLandId: 5, context: ctxP2);
+            CardBoxProbe narrow10 = (string text, int font, float mw, float mh, out float width) =>
+            {
+                width = 90f;
+                var lines = text.Split('\n');
+                if (lines.Length > 3) return false;
+                for (int i = 0; i < lines.Length; i++)
+                    if (LandingCardTextFormatter.EstimateVisualUnits(lines[i]) > 10) return false;
+                return true;
+            };
+            var plan10 = DenseLegendPlanner.Plan(new[] { new DenseLegendEntry(1, s100) }, new[] { "[1] 100%" }, 13, 100f, 55f, narrow10, groupSafeEntries: true);
+            foreach (var pg in plan10.Pages)
+                foreach (var col in pg)
+                {
+                    Assert.DoesNotContain("100.0\n", col);
+                    Assert.DoesNotContain("[1] 0%", col);
+                }
+
+            var emojiChaser = Chaser(111, "AAAAA😀HIJKLMNOP", 1, 0, 10);
+            var sEmoji = LandingThreatPredictor.EvaluateCandidate(board, new[] { emojiChaser }, new[] { p1, p2 }, 2, candidateLandId: 5, context: ctxP2);
+            var planEmoji = DenseLegendPlanner.Plan(new[] { new DenseLegendEntry(1, sEmoji) }, new[] { "[1] 【P2】70.00%" }, 13, 125f, 55f, narrow14, groupSafeEntries: true);
+            foreach (var pg in planEmoji.Pages)
+                foreach (var col in pg)
+                {
+                    for (int ci = 0; ci < col.Length; ci++)
+                    {
+                        if (char.IsHighSurrogate(col[ci]))
+                            Assert.True(ci + 1 < col.Length && char.IsLowSurrogate(col[ci + 1]), "Unpaired high surrogate in: " + col);
+                        if (char.IsLowSurrogate(col[ci]))
+                            Assert.True(ci > 0 && char.IsHighSurrogate(col[ci - 1]), "Unpaired low surrogate in: " + col);
+                    }
+                }
+
+            var styledStandalonePct = LandingCardStyler.StyleLegend("【P2】\n[1] 70.00%", _ => LandingThreatSeverity.Medium);
+            Assert.Contains(styledStandalonePct[1].Segments, seg => seg.Role == CardTextRole.Number && seg.Bold && seg.Text == "70.00%");
+        }
+
+        [Fact]
+        public void V14_R1_ReReview3_Narrow12LegendRangeNeverSplitsDigitsAndStylesHalves()
+        {
+            var board = Line(10);
+            var p1 = Player(1, 0, 2, 0);
+            p1.MaxHp = 3;
+            p1.HasHp = false;
+            var lm = Skill(201, MonsterDiceModel.HeroIdLoudmouth_1031, "大嗓门", 2, 30, 0, true);
+            lm.ActionOrderRank = 1;
+            var g1 = Chaser(202, "守卫甲", 1, 0, 20); g1.ActionOrderRank = 2;
+            var g2 = Chaser(203, "守卫乙", 1, 0, 10); g2.ActionOrderRank = 3;
+            var summary = LandingThreatPredictor.EvaluateCandidate(board, new[] { lm, g1, g2 }, new[] { p1 }, 1, candidateLandId: 2,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.Contains("0.00%~100.00%", summary.FullCardText);
+
+            // 12-visual-unit, 3-line probe (Astra Re-review #3 #8 exact counterexample):
+            // Must cleanly split "0.00%~100.00%" at the '~' boundary ("0.00%~" / "100.00%") rather than tearing "100.00%" into "10" / "0.0" / "0%"!
+            CardBoxProbe narrow12 = (string text, int font, float mw, float mh, out float width) =>
+            {
+                width = 108f;
+                var lines = text.Split('\n');
+                if (lines.Length > 3) return false;
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    if (LandingCardTextFormatter.EstimateVisualUnits(lines[i]) > 12) return false;
+                }
+                return true;
+            };
+            var plan12 = DenseLegendPlanner.Plan(
+                new[] { new DenseLegendEntry(1, summary) },
+                new[] { LandingBadgeFormatter.FormatCompactTileBadge(1, summary) },
+                13, 120f, 55f, narrow12, groupSafeEntries: true);
+
+            Assert.True(plan12.Pages.Count >= 1);
+            bool sawFirstHalf = false;
+            bool sawSecondHalf = false;
+            bool sawLethalStyled = false;
+            foreach (var pg in plan12.Pages)
+            {
+                foreach (var col in pg)
+                {
+                    Assert.DoesNotContain("0.00%~10", col);
+                    Assert.DoesNotContain("\n0.0\n", col);
+                    Assert.DoesNotContain("[1] 0%", col);
+                    Assert.DoesNotContain("100.0\n", col);
+                    Assert.DoesNotContain("可能致\n", col);
+                    if (col.Contains("0.00%~")) sawFirstHalf = true;
+                    if (col.Contains("100.00%")) sawSecondHalf = true;
+                    // Re-review #4 (#7): Every emitted lethal-warning line on actual paginated pages must preserve bold Hazard/Summary styling!
+                    var styledPage = LandingCardStyler.StyleLegend(col, _ => LandingThreatSeverity.High);
+                    for (int li = 0; li < styledPage.Count; li++)
+                    {
+                        var segs = styledPage[li].Segments;
+                        for (int si = 0; si < segs.Count; si++)
+                        {
+                            var seg = segs[si];
+                            if (seg.Text.Contains("可能") || seg.Text.Contains("致死"))
+                            {
+                                Assert.True(seg.Bold && (seg.Role == CardTextRole.Hazard || seg.Role == CardTextRole.Summary),
+                                    "Lethal fragment lost bold hazard/summary styling: '" + seg.Text + "' in:\n" + col);
+                                sawLethalStyled = true;
+                            }
+                            if (seg.Text.Contains("直伤合计") || seg.Text == "：")
+                            {
+                                Assert.True(seg.Bold && seg.Role == CardTextRole.Summary,
+                                    "Wrapped summary heading lost bold Summary styling: '" + seg.Text + "' in:\n" + col);
+                            }
+                        }
+                    }
+                }
+            }
+            Assert.True(sawFirstHalf && sawSecondHalf, "Expected intact split halves '0.00%~' and '100.00%' across 12-unit legend pages.");
+            Assert.True(sawLethalStyled, "Expected lethal warning lines in 12-unit legend pages to be verified through StyleLegend.");
+
+            // Both split halves must keep bold Number styling when styled as standalone legend lines.
+            var styledHalves = LandingCardStyler.StyleLegend("[1] 0.00%~\n  100.00%\n[1] 100.00%", _ => LandingThreatSeverity.High);
+            Assert.Contains(styledHalves[0].Segments, seg => seg.Role == CardTextRole.Number && seg.Bold && seg.Text == "0.00%~");
+            Assert.Contains(styledHalves[1].Segments, seg => seg.Role == CardTextRole.Number && seg.Bold && seg.Text == "100.00%");
+            Assert.Contains(styledHalves[2].Segments, seg => seg.Role == CardTextRole.Number && seg.Bold && seg.Text == "100.00%");
+
+            // Re-review #4 (#6): At width 10, 3 lines, pages MUST NOT be empty or discarded; both '0.00%~' and '100.00%'
+            // must appear intact across paginated detail pages with zero torn digits!
+            CardBoxProbe narrow10 = (string text, int font, float mw, float mh, out float width) =>
+            {
+                width = 90f;
+                var lines = text.Split('\n');
+                if (lines.Length > 3) return false;
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    if (LandingCardTextFormatter.EstimateVisualUnits(lines[i]) > 10) return false;
+                }
+                return true;
+            };
+            var plan10 = DenseLegendPlanner.Plan(
+                new[] { new DenseLegendEntry(1, summary) },
+                new[] { LandingBadgeFormatter.FormatCompactTileBadge(1, summary) },
+                13, 100f, 55f, narrow10, groupSafeEntries: true);
+            Assert.True(plan10.Pages.Count >= 1, "Width-10 legend must emit paginated pages instead of discarding into an empty legend.");
+            bool saw10First = false;
+            bool saw10Second = false;
+            foreach (var pg in plan10.Pages)
+            {
+                foreach (var col in pg)
+                {
+                    Assert.DoesNotContain("0.00%~10", col);
+                    Assert.DoesNotContain("100.0\n", col);
+                    Assert.DoesNotContain("[1] 0%", col);
+                    Assert.DoesNotContain("可能致\n", col);
+                    if (col.Contains("0.00%~")) saw10First = true;
+                    if (col.Contains("100.00%")) saw10Second = true;
+                }
+            }
+            Assert.True(saw10First && saw10Second, "Width-10 legend pages must retain both '0.00%~' and '100.00%' intact.");
+
+            // Re-review #5 (#5): Two-digit tag [10] at width 10, 3 lines must NOT discard pages into an empty legend!
+            var entries10 = new List<DenseLegendEntry>(10);
+            var badges10 = new List<string>(10);
+            for (int tag = 1; tag <= 10; tag++)
+            {
+                entries10.Add(new DenseLegendEntry(tag, summary));
+                badges10.Add(LandingBadgeFormatter.FormatCompactTileBadge(tag, summary));
+            }
+            var plan10TenTags = DenseLegendPlanner.Plan(entries10, badges10, 13, 100f, 55f, narrow10, groupSafeEntries: true);
+            Assert.True(plan10TenTags.Pages.Count >= 1, "Two-digit tag [10] at width 10 must produce paginated pages.");
+            bool sawTag10 = false;
+            foreach (var pg in plan10TenTags.Pages)
+            {
+                foreach (var col in pg)
+                {
+                    Assert.DoesNotContain("0.00%~10", col);
+                    Assert.DoesNotContain("100.0\n", col);
+                    if (col.Contains("[10]")) sawTag10 = true;
+                }
+            }
+            Assert.True(sawTag10, "Tag [10] pages must preserve [10] attribution.");
+
+            // Re-review #6 (#6): Tag [10] at width 12 must keep bold Summary styling on every wrapped direct-damage heading line!
+            var plan12TenTags = DenseLegendPlanner.Plan(entries10, badges10, 13, 120f, 55f, narrow12, groupSafeEntries: true);
+            Assert.True(plan12TenTags.Pages.Count >= 1);
+            bool sawTag10Summary = false;
+            foreach (var pg in plan12TenTags.Pages)
+            {
+                foreach (var col in pg)
+                {
+                    if (!col.Contains("[10]")) continue;
+                    var styled = LandingCardStyler.StyleLegend(col, _ => LandingThreatSeverity.High);
+                    for (int li = 0; li < styled.Count; li++)
+                    {
+                        foreach (var seg in styled[li].Segments)
+                        {
+                            if (seg.Text.Contains("直伤合") || seg.Text.Contains("计：") || seg.Text.Contains("直伤合计"))
+                            {
+                                Assert.True(seg.Bold && seg.Role == CardTextRole.Summary,
+                                    "Tag [10] wrapped summary lost bold Summary styling: '" + seg.Text + "' in:\n" + col);
+                                sawTag10Summary = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Assert.True(sawTag10Summary, "Expected tag [10] width-12 summary pages to be verified through StyleLegend.");
         }
     }
 }

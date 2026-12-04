@@ -760,6 +760,23 @@ namespace MonsterPathPredictor.Core
             tileW = Math.Max(20f, avail);
         }
 
+        /// <summary>
+        /// A15: Splitting a monster row's tile+CD line into two separate FairyGUI fields incurs a second 4px
+        /// per-field gutter. Split ONLY when both measured fields fit side-by-side inside <paramref name="finalTileW"/>;
+        /// otherwise keep the single combined field so the CD text is never ellipsized.
+        /// </summary>
+        public static bool CanSplitMonsterRowCdFields(float combinedW, float prefixW, float cdPartW, float finalTileW)
+        {
+            return IsValidMeasuredWidth(combinedW) &&
+                   IsValidMeasuredWidth(prefixW) &&
+                   IsValidMeasuredWidth(cdPartW) &&
+                   IsValidMeasuredWidth(finalTileW) &&
+                   prefixW > 0f &&
+                   cdPartW > 0f &&
+                   combinedW <= finalTileW + 0.25f &&
+                   prefixW + cdPartW <= finalTileW;
+        }
+
         public static bool IsValidMeasuredWidth(float width)
         {
             return !float.IsNaN(width) && !float.IsInfinity(width) && width >= 0f;

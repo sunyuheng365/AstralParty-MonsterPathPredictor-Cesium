@@ -567,7 +567,8 @@ namespace MonsterPathPredictor.Core
             HitProbabilityMin = pMin;
             HitProbabilityMax = pMax;
             HitProbability = hitProbability < 0.0 ? 0.0 : (hitProbability > 1.0 ? 1.0 : hitProbability);
-            HasExactHitProbability = hasExactHitProbability && !isUncertain && Math.Abs(pMax - pMin) <= 1e-12;
+            // Re-review #10 (#3): Preserve exact hit probability when only damage is uncertain (e.g. Whetstone 1~2伤 (50.00%)).
+            HasExactHitProbability = hasExactHitProbability && Math.Abs(pMax - pMin) <= 1e-12;
             HasUnresolvedUpperBound = hasUnresolvedUpperBound;
             IsCertain = isCertain && !isUncertain;
             IsUncertain = isUncertain;
@@ -599,20 +600,29 @@ namespace MonsterPathPredictor.Core
         public bool DirectDamageLethalRisk { get; }
         public bool DirectDamageLethalCertain { get; }
         public double AnyAttackProbability { get; }
-        /// <summary>v1.4.0: Expected number of movement-combat attacks on this tile (exact sum of per-monster attack probabilities by linearity of expectation).</summary>
-        public double ExpectedAttackCount
+        /// <summary>
+        /// Optional per-destination merged expected-attack bounds (A04) used when merging mutually exclusive
+        /// unknown-Born destinations so expected attacks never sum mutually exclusive per-monster maxima.
+        /// </summary>
+        internal double? ExpectedAttackCountMinOverride { get; set; }
+        internal double? ExpectedAttackCountMaxOverride { get; set; }
+
+        private double ComputeEntriesExpectedAttackCount()
         {
-            get
+            double sum = 0.0;
+            for (int i = 0; i < Entries.Count; i++)
             {
-                double sum = 0.0;
-                for (int i = 0; i < Entries.Count; i++)
-                {
-                    double p = Entries[i].AttackProbability;
-                    if (p > 0.0 && !double.IsNaN(p) && !double.IsInfinity(p)) sum += p;
-                }
-                return sum;
+                double p = Entries[i].AttackProbability;
+                if (p > 0.0 && !double.IsNaN(p) && !double.IsInfinity(p)) sum += p;
             }
+            return sum;
         }
+
+        /// <summary>Minimum expected movement-combat attacks across feasible unknown-destination worlds (equals ExpectedAttackCount on fixed/weighted destinations).</summary>
+        public double ExpectedAttackCountMin => ExpectedAttackCountMinOverride ?? ComputeEntriesExpectedAttackCount();
+
+        /// <summary>v1.4.0: Expected number of movement-combat attacks on this tile (exact sum of per-monster attack probabilities by linearity of expectation; bounded by per-destination merge on unknown destinations).</summary>
+        public double ExpectedAttackCount => ExpectedAttackCountMaxOverride ?? ComputeEntriesExpectedAttackCount();
         /// <summary>Minimum combined attack probability across all reachable earlier-combat survivor histories (D3-H7).</summary>
         public double MinAnyAttackProbability { get; }
         public bool MinAnyAttackHasPositiveSupport { get; }
@@ -628,6 +638,11 @@ namespace MonsterPathPredictor.Core
         public string FormattedCardText { get; }
         /// <summary>Cached unlimited-entry card text reused by the overlay renderer without reformatting per frame (Structural Opt #3).</summary>
         public string FullCardText { get; }
+        /// <summary>Lazy zero-alloc expanded risk/safe display text cached on this immutable summary (A17).</summary>
+        internal string CachedRiskCardText;
+        internal bool CachedRiskCardHasTitle;
+        internal bool HasCachedRiskCard;
+        internal string CachedQuietSafeText;
         public LandingCandidateKind CandidateKind { get; }
         public bool IsTeammateActor { get; }
         public string ActorDisplayLabel { get; }

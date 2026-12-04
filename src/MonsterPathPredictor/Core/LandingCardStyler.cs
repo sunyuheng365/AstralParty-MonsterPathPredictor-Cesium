@@ -48,14 +48,29 @@ namespace MonsterPathPredictor.Core
     public static class LandingCardStyler
     {
         /// <summary>
-        /// Expanded risk-card text: title row (【header】 ▲高危 88.00% …) followed by the untouched FullCardText
-        /// body (its leading header line is folded into the title row). Safe summaries return FullCardText as-is.
+        /// Expanded risk-card text: compact severity title row (【header】 ▲高危) followed by the untouched FullCardText
+        /// body (its leading header line is folded into the title row). Probabilities, two-decimal expectation, and lethal
+        /// qualifiers remain solely in the body (A16: zero duplicate percentages). Safe summaries return FullCardText as-is.
         /// </summary>
         public static string BuildRiskCardText(LandingTileThreatSummary s, out bool hasTitleRow)
         {
+            if (s != null && s.HasCachedRiskCard)
+            {
+                hasTitleRow = s.CachedRiskCardHasTitle;
+                return s.CachedRiskCardText;
+            }
             hasTitleRow = false;
             string full = s != null && !string.IsNullOrEmpty(s.FullCardText) ? s.FullCardText : "安全";
-            if (s == null || s.IsSafe) return full;
+            if (s == null || s.IsSafe)
+            {
+                if (s != null)
+                {
+                    s.CachedRiskCardText = full;
+                    s.CachedRiskCardHasTitle = false;
+                    s.HasCachedRiskCard = true;
+                }
+                return full;
+            }
             string header = LandingThreatPredictor.FormatCandidateHeader(s);
             string body = full;
             if (!string.IsNullOrEmpty(header))
@@ -64,25 +79,30 @@ namespace MonsterPathPredictor.Core
                 else if (full.StartsWith(header + "\n", StringComparison.Ordinal)) body = full.Substring(header.Length + 1);
             }
             hasTitleRow = true;
-            return BuildTitleRow(s, header) + (string.IsNullOrEmpty(body) ? string.Empty : ("\n" + body));
+            string result = BuildTitleRow(s, header) + (string.IsNullOrEmpty(body) ? string.Empty : ("\n" + body));
+            s.CachedRiskCardText = result;
+            s.CachedRiskCardHasTitle = true;
+            s.HasCachedRiskCard = true;
+            return result;
         }
 
         public static string BuildTitleRow(LandingTileThreatSummary s, string header)
         {
             var sev = s.Severity;
-            string core = LandingBadgeFormatter.FormatThreatCore(s);
-            var sb = new StringBuilder(48);
+            var sb = new StringBuilder(24);
             if (!string.IsNullOrEmpty(header)) sb.Append(header).Append(' ');
             sb.Append(OverlayTokens.SeverityGlyph(sev)).Append(OverlayTokens.SeverityLabel(sev));
-            if (!string.IsNullOrEmpty(core)) sb.Append(' ').Append(core);
             return sb.ToString();
         }
 
         /// <summary>Quiet pill text: shape glyph + the exact safe text (e.g. "○ 【P2 安全】").</summary>
         public static string BuildQuietSafeText(LandingTileThreatSummary s)
         {
+            if (s != null && s.CachedQuietSafeText != null) return s.CachedQuietSafeText;
             string full = s != null && !string.IsNullOrEmpty(s.FullCardText) ? s.FullCardText : "安全";
-            return OverlayTokens.SeverityGlyph(LandingThreatSeverity.Safe) + " " + full;
+            string result = OverlayTokens.SeverityGlyph(LandingThreatSeverity.Safe) + " " + full;
+            if (s != null) s.CachedQuietSafeText = result;
+            return result;
         }
 
         /// <summary>
@@ -143,7 +163,43 @@ namespace MonsterPathPredictor.Core
             return tag;
         }
 
-        private static void StyleDetailInto(StyledLine l, string line, OverlayRgba sevColor)
+        private static bool IsSinglePercentToken(string t, int start, int length)
+        {
+            if (length < 2 || t[start + length - 1] != '%') return false;
+            int i = start + ((t[start] == '<' || t[start] == '>') ? 1 : 0);
+            int end = start + length - 1;
+            bool hasDigit = false;
+            bool seenDot = false;
+            for (; i < end; i++)
+            {
+                char c = t[i];
+                if (c >= '0' && c <= '9') hasDigit = true;
+                else if (c == '.' && !seenDot) seenDot = true;
+                else return false;
+            }
+            return hasDigit;
+        }
+
+        private static bool IsStandalonePercentToken(string t)
+        {
+            if (string.IsNullOrEmpty(t)) return false;
+            int tilde = t.IndexOf('~');
+            if (tilde > 0)
+            {
+                if (tilde == t.Length - 1)
+                    return IsSinglePercentToken(t, 0, tilde);
+                return IsSinglePercentToken(t, 0, tilde) && IsSinglePercentToken(t, tilde + 1, t.Length - tilde - 1);
+            }
+            return IsSinglePercentToken(t, 0, t.Length);
+        }
+
+        private static void StyleDetailInto(
+            StyledLine l,
+            string line,
+            OverlayRgba sevColor,
+            ref CardTextRole activeRole,
+            ref bool activeLethal,
+            bool forceResetRole = false)
         {
             if (string.IsNullOrEmpty(line)) return;
             int lead = 0;
@@ -152,39 +208,94 @@ namespace MonsterPathPredictor.Core
             string t = line.Substring(lead);
             if (t.Length == 0) return;
 
-            if (t[0] == '!')
+            bool isContinuation = !forceResetRole && lead >= 2;
+            if (!isContinuation)
             {
-                l.Add(t, CardTextRole.Hazard, true, sevColor);
+                activeRole = CardTextRole.Plain;
+                activeLethal = false;
             }
-            else if (t.StartsWith("受击率：", StringComparison.Ordinal))
-            {
-                l.Add(t, CardTextRole.Summary, true, OverlayTokens.TextSummary);
-            }
-            else if (t.StartsWith("直伤合计：", StringComparison.Ordinal))
+
+            if (t.StartsWith("直伤合计：", StringComparison.Ordinal) ||
+                string.Equals(t, "直伤合计", StringComparison.Ordinal) ||
+                string.Equals(t, "直伤合", StringComparison.Ordinal) ||
+                t.StartsWith("计：", StringComparison.Ordinal) ||
+                t.StartsWith("合计：", StringComparison.Ordinal))
             {
                 bool lethal = t.IndexOf("致死", StringComparison.Ordinal) >= 0;
+                activeRole = CardTextRole.Summary;
+                activeLethal = lethal;
                 l.Add(t, CardTextRole.Summary, true, lethal ? sevColor : OverlayTokens.TextSummary);
+            }
+            else if (t[0] == '!' ||
+                     t.IndexOf("致死", StringComparison.Ordinal) >= 0 ||
+                     t.StartsWith("（可能", StringComparison.Ordinal) ||
+                     t.StartsWith("传送 ", StringComparison.Ordinal) ||
+                     t.StartsWith("直伤 ", StringComparison.Ordinal))
+            {
+                activeRole = CardTextRole.Hazard;
+                activeLethal = t.IndexOf("致死", StringComparison.Ordinal) >= 0 || t.StartsWith("（可能", StringComparison.Ordinal);
+                l.Add(t, CardTextRole.Hazard, true, sevColor);
+            }
+            else if (t.StartsWith("受击率：", StringComparison.Ordinal) ||
+                     string.Equals(t, "受击率", StringComparison.Ordinal) ||
+                     string.Equals(t, "受击", StringComparison.Ordinal) ||
+                     t.StartsWith("率：", StringComparison.Ordinal) ||
+                     t.StartsWith("次数期望：", StringComparison.Ordinal) ||
+                     string.Equals(t, "次数期望", StringComparison.Ordinal) ||
+                     string.Equals(t, "次数期", StringComparison.Ordinal) ||
+                     t.StartsWith("望：", StringComparison.Ordinal) ||
+                     t.StartsWith("期望：", StringComparison.Ordinal) ||
+                     string.Equals(t, "：", StringComparison.Ordinal) ||
+                     (t.StartsWith("：", StringComparison.Ordinal) && t.EndsWith("点", StringComparison.Ordinal)))
+            {
+                activeRole = CardTextRole.Summary;
+                activeLethal = false;
+                l.Add(t, CardTextRole.Summary, true, OverlayTokens.TextSummary);
             }
             else if (IsFooterLine(t))
             {
+                activeRole = CardTextRole.Footer;
+                activeLethal = false;
                 l.Add(t, CardTextRole.Footer, false, OverlayTokens.TextMeta, OverlayTokens.MetaSizeDelta);
             }
             else if (t.StartsWith("○ ", StringComparison.Ordinal))
             {
+                activeRole = CardTextRole.SafeGroup;
+                activeLethal = false;
                 l.Add(t, CardTextRole.SafeGroup, true, OverlayTokens.Safe);
             }
             else if (t[0] == '【' && t[t.Length - 1] == '】')
             {
-                l.Add(t, t.IndexOf("安全", StringComparison.Ordinal) >= 0 ? CardTextRole.SafeGroup : CardTextRole.Header, true,
-                    t.IndexOf("安全", StringComparison.Ordinal) >= 0 ? OverlayTokens.Safe : OverlayTokens.TextBright);
+                bool safeHeader = t.IndexOf("安全", StringComparison.Ordinal) >= 0;
+                activeRole = safeHeader ? CardTextRole.SafeGroup : CardTextRole.Header;
+                activeLethal = false;
+                l.Add(t, activeRole, true, safeHeader ? OverlayTokens.Safe : OverlayTokens.TextBright);
+            }
+            else if (isContinuation && activeRole == CardTextRole.Hazard)
+            {
+                l.Add(t, CardTextRole.Hazard, true, sevColor);
+            }
+            else if (isContinuation && activeRole == CardTextRole.Summary)
+            {
+                bool lethal = activeLethal || t.IndexOf("致死", StringComparison.Ordinal) >= 0;
+                activeLethal = lethal;
+                l.Add(t, CardTextRole.Summary, true, lethal ? sevColor : OverlayTokens.TextSummary);
             }
             else
             {
+                activeRole = CardTextRole.Threat;
+                activeLethal = false;
                 int colon = t.LastIndexOf('：');
-                if (colon > 0 && colon + 1 < t.Length && t[t.Length - 1] == '%')
+                if (colon > 0 && colon + 1 < t.Length &&
+                    (t[t.Length - 1] == '%' ||
+                     (t[t.Length - 1] == '~' && IsStandalonePercentToken(t.Substring(colon + 1)))))
                 {
                     l.Add(t.Substring(0, colon + 1), CardTextRole.Threat, false, OverlayTokens.TextBody);
                     l.Add(t.Substring(colon + 1), CardTextRole.Number, true, OverlayTokens.TextBright);
+                }
+                else if (IsStandalonePercentToken(t))
+                {
+                    l.Add(t, CardTextRole.Number, true, OverlayTokens.TextBright);
                 }
                 else
                 {
@@ -199,6 +310,8 @@ namespace MonsterPathPredictor.Core
             var sevColor = OverlayTokens.SeverityColor(severity);
             var lines = (plainText ?? string.Empty).Split('\n');
             var result = new List<StyledLine>(lines.Length);
+            CardTextRole activeRole = CardTextRole.Plain;
+            bool activeLethal = false;
             for (int i = 0; i < lines.Length; i++)
             {
                 var l = new StyledLine();
@@ -215,10 +328,12 @@ namespace MonsterPathPredictor.Core
                     {
                         l.Add(line, CardTextRole.Title, true, sevColor, OverlayTokens.TitleSizeDelta);
                     }
+                    activeRole = CardTextRole.Title;
+                    activeLethal = false;
                 }
                 else
                 {
-                    StyleDetailInto(l, line, sevColor);
+                    StyleDetailInto(l, line, sevColor, ref activeRole, ref activeLethal);
                 }
                 result.Add(l);
             }
@@ -275,6 +390,8 @@ namespace MonsterPathPredictor.Core
             var lines = (plainText ?? string.Empty).Split('\n');
             var result = new List<StyledLine>(lines.Length);
             var current = OverlayTokens.TextBody;
+            CardTextRole activeRole = CardTextRole.Plain;
+            bool activeLethal = false;
             for (int i = 0; i < lines.Length; i++)
             {
                 string line = lines[i];
@@ -288,12 +405,20 @@ namespace MonsterPathPredictor.Core
                     l.Add(tagText, CardTextRole.EntryTag, true, current);
                     string restTrim = rest.TrimStart(' ');
                     bool isKindLabel = restTrim == "候选落点" || IsCandidateKindLabel(restTrim);
-                    if (isKindLabel) l.Add(rest, CardTextRole.Header, true, OverlayTokens.TextBright);
-                    else StyleDetailInto(l, rest, current);
+                    if (isKindLabel)
+                    {
+                        activeRole = CardTextRole.Header;
+                        activeLethal = false;
+                        l.Add(rest, CardTextRole.Header, true, OverlayTokens.TextBright);
+                    }
+                    else
+                    {
+                        StyleDetailInto(l, rest, current, ref activeRole, ref activeLethal, forceResetRole: true);
+                    }
                 }
                 else
                 {
-                    StyleDetailInto(l, line, current);
+                    StyleDetailInto(l, line, current, ref activeRole, ref activeLethal);
                 }
                 result.Add(l);
             }
@@ -323,23 +448,49 @@ namespace MonsterPathPredictor.Core
             return sb.ToString();
         }
 
-        /// <summary>FairyGUI UBB markup ([size]/[b]/[color]); GTextField XML-escapes the raw text before UBB parsing.</summary>
-        public static string ToUbb(IReadOnlyList<StyledLine> lines, int baseFont)
+        /// <summary>
+        /// XML-encodes literal text for FairyGUI's <c>GRichTextField</c> HTML path (<c>UBBEnabled = false</c>).
+        /// Matches <c>FairyGUI.Utils.XMLUtils.EncodeString(str, false)</c>: encodes &amp;, &lt;, &gt; so raw
+        /// brackets (<c>[b]</c>, <c>[color=...]</c>, <c>[img]</c>), unmatched <c>[</c>, and trailing <c>\</c>
+        /// can never inject markup or consume closing tags (A07).
+        /// </summary>
+        public static string EscapeHtml(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return string.Empty;
+            var sb = new StringBuilder(text.Length + 8);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == '&') sb.Append("&amp;");
+                else if (c == '<') sb.Append("&lt;");
+                else if (c == '>') sb.Append("&gt;");
+                else sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        /// <summary>
+        /// Trusted FairyGUI HTML markup (<c>&lt;font&gt;</c>/<c>&lt;b&gt;</c>) with individually XML-encoded literal
+        /// text segments for <c>GRichTextField</c> (<c>UBBEnabled = false</c>), immune to UBB injection and backslash escapes (A07).
+        /// </summary>
+        public static string ToHtml(IReadOnlyList<StyledLine> lines, int baseFont)
         {
             var sb = new StringBuilder(128);
             for (int i = 0; i < lines.Count; i++)
             {
                 if (i > 0) sb.Append('\n');
-                foreach (var s in lines[i].Segments)
+                var segs = lines[i].Segments;
+                for (int si = 0; si < segs.Count; si++)
                 {
+                    var s = segs[si];
                     bool sized = s.SizeDelta != 0;
-                    if (sized) sb.Append("[size=").Append(Math.Max(8, baseFont + s.SizeDelta)).Append(']');
-                    if (s.Bold) sb.Append("[b]");
-                    sb.Append("[color=").Append(s.Color.ToHexRgb()).Append(']');
-                    sb.Append(s.Text);
-                    sb.Append("[/color]");
-                    if (s.Bold) sb.Append("[/b]");
-                    if (sized) sb.Append("[/size]");
+                    sb.Append("<font color=\"").Append(s.Color.ToHexRgb()).Append('"');
+                    if (sized) sb.Append(" size=\"").Append(Math.Max(8, baseFont + s.SizeDelta)).Append('"');
+                    sb.Append('>');
+                    if (s.Bold) sb.Append("<b>");
+                    sb.Append(EscapeHtml(s.Text));
+                    if (s.Bold) sb.Append("</b>");
+                    sb.Append("</font>");
                 }
             }
             return sb.ToString();

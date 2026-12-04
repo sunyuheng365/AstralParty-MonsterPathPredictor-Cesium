@@ -1301,6 +1301,43 @@ namespace MonsterPathPredictor.Core
         {
             if (EstimateVisualUnits(line) <= maxVisualUnits) return line;
 
+            // A08: Keep combined summary ("受击率：30.00%，次数期望：0.33" / "0.70~1.00") split cleanly at the
+            // semantic comma boundary instead of character-wrapping inside a decimal number.
+            int expectIdx = line.IndexOf("，次数期望：", StringComparison.Ordinal);
+            if (expectIdx > 0)
+            {
+                string left = line.Substring(0, expectIdx + 1);
+                string right = "  " + line.Substring(expectIdx + 1);
+                return WrapGeneralLine(left, maxVisualUnits) + "\n" + WrapGeneralLine(right, maxVisualUnits);
+            }
+
+            // A08: Current v1.4 chase format ("NAME 追 DIST 格：PROB%" / "[1] NAME 追 4/6 格：<0.01%"):
+            // wrap at the semantic boundary before "追 " so "追 DIST 格：PROB%" stays together on the continuation line.
+            int v14ChaseIdx = line.IndexOf(" 追 ", StringComparison.Ordinal);
+            if (v14ChaseIdx > 0)
+            {
+                int gridColonIdx = line.IndexOf(" 格：", v14ChaseIdx + 3, StringComparison.Ordinal);
+                if (gridColonIdx > v14ChaseIdx + 3)
+                {
+                    string namePart = line.Substring(0, v14ChaseIdx);
+                    string tailPart = line.Substring(v14ChaseIdx + 1); // "追 4 格：6.67%"
+                    string indentedTail = "  " + tailPart;
+                    string wrappedHead = WrapGeneralLine(namePart, maxVisualUnits);
+                    if (EstimateVisualUnits(indentedTail) <= maxVisualUnits)
+                    {
+                        return wrappedHead + "\n" + indentedTail;
+                    }
+                    int tailColon = tailPart.IndexOf('：');
+                    if (tailColon > 0 && tailColon + 1 < tailPart.Length)
+                    {
+                        string distHead = "  " + tailPart.Substring(0, tailColon + 1);
+                        string pctTail = "  " + tailPart.Substring(tailColon + 1);
+                        return wrappedHead + "\n" + WrapGeneralLine(distHead, maxVisualUnits) + "\n" + WrapGeneralLine(pctTail, maxVisualUnits);
+                    }
+                    return wrappedHead + "\n" + WrapGeneralLine(indentedTail, maxVisualUnits);
+                }
+            }
+
             string[] markers = { ThreatPrefixMarker, "  被 ", "可能被 " };
             for (int mi = 0; mi < markers.Length; mi++)
             {
@@ -1369,6 +1406,88 @@ namespace MonsterPathPredictor.Core
             return sb.ToString();
         }
 
+        private static bool IsAllSpaces(StringBuilder sb)
+        {
+            for (int k = 0; k < sb.Length; k++)
+            {
+                if (sb[k] != ' ') return false;
+            }
+            return true;
+        }
+
+        private static bool IsLeadingEntryTagSpace(string line, int spaceIndex)
+        {
+            // Never split immediately after a leading "[n]" entry tag (e.g. "[1] ABCDEFGHIJK") into a bare "[1]" line (A09).
+            if (spaceIndex < 3 || spaceIndex > 5 || line[0] != '[' || line[spaceIndex - 1] != ']') return false;
+            for (int k = 1; k < spaceIndex - 1; k++)
+            {
+                if (line[k] < '0' || line[k] > '9') return false;
+            }
+            return true;
+        }
+
+        private static void EmitAtomicToken(
+            StringBuilder sb, string line, int start, int tokLen, int tokUnits, int maxVisualUnits, ref int used)
+        {
+            if (used + tokUnits > maxVisualUnits)
+            {
+                int indent = Math.Min(2, maxVisualUnits - tokUnits);
+                if (sb.Length == used && IsAllSpaces(sb))
+                {
+                    sb.Length = indent;
+                    used = indent;
+                }
+                else
+                {
+                    sb.Append('\n');
+                    for (int sp = 0; sp < indent; sp++) sb.Append(' ');
+                    used = indent;
+                }
+            }
+            sb.Append(line, start, tokLen);
+            used += tokUnits;
+        }
+
+        private static bool TryEmitSplitRangeToken(
+            StringBuilder sb, string line, int start, int tokLen, int maxVisualUnits, ref int used)
+        {
+            int tildePos = line.IndexOf('~', start, tokLen);
+            if (tildePos <= start || tildePos + 1 >= start + tokLen) return false;
+            int part1Len = tildePos - start + 1;
+            int part2Start = tildePos + 1;
+            int part2Len = start + tokLen - part2Start;
+            int p1Units = EstimateVisualUnitsSlice(line, start, part1Len);
+            int p2Units = EstimateVisualUnitsSlice(line, part2Start, part2Len);
+            if (p1Units > maxVisualUnits || p2Units > maxVisualUnits) return false;
+            EmitAtomicToken(sb, line, start, part1Len, p1Units, maxVisualUnits, ref used);
+            int indent2 = Math.Min(2, maxVisualUnits - p2Units);
+            sb.Append('\n');
+            for (int sp = 0; sp < indent2; sp++) sb.Append(' ');
+            sb.Append(line, part2Start, part2Len);
+            used = indent2 + p2Units;
+            return true;
+        }
+
+        private static void EmitOversizedIntactToken(
+            StringBuilder sb, string line, int start, int tokLen, int tokUnits, ref int used)
+        {
+            if (used > 0)
+            {
+                if (sb.Length == used && IsAllSpaces(sb))
+                {
+                    sb.Length = 0;
+                    used = 0;
+                }
+                else
+                {
+                    sb.Append('\n');
+                    used = 0;
+                }
+            }
+            sb.Append(line, start, tokLen);
+            used += tokUnits;
+        }
+
         private static string WrapGeneralLine(string line, int maxVisualUnits)
         {
             if (EstimateVisualUnits(line) <= maxVisualUnits || maxVisualUnits < 6) return line;
@@ -1378,26 +1497,63 @@ namespace MonsterPathPredictor.Core
             while (i < line.Length)
             {
                 char ch = line[i];
-                // D4-L1 / D5-L2: Scan each numeric run ONCE in O(N) total time; keep percentage tokens
-                // (e.g. 100.00%, >99.99%, <0.01%, 0.00%) atomic while emitting non-percent runs directly.
+                // A08: Keep parenthesized ASCII percent "(33.33%)" / "(100.00%)" atomic without ever exceeding maxVisualUnits.
+                if (ch == '(' && i + 2 < line.Length &&
+                    (line[i + 1] == '<' || line[i + 1] == '>' || (line[i + 1] >= '0' && line[i + 1] <= '9')))
+                {
+                    int innerLen = ScanAtomicNumericToken(line, i + 1, out bool innerIsAtomic);
+                    int closePos = i + 1 + innerLen;
+                    if (innerIsAtomic && closePos < line.Length && line[closePos] == ')')
+                    {
+                        int tokLen = closePos - i + 1;
+                        int tokUnits = EstimateVisualUnitsSlice(line, i, tokLen);
+                        if (tokUnits <= maxVisualUnits)
+                        {
+                            EmitAtomicToken(sb, line, i, tokLen, tokUnits, maxVisualUnits, ref used);
+                            i = closePos + 1;
+                            continue;
+                        }
+                        if (TryEmitSplitRangeToken(sb, line, i, tokLen, maxVisualUnits, ref used))
+                        {
+                            i = closePos + 1;
+                            continue;
+                        }
+                        if (tokLen <= 24 && line.IndexOf('%', i, tokLen) >= 0)
+                        {
+                            EmitOversizedIntactToken(sb, line, i, tokLen, tokUnits, ref used);
+                            i = closePos + 1;
+                            continue;
+                        }
+                    }
+                }
+                // D4-L1 / D5-L2 / A08: Keep numeric, decimal, range, and percent tokens atomic (e.g. 0.33, 0.70~1.00,
+                // 4~6点, 2伤, 4/6, 100.00%, >99.99%, <0.01%) using reduced indent when needed to fit narrow widths!
                 if (ch == '<' || ch == '>' || (ch >= '0' && ch <= '9'))
                 {
-                    int runLen = ScanNumericOrPercentRun(line, i, out bool isPercent);
-                    if (isPercent)
+                    int runLen = ScanAtomicNumericToken(line, i, out bool isAtomic);
+                    if (isAtomic && runLen <= maxVisualUnits)
                     {
-                        string tok = line.Substring(i, runLen);
-                        int tokUnits = EstimateVisualUnits(tok);
-                        if (used > 0 && used + tokUnits > maxVisualUnits)
+                        int tokUnits = EstimateVisualUnitsSlice(line, i, runLen);
+                        if (tokUnits <= maxVisualUnits)
                         {
-                            sb.Append('\n').Append("  ");
-                            used = 2;
+                            EmitAtomicToken(sb, line, i, runLen, tokUnits, maxVisualUnits, ref used);
+                            i += runLen;
+                            continue;
                         }
-                        sb.Append(tok);
-                        used += tokUnits;
+                    }
+                    if (isAtomic && TryEmitSplitRangeToken(sb, line, i, runLen, maxVisualUnits, ref used))
+                    {
                         i += runLen;
                         continue;
                     }
-                    // Emit scanned non-percent numeric run in one pass without re-scanning interior digits.
+                    if (isAtomic && runLen <= 24 && line.IndexOf('%', i, runLen) >= 0)
+                    {
+                        int tokUnits = EstimateVisualUnitsSlice(line, i, runLen);
+                        EmitOversizedIntactToken(sb, line, i, runLen, tokUnits, ref used);
+                        i += runLen;
+                        continue;
+                    }
+                    // Fallback for oversized non-fittable non-percent numeric run: emit char-by-char in O(N).
                     int end = i + runLen;
                     while (i < end)
                     {
@@ -1414,27 +1570,100 @@ namespace MonsterPathPredictor.Core
                     }
                     continue;
                 }
-                int u = ch > 0x7F ? 2 : 1;
+                // Re-review #4 (#7): Keep "致死!" / "致死?" / "致死" (and closing "）" when it fits) atomic
+                // so wrapped lethal warnings never split "致" and "死" across lines or lose hazard styling!
+                if (ch == '致' && i + 1 < line.Length && line[i + 1] == '死')
+                {
+                    int lethalLen = (i + 2 < line.Length && (line[i + 2] == '!' || line[i + 2] == '?')) ? 3 : 2;
+                    if (i + lethalLen < line.Length && line[i + lethalLen] == '）')
+                    {
+                        int withCloseLen = lethalLen + 1;
+                        int withCloseUnits = EstimateVisualUnitsSlice(line, i, withCloseLen);
+                        if (withCloseUnits <= maxVisualUnits)
+                        {
+                            EmitAtomicToken(sb, line, i, withCloseLen, withCloseUnits, maxVisualUnits, ref used);
+                            i += withCloseLen;
+                            continue;
+                        }
+                    }
+                    int lethalUnits = EstimateVisualUnitsSlice(line, i, lethalLen);
+                    if (lethalUnits <= maxVisualUnits)
+                    {
+                        EmitAtomicToken(sb, line, i, lethalLen, lethalUnits, maxVisualUnits, ref used);
+                        i += lethalLen;
+                        continue;
+                    }
+                }
+                // Prefer breaking at a space before a short next segment so hazard labels ("!名称 传送 2伤") stay intact,
+                // but never split right after a leading "[n]" entry tag (A09).
+                if (ch == ' ' && used > 2 && !IsLeadingEntryTagSpace(line, i))
+                {
+                    int nextStart = i + 1;
+                    int nextEnd = nextStart;
+                    while (nextEnd < line.Length && line[nextEnd] != ' ') nextEnd++;
+                    if (nextEnd > nextStart)
+                    {
+                        int nextWordUnits = EstimateVisualUnitsSlice(line, nextStart, nextEnd - nextStart);
+                        if (used + 1 + nextWordUnits > maxVisualUnits && nextWordUnits <= maxVisualUnits - 2)
+                        {
+                            sb.Append('\n').Append("  ");
+                            used = 2;
+                            i = nextStart;
+                            continue;
+                        }
+                    }
+                }
+                // Never split a UTF-16 surrogate pair (e.g. emoji) across wrapped lines (A08/A09 re-review #8).
+                bool isSurrogatePair = char.IsHighSurrogate(ch) && i + 1 < line.Length && char.IsLowSurrogate(line[i + 1]);
+                int u = (isSurrogatePair || ch > 0x7F) ? 2 : 1;
                 if (used > 0 && used + u > maxVisualUnits)
                 {
                     sb.Append('\n').Append("  ");
                     used = 2;
                 }
                 sb.Append(ch);
+                if (isSurrogatePair)
+                {
+                    sb.Append(line[i + 1]);
+                    i += 2;
+                }
+                else
+                {
+                    i++;
+                }
                 used += u;
-                i++;
             }
             return sb.ToString();
         }
 
-        private static int ScanNumericOrPercentRun(string s, int start, out bool isPercent)
+        private static int EstimateVisualUnitsSlice(string s, int start, int length)
         {
-            isPercent = false;
+            int units = 0;
+            int end = start + length;
+            for (int k = start; k < end; k++)
+            {
+                if (char.IsHighSurrogate(s[k]) && k + 1 < end && char.IsLowSurrogate(s[k + 1]))
+                {
+                    units += 2;
+                    k++;
+                }
+                else
+                {
+                    units += s[k] > 0x7F ? 2 : 1;
+                }
+            }
+            return units;
+        }
+
+        internal static int ScanAtomicNumericToken(string s, int start, out bool isAtomic)
+        {
+            isAtomic = false;
             int p = start;
             if (s[p] == '<' || s[p] == '>') p++;
             int digitStart = p;
             while (p < s.Length && s[p] >= '0' && s[p] <= '9') p++;
             if (p == digitStart) return 1;
+            isAtomic = true;
             if (p < s.Length && s[p] == '.')
             {
                 int dotPos = p;
@@ -1450,8 +1679,42 @@ namespace MonsterPathPredictor.Core
             if (p < s.Length && s[p] == '%')
             {
                 p++;
-                isPercent = true;
+                // Allow percent range continuation like "0.00%~100.00%" or "<0.01%~>99.99%" as one atomic token!
+                if (p + 1 < s.Length && s[p] == '~' &&
+                    (s[p + 1] == '<' || s[p + 1] == '>' || (s[p + 1] >= '0' && s[p + 1] <= '9')))
+                {
+                    int rhsLen = ScanAtomicNumericToken(s, p + 1, out bool rhsAtomic);
+                    if (rhsAtomic) return (p + 1 + rhsLen) - start;
+                }
                 return p - start;
+            }
+            // Optional range continuation (~number or /number, e.g. 0.70~1.00, 4~6, 4/6/8).
+            while (p + 1 < s.Length && (s[p] == '~' || s[p] == '/') &&
+                   ((s[p + 1] >= '0' && s[p + 1] <= '9') || s[p + 1] == '?'))
+            {
+                p++;
+                if (s[p] == '?')
+                {
+                    p++;
+                    break;
+                }
+                while (p < s.Length && s[p] >= '0' && s[p] <= '9') p++;
+                if (p < s.Length && s[p] == '.')
+                {
+                    int dotPos = p;
+                    p++;
+                    int fracStart = p;
+                    while (p < s.Length && s[p] >= '0' && s[p] <= '9') p++;
+                    if (p == fracStart)
+                    {
+                        p = dotPos;
+                        break;
+                    }
+                }
+            }
+            if (p < s.Length && (s[p] == '%' || s[p] == '伤' || s[p] == '点'))
+            {
+                p++;
             }
             return p - start;
         }
@@ -1469,31 +1732,31 @@ namespace MonsterPathPredictor.Core
         public static int EstimateVisualUnits(string text)
         {
             if (string.IsNullOrEmpty(text)) return 0;
-            int units = 0;
-            for (int i = 0; i < text.Length; i++)
-            {
-                units += text[i] > 0x7F ? 2 : 1;
-            }
-            return units;
+            return EstimateVisualUnitsSlice(text, 0, text.Length);
         }
 
         public static string TruncateByVisualUnits(string text, int maxUnits)
         {
             if (string.IsNullOrEmpty(text) || maxUnits <= 0) return string.Empty;
             if (EstimateVisualUnits(text) <= maxUnits) return text;
-            if (maxUnits <= 2) return text.Substring(0, 1);
+            if (maxUnits <= 2)
+            {
+                int firstStep = (text.Length >= 2 && char.IsHighSurrogate(text[0]) && char.IsLowSurrogate(text[1])) ? 2 : 1;
+                return text.Substring(0, firstStep);
+            }
 
             int budget = maxUnits - 2;
             int used = 0;
             int end = 0;
             while (end < text.Length)
             {
-                int charUnits = text[end] > 0x7F ? 2 : 1;
+                bool pair = char.IsHighSurrogate(text[end]) && end + 1 < text.Length && char.IsLowSurrogate(text[end + 1]);
+                int charUnits = (pair || text[end] > 0x7F) ? 2 : 1;
                 if (used + charUnits > budget) break;
                 used += charUnits;
-                end++;
+                end += pair ? 2 : 1;
             }
-            if (end <= 0) end = 1;
+            if (end <= 0) end = (text.Length >= 2 && char.IsHighSurrogate(text[0]) && char.IsLowSurrogate(text[1])) ? 2 : 1;
             return text.Substring(0, end) + "…";
         }
     }

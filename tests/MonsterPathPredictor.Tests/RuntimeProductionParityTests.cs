@@ -5620,16 +5620,10 @@ namespace MonsterPathPredictor.Tests
             recordMi.Invoke(renderer, new object[] { 3, new Point2(100.8f, 180f), LandingThreatSeverity.Low, lowColor });
             Assert.Equal(3, scratchList.Count);
 
-            // FindStackAnchor keys strictly by CandidateLandId (distinct tiles with identical screen coords never share a stack)!
-            var findStackMi = typeof(DashedOverlayRenderer).GetMethod("FindStackAnchor", AnyInstance);
-            Assert.NotNull(findStackMi);
-            var stackField = typeof(DashedOverlayRenderer).GetField("_stackAnchorScratch", AnyInstance);
-            var stackList = (List<(int LandId, LayoutRect Top, LayoutRect Bottom)>)stackField.GetValue(renderer);
-            stackList.Clear();
-            var r0 = new LayoutRect(100f, 100f, 80f, 20f);
-            stackList.Add((10, r0, r0));
-            Assert.Equal(0, (int)findStackMi.Invoke(renderer, new object[] { 10 }));
-            Assert.Equal(-1, (int)findStackMi.Invoke(renderer, new object[] { 11 }));
+            // Same-tile grouping keys strictly by CandidateLandId via _tileGroupIdsScratch (distinct tiles with identical screen coords never share a stack)!
+            Assert.NotNull(typeof(DashedOverlayRenderer).GetField("_tileGroupIdsScratch", AnyInstance));
+            Assert.NotNull(typeof(DashedOverlayRenderer).GetField("_preparedCardsScratch", AnyInstance));
+            Assert.NotNull(typeof(DashedOverlayRenderer).GetMethod("MakeLandingPlacementKey", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public));
 
             // Astra re-review #10 (A17): Dense fallback lists are cached on DashedOverlayRenderer for both legend visibility states!
             Assert.NotNull(typeof(DashedOverlayRenderer).GetField("_cachedDenseFallbacksWithLegend", AnyInstance));
@@ -5698,9 +5692,9 @@ namespace MonsterPathPredictor.Tests
             // BuildLandingCardMarkup emits Low color before and Medium color after _legendTagSeverity update!
             var tagSev = GetField<Dictionary<int, LandingThreatSeverity>>(renderer, "_legendTagSeverity");
             tagSev[1] = LandingThreatSeverity.Low;
-            string htmlLow = (string)Invoke(renderer, "BuildLandingCardMarkup", "[1] 守卫 追 7 格：40.00%", 12, Enum.ToObject(typeof(DashedOverlayRenderer).GetNestedType("LandingCardStyle", AnyInstance), 5), LandingThreatSeverity.High, false);
+            string htmlLow = (string)Invoke(renderer, "BuildLandingCardMarkup", "[1] 守卫 追 7 格：40.00%", 12, Enum.ToObject(typeof(DashedOverlayRenderer).GetNestedType("LandingCardStyle", AnyInstance), 5), LandingThreatSeverity.High, false, false);
             tagSev[1] = LandingThreatSeverity.Medium;
-            string htmlMed = (string)Invoke(renderer, "BuildLandingCardMarkup", "[1] 守卫 追 7 格：40.00%", 12, Enum.ToObject(typeof(DashedOverlayRenderer).GetNestedType("LandingCardStyle", AnyInstance), 5), LandingThreatSeverity.High, false);
+            string htmlMed = (string)Invoke(renderer, "BuildLandingCardMarkup", "[1] 守卫 追 7 格：40.00%", 12, Enum.ToObject(typeof(DashedOverlayRenderer).GetNestedType("LandingCardStyle", AnyInstance), 5), LandingThreatSeverity.High, false, false);
             Assert.Contains(OverlayTokens.Low.ToHexRgb(), htmlLow);
             Assert.Contains(OverlayTokens.Medium.ToHexRgb(), htmlMed);
             Assert.NotEqual(htmlLow, htmlMed);

@@ -297,15 +297,16 @@ namespace MonsterPathPredictor.Runtime
                             trigSkin.LabelInsetRight = arrowW + 4f;
                             trigSkin.ApplyLabelLayout();
                             bool combinedCompact = item.StartIndex > 0;
+                            string shortLabel = FormatShortCardStyleLabel(curStyle);
                             string[] trigCands = combinedCompact
                                 ? new[]
                                 {
                                     "【实验】样式框: " + curLabel,
                                     "样式框: " + curLabel,
                                     curLabel,
-                                    curLabel.Substring(0, Math.Min(2, curLabel.Length))
+                                    shortLabel
                                 }
-                                : new[] { curLabel, curLabel.Substring(0, Math.Min(2, curLabel.Length)) };
+                                : new[] { curLabel, shortLabel };
                             FitBestCandidate(trigSkin.Label, trigCands, Math.Max(4f, contentW - leftPad - arrowW - 4f));
 
                             var arrowTf = new GTextField
@@ -1127,6 +1128,18 @@ namespace MonsterPathPredictor.Runtime
             row.AddChild(plus);
 
             return row;
+        }
+
+        internal static string FormatShortCardStyleLabel(LandingCardVisualStyle style)
+        {
+            switch (PredictorSettings.NormalizeLandingCardStyle(style))
+            {
+                case LandingCardVisualStyle.FrostedGlass: return "磨砂";
+                case LandingCardVisualStyle.GaussianBlur: return "高斯";
+                case LandingCardVisualStyle.LiquidGlass: return "液态";
+                case LandingCardVisualStyle.LiquidGlassEnhanced: return "增强";
+                default: return "默认";
+            }
         }
     }
 }

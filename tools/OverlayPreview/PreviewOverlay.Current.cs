@@ -128,7 +128,8 @@ namespace MonsterPathPredictor.OverlayPreview
             }
 
             int lineMark = _lineOps.Count, pillMark = _pillOps.Count, placedMark = _placed.Count;
-            var stacks = new List<(int LandId, LayoutRect Top, LayoutRect Bottom)>();
+            var prepared = new List<(CardBox Card, int LandId, PointF Pt, Color Accent, bool Quiet, LandingThreatSeverity Sev, float PrefY)>();
+            var groupLandIds = new List<int>();
             bool fallback = false;
             float maxTether = OverlayPlacement.MaxLandingCardTetherPx(_viewW, _viewH);
             foreach (var item in visible)
@@ -139,40 +140,45 @@ namespace MonsterPathPredictor.OverlayPreview
                 var card = StyledCard(text, quiet ? Math.Max(10, cardFont - 1) : cardFont, item.Accent, quiet, maxCardW, maxCardH,
                     quiet ? Style.QuietSafe : Style.RiskCard, item.S.Severity, hasTitle);
                 if (!card.Ok) continue;
-                int stackIdx = stacks.FindIndex(a => a.LandId == item.S.CandidateLandId);
-                var tilePt = new Point2(item.Pt.X, item.Pt.Y);
-                int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(item.Pt.X, card.W, 20f, _viewW, 0, preferLeftDefault: false);
-                Point2 chosen;
-                bool overlapped;
-                bool attached = false;
-                if (stackIdx >= 0)
+                if (card.Clipped) { fallback = true; break; }
+                float prefY = quiet ? item.Pt.Y - 6f : OverlayTokens.CardCenterYForTitleRow(item.Pt.Y, card.H, OverlayTokens.CardPadY, cardFont);
+                prepared.Add((card, item.S.CandidateLandId, item.Pt, item.Accent, quiet, item.S.Severity, prefY));
+                if (!groupLandIds.Contains(item.S.CandidateLandId)) groupLandIds.Add(item.S.CandidateLandId);
+            }
+            if (!fallback)
+            {
+                var centers = new List<Point2>();
+                foreach (int lid in groupLandIds)
                 {
-                    var st = stacks[stackIdx];
-                    chosen = OverlayPlacement.PlaceSameTileStackedLocal(tilePt, prefSide, st.Top, st.Bottom, card.W, card.H, OverlayTokens.StackGap, 20f, maxTether, _viewW, _viewH, _placed, null, out _, out attached, out overlapped);
-                }
-                else
-                {
-                    float prefY = quiet ? item.Pt.Y - 6f : OverlayTokens.CardCenterYForTitleRow(item.Pt.Y, card.H, OverlayTokens.CardPadY, cardFont);
-                    chosen = OverlayPlacement.FindLocalLandingCenter(tilePt, prefSide, card.W, card.H, OverlayTokens.CardGap, 20f, prefY, maxTether, _viewW, _viewH, _placed, null, out _, out overlapped);
-                }
-                if (overlapped || card.Clipped) { fallback = true; break; }
-                PlaceBox(card, chosen);
-                var rect = new LayoutRect((float)Math.Round(chosen.X - card.W * 0.5f), (float)Math.Round(chosen.Y - card.H * 0.5f), card.W, card.H);
-                if (stackIdx >= 0)
-                {
-                    if (attached)
+                    var idxs = new List<int>();
+                    var sizes = new List<Point2>();
+                    float maxW = 0f;
+                    PointF pt = default;
+                    float prefY0 = 0f;
+                    Color leaderAccent = Color.White;
+                    bool leaderQuiet = true;
+                    int worstRank = -1;
+                    for (int i = 0; i < prepared.Count; i++)
                     {
-                        var prev = stacks[stackIdx];
-                        stacks[stackIdx] = (prev.LandId, rect.YMin < prev.Top.YMin ? rect : prev.Top, rect.YMax > prev.Bottom.YMax ? rect : prev.Bottom);
+                        var p = prepared[i];
+                        if (p.LandId != lid) continue;
+                        if (idxs.Count == 0) { pt = p.Pt; prefY0 = p.PrefY; }
+                        idxs.Add(i);
+                        sizes.Add(new Point2(p.Card.W, p.Card.H));
+                        if (p.Card.W > maxW) maxW = p.Card.W;
+                        int rank = LandingTileThreatSummary.SeverityRank(p.Sev);
+                        if (rank > worstRank) { worstRank = rank; leaderAccent = p.Accent; leaderQuiet = p.Quiet; }
                     }
+                    int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(pt.X, maxW, 20f, _viewW, 0, preferLeftDefault: false);
+                    bool ok = OverlayPlacement.PlaceSameTileStackGroup(
+                        new Point2(pt.X, pt.Y), prefSide, sizes, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, prefY0,
+                        maxTether, _viewW, _viewH, _placed, null, centers, out LayoutRect bounds, out _);
+                    if (!ok) { fallback = true; break; }
+                    for (int i = 0; i < idxs.Count; i++) PlaceBox(prepared[idxs[i]].Card, centers[i]);
+                    var gc = new Point2(bounds.CenterX, bounds.CenterY);
+                    if (leaderQuiet) Leader(pt, gc, bounds.Width, bounds.Height, leaderAccent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
+                    else Leader(pt, gc, bounds.Width, bounds.Height, leaderAccent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
                 }
-                else
-                {
-                    stacks.Add((item.S.CandidateLandId, rect, rect));
-                }
-                if (attached) continue;
-                if (quiet) Leader(item.Pt, chosen, card.W, card.H, item.Accent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
-                else Leader(item.Pt, chosen, card.W, card.H, item.Accent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
             }
             Log.Add("current: " + (fallback ? "dense fallback (overlap/clip)" : "expanded cards"));
             if (!fallback) return;

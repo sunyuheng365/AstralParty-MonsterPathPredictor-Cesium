@@ -222,8 +222,10 @@ namespace MonsterPathPredictor.Core
             float invVpW = 1f / vpW;
             float invVpH = 1f / vpH;
 
-            float ToSampleX(float localX) => Clamp01((cardLeft + localX - vpX) * invVpW);
-            float ToSampleY(float localY) => Clamp01((cardTop + localY - vpY) * invVpH);
+            // Keep sample coordinates UNCLAMPED at vertices so triangle interpolation across cards that
+            // straddle a camera viewport edge stays strictly affine (GPU TextureWrapMode.Clamp handles [0,1] per fragment).
+            float ToSampleX(float localX) => (cardLeft + localX - vpX) * invVpW;
+            float ToSampleY(float localY) => (cardTop + localY - vpY) * invVpH;
 
             // Every inset ring uses the exact concentric rounded-box contour (iw = halfW - inset,
             // ih = halfH - inset, ir = max(0, r - inset)) so corners collapse cleanly to a sharp 90° point

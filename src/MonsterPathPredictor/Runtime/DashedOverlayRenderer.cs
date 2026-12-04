@@ -219,14 +219,47 @@ namespace MonsterPathPredictor.Runtime
         private int _cachedLayoutViewH;
         private readonly List<(int AnchorX, int AnchorY, LandingTileThreatSummary Summary)> _cachedLayoutAnchors =
             new List<(int, int, LandingTileThreatSummary)>(16);
-        // Zoom-stability placement continuity: per-tile horizontal side hysteresis and dense-mode transition
-        // hysteresis prevent left/right flip-flopping and full<->dense thrashing while smoothly zooming the map.
+        // Zoom-stability placement continuity: per-tile card side hysteresis, per-actor/tile badge side hysteresis,
+        // and monotonic dense-mode exit hysteresis prevent left/right flip-flopping and full<->dense thrashing while zooming.
         private readonly Dictionary<int, int> _landingCardLastSide = new Dictionary<int, int>(16);
-        private readonly Dictionary<int, int> _landingBadgeLastSide = new Dictionary<int, int>(16);
+        private readonly Dictionary<long, int> _landingBadgeLastSide = new Dictionary<long, int>(16);
         private readonly List<(int LandId, int Side)> _pendingCardSidesScratch = new List<(int, int)>(16);
-        private readonly HashSet<int> _lastVisibleLandingIds = new HashSet<int>();
+        private readonly HashSet<long> _lastVisiblePlacementKeys = new HashSet<long>();
+        private readonly HashSet<long> _curVisiblePlacementKeys = new HashSet<long>();
         private readonly HashSet<int> _curVisibleLandingIds = new HashSet<int>();
+        private readonly List<int> _pruneCardKeysScratch = new List<int>(16);
+        private readonly List<long> _pruneBadgeKeysScratch = new List<long>(16);
+        private readonly List<long> _visiblePlacementKeysScratch = new List<long>(16);
+        private readonly List<(PooledPill Pill, int LandId, Point2 TilePt, Color Accent, bool Quiet, LandingThreatSeverity Severity, float PrefY)> _preparedCardsScratch =
+            new List<(PooledPill, int, Point2, Color, bool, LandingThreatSeverity, float)>(16);
+        private readonly List<int> _tileGroupIdsScratch = new List<int>(16);
+        private readonly List<int> _groupCardIndicesScratch = new List<int>(4);
+        private readonly List<Point2> _groupCardSizesScratch = new List<Point2>(4);
+        private readonly List<Point2> _groupCardCentersScratch = new List<Point2>(4);
+        private readonly List<LayoutRect> _placedGroupRectsScratch = new List<LayoutRect>(16);
+        private readonly List<Point2> _placedGroupAnchorsScratch = new List<Point2>(16);
+        private readonly List<LayoutRect> _preExistingPlacedScratch = new List<LayoutRect>(16);
         private bool _denseModeHysteresisActive;
+
+        internal static long MakeLandingPlacementKey(LandingTileThreatSummary summary, int duplicateOrdinal)
+        {
+            int landId = summary != null ? summary.CandidateLandId : 0;
+            int kindBits = summary != null ? ((int)summary.CandidateKind & 0xF) : 0;
+            int teamBit = (summary != null && summary.IsTeammateActor) ? 1 : 0;
+            int ordBits = duplicateOrdinal & 0xF;
+            uint hash = 2166136261u;
+            string actor = summary != null ? summary.ActorDisplayLabel : null;
+            if (!string.IsNullOrEmpty(actor))
+            {
+                for (int i = 0; i < actor.Length; i++)
+                {
+                    hash ^= actor[i];
+                    hash *= 16777619u;
+                }
+            }
+            uint low = (uint)(kindBits | (teamBit << 4) | (ordBits << 5)) | ((hash & 0x7FFFFFu) << 9);
+            return ((long)(uint)landId << 32) | low;
+        }
 
         private void EnsurePlanLabelCache(PathPlan plan, bool hasVirtualGhosts, PredictorSettings settings)
         {
@@ -601,9 +634,32 @@ namespace MonsterPathPredictor.Runtime
             _landingCardLastSide.Clear();
             _landingBadgeLastSide.Clear();
             _pendingCardSidesScratch.Clear();
-            _lastVisibleLandingIds.Clear();
+            _lastVisiblePlacementKeys.Clear();
+            _curVisiblePlacementKeys.Clear();
             _curVisibleLandingIds.Clear();
+            _visiblePlacementKeysScratch.Clear();
             _denseModeHysteresisActive = false;
+        }
+
+        private void PruneStaleZoomSideHistory()
+        {
+            _pruneCardKeysScratch.Clear();
+            foreach (var kv in _landingCardLastSide)
+            {
+                if (!_curVisibleLandingIds.Contains(kv.Key))
+                    _pruneCardKeysScratch.Add(kv.Key);
+            }
+            for (int i = 0; i < _pruneCardKeysScratch.Count; i++)
+                _landingCardLastSide.Remove(_pruneCardKeysScratch[i]);
+
+            _pruneBadgeKeysScratch.Clear();
+            foreach (var kv in _landingBadgeLastSide)
+            {
+                if (!_curVisiblePlacementKeys.Contains(kv.Key))
+                    _pruneBadgeKeysScratch.Add(kv.Key);
+            }
+            for (int i = 0; i < _pruneBadgeKeysScratch.Count; i++)
+                _landingBadgeLastSide.Remove(_pruneBadgeKeysScratch[i]);
         }
 
         private static void HidePooledPill(PooledPill p)
@@ -985,6 +1041,34 @@ namespace MonsterPathPredictor.Runtime
                 DrawDot(cPt, 7.5f, badgeColor);
                 DrawPillLabel(new Point2(cPt.X, cPt.Y + 20f), _cachedCombatLabels[i], OverlayTokens.PathEncounterFont(settings.FontSize), badgeColor, layer.width, layer.height);
             }
+
+            // 5a. Path endpoint dots are drawn BEFORE landing severity markers so high-priority landing
+            //     markers (safe/uncertain rings, low/medium/high glyphs) always render cleanly on top!
+            if (settings.ShowStepNumbers && plan.TileSteps.Count > 0)
+            {
+                for (int i = 0; i < plan.TileSteps.Count; i++)
+                {
+                    var ts = plan.TileSteps[i];
+                    if (!ts.IsEndpoint || !TryProjectTile(ts.LandId, out var tilePt)) continue;
+                    Color stepColor = ts.StepIndex == 0
+                        ? RingColor
+                        : PickEdgeColor(palette, ts.Probability, ts.IsAfterCombat, ts.HasNonCertainDominantSplit);
+                    DrawDot(tilePt, 6.5f, stepColor);
+                }
+            }
+            else
+            {
+                _combatLandSet.Clear();
+                for (int i = 0; i < plan.Combats.Count; i++) _combatLandSet.Add(plan.Combats[i].LandId);
+                for (int i = 0; i < plan.Endpoints.Count; i++)
+                {
+                    var ep = plan.Endpoints[i];
+                    if (ep.StoppedAtCombat && _combatLandSet.Contains(ep.LandId)) continue;
+                    if (!TryProjectTile(ep.LandId, out var epPt)) continue;
+                    Color epColor = PickEdgeColor(palette, ep.Probability, ep.IsAfterCombat, ep.HasNonCertainDominantSplit);
+                    DrawDot(epPt, 6.5f, epColor);
+                }
+            }
             }
 
             // 6. Virtual player ghost markers & real -> virtual tethers (visible even when no monster is selected)
@@ -1005,6 +1089,12 @@ namespace MonsterPathPredictor.Runtime
             if (allowLandingRender && hasLandingThreats)
             {
                 RenderLandingThreatHints(layer, camera, camPos, camForward, board, landingThreats, settings, hOffset, nearClipDist, farClipDist);
+                // Reserve landing severity marker footprints before Step 8 so endpoint/step labels never cover markers!
+                for (int mi = 0; mi < _tileMarkerScratch.Count; mi++)
+                {
+                    var m = _tileMarkerScratch[mi];
+                    _placedPillRects.Add(new Rect(m.TilePt.X - 10f, m.TilePt.Y - 10f, 20f, 20f));
+                }
                 // Determine live backdrop usage strictly from retained visible pills AFTER layout/probes/rollback;
                 // if no displayed card actually uses the live texture, suspend capture with a cooldown.
                 if (_activeLandingCardVisualStyle != LandingCardVisualStyle.Default &&
@@ -1022,8 +1112,8 @@ namespace MonsterPathPredictor.Runtime
                 ClearLandingZoomPlacementState();
             }
 
-            // 8. Forward step count badges along the predicted path (0 at monster -> 1, 2, ... -> X格 at endpoint).
-            //    Placed after landing threat cards so low-priority compact step badges yield to threat cards under zoom!
+            // 8. Forward step count & endpoint labels along the predicted path (placed after landing threat cards
+            //    and severity markers, yielding when saturated so they never paint over threat text or markers!).
             if (hasMonsterPlan)
             {
                 if (settings.ShowStepNumbers && plan.TileSteps.Count > 0)
@@ -1043,21 +1133,17 @@ namespace MonsterPathPredictor.Runtime
                         string stepBadge = _cachedTileStepLabels[i];
                         if (ts.IsEndpoint)
                         {
-                            DrawDot(tilePt, 6.5f, stepColor);
-                            DrawPillLabel(tilePt, stepBadge, endFont, stepColor, layer.width, layer.height, compact: false);
+                            DrawPillLabel(tilePt, stepBadge, endFont, stepColor, layer.width, layer.height, compact: false, skipIfOverlapping: hasLandingThreats);
                         }
                         else
                         {
-                            DrawPillLabel(tilePt, stepBadge, stepFont, stepColor, layer.width, layer.height, compact: true);
+                            DrawPillLabel(tilePt, stepBadge, stepFont, stepColor, layer.width, layer.height, compact: true, skipIfOverlapping: true);
                         }
                     }
                 }
                 else
                 {
-                    // Fallback endpoint-only markers when per-tile step numbers are disabled
-                    _combatLandSet.Clear();
-                    for (int i = 0; i < plan.Combats.Count; i++) _combatLandSet.Add(plan.Combats[i].LandId);
-
+                    // Fallback endpoint-only labels when per-tile step numbers are disabled
                     for (int i = 0; i < plan.Endpoints.Count; i++)
                     {
                         var ep = plan.Endpoints[i];
@@ -1065,10 +1151,8 @@ namespace MonsterPathPredictor.Runtime
                         if (!TryProjectTile(ep.LandId, out var epPt)) continue;
 
                         Color epColor = PickEdgeColor(palette, ep.Probability, ep.IsAfterCombat, ep.HasNonCertainDominantSplit);
-                        DrawDot(epPt, 6.5f, epColor);
-
                         float yOff = _combatLandSet.Contains(ep.LandId) ? -22f : 16f;
-                        DrawPillLabel(new Point2(epPt.X, epPt.Y + yOff), _cachedEndpointLabels[i], OverlayTokens.PathReasonFont(settings.FontSize), epColor, layer.width, layer.height);
+                        DrawPillLabel(new Point2(epPt.X, epPt.Y + yOff), _cachedEndpointLabels[i], OverlayTokens.PathReasonFont(settings.FontSize), epColor, layer.width, layer.height, compact: false, skipIfOverlapping: hasLandingThreats);
                     }
                 }
             }
@@ -1308,15 +1392,37 @@ namespace MonsterPathPredictor.Runtime
                 return;
             }
 
-            // Reset dense-mode hysteresis when the candidate tile set itself changes (e.g. new dice roll or turn).
+            // Build per-actor/tile placement keys so two actors sharing the same tile never overwrite each other's
+            // side memory, and scope both card & badge side history strictly to the active choice/turn!
             _curVisibleLandingIds.Clear();
+            _curVisiblePlacementKeys.Clear();
+            _visiblePlacementKeysScratch.Clear();
             for (int vi = 0; vi < visible.Count; vi++)
-                _curVisibleLandingIds.Add(visible[vi].Summary.CandidateLandId);
-            if (!_curVisibleLandingIds.SetEquals(_lastVisibleLandingIds))
             {
-                _lastVisibleLandingIds.Clear();
-                foreach (int lid in _curVisibleLandingIds) _lastVisibleLandingIds.Add(lid);
+                var curS = visible[vi].Summary;
+                _curVisibleLandingIds.Add(curS.CandidateLandId);
+                int dupOrd = 0;
+                for (int pj = 0; pj < vi; pj++)
+                {
+                    var prevS = visible[pj].Summary;
+                    if (prevS.CandidateLandId == curS.CandidateLandId &&
+                        prevS.CandidateKind == curS.CandidateKind &&
+                        prevS.IsTeammateActor == curS.IsTeammateActor &&
+                        string.Equals(prevS.ActorDisplayLabel, curS.ActorDisplayLabel, StringComparison.Ordinal))
+                    {
+                        dupOrd++;
+                    }
+                }
+                long pkey = MakeLandingPlacementKey(curS, dupOrd);
+                _visiblePlacementKeysScratch.Add(pkey);
+                _curVisiblePlacementKeys.Add(pkey);
+            }
+            if (!_curVisiblePlacementKeys.SetEquals(_lastVisiblePlacementKeys))
+            {
+                _lastVisiblePlacementKeys.Clear();
+                foreach (long pk in _curVisiblePlacementKeys) _lastVisiblePlacementKeys.Add(pk);
                 _denseModeHysteresisActive = false;
+                PruneStaleZoomSideHistory();
             }
 
             UpdateLiveBackdropForLandingCards(camera, viewW, viewH);
@@ -1352,20 +1458,20 @@ namespace MonsterPathPredictor.Runtime
             }
 
             bool needCompactLegendFallback = false;
-            _stackAnchorScratch.Clear();
             _pendingCardSidesScratch.Clear();
+            _preparedCardsScratch.Clear();
+            _tileGroupIdsScratch.Clear();
+            _placedGroupRectsScratch.Clear();
+            _placedGroupAnchorsScratch.Clear();
             float baseCardTether = OverlayPlacement.MaxLandingCardTetherPx(viewW, viewH);
-            float effectiveCardGap = _denseModeHysteresisActive
-                ? (OverlayTokens.CardGap + OverlayPlacement.DenseExitHysteresisGapPx)
-                : OverlayTokens.CardGap;
-            float effectiveCardTether = _denseModeHysteresisActive ? (baseCardTether * 0.85f) : baseCardTether;
 
+            // Step A: Prepare card sizes first so all siblings sharing a tile are placed as ONE rigid vertical stack unit
+            // (eliminates sibling side-swapping, 300px bottom-clip jumps, and unbounded stack tether growth).
             for (int i = 0; i < visible.Count; i++)
             {
                 var item = visible[i];
                 bool quiet = item.Summary.IsSafe && !item.Summary.IsConditionalOnCurrentStatus;
                 bool hasTitleRow = false;
-                // Reuse cached unlimited-entry card text (Structural Opt #3); styling never alters its characters (D1-M8/M9).
                 string cardText = quiet
                     ? LandingCardStyler.BuildQuietSafeText(item.Summary)
                     : LandingCardStyler.BuildRiskCardText(item.Summary, out hasTitleRow, _activeHideDirectDamageHints);
@@ -1386,73 +1492,127 @@ namespace MonsterPathPredictor.Runtime
                     HidePooledPill(card);
                     continue;
                 }
-
-                // Same-tile cards stack cleanly below/above their sibling within local tether; distinct tiles stay
-                // strictly locally tethered with per-tile horizontal side hysteresis so zooming NEVER flings cards!
-                int stackIdx = FindStackAnchor(item.Summary.CandidateLandId);
-                int prevSide = _landingCardLastSide.TryGetValue(item.Summary.CandidateLandId, out int storedSide) ? storedSide : 0;
-                int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(
-                    item.TilePt.X, card.Width, sideGapPx: 20f, viewW, prevSide, preferLeftDefault: false);
-                Point2 chosen;
-                bool overlapped;
-                bool attachedToStack = false;
-                int chosenSide = prefSide;
-                if (stackIdx >= 0)
-                {
-                    var st = _stackAnchorScratch[stackIdx];
-                    chosen = FindStackedLocalPillCenter(
-                        item.TilePt, prefSide, st.Top, st.Bottom, card.Width, card.Height,
-                        OverlayTokens.StackGap, sideGapPx: 20f, effectiveCardTether, viewW, viewH,
-                        out chosenSide, out attachedToStack, out overlapped);
-                }
-                else
-                {
-                    float prefY = quiet
-                        ? item.TilePt.Y - 6f
-                        : OverlayTokens.CardCenterYForTitleRow(item.TilePt.Y, card.Height, OverlayTokens.CardPadY, cardFont);
-                    chosen = FindLocalLandingPillCenter(
-                        item.TilePt,
-                        prefSide,
-                        card.Width,
-                        card.Height,
-                        effectiveCardGap,
-                        sideGapPx: 20f,
-                        prefY,
-                        effectiveCardTether,
-                        viewW,
-                        viewH,
-                        out chosenSide,
-                        out overlapped);
-                }
-
-                if (overlapped || cardClipped)
+                if (cardClipped)
                 {
                     needCompactLegendFallback = true;
                     break;
                 }
+                float prefY = quiet
+                    ? item.TilePt.Y - 6f
+                    : OverlayTokens.CardCenterYForTitleRow(item.TilePt.Y, card.Height, OverlayTokens.CardPadY, cardFont);
+                _preparedCardsScratch.Add((card, item.Summary.CandidateLandId, item.TilePt, item.Accent, quiet, item.Summary.Severity, prefY));
+                bool seenTile = false;
+                for (int gi = 0; gi < _tileGroupIdsScratch.Count; gi++)
+                {
+                    if (_tileGroupIdsScratch[gi] == item.Summary.CandidateLandId) { seenTile = true; break; }
+                }
+                if (!seenTile) _tileGroupIdsScratch.Add(item.Summary.CandidateLandId);
+            }
 
-                _pendingCardSidesScratch.Add((item.Summary.CandidateLandId, chosenSide));
-                PlacePill(card, chosen);
-                var placedRect = new LayoutRect(
-                    (float)Math.Round(chosen.X - card.Width * 0.5f), (float)Math.Round(chosen.Y - card.Height * 0.5f), card.Width, card.Height);
-                if (stackIdx >= 0)
+            // Step B: Place each tile group using the EXACT SAME candidate positions in both expanded and dense-exit modes!
+            if (!needCompactLegendFallback)
+            {
+                for (int gi = 0; gi < _tileGroupIdsScratch.Count; gi++)
                 {
-                    if (attachedToStack)
+                    int landId = _tileGroupIdsScratch[gi];
+                    _groupCardIndicesScratch.Clear();
+                    _groupCardSizesScratch.Clear();
+                    float maxGroupW = 0f;
+                    Point2 tilePt = default;
+                    float card0PrefY = 0f;
+                    Color leaderAccent = LandingSafeColor;
+                    bool leaderQuiet = true;
+                    int worstSevRank = -1;
+
+                    for (int ci = 0; ci < _preparedCardsScratch.Count; ci++)
                     {
-                        var prev = _stackAnchorScratch[stackIdx];
-                        var nextTop = placedRect.YMin < prev.Top.YMin ? placedRect : prev.Top;
-                        var nextBottom = placedRect.YMax > prev.Bottom.YMax ? placedRect : prev.Bottom;
-                        _stackAnchorScratch[stackIdx] = (prev.LandId, nextTop, nextBottom);
+                        var pc = _preparedCardsScratch[ci];
+                        if (pc.LandId != landId) continue;
+                        if (_groupCardIndicesScratch.Count == 0)
+                        {
+                            tilePt = pc.TilePt;
+                            card0PrefY = pc.PrefY;
+                        }
+                        _groupCardIndicesScratch.Add(ci);
+                        _groupCardSizesScratch.Add(new Point2(pc.Pill.Width, pc.Pill.Height));
+                        if (pc.Pill.Width > maxGroupW) maxGroupW = pc.Pill.Width;
+                        int sevRank = LandingTileThreatSummary.SeverityRank(pc.Severity);
+                        if (sevRank > worstSevRank)
+                        {
+                            worstSevRank = sevRank;
+                            leaderAccent = pc.Accent;
+                            leaderQuiet = pc.Quiet;
+                        }
                     }
+
+                    int prevSide = _landingCardLastSide.TryGetValue(landId, out int storedSide) ? storedSide : 0;
+                    int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(
+                        tilePt.X, maxGroupW, sideGapPx: 20f, viewW, prevSide, preferLeftDefault: false);
+
+                    FillLayoutScratches();
+                    bool groupPlaced = OverlayPlacement.PlaceSameTileStackGroup(
+                        tilePt,
+                        prefSide,
+                        _groupCardSizesScratch,
+                        OverlayTokens.StackGap,
+                        OverlayTokens.CardGap,
+                        sideGapPx: 20f,
+                        card0PrefY,
+                        baseCardTether,
+                        viewW,
+                        viewH,
+                        _placedLayoutScratch,
+                        _reservedLayoutScratch,
+                        _groupCardCentersScratch,
+                        out LayoutRect groupBounds,
+                        out int chosenSide);
+
+                    if (!groupPlaced)
+                    {
+                        needCompactLegendFallback = true;
+                        break;
+                    }
+
+                    _pendingCardSidesScratch.Add((landId, chosenSide));
+                    _placedGroupRectsScratch.Add(groupBounds);
+                    _placedGroupAnchorsScratch.Add(tilePt);
+                    for (int si = 0; si < _groupCardIndicesScratch.Count; si++)
+                    {
+                        var pc = _preparedCardsScratch[_groupCardIndicesScratch[si]];
+                        PlacePill(pc.Pill, _groupCardCentersScratch[si]);
+                    }
+                    var groupCenter = new Point2(groupBounds.CenterX, groupBounds.CenterY);
+                    if (leaderQuiet) DrawCardLeader(tilePt, groupCenter, groupBounds.Width, groupBounds.Height, leaderAccent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
+                    else DrawCardLeader(tilePt, groupCenter, groupBounds.Width, groupBounds.Height, leaderAccent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
                 }
-                else
+            }
+
+            // Step C: Monotonic dense-exit hysteresis — evaluate extra clearance strictly on the ALREADY-ACCEPTED
+            // placements so exiting dense mode retains these exact placements and can NEVER oscillate on 1px motion!
+            if (!needCompactLegendFallback && _denseModeHysteresisActive)
+            {
+                _preExistingPlacedScratch.Clear();
+                for (int pi = 0; pi < startPlacedRects; pi++)
                 {
-                    _stackAnchorScratch.Add((item.Summary.CandidateLandId, placedRect, placedRect));
+                    var r = _placedPillRects[pi];
+                    _preExistingPlacedScratch.Add(new LayoutRect(r.x, r.y, r.width, r.height));
                 }
-                if (!attachedToStack)
+                _reservedLayoutScratch.Clear();
+                for (int ri = 0; ri < _reservedUiRects.Count; ri++)
                 {
-                    if (quiet) DrawCardLeader(item.TilePt, chosen, card.Width, card.Height, item.Accent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
-                    else DrawCardLeader(item.TilePt, chosen, card.Width, card.Height, item.Accent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
+                    var r = _reservedUiRects[ri];
+                    _reservedLayoutScratch.Add(new LayoutRect(r.x, r.y, r.width, r.height));
+                }
+                if (!OverlayPlacement.SatisfiesDenseExitMargin(
+                    _placedGroupRectsScratch,
+                    _placedGroupAnchorsScratch,
+                    _preExistingPlacedScratch,
+                    _reservedLayoutScratch,
+                    OverlayTokens.CardGap,
+                    OverlayPlacement.DenseExitHysteresisGapPx,
+                    baseCardTether * 0.85f))
+                {
+                    needCompactLegendFallback = true;
                 }
             }
 
@@ -1505,9 +1665,6 @@ namespace MonsterPathPredictor.Runtime
             DrawLeaderSegment(tilePt, new Point2(nearX, nearY), width, new Color(accent.r, accent.g, accent.b, alpha));
         }
 
-        // Per-frame same-tile stacking anchors keyed strictly by CandidateLandId (A13: distinct tiles never share a leader).
-        private readonly List<(int LandId, LayoutRect Top, LayoutRect Bottom)> _stackAnchorScratch =
-            new List<(int, LayoutRect, LayoutRect)>(8);
         // Per-frame deduplicated tile markers keyed strictly by CandidateLandId using worst occupant severity (A14).
         private readonly List<(int LandId, Point2 TilePt, LandingThreatSeverity Severity, Color Accent)> _tileMarkerScratch =
             new List<(int, Point2, LandingThreatSeverity, Color)>(16);
@@ -1527,15 +1684,6 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
             _tileMarkerScratch.Add((landId, tilePt, severity, accent));
-        }
-
-        private int FindStackAnchor(int landId)
-        {
-            for (int i = 0; i < _stackAnchorScratch.Count; i++)
-            {
-                if (_stackAnchorScratch[i].LandId == landId) return i;
-            }
-            return -1;
         }
 
         /// <summary>
@@ -1716,6 +1864,20 @@ namespace MonsterPathPredictor.Runtime
             float legendMaxH = Math.Max(0f, viewHInt - 12f);
             if (MatchesDenseLegendCache(visible, cardFont, viewWInt, viewHInt, legendMaxW))
                 return;
+
+            // Isolate probe closure & list allocations inside RebuildDenseLegendCache so warm dense frames allocate ZERO objects!
+            RebuildDenseLegendCache(visible, cardFont, viewWInt, viewHInt, legendMaxW, legendMaxH);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private void RebuildDenseLegendCache(
+            List<(LandingTileThreatSummary Summary, Point2 TilePt, Color Accent, int Tag)> visible,
+            int cardFont,
+            int viewWInt,
+            int viewHInt,
+            float legendMaxW,
+            float legendMaxH)
+        {
 
             // D6-L2: Clear ONLY the legend plan cache during cold build, preserving _cachedLayoutFellBackToDense
             // recorded right before RenderCompactLandingBadgesAndLegend so the next identical frame hits warm!
@@ -1907,13 +2069,16 @@ namespace MonsterPathPredictor.Runtime
             for (int i = 0; i < visible.Count; i++)
             {
                 var item = visible[i];
+                long placementKey = i < _visiblePlacementKeysScratch.Count
+                    ? _visiblePlacementKeysScratch[i]
+                    : MakeLandingPlacementKey(item.Summary, 0);
                 string shownBadge = i < cachedShownBadges.Count
                     ? cachedShownBadges[i]
                     : LandingCardStyler.BuildDenseBadgeText(
                         i < _cachedDenseBadgeTexts.Count ? _cachedDenseBadgeTexts[i] : LandingBadgeFormatter.FormatCompactTileBadge(item.Tag, item.Summary, _activeHideDirectDamageHints),
                         item.Summary,
                         activeSharedBanner);
-                if (!TryPlaceNonOverlappingBadge(item, shownBadge, badgeFont, maxBadgeW, maxBadgeH, viewW, viewH))
+                if (!TryPlaceNonOverlappingBadge(item, placementKey, shownBadge, badgeFont, maxBadgeW, maxBadgeH, viewW, viewH))
                 {
                     // A11 + A17: Use cached per-tag fallback list keyed by whether THIS item's tag is actually visible on the active legend page!
                     bool tagVisibleInLegend = _activeVisibleLegendTags.Contains(item.Tag);
@@ -1926,7 +2091,7 @@ namespace MonsterPathPredictor.Runtime
                     {
                         string fb = fallbacks[fi];
                         if (smallFont == badgeFont && string.Equals(fb, shownBadge, StringComparison.Ordinal)) continue;
-                        if (TryPlaceNonOverlappingBadge(item, fb, smallFont, maxBadgeW, maxBadgeH, viewW, viewH))
+                        if (TryPlaceNonOverlappingBadge(item, placementKey, fb, smallFont, maxBadgeW, maxBadgeH, viewW, viewH))
                             break;
                     }
                 }
@@ -1935,6 +2100,7 @@ namespace MonsterPathPredictor.Runtime
 
         private bool TryPlaceNonOverlappingBadge(
             (LandingTileThreatSummary Summary, Point2 TilePt, Color Accent, int Tag) item,
+            long placementKey,
             string text,
             int badgeFont,
             float maxBadgeW,
@@ -1951,7 +2117,7 @@ namespace MonsterPathPredictor.Runtime
                 HidePooledPill(badge);
                 return false;
             }
-            int prevBadgeSide = _landingBadgeLastSide.TryGetValue(item.Summary.CandidateLandId, out int storedBadgeSide) ? storedBadgeSide : 0;
+            int prevBadgeSide = _landingBadgeLastSide.TryGetValue(placementKey, out int storedBadgeSide) ? storedBadgeSide : 0;
             int prefBadgeSide = OverlayPlacement.ResolvePreferredHorizontalSide(
                 item.TilePt.X, badge.Width, sideGapPx: 14f, viewW, prevBadgeSide, preferLeftDefault: true);
             float badgeTether = OverlayPlacement.MaxLandingBadgeTetherPx(viewW, viewH);
@@ -1965,7 +2131,7 @@ namespace MonsterPathPredictor.Runtime
                 HidePooledPill(badge);
                 return false;
             }
-            _landingBadgeLastSide[item.Summary.CandidateLandId] = chosenBadgeSide;
+            _landingBadgeLastSide[placementKey] = chosenBadgeSide;
             PlacePill(badge, chosen);
             if (quiet) DrawCardLeader(item.TilePt, chosen, badge.Width, badge.Height, item.Accent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
             else DrawCardLeader(item.TilePt, chosen, badge.Width, badge.Height, item.Accent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
@@ -1983,9 +2149,8 @@ namespace MonsterPathPredictor.Runtime
         /// <c>GRichTextField</c> with <c>UBBEnabled = false</c> so raw brackets/backslashes/entities never inject markup).
         /// Styling is character-preserving (Core.LandingCardStyler), so sizing/fitting still operates on the plain Core text.
         /// </summary>
-        private string BuildLandingCardMarkup(string plainText, int effFont, LandingCardStyle style, LandingThreatSeverity severity, bool hasTitleRow)
+        private string BuildLandingCardMarkup(string plainText, int effFont, LandingCardStyle style, LandingThreatSeverity severity, bool hasTitleRow, bool lightSurface)
         {
-            bool lightSurface = OverlayTokens.IsLightGlassSurface(_activeLandingCardVisualStyle, _activeLandingCardGlassTone);
             List<StyledLine> lines;
             switch (style)
             {
@@ -2008,6 +2173,38 @@ namespace MonsterPathPredictor.Runtime
                     break;
             }
             return LandingCardStyler.ToHtml(lines, effFont);
+        }
+
+        private void ApplyLandingCardTextFormat(
+            PooledPill pill,
+            string cand,
+            int effFont,
+            bool singleLine,
+            Color accentColor,
+            bool isSafe,
+            bool styled,
+            LandingCardStyle style,
+            LandingThreatSeverity severity,
+            bool hasTitleRow,
+            bool lightSurface)
+        {
+            pill.Text.textFormat = new TextFormat
+            {
+                size = effFont,
+                bold = !styled,
+                color = styled ? (lightSurface ? LandingLightTextBody : LandingTextBody) : accentColor,
+                align = isSafe ? AlignType.Center : AlignType.Left,
+                lineSpacing = styled ? OverlayTokens.CardLineSpacing : 3,
+                outline = lightSurface ? 0.85f : 1.5f,
+                outlineColor = lightSurface ? LandingLightOutline : new Color(0f, 0f, 0f, 0.95f)
+            };
+            pill.Text.autoSize = AutoSizeType.Both;
+            pill.Text.singleLine = singleLine;
+            // A07: GRichTextField with UBBEnabled = false renders trusted HTML directly without UBBParser.
+            pill.Text.UBBEnabled = false;
+            pill.Text.text = styled
+                ? BuildLandingCardMarkup(cand, effFont, style, severity, hasTitleRow, lightSurface)
+                : LandingCardStyler.EscapeHtml(cand);
         }
 
         private PooledPill PrepareLandingCard(
@@ -2083,6 +2280,10 @@ namespace MonsterPathPredictor.Runtime
             clipped = false;
             string renderedText = text;
 
+            bool wantLightGlassInk = styled && OverlayTokens.IsLightGlassSurface(_activeLandingCardVisualStyle, _activeLandingCardGlassTone);
+            int lastEffFont = fontSize;
+            bool lastSingleLine = isSafe;
+
             try
             {
                 if (pill.Root.container != null) pill.Root.container.clipRect = null;
@@ -2095,24 +2296,9 @@ namespace MonsterPathPredictor.Runtime
                         mh = 0f;
                         try
                         {
-                            bool lightSurface = styled && OverlayTokens.IsLightGlassSurface(_activeLandingCardVisualStyle, _activeLandingCardGlassTone);
-                            pill.Text.textFormat = new TextFormat
-                            {
-                                size = effFont,
-                                bold = !styled,
-                                color = styled ? (lightSurface ? LandingLightTextBody : LandingTextBody) : accentColor,
-                                align = isSafe ? AlignType.Center : AlignType.Left,
-                                lineSpacing = styled ? OverlayTokens.CardLineSpacing : 3,
-                                outline = lightSurface ? 0.85f : 1.5f,
-                                outlineColor = lightSurface ? LandingLightOutline : new Color(0f, 0f, 0f, 0.95f)
-                            };
-                            pill.Text.autoSize = AutoSizeType.Both;
-                            pill.Text.singleLine = singleLine;
-                            // A07: GRichTextField with UBBEnabled = false renders trusted HTML directly without UBBParser.
-                            pill.Text.UBBEnabled = false;
-                            pill.Text.text = styled
-                                ? BuildLandingCardMarkup(cand, effFont, style, severity, hasTitleRow)
-                                : LandingCardStyler.EscapeHtml(cand);
+                            lastEffFont = effFont;
+                            lastSingleLine = singleLine;
+                            ApplyLandingCardTextFormat(pill, cand, effFont, singleLine, accentColor, isSafe, styled, style, severity, hasTitleRow, wantLightGlassInk);
                             mw = pill.Text.width;
                             mh = pill.Text.height;
                             return true;
@@ -2143,7 +2329,17 @@ namespace MonsterPathPredictor.Runtime
             if (measureOk && w > 0f && h > 0f)
             {
                 pill.Root.SetSize(w, h);
-                ApplyLandingCardVisualSurface(pill, w, h, accentColor, quietStyle, styled, severity);
+                bool appliedGlass = ApplyLandingCardVisualSurface(pill, w, h, accentColor, quietStyle, styled, severity);
+                if (wantLightGlassInk && !appliedGlass)
+                {
+                    // Texture upload or glass chrome failed and fell back to the dark classic solid fill:
+                    // immediately re-apply high-contrast light ink so dark text NEVER sits on a dark fallback card!
+                    try
+                    {
+                        ApplyLandingCardTextFormat(pill, renderedText, lastEffFont, lastSingleLine, accentColor, isSafe, styled, style, severity, hasTitleRow, lightSurface: false);
+                    }
+                    catch { }
+                }
                 float tx = isSafe ? (float)Math.Round((w - tw) * 0.5f) : padX;
                 float ty = (float)Math.Round(Math.Max(padY, (h - th) * 0.5f));
                 pill.Text.SetXY(tx, ty);
@@ -2223,7 +2419,7 @@ namespace MonsterPathPredictor.Runtime
             pill.ActiveGlassChroma = false;
         }
 
-        private void ApplyLandingCardVisualSurface(
+        private bool ApplyLandingCardVisualSurface(
             PooledPill pill,
             float w,
             float h,
@@ -2384,9 +2580,11 @@ namespace MonsterPathPredictor.Runtime
                                                 if (pill.LensChromaBFactory == null) pill.LensChromaBFactory = new GlassLensMeshFactory();
                                                 crImg.graphics.meshFactory = pill.LensChromaRFactory;
                                                 cbImg.graphics.meshFactory = pill.LensChromaBFactory;
-                                                pill.BackdropImg.blendMode = BlendMode.Off;
-                                                pill.BackdropChromaR.blendMode = BlendMode.None;
-                                                pill.BackdropChromaB.blendMode = BlendMode.None;
+                                                // Normal (SrcAlpha, OneMinusSrcAlpha) + Add (SrcAlpha, One) x 2 honors FairyGUI
+                                                // inherited parent opacity at any alpha (0..1) while keeping exact RGB dispersion!
+                                                pill.BackdropImg.blendMode = BlendMode.Normal;
+                                                pill.BackdropChromaR.blendMode = BlendMode.Add;
+                                                pill.BackdropChromaB.blendMode = BlendMode.Add;
                                                 pill.BackdropChromaR.texture = liveTex;
                                                 pill.BackdropChromaB.texture = liveTex;
                                                 pill.BackdropChromaR.SetXY(0f, 0f);
@@ -2485,7 +2683,7 @@ namespace MonsterPathPredictor.Runtime
                             pill.ActiveGlassLensMesh = false;
                             pill.ActiveGlassChroma = false;
                         }
-                        if (keepGlassSurface) return;
+                        if (keepGlassSurface) return true;
                     }
                 }
             }
@@ -2499,6 +2697,7 @@ namespace MonsterPathPredictor.Runtime
             float borderWidth = quietStyle ? OverlayTokens.QuietBorderWidth : OverlayTokens.CardBorderWidth;
             var borderCol = new Color(accentColor.r, accentColor.g, accentColor.b, borderAlpha);
             pill.Bg.shape.DrawRoundRect(borderWidth, borderCol, quietStyle ? LandingQuietBg : LandingCardBg, r, r, r, r);
+            return false;
         }
 
         private static void HideChromaBackdropLayers(PooledPill pill)
@@ -3050,7 +3249,7 @@ namespace MonsterPathPredictor.Runtime
             return pt.X >= -48f && pt.X <= viewW + 48f && pt.Y >= -48f && pt.Y <= viewH + 48f;
         }
 
-        private void DrawPillLabel(Point2 center, string text, int fontSize, Color textColor, float viewW, float viewH, bool compact = false)
+        private void DrawPillLabel(Point2 center, string text, int fontSize, Color textColor, float viewW, float viewH, bool compact = false, bool skipIfOverlapping = false)
         {
             if (textColor.a <= 0f || !IsAnchorNearViewport(center, viewW, viewH)) return;
             float maxW = Math.Min(viewW, viewW - 8f);
@@ -3064,8 +3263,8 @@ namespace MonsterPathPredictor.Runtime
                 return;
             }
             var chosen = FindNonOverlappingPillCenter(center, pill.Width, pill.Height, compact ? 2f : 4f, viewW, viewH, out bool hasOverlap);
-            // When viewport is saturated, suppress low-priority compact step badges instead of drawing over primary labels.
-            if (compact && hasOverlap)
+            // When viewport is saturated, suppress low-priority step/endpoint badges instead of painting over threat cards or markers.
+            if ((compact || skipIfOverlapping) && hasOverlap)
             {
                 _usedPills--;
                 HidePooledPill(pill);
@@ -3189,28 +3388,6 @@ namespace MonsterPathPredictor.Runtime
             return OverlayPlacement.FindLocalLandingCenter(
                 tilePt, preferredSide, w, h, gapPx, sideGapPx, preferredY, maxTetherPx,
                 viewW, viewH, _placedLayoutScratch, _reservedLayoutScratch, out chosenSide, out hasOverlap);
-        }
-
-        private Point2 FindStackedLocalPillCenter(
-            Point2 tilePt,
-            int preferredSide,
-            LayoutRect topRect,
-            LayoutRect bottomRect,
-            float w,
-            float h,
-            float gapPx,
-            float sideGapPx,
-            float maxTetherPx,
-            float viewW,
-            float viewH,
-            out int chosenSide,
-            out bool attachedToStack,
-            out bool hasOverlap)
-        {
-            FillLayoutScratches();
-            return OverlayPlacement.PlaceSameTileStackedLocal(
-                tilePt, preferredSide, topRect, bottomRect, w, h, gapPx, sideGapPx, maxTetherPx,
-                viewW, viewH, _placedLayoutScratch, _reservedLayoutScratch, out chosenSide, out attachedToStack, out hasOverlap);
         }
 
         private static bool ColorsEqual(Color a, Color b)

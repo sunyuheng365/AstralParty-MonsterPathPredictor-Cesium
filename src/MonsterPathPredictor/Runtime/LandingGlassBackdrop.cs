@@ -49,6 +49,10 @@ namespace MonsterPathPredictor.Runtime
         private bool _lastCamOrtho;
         private float _lastCaptureTime = -999f;
         private float _disabledUntilTime = -999f;
+        private Camera _cachedUrpCheckCam;
+        private int _cachedUrpCheckUiLayer = int.MinValue;
+        private float _cachedUrpCheckTime = -999f;
+        private bool _cachedUrpSupported = true;
         private bool _bindingFailedPermanently;
         private bool _hasValidBackdrop;
         private int _liveBackdropVersion;
@@ -417,14 +421,6 @@ namespace MonsterPathPredictor.Runtime
                 return false;
             }
 
-            int uiLayer = LayerMask.NameToLayer(StageCamera.LayerName);
-            if (!IsUrpCompositionSupported(mainCamera, uiLayer))
-            {
-                ReleaseLiveBackdrop();
-                _disabledUntilTime = now + 10f;
-                return false;
-            }
-
             int sw = Math.Max(64, (int)Math.Round(stageW));
             int sh = Math.Max(64, (int)Math.Round(stageH));
             float vpX = camRect.x * stageW;
@@ -450,7 +446,8 @@ namespace MonsterPathPredictor.Runtime
                     Math.Abs(camRect.y - _lastCamRect.y) > 0.0005f ||
                     Math.Abs(camRect.width - _lastCamRect.width) > 0.0005f ||
                     Math.Abs(camRect.height - _lastCamRect.height) > 0.0005f;
-                bool sizeOrStyleChanged = sw != _lastStageW || sh != _lastStageH || rectChanged || norm != _lastBlurStyle || !HasLiveBackdrop;
+                bool camRefChanged = !ReferenceEquals(mainCamera, _cachedUrpCheckCam);
+                bool sizeOrStyleChanged = sw != _lastStageW || sh != _lastStageH || rectChanged || norm != _lastBlurStyle || camRefChanged || !HasLiveBackdrop;
                 bool camMoved = (camPos - _lastCamPos).sqrMagnitude > 0.0002f ||
                                 Quaternion.Angle(camRot, _lastCamRot) > 0.03f ||
                                 camOrtho != _lastCamOrtho ||
@@ -458,11 +455,28 @@ namespace MonsterPathPredictor.Runtime
                                 Math.Abs(camOrthoSize - _lastCamOrthoSize) > 0.005f;
 
                 // Track active camera zoom/pan smoothly (~60 Hz during motion), while keeping an economical
-                // 100ms idle recapture cadence when the camera is stationary.
+                // 100ms idle recapture cadence when the camera is stationary — check BEFORE URP reflection so
+                // skipped frames perform zero reflection and zero boxing!
                 float elapsed = now - _lastCaptureTime;
                 if (!sizeOrStyleChanged && (elapsed < 0.016f || (!camMoved && elapsed < 0.10f)))
                 {
                     return HasLiveBackdrop;
+                }
+
+                int uiLayer = LayerMask.NameToLayer(StageCamera.LayerName);
+                bool needUrpRevalidate = camRefChanged || uiLayer != _cachedUrpCheckUiLayer || (now - _cachedUrpCheckTime) >= 1.0f;
+                if (needUrpRevalidate)
+                {
+                    _cachedUrpSupported = IsUrpCompositionSupported(mainCamera, uiLayer);
+                    _cachedUrpCheckCam = mainCamera;
+                    _cachedUrpCheckUiLayer = uiLayer;
+                    _cachedUrpCheckTime = now;
+                }
+                if (!_cachedUrpSupported)
+                {
+                    ReleaseLiveBackdrop();
+                    _disabledUntilTime = now + 10f;
+                    return false;
                 }
 
                 // Per-material HTML capture & blur resolution:
@@ -693,6 +707,9 @@ namespace MonsterPathPredictor.Runtime
             BackdropViewportY = 0f;
             BackdropViewportW = 0f;
             BackdropViewportH = 0f;
+            _cachedUrpCheckCam = null;
+            _cachedUrpCheckUiLayer = int.MinValue;
+            _cachedUrpCheckTime = -999f;
             _lastStageW = 0;
             _lastStageH = 0;
             _lastCamRect = default;
@@ -828,10 +845,18 @@ namespace MonsterPathPredictor.Runtime
             int vCount = _vertBuf.Count;
             if (vCount == 0 || _triBuf.Count < 3) return;
 
+            // Unclamped affine UV mapping matching FairyGUI VertexBuffer.GetUVAtPosition(..., true) Y-flip
+            // without Mathf.Lerp clamping so triangles straddling a camera viewport edge never shear the interior!
+            Rect uvRect = vb.uvRect;
+            float uvMinX = uvRect.xMin;
+            float uvSpanX = uvRect.xMax - uvMinX;
+            float uvMaxY = uvRect.yMax;
+            float uvSpanY = uvRect.yMin - uvMaxY;
+
             for (int i = 0; i < vCount; i++)
             {
                 var v = _vertBuf[i];
-                var uv = vb.GetUVAtPosition(new Vector2(v.SampleX, v.SampleY), true);
+                var uv = new Vector2(uvMinX + uvSpanX * v.SampleX, uvMaxY + uvSpanY * v.SampleY);
                 vb.AddVert(new Vector3(v.X, v.Y, 0f), new Color32(v.R, v.G, v.B, v.A), uv);
             }
             int tCount = _triBuf.Count;

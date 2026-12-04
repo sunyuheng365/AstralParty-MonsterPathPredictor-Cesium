@@ -254,12 +254,6 @@ namespace MonsterPathPredictor.Core
                     AddUnique("[" + tag + "]" + spacedSeat + " 危!");
                     if (!hasVisibleLegend) { AddUnique(compactSeat + "危!"); AddUnique("危!"); }
                 }
-                else if (hideDirectDamage && (summary.Severity == LandingThreatSeverity.Medium || summary.Severity == LandingThreatSeverity.Low))
-                {
-                    string sevLbl = OverlayTokens.SeverityLabel(summary.Severity);
-                    AddUnique("[" + tag + "]" + spacedSeat + " " + sevLbl);
-                    if (!hasVisibleLegend) { AddUnique(compactSeat + sevLbl); AddUnique(sevLbl); }
-                }
                 else if (summary.HasReachableUnplacedCombatant)
                 {
                     if (summary.HasAnyPositiveSupport &&
@@ -279,6 +273,12 @@ namespace MonsterPathPredictor.Core
                 {
                     AddUnique("[" + tag + "]" + spacedSeat + " 待确认?");
                     if (!hasVisibleLegend) AddUnique(compactSeat + "待确认?");
+                }
+                else if (hideDirectDamage && (summary.Severity == LandingThreatSeverity.Medium || summary.Severity == LandingThreatSeverity.Low))
+                {
+                    string sevLbl = OverlayTokens.SeverityLabel(summary.Severity);
+                    AddUnique("[" + tag + "]" + spacedSeat + " " + sevLbl);
+                    if (!hasVisibleLegend) { AddUnique(compactSeat + sevLbl); AddUnique(sevLbl); }
                 }
             }
             string squeezeUncSuffix = (summary != null && summary.HasReachableUnplacedCombatant) ? "?" : string.Empty;

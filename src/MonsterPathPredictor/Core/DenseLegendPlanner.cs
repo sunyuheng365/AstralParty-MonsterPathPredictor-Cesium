@@ -577,7 +577,20 @@ namespace MonsterPathPredictor.Core
 
             DenseLegendPlan ReturnCompactFallback()
             {
-                string compactLegend = string.Join("\n", badgeTexts ?? Array.Empty<string>());
+                string compactLegend;
+                if (hideDirectDamage)
+                {
+                    var filteredBadges = new string[entries.Count];
+                    for (int i = 0; i < entries.Count; i++)
+                    {
+                        filteredBadges[i] = LandingBadgeFormatter.FormatCompactTileBadge(entries[i].Tag, entries[i].Summary, hideDirectDamage: true);
+                    }
+                    compactLegend = string.Join("\n", filteredBadges);
+                }
+                else
+                {
+                    compactLegend = string.Join("\n", badgeTexts ?? Array.Empty<string>());
+                }
                 if (!string.IsNullOrEmpty(compactLegend) && probe(compactLegend, colFont, legendMaxW, legendMaxH, out _))
                 {
                     plan.IsSingleCard = true;

@@ -268,9 +268,136 @@ namespace MonsterPathPredictor.Core
         }
 
         /// <summary>
-        /// Bounded same-tile sibling stacking that stays tethered to <paramref name="tilePt"/>:
-        /// tries directly below <paramref name="bottomRect"/>, then directly above <paramref name="topRect"/>,
-        /// and falls back to <see cref="FindLocalLandingCenter"/> rather than flinging the card across the viewport.
+        /// Evaluates whether a set of already-placed landing tile groups (computed with the normal
+        /// non-hysteresis gap and tether) ALSO satisfies the stricter dense-mode exit margin.
+        /// Because candidate positions are identical in both modes and this check is strictly stronger
+        /// than normal acceptance, exiting dense mode is mathematically guaranteed never to oscillate
+        /// on 1 px camera motion.
+        /// </summary>
+        public static bool SatisfiesDenseExitMargin(
+            IReadOnlyList<LayoutRect> placedGroups,
+            IReadOnlyList<Point2> groupAnchors,
+            IReadOnlyList<LayoutRect> preExistingPlaced,
+            IReadOnlyList<LayoutRect> reserved,
+            float baseGapPx,
+            float extraClearancePx,
+            float exitMaxTetherPx)
+        {
+            if (placedGroups == null || groupAnchors == null || placedGroups.Count != groupAnchors.Count)
+                return false;
+            float padX = 2f + Math.Max(0f, extraClearancePx);
+            float padY = baseGapPx + Math.Max(0f, extraClearancePx);
+            int groupCount = placedGroups.Count;
+            int preCount = preExistingPlaced != null ? preExistingPlaced.Count : 0;
+            int resCount = reserved != null ? reserved.Count : 0;
+
+            for (int i = 0; i < groupCount; i++)
+            {
+                var g = placedGroups[i];
+                if (EdgeDistanceToPoint(new Point2(g.CenterX, g.CenterY), g.Width, g.Height, groupAnchors[i]) > exitMaxTetherPx)
+                    return false;
+
+                for (int j = i + 1; j < groupCount; j++)
+                {
+                    var o = placedGroups[j];
+                    if (g.XMin < o.XMax + padX && g.XMax > o.XMin - padX &&
+                        g.YMin < o.YMax + padY && g.YMax > o.YMin - padY)
+                        return false;
+                }
+                for (int j = 0; j < preCount; j++)
+                {
+                    var p = preExistingPlaced[j];
+                    if (g.XMin < p.XMax + padX && g.XMax > p.XMin - padX &&
+                        g.YMin < p.YMax + padY && g.YMax > p.YMin - padY)
+                        return false;
+                }
+                for (int j = 0; j < resCount; j++)
+                {
+                    var r = reserved[j];
+                    if (g.XMin < r.XMax + padX && g.XMax > r.XMin - padX &&
+                        g.YMin < r.YMax + padY && g.YMax > r.YMin - padY)
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Places all cards belonging to the same landing tile as ONE rigid vertical stack unit within
+        /// <paramref name="maxTetherPx"/> so panning or zooming near viewport edges smoothly slides the
+        /// whole stack together with zero 300px flip-jumps and zero unbounded tether growth.
+        /// </summary>
+        public static bool PlaceSameTileStackGroup(
+            Point2 tilePt,
+            int preferredSide,
+            IReadOnlyList<Point2> cardSizes,
+            float stackGap,
+            float cardGap,
+            float sideGapPx,
+            float card0PrefY,
+            float maxTetherPx,
+            float viewW,
+            float viewH,
+            IReadOnlyList<LayoutRect> placed,
+            IReadOnlyList<LayoutRect> reserved,
+            List<Point2> outCenters,
+            out LayoutRect groupBounds,
+            out int chosenSide)
+        {
+            outCenters.Clear();
+            groupBounds = default;
+            chosenSide = preferredSide < 0 ? -1 : 1;
+            if (cardSizes == null || cardSizes.Count == 0)
+                return false;
+
+            float stackW = 0f;
+            float stackH = 0f;
+            for (int i = 0; i < cardSizes.Count; i++)
+            {
+                if (cardSizes[i].X > stackW) stackW = cardSizes[i].X;
+                stackH += cardSizes[i].Y;
+                if (i > 0) stackH += stackGap;
+            }
+
+            float groupPrefY = card0PrefY - cardSizes[0].Y * 0.5f + stackH * 0.5f;
+            var groupCenter = FindLocalLandingCenter(
+                tilePt,
+                preferredSide,
+                stackW,
+                stackH,
+                cardGap,
+                sideGapPx,
+                groupPrefY,
+                maxTetherPx,
+                viewW,
+                viewH,
+                placed,
+                reserved,
+                out chosenSide,
+                out bool hasOverlap);
+            if (hasOverlap)
+                return false;
+
+            float groupLeft = (float)Math.Round(groupCenter.X - stackW * 0.5f);
+            float groupTop = (float)Math.Round(groupCenter.Y - stackH * 0.5f);
+            groupBounds = new LayoutRect(groupLeft, groupTop, stackW, stackH);
+
+            float cursorY = groupTop;
+            for (int i = 0; i < cardSizes.Count; i++)
+            {
+                float cw = cardSizes[i].X;
+                float ch = cardSizes[i].Y;
+                outCenters.Add(new Point2(groupLeft + cw * 0.5f, cursorY + ch * 0.5f));
+                cursorY += ch + stackGap;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Bounded same-tile sibling stacking that stays strictly within <paramref name="maxTetherPx"/>
+        /// and preserves stack direction instead of leaping above <paramref name="topRect"/> when the
+        /// viewport bottom clips the lower slot. Prefer <see cref="PlaceSameTileStackGroup"/> when
+        /// placing a whole same-tile group so the stack slides smoothly as one unit.
         /// </summary>
         public static Point2 PlaceSameTileStackedLocal(
             Point2 tilePt,
@@ -290,49 +417,53 @@ namespace MonsterPathPredictor.Core
             out bool attachedToStack,
             out bool hasOverlap)
         {
-            float stackTether = maxTetherPx + (bottomRect.YMax - topRect.YMin) + gap;
-            Point2 belowPref = StackBelowCenter(bottomRect, w, h, gap);
-            Point2 belowChosen = FindNonOverlappingCenter(belowPref, w, h, gap, viewW, viewH, placed, reserved, out bool belowOverlap);
-            if (!belowOverlap &&
-                Math.Abs(belowChosen.X - belowPref.X) < 0.5f &&
-                Math.Abs(belowChosen.Y - belowPref.Y) < 0.5f &&
-                EdgeDistanceToPoint(belowChosen, w, h, tilePt) <= stackTether)
-            {
-                chosenSide = belowChosen.X >= tilePt.X ? 1 : -1;
-                attachedToStack = true;
-                hasOverlap = false;
-                return belowChosen;
-            }
+            return PlaceSameTileStackedLocal(
+                tilePt, preferredSide, topRect, bottomRect, w, h, gap, sideGapPx,
+                maxTetherPx, viewW, viewH, placed, reserved, preferredStackDir: 1,
+                out chosenSide, out attachedToStack, out hasOverlap);
+        }
 
-            Point2 abovePref = StackAboveCenter(topRect, w, h, gap);
-            Point2 aboveChosen = FindNonOverlappingCenter(abovePref, w, h, gap, viewW, viewH, placed, reserved, out bool aboveOverlap);
-            if (!aboveOverlap &&
-                Math.Abs(aboveChosen.X - abovePref.X) < 0.5f &&
-                Math.Abs(aboveChosen.Y - abovePref.Y) < 0.5f &&
-                EdgeDistanceToPoint(aboveChosen, w, h, tilePt) <= stackTether)
+        public static Point2 PlaceSameTileStackedLocal(
+            Point2 tilePt,
+            int preferredSide,
+            LayoutRect topRect,
+            LayoutRect bottomRect,
+            float w,
+            float h,
+            float gap,
+            float sideGapPx,
+            float maxTetherPx,
+            float viewW,
+            float viewH,
+            IReadOnlyList<LayoutRect> placed,
+            IReadOnlyList<LayoutRect> reserved,
+            int preferredStackDir,
+            out int chosenSide,
+            out bool attachedToStack,
+            out bool hasOverlap)
+        {
+            // Keep stack tether strictly bounded to maxTetherPx (never grow unboundedly with stack height),
+            // and preserve stack direction (below vs above) so a 1px viewport-edge clip never causes a 300px jump!
+            bool tryBelow = preferredStackDir >= 0;
+            Point2 stackPref = tryBelow
+                ? StackBelowCenter(bottomRect, w, h, gap)
+                : StackAboveCenter(topRect, w, h, gap);
+            Point2 stackChosen = FindNonOverlappingCenter(stackPref, w, h, gap, viewW, viewH, placed, reserved, out bool stackOverlap);
+            if (!stackOverlap &&
+                Math.Abs(stackChosen.X - stackPref.X) < 0.5f &&
+                Math.Abs(stackChosen.Y - stackPref.Y) < 0.5f &&
+                EdgeDistanceToPoint(stackChosen, w, h, tilePt) <= maxTetherPx)
             {
-                chosenSide = aboveChosen.X >= tilePt.X ? 1 : -1;
+                chosenSide = stackChosen.X >= tilePt.X ? 1 : -1;
                 attachedToStack = true;
                 hasOverlap = false;
-                return aboveChosen;
+                return stackChosen;
             }
 
             attachedToStack = false;
-            return FindLocalLandingCenter(
-                tilePt,
-                preferredSide,
-                w,
-                h,
-                gap,
-                sideGapPx,
-                tilePt.Y,
-                maxTetherPx,
-                viewW,
-                viewH,
-                placed,
-                reserved,
-                out chosenSide,
-                out hasOverlap);
+            chosenSide = preferredSide < 0 ? -1 : 1;
+            hasOverlap = true;
+            return stackChosen;
         }
 
         /// <summary>

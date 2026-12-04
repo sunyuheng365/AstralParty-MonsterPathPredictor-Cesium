@@ -262,8 +262,8 @@ namespace MonsterPathPredictor.Tests
             float dist = OverlayPlacement.EdgeDistanceToPoint(chosen, 220f, 140f, tile);
             Assert.True(dist <= maxTether, $"Expected tightly tethered card ({dist:F1}px <= {maxTether:F1}px).");
 
-            // 4) Continuous zoom-out sweep (3 tiles converging from 300px spacing down to 40px):
-            //    Every accepted expanded-card layout has ZERO overlap and ZERO flung cards (> maxTether)!
+            // 4) Continuous zoom-out sweep (3 tiles converging from 300px spacing down to 40px) using monotonic
+            //    SatisfiesDenseExitMargin: every accepted expanded-card layout has ZERO overlap and ZERO flung cards!
             bool denseHysteresis = false;
             int modeTransitions = 0;
             bool prevDense = false;
@@ -278,26 +278,203 @@ namespace MonsterPathPredictor.Tests
                     new Point2(640f + spacing, 360f)
                 };
                 var placed = new List<LayoutRect>();
-                float gap = denseHysteresis ? (OverlayTokens.CardGap + OverlayPlacement.DenseExitHysteresisGapPx) : OverlayTokens.CardGap;
-                float tether = denseHysteresis ? (maxTether * 0.85f) : maxTether;
+                var anchors = new List<Point2>();
                 bool anyFail = false;
                 for (int ti = 0; ti < tiles.Length; ti++)
                 {
                     int prev = sides.TryGetValue(ti, out int s) ? s : 0;
                     int pref = OverlayPlacement.ResolvePreferredHorizontalSide(tiles[ti].X, 200f, 20f, viewW, prev);
                     var c = OverlayPlacement.FindLocalLandingCenter(
-                        tiles[ti], pref, 200f, 120f, gap, 20f, tiles[ti].Y, tether, viewW, viewH, placed, null,
+                        tiles[ti], pref, 200f, 120f, OverlayTokens.CardGap, 20f, tiles[ti].Y, maxTether, viewW, viewH, placed, null,
                         out int outSide, out bool ov);
                     if (ov) { anyFail = true; break; }
-                    Assert.True(OverlayPlacement.EdgeDistanceToPoint(c, 200f, 120f, tiles[ti]) <= tether + 0.01f);
+                    Assert.True(OverlayPlacement.EdgeDistanceToPoint(c, 200f, 120f, tiles[ti]) <= maxTether + 0.01f);
                     placed.Add(new LayoutRect(c.X - 100f, c.Y - 60f, 200f, 120f));
+                    anchors.Add(tiles[ti]);
                     sides[ti] = outSide;
+                }
+                if (!anyFail && denseHysteresis &&
+                    !OverlayPlacement.SatisfiesDenseExitMargin(placed, anchors, null, null, OverlayTokens.CardGap, OverlayPlacement.DenseExitHysteresisGapPx, maxTether * 0.85f))
+                {
+                    anyFail = true;
                 }
                 if (step > 0 && anyFail != prevDense) modeTransitions++;
                 prevDense = anyFail;
                 denseHysteresis = anyFail;
             }
             Assert.True(modeTransitions <= 1, $"Expected monotonic single transition into dense mode during zoom-out, got {modeTransitions}.");
+        }
+
+        [Fact]
+        public void AstraR1_ZoomRegressions_MonotonicDenseExit_NoStackJump_NoSameTileSwap()
+        {
+            // 1) Astra R1-2 exact repro: 900x460 viewport, 3 cards moving 1px horizontally for 10 consecutive steps
+            //    must NEVER alternate dense <-> expanded on consecutive 1px steps!
+            const float r2W = 900f, r2H = 460f;
+            float r2Tether = OverlayPlacement.MaxLandingCardTetherPx(r2W, r2H);
+            var baseSpecs = new (float X, float Y, float W, float H)[]
+            {
+                (281f, 270f, 234f, 141f),
+                (509f, 258f, 250f, 195f),
+                (545f, 278f, 280f, 213f)
+            };
+            bool isDense = false;
+            int flips = 0;
+            bool lastDense = false;
+            var r2Sides = new Dictionary<int, int>();
+            for (int dx = 0; dx < 12; dx++)
+            {
+                var placed = new List<LayoutRect>();
+                var anchors = new List<Point2>();
+                var pendingSides = new List<(int Idx, int Side)>();
+                bool fail = false;
+                for (int i = 0; i < baseSpecs.Length; i++)
+                {
+                    var sp = baseSpecs[i];
+                    var pt = new Point2(sp.X + dx, sp.Y);
+                    int prev = r2Sides.TryGetValue(i, out int s) ? s : 0;
+                    int pref = OverlayPlacement.ResolvePreferredHorizontalSide(pt.X, sp.W, 20f, r2W, prev);
+                    var c = OverlayPlacement.FindLocalLandingCenter(
+                        pt, pref, sp.W, sp.H, OverlayTokens.CardGap, 20f, pt.Y, r2Tether, r2W, r2H, placed, null,
+                        out int outSide, out bool ov);
+                    if (ov) { fail = true; break; }
+                    placed.Add(new LayoutRect((float)Math.Round(c.X - sp.W * 0.5f), (float)Math.Round(c.Y - sp.H * 0.5f), sp.W, sp.H));
+                    anchors.Add(pt);
+                    pendingSides.Add((i, outSide));
+                }
+                if (!fail && isDense &&
+                    !OverlayPlacement.SatisfiesDenseExitMargin(placed, anchors, null, null, OverlayTokens.CardGap, OverlayPlacement.DenseExitHysteresisGapPx, r2Tether * 0.85f))
+                {
+                    fail = true;
+                }
+                if (!fail)
+                {
+                    foreach (var ps in pendingSides) r2Sides[ps.Idx] = ps.Side;
+                }
+                if (dx > 0 && fail != lastDense) flips++;
+                lastDense = fail;
+                isDense = fail;
+            }
+            Assert.True(flips <= 1, $"Expected ZERO oscillation across 12 1px pan steps, got {flips} mode transitions.");
+
+            // 2) Astra R1-3 exact repro: 1280x720 viewport, two 200x150 cards on the same tile moving Y=420..450 (1px steps)
+            //    via PlaceSameTileStackGroup must smoothly slide as ONE unit with ZERO 307px vertical jumps!
+            const float r3W = 1280f, r3H = 720f;
+            float r3Tether = OverlayPlacement.MaxLandingCardTetherPx(r3W, r3H);
+            var sizes = new[] { new Point2(200f, 150f), new Point2(200f, 150f) };
+            var centers = new List<Point2>(2);
+            Point2 prevC0 = default, prevC1 = default;
+            bool hadPrev = false;
+            int prevSide = 0;
+            for (int y = 420; y <= 450; y++)
+            {
+                var pt = new Point2(640f, y);
+                int pref = OverlayPlacement.ResolvePreferredHorizontalSide(pt.X, 200f, 20f, r3W, prevSide);
+                bool ok = OverlayPlacement.PlaceSameTileStackGroup(
+                    pt, pref, sizes, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, pt.Y, r3Tether, r3W, r3H,
+                    null, null, centers, out LayoutRect bounds, out int outSide);
+                Assert.True(ok, $"Expected stack group to fit cleanly at Y={y}.");
+                Assert.Equal(2, centers.Count);
+                Assert.True(centers[1].Y > centers[0].Y, "Stack order must stay invariant (card 1 below card 0).");
+                Assert.True(OverlayPlacement.EdgeDistanceToPoint(new Point2(bounds.CenterX, bounds.CenterY), bounds.Width, bounds.Height, pt) <= r3Tether + 0.01f);
+                if (hadPrev)
+                {
+                    Assert.True(Math.Abs(centers[0].Y - prevC0.Y) <= 2f, $"Card 0 jumped {Math.Abs(centers[0].Y - prevC0.Y):F1}px at Y={y}.");
+                    Assert.True(Math.Abs(centers[1].Y - prevC1.Y) <= 2f, $"Card 1 jumped {Math.Abs(centers[1].Y - prevC1.Y):F1}px at Y={y}.");
+                }
+                prevC0 = centers[0];
+                prevC1 = centers[1];
+                prevSide = outSide;
+                hadPrev = true;
+            }
+
+            // 3) Astra R1-1 exact repro: two compact badges on the SAME tile in 960x420 with distinct per-actor keys
+            //    must NEVER swap X centers on a stationary camera!
+            const float r1W = 960f, r1H = 420f;
+            float badgeTether = OverlayPlacement.MaxLandingBadgeTetherPx(r1W, r1H);
+            var badgeSides = new Dictionary<long, int>();
+            float firstX0 = float.NaN, firstX1 = float.NaN;
+            for (int frame = 0; frame < 6; frame++)
+            {
+                var placed = new List<LayoutRect>();
+                var anchor = new Point2(400f, 210f);
+                var xs = new float[2];
+                for (int bi = 0; bi < 2; bi++)
+                {
+                    long key = (12L << 32) | (uint)bi;
+                    int prev = badgeSides.TryGetValue(key, out int s) ? s : 0;
+                    int pref = OverlayPlacement.ResolvePreferredHorizontalSide(anchor.X, 80f, 14f, r1W, prev, preferLeftDefault: true);
+                    var c = OverlayPlacement.FindLocalLandingCenter(
+                        anchor, pref, 80f, 24f, 4f, 14f, anchor.Y - 4f, badgeTether, r1W, r1H, placed, null,
+                        out int outSide, out bool ov);
+                    Assert.False(ov);
+                    badgeSides[key] = outSide;
+                    placed.Add(new LayoutRect((float)Math.Round(c.X - 40f), (float)Math.Round(c.Y - 12f), 80f, 24f));
+                    xs[bi] = c.X;
+                }
+                if (frame == 0) { firstX0 = xs[0]; firstX1 = xs[1]; }
+                else
+                {
+                    Assert.Equal(firstX0, xs[0]);
+                    Assert.Equal(firstX1, xs[1]);
+                }
+            }
+        }
+
+        [Fact]
+        public void AstraR1_HideDirectDamage_PreservesUnplacedMovementWarning_AndFiltersDenseCompactFallback()
+        {
+            // 1) Astra R1-8 exact repro: zero direct damage + 30% movement threat + unplaced combatant
+            //    must keep "[1] 已知30%+?" and "[1] 未落位?" even when hideDirectDamage == true!
+            var moveEntry = new LandingMonsterThreatEntry(501, "采集小熊", 1, 8, 1.0, 0.3, 0.3, Math.Log(0.3), true, false, false, MonsterDiceMode.StandardUniform1To10, 0, null);
+            var unplacedSummary = new LandingTileThreatSummary(
+                candidateLandId: 10,
+                entries: new[] { moveEntry },
+                conditionalThreats: Array.Empty<LandingConditionalThreatEntry>(),
+                anyAttackProbability: 0.3,
+                hasAnyPositiveSupport: true,
+                isAnyAttackExactCertain: false,
+                hasEarlierStackedDefender: false,
+                hasUnresolvedThreats: true,
+                isConditionalOnCurrentStatus: false,
+                qualificationNote: "场上有未落位怪物",
+                formattedCardText: string.Empty,
+                hasEarlierCombatReduction: false,
+                fullCardText: string.Empty,
+                minAnyAttackProbability: 0.3,
+                minAnyAttackHasPositiveSupport: true,
+                baselineAnyAttackIsExactCertain: false)
+            {
+                HasReachableUnplacedCombatant = true
+            };
+            var fbOff = LandingBadgeFormatter.BuildCompactBadgeFallbacks(1, unplacedSummary, hasVisibleLegend: false, hideDirectDamage: false);
+            var fbOn = LandingBadgeFormatter.BuildCompactBadgeFallbacks(1, unplacedSummary, hasVisibleLegend: false, hideDirectDamage: true);
+            Assert.Contains("[1] 已知30%+?", fbOff);
+            Assert.Contains("[1] 未落位?", fbOff);
+            Assert.Contains("[1] 已知30%+?", fbOn);
+            Assert.Contains("[1] 未落位?", fbOn);
+
+            // 2) Astra R1-10 exact repro: DenseLegendPlanner.Plan with hideDirectDamage: true must NEVER leak
+            //    caller-supplied unfiltered badgeTexts in its final compact fallback!
+            var craneDd = new LandingDirectDamageEntry(601, "铜盏仙鹤", MonsterDiceModel.HeroIdCrane_1045, 10451001, 1, 1, 1, 1, 0.5, isCertain: false, isUncertain: true, teleportsToBorn: true);
+            var craneSum = MakeSummary(15, directDamages: new[] { craneDd }, uncertainCrane: true, craneNote: "铜盏仙鹤 传送 1伤 (可能)");
+            var plan = DenseLegendPlanner.Plan(
+                new[] { new DenseLegendEntry(1, craneSum) },
+                badgeTexts: new[] { "[1] 鹤传? 直伤1!" }, // intentionally unfiltered caller input!
+                cardFont: 14,
+                legendMaxW: 160f,
+                legendMaxH: 100f,
+                probe: (string text, int font, float mw, float mh, out float w) =>
+                {
+                    // Reject ALL full/split detail lines so planner MUST hit ReturnCompactFallback(), accept compact badge!
+                    w = 120f;
+                    return text.Contains("鹤传");
+                },
+                groupSafeEntries: true,
+                hideDirectDamage: true);
+            Assert.True(plan.IsSingleCard);
+            Assert.Contains("鹤传?", plan.SingleText);
+            Assert.DoesNotContain("直伤", plan.SingleText);
         }
     }
 }

@@ -203,26 +203,26 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(PopupPagination.StyleRowKind.LandingCardStyleDropdown, rowsCramped[crampedPages[0].StartIndex].Kind);
             Assert.Equal(1, rowsCramped[crampedPages[0].StartIndex].StartIndex);
 
-            // Normal placement: opens directly below trigger.
+            // Normal placement: opens directly below trigger with all 5 options.
             PopupPagination.ComputeDropdownOverlayGeometry(
                 triggerTopY: 90f, triggerBottomY: 114f, triggerW: 280f, preferredItemH: 24f,
-                optionCount: 3, panelHeight: 420f,
+                optionCount: 5, panelHeight: 420f,
                 out float menuY, out float menuW, out float menuH, out float itemH, out _, out _);
             Assert.Equal(280f, menuW);
             Assert.True(menuY >= 114f && menuY + menuH <= 420f);
             Assert.Equal(24f, itemH);
 
-            // Near bottom edge: flips cleanly above trigger while staying in-bounds.
+            // Near bottom edge: flips cleanly above trigger while staying in-bounds for 5 options.
             PopupPagination.ComputeDropdownOverlayGeometry(
                 triggerTopY: 200f, triggerBottomY: 224f, triggerW: 240f, preferredItemH: 24f,
-                optionCount: 3, panelHeight: 240f,
+                optionCount: 5, panelHeight: 240f,
                 out float flipY, out _, out float flipH, out _, out _, out _);
             Assert.True(flipY >= 0f && flipY + flipH <= 200f);
 
-            // Cramped viewport: shrinks cleanly and never exceeds [0, panelHeight].
+            // Cramped viewport: shrinks cleanly for 5 options and never exceeds [0, panelHeight].
             PopupPagination.ComputeDropdownOverlayGeometry(
                 triggerTopY: 24f, triggerBottomY: 42f, triggerW: 120f, preferredItemH: 24f,
-                optionCount: 3, panelHeight: 56f,
+                optionCount: 5, panelHeight: 56f,
                 out float crampedY, out _, out float crampedH, out float crampedItemH, out _, out _);
             Assert.True(crampedY >= 0f && crampedY + crampedH <= 56f);
             Assert.True(crampedItemH >= 4f);
@@ -418,6 +418,27 @@ namespace MonsterPathPredictor.Tests
             LandingGlassLensMesh.EvaluateRefractionOffset(0f, 1f, 0f, prismSpec, 1, out float bx, out _);
             Assert.True(rx < gx && gx < bx, $"Expected R({rx}) < G({gx}) < B({bx}) dispersion offsets.");
 
+            // Astra R1-6: Card straddling a camera viewport edge keeps unclamped affine UVs across its flat interior
+            // so triangle interpolation at stage X=105 (cardLeft=50, vpX=100, vpW=1000) maps to exact 0.005 (not 0.01875!).
+            LandingGlassLensMesh.BuildLensMesh(
+                cardLeft: 50f, cardTop: 100f, cardW: 200f, cardH: 140f, cornerRadius: 18f,
+                LandingCardVisualStyle.LiquidGlassEnhanced, GlassLensChannelPass.Base,
+                vpX: 100f, vpY: 0f, vpW: 1000f, vpH: 720f,
+                verts, tris);
+            bool sawNegativeSampleX = false;
+            for (int vi = 0; vi < verts.Count; vi++)
+            {
+                var v = verts[vi];
+                if (v.R == 255 && v.G == 255 && v.B == 255) // flat interior vertex
+                {
+                    float expectedSampleX = (50f + v.X - 100f) / 1000f;
+                    Assert.True(Math.Abs(v.SampleX - expectedSampleX) < 1e-4f,
+                        $"Expected unclamped affine interior SampleX={expectedSampleX:F5} at localX={v.X:F1}, got {v.SampleX:F5}.");
+                    if (v.SampleX < 0f) sawNegativeSampleX = true;
+                }
+            }
+            Assert.True(sawNegativeSampleX, "Expected negative unclamped SampleX on interior vertices left of vpX=100.");
+
             // 5) Light-surface dark-ink palette activates ONLY for non-Default + White tone.
             Assert.False(OverlayTokens.IsLightGlassSurface(LandingCardVisualStyle.Default, LandingCardGlassTone.White));
             Assert.True(OverlayTokens.IsLightGlassSurface(LandingCardVisualStyle.FrostedGlass, LandingCardGlassTone.White));
@@ -494,6 +515,29 @@ namespace MonsterPathPredictor.Tests
             var prepMi = typeof(DashedOverlayRenderer).GetMethod("PrepareLandingCard", AnyInstance);
             Assert.NotNull(prepMi);
             Assert.Equal(0, CountNewObjInstructions(prepMi));
+
+            // Astra R1-9: Warm dense-legend cache hit path must also allocate ZERO closures/objects!
+            var denseCacheMi = typeof(DashedOverlayRenderer).GetMethod("EnsureDenseLegendCache", AnyInstance);
+            Assert.NotNull(denseCacheMi);
+            Assert.Equal(0, CountNewObjInstructions(denseCacheMi));
+
+            // Astra R1-11: All 5 glass styles have distinct compact trigger labels (液态 vs 增强!).
+            var shortLabels = new HashSet<string>();
+            foreach (var st in new[]
+            {
+                LandingCardVisualStyle.Default,
+                LandingCardVisualStyle.FrostedGlass,
+                LandingCardVisualStyle.GaussianBlur,
+                LandingCardVisualStyle.LiquidGlass,
+                LandingCardVisualStyle.LiquidGlassEnhanced
+            })
+            {
+                string sl = MonsterPickerPopup.FormatShortCardStyleLabel(st);
+                Assert.False(string.IsNullOrWhiteSpace(sl));
+                Assert.True(shortLabels.Add(sl), $"Duplicate compact style trigger label '{sl}' for {st}.");
+            }
+            Assert.Equal("液态", MonsterPickerPopup.FormatShortCardStyleLabel(LandingCardVisualStyle.LiquidGlass));
+            Assert.Equal("增强", MonsterPickerPopup.FormatShortCardStyleLabel(LandingCardVisualStyle.LiquidGlassEnhanced));
 
             Assert.NotNull(typeof(DashedOverlayRenderer).GetField("_glassBackdrop", AnyInstance));
             var pooledPillType = typeof(DashedOverlayRenderer).GetNestedType("PooledPill", AnyInstance);
@@ -577,7 +621,7 @@ namespace MonsterPathPredictor.Tests
             var badgeSideDict = (IDictionary)typeof(DashedOverlayRenderer).GetField("_landingBadgeLastSide", AnyInstance).GetValue(renderer);
             var denseHystField = typeof(DashedOverlayRenderer).GetField("_denseModeHysteresisActive", AnyInstance);
             cardSideDict[12] = -1;
-            badgeSideDict[12] = 1;
+            badgeSideDict[12L] = 1;
             denseHystField.SetValue(renderer, true);
             Assert.Single(cacheDict);
             renderer.HideAll(force: true);
@@ -585,6 +629,19 @@ namespace MonsterPathPredictor.Tests
             Assert.Empty(cardSideDict);
             Assert.Empty(badgeSideDict);
             Assert.False((bool)denseHystField.GetValue(renderer));
+
+            // Astra R1-1: Two actors on the same tile receive distinct placement keys so siblings NEVER overwrite each other's side!
+            var p1Sum = new LandingTileThreatSummary(12, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0, false, false, false, false, false, "", "", false, "", 0, false, false, LandingCandidateKind.Terminal, isTeammateActor: false, actorDisplayLabel: "");
+            var p2Sum = new LandingTileThreatSummary(12, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0, false, false, false, false, false, "", "", false, "", 0, false, false, LandingCandidateKind.Terminal, isTeammateActor: true, actorDisplayLabel: "P2");
+            var p3Sum = new LandingTileThreatSummary(12, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0, false, false, false, false, false, "", "", false, "", 0, false, false, LandingCandidateKind.Terminal, isTeammateActor: true, actorDisplayLabel: "P3");
+            long k1 = DashedOverlayRenderer.MakeLandingPlacementKey(p1Sum, 0);
+            long k2 = DashedOverlayRenderer.MakeLandingPlacementKey(p2Sum, 0);
+            long k3 = DashedOverlayRenderer.MakeLandingPlacementKey(p3Sum, 0);
+            long k2Dup = DashedOverlayRenderer.MakeLandingPlacementKey(p2Sum, 1);
+            Assert.NotEqual(k1, k2);
+            Assert.NotEqual(k2, k3);
+            Assert.NotEqual(k1, k3);
+            Assert.NotEqual(k2, k2Dup);
 
             // 2) Idle HideAll (force: false) also releases any lingering glass cache.
             cacheDict[2] = dummyEntry;

@@ -10,7 +10,8 @@ param(
     [string]$ExpectedSdkVersion = "3.8.3",
     [string]$CsprojPath,
     [string]$SourceManifestPath,
-    [string[]]$ForbiddenPathSubstrings = @()
+    [string[]]$ForbiddenPathSubstrings = @(),
+    [string]$ExpectedCommitSha
 )
 
 $ErrorActionPreference = "Stop"
@@ -34,11 +35,17 @@ function Assert-GateEqual {
 function Assert-ThreePartVersion {
     param([string]$Value, [string]$Label)
     Assert-GateTrue (-not [string]::IsNullOrWhiteSpace($Value)) "$Label must be non-empty"
-    Assert-GateTrue ($Value -match '^\d+\.\d+\.\d+$') "$Label must be a strict 3-part X.Y.Z version (got '$Value')"
+    Assert-GateTrue ($Value -cmatch '\A\d+\.\d+\.\d+\z') "$Label must be a strict 3-part X.Y.Z version (got '$Value')"
 }
 
 Assert-ThreePartVersion $ExpectedVersion "ExpectedVersion"
 Assert-ThreePartVersion $ExpectedSdkVersion "ExpectedSdkVersion"
+$hasExpectedCommitSha = $PSBoundParameters.ContainsKey('ExpectedCommitSha')
+$expectedCommitShaNormalized = ""
+if ($hasExpectedCommitSha) {
+    Assert-GateTrue ($null -ne $ExpectedCommitSha -and $ExpectedCommitSha -cmatch '\A[0-9a-fA-F]{40}\z') "ExpectedCommitSha must be a strict 40-character hexadecimal git commit SHA with no whitespace or trailing newline (got '$ExpectedCommitSha')"
+    $expectedCommitShaNormalized = $ExpectedCommitSha.ToLowerInvariant()
+}
 Assert-GateTrue (Test-Path -LiteralPath $ZipPath -PathType Leaf) "Package ZIP not found: $ZipPath"
 Assert-GateTrue (Test-Path -LiteralPath $RefsDir -PathType Container) "Refs directory not found: $RefsDir"
 
@@ -111,9 +118,15 @@ try {
     Assert-GateEqual ($expectedAsmVersion.ToString()) $fileVerStr "Packaged DLL FileVersion"
 
     $productVerFull = [string]$dllFileVer.ProductVersion
-    $productVerBase = ($productVerFull -split '\+', 2)[0]
+    $productVerParts = $productVerFull -split '\+', 2
+    $productVerBase = $productVerParts[0]
     Assert-ThreePartVersion $productVerBase "Packaged DLL ProductVersion base"
     Assert-GateEqual $ExpectedVersion $productVerBase "Packaged DLL ProductVersion base (from '$productVerFull')"
+    if ($hasExpectedCommitSha) {
+        Assert-GateTrue ($productVerParts.Count -eq 2 -and $productVerParts[1] -cmatch '\A[0-9a-fA-F]{40}\z') "Packaged DLL ProductVersion must be '<X.Y.Z>+<exact-40-hex-commit-sha>' with no whitespace or trailing newline when -ExpectedCommitSha is specified (got '$productVerFull')"
+        $actualCommitSha = $productVerParts[1].ToLowerInvariant()
+        Assert-GateEqual "$ExpectedVersion+$expectedCommitShaNormalized" "$productVerBase+$actualCommitSha" "Packaged DLL ProductVersion exact version+commit"
+    }
 
     # 3. Load packaged DLL & SDK from memory (no file locks) and inspect actual [ModManifest] + MonsterPathController.Version
     $resolvedRefsDir = [System.IO.Path]::GetFullPath($RefsDir)

@@ -1408,9 +1408,12 @@ namespace MonsterPathPredictor.Core
                             {
                                 splitInRangeTiles = new HashSet<int>();
                                 splitOutOfRangeTiles = new HashSet<int>();
+                                int boundedRange = GetBoundedHeroRange(monster.HeroId);
+                                var forwardDists = LandingThreatSkillSimulator.ComputeDirectedForwardDistances(
+                                    ctx.Board, monster.CurrentLandId, boundedRange >= 0 ? boundedRange : int.MaxValue);
                                 void PartitionRangeTile(int tid)
                                 {
-                                    int td = LandingThreatSkillSimulator.DirectedDistance(ctx.Board, monster.CurrentLandId, tid);
+                                    int td = forwardDists.TryGetValue(tid, out int dVal) ? dVal : int.MaxValue;
                                     if (MatchesHeroRange(monster.HeroId, td)) splitInRangeTiles.Add(tid);
                                     else splitOutOfRangeTiles.Add(tid);
                                 }
@@ -2482,9 +2485,12 @@ namespace MonsterPathPredictor.Core
 
             var inSet = new HashSet<int>();
             var outSet = new HashSet<int>();
+            int boundedRange = GetBoundedHeroRange(h);
+            var forwardDists = LandingThreatSkillSimulator.ComputeDirectedForwardDistances(
+                ctx.Board, monster.CurrentLandId, boundedRange >= 0 ? boundedRange : int.MaxValue);
             void Classify(int tid)
             {
-                int td = LandingThreatSkillSimulator.DirectedDistance(ctx.Board, monster.CurrentLandId, tid);
+                int td = forwardDists.TryGetValue(tid, out int dVal) ? dVal : int.MaxValue;
                 if (MatchesHeroRange(h, td)) inSet.Add(tid);
                 else outSet.Add(tid);
             }
@@ -2513,9 +2519,11 @@ namespace MonsterPathPredictor.Core
             int winnerSlot)
         {
             var kept = new HashSet<int>();
+            var forwardDists = LandingThreatSkillSimulator.ComputeDirectedForwardDistances(
+                ctx.Board, bearLandId, MonsterDiceModel.CollectorBearRange);
             void Check(int tid)
             {
-                int d = LandingThreatSkillSimulator.DirectedDistance(ctx.Board, bearLandId, tid);
+                int d = forwardDists.TryGetValue(tid, out int dVal) ? dVal : int.MaxValue;
                 bool inBearRange = MatchesHeroRange(MonsterDiceModel.HeroIdCollectorBear_1073, d);
                 bool strictlyBeatsWinner = inBearRange && (d < winnerMinDist || (d == winnerMinDist && compSlot < winnerSlot));
                 if (!strictlyBeatsWinner) kept.Add(tid);
@@ -2566,9 +2574,10 @@ namespace MonsterPathPredictor.Core
             int minD = int.MaxValue;
             int maxD = -1;
             bool anyUnreachable = false;
+            var forwardDists = LandingThreatSkillSimulator.ComputeDirectedForwardDistances(board, fromLandId);
             void CheckTile(int tid)
             {
-                int d = LandingThreatSkillSimulator.DirectedDistance(board, fromLandId, tid);
+                int d = forwardDists.TryGetValue(tid, out int dVal) ? dVal : int.MaxValue;
                 if (d == int.MaxValue) { anyUnreachable = true; return; }
                 if (d < minD) minD = d;
                 if (d > maxD) maxD = d;
@@ -2654,10 +2663,13 @@ namespace MonsterPathPredictor.Core
                 bool anyIn = false, allIn = true, anyTile = false;
                 int minInRangeDist = int.MaxValue;
                 int maxInRangeDist = -1;
+                int boundedRange = GetBoundedHeroRange(h);
+                var forwardDists = LandingThreatSkillSimulator.ComputeDirectedForwardDistances(
+                    board, monster.CurrentLandId, boundedRange >= 0 ? boundedRange : int.MaxValue);
                 void ObserveTile(int tid)
                 {
                     anyTile = true;
-                    int d = LandingThreatSkillSimulator.DirectedDistance(board, monster.CurrentLandId, tid);
+                    int d = forwardDists.TryGetValue(tid, out int dVal) ? dVal : int.MaxValue;
                     bool inR = MatchesHeroRange(h, d);
                     if (inR)
                     {
@@ -2713,6 +2725,22 @@ namespace MonsterPathPredictor.Core
             bool ok = MatchesHeroRange(h, exact);
             canBeInRange = ok;
             guaranteedInRange = ok;
+        }
+
+        private static int GetBoundedHeroRange(int heroId)
+        {
+            switch (heroId)
+            {
+                case MonsterDiceModel.HeroIdHalberd_1010: return MonsterDiceModel.HalberdRange;
+                case MonsterDiceModel.HeroIdFirecracker_1016: return MonsterDiceModel.FirecrackerRange;
+                case MonsterDiceModel.HeroIdDreamAzusa_1026: return MonsterDiceModel.DreamDiscardRange;
+                case MonsterDiceModel.HeroIdLoudmouth_1031: return MonsterDiceModel.LoudmouthRange;
+                case MonsterDiceModel.HeroIdCrane_1045: return MonsterDiceModel.CraneTeleportRange;
+                case MonsterDiceModel.HeroIdGawuKid_1071: return MonsterDiceModel.GawuRange;
+                case MonsterDiceModel.HeroIdToyDino_1072: return MonsterDiceModel.ToyDinoRange;
+                case MonsterDiceModel.HeroIdCollectorBear_1073: return MonsterDiceModel.CollectorBearRange;
+                default: return -1;
+            }
         }
 
         private static bool MatchesHeroRange(int heroId, int dist)
@@ -2863,9 +2891,10 @@ namespace MonsterPathPredictor.Core
             int farthestTile = -1, farthestDist = -1;
             if (pinata != null && board.Contains(pinata.CurrentLandId))
             {
+                var forwardDists = LandingThreatSkillSimulator.ComputeDirectedForwardDistances(board, pinata.CurrentLandId);
                 for (int i = 0; i < allNodes.Count; i++)
                 {
-                    int d = LandingThreatSkillSimulator.DirectedDistance(board, pinata.CurrentLandId, allNodes[i]);
+                    int d = forwardDists.TryGetValue(allNodes[i], out int dVal) ? dVal : int.MaxValue;
                     int effD = d == int.MaxValue ? 999999 : d;
                     if (effD > farthestDist && !seen.Contains(allNodes[i]))
                     {

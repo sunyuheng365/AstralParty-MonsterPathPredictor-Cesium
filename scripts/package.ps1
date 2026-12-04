@@ -3,7 +3,8 @@ param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Release",
     [string]$OutputDir,
-    [string]$ExpectedVersion
+    [string]$ExpectedVersion,
+    [string]$ExpectedCommitSha
 )
 
 $ErrorActionPreference = "Stop"
@@ -27,7 +28,7 @@ if (Test-Path -LiteralPath $modProj -PathType Leaf) {
 }
 $version = if (-not [string]::IsNullOrWhiteSpace($csprojVersion)) { $csprojVersion } else { $sourceManifestVersion }
 if (-not [string]::IsNullOrWhiteSpace($ExpectedVersion)) {
-    if ($ExpectedVersion -notmatch '^\d+\.\d+\.\d+$') {
+    if ($ExpectedVersion -cnotmatch '\A\d+\.\d+\.\d+\z') {
         throw "ExpectedVersion must be a strict 3-part X.Y.Z version (got '$ExpectedVersion')."
     }
     if (-not [string]::Equals($version, $ExpectedVersion, [System.StringComparison]::Ordinal)) {
@@ -37,11 +38,19 @@ if (-not [string]::IsNullOrWhiteSpace($ExpectedVersion)) {
         throw "Version mismatch: MonsterPathPredictor.json version '$sourceManifestVersion' does not match ExpectedVersion '$ExpectedVersion'."
     }
 }
-if ($version -notmatch '^\d+\.\d+\.\d+$') {
+if ($version -cnotmatch '\A\d+\.\d+\.\d+\z') {
     throw "Release version must be a strict 3-part X.Y.Z version (got '$version')."
 }
 if (-not [string]::IsNullOrWhiteSpace($csprojVersion) -and -not [string]::Equals($sourceManifestVersion, $csprojVersion, [System.StringComparison]::Ordinal)) {
     throw "Version mismatch: MonsterPathPredictor.csproj <Version> ('$csprojVersion') != MonsterPathPredictor.json version ('$sourceManifestVersion')."
+}
+$hasExpectedCommitSha = $PSBoundParameters.ContainsKey('ExpectedCommitSha')
+$expectedCommitShaNormalized = ""
+if ($hasExpectedCommitSha) {
+    if ($null -eq $ExpectedCommitSha -or $ExpectedCommitSha -cnotmatch '\A[0-9a-fA-F]{40}\z') {
+        throw "ExpectedCommitSha must be a strict 40-character hexadecimal git commit SHA with no whitespace or trailing newline (got '$ExpectedCommitSha')."
+    }
+    $expectedCommitShaNormalized = $ExpectedCommitSha.ToLowerInvariant()
 }
 
 Write-Host "=== Running unit tests ==="
@@ -122,6 +131,9 @@ try {
         "-CsprojPath", $modProj,
         "-SourceManifestPath", $manifestPath
     )
+    if ($hasExpectedCommitSha) {
+        $gateArgs += @("-ExpectedCommitSha", $expectedCommitShaNormalized)
+    }
     Write-Host "=== Verifying packaged ZIP release gate (v$version) ==="
     & $psExe @gateArgs
     if ($LASTEXITCODE -ne 0) {

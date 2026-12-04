@@ -5155,16 +5155,17 @@ namespace MonsterPathPredictor.Tests
             Assert.True(LandingTileThreatSummary.SeverityRank(LandingThreatSeverity.Uncertain) >
                         LandingTileThreatSummary.SeverityRank(LandingThreatSeverity.Safe));
 
-            // 5) Version sync: [ModManifest], AssemblyInformationalVersion, SdkManifest.Serialize all report 1.4.0!
+            // 5) Version sync: [ModManifest], AssemblyInformationalVersion, SdkManifest.Serialize all agree with canonical ModReleaseVersion.Value!
             var modAsm = typeof(ModEntry).Assembly;
             var modAttr = (CesiumLoader.SDK.Manifests.ModManifestAttribute)System.Attribute.GetCustomAttribute(modAsm, typeof(CesiumLoader.SDK.Manifests.ModManifestAttribute));
             Assert.NotNull(modAttr);
-            Assert.Equal("1.4.0", modAttr.Version);
+            Assert.Matches(@"^\d+\.\d+\.\d+$", ModReleaseVersion.Value);
+            Assert.Equal(ModReleaseVersion.Value, modAttr.Version);
             var infoVerAttr = (System.Reflection.AssemblyInformationalVersionAttribute)System.Attribute.GetCustomAttribute(modAsm, typeof(System.Reflection.AssemblyInformationalVersionAttribute));
             Assert.NotNull(infoVerAttr);
-            Assert.Equal("1.4.0", infoVerAttr.InformationalVersion.Split('+')[0]);
+            Assert.Equal(ModReleaseVersion.Value, infoVerAttr.InformationalVersion.Split('+')[0]);
             string serialized = CesiumLoader.SDK.Manifests.SdkManifest.Serialize(modAttr, "MonsterPathPredictor");
-            Assert.Contains("\"version\":\"1.4.0\"", serialized, StringComparison.Ordinal);
+            Assert.Contains($"\"version\":\"{ModReleaseVersion.Value}\"", serialized, StringComparison.Ordinal);
         }
         [Fact]
         public void V14_Batch3_TeammateSafeBadgeAndIdleAllPlayerCards()
@@ -5365,27 +5366,31 @@ namespace MonsterPathPredictor.Tests
             var vRows = PopupPagination.BuildVirtualRows(playerCount: 2, hasLivingSelected: false, neighborCount: 0, maxContentH: 300f, contentW: 260f, out _, out _);
             Assert.Contains(vRows, r => r.Kind == PopupPagination.VirtualRowKind.HideIdleOnTeammateMoveToggle);
 
-            // 5) Single-source version 1.4.0 sync across ModReleaseVersion, [ModManifest], in-game MonsterPathController.Version,
-            //    AssemblyInformationalVersion, SdkManifest.Serialize, build-generated JSON & source sidecar JSON (strict 3-part X.Y.Z; SDK stays 3.8.3)!
+            // 5) Single-source version sync across csproj <Version>, ModReleaseVersion, [ModManifest], in-game MonsterPathController.Version,
+            //    AssemblyInformationalVersion, SdkManifest.Serialize, and source sidecar JSON (strict 3-part X.Y.Z; SDK stays 3.8.3)!
             var modAsm = typeof(ModEntry).Assembly;
             var modAttr = (CesiumLoader.SDK.Manifests.ModManifestAttribute)System.Attribute.GetCustomAttribute(modAsm, typeof(CesiumLoader.SDK.Manifests.ModManifestAttribute));
             Assert.NotNull(modAttr);
-            Assert.Matches(@"^\d+\.\d+\.\d+$", modAttr.Version);
-            Assert.Equal("1.4.0", modAttr.Version);
-            Assert.Equal("3.8.3", modAttr.SdkVersion);
+            string csprojText = System.IO.File.ReadAllText(System.IO.Path.Combine(repoRoot, "src", "MonsterPathPredictor", "MonsterPathPredictor.csproj"));
+            var csprojVerMatch = System.Text.RegularExpressions.Regex.Match(csprojText, @"<Version>([^<]+)</Version>");
+            Assert.True(csprojVerMatch.Success);
+            string canonicalVersion = csprojVerMatch.Groups[1].Value.Trim();
+            Assert.Matches(@"^\d+\.\d+\.\d+$", canonicalVersion);
+            Assert.Equal(ModReleaseVersion.Value, canonicalVersion);
             Assert.Equal(ModReleaseVersion.Value, modAttr.Version);
+            Assert.Equal("3.8.3", modAttr.SdkVersion);
             Assert.Equal(ModReleaseVersion.SdkVersion, modAttr.SdkVersion);
             var ctrlInst = (MonsterPathController)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MonsterPathController));
             Assert.Matches(@"^\d+\.\d+\.\d+$", ctrlInst.Version);
-            Assert.Equal(modAttr.Version, ctrlInst.Version);
+            Assert.Equal(canonicalVersion, ctrlInst.Version);
             var infoVerAttr = (System.Reflection.AssemblyInformationalVersionAttribute)System.Attribute.GetCustomAttribute(modAsm, typeof(System.Reflection.AssemblyInformationalVersionAttribute));
             Assert.NotNull(infoVerAttr);
-            Assert.Equal("1.4.0", infoVerAttr.InformationalVersion.Split('+')[0]);
+            Assert.Equal(canonicalVersion, infoVerAttr.InformationalVersion.Split('+')[0]);
             string serialized = CesiumLoader.SDK.Manifests.SdkManifest.Serialize(modAttr, "MonsterPathPredictor");
-            Assert.Contains("\"version\":\"1.4.0\"", serialized, StringComparison.Ordinal);
+            Assert.Contains($"\"version\":\"{canonicalVersion}\"", serialized, StringComparison.Ordinal);
             Assert.Contains("\"sdkVersion\":\"3.8.3\"", serialized, StringComparison.Ordinal);
             string sidecarJson = System.IO.File.ReadAllText(System.IO.Path.Combine(repoRoot, "src", "MonsterPathPredictor", "MonsterPathPredictor.json"));
-            Assert.Contains("\"version\": \"1.4.0\"", sidecarJson, StringComparison.Ordinal);
+            Assert.Contains($"\"version\": \"{canonicalVersion}\"", sidecarJson, StringComparison.Ordinal);
             Assert.Contains("\"sdkVersion\": \"3.8.3\"", sidecarJson, StringComparison.Ordinal);
 
             // 6) Batch 1 CD contract: unknown CD defaults to ready (WillCast), known CD > 0 strictly WillNotCast!

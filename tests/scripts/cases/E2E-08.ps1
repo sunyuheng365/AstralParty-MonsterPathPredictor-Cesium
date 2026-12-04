@@ -133,11 +133,11 @@ try {
     $gateBadJsonA = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
         '-ZipPath', $tamperedZip, '-ExpectedVersion', '1.1.6', '-RefsDir', $Ctx.ProtocolDir
     )
-    Assert-True ($gateBadJsonA.ExitCode -ne 0) "8B-1a gate MUST reject tampered 1.1.6 JSON vs compiled 1.4.0 DLL when ExpectedVersion=1.1.6"
+    Assert-True ($gateBadJsonA.ExitCode -ne 0) "8B-1a gate MUST reject tampered 1.1.6 JSON vs compiled $($Ctx.ExpectedVersion) DLL when ExpectedVersion=1.1.6"
     $gateBadJsonB = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
         '-ZipPath', $tamperedZip, '-ExpectedVersion', $Ctx.ExpectedVersion, '-RefsDir', $Ctx.ProtocolDir
     )
-    Assert-True ($gateBadJsonB.ExitCode -ne 0) "8B-1b gate MUST reject tampered 1.1.6 JSON vs compiled 1.4.0 DLL when ExpectedVersion=$($Ctx.ExpectedVersion)"
+    Assert-True ($gateBadJsonB.ExitCode -ne 0) "8B-1b gate MUST reject tampered 1.1.6 JSON vs compiled $($Ctx.ExpectedVersion) DLL when ExpectedVersion=$($Ctx.ExpectedVersion)"
 
     # 8B-2: Deliberate mismatch interception #2 — tag/ExpectedVersion mismatch & non-3-part formats rejected!
     foreach ($badExpected in @('9.9.9', "$($Ctx.ExpectedVersion).0", '1.4')) {
@@ -185,12 +185,179 @@ try {
     [System.IO.File]::WriteAllText($sbSentinelZip, 'SENTINEL-DO-NOT-PUBLISH-MISMATCHED-ZIP', [System.Text.UTF8Encoding]::new($false))
     $sbSentinelHash = Get-FileSha256 $sbSentinelZip
     $rPkgMismatch = Invoke-PsScriptFile -ScriptPath (Join-Path $sbRoot 'scripts\package.ps1') -WorkingDirectory $sbRoot -ScriptArgs @('-Configuration', 'Release')
-    Assert-True ($rPkgMismatch.ExitCode -ne 0) "8B-3 normal package.ps1 MUST reject DLL (1.4.0) vs JSON/csproj (1.1.6) mismatch. Output:`n$($rPkgMismatch.Combined)"
+    Assert-True ($rPkgMismatch.ExitCode -ne 0) "8B-3 normal package.ps1 MUST reject DLL ($($Ctx.ExpectedVersion)) vs JSON/csproj (1.1.6) mismatch. Output:`n$($rPkgMismatch.Combined)"
     Assert-Contains $rPkgMismatch.Combined 'RELEASE GATE FAILED' "8B-3 package.ps1 must fail via actual-ZIP release gate"
     Assert-Equal $sbSentinelHash (Get-FileSha256 $sbSentinelZip) "8B-3 existing sentinel ZIP must stay byte-identical when release gate rejects"
     Assert-NoMatchingFiles -Directory (Join-Path $sbRoot 'dist') -Patterns @('stage-*', '*.tmp', '*.bak') -Message "8B-3 clean sandbox dist after gate rejection"
 
-    return "ZIP verified (v$($Ctx.ExpectedVersion)): 3 forward-slash entries, exact Assembly/File/Product/ModManifest/Controller.Version/PackageJson/Csproj (sdk 3.8.3), MZ DLL (0 path leaks), + 3 mismatch gates intercepted"
+    # 8C (v1.4.1 K1): Optional -ExpectedCommitSha exact ProductVersion suffix pinning on BOTH verify-release-zip.ps1 and package.ps1,
+    # preserving positional compatibility, rejecting explicit empty/whitespace pins, and exercising plain vs SHA-bearing metadata separately!
+    $csprojFullPath = Join-Path $Ctx.RepoRoot 'src\MonsterPathPredictor\MonsterPathPredictor.csproj'
+    $srcManifestFullPath = Join-Path $Ctx.RepoRoot 'src\MonsterPathPredictor\MonsterPathPredictor.json'
+
+    # 8C-0: Positional compatibility — 6th positional argument MUST still bind to -CsprojPath (NOT -ExpectedCommitSha)!
+    $gatePosOk = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
+        $distZip, $Ctx.ExpectedVersion, $Ctx.ProtocolDir, $Ctx.ModId, '3.8.3', $csprojFullPath, $srcManifestFullPath
+    )
+    Assert-Equal 0 $gatePosOk.ExitCode "8C-0 positional invocation (6th arg = CsprojPath) must remain backward compatible. Output:`n$($gatePosOk.Combined)"
+
+    # Helper to build an isolated Release ZIP (plain or explicit SHA) without touching repo bin/obj
+    function Build-IsolatedMetadataZip {
+        param([string]$Tag, [string[]]$ExtraMsbuildProps)
+        $isoObj = Join-Path $tmp ("obj-" + $Tag + "\")
+        $isoBin = Join-Path $tmp ("bin-" + $Tag + "\")
+        $isoZip = Join-Path $tmp ("MonsterPathPredictor-" + $Tag + ".zip")
+        $bArgs = @('build', $csprojFullPath, '-c', 'Release', '--no-restore', '--nologo', '-v', 'quiet',
+            "-p:IntermediateOutputPath=$isoObj", "-p:OutputPath=$isoBin") + $ExtraMsbuildProps
+        $bRes = Invoke-ExternalProcess -FileName 'dotnet' -Arguments $bArgs -WorkingDirectory $Ctx.RepoRoot
+        Assert-Equal 0 $bRes.ExitCode "8C isolated build ($Tag) failed. Output:`n$($bRes.Combined)"
+        $z = [System.IO.Compression.ZipFile]::Open($isoZip, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($f in @('MonsterPathPredictor.dll', 'MonsterPathPredictor.json', 'config.json')) {
+                $p = Join-Path $isoBin $f
+                Assert-True (Test-Path -LiteralPath $p -PathType Leaf) "8C isolated build ($Tag) missing $f"
+                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $p, "MonsterPathPredictor/$f", [System.IO.Compression.CompressionLevel]::Optimal)
+            }
+        } finally { $z.Dispose() }
+        return [pscustomobject]@{ ZipPath = $isoZip; DllPath = (Join-Path $isoBin 'MonsterPathPredictor.dll') }
+    }
+
+    $productVerFull = [string]$dllFileVer.ProductVersion
+    $pvSplit = $productVerFull -split '\+', 2
+    if ($pvSplit.Count -eq 2 -and $pvSplit[1] -cmatch '\A[0-9a-fA-F]{40}\z') {
+        $shaZip = $distZip
+        $shaDllPath = $extDll
+        $actualSha = $pvSplit[1].ToLowerInvariant()
+        $plainBuild = Build-IsolatedMetadataZip -Tag 'plain' -ExtraMsbuildProps @('-p:IncludeSourceRevisionInInformationalVersion=false')
+        $plainZip = $plainBuild.ZipPath
+    } else {
+        # Valid plain local build (no +sha): test omitted pin against $distZip and build an isolated SHA-bearing ZIP separately!
+        Assert-Equal $Ctx.ExpectedVersion $productVerFull "8C plain local build ProductVersion must equal ExpectedVersion"
+        $plainZip = $distZip
+        $actualSha = '0123456789abcdef0123456789abcdef01234567'
+        $shaBuild = Build-IsolatedMetadataZip -Tag 'sha' -ExtraMsbuildProps @("-p:SourceRevisionId=$actualSha")
+        $shaZip = $shaBuild.ZipPath
+        $shaDllPath = $shaBuild.DllPath
+    }
+    $wrongSha = if ($actualSha -ne ('f' * 40)) { 'f' * 40 } else { 'e' * 40 }
+
+    # 8C-1: SHA-bearing ZIP — matching lowercase & uppercase pins pass; wrong, short, empty, and whitespace pins fail!
+    $gateShaOk = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
+        '-ZipPath', $shaZip, '-ExpectedVersion', $Ctx.ExpectedVersion, '-RefsDir', $Ctx.ProtocolDir, '-ExpectedCommitSha', $actualSha
+    )
+    Assert-Equal 0 $gateShaOk.ExitCode "8C-1a verify-release-zip.ps1 must accept matching lowercase -ExpectedCommitSha. Output:`n$($gateShaOk.Combined)"
+
+    $gateShaUpperOk = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
+        '-ZipPath', $shaZip, '-ExpectedVersion', $Ctx.ExpectedVersion, '-RefsDir', $Ctx.ProtocolDir, '-ExpectedCommitSha', $actualSha.ToUpperInvariant()
+    )
+    Assert-Equal 0 $gateShaUpperOk.ExitCode "8C-1b verify-release-zip.ps1 must accept matching uppercase -ExpectedCommitSha. Output:`n$($gateShaUpperOk.Combined)"
+
+    $gateShaWrong = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
+        '-ZipPath', $shaZip, '-ExpectedVersion', $Ctx.ExpectedVersion, '-RefsDir', $Ctx.ProtocolDir, '-ExpectedCommitSha', $wrongSha
+    )
+    Assert-True ($gateShaWrong.ExitCode -ne 0) "8C-2a verify-release-zip.ps1 MUST reject wrong -ExpectedCommitSha at same version ($($Ctx.ExpectedVersion))"
+    Assert-Contains $gateShaWrong.Combined 'RELEASE GATE FAILED' "8C-2a wrong SHA rejection must report RELEASE GATE FAILED"
+
+    foreach ($badSha in @('deadbeef', '', '   ', " $actualSha ")) {
+        $gateBadSha = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
+            '-ZipPath', $shaZip, '-ExpectedVersion', $Ctx.ExpectedVersion, '-RefsDir', $Ctx.ProtocolDir, '-ExpectedCommitSha', $badSha
+        )
+        Assert-True ($gateBadSha.ExitCode -ne 0) "8C-2b verify-release-zip.ps1 MUST reject invalid/empty/padded -ExpectedCommitSha='$badSha'"
+    }
+    # 8C-2c: Exact 41-char trailing-LF pin (and trailing-LF version + trailing-LF ProductVersion suffix) MUST be rejected by \A...\z!
+    $lfVerifyCmd = @"
+`$pin = '$actualSha' + [char]10
+& '$($verifyScript.Replace("'", "''"))' -ZipPath '$($shaZip.Replace("'", "''"))' -ExpectedVersion '$($Ctx.ExpectedVersion)' -RefsDir '$($Ctx.ProtocolDir.Replace("'", "''"))' -ExpectedCommitSha `$pin
+"@
+    $gateLfPin = Invoke-PsScriptCommand -Command $lfVerifyCmd -WorkingDirectory $Ctx.RepoRoot
+    Assert-True ($gateLfPin.ExitCode -ne 0) "8C-2c verify-release-zip.ps1 MUST reject 41-char trailing-LF -ExpectedCommitSha"
+    Assert-Contains $gateLfPin.Combined 'trailing newline' "8C-2c verify-release-zip.ps1 trailing-LF rejection must hit strict SHA gate"
+
+    $lfVerCmd = @"
+`$v = '$($Ctx.ExpectedVersion)' + [char]10
+& '$($verifyScript.Replace("'", "''"))' -ZipPath '$($shaZip.Replace("'", "''"))' -ExpectedVersion `$v -RefsDir '$($Ctx.ProtocolDir.Replace("'", "''"))'
+"@
+    $gateLfVer = Invoke-PsScriptCommand -Command $lfVerCmd -WorkingDirectory $Ctx.RepoRoot
+    Assert-True ($gateLfVer.ExitCode -ne 0) "8C-2d verify-release-zip.ps1 MUST reject trailing-LF -ExpectedVersion"
+    Assert-Contains $gateLfVer.Combined 'RELEASE GATE FAILED' "8C-2d verify-release-zip.ps1 trailing-LF version rejection must hit version gate"
+
+    $lfSuffixBuild = Build-IsolatedMetadataZip -Tag 'lfsha' -ExtraMsbuildProps @("-p:IncludeSourceRevisionInInformationalVersion=false", "-p:InformationalVersion=$($Ctx.ExpectedVersion)+$actualSha%0A")
+    $gateLfSuffix = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
+        '-ZipPath', $lfSuffixBuild.ZipPath, '-ExpectedVersion', $Ctx.ExpectedVersion, '-RefsDir', $Ctx.ProtocolDir, '-ExpectedCommitSha', $actualSha
+    )
+    Assert-True ($gateLfSuffix.ExitCode -ne 0) "8C-2e verify-release-zip.ps1 MUST reject DLL ProductVersion carrying trailing-LF +sha suffix"
+    Assert-Contains $gateLfSuffix.Combined 'RELEASE GATE FAILED' "8C-2e DLL trailing-LF ProductVersion suffix rejection must hit RELEASE GATE FAILED"
+
+    # 8C-3: Plain local build ZIP (ProductVersion = "1.4.1", no +sha) — omitted pin PASSES, supplied valid pin FAILS!
+    $gatePlainOmit = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
+        '-ZipPath', $plainZip, '-ExpectedVersion', $Ctx.ExpectedVersion, '-RefsDir', $Ctx.ProtocolDir
+    )
+    Assert-Equal 0 $gatePlainOmit.ExitCode "8C-3a plain local build ZIP must pass when -ExpectedCommitSha is omitted. Output:`n$($gatePlainOmit.Combined)"
+
+    $gatePlainPinned = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
+        '-ZipPath', $plainZip, '-ExpectedVersion', $Ctx.ExpectedVersion, '-RefsDir', $Ctx.ProtocolDir, '-ExpectedCommitSha', $actualSha
+    )
+    Assert-True ($gatePlainPinned.ExitCode -ne 0) "8C-3b plain local build ZIP without +sha MUST fail when -ExpectedCommitSha is supplied"
+    Assert-Contains $gatePlainPinned.Combined 'RELEASE GATE FAILED' "8C-3b plain build pin failure must report RELEASE GATE FAILED"
+
+    # 8C-4: Normal package.ps1 path with same-version sandbox — wrong/empty SHA preserves sentinel ZIP; matching SHA and omitted SHA both succeed!
+    Copy-Item -LiteralPath $shaDllPath -Destination (Join-Path $sbRoot 'src\MonsterPathPredictor\stale-built.dll') -Force
+    $sbShaJson = [System.IO.File]::ReadAllText($srcManifestFullPath, [System.Text.Encoding]::UTF8)
+    [System.IO.File]::WriteAllText((Join-Path $sbRoot 'src\MonsterPathPredictor\MonsterPathPredictor.json'), $sbShaJson, [System.Text.UTF8Encoding]::new($false))
+    $sbShaCsproj = @"
+<Project>
+  <PropertyGroup>
+    <Version>$($Ctx.ExpectedVersion)</Version>
+  </PropertyGroup>
+  <Target Name="Build">
+    <MakeDir Directories="`$(MSBuildProjectDirectory)\bin\`$(Configuration)\netstandard2.0" />
+    <Copy SourceFiles="`$(MSBuildProjectDirectory)\stale-built.dll" DestinationFiles="`$(MSBuildProjectDirectory)\bin\`$(Configuration)\netstandard2.0\MonsterPathPredictor.dll" />
+    <Copy SourceFiles="`$(MSBuildProjectDirectory)\MonsterPathPredictor.json" DestinationFolder="`$(MSBuildProjectDirectory)\bin\`$(Configuration)\netstandard2.0" />
+    <Copy SourceFiles="`$(MSBuildProjectDirectory)\config.json" DestinationFolder="`$(MSBuildProjectDirectory)\bin\`$(Configuration)\netstandard2.0" />
+  </Target>
+</Project>
+"@
+    [System.IO.File]::WriteAllText((Join-Path $sbRoot 'src\MonsterPathPredictor\MonsterPathPredictor.csproj'), $sbShaCsproj, [System.Text.UTF8Encoding]::new($false))
+    $sbShaSentinelZip = Join-Path $sbRoot "dist\$($Ctx.DistZipName)"
+    [System.IO.File]::WriteAllText($sbShaSentinelZip, 'SENTINEL-DO-NOT-PUBLISH-WRONG-SHA-ZIP', [System.Text.UTF8Encoding]::new($false))
+    $sbShaSentinelHash = Get-FileSha256 $sbShaSentinelZip
+
+    $rPkgWrongSha = Invoke-PsScriptFile -ScriptPath (Join-Path $sbRoot 'scripts\package.ps1') -WorkingDirectory $sbRoot -ScriptArgs @(
+        '-Configuration', 'Release', '-ExpectedVersion', $Ctx.ExpectedVersion, '-ExpectedCommitSha', $wrongSha
+    )
+    Assert-True ($rPkgWrongSha.ExitCode -ne 0) "8C-4a package.ps1 MUST reject wrong -ExpectedCommitSha at same version ($($Ctx.ExpectedVersion))"
+    Assert-Contains $rPkgWrongSha.Combined 'RELEASE GATE FAILED' "8C-4a package.ps1 wrong SHA must fail via actual-ZIP release gate"
+    Assert-Equal $sbShaSentinelHash (Get-FileSha256 $sbShaSentinelZip) "8C-4a sentinel ZIP must stay byte-identical when -ExpectedCommitSha mismatches"
+    Assert-NoMatchingFiles -Directory (Join-Path $sbRoot 'dist') -Patterns @('stage-*', '*.tmp', '*.bak') -Message "8C-4a clean sandbox dist after wrong-SHA rejection"
+
+    foreach ($badPkgSha in @('', '   ')) {
+        $rPkgBadSha = Invoke-PsScriptFile -ScriptPath (Join-Path $sbRoot 'scripts\package.ps1') -WorkingDirectory $sbRoot -ScriptArgs @(
+            '-Configuration', 'Release', '-ExpectedVersion', $Ctx.ExpectedVersion, '-ExpectedCommitSha', $badPkgSha
+        )
+        Assert-True ($rPkgBadSha.ExitCode -ne 0) "8C-4b package.ps1 MUST reject explicitly supplied empty/whitespace -ExpectedCommitSha"
+        Assert-Equal $sbShaSentinelHash (Get-FileSha256 $sbShaSentinelZip) "8C-4b sentinel ZIP must stay byte-identical when invalid -ExpectedCommitSha is supplied"
+    }
+    $lfPkgCmd = @"
+`$pin = '$actualSha' + [char]10
+& '$((Join-Path $sbRoot 'scripts\package.ps1').Replace("'", "''"))' -Configuration Release -ExpectedVersion '$($Ctx.ExpectedVersion)' -ExpectedCommitSha `$pin
+"@
+    $rPkgLfSha = Invoke-PsScriptCommand -Command $lfPkgCmd -WorkingDirectory $sbRoot
+    Assert-True ($rPkgLfSha.ExitCode -ne 0) "8C-4b-lf package.ps1 MUST reject 41-char trailing-LF -ExpectedCommitSha"
+    Assert-Contains $rPkgLfSha.Combined 'trailing newline' "8C-4b-lf package.ps1 trailing-LF rejection must hit strict SHA gate"
+    Assert-Equal $sbShaSentinelHash (Get-FileSha256 $sbShaSentinelZip) "8C-4b-lf sentinel ZIP must stay byte-identical when trailing-LF -ExpectedCommitSha is supplied"
+
+    $rPkgMatchSha = Invoke-PsScriptFile -ScriptPath (Join-Path $sbRoot 'scripts\package.ps1') -WorkingDirectory $sbRoot -ScriptArgs @(
+        '-Configuration', 'Release', '-ExpectedVersion', $Ctx.ExpectedVersion, '-ExpectedCommitSha', $actualSha
+    )
+    Assert-Equal 0 $rPkgMatchSha.ExitCode "8C-4c package.ps1 must pass when -ExpectedCommitSha matches. Output:`n$($rPkgMatchSha.Combined)"
+    Assert-True ((Get-FileSha256 $sbShaSentinelZip) -ne $sbShaSentinelHash) "8C-4c package.ps1 with matching SHA must publish updated ZIP"
+
+    $rPkgOmitSha = Invoke-PsScriptFile -ScriptPath (Join-Path $sbRoot 'scripts\package.ps1') -WorkingDirectory $sbRoot -ScriptArgs @(
+        '-Configuration', 'Release', '-ExpectedVersion', $Ctx.ExpectedVersion
+    )
+    Assert-Equal 0 $rPkgOmitSha.ExitCode "8C-4d package.ps1 must pass when -ExpectedCommitSha is omitted. Output:`n$($rPkgOmitSha.Combined)"
+
+    return "ZIP verified (v$($Ctx.ExpectedVersion)): 3 forward-slash entries, exact Assembly/File/Product+SHA/ModManifest/Controller.Version/PackageJson/Csproj (sdk 3.8.3), MZ DLL (0 path leaks), + 3 version gates & K1 plain/SHA/positional gates verified"
 } finally {
     Remove-E2ETempDir -Path $tmp
 }

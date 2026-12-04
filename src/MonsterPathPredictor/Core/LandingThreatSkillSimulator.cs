@@ -870,7 +870,11 @@ namespace MonsterPathPredictor.Core
                     ? "铜盏仙鹤传送触发"
                     : inheritedSwallowCause;
 
-                int[] missedCraneLandsWhenBaseMisses = uncertainUnplacedTmTpBits != 0u
+                int uncertainUnplacedCount = 0;
+                uint tmpUnc = uncertainUnplacedTmTpBits;
+                while (tmpUnc != 0u) { uncertainUnplacedCount++; tmpUnc &= (tmpUnc - 1u); }
+                bool allUncertainUnplacedBranched = uncertainUnplacedCount > 0 && uncertainUnplacedCount <= 4;
+                int[] missedCraneLandsWhenBaseMisses = allUncertainUnplacedBranched
                     ? SkillSimulationState.UnionSorted(state.UnplacedTeammateMissedCraneLands, new[] { m.CurrentLandId })
                     : state.UnplacedTeammateMissedCraneLands;
 
@@ -1057,6 +1061,41 @@ namespace MonsterPathPredictor.Core
                         unknownTeleportCanChangeIn4 = true;
                     }
                 }
+                bool unplacedCanChangeIn4 = false;
+                if (!anyKnownPlayerIn4)
+                {
+                    ClassifyUnplacedLivingTeammatesInState(
+                        board, actor, trackedTeammates, state, allHypotheticalPlayers,
+                        out bool hasUnplacedImmune, out bool hasUnplacedSkillTarget);
+                    if (hasUnplacedImmune || hasUnplacedSkillTarget)
+                    {
+                        bool immuneIn4 = false, immuneOut4 = false;
+                        if (hasUnplacedImmune)
+                        {
+                            AnalyzeLonelyUnplacedReachability(
+                                board, m.CurrentLandId, missedCraneLands: null,
+                                out immuneIn4, out immuneOut4);
+                        }
+                        bool skillIn4 = false, skillOut4 = false;
+                        if (hasUnplacedSkillTarget)
+                        {
+                            AnalyzeLonelyUnplacedReachability(
+                                board, m.CurrentLandId, state.UnplacedTeammateMissedCraneLands,
+                                out skillIn4, out skillOut4);
+                        }
+                        bool canAnyIn4 = (hasUnplacedImmune && immuneIn4) || (hasUnplacedSkillTarget && skillIn4);
+                        bool canAllOut4 = (!hasUnplacedImmune || immuneOut4) && (!hasUnplacedSkillTarget || skillOut4);
+                        if (canAnyIn4 && !canAllOut4)
+                        {
+                            anyKnownPlayerIn4 = true;
+                            unknownTeleportCanChangeIn4 = false;
+                        }
+                        else if (canAnyIn4 && canAllOut4)
+                        {
+                            unplacedCanChangeIn4 = true;
+                        }
+                    }
+                }
                 int desired = anyKnownPlayerIn4 ? 0 : 1;
                 // R1-M1: Hidden buff 10481102 state comes from LonelyHasteTracker (HasLonelyHasteKnown),
                 // independently of visible BuffContainer completeness and signed negative ExtraAddMovePoint!
@@ -1087,16 +1126,17 @@ namespace MonsterPathPredictor.Core
                         branchCauseLabel: "孤寂增益状态待确认",
                         gainedSwallowHaste: gainedSwallow));
                 }
-                if (unknownTeleportCanChangeIn4)
+                if (unknownTeleportCanChangeIn4 || unplacedCanChangeIn4)
                 {
-                    // Unknown teleport destination might land within d <= 4, suppressing the +2 Lonely grant.
+                    // Unknown teleport destination OR unplaced living teammate might stand within d <= 4, suppressing the +2 Lonely grant.
                     long suppDelta = (long)MonsterDiceModel.LonelyMoveBonus * (0 - held);
                     var suppDist = BuildDistribution(m.DiceMode, baseAdd + suppDelta, baseDec);
                     string suppProv = BuildProvenance(gainedSwallow, (int)suppDelta, false, state.IsActorTeleported);
                     branches.Add(new TurnPreRollBranch(
                         state, suppDist, actorLandBefore, false, false, false, 0u,
-                        hasUnresolvedPreRoll: true, isPrimaryBaseline: false, suppProv, string.Empty,
-                        branchCauseLabel: "传送落点待确认",
+                        hasUnresolvedPreRoll: forceUnresolved || unknownTeleportCanChangeIn4,
+                        isPrimaryBaseline: false, suppProv, string.Empty,
+                        branchCauseLabel: unknownTeleportCanChangeIn4 ? "传送落点待确认" : "未落位队友可能抑制孤寂",
                         gainedSwallowHaste: gainedSwallow));
                     if (canAmbiguouslyHold)
                     {
@@ -1106,7 +1146,7 @@ namespace MonsterPathPredictor.Core
                         branches.Add(new TurnPreRollBranch(
                             state, suppHeldDist, actorLandBefore, false, false, false, 0u,
                             hasUnresolvedPreRoll: true, isPrimaryBaseline: false, suppHeldProv, string.Empty,
-                            branchCauseLabel: "传送落点与孤寂状态待确认",
+                            branchCauseLabel: unknownTeleportCanChangeIn4 ? "传送落点与孤寂状态待确认" : "未落位队友与孤寂状态待确认",
                             gainedSwallowHaste: gainedSwallow));
                     }
                 }
@@ -1405,6 +1445,13 @@ namespace MonsterPathPredictor.Core
 
             if (trackedTeammates != null)
             {
+                HashSet<int> excludedByMissedCranes = null;
+                HashSet<int> craneReach = null;
+                bool unplacedCraneReachComputed = false;
+                bool cachedAnyNode = false;
+                bool cachedAnyInRange = false;
+                bool cachedAllInRange = true;
+
                 for (int ti = 0; ti < trackedTeammates.Count && ti < 10; ti++)
                 {
                     if ((state.AliveTeammatesMask & (1UL << ti)) == 0UL) continue;
@@ -1421,24 +1468,38 @@ namespace MonsterPathPredictor.Core
                     int tmLand = ResolvePlayerEffectiveLand(board, tm, tm.LandId, state.IsTeammateTeleported(ti));
                     if (!craneUnplaced && (tmLand < 0 || !board.Contains(tmLand)))
                     {
-                        // Re-review #12 (High #1) + Re-review #13 (High #3): Check remaining feasible tiles (excluding
-                        // tiles within <= 3 of earlier placed Cranes missed on this branch!).
-                        bool anyNode = false;
-                        bool anyInRange = false;
-                        bool allInRange = true;
-                        foreach (var bNode in board.ActiveNodes())
+                        // Re-review #12 (High #1) + Re-review #13 (High #3) + v1.4.1 Re-review #4 (#3):
+                        // Compute bounded radius-3 forward balls ONCE instead of per-tile reverse SPFs.
+                        if (!unplacedCraneReachComputed)
                         {
-                            if (IsTileExcludedByMissedCranes(board, bNode.Id, state.UnplacedTeammateMissedCraneLands))
-                                continue;
-                            anyNode = true;
-                            if (DirectedDistance(board, craneLandId, bNode.Id) <= MonsterDiceModel.CraneTeleportRange)
-                                anyInRange = true;
-                            else
-                                allInRange = false;
-                            if (anyInRange && !allInRange) break;
+                            unplacedCraneReachComputed = true;
+                            excludedByMissedCranes = CollectDirectedReachableWithin(board, state.UnplacedTeammateMissedCraneLands, MonsterDiceModel.CraneTeleportRange);
+                            craneReach = CollectDirectedReachableWithin(board, craneLandId, MonsterDiceModel.CraneTeleportRange);
+                            if (craneReach != null)
+                            {
+                                foreach (int rid in craneReach)
+                                {
+                                    if (excludedByMissedCranes == null || !excludedByMissedCranes.Contains(rid))
+                                    {
+                                        cachedAnyInRange = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            bool anyOutside = false;
+                            foreach (var bNode in board.ActiveNodes())
+                            {
+                                int bid = bNode.Id;
+                                if (excludedByMissedCranes != null && excludedByMissedCranes.Contains(bid)) continue;
+                                if (craneReach != null && craneReach.Contains(bid)) continue;
+                                anyOutside = true;
+                                break;
+                            }
+                            cachedAnyNode = cachedAnyInRange || anyOutside;
+                            cachedAllInRange = cachedAnyInRange && !anyOutside;
                         }
-                        if (!anyNode || !anyInRange) continue;
-                        if (allInRange)
+                        if (!cachedAnyNode || !cachedAnyInRange) continue;
+                        if (cachedAllInRange)
                         {
                             postTmStrikes = SkillSimulationState.IncrementTeammateCraneStrike(postTmStrikes, ti);
                             if (tm.BornLandId >= 0 && board.Contains(tm.BornLandId))
@@ -1528,6 +1589,10 @@ namespace MonsterPathPredictor.Core
                 set.Add(originId);
             }
 
+            HashSet<int> excludedByMissedCranes = anyUnplacedTrackedTm
+                ? CollectDirectedReachableWithin(board, state.UnplacedTeammateMissedCraneLands, MonsterDiceModel.CraneTeleportRange)
+                : null;
+
             foreach (var node in board.ActiveNodes())
             {
                 int cid = node.Id;
@@ -1546,19 +1611,28 @@ namespace MonsterPathPredictor.Core
                 bool unpAllIn = true;
                 if (anyUnplacedTrackedTm)
                 {
-                    bool anyBoardNode = false;
+                    var craneReach = CollectDirectedReachableWithin(board, cid, MonsterDiceModel.CraneTeleportRange);
+                    if (craneReach != null)
+                    {
+                        foreach (int rid in craneReach)
+                        {
+                            if (excludedByMissedCranes == null || !excludedByMissedCranes.Contains(rid))
+                            {
+                                unpAnyIn = true;
+                                break;
+                            }
+                        }
+                    }
+                    bool anyOutside = false;
                     foreach (var bNode in board.ActiveNodes())
                     {
-                        if (IsTileExcludedByMissedCranes(board, bNode.Id, state.UnplacedTeammateMissedCraneLands))
-                            continue;
-                        anyBoardNode = true;
-                        if (DirectedDistance(board, cid, bNode.Id) <= MonsterDiceModel.CraneTeleportRange)
-                            unpAnyIn = true;
-                        else
-                            unpAllIn = false;
-                        if (unpAnyIn && !unpAllIn) break;
+                        int bid = bNode.Id;
+                        if (excludedByMissedCranes != null && excludedByMissedCranes.Contains(bid)) continue;
+                        if (craneReach != null && craneReach.Contains(bid)) continue;
+                        anyOutside = true;
+                        break;
                     }
-                    if (!anyBoardNode) unpAllIn = false;
+                    unpAllIn = unpAnyIn && !anyOutside;
                 }
 
                 for (int ti = 0; ti < tmCount; ti++)
@@ -1914,15 +1988,92 @@ namespace MonsterPathPredictor.Core
             return "未知怪物";
         }
 
+        internal static HashSet<int> CollectDirectedReachableWithin(BoardGraph board, int originLandId, int maxRadius)
+        {
+            if (board == null || maxRadius < 0 || !board.Contains(originLandId)) return null;
+            var visited = new HashSet<int> { originLandId };
+            if (maxRadius == 0) return visited;
+            var q = new Queue<(int Tile, int Dist)>();
+            q.Enqueue((originLandId, 0));
+            while (q.Count > 0)
+            {
+                var (cur, d) = q.Dequeue();
+                if (d >= maxRadius) continue;
+                var nbs = board.GetValidNeighbors(cur);
+                if (nbs == null) continue;
+                for (int i = 0; i < nbs.Count; i++)
+                {
+                    int nb = nbs[i];
+                    if (visited.Add(nb))
+                        q.Enqueue((nb, d + 1));
+                }
+            }
+            return visited;
+        }
+
+        internal static HashSet<int> CollectDirectedReachableWithin(BoardGraph board, int[] originLands, int maxRadius)
+        {
+            if (board == null || originLands == null || originLands.Length == 0 || maxRadius < 0) return null;
+            var visited = new HashSet<int>();
+            var q = new Queue<(int Tile, int Dist)>();
+            for (int i = 0; i < originLands.Length; i++)
+            {
+                int src = originLands[i];
+                if (board.Contains(src) && visited.Add(src))
+                    q.Enqueue((src, 0));
+            }
+            if (visited.Count == 0 || maxRadius == 0) return visited;
+            while (q.Count > 0)
+            {
+                var (cur, d) = q.Dequeue();
+                if (d >= maxRadius) continue;
+                var nbs = board.GetValidNeighbors(cur);
+                if (nbs == null) continue;
+                for (int i = 0; i < nbs.Count; i++)
+                {
+                    int nb = nbs[i];
+                    if (visited.Add(nb))
+                        q.Enqueue((nb, d + 1));
+                }
+            }
+            return visited;
+        }
+
+        internal static Dictionary<int, int> ComputeDirectedForwardDistances(BoardGraph board, int originLandId, int maxRadius = int.MaxValue)
+        {
+            var distances = new Dictionary<int, int>();
+            if (board == null || maxRadius < 0 || !board.Contains(originLandId)) return distances;
+            distances[originLandId] = 0;
+            if (maxRadius == 0) return distances;
+            var q = new Queue<int>();
+            q.Enqueue(originLandId);
+            while (q.Count > 0)
+            {
+                int cur = q.Dequeue();
+                int d = distances[cur];
+                if (d >= maxRadius) continue;
+                var nbs = board.GetValidNeighbors(cur);
+                if (nbs == null) continue;
+                int nextD = d + 1;
+                for (int i = 0; i < nbs.Count; i++)
+                {
+                    int nb = nbs[i];
+                    if (!distances.ContainsKey(nb))
+                    {
+                        distances[nb] = nextD;
+                        if (nextD < maxRadius) q.Enqueue(nb);
+                    }
+                }
+            }
+            return distances;
+        }
+
         internal static bool IsTileExcludedByMissedCranes(BoardGraph board, int tileId, int[] missedCraneLands)
         {
-            if (board == null || missedCraneLands == null || missedCraneLands.Length == 0) return false;
-            for (int i = 0; i < missedCraneLands.Length; i++)
-            {
-                if (DirectedDistance(board, missedCraneLands[i], tileId) <= MonsterDiceModel.CraneTeleportRange)
-                    return true;
-            }
-            return false;
+            if (board == null || missedCraneLands == null || missedCraneLands.Length == 0 || !board.Contains(tileId))
+                return false;
+            var excluded = CollectDirectedReachableWithin(board, missedCraneLands, MonsterDiceModel.CraneTeleportRange);
+            return excluded != null && excluded.Contains(tileId);
         }
 
         private static bool IsAnyLivingPlayerWithinDistance(
@@ -1971,6 +2122,95 @@ namespace MonsterPathPredictor.Core
                 }
             }
             return false;
+        }
+
+        private static void ClassifyUnplacedLivingTeammatesInState(
+            BoardGraph board,
+            TrackedPlayer actor,
+            IReadOnlyList<TrackedPlayer> trackedTeammates,
+            SkillSimulationState state,
+            IReadOnlyList<TrackedPlayer> allHypotheticalPlayers,
+            out bool hasUnplacedSkillImmune,
+            out bool hasUnplacedSkillTargetable)
+        {
+            hasUnplacedSkillImmune = false;
+            hasUnplacedSkillTargetable = false;
+            if (board == null || allHypotheticalPlayers == null) return;
+            long actorId = actor != null ? actor.PlayerId : 0L;
+            for (int pi = 0; pi < allHypotheticalPlayers.Count; pi++)
+            {
+                var p = allHypotheticalPlayers[pi];
+                if (p == null || p.PlayerId == actorId) continue;
+                if (!p.IsAlive || (p.HasHp && p.Hp <= 0) || p.IsConfirmedAbsent || p.IsPresenceQuarantined) continue;
+                if (board.Contains(p.LandId)) continue;
+
+                bool resolvedOnBoardOrDeadOrUnknownTp = false;
+                int trackedIdx = -1;
+                if (trackedTeammates != null)
+                {
+                    for (int ti = 0; ti < trackedTeammates.Count; ti++)
+                    {
+                        if (trackedTeammates[ti].PlayerId != p.PlayerId) continue;
+                        trackedIdx = ti;
+                        if ((state.AliveTeammatesMask & (1UL << ti)) == 0UL ||
+                            state.IsTeammateTeleportDestinationUnknown(ti))
+                        {
+                            resolvedOnBoardOrDeadOrUnknownTp = true;
+                        }
+                        else
+                        {
+                            int eff = ResolvePlayerEffectiveLand(board, trackedTeammates[ti], trackedTeammates[ti].LandId, state.IsTeammateTeleported(ti));
+                            if (board.Contains(eff)) resolvedOnBoardOrDeadOrUnknownTp = true;
+                        }
+                        break;
+                    }
+                }
+                if (!resolvedOnBoardOrDeadOrUnknownTp)
+                {
+                    // Only tracked skill-targetable teammates (ti < 10) were branched against Crane misses.
+                    if (p.IsSkillTargetable && trackedIdx >= 0 && trackedIdx < 10)
+                        hasUnplacedSkillTargetable = true;
+                    else
+                        hasUnplacedSkillImmune = true;
+                    if (hasUnplacedSkillImmune && hasUnplacedSkillTargetable) return;
+                }
+            }
+        }
+
+        private static void AnalyzeLonelyUnplacedReachability(
+            BoardGraph board,
+            int originLandId,
+            int[] missedCraneLands,
+            out bool canIn4,
+            out bool canOut4)
+        {
+            canIn4 = false;
+            canOut4 = false;
+            if (board == null || !board.Contains(originLandId)) return;
+
+            var in4Tiles = CollectDirectedReachableWithin(board, originLandId, MonsterDiceModel.LonelySafeRadius);
+            var excludedByMissedCranes = CollectDirectedReachableWithin(board, missedCraneLands, MonsterDiceModel.CraneTeleportRange);
+
+            if (in4Tiles != null)
+            {
+                foreach (int tid in in4Tiles)
+                {
+                    if (excludedByMissedCranes == null || !excludedByMissedCranes.Contains(tid))
+                    {
+                        canIn4 = true;
+                        break;
+                    }
+                }
+            }
+
+            foreach (var node in board.ActiveNodes())
+            {
+                int id = node.Id;
+                if (excludedByMissedCranes != null && excludedByMissedCranes.Contains(id)) continue;
+                if (in4Tiles != null && in4Tiles.Contains(id)) continue;
+                canOut4 = true;
+                break;
+            }
         }
 
         private static MonsterStepDistribution BuildDistribution(MonsterDiceMode mode, long extraAdd, long extraDec)

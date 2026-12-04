@@ -61,7 +61,8 @@ namespace MonsterPathPredictor.Core
                 }
                 return pctStr + hazardSuffix;
             }
-            return hazardParts;
+            if (!string.IsNullOrEmpty(hazardParts)) return hazardParts;
+            return summary.HasUnresolvedThreats ? "待确认?" : string.Empty;
         }
 
         internal static string FormatCanonicalSafeLabel(LandingTileThreatSummary summary)
@@ -309,6 +310,11 @@ namespace MonsterPathPredictor.Core
                         AddUnique("[" + tag + "]" + spacedSeat + " 已知" + knownPctText + "+?");
                     }
                     AddUnique("[" + tag + "]" + spacedSeat + " 未落位?");
+                }
+                else if (summary.HasUnresolvedThreats)
+                {
+                    AddUnique("[" + tag + "]" + spacedSeat + " 待确认?");
+                    if (!hasVisibleLegend) AddUnique(compactSeat + "待确认?");
                 }
             }
             // A11: When no legend is visible on screen, never degrade a lethal warning to a bare index/seat badge without a hazard!

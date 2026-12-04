@@ -977,18 +977,60 @@ namespace MonsterPathPredictor.Core
                    StopFlags == other.StopFlags &&
                    BrewHealTotal == other.BrewHealTotal &&
                    LandType == other.LandType;
+
+            public override bool Equals(object obj) => obj is CandidateLandingEffectKey other && Equals(other);
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    int h = LandId;
+                    h = (h * 397) ^ (int)StopFlags;
+                    h = (h * 397) ^ BrewHealTotal;
+                    h = (h * 397) ^ LandType;
+                    return h;
+                }
+            }
         }
+
+        private readonly struct PerCandidateCacheKey : IEquatable<PerCandidateCacheKey>
+        {
+            public readonly LandingCandidateKind Kind;
+            public readonly CandidateLandingEffectKey Effect;
+
+            public PerCandidateCacheKey(LandingCandidateKind kind, CandidateLandingEffectKey effect)
+            {
+                Kind = kind;
+                Effect = effect;
+            }
+
+            public bool Equals(PerCandidateCacheKey other) => Kind == other.Kind && Effect.Equals(other.Effect);
+            public override bool Equals(object obj) => obj is PerCandidateCacheKey other && Equals(other);
+
+            public override int GetHashCode()
+            {
+                unchecked { return ((int)Kind * 397) ^ Effect.GetHashCode(); }
+            }
+        }
+
+        private const int MaxPerCandidateCacheEntries = 256;
 
         private LandingCandidateSpec[] _lastCandidateSpecs = Array.Empty<LandingCandidateSpec>();
         private CandidateLandingEffectKey[] _lastCandidateEffects = Array.Empty<CandidateLandingEffectKey>();
         private int[] _lastBornTileIds = Array.Empty<int>();
         private int[] _lastPortalTileIds = Array.Empty<int>();
+        private string _lastSnapshotSignature;
+        private Dictionary<PerCandidateCacheKey, LandingTileThreatSummary> _perCandidateCache;
+        private LandingThreatPredictor.EvalSessionCache _snapshotEvalSession;
         private IReadOnlyList<LandingTileThreatSummary> _cachedResults = EmptyResult;
 
         public void Clear()
         {
             _lastBoard = null;
             _lastSignature = null;
+            _lastSnapshotSignature = null;
+            _perCandidateCache = null;
+            _snapshotEvalSession = null;
             _hasSemanticKey = false;
             _lastSemanticRevision = 0;
             _lastLocalPlayerId = 0;
@@ -1048,13 +1090,31 @@ namespace MonsterPathPredictor.Core
                 return _cachedResults;
             }
 
+            string snapSig = LandingThreatPredictor.ComputeSnapshotSignature(
+                monsters, players, localPlayerId, layoutGen, maxDisplayEntries, threatRosterIncomplete, context);
+            bool sameSnapshot = ReferenceEquals(_lastBoard, board) &&
+                                _perCandidateCache != null &&
+                                string.Equals(_lastSnapshotSignature, snapSig, StringComparison.Ordinal);
+
             // Compute into local FIRST so an exception never publishes a new key with stale results (D1-L3).
-            var computed = LandingThreatPredictor.EvaluateCandidates(
-                board, monsters, players, localPlayerId, candidateLandIds, maxDisplayEntries, threatRosterIncomplete, context);
+            var tileStops = context != null ? context.TileStops : null;
+            var tileLandTypes = context != null ? context.TileLandTypes : null;
+            var tileBrewHeals = context != null ? context.TileBrewHealTotals : null;
+            var specCopy = CopyCandidateSpecsOrIds(
+                context != null && context.CandidateSpecs != null && context.CandidateSpecs.Count > 0 ? context.CandidateSpecs : null,
+                candidateLandIds);
+            var effectCopy = BuildCandidateLandingEffects(specCopy, tileStops, tileBrewHeals, tileLandTypes);
+            var computed = ComputeWithPerCandidateCache(
+                board, monsters, players, localPlayerId, specCopy, effectCopy,
+                maxDisplayEntries, threatRosterIncomplete, context,
+                sameSnapshot, out var nextPerCandCache, out var nextSession);
             var frozen = new ReadOnlyCollection<LandingTileThreatSummary>(computed);
 
             _lastBoard = board;
             _lastSignature = sig;
+            _lastSnapshotSignature = snapSig;
+            _perCandidateCache = nextPerCandCache;
+            _snapshotEvalSession = nextSession;
             _hasSemanticKey = false;
             _cachedResults = frozen;
             return _cachedResults;
@@ -1112,9 +1172,8 @@ namespace MonsterPathPredictor.Core
             var tileLandTypes = context != null ? context.TileLandTypes : null;
             var tileBrewHeals = context != null ? context.TileBrewHealTotals : null;
 
-            // R4-M2 + R4-L5 + R6-H1/H6/H7: Zero-allocation fast-path hit check covering candidate IDs, stacked
-            // landing effects, Born tiles, and Portal tiles!
-            if (_hasSemanticKey &&
+            bool fastSnapshotMatch =
+                _hasSemanticKey &&
                 ReferenceEquals(_lastBoard, board) &&
                 _lastSemanticRevision == semanticRevision &&
                 _lastLocalPlayerId == localPlayerId &&
@@ -1126,51 +1185,71 @@ namespace MonsterPathPredictor.Core
                 _lastIsTeammateActor == isTeammate &&
                 _lastSuppressLandingEffects == suppressLandingEffects &&
                 string.Equals(_lastActorDisplayLabel, actorLabel, StringComparison.Ordinal) &&
-                SameCandidateSpecsOrIds(_lastCandidateSpecs, contextSpecs, candidateLandIds) &&
-                SameCandidateLandingEffects(_lastCandidateEffects, contextSpecs, candidateLandIds, tileStops, tileBrewHeals, tileLandTypes) &&
                 SameBornTileSet(_lastBornTileIds, tileStops) &&
-                SamePortalTileSet(_lastPortalTileIds, tileLandTypes))
+                SamePortalTileSet(_lastPortalTileIds, tileLandTypes);
+
+            // R4-M2 + R4-L5 + R6-H1/H6/H7: Zero-allocation fast-path hit check covering candidate IDs, stacked
+            // landing effects, Born tiles, and Portal tiles!
+            if (fastSnapshotMatch &&
+                SameCandidateSpecsOrIds(_lastCandidateSpecs, contextSpecs, candidateLandIds) &&
+                SameCandidateLandingEffects(_lastCandidateEffects, contextSpecs, candidateLandIds, tileStops, tileBrewHeals, tileLandTypes))
             {
                 return _cachedResults;
             }
 
-            string sig = LandingThreatPredictor.ComputeInputSignature(
-                monsters, players, localPlayerId, candidateLandIds, layoutGen, maxDisplayEntries, threatRosterIncomplete, context);
-            if (ReferenceEquals(_lastBoard, board) && string.Equals(_lastSignature, sig, StringComparison.Ordinal))
+            string sig = null;
+            string snapSig = _lastSnapshotSignature;
+            bool sameSnapshot = fastSnapshotMatch && _perCandidateCache != null;
+            if (!sameSnapshot)
             {
-                // Complete candidate + effect + Born + Portal copies BEFORE mutating any cache field (D2-L1).
-                var adoptedSpecs = CopyCandidateSpecsOrIds(contextSpecs, candidateLandIds);
-                var adoptedEffects = BuildCandidateLandingEffects(adoptedSpecs, tileStops, tileBrewHeals, tileLandTypes);
-                var adoptedBorns = ExtractSortedBornTileIds(tileStops);
-                var adoptedPortals = ExtractSortedPortalTileIds(tileLandTypes);
-                _hasSemanticKey = true;
-                _lastSemanticRevision = semanticRevision;
-                _lastLocalPlayerId = localPlayerId;
-                _lastLayoutGen = layoutGen;
-                _lastMaxDisplayEntries = maxDisplayEntries;
-                _lastThreatRosterIncomplete = threatRosterIncomplete;
-                _lastDifficulty = diff;
-                _lastMapId = mapId;
-                _lastIsTeammateActor = isTeammate;
-                _lastSuppressLandingEffects = suppressLandingEffects;
-                _lastActorDisplayLabel = actorLabel;
-                _lastCandidateSpecs = adoptedSpecs;
-                _lastCandidateEffects = adoptedEffects;
-                _lastBornTileIds = adoptedBorns;
-                _lastPortalTileIds = adoptedPortals;
-                return _cachedResults;
+                sig = LandingThreatPredictor.ComputeInputSignature(
+                    monsters, players, localPlayerId, candidateLandIds, layoutGen, maxDisplayEntries, threatRosterIncomplete, context);
+                if (ReferenceEquals(_lastBoard, board) && string.Equals(_lastSignature, sig, StringComparison.Ordinal))
+                {
+                    // Complete candidate + effect + Born + Portal copies BEFORE mutating any cache field (D2-L1).
+                    var adoptedSpecs = CopyCandidateSpecsOrIds(contextSpecs, candidateLandIds);
+                    var adoptedEffects = BuildCandidateLandingEffects(adoptedSpecs, tileStops, tileBrewHeals, tileLandTypes);
+                    var adoptedBorns = ExtractSortedBornTileIds(tileStops);
+                    var adoptedPortals = ExtractSortedPortalTileIds(tileLandTypes);
+                    _hasSemanticKey = true;
+                    _lastSemanticRevision = semanticRevision;
+                    _lastLocalPlayerId = localPlayerId;
+                    _lastLayoutGen = layoutGen;
+                    _lastMaxDisplayEntries = maxDisplayEntries;
+                    _lastThreatRosterIncomplete = threatRosterIncomplete;
+                    _lastDifficulty = diff;
+                    _lastMapId = mapId;
+                    _lastIsTeammateActor = isTeammate;
+                    _lastSuppressLandingEffects = suppressLandingEffects;
+                    _lastActorDisplayLabel = actorLabel;
+                    _lastCandidateSpecs = adoptedSpecs;
+                    _lastCandidateEffects = adoptedEffects;
+                    _lastBornTileIds = adoptedBorns;
+                    _lastPortalTileIds = adoptedPortals;
+                    return _cachedResults;
+                }
+                snapSig = LandingThreatPredictor.ComputeSnapshotSignature(
+                    monsters, players, localPlayerId, layoutGen, maxDisplayEntries, threatRosterIncomplete, context);
+                sameSnapshot = ReferenceEquals(_lastBoard, board) &&
+                               _perCandidateCache != null &&
+                               string.Equals(_lastSnapshotSignature, snapSig, StringComparison.Ordinal);
             }
 
-            var computed = LandingThreatPredictor.EvaluateCandidates(
-                board, monsters, players, localPlayerId, candidateLandIds, maxDisplayEntries, threatRosterIncomplete, context);
-            var frozen = new ReadOnlyCollection<LandingTileThreatSummary>(computed);
             var specCopy = CopyCandidateSpecsOrIds(contextSpecs, candidateLandIds);
             var effectCopy = BuildCandidateLandingEffects(specCopy, tileStops, tileBrewHeals, tileLandTypes);
-            var bornCopy = ExtractSortedBornTileIds(tileStops);
-            var portalCopy = ExtractSortedPortalTileIds(tileLandTypes);
+            var computed = ComputeWithPerCandidateCache(
+                board, monsters, players, localPlayerId, specCopy, effectCopy,
+                maxDisplayEntries, threatRosterIncomplete, context,
+                sameSnapshot, out var nextPerCandCache, out var nextSession);
+            var frozen = new ReadOnlyCollection<LandingTileThreatSummary>(computed);
+            var bornCopy = fastSnapshotMatch ? _lastBornTileIds : ExtractSortedBornTileIds(tileStops);
+            var portalCopy = fastSnapshotMatch ? _lastPortalTileIds : ExtractSortedPortalTileIds(tileLandTypes);
 
             _lastBoard = board;
             _lastSignature = sig;
+            _lastSnapshotSignature = snapSig;
+            _perCandidateCache = nextPerCandCache;
+            _snapshotEvalSession = nextSession;
             _hasSemanticKey = true;
             _lastSemanticRevision = semanticRevision;
             _lastLocalPlayerId = localPlayerId;
@@ -1188,6 +1267,105 @@ namespace MonsterPathPredictor.Core
             _lastPortalTileIds = portalCopy;
             _cachedResults = frozen;
             return _cachedResults;
+        }
+
+        private List<LandingTileThreatSummary> ComputeWithPerCandidateCache(
+            BoardGraph board,
+            IReadOnlyList<MonsterState> monsters,
+            IReadOnlyList<TrackedPlayer> players,
+            long localPlayerId,
+            LandingCandidateSpec[] specCopy,
+            CandidateLandingEffectKey[] effectCopy,
+            int maxDisplayEntries,
+            bool threatRosterIncomplete,
+            LandingEvaluationContext context,
+            bool reuseSnapshot,
+            out Dictionary<PerCandidateCacheKey, LandingTileThreatSummary> cacheOut,
+            out LandingThreatPredictor.EvalSessionCache sessionOut)
+        {
+            var cache = (reuseSnapshot && _perCandidateCache != null)
+                ? _perCandidateCache
+                : new Dictionary<PerCandidateCacheKey, LandingTileThreatSummary>(Math.Max(8, specCopy.Length * 2));
+            var session = (reuseSnapshot && _snapshotEvalSession != null && ReferenceEquals(_snapshotEvalSession.Board, board) && _snapshotEvalSession.LocalPlayerId == localPlayerId)
+                ? _snapshotEvalSession
+                : LandingThreatPredictor.CreateEvalSession(board, monsters, players, localPlayerId, context);
+
+            var uniqueOrder = new List<(LandingCandidateSpec Spec, PerCandidateCacheKey Key)>(specCopy.Length);
+            var seenLandIds = new HashSet<int>();
+            List<LandingCandidateSpec> missingSpecs = null;
+            List<PerCandidateCacheKey> missingKeys = null;
+            for (int i = 0; i < specCopy.Length; i++)
+            {
+                var spec = specCopy[i];
+                if (!board.Contains(spec.LandId) || !seenLandIds.Add(spec.LandId)) continue;
+                var key = new PerCandidateCacheKey(spec.Kind, effectCopy[i]);
+                uniqueOrder.Add((spec, key));
+                if (!cache.ContainsKey(key))
+                {
+                    if (missingSpecs == null)
+                    {
+                        missingSpecs = new List<LandingCandidateSpec>(specCopy.Length - i);
+                        missingKeys = new List<PerCandidateCacheKey>(specCopy.Length - i);
+                    }
+                    missingSpecs.Add(spec);
+                    missingKeys.Add(key);
+                }
+            }
+
+            Dictionary<PerCandidateCacheKey, LandingTileThreatSummary> uncachedOverflow = null;
+            if (missingSpecs != null && missingSpecs.Count > 0)
+            {
+                var missingIds = new int[missingSpecs.Count];
+                for (int i = 0; i < missingSpecs.Count; i++) missingIds[i] = missingSpecs[i].LandId;
+                LandingEvaluationContext subCtx = context == null
+                    ? new LandingEvaluationContext { CandidateSpecs = missingSpecs }
+                    : new LandingEvaluationContext
+                    {
+                        Difficulty = context.Difficulty,
+                        MapId = context.MapId,
+                        IsTeammateActor = context.IsTeammateActor,
+                        ActorDisplayLabel = context.ActorDisplayLabel,
+                        CandidateSpecs = missingSpecs,
+                        TileStops = context.TileStops,
+                        TileLandTypes = context.TileLandTypes,
+                        TileBrewHealTotals = context.TileBrewHealTotals,
+                        SuppressLandingTileEffects = context.SuppressLandingTileEffects
+                    };
+                var newlyComputed = LandingThreatPredictor.EvaluateCandidatesInternal(
+                    board, monsters, players, localPlayerId, missingIds,
+                    maxDisplayEntries, threatRosterIncomplete, subCtx, session);
+                if (newlyComputed.Count == missingSpecs.Count)
+                {
+                    for (int i = 0; i < newlyComputed.Count; i++)
+                    {
+                        if (cache.Count < MaxPerCandidateCacheEntries)
+                            cache[missingKeys[i]] = newlyComputed[i];
+                        else
+                        {
+                            uncachedOverflow ??= new Dictionary<PerCandidateCacheKey, LandingTileThreatSummary>(missingSpecs.Count);
+                            uncachedOverflow[missingKeys[i]] = newlyComputed[i];
+                        }
+                    }
+                }
+                else
+                {
+                    // Eligible local player absent/dead -> empty result.
+                    cacheOut = cache;
+                    sessionOut = session;
+                    return newlyComputed;
+                }
+            }
+
+            var results = new List<LandingTileThreatSummary>(uniqueOrder.Count);
+            for (int i = 0; i < uniqueOrder.Count; i++)
+            {
+                if (cache.TryGetValue(uniqueOrder[i].Key, out var item) ||
+                    (uncachedOverflow != null && uncachedOverflow.TryGetValue(uniqueOrder[i].Key, out item)))
+                    results.Add(item);
+            }
+            cacheOut = cache;
+            sessionOut = session;
+            return results;
         }
 
         private static IReadOnlyList<LandingCandidateSpec> ResolveCandidateSpecs(

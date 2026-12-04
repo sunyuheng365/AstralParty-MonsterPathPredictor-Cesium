@@ -40,6 +40,36 @@ namespace MonsterPathPredictor.Core
             bool threatRosterIncomplete = false,
             LandingEvaluationContext context = null)
         {
+            return EvaluateCandidatesInternal(
+                board, monsters, players, localPlayerId, candidateLandIds,
+                maxDisplayEntries, threatRosterIncomplete, context, existingSession: null);
+        }
+
+        internal static EvalSessionCache CreateEvalSession(
+            BoardGraph board,
+            IReadOnlyList<MonsterState> monsters,
+            IReadOnlyList<TrackedPlayer> players,
+            long localPlayerId,
+            LandingEvaluationContext context)
+        {
+            if (board == null || players == null || localPlayerId == 0) return null;
+            int difficulty = context != null ? context.Difficulty : -1;
+            var eligibleMonsters = CollectEligibleUpcomingMonsters(
+                board, monsters, difficulty, out _, out _, out _);
+            return new EvalSessionCache(board, eligibleMonsters, players, localPlayerId);
+        }
+
+        internal static List<LandingTileThreatSummary> EvaluateCandidatesInternal(
+            BoardGraph board,
+            IReadOnlyList<MonsterState> monsters,
+            IReadOnlyList<TrackedPlayer> players,
+            long localPlayerId,
+            IReadOnlyList<int> candidateLandIds,
+            int maxDisplayEntries,
+            bool threatRosterIncomplete,
+            LandingEvaluationContext context,
+            EvalSessionCache existingSession)
+        {
             var results = new List<LandingTileThreatSummary>();
             if (board == null || players == null || localPlayerId == 0)
             {
@@ -64,11 +94,14 @@ namespace MonsterPathPredictor.Core
             string actorLabel = context != null ? (context.ActorDisplayLabel ?? string.Empty) : string.Empty;
             bool suppressLandingEffects = context != null && context.SuppressLandingTileEffects;
 
-            var eligibleMonsters = CollectEligibleUpcomingMonsters(
-                board, monsters, difficulty,
-                out _,
-                out _,
-                out _);
+            var session = (existingSession != null && ReferenceEquals(existingSession.Board, board) && existingSession.LocalPlayerId == localPlayerId)
+                ? existingSession
+                : new EvalSessionCache(
+                    board,
+                    CollectEligibleUpcomingMonsters(board, monsters, difficulty, out _, out _, out _),
+                    players,
+                    localPlayerId);
+            var eligibleMonsters = session.EligibleMonsters;
             // v1.4.0: Ignore off-board unplaced monsters and roster-incompleteness warning noise.
             bool missingMonstersPossible = false;
             bool unresolvedRoster = false;
@@ -77,31 +110,40 @@ namespace MonsterPathPredictor.Core
             var tileLandTypes = context != null ? context.TileLandTypes : null;
             var tileBrewHealTotals = context != null ? context.TileBrewHealTotals : null;
             var seenCandidates = new HashSet<int>();
-            for (int i = 0; i < specs.Count; i++)
+            var prevSession = s_activeEvalSession;
+            s_activeEvalSession = session;
+            try
             {
-                var spec = specs[i];
-                if (!board.Contains(spec.LandId) || !seenCandidates.Add(spec.LandId)) continue;
-                var summary = EvaluateSingleCandidateInternal(
-                    board,
-                    eligibleMonsters,
-                    players,
-                    localPlayerIdx,
-                    localPlayerId,
-                    spec,
-                    maxDisplayEntries,
-                    unresolvedRoster,
-                    missingMonstersPossible,
-                    hasUnplacedPossibleCrane,
-                    difficulty,
-                    isTeammateActor,
-                    actorLabel,
-                    tileStops,
-                    mapId,
-                    tileBrewHealTotals,
-                    tileLandTypes,
-                    overrideBrewHeal: suppressLandingEffects ? 0 : (int?)null,
-                    suppressLandTypeEffects: suppressLandingEffects);
-                results.Add(summary);
+                for (int i = 0; i < specs.Count; i++)
+                {
+                    var spec = specs[i];
+                    if (!board.Contains(spec.LandId) || !seenCandidates.Add(spec.LandId)) continue;
+                    var summary = EvaluateSingleCandidateInternal(
+                        board,
+                        eligibleMonsters,
+                        players,
+                        localPlayerIdx,
+                        localPlayerId,
+                        spec,
+                        maxDisplayEntries,
+                        unresolvedRoster,
+                        missingMonstersPossible,
+                        hasUnplacedPossibleCrane,
+                        difficulty,
+                        isTeammateActor,
+                        actorLabel,
+                        tileStops,
+                        mapId,
+                        tileBrewHealTotals,
+                        tileLandTypes,
+                        overrideBrewHeal: suppressLandingEffects ? 0 : (int?)null,
+                        suppressLandTypeEffects: suppressLandingEffects);
+                    results.Add(summary);
+                }
+            }
+            finally
+            {
+                s_activeEvalSession = prevSession;
             }
 
             return results;
@@ -193,7 +235,7 @@ namespace MonsterPathPredictor.Core
             return -1;
         }
 
-        private readonly struct EligibleMonsterEval
+        internal readonly struct EligibleMonsterEval
         {
             public readonly MonsterState EvalState;
             public readonly MonsterStepDistribution Distribution;
@@ -865,6 +907,7 @@ namespace MonsterPathPredictor.Core
             string header = FormatCandidateHeader(summary);
             var sb = new StringBuilder(128);
             bool hasLines = false;
+            bool hasBodyLines = false;
             if (!string.IsNullOrEmpty(header))
             {
                 sb.Append(header);
@@ -876,6 +919,7 @@ namespace MonsterPathPredictor.Core
                 if (hasLines) sb.Append('\n');
                 sb.Append('!').Append(summary.CraneTeleportNote);
                 hasLines = true;
+                hasBodyLines = true;
             }
 
             var ddLines = GetDirectDamageDisplayLines(summary);
@@ -887,6 +931,7 @@ namespace MonsterPathPredictor.Core
                 if (hasLines) sb.Append('\n');
                 sb.Append(allDetailLines[i]);
                 hasLines = true;
+                hasBodyLines = true;
             }
             if (totalDetailCount > shownDetails)
             {
@@ -896,6 +941,7 @@ namespace MonsterPathPredictor.Core
                   .Append(totalDetailCount.ToString(CultureInfo.InvariantCulture))
                   .Append(" 项）");
                 hasLines = true;
+                hasBodyLines = true;
             }
 
             if (ShouldShowDirectDamageSummaryLine(summary, ddLines.Count, out string ddSumLine))
@@ -903,12 +949,21 @@ namespace MonsterPathPredictor.Core
                 if (hasLines) sb.Append('\n');
                 sb.Append(ddSumLine);
                 hasLines = true;
+                hasBodyLines = true;
             }
             if (summary.Entries.Count >= 2)
             {
                 if (hasLines) sb.Append('\n');
                 sb.Append(FormatCombinedSummaryLine(summary));
                 hasLines = true;
+                hasBodyLines = true;
+            }
+            if (!hasBodyLines && summary.HasUnresolvedThreats)
+            {
+                if (hasLines) sb.Append('\n');
+                sb.Append("!风险待确认");
+                hasLines = true;
+                hasBodyLines = true;
             }
 
             if (summary.IsPortalLanding)
@@ -1102,13 +1157,42 @@ namespace MonsterPathPredictor.Core
             bool threatRosterIncomplete = false,
             LandingEvaluationContext context = null)
         {
+            return ComputeSignatureCore(
+                monsters, players, localPlayerId, candidateLandIds, layoutGen,
+                maxDisplayEntries, threatRosterIncomplete, context, includeCandidates: true);
+        }
+
+        internal static string ComputeSnapshotSignature(
+            IReadOnlyList<MonsterState> monsters,
+            IReadOnlyList<TrackedPlayer> players,
+            long localPlayerId,
+            int layoutGen,
+            int maxDisplayEntries,
+            bool threatRosterIncomplete,
+            LandingEvaluationContext context)
+        {
+            return ComputeSignatureCore(
+                monsters, players, localPlayerId, candidateLandIds: null, layoutGen,
+                maxDisplayEntries, threatRosterIncomplete, context, includeCandidates: false);
+        }
+
+        private static string ComputeSignatureCore(
+            IReadOnlyList<MonsterState> monsters,
+            IReadOnlyList<TrackedPlayer> players,
+            long localPlayerId,
+            IReadOnlyList<int> candidateLandIds,
+            int layoutGen,
+            int maxDisplayEntries,
+            bool threatRosterIncomplete,
+            LandingEvaluationContext context,
+            bool includeCandidates)
+        {
             var sb = new StringBuilder(384);
             int difficulty = context != null ? context.Difficulty : -1;
             int mapId = context != null ? context.MapId : -1;
             bool isTeammate = context != null && context.IsTeammateActor;
             string actorLabel = context != null ? (context.ActorDisplayLabel ?? string.Empty) : string.Empty;
             bool suppressLandingEffects = context != null && context.SuppressLandingTileEffects;
-            var specs = ResolveCandidateSpecs(candidateLandIds, context);
 
             sb.Append(layoutGen).Append('|')
               .Append(localPlayerId).Append('|')
@@ -1123,20 +1207,24 @@ namespace MonsterPathPredictor.Core
             var sigTileStops = context != null ? context.TileStops : null;
             var sigBrewTotals = context != null ? context.TileBrewHealTotals : null;
             var sigLandTypes = context != null ? context.TileLandTypes : null;
-            for (int i = 0; i < specs.Count; i++)
+            if (includeCandidates)
             {
-                if (i > 0) sb.Append(',');
-                int lid = specs[i].LandId;
-                TileStopFlags sf = TileStopFlags.None;
-                if (sigTileStops != null) sigTileStops.TryGetValue(lid, out sf);
-                int bh = 0;
-                if (sigBrewTotals != null) sigBrewTotals.TryGetValue(lid, out bh);
-                int lt = 0;
-                if (sigLandTypes != null) sigLandTypes.TryGetValue(lid, out lt);
-                sb.Append(lid).Append(':').Append((int)specs[i].Kind);
-                if (sf != TileStopFlags.None || bh > 0 || lt > 0)
+                var specs = ResolveCandidateSpecs(candidateLandIds, context);
+                for (int i = 0; i < specs.Count; i++)
                 {
-                    sb.Append(':').Append((int)sf).Append(':').Append(bh).Append(':').Append(lt);
+                    if (i > 0) sb.Append(',');
+                    int lid = specs[i].LandId;
+                    TileStopFlags sf = TileStopFlags.None;
+                    if (sigTileStops != null) sigTileStops.TryGetValue(lid, out sf);
+                    int bh = 0;
+                    if (sigBrewTotals != null) sigBrewTotals.TryGetValue(lid, out bh);
+                    int lt = 0;
+                    if (sigLandTypes != null) sigLandTypes.TryGetValue(lid, out lt);
+                    sb.Append(lid).Append(':').Append((int)specs[i].Kind);
+                    if (sf != TileStopFlags.None || bh > 0 || lt > 0)
+                    {
+                        sb.Append(':').Append((int)sf).Append(':').Append(bh).Append(':').Append(lt);
+                    }
                 }
             }
             if (sigTileStops != null && sigTileStops.Count > 0)

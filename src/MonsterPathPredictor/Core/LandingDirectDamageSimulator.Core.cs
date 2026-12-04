@@ -1357,5 +1357,76 @@ namespace MonsterPathPredictor.Core
             if (a == null || b == null || a.Count != b.Count) return false;
             return a.SetEquals(b);
         }
+
+        /// <summary>
+        /// v1.4.1 (S4): Collects the exact finite union of feasible board tiles for each initially-unplaced living
+        /// teammate across all actor-surviving histories in <paramref name="ctx"/> (when the frontier did not overflow).
+        /// Returns null when no unplaced teammate is strictly constrained within <paramref name="maxTilesPerTeammate"/>.
+        /// </summary>
+        internal static Dictionary<long, List<int>> TryCollectSurvivingUnknownTeammateTiles(
+            DirectDamageSimulationContext ctx,
+            int maxTilesPerTeammate = 16)
+        {
+            if (ctx == null || ctx.Board == null || ctx.FrontierOverflowUnresolved ||
+                ctx.Frontier == null || ctx.Frontier.Count == 0 ||
+                ctx.PlayerMeta == null || ctx.PlayerMeta.Length <= 1)
+                return null;
+
+            int boardCount = ctx.Board.Count;
+            Dictionary<long, List<int>> result = null;
+            for (int p = 1; p < ctx.PlayerMeta.Length; p++)
+            {
+                var meta = ctx.PlayerMeta[p];
+                if (meta == null || !meta.IsAlive || meta.IsConfirmedAbsent || meta.IsPresenceQuarantined) continue;
+                if (ctx.Board.Contains(meta.LandId)) continue;
+
+                HashSet<int> unionSet = null;
+                bool constrained = true;
+                bool sawSurviving = false;
+                for (int hi = 0; hi < ctx.Frontier.Count; hi++)
+                {
+                    var h = ctx.Frontier[hi];
+                    if (h.Players == null || h.Players.Length <= p || !h.Players[0].CanBeAlive) continue;
+                    sawSurviving = true;
+                    var ps = h.Players[p];
+                    if (!ps.CanBeAlive) continue;
+                    if (!ps.UnknownCurrentTile && !ps.BornUnknown && ctx.Board.Contains(ps.EffectiveLandId))
+                    {
+                        unionSet ??= new HashSet<int>();
+                        unionSet.Add(ps.EffectiveLandId);
+                        if (unionSet.Count > maxTilesPerTeammate) { constrained = false; break; }
+                    }
+                    else if (ps.FeasibleUnknownTiles != null && ps.FeasibleUnknownTiles.Count > 0)
+                    {
+                        if (ps.FeasibleUnknownTiles.Count > maxTilesPerTeammate) { constrained = false; break; }
+                        unionSet ??= new HashSet<int>();
+                        foreach (int t in ps.FeasibleUnknownTiles)
+                        {
+                            if (ctx.Board.Contains(t))
+                            {
+                                unionSet.Add(t);
+                                if (unionSet.Count > maxTilesPerTeammate) { constrained = false; break; }
+                            }
+                        }
+                        if (!constrained) break;
+                    }
+                    else
+                    {
+                        constrained = false;
+                        break;
+                    }
+                }
+
+                if (constrained && sawSurviving && unionSet != null &&
+                    unionSet.Count > 0 && unionSet.Count <= maxTilesPerTeammate && unionSet.Count < boardCount)
+                {
+                    var sorted = new List<int>(unionSet);
+                    sorted.Sort();
+                    result ??= new Dictionary<long, List<int>>(2);
+                    result[meta.PlayerId] = sorted;
+                }
+            }
+            return result;
+        }
     }
 }

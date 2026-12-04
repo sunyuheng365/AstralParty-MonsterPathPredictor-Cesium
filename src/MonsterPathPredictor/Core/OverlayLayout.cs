@@ -263,12 +263,16 @@ namespace MonsterPathPredictor.Core
 
             bool MembersWithinTether(Point2 groupCenter)
             {
-                if (EdgeDistanceToPoint(groupCenter, w, h, tilePt) > tetherLimit)
+                // Validate the FINAL pixel-snapped rectangle for both singletons and multi-card stacks
+                // so rounding never pushes an accepted card past tetherLimit!
+                float groupLeft = (float)Math.Round(groupCenter.X - halfW);
+                float groupTop = (float)Math.Round(groupCenter.Y - halfH);
+                var snappedGroupCenter = new Point2(groupLeft + halfW, groupTop + halfH);
+                if (EdgeDistanceToPoint(snappedGroupCenter, w, h, tilePt) > tetherLimit)
                     return false;
                 if (stackMemberSizes != null && stackMemberSizes.Count > 1)
                 {
-                    float groupLeft = (float)Math.Round(groupCenter.X - halfW);
-                    float cursorY = (float)Math.Round(groupCenter.Y - halfH);
+                    float cursorY = groupTop;
                     for (int i = 0; i < stackMemberSizes.Count; i++)
                     {
                         float cw = stackMemberSizes[i].X;
@@ -512,8 +516,11 @@ namespace MonsterPathPredictor.Core
                 for (int j = 0; j < markerCount; j++)
                 {
                     var mk = markerRects[j];
-                    float mx = j == ownMarkerIdx ? 2f : padX;
-                    float my = j == ownMarkerIdx ? baseGapPx : padY;
+                    // Normal unclamped cards sit 12px clear of their own 16x16 marker (sideGap=20, half=8),
+                    // while viewport-clamped cards can graze it at 2px: require 6px X / baseGap+4px Y spare
+                    // clearance on own marker so a clamped stack can NEVER oscillate on 1px pan!
+                    float mx = j == ownMarkerIdx ? Math.Min(padX, 6f) : padX;
+                    float my = j == ownMarkerIdx ? Math.Min(padY, baseGapPx + 4f) : padY;
                     if (g.XMin < mk.XMax + mx && g.XMax > mk.XMin - mx &&
                         g.YMin < mk.YMax + my && g.YMax > mk.YMin - my)
                         return false;

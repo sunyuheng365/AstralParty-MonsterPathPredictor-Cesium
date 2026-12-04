@@ -207,17 +207,12 @@ namespace MonsterPathPredictor.OverlayPreview
         {
             int w = src.Width, h = src.Height;
             var norm = PredictorSettings.NormalizeLandingCardStyle(style);
-            // Match runtime LandingGlassBackdrop.TryComputeCaptureDimensions exactly (480x270, 640x360, 960x540)
-            // with bilinear filtering so preview sharpness matches live Unity GPU sampling!
-            float maxW = norm == LandingCardVisualStyle.LiquidGlassEnhanced ? 960f
-                : (norm == LandingCardVisualStyle.LiquidGlass ? 640f : 480f);
-            float maxH = norm == LandingCardVisualStyle.LiquidGlassEnhanced ? 540f
-                : (norm == LandingCardVisualStyle.LiquidGlass ? 360f : 270f);
-            float baseScale = norm == LandingCardVisualStyle.LiquidGlassEnhanced ? 0.50f
-                : (norm == LandingCardVisualStyle.LiquidGlass ? 0.34f : 0.25f);
-            float scale = Math.Min(baseScale, Math.Min(maxW / Math.Max(1, w), maxH / Math.Max(1, h)));
-            int capW = Math.Max(32, (int)Math.Round(w * scale));
-            int capH = Math.Max(32, (int)Math.Round(h * scale));
+            // Share the exact runtime capture dimension logic (including min-dimension rejection on extreme
+            // aspect ratios) and clamp-to-edge bilinear sampling so border pixels never bleed transparent black!
+            if (!LandingGlassSurface.TryComputeCaptureDimensions(w, h, norm, out int capW, out int capH))
+            {
+                return null;
+            }
             int p1W = Math.Max(16, capW / 2);
             int p1H = Math.Max(16, capH / 2);
             int p2W = Math.Max(8, p1W / 2);
@@ -227,11 +222,14 @@ namespace MonsterPathPredictor.OverlayPreview
             {
                 var dst = new Bitmap(tw, th, PixelFormat.Format32bppArgb);
                 using (var g = Graphics.FromImage(dst))
+                using (var ia = new ImageAttributes())
                 {
+                    ia.SetWrapMode(WrapMode.TileFlipXY);
                     g.InterpolationMode = InterpolationMode.HighQualityBilinear;
                     g.PixelOffsetMode = PixelOffsetMode.Half;
                     g.CompositingQuality = CompositingQuality.HighQuality;
-                    g.DrawImage(input, 0, 0, tw, th);
+                    g.CompositingMode = CompositingMode.SourceCopy;
+                    g.DrawImage(input, new Rectangle(0, 0, tw, th), 0, 0, input.Width, input.Height, GraphicsUnit.Pixel, ia);
                 }
                 return dst;
             }

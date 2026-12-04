@@ -100,8 +100,8 @@ namespace MonsterPathPredictor.OverlayPreview
             foreach (var op in _pillOps) op(g);
         }
 
-        private Point2 Find(Point2 pref, float w, float h, float gap, out bool overlap)
-            => OverlayPlacement.FindNonOverlappingCenter(pref, w, h, gap, _viewW, _viewH, _placed, null, out overlap);
+        private Point2 Find(Point2 pref, float w, float h, float gap, out bool overlap, IReadOnlyList<LayoutRect> reserved = null)
+            => OverlayPlacement.FindNonOverlappingCenter(pref, w, h, gap, _viewW, _viewH, _placed, reserved, out overlap);
 
         private void PlaceBox(CardBox box, Point2 center)
         {
@@ -453,7 +453,12 @@ namespace MonsterPathPredictor.OverlayPreview
         }
 
         /// <summary>Legend docking shared by both profiles (renderer RenderCompactLandingBadgesAndLegend step 1; page 0 shown).</summary>
-        private void PlaceLegend(DenseLegendPlan plan, Func<string, int, float, float, CardBox> makeCard, out HashSet<int> visibleTags, out bool legendBannerPlaced)
+        private void PlaceLegend(
+            DenseLegendPlan plan,
+            Func<string, int, float, float, CardBox> makeCard,
+            out HashSet<int> visibleTags,
+            out bool legendBannerPlaced,
+            IReadOnlyList<LayoutRect> reserved = null)
         {
             visibleTags = new HashSet<int>();
             legendBannerPlaced = false;
@@ -464,7 +469,7 @@ namespace MonsterPathPredictor.OverlayPreview
                 if (!card.Ok || card.Clipped) return;
                 float dockX = Math.Max(6f + card.W * 0.5f, cursorRightX - card.W * 0.5f);
                 float dockY = Math.Min(_viewH - 8f - card.H * 0.5f, Math.Max(6f + card.H * 0.5f, 48f + card.H * 0.5f));
-                var pos = Find(new Point2(dockX, dockY), card.W, card.H, 6f, out bool ov);
+                var pos = Find(new Point2(dockX, dockY), card.W, card.H, 6f, out bool ov, reserved);
                 if (!ov)
                 {
                     PlaceBox(card, pos);
@@ -484,7 +489,7 @@ namespace MonsterPathPredictor.OverlayPreview
                 if (!card.Ok || card.Clipped) continue;
                 float colX = Math.Max(6f + card.W * 0.5f, cursorRightX - card.W * 0.5f);
                 float colY = Math.Min(_viewH - 8f - card.H * 0.5f, Math.Max(6f + card.H * 0.5f, 20f + card.H * 0.5f));
-                var pos = Find(new Point2(colX, colY), card.W, card.H, 6f, out bool ov);
+                var pos = Find(new Point2(colX, colY), card.W, card.H, 6f, out bool ov, reserved);
                 if (ov) continue;
                 PlaceBox(card, pos);
                 if (pageTagCols != null && si < pageTagCols.Count && pageTagCols[si] != null)

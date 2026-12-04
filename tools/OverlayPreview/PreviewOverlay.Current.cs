@@ -219,7 +219,7 @@ namespace MonsterPathPredictor.OverlayPreview
                 groupSafeEntries: true,
                 hideDirectDamage: _hideDirectDamage);
             PlaceLegend(plan, (t, f, mw, mh) => StyledCard(t, f, legendAccent, false, mw, mh, Style.Legend, legendSeverity, false),
-                out var visibleLegendTags, out bool legendBannerPlaced);
+                out var visibleLegendTags, out bool legendBannerPlaced, markerReserved);
 
             int badgeFont = OverlayTokens.BadgeFont(cardFont);
             int smallFont = Math.Max(9, badgeFont - 1);

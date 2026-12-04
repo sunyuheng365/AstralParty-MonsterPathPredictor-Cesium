@@ -62,9 +62,12 @@ namespace MonsterPathPredictor.Core
                     pctStr = LandingThreatPredictor.FormatProbabilityPercent2(
                         summary.AnyAttackProbability, summary.HasAnyPositiveSupport, summary.IsAnyAttackExactCertain);
                 }
-                return pctStr + hazardSuffix;
+                string unplacedSuffix = summary.HasReachableUnplacedCombatant ? "+?" : string.Empty;
+                return pctStr + unplacedSuffix + hazardSuffix;
             }
-            if (!string.IsNullOrEmpty(hazardParts)) return hazardParts;
+            if (!string.IsNullOrEmpty(hazardParts))
+                return summary.HasReachableUnplacedCombatant ? (hazardParts + " 未落位?") : hazardParts;
+            if (summary.HasReachableUnplacedCombatant) return "未落位?";
             if (summary.HasUnresolvedThreats) return "待确认?";
             if (hideDirectDamage) return OverlayTokens.SeverityLabel(summary.Severity);
             return string.Empty;

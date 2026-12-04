@@ -96,6 +96,7 @@ namespace MonsterPathPredictor.Runtime
             public int LastCardVisualStyle;
             public int LastCardGlassTone;
             public bool LastGlassSurfaceApplied;
+            public bool LastGlassFailedWithCachedKey;
             public float LastGlassRetryTime;
             public bool LastGlassLiveBackdrop;
             public int LastGlassBackdropVersion;
@@ -277,9 +278,11 @@ namespace MonsterPathPredictor.Runtime
         private readonly Dictionary<int, PlacementSlot> _landingCardLastSlot = new Dictionary<int, PlacementSlot>(16);
         private readonly Dictionary<LandingPlacementKey, PlacementSlot> _landingBadgeLastSlot = new Dictionary<LandingPlacementKey, PlacementSlot>(16);
         private readonly List<(int LandId, PlacementSlot Slot)> _pendingCardSlotsScratch = new List<(int, PlacementSlot)>(16);
-        private readonly HashSet<LandingPlacementKey> _lastVisiblePlacementKeys = new HashSet<LandingPlacementKey>();
-        private readonly HashSet<LandingPlacementKey> _curVisiblePlacementKeys = new HashSet<LandingPlacementKey>();
+        private readonly HashSet<LandingPlacementKey> _lastInputPlacementKeys = new HashSet<LandingPlacementKey>();
+        private readonly HashSet<LandingPlacementKey> _curInputPlacementKeys = new HashSet<LandingPlacementKey>();
+        private readonly HashSet<int> _lastVisibleLandingIds = new HashSet<int>();
         private readonly HashSet<int> _curVisibleLandingIds = new HashSet<int>();
+        private readonly HashSet<int> _precomputedMarkerIdsScratch = new HashSet<int>();
         private readonly List<int> _pruneCardKeysScratch = new List<int>(16);
         private readonly List<LandingPlacementKey> _pruneBadgeKeysScratch = new List<LandingPlacementKey>(16);
         private readonly List<LandingPlacementKey> _visiblePlacementKeysScratch = new List<LandingPlacementKey>(16);
@@ -297,6 +300,8 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<LayoutRect> _markerReservedRectsScratch = new List<LayoutRect>(16);
         private readonly List<LayoutRect> _preExistingPlacedScratch = new List<LayoutRect>(16);
         private bool _denseModeHysteresisActive;
+        private bool _landingChoiceSetSyncedThisFrame;
+        private bool _landingChoiceSetChangedThisFrame;
 
         internal static LandingPlacementKey MakeLandingPlacementKey(LandingTileThreatSummary summary, int duplicateOrdinal)
         {
@@ -681,12 +686,51 @@ namespace MonsterPathPredictor.Runtime
             _landingCardLastSlot.Clear();
             _landingBadgeLastSlot.Clear();
             _pendingCardSlotsScratch.Clear();
-            _lastVisiblePlacementKeys.Clear();
-            _curVisiblePlacementKeys.Clear();
+            _lastInputPlacementKeys.Clear();
+            _curInputPlacementKeys.Clear();
+            _lastVisibleLandingIds.Clear();
             _curVisibleLandingIds.Clear();
             _visiblePlacementKeysScratch.Clear();
             _markerReservedRectsScratch.Clear();
+            _precomputedMarkerIdsScratch.Clear();
             _denseModeHysteresisActive = false;
+            _landingChoiceSetSyncedThisFrame = false;
+            _landingChoiceSetChangedThisFrame = false;
+        }
+
+        private bool SyncLandingInputChoiceSet(IReadOnlyList<LandingTileThreatSummary> landingThreats)
+        {
+            _curInputPlacementKeys.Clear();
+            for (int i = 0; i < landingThreats.Count; i++)
+            {
+                var curS = landingThreats[i];
+                if (curS == null) continue;
+                int dupOrd = 0;
+                for (int pj = 0; pj < i; pj++)
+                {
+                    var prevS = landingThreats[pj];
+                    if (prevS != null &&
+                        prevS.CandidateLandId == curS.CandidateLandId &&
+                        prevS.CandidateKind == curS.CandidateKind &&
+                        prevS.IsTeammateActor == curS.IsTeammateActor &&
+                        string.Equals(prevS.ActorDisplayLabel, curS.ActorDisplayLabel, StringComparison.Ordinal))
+                    {
+                        dupOrd++;
+                    }
+                }
+                _curInputPlacementKeys.Add(MakeLandingPlacementKey(curS, dupOrd));
+            }
+            bool inputChoiceSetChanged = !_curInputPlacementKeys.SetEquals(_lastInputPlacementKeys);
+            if (inputChoiceSetChanged)
+            {
+                _lastInputPlacementKeys.Clear();
+                foreach (var pk in _curInputPlacementKeys) _lastInputPlacementKeys.Add(pk);
+                _lastVisibleLandingIds.Clear();
+                _denseModeHysteresisActive = false;
+            }
+            _landingChoiceSetSyncedThisFrame = true;
+            _landingChoiceSetChangedThisFrame = inputChoiceSetChanged;
+            return inputChoiceSetChanged;
         }
 
         private void PruneStaleZoomSideHistory()
@@ -703,7 +747,7 @@ namespace MonsterPathPredictor.Runtime
             _pruneBadgeKeysScratch.Clear();
             foreach (var kv in _landingBadgeLastSlot)
             {
-                if (!_curVisiblePlacementKeys.Contains(kv.Key))
+                if (!_curInputPlacementKeys.Contains(kv.Key))
                     _pruneBadgeKeysScratch.Add(kv.Key);
             }
             for (int i = 0; i < _pruneBadgeKeysScratch.Count; i++)
@@ -906,6 +950,31 @@ namespace MonsterPathPredictor.Runtime
                 return pt.X >= -300f && pt.X <= layer.width + 300f && pt.Y >= -300f && pt.Y <= layer.height + 300f;
             }
 
+            // Precompute visible landing severity marker footprints BEFORE placing Step 0 monster header,
+            // fork labels, combat labels, or virtual ghosts so earlier route pills NEVER obscure a landing marker!
+            _landingChoiceSetSyncedThisFrame = false;
+            _landingChoiceSetChangedThisFrame = false;
+            if (hasLandingThreats)
+            {
+                var preTier = OverlayTokens.ResolveTier(layer.width, layer.height);
+                if (OverlayTokens.MaxCardWidth(layer.width, preTier) >= 36f && OverlayTokens.MaxCardHeight(layer.height) >= 18f)
+                {
+                    SyncLandingInputChoiceSet(landingThreats);
+                    _precomputedMarkerIdsScratch.Clear();
+                    for (int i = 0; i < landingThreats.Count; i++)
+                    {
+                        var s = landingThreats[i];
+                        if (s == null || !_precomputedMarkerIdsScratch.Add(s.CandidateLandId)) continue;
+                        if (!board.TryGetNode(s.CandidateLandId, out var node)) continue;
+                        var world = new Vector3(node.X, node.Y + hOffset, node.Z);
+                        if (!TryProjectWorld(layer, camera, camPos, camForward, world, out var mPt, nearClipDist, farClipDist))
+                            continue;
+                        if (!IsLandingAnchorVisible(s.CandidateLandId, mPt, layer.width, layer.height)) continue;
+                        _markerReservedRectsScratch.Add(new LayoutRect(mPt.X - 8f, mPt.Y - 8f, 16f, 16f));
+                    }
+                }
+            }
+
             if (hasMonsterPlan)
             {
                 EnsurePlanLabelCache(plan, hasVirtualGhosts, settings);
@@ -914,7 +983,7 @@ namespace MonsterPathPredictor.Runtime
                 Vector3 headerWorld = GetStableHeaderAnchorWorld(selectedMonster);
                 if (TryProjectWorld(layer, camera, camPos, camForward, headerWorld, out var headerPt, nearClipDist, farClipDist))
                 {
-                    DrawPillLabel(new Point2(headerPt.X, headerPt.Y - 12f), _cachedHeaderText, OverlayTokens.PathHeaderFont(settings.FontSize), hasVirtualGhosts ? VirtualGhostColor : RingColor, layer.width, layer.height);
+                    DrawPillLabel(new Point2(headerPt.X, headerPt.Y - 12f), _cachedHeaderText, OverlayTokens.PathHeaderFont(settings.FontSize), hasVirtualGhosts ? VirtualGhostColor : RingColor, layer.width, layer.height, compact: false, skipIfOverlapping: _markerReservedRectsScratch.Count > 0);
                 }
 
                 // 1. Highlight dot on the selected monster's starting tile
@@ -1089,7 +1158,7 @@ namespace MonsterPathPredictor.Runtime
 
                 Color badgeColor = combat.IsSteal ? palette.MajorBranch : CombatBadgeColor;
                 DrawDot(cPt, 7.5f, badgeColor);
-                DrawPillLabel(new Point2(cPt.X, cPt.Y + 20f), _cachedCombatLabels[i], OverlayTokens.PathEncounterFont(settings.FontSize), badgeColor, layer.width, layer.height);
+                DrawPillLabel(new Point2(cPt.X, cPt.Y + 20f), _cachedCombatLabels[i], OverlayTokens.PathEncounterFont(settings.FontSize), badgeColor, layer.width, layer.height, compact: false, skipIfOverlapping: _markerReservedRectsScratch.Count > 0);
             }
 
             // 5a. Path endpoint dots are drawn BEFORE landing severity markers so high-priority landing
@@ -1410,8 +1479,17 @@ namespace MonsterPathPredictor.Runtime
                 return;
             }
 
+            // Track the FULL un-culled candidate key set so dense-mode hysteresis resets ONLY on a real turn/choice
+            // change — NEVER merely because one tile crossed the viewport edge by 1px during camera panning!
+            bool inputChoiceSetChanged = _landingChoiceSetSyncedThisFrame
+                ? _landingChoiceSetChangedThisFrame
+                : SyncLandingInputChoiceSet(landingThreats);
+            _landingChoiceSetSyncedThisFrame = false;
+
             _visibleLandingScratch.Clear();
             _tileMarkerScratch.Clear();
+            _curVisibleLandingIds.Clear();
+            _visiblePlacementKeysScratch.Clear();
             var visible = _visibleLandingScratch;
             int riskCount = 0;
             for (int i = 0; i < landingThreats.Count; i++)
@@ -1421,52 +1499,39 @@ namespace MonsterPathPredictor.Runtime
                 var world = new Vector3(node.X, node.Y + hOffset, node.Z);
                 if (!TryProjectWorld(layer, camera, camPos, camForward, world, out var tilePt, nearClipDist, farClipDist))
                     continue;
-                if (!IsAnchorNearViewport(tilePt, viewW, viewH)) continue;
+                if (!IsLandingAnchorVisible(summary.CandidateLandId, tilePt, viewW, viewH)) continue;
 
                 Color accent = GetLandingThreatColor(summary.Severity);
                 // A14: Coalesce same-tile markers using the strictly highest severity among occupants so Safe never paints over Low/Med/High.
                 RecordWorstTileMarker(summary.CandidateLandId, tilePt, summary.Severity, accent);
                 if (!summary.IsSafe) riskCount++;
-                visible.Add((summary, tilePt, accent, visible.Count + 1));
-            }
-            if (visible.Count == 0)
-            {
-                ReleaseLiveBackdropIfActive();
-                ClearLandingZoomPlacementState();
-                return;
-            }
-
-            // Build per-actor/tile placement keys so two actors sharing the same tile never overwrite each other's
-            // side memory, and scope both card & badge side history strictly to the active choice/turn!
-            _curVisibleLandingIds.Clear();
-            _curVisiblePlacementKeys.Clear();
-            _visiblePlacementKeysScratch.Clear();
-            for (int vi = 0; vi < visible.Count; vi++)
-            {
-                var curS = visible[vi].Summary;
-                _curVisibleLandingIds.Add(curS.CandidateLandId);
                 int dupOrd = 0;
-                for (int pj = 0; pj < vi; pj++)
+                for (int pj = 0; pj < i; pj++)
                 {
-                    var prevS = visible[pj].Summary;
-                    if (prevS.CandidateLandId == curS.CandidateLandId &&
-                        prevS.CandidateKind == curS.CandidateKind &&
-                        prevS.IsTeammateActor == curS.IsTeammateActor &&
-                        string.Equals(prevS.ActorDisplayLabel, curS.ActorDisplayLabel, StringComparison.Ordinal))
+                    var prevS = landingThreats[pj];
+                    if (prevS != null &&
+                        prevS.CandidateLandId == summary.CandidateLandId &&
+                        prevS.CandidateKind == summary.CandidateKind &&
+                        prevS.IsTeammateActor == summary.IsTeammateActor &&
+                        string.Equals(prevS.ActorDisplayLabel, summary.ActorDisplayLabel, StringComparison.Ordinal))
                     {
                         dupOrd++;
                     }
                 }
-                var pkey = MakeLandingPlacementKey(curS, dupOrd);
-                _visiblePlacementKeysScratch.Add(pkey);
-                _curVisiblePlacementKeys.Add(pkey);
+                _curVisibleLandingIds.Add(summary.CandidateLandId);
+                _visiblePlacementKeysScratch.Add(MakeLandingPlacementKey(summary, dupOrd));
+                visible.Add((summary, tilePt, accent, visible.Count + 1));
             }
-            if (!_curVisiblePlacementKeys.SetEquals(_lastVisiblePlacementKeys))
+            _lastVisibleLandingIds.Clear();
+            foreach (int lid in _curVisibleLandingIds) _lastVisibleLandingIds.Add(lid);
+            if (inputChoiceSetChanged)
             {
-                _lastVisiblePlacementKeys.Clear();
-                foreach (var pk in _curVisiblePlacementKeys) _lastVisiblePlacementKeys.Add(pk);
-                _denseModeHysteresisActive = false;
                 PruneStaleZoomSideHistory();
+            }
+            if (visible.Count == 0)
+            {
+                ReleaseLiveBackdropIfActive();
+                return;
             }
 
             UpdateLiveBackdropForLandingCards(camera, viewW, viewH);
@@ -1948,6 +2013,10 @@ namespace MonsterPathPredictor.Runtime
         {
             if (ReferenceEquals(a, b)) return true;
             if (a == null || b == null) return false;
+            int aEntries = a.Entries != null ? a.Entries.Count : 0;
+            int bEntries = b.Entries != null ? b.Entries.Count : 0;
+            int aConds = a.ConditionalThreats != null ? a.ConditionalThreats.Count : 0;
+            int bConds = b.ConditionalThreats != null ? b.ConditionalThreats.Count : 0;
             if (a.CandidateLandId != b.CandidateLandId ||
                 a.Severity != b.Severity ||
                 a.CandidateKind != b.CandidateKind ||
@@ -1963,21 +2032,99 @@ namespace MonsterPathPredictor.Runtime
                 a.HasUncertainDirectDamage != b.HasUncertainDirectDamage ||
                 a.HasReachableUnplacedCombatant != b.HasReachableUnplacedCombatant ||
                 a.HasUnresolvedThreats != b.HasUnresolvedThreats ||
+                a.HasEarlierStackedDefender != b.HasEarlierStackedDefender ||
+                a.HasEarlierCombatReduction != b.HasEarlierCombatReduction ||
                 a.HasAnyPositiveSupport != b.HasAnyPositiveSupport ||
                 a.IsAnyAttackExactCertain != b.IsAnyAttackExactCertain ||
                 a.BaselineAnyAttackIsExactCertain != b.BaselineAnyAttackIsExactCertain ||
                 a.MinAnyAttackHasPositiveSupport != b.MinAnyAttackHasPositiveSupport ||
-                (a.Entries != null ? a.Entries.Count : 0) != (b.Entries != null ? b.Entries.Count : 0) ||
-                Math.Abs(a.AnyAttackProbability - b.AnyAttackProbability) > 1e-12 ||
-                Math.Abs(a.MinAnyAttackProbability - b.MinAnyAttackProbability) > 1e-12 ||
+                aEntries != bEntries ||
+                aConds != bConds ||
+                a.AnyAttackProbability != b.AnyAttackProbability ||
+                a.MinAnyAttackProbability != b.MinAnyAttackProbability ||
                 LandingBadgeFormatter.HasAnyUnresolvedDirectDamageUpperBound(a) != LandingBadgeFormatter.HasAnyUnresolvedDirectDamageUpperBound(b) ||
                 HasAttentionMarkDirectDamage(a) != HasAttentionMarkDirectDamage(b) ||
                 HasNonCraneDirectDamageEntry(a) != HasNonCraneDirectDamageEntry(b) ||
                 !string.Equals(a.ActorDisplayLabel, b.ActorDisplayLabel, StringComparison.Ordinal) ||
                 !string.Equals(a.CraneTeleportNote, b.CraneTeleportNote, StringComparison.Ordinal) ||
+                !string.Equals(a.QualificationNote, b.QualificationNote, StringComparison.Ordinal) ||
                 !string.Equals(a.FullCardText, b.FullCardText, StringComparison.Ordinal))
             {
                 return false;
+            }
+            for (int i = 0; i < aEntries; i++)
+            {
+                var ea = a.Entries[i];
+                var eb = b.Entries[i];
+                if (ReferenceEquals(ea, eb)) continue;
+                if (ea == null || eb == null ||
+                    ea.DistanceSteps != eb.DistanceSteps ||
+                    ea.AttackProbability != eb.AttackProbability ||
+                    ea.MinAttackProbabilityAcrossReachableStates != eb.MinAttackProbabilityAcrossReachableStates ||
+                    ea.HasPositiveSupport != eb.HasPositiveSupport ||
+                    ea.IsExactCertain != eb.IsExactCertain ||
+                    ea.BaselineIsExactCertain != eb.BaselineIsExactCertain ||
+                    ea.MinAcrossReachableHasPositiveSupport != eb.MinAcrossReachableHasPositiveSupport ||
+                    ea.MinAcrossReachableIsExactCertain != eb.MinAcrossReachableIsExactCertain ||
+                    ea.HasEarlierStackedDefender != eb.HasEarlierStackedDefender ||
+                    ea.HasEarlierCombatReduction != eb.HasEarlierCombatReduction ||
+                    ea.HasUnresolvedCombatState != eb.HasUnresolvedCombatState ||
+                    ea.EvaluatesAfterCraneTeleport != eb.EvaluatesAfterCraneTeleport ||
+                    !string.Equals(ea.MonsterName, eb.MonsterName, StringComparison.Ordinal) ||
+                    !string.Equals(ea.ReductionConditionTeammatesLabel, eb.ReductionConditionTeammatesLabel, StringComparison.Ordinal) ||
+                    !string.Equals(ea.UnresolvedStateNote, eb.UnresolvedStateNote, StringComparison.Ordinal) ||
+                    !string.Equals(ea.SkillProvenanceNote, eb.SkillProvenanceNote, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+                int baCnt = ea.DistanceBreakdowns != null ? ea.DistanceBreakdowns.Count : 0;
+                int bbCnt = eb.DistanceBreakdowns != null ? eb.DistanceBreakdowns.Count : 0;
+                if (baCnt != bbCnt) return false;
+                for (int bi = 0; bi < baCnt; bi++)
+                {
+                    var da = ea.DistanceBreakdowns[bi];
+                    var db = eb.DistanceBreakdowns[bi];
+                    if (da.DistanceSteps != db.DistanceSteps ||
+                        da.AttackProbability != db.AttackProbability ||
+                        da.HasPositiveSupport != db.HasPositiveSupport ||
+                        da.IsExactCertain != db.IsExactCertain)
+                    {
+                        return false;
+                    }
+                }
+            }
+            for (int i = 0; i < aConds; i++)
+            {
+                var ca = a.ConditionalThreats[i];
+                var cb = b.ConditionalThreats[i];
+                if (ReferenceEquals(ca, cb)) continue;
+                if (ca == null || cb == null ||
+                    ca.DistanceSteps != cb.DistanceSteps ||
+                    ca.AttackProbability != cb.AttackProbability ||
+                    ca.HasPositiveSupport != cb.HasPositiveSupport ||
+                    ca.IsExactCertain != cb.IsExactCertain ||
+                    ca.HasEarlierStackedDefender != cb.HasEarlierStackedDefender ||
+                    !string.Equals(ca.MonsterName, cb.MonsterName, StringComparison.Ordinal) ||
+                    !string.Equals(ca.BlockingTeammatesLabel, cb.BlockingTeammatesLabel, StringComparison.Ordinal) ||
+                    !string.Equals(ca.SkillProvenanceNote, cb.SkillProvenanceNote, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+                int baCnt = ca.DistanceBreakdowns != null ? ca.DistanceBreakdowns.Count : 0;
+                int bbCnt = cb.DistanceBreakdowns != null ? cb.DistanceBreakdowns.Count : 0;
+                if (baCnt != bbCnt) return false;
+                for (int bi = 0; bi < baCnt; bi++)
+                {
+                    var da = ca.DistanceBreakdowns[bi];
+                    var db = cb.DistanceBreakdowns[bi];
+                    if (da.DistanceSteps != db.DistanceSteps ||
+                        da.AttackProbability != db.AttackProbability ||
+                        da.HasPositiveSupport != db.HasPositiveSupport ||
+                        da.IsExactCertain != db.IsExactCertain)
+                    {
+                        return false;
+                    }
+                }
             }
             return true;
         }
@@ -2404,9 +2551,18 @@ namespace MonsterPathPredictor.Runtime
             text = text ?? string.Empty;
             clipped = pill.LastClipped;
 
-            bool needGlassRetry = _activeLandingCardVisualStyle != LandingCardVisualStyle.Default &&
-                !pill.LastGlassSurfaceApplied &&
-                (_glassBackdrop.HasProceduralTextures || (_activeRenderTime - pill.LastGlassRetryTime) >= 1.0f);
+            bool needGlassRetry = false;
+            if (_activeLandingCardVisualStyle != LandingCardVisualStyle.Default && !pill.LastGlassSurfaceApplied)
+            {
+                bool quietForRetry = style == LandingCardStyle.QuietSafe || style == LandingCardStyle.QuietBadge;
+                bool compactForRetry = LandingGlassSurface.IsCompactCard(pill.Height);
+                bool liveForRetry = _activeGlassLiveBackdrop && _glassBackdrop.LiveBackdropTexture != null;
+                bool exactKeyNowCached = _glassBackdrop.HasCachedNineSlice(
+                    _activeLandingCardVisualStyle, _activeLandingCardGlassTone, severity, quietForRetry,
+                    liveForRetry, compactForRetry, _activeGlassPixelScale);
+                needGlassRetry = (!pill.LastGlassFailedWithCachedKey && exactKeyNowCached) ||
+                                 (_activeRenderTime - pill.LastGlassRetryTime) >= 1.0f;
+            }
 
             bool contentChanged = !pill.HasContent ||
                 !pill.LastMultilineCard ||
@@ -2555,6 +2711,12 @@ namespace MonsterPathPredictor.Runtime
             pill.LastCardVisualStyle = (int)_activeLandingCardVisualStyle;
             pill.LastCardGlassTone = (int)_activeLandingCardGlassTone;
             pill.LastGlassSurfaceApplied = appliedGlass;
+            pill.LastGlassFailedWithCachedKey = !appliedGlass &&
+                _activeLandingCardVisualStyle != LandingCardVisualStyle.Default &&
+                _glassBackdrop.HasCachedNineSlice(
+                    _activeLandingCardVisualStyle, _activeLandingCardGlassTone, severity, quietStyle,
+                    _activeGlassLiveBackdrop && _glassBackdrop.LiveBackdropTexture != null,
+                    LandingGlassSurface.IsCompactCard(h), _activeGlassPixelScale);
             pill.LastGlassRetryTime = _activeRenderTime;
             pill.LastGlassLiveBackdrop = _activeGlassLiveBackdrop;
             pill.LastGlassBackdropVersion = _activeGlassBackdropVersion;
@@ -3340,6 +3502,7 @@ namespace MonsterPathPredictor.Runtime
                 pill.LastCardVisualStyle = 0;
                 pill.LastCardGlassTone = -1;
                 pill.LastGlassSurfaceApplied = false;
+                pill.LastGlassFailedWithCachedKey = false;
                 pill.LastGlassRetryTime = -999f;
                 pill.LastGlassLiveBackdrop = false;
                 pill.LastGlassBackdropVersion = 0;
@@ -3439,9 +3602,17 @@ namespace MonsterPathPredictor.Runtime
             _placedPillRects.Add(new Rect(left, top, pill.Width, pill.Height));
         }
 
-        private static bool IsAnchorNearViewport(Point2 pt, float viewW, float viewH)
+        private static bool IsAnchorNearViewport(Point2 pt, float viewW, float viewH, float margin = 48f)
         {
-            return pt.X >= -48f && pt.X <= viewW + 48f && pt.Y >= -48f && pt.Y <= viewH + 48f;
+            return pt.X >= -margin && pt.X <= viewW + margin && pt.Y >= -margin && pt.Y <= viewH + margin;
+        }
+
+        // Separate entry (48px) and exit (64px) viewport margins prevent a tile sitting right at -48/-49px
+        // from toggling visible.Count and dense-mode thresholds on every 1px camera pan!
+        private bool IsLandingAnchorVisible(int landId, Point2 pt, float viewW, float viewH)
+        {
+            float margin = _lastVisibleLandingIds.Contains(landId) ? 64f : 48f;
+            return IsAnchorNearViewport(pt, viewW, viewH, margin);
         }
 
         private void DrawPillLabel(Point2 center, string text, int fontSize, Color textColor, float viewW, float viewH, bool compact = false, bool skipIfOverlapping = false)
@@ -3502,7 +3673,13 @@ namespace MonsterPathPredictor.Runtime
                 gapPx,
                 viewW,
                 viewH,
-                out _);
+                out bool hasOverlap);
+            if (hasOverlap && _markerReservedRectsScratch.Count > 0)
+            {
+                _usedPills--;
+                HidePooledPill(pill);
+                return false;
+            }
             PlacePill(pill, chosen);
             placedTopY = chosen.Y - pill.Height * 0.5f;
             return true;
@@ -3528,7 +3705,13 @@ namespace MonsterPathPredictor.Runtime
                 HidePooledPill(pill);
                 return;
             }
-            var chosen = FindNonOverlappingPillCenter(baseCenter, pill.Width, pill.Height, gapPx, viewW, viewH, out _);
+            var chosen = FindNonOverlappingPillCenter(baseCenter, pill.Width, pill.Height, gapPx, viewW, viewH, out bool hasOverlap);
+            if (hasOverlap && _markerReservedRectsScratch.Count > 0)
+            {
+                _usedPills--;
+                HidePooledPill(pill);
+                return;
+            }
             PlacePill(pill, chosen);
         }
 

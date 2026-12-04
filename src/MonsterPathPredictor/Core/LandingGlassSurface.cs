@@ -65,6 +65,42 @@ namespace MonsterPathPredictor.Core
             return contentScaleFactor >= 1.35f ? 2 : 1;
         }
 
+        /// <summary>
+        /// Shared aspect-preserving live backdrop capture dimensions used identically by both the in-game
+        /// <c>LandingGlassBackdrop</c> renderer and offline <c>OverlayPreview</c> tool.
+        /// </summary>
+        public static bool TryComputeCaptureDimensions(float vpW, float vpH, LandingCardVisualStyle style, out int capW, out int capH)
+        {
+            capW = 0;
+            capH = 0;
+            if (vpW < 64f || vpH < 64f || float.IsNaN(vpW) || float.IsNaN(vpH) || float.IsInfinity(vpW) || float.IsInfinity(vpH))
+                return false;
+
+            var norm = PredictorSettings.NormalizeLandingCardStyle(style);
+            float maxW = norm == LandingCardVisualStyle.LiquidGlassEnhanced ? 960f
+                : (norm == LandingCardVisualStyle.LiquidGlass ? 640f : 480f);
+            float maxH = norm == LandingCardVisualStyle.LiquidGlassEnhanced ? 540f
+                : (norm == LandingCardVisualStyle.LiquidGlass ? 360f : 270f);
+            float baseScale = norm == LandingCardVisualStyle.LiquidGlassEnhanced ? 0.50f
+                : (norm == LandingCardVisualStyle.LiquidGlass ? 0.34f : 0.25f);
+
+            float maxFitScale = Math.Min(maxW / vpW, maxH / vpH);
+            float scale = Math.Min(baseScale, maxFitScale);
+            float minDim = Math.Min(vpW, vpH);
+            if (minDim * scale < 32f)
+            {
+                scale = Math.Min(1f, Math.Min(32f / minDim, maxFitScale));
+            }
+            int cw = (int)Math.Round(vpW * scale);
+            int ch = (int)Math.Round(vpH * scale);
+            if (cw < 32 || ch < 32)
+                return false;
+
+            capW = cw;
+            capH = ch;
+            return true;
+        }
+
         public static int GetShadowOutset(LandingCardVisualStyle style, bool isQuiet, bool isCompact = false)
         {
             switch (PredictorSettings.NormalizeLandingCardStyle(style))

@@ -36,6 +36,10 @@ namespace MonsterPathPredictor.Runtime
         private RenderTexture _pyr1Rt;
         private RenderTexture _pyr2Rt;
         private RenderTexture _finalRt;
+        private RenderTextureFormat _captureRtReqFormat = (RenderTextureFormat)(-1);
+        private RenderTextureFormat _pyr1RtReqFormat = (RenderTextureFormat)(-1);
+        private RenderTextureFormat _pyr2RtReqFormat = (RenderTextureFormat)(-1);
+        private RenderTextureFormat _finalRtReqFormat = (RenderTextureFormat)(-1);
         private NTexture _backdropNTex;
 
         private LandingCardVisualStyle _lastBlurStyle = LandingCardVisualStyle.Default;
@@ -66,6 +70,23 @@ namespace MonsterPathPredictor.Runtime
 
         public bool HasProceduralTextures => _proceduralCache.Count > 0;
         public bool HasGuaranteedOpaqueBackdrop => HasLiveBackdrop && _finalRtGuaranteedOpaque;
+
+        public bool HasCachedNineSlice(
+            LandingCardVisualStyle style,
+            LandingCardGlassTone tone,
+            LandingThreatSeverity severity,
+            bool isQuiet,
+            bool hasLiveBackdrop,
+            bool isCompact = false,
+            int pixelScale = 1)
+        {
+            var norm = PredictorSettings.NormalizeLandingCardStyle(style);
+            if (norm == LandingCardVisualStyle.Default) return false;
+            var normTone = PredictorSettings.NormalizeLandingCardGlassTone(tone);
+            int key = MakeKey(norm, normTone, severity, isQuiet, hasLiveBackdrop, isCompact, pixelScale >= 2 ? 2 : 1);
+            return _proceduralCache.TryGetValue(key, out var existing) &&
+                   existing != null && existing.NTex != null && !existing.NTex.disposed;
+        }
         public bool HasAnyResources =>
             _hasValidBackdrop ||
             _proceduralCache.Count > 0 ||
@@ -257,39 +278,12 @@ namespace MonsterPathPredictor.Runtime
 
         internal static bool TryComputeCaptureDimensions(float vpW, float vpH, out int capW, out int capH)
         {
-            return TryComputeCaptureDimensions(vpW, vpH, LandingCardVisualStyle.FrostedGlass, out capW, out capH);
+            return LandingGlassSurface.TryComputeCaptureDimensions(vpW, vpH, LandingCardVisualStyle.FrostedGlass, out capW, out capH);
         }
 
         internal static bool TryComputeCaptureDimensions(float vpW, float vpH, LandingCardVisualStyle style, out int capW, out int capH)
         {
-            capW = 0;
-            capH = 0;
-            if (vpW < 64f || vpH < 64f || float.IsNaN(vpW) || float.IsNaN(vpH) || float.IsInfinity(vpW) || float.IsInfinity(vpH))
-                return false;
-
-            var norm = PredictorSettings.NormalizeLandingCardStyle(style);
-            float maxW = norm == LandingCardVisualStyle.LiquidGlassEnhanced ? 960f
-                : (norm == LandingCardVisualStyle.LiquidGlass ? 640f : 480f);
-            float maxH = norm == LandingCardVisualStyle.LiquidGlassEnhanced ? 540f
-                : (norm == LandingCardVisualStyle.LiquidGlass ? 360f : 270f);
-            float baseScale = norm == LandingCardVisualStyle.LiquidGlassEnhanced ? 0.50f
-                : (norm == LandingCardVisualStyle.LiquidGlass ? 0.34f : 0.25f);
-
-            float maxFitScale = Math.Min(maxW / vpW, maxH / vpH);
-            float scale = Math.Min(baseScale, maxFitScale);
-            float minDim = Math.Min(vpW, vpH);
-            if (minDim * scale < 32f)
-            {
-                scale = Math.Min(1f, Math.Min(32f / minDim, maxFitScale));
-            }
-            int cw = (int)Math.Round(vpW * scale);
-            int ch = (int)Math.Round(vpH * scale);
-            if (cw < 32 || ch < 32)
-                return false;
-
-            capW = cw;
-            capH = ch;
-            return true;
+            return LandingGlassSurface.TryComputeCaptureDimensions(vpW, vpH, style, out capW, out capH);
         }
 
         public void SuspendLiveBackdrop(float cooldownSeconds)
@@ -500,48 +494,61 @@ namespace MonsterPathPredictor.Runtime
                 int finalW = isStrongBlur ? pyr1W : capW;
                 int finalH = isStrongBlur ? pyr1H : capH;
 
-                bool okCap = EnsureRenderTarget(ref _captureRt, capW, capH, depthBits: 16, RenderTextureFormat.Default, out _);
+                bool okCap = EnsureRenderTarget(ref _captureRt, ref _captureRtReqFormat, capW, capH, depthBits: 16, RenderTextureFormat.Default, requireExactFormat: false, out _);
                 bool okP1 = true;
                 bool okP2 = true;
                 if (!isCrispPrism)
                 {
-                    okP1 = okCap && EnsureRenderTarget(ref _pyr1Rt, pyr1W, pyr1H, depthBits: 0, RenderTextureFormat.Default, out _);
+                    okP1 = okCap && EnsureRenderTarget(ref _pyr1Rt, ref _pyr1RtReqFormat, pyr1W, pyr1H, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, out _);
                     if (isStrongBlur)
                     {
-                        okP2 = okP1 && EnsureRenderTarget(ref _pyr2Rt, pyr2W, pyr2H, depthBits: 0, RenderTextureFormat.Default, out _);
+                        okP2 = okP1 && EnsureRenderTarget(ref _pyr2Rt, ref _pyr2RtReqFormat, pyr2W, pyr2H, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, out _);
                     }
                     else
                     {
                         DestroyRenderTexture(ref _pyr2Rt);
+                        _pyr2RtReqFormat = (RenderTextureFormat)(-1);
                     }
                 }
                 else
                 {
                     DestroyRenderTexture(ref _pyr1Rt);
                     DestroyRenderTexture(ref _pyr2Rt);
+                    _pyr1RtReqFormat = (RenderTextureFormat)(-1);
+                    _pyr2RtReqFormat = (RenderTextureFormat)(-1);
                 }
                 bool finalRecreated = false;
                 bool okFinal = false;
                 bool finalGuaranteedOpaque = false;
                 if (okCap && okP1 && okP2)
                 {
-                    // For LiquidGlassEnhanced 3-pass RGB dispersion (Normal + Add + Add), prefer an alpha-free
-                    // RGB111110Float target so GPU samplers guarantee aR == aG == aB == 1.0 under ANY parent opacity!
+                    // For LiquidGlassEnhanced 3-pass RGB dispersion (Normal + Add + Add), require an alpha-free
+                    // RGB111110Float target verified AFTER Create() so GPU samplers guarantee aR == aG == aB == 1.0!
                     if (isCrispPrism && SupportsOpaqueFloatRenderTarget())
                     {
-                        okFinal = EnsureRenderTarget(ref _finalRt, finalW, finalH, depthBits: 0, RenderTextureFormat.RGB111110Float, out finalRecreated);
-                        if (okFinal)
+                        try
                         {
-                            finalGuaranteedOpaque = true;
+                            okFinal = EnsureRenderTarget(ref _finalRt, ref _finalRtReqFormat, finalW, finalH, depthBits: 0, RenderTextureFormat.RGB111110Float, requireExactFormat: true, out finalRecreated);
+                            if (okFinal)
+                            {
+                                finalGuaranteedOpaque = true;
+                            }
+                            else
+                            {
+                                _supportsOpaqueFloatRtState = -1;
+                            }
                         }
-                        else
+                        catch (Exception floatEx)
                         {
+                            if (IsPermanentBindingException(floatEx)) throw;
                             _supportsOpaqueFloatRtState = -1;
+                            okFinal = false;
+                            finalGuaranteedOpaque = false;
                         }
                     }
                     if (!okFinal)
                     {
-                        okFinal = EnsureRenderTarget(ref _finalRt, finalW, finalH, depthBits: 0, RenderTextureFormat.Default, out finalRecreated);
+                        okFinal = EnsureRenderTarget(ref _finalRt, ref _finalRtReqFormat, finalW, finalH, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, out finalRecreated);
                         finalGuaranteedOpaque = false;
                     }
                 }
@@ -686,18 +693,33 @@ namespace MonsterPathPredictor.Runtime
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static bool EnsureRenderTarget(ref RenderTexture rt, int width, int height, int depthBits, RenderTextureFormat format, out bool recreated)
+        internal static bool EnsureRenderTarget(
+            ref RenderTexture rt,
+            ref RenderTextureFormat storedReqFormat,
+            int width,
+            int height,
+            int depthBits,
+            RenderTextureFormat requestedFormat,
+            bool requireExactFormat,
+            out bool recreated)
         {
             recreated = false;
-            if (!ReferenceEquals(rt, null) && rt != null && rt.width == width && rt.height == height && rt.format == format && rt.IsCreated())
+            if (!ReferenceEquals(rt, null) && rt != null &&
+                rt.width == width && rt.height == height &&
+                storedReqFormat == requestedFormat &&
+                (!requireExactFormat || rt.format == requestedFormat) &&
+                rt.IsCreated())
+            {
                 return true;
+            }
 
             DestroyRenderTexture(ref rt);
+            storedReqFormat = (RenderTextureFormat)(-1);
             RenderTexture created = null;
             bool published = false;
             try
             {
-                created = new RenderTexture(width, height, depthBits, format);
+                created = new RenderTexture(width, height, depthBits, requestedFormat);
                 created.hideFlags = HideFlags.HideAndDontSave;
                 created.wrapMode = TextureWrapMode.Clamp;
                 created.filterMode = FilterMode.Bilinear;
@@ -705,7 +727,14 @@ namespace MonsterPathPredictor.Runtime
                 {
                     return false;
                 }
+                // Verify concrete GPU format AFTER Create() when an exact alpha-free format is required,
+                // because Unity's constructor can silently substitute an alpha-bearing compatible format (e.g. ARGB32)!
+                if (requireExactFormat && created.format != requestedFormat)
+                {
+                    return false;
+                }
                 rt = created;
+                storedReqFormat = requestedFormat;
                 recreated = true;
                 published = true;
                 return true;
@@ -739,6 +768,10 @@ namespace MonsterPathPredictor.Runtime
             DestroyRenderTexture(ref _pyr1Rt);
             DestroyRenderTexture(ref _pyr2Rt);
             DestroyRenderTexture(ref _finalRt);
+            _captureRtReqFormat = (RenderTextureFormat)(-1);
+            _pyr1RtReqFormat = (RenderTextureFormat)(-1);
+            _pyr2RtReqFormat = (RenderTextureFormat)(-1);
+            _finalRtReqFormat = (RenderTextureFormat)(-1);
             if (!ReferenceEquals(_captureCam, null))
             {
                 try { ClearCameraTargetCore(_captureCam); } catch { }

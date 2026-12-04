@@ -773,6 +773,251 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(int.MinValue, (int)touchIdField.GetValue(popup));
             Assert.Equal(-1, (int)frameField.GetValue(popup));
         }
+
+        [Fact]
+        public void Round3_RuntimeRendererAndBackdropRegressionGuards()
+        {
+            const BindingFlags AnyInstance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+            const BindingFlags AnyStatic = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
+
+            var renderer = new DashedOverlayRenderer();
+            var backdrop = (LandingGlassBackdrop)typeof(DashedOverlayRenderer).GetField("_glassBackdrop", AnyInstance).GetValue(renderer);
+
+            // 1) Astra R3 HIGH (R1-2): Visibility Schmitt trigger (48px enter / 64px exit) + un-culled choice set hysteresis
+            var isVisMi = typeof(DashedOverlayRenderer).GetMethod("IsLandingAnchorVisible", AnyInstance);
+            var lastVisIds = (HashSet<int>)typeof(DashedOverlayRenderer).GetField("_lastVisibleLandingIds", AnyInstance).GetValue(renderer);
+            var denseFlag = typeof(DashedOverlayRenderer).GetField("_denseModeHysteresisActive", AnyInstance);
+            var syncChoiceMi = typeof(DashedOverlayRenderer).GetMethod("SyncLandingInputChoiceSet", AnyInstance);
+            Assert.NotNull(isVisMi);
+            Assert.NotNull(syncChoiceMi);
+
+            Assert.True((bool)isVisMi.Invoke(renderer, new object[] { 77, new Point2(-48f, 255f), 720f, 400f }));
+            Assert.False((bool)isVisMi.Invoke(renderer, new object[] { 77, new Point2(-49f, 255f), 720f, 400f }));
+            lastVisIds.Add(77);
+            Assert.True((bool)isVisMi.Invoke(renderer, new object[] { 77, new Point2(-49f, 255f), 720f, 400f }));
+            Assert.True((bool)isVisMi.Invoke(renderer, new object[] { 77, new Point2(-64f, 255f), 720f, 400f }));
+            Assert.False((bool)isVisMi.Invoke(renderer, new object[] { 77, new Point2(-65f, 255f), 720f, 400f }));
+            lastVisIds.Remove(77);
+            Assert.False((bool)isVisMi.Invoke(renderer, new object[] { 77, new Point2(-49f, 255f), 720f, 400f }));
+
+            var sA = new LandingTileThreatSummary(10, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0.30, true, false, false, false, false, "", "t", false, "t", 0.30, true, false);
+            var sB = new LandingTileThreatSummary(11, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0.30, true, false, false, false, false, "", "t", false, "t", 0.30, true, false);
+            Assert.True((bool)syncChoiceMi.Invoke(renderer, new object[] { new[] { sA } }));
+            denseFlag.SetValue(renderer, true);
+            lastVisIds.Add(10);
+            // Same un-culled choice set MUST NOT clear dense hysteresis or visible-ID hysteresis!
+            Assert.False((bool)syncChoiceMi.Invoke(renderer, new object[] { new[] { sA } }));
+            Assert.True((bool)denseFlag.GetValue(renderer));
+            Assert.Contains(10, lastVisIds);
+            // Real choice set change clears both cleanly!
+            Assert.True((bool)syncChoiceMi.Invoke(renderer, new object[] { new[] { sA, sB } }));
+            Assert.False((bool)denseFlag.GetValue(renderer));
+            Assert.Empty(lastVisIds);
+
+            // 2) Astra R3 HIGH & MEDIUM (R1-5): EnsureRenderTarget tracks storedReqFormat + reads back rt.format AFTER Create()!
+            var ensureRtMi = typeof(LandingGlassBackdrop).GetMethod("EnsureRenderTarget", AnyStatic);
+            Assert.NotNull(ensureRtMi);
+            var rtParams = ensureRtMi.GetParameters();
+            Assert.Equal(8, rtParams.Length);
+            Assert.True(rtParams[1].ParameterType.IsByRef && rtParams[1].ParameterType.GetElementType() == typeof(RenderTextureFormat));
+            Assert.Equal(typeof(bool), rtParams[6].ParameterType);
+
+            // Decode IL of EnsureRenderTarget and verify RenderTexture.Create() occurs BEFORE a post-Create get_format call!
+            var opcodes = new Dictionary<int, OpCode>();
+            foreach (var f in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
+            {
+                if (f.FieldType == typeof(OpCode))
+                {
+                    var oc = (OpCode)f.GetValue(null);
+                    opcodes[(ushort)oc.Value] = oc;
+                }
+            }
+            var il = ensureRtMi.GetMethodBody().GetILAsByteArray();
+            var module = ensureRtMi.Module;
+            int createOffset = -1;
+            int postCreateGetFormatOffset = -1;
+            int ip = 0;
+            while (ip < il.Length)
+            {
+                int opStart = ip;
+                int opId = il[ip] == 0xFE ? (0xFE00 + il[++ip]) : il[ip];
+                ip++;
+                Assert.True(opcodes.TryGetValue(opId, out var op), $"Unknown IL opcode 0x{opId:X}");
+                if (op.OperandType == OperandType.InlineMethod && ip + 4 <= il.Length)
+                {
+                    int token = BitConverter.ToInt32(il, ip);
+                    try
+                    {
+                        var called = module.ResolveMethod(token);
+                        if (called != null && called.DeclaringType == typeof(RenderTexture))
+                        {
+                            if (called.Name == "Create") createOffset = opStart;
+                            else if (called.Name == "get_format" && createOffset >= 0) postCreateGetFormatOffset = opStart;
+                        }
+                    }
+                    catch { }
+                }
+                switch (op.OperandType)
+                {
+                    case OperandType.InlineNone: break;
+                    case OperandType.ShortInlineBrTarget:
+                    case OperandType.ShortInlineI:
+                    case OperandType.ShortInlineVar: ip += 1; break;
+                    case OperandType.InlineVar: ip += 2; break;
+                    case OperandType.InlineI8:
+                    case OperandType.InlineR: ip += 8; break;
+                    case OperandType.InlineSwitch:
+                        int n = BitConverter.ToInt32(il, ip);
+                        ip += 4 + n * 4;
+                        break;
+                    default: ip += 4; break;
+                }
+            }
+            Assert.True(createOffset >= 0, "EnsureRenderTarget must call RenderTexture.Create().");
+            Assert.True(postCreateGetFormatOffset > createOffset, "EnsureRenderTarget must read back created.format AFTER Create().");
+
+            // 3) Astra R3 MEDIUM (R1-7): Exact-key cache lookup + per-card retry backoff + 0 newobj in PrepareLandingCard!
+            var prepMi = typeof(DashedOverlayRenderer).GetMethod("PrepareLandingCard", AnyInstance);
+            Assert.NotNull(prepMi);
+            Assert.Equal(0, CountNewObjInstructions(prepMi));
+
+            var makeKeyMi = typeof(LandingGlassBackdrop).GetMethod("MakeKey", AnyStatic);
+            var procCache = (IDictionary)typeof(LandingGlassBackdrop).GetField("_proceduralCache", AnyInstance).GetValue(backdrop);
+            var entryType = typeof(LandingGlassBackdrop).GetNestedType("CachedGlassTexture", AnyInstance);
+            var dummyEntry = Activator.CreateInstance(entryType);
+            var dummyNTex = (FairyGUI.NTexture)RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.NTexture));
+            typeof(FairyGUI.NTexture).GetField("_root", AnyInstance).SetValue(dummyNTex, dummyNTex);
+            Assert.False(dummyNTex.disposed);
+            entryType.GetField("NTex", AnyInstance).SetValue(dummyEntry, dummyNTex);
+
+            int keyA = (int)makeKeyMi.Invoke(null, new object[] { LandingCardVisualStyle.LiquidGlass, LandingCardGlassTone.White, LandingThreatSeverity.Low, false, false, false, 1 });
+            procCache[keyA] = dummyEntry;
+            Assert.True(backdrop.HasCachedNineSlice(LandingCardVisualStyle.LiquidGlass, LandingCardGlassTone.White, LandingThreatSeverity.Low, false, false, false, 1));
+            Assert.False(backdrop.HasCachedNineSlice(LandingCardVisualStyle.LiquidGlass, LandingCardGlassTone.White, LandingThreatSeverity.High, false, false, false, 1));
+            Assert.False(backdrop.HasCachedNineSlice(LandingCardVisualStyle.FrostedGlass, LandingCardGlassTone.White, LandingThreatSeverity.Low, false, false, false, 1));
+
+            // Test PrepareLandingCard retry gating: unrelated cached key MUST NOT defeat 1.0s backoff!
+            var pillLayer = (FairyGUI.GComponent)RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GComponent));
+            typeof(DashedOverlayRenderer).GetField("_pillLayer", AnyInstance).SetValue(renderer, pillLayer);
+            var pillType = typeof(DashedOverlayRenderer).GetNestedType("PooledPill", BindingFlags.NonPublic);
+            var pill = RuntimeHelpers.GetUninitializedObject(pillType);
+            var dummyRoot = (FairyGUI.GComponent)RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GComponent));
+            var dummyBg = (FairyGUI.GGraph)RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GGraph));
+            var dummyText = (FairyGUI.GTextField)RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GTextField));
+            var parentProp = typeof(FairyGUI.GObject).GetProperty("parent", AnyInstance);
+            parentProp.SetValue(dummyRoot, pillLayer);
+            parentProp.SetValue(dummyBg, dummyRoot);
+            parentProp.SetValue(dummyText, dummyRoot);
+            pillType.GetField("Root").SetValue(pill, dummyRoot);
+            pillType.GetField("Bg").SetValue(pill, dummyBg);
+            pillType.GetField("Text").SetValue(pill, dummyText);
+            var pillsList = (IList)typeof(DashedOverlayRenderer).GetField("_pillPool", AnyInstance).GetValue(renderer);
+            pillsList.Add(pill);
+            var cardStyleType = typeof(DashedOverlayRenderer).GetNestedType("LandingCardStyle", BindingFlags.NonPublic);
+            object riskCardStyle = Enum.Parse(cardStyleType, "RiskCard");
+            var accent = new Color(1f, 0.3f, 0.3f, 1f);
+            pillType.GetField("HasContent").SetValue(pill, true);
+            pillType.GetField("LastMultilineCard").SetValue(pill, true);
+            pillType.GetField("LastCompact").SetValue(pill, false);
+            pillType.GetField("LastFontSize").SetValue(pill, 13);
+            pillType.GetField("LastStyle").SetValue(pill, Convert.ToInt32(riskCardStyle));
+            pillType.GetField("LastSeverity").SetValue(pill, LandingThreatSeverity.High);
+            pillType.GetField("LastHasTitleRow").SetValue(pill, false);
+            pillType.GetField("LastCardVisualStyle").SetValue(pill, (int)LandingCardVisualStyle.LiquidGlass);
+            pillType.GetField("LastCardGlassTone").SetValue(pill, (int)LandingCardGlassTone.White);
+            pillType.GetField("LastGlassSurfaceApplied").SetValue(pill, false);
+            pillType.GetField("LastGlassFailedWithCachedKey").SetValue(pill, false);
+            pillType.GetField("LastGlassRetryTime").SetValue(pill, 10.0f);
+            pillType.GetField("LastGlassLiveBackdrop").SetValue(pill, false);
+            pillType.GetField("LastGlassBackdropVersion").SetValue(pill, 0);
+            pillType.GetField("LastGlassPixelScale").SetValue(pill, 1);
+            pillType.GetField("LastMaxWidth").SetValue(pill, 260f);
+            pillType.GetField("LastMaxHeight").SetValue(pill, 180f);
+            pillType.GetField("Width").SetValue(pill, 180f);
+            pillType.GetField("Height").SetValue(pill, 80f);
+            pillType.GetField("LastText").SetValue(pill, "card");
+            pillType.GetField("LastColor").SetValue(pill, accent);
+
+            typeof(DashedOverlayRenderer).GetField("_activeLandingCardVisualStyle", AnyInstance).SetValue(renderer, LandingCardVisualStyle.LiquidGlass);
+            typeof(DashedOverlayRenderer).GetField("_activeLandingCardGlassTone", AnyInstance).SetValue(renderer, LandingCardGlassTone.White);
+            typeof(DashedOverlayRenderer).GetField("_activeGlassLiveBackdrop", AnyInstance).SetValue(renderer, false);
+            typeof(DashedOverlayRenderer).GetField("_activeGlassBackdropVersion", AnyInstance).SetValue(renderer, 0);
+            typeof(DashedOverlayRenderer).GetField("_activeGlassPixelScale", AnyInstance).SetValue(renderer, 1);
+            typeof(DashedOverlayRenderer).GetField("_activeRenderTime", AnyInstance).SetValue(renderer, 10.50f);
+            typeof(DashedOverlayRenderer).GetField("_usedPills", AnyInstance).SetValue(renderer, 0);
+
+            var prepArgs = new object[] { "card", 13, accent, false, 260f, 180f, false, riskCardStyle, LandingThreatSeverity.High, false };
+            prepMi.Invoke(renderer, prepArgs);
+            Assert.Equal(10.0f, (float)pillType.GetField("LastGlassRetryTime").GetValue(pill));
+
+            // Even if the exact key IS cached, once LastGlassFailedWithCachedKey == true, backoff MUST hold at 10.50s!
+            int keyHigh = (int)makeKeyMi.Invoke(null, new object[] { LandingCardVisualStyle.LiquidGlass, LandingCardGlassTone.White, LandingThreatSeverity.High, false, false, false, 1 });
+            procCache[keyHigh] = dummyEntry;
+            pillType.GetField("LastGlassFailedWithCachedKey").SetValue(pill, true);
+            typeof(DashedOverlayRenderer).GetField("_usedPills", AnyInstance).SetValue(renderer, 0);
+            prepMi.Invoke(renderer, prepArgs);
+            Assert.Equal(10.0f, (float)pillType.GetField("LastGlassRetryTime").GetValue(pill));
+
+            // Conversely, when the EXACT key transitions from uncached -> cached (!LastGlassFailedWithCachedKey),
+            // PrepareLandingCard MUST immediately enter RebuildLandingCardContent even before 1.0s elapses!
+            pillType.GetField("LastGlassFailedWithCachedKey").SetValue(pill, false);
+            typeof(DashedOverlayRenderer).GetField("_usedPills", AnyInstance).SetValue(renderer, 0);
+            bool enteredRebuildOnExactCache = false;
+            try
+            {
+                prepMi.Invoke(renderer, prepArgs);
+                enteredRebuildOnExactCache = (float)pillType.GetField("LastGlassRetryTime").GetValue(pill) == 10.50f;
+            }
+            catch (TargetInvocationException tie) when (tie.InnerException != null && tie.InnerException.StackTrace != null && tie.InnerException.StackTrace.Contains("RebuildLandingCardContent"))
+            {
+                enteredRebuildOnExactCache = true;
+            }
+            Assert.True(enteredRebuildOnExactCache, "Expected immediate retry when exact glass key transitions from uncached to cached.");
+
+            // And after 1.0s elapses (11.01s), even with LastGlassFailedWithCachedKey == true, backoff expires and rebuild triggers!
+            pillType.GetField("LastGlassFailedWithCachedKey").SetValue(pill, true);
+            typeof(DashedOverlayRenderer).GetField("_activeRenderTime", AnyInstance).SetValue(renderer, 11.01f);
+            typeof(DashedOverlayRenderer).GetField("_usedPills", AnyInstance).SetValue(renderer, 0);
+            bool enteredRebuildAfterBackoff = false;
+            try
+            {
+                prepMi.Invoke(renderer, prepArgs);
+                enteredRebuildAfterBackoff = (float)pillType.GetField("LastGlassRetryTime").GetValue(pill) == 11.01f;
+            }
+            catch (TargetInvocationException tie) when (tie.InnerException != null && tie.InnerException.StackTrace != null && tie.InnerException.StackTrace.Contains("RebuildLandingCardContent"))
+            {
+                enteredRebuildAfterBackoff = true;
+            }
+            Assert.True(enteredRebuildAfterBackoff, "Expected retry after 1.0s per-card backoff expires.");
+
+            // 4) Astra R3 MEDIUM (R1-9): Dense summary equivalence rejects rounding-boundary probs AND differing entries!
+            var eqMi = typeof(DashedOverlayRenderer).GetMethod("AreDenseSummaryOutputsEquivalent", AnyStatic);
+            Assert.NotNull(eqMi);
+            var pLo = new LandingTileThreatSummary(1, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0.3049999999998, true, false, false, true, false, "", "same", false, "same", 0.3049999999998, true, false, isTeammateActor: true, actorDisplayLabel: "P2") { HasReachableUnplacedCombatant = true };
+            var pHi = new LandingTileThreatSummary(1, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(), 0.3050000000002, true, false, false, true, false, "", "same", false, "same", 0.3050000000002, true, false, isTeammateActor: true, actorDisplayLabel: "P2") { HasReachableUnplacedCombatant = true };
+            Assert.False((bool)eqMi.Invoke(null, new object[] { pLo, pHi }));
+
+            var e1 = new LandingMonsterThreatEntry(1, "守卫A", 1, 3, 1.0, 0.5, 0.5, Math.Log(0.5), true, false, false, MonsterDiceMode.StandardUniform1To10, 0, null);
+            var e2 = new LandingMonsterThreatEntry(1, "巡逻蝙蝠", 1, 3, 1.0, 0.5, 0.5, Math.Log(0.5), true, false, false, MonsterDiceMode.StandardUniform1To10, 0, null);
+            var m1 = new LandingTileThreatSummary(1, new[] { e1 }, Array.Empty<LandingConditionalThreatEntry>(), 0.5, true, false, false, false, false, "", "same", false, "same", 0.5, true, false);
+            var m2 = new LandingTileThreatSummary(1, new[] { e2 }, Array.Empty<LandingConditionalThreatEntry>(), 0.5, true, false, false, false, false, "", "same", false, "same", 0.5, true, false);
+            var m1Copy = new LandingTileThreatSummary(1, new[] { new LandingMonsterThreatEntry(1, "守卫A", 1, 3, 1.0, 0.5, 0.5, Math.Log(0.5), true, false, false, MonsterDiceMode.StandardUniform1To10, 0, null) }, Array.Empty<LandingConditionalThreatEntry>(), 0.5, true, false, false, false, false, "", "same", false, "same", 0.5, true, false);
+            Assert.False((bool)eqMi.Invoke(null, new object[] { m1, m2 }));
+            Assert.True((bool)eqMi.Invoke(null, new object[] { m1, m1Copy }));
+
+            // 5) Astra R3 MEDIUM (R1-4): Precomputed landing marker reservation pushes Step 0 header cleanly off marker (300,200)!
+            var markerList = (List<LayoutRect>)typeof(DashedOverlayRenderer).GetField("_markerReservedRectsScratch", AnyInstance).GetValue(renderer);
+            markerList.Clear();
+            var markerRect = new LayoutRect(300f - 8f, 200f - 8f, 16f, 16f);
+            markerList.Add(markerRect);
+            var findPillMi = typeof(DashedOverlayRenderer).GetMethod("FindNonOverlappingPillCenter", AnyInstance);
+            Assert.NotNull(findPillMi);
+            var findArgs = new object[] { new Point2(300f, 200f), 110f, 24f, 4f, 720f, 400f, false };
+            var chosenHeader = (Point2)findPillMi.Invoke(renderer, findArgs);
+            Assert.False((bool)findArgs[6]);
+            var headerRect = new LayoutRect((float)Math.Round(chosenHeader.X - 55f), (float)Math.Round(chosenHeader.Y - 12f), 110f, 24f);
+            Assert.False(headerRect.Intersects(markerRect), "Step 0 monster header must not obscure a precomputed landing marker.");
+        }
 #endif
     }
 }

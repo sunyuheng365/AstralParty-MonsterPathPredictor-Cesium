@@ -628,19 +628,25 @@ namespace MonsterPathPredictor.Tests
                 t1280, 1280f, 720f, null, null, default, outCenters, out _, out _, out _);
             Assert.False(fourOk, "4-card 150px stack cannot keep card 4 within 115.2px tether and must fall back to dense.");
 
-            // 3) Astra R2-3 HIGH repro: Retaining PlacementSlot prevents obstacle-clearing 1px jump!
-            //    Two compact 200x70 cards at (331,370)->(332,370) with reserved (300,320,55,100) blocking right side at x=331:
-            //    once placed in a valid tethered slot, clearing the obstacle by 1px retains that slot with <= 2px movement!
+            // 3) Astra R2-3 HIGH / R3 Low #4 repro: Retaining PlacementSlot prevents obstacle-clearing 1px jump!
+            //    At x=331, preferred right side [351..551] collides with obstacle [552..592] under 2px horizontal pad
+            //    (551 > 552-2), forcing left side (~111). Moving 1px left to x=330 clears right side (550 == 552-2).
+            //    Cold placement (previousSlot=default) jumps ~240px right to 350, while retained slotA moves <=2px!
             var twoCompact = new[] { new Point2(200f, 70f), new Point2(175f, 70f) };
-            var obs = new List<LayoutRect> { new LayoutRect(348f, 300f, 40f, 180f) };
+            var obs = new List<LayoutRect> { new LayoutRect(552f, 300f, 40f, 180f) };
             bool okA = OverlayPlacement.PlaceSameTileStackGroup(
                 new Point2(331f, 370f), 1, twoCompact, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, 370f,
                 t1280, 1280f, 720f, null, obs, default, outCenters, out LayoutRect bA, out _, out PlacementSlot slotA);
             Assert.True(okA);
-            var obsCleared = new List<LayoutRect> { new LayoutRect(348f, 300f, 4f, 180f) }; // cleared right side at x=332
+            bool okCold = OverlayPlacement.PlaceSameTileStackGroup(
+                new Point2(330f, 370f), 1, twoCompact, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, 370f,
+                t1280, 1280f, 720f, null, obs, default, outCenters, out LayoutRect bCold, out _, out _);
+            Assert.True(okCold);
+            Assert.True(Math.Abs(bCold.X - bA.X) > 150f,
+                $"Fixture must verify cold placement flips sides when obstacle clears by 1px (got {bA.X} -> {bCold.X}).");
             bool okB = OverlayPlacement.PlaceSameTileStackGroup(
-                new Point2(332f, 370f), 1, twoCompact, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, 370f,
-                t1280, 1280f, 720f, null, obsCleared, slotA, outCenters, out LayoutRect bB, out _, out _);
+                new Point2(330f, 370f), 1, twoCompact, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, 370f,
+                t1280, 1280f, 720f, null, obs, slotA, outCenters, out LayoutRect bB, out _, out _);
             Assert.True(okB);
             Assert.True(Math.Abs(bB.X - bA.X) <= 2f && Math.Abs(bB.Y - bA.Y) <= 2f,
                 $"Expected retained slot to move <=2px when obstacle clears, jumped ({bA.X},{bA.Y}) -> ({bB.X},{bB.Y}).");
@@ -659,6 +665,128 @@ namespace MonsterPathPredictor.Tests
             var cardRect = new LayoutRect((float)Math.Round(cardC.X - 80f), (float)Math.Round(cardC.Y - 40f), 160f, 80f);
             Assert.False(cardRect.Intersects(markers[0]), "Card must not cover its own severity marker.");
             Assert.False(cardRect.Intersects(markers[1]), "Card must not cover another tile's severity marker.");
+        }
+
+        [Fact]
+        public void Round3_ClampedStackExitOscillation_SnappedTether_PrimaryBadgeUnplaced_AndCaptureDims()
+        {
+            // 1) Astra R3 CRITICAL repro: 720x400, two 160x60 risk cards on the same tile, card font 13,
+            //    reserved rect (426,70,80,50), own marker reserved. Start dense and alternate tile (546,80) <-> (547,80):
+            //    must NOT oscillate expanded <-> dense on alternate frames!
+            const float vw = 720f;
+            const float vh = 400f;
+            float maxTether = OverlayPlacement.MaxLandingCardTetherPx(vw, vh);
+            var twoCards = new[] { new Point2(160f, 60f), new Point2(160f, 60f) };
+            float prefY = OverlayTokens.CardCenterYForTitleRow(80f, 60f, OverlayTokens.CardPadY, 13);
+            bool isDense = true;
+            int flips = 0;
+            bool prevDense = isDense;
+            var centers = new List<Point2>();
+            for (int frame = 0; frame < 8; frame++)
+            {
+                float tileX = (frame % 2 == 0) ? 546f : 547f;
+                var tilePt = new Point2(tileX, 80f);
+                var uiReserved = new List<LayoutRect> { new LayoutRect(426f, 70f, 80f, 50f) };
+                var markerList = new List<LayoutRect> { new LayoutRect(tileX - 8f, 80f - 8f, 16f, 16f) };
+                var allReserved = new List<LayoutRect> { uiReserved[0], markerList[0] };
+                int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(tileX, 160f, 20f, vw, 0, preferLeftDefault: false);
+                bool ok = OverlayPlacement.PlaceSameTileStackGroup(
+                    tilePt, prefSide, twoCards, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, prefY,
+                    maxTether, vw, vh, null, allReserved, default, centers, out LayoutRect bounds, out _, out _);
+                bool nextDense = !ok;
+                if (!nextDense && isDense)
+                {
+                    var groupRects = new[] { bounds };
+                    var groupAnchors = new[] { tilePt };
+                    var memberRects = new[]
+                    {
+                        new LayoutRect((float)Math.Round(centers[0].X - 80f), (float)Math.Round(centers[0].Y - 30f), 160f, 60f),
+                        new LayoutRect((float)Math.Round(centers[1].X - 80f), (float)Math.Round(centers[1].Y - 30f), 160f, 60f)
+                    };
+                    var memberAnchors = new[] { tilePt, tilePt };
+                    var ownMarkerIndices = new[] { 0 };
+                    float exitTether = maxTether * 0.85f;
+                    if (!OverlayPlacement.SatisfiesDenseExitMargin(
+                        groupRects, groupAnchors, null, uiReserved,
+                        OverlayTokens.CardGap, OverlayPlacement.DenseExitHysteresisGapPx, exitTether,
+                        memberRects, memberAnchors, markerList, ownMarkerIndices))
+                    {
+                        nextDense = true;
+                    }
+                }
+                if (nextDense != prevDense) flips++;
+                prevDense = nextDense;
+                isDense = nextDense;
+            }
+            Assert.Equal(0, flips);
+
+            // 2) Astra R3 Low #3 repro: 720x400, single 253x101 card at (301.45, 22.45) with existing pill
+            //    (250, 68, 158, 17) and own marker reserved -> final pixel-snapped rect must NEVER exceed 76px tether!
+            var anchor3 = new Point2(301.45f, 22.45f);
+            var existing3 = new List<LayoutRect> { new LayoutRect(250f, 68f, 158f, 17f) };
+            var reserved3 = new List<LayoutRect> { new LayoutRect(301.45f - 8f, 22.45f - 8f, 16f, 16f) };
+            var c3 = OverlayPlacement.FindLocalLandingCenter(
+                anchor3, 1, 253f, 101f, OverlayTokens.CardGap, 20f, 22.45f,
+                maxTether, vw, vh, existing3, reserved3, default, out _, out _, out bool ov3);
+            if (!ov3)
+            {
+                float snappedLeft = (float)Math.Round(c3.X - 253f * 0.5f);
+                float snappedTop = (float)Math.Round(c3.Y - 101f * 0.5f);
+                var snappedCenter = new Point2(snappedLeft + 253f * 0.5f, snappedTop + 101f * 0.5f);
+                float snappedDist = OverlayPlacement.EdgeDistanceToPoint(snappedCenter, 253f, 101f, anchor3);
+                Assert.True(snappedDist <= maxTether + 1e-4f,
+                    $"Final snapped singleton card exceeded tether: {snappedDist:F3}px > {maxTether:F3}px");
+            }
+
+            // 3) Astra R3 Medium (R1-8): Primary compact badge preserves independent unplaced-combatant warning!
+            var move30 = new LandingMonsterThreatEntry(201, "守卫A", 1, 8, 1.0, 0.30, 0.30, Math.Log(0.30), true, false, false, MonsterDiceMode.StandardUniform1To10, 0, null);
+            var p2Unplaced = MakeSummary(10, new[] { move30 }, Array.Empty<LandingDirectDamageEntry>(), isTeammate: true, actorLabel: "P2");
+            p2Unplaced.HasReachableUnplacedCombatant = true;
+            string primaryP2 = LandingBadgeFormatter.FormatCompactTileBadge(1, p2Unplaced, hideDirectDamage: true);
+            Assert.Contains("30.00%+?", primaryP2);
+
+            var craneUnplaced = MakeSummary(11, new[] { move30 }, Array.Empty<LandingDirectDamageEntry>(), willCrane: true, craneNote: "铜盏仙鹤 传送 2伤");
+            craneUnplaced.HasReachableUnplacedCombatant = true;
+            string primaryCrane = LandingBadgeFormatter.FormatCompactTileBadge(1, craneUnplaced, hideDirectDamage: true);
+            Assert.Contains("30.00%+?", primaryCrane);
+            Assert.Contains("鹤传!", primaryCrane);
+
+            var craneHazardOnly = MakeSummary(13, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingDirectDamageEntry>(), willCrane: true, craneNote: "铜盏仙鹤 传送 2伤");
+            craneHazardOnly.HasReachableUnplacedCombatant = true;
+            string primaryCraneOnly = LandingBadgeFormatter.FormatCompactTileBadge(1, craneHazardOnly, hideDirectDamage: true);
+            Assert.Contains("鹤传!", primaryCraneOnly);
+            Assert.Contains("未落位?", primaryCraneOnly);
+
+            var bareUnplaced = new LandingTileThreatSummary(
+                candidateLandId: 12,
+                entries: Array.Empty<LandingMonsterThreatEntry>(),
+                conditionalThreats: Array.Empty<LandingConditionalThreatEntry>(),
+                anyAttackProbability: 0.0,
+                hasAnyPositiveSupport: false,
+                isAnyAttackExactCertain: false,
+                hasEarlierStackedDefender: false,
+                hasUnresolvedThreats: true,
+                isConditionalOnCurrentStatus: false,
+                qualificationNote: string.Empty,
+                formattedCardText: "待确认",
+                hasEarlierCombatReduction: false,
+                fullCardText: "待确认",
+                minAnyAttackProbability: 0.0,
+                minAnyAttackHasPositiveSupport: false,
+                baselineAnyAttackIsExactCertain: false)
+            {
+                HasReachableUnplacedCombatant = true
+            };
+            Assert.Contains("未落位?", LandingBadgeFormatter.FormatCompactTileBadge(1, bareUnplaced, hideDirectDamage: true));
+
+            // 4) Astra R3 Low #2: Shared capture sizing between runtime and OverlayPreview!
+            Assert.True(LandingGlassSurface.TryComputeCaptureDimensions(320f, 64f, LandingCardVisualStyle.FrostedGlass, out int cw1, out int ch1));
+            Assert.Equal(160, cw1);
+            Assert.Equal(32, ch1);
+            Assert.False(LandingGlassSurface.TryComputeCaptureDimensions(1200f, 64f, LandingCardVisualStyle.FrostedGlass, out _, out _));
+            Assert.True(LandingGlassSurface.TryComputeCaptureDimensions(1920f, 1080f, LandingCardVisualStyle.LiquidGlassEnhanced, out int cw2, out int ch2));
+            Assert.Equal(960, cw2);
+            Assert.Equal(540, ch2);
         }
     }
 }

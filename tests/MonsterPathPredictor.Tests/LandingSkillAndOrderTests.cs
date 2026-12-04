@@ -206,9 +206,9 @@ namespace MonsterPathPredictor.Tests
                 board, new[] { monsterBefore, crane, monsterAtSpawn }, players, 1, 10,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(diff2.WillBeTeleportedByCrane);
-            Assert.True(diff2.CraneTeleportLethalRisk);
+            Assert.False(diff2.CraneTeleportLethalRisk);
             Assert.Contains("铜盏仙鹤 传送", diff2.CraneTeleportNote);
-            Assert.Contains("致死!", diff2.CraneTeleportNote);
+            Assert.DoesNotContain("致死", diff2.CraneTeleportNote);
             Assert.Equal(LandingThreatSeverity.High, diff2.Severity);
             var eBefore = FindEntry(diff2.Entries, 301);
             var eSpawn = FindEntry(diff2.Entries, 303);
@@ -220,16 +220,16 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(0.9, eSpawn.AttackProbability, 6);
             Assert.Contains("传送至出生点后", eSpawn.SkillProvenanceNote);
 
-            // Stealth player (CanBeAttacked=false): combat is 0%, yet crane teleport + lethal risk MUST remain visible and NOT safe (Codex #3)!
+            // Stealth player (CanBeAttacked=false): combat is 0%, yet crane teleport MUST remain visible and NOT safe (no lethal hint)!
             var stealthPlayers = new[] { MakePlayer(1, 1, landId: 10, bornLandId: 20, hp: 2, canBeAttacked: false) };
             var stealthRes = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { crane }, stealthPlayers, 1, 10,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(stealthRes.WillBeTeleportedByCrane);
-            Assert.True(stealthRes.CraneTeleportLethalRisk);
+            Assert.False(stealthRes.CraneTeleportLethalRisk);
             Assert.False(stealthRes.IsSafe);
-            Assert.Equal(LandingThreatSeverity.High, stealthRes.Severity);
             Assert.Contains("铜盏仙鹤", stealthRes.FormattedCardText);
+            Assert.DoesNotContain("致死", stealthRes.FormattedCardText);
         }
 
         [Fact]
@@ -416,22 +416,23 @@ namespace MonsterPathPredictor.Tests
                 1, 15, context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Empty(res10Hp.ConditionalThreats);
 
-            // High #2 (v1.4.0): Unknown-CD crane defaults to CD=0 (ready), setting WillBeTeleportedByCrane & CraneTeleportLethalRisk!
+            // High #2 (v1.4.0): Unknown-CD crane defaults to CD=0 (ready), setting WillBeTeleportedByCrane (no lethal hint)!
             var uncertainCrane = MakeMonster(702, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 12, rank: 1, cd: -1, cdKnown: false);
             var stealthUncertain = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { uncertainCrane }, new[] { MakePlayer(1, 0, 10, bornLandId: 20, hp: 2, canBeAttacked: false) },
                 1, 10, context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(stealthUncertain.WillBeTeleportedByCrane);
-            Assert.True(stealthUncertain.CraneTeleportLethalRisk);
+            Assert.False(stealthUncertain.CraneTeleportLethalRisk);
 
-            // High #2 cumulative: 4-HP actor hit by TWO ready cranes (2+2=4 dmg) MUST set CraneTeleportLethalRisk=true!
+            // High #2 cumulative: 4-HP actor hit by TWO ready cranes accumulates 2+2=4 damage (no lethal hint)!
             var craneA = MakeMonster(703, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤 1", 12, rank: 1, cd: 0, cdKnown: true);
             var craneB = MakeMonster(704, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤 2", 21, rank: 2, cd: 0, cdKnown: true);
             var twoCraneRes = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { craneA, craneB }, new[] { MakePlayer(1, 0, 10, bornLandId: 20, hp: 4, canBeAttacked: false) },
                 1, 10, context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(twoCraneRes.WillBeTeleportedByCrane);
-            Assert.True(twoCraneRes.CraneTeleportLethalRisk);
+            Assert.True(twoCraneRes.TotalDirectDamageMax >= 4);
+            Assert.False(twoCraneRes.CraneTeleportLethalRisk);
 
             // High #3: Unknown crane spawn (BornLandId=-1) -> chaser adjacent to original tile MUST NOT report IsAnyAttackExactCertain=true!
             var chaserOrig = MakeMonster(705, 1003, "普通怪", 9, rank: 2);
@@ -637,7 +638,7 @@ namespace MonsterPathPredictor.Tests
             Assert.True(m14Res.IsSafe);
             Assert.False(m14Res.HasUnresolvedThreats);
 
-            // R1-M15 + R1-L2 (v1.4.0): Unknown-CD Crane defaults to CD=0 (WillCast); concise note shows 传送 + 伤 + 致死!
+            // R1-M15 + R1-L2: Unknown-CD Crane defaults to CD=0 (WillCast); concise note shows 传送 + 伤 without 致死!
             var unkCrane = MakeMonster(606, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 4, rank: 1);
             unkCrane.ActiveSkillCooldownKnown = false;
             var stealth2Hp = MakePlayer(1, 0, landId: 2, bornLandId: -1, hp: 2, canBeAttacked: false);
@@ -645,10 +646,9 @@ namespace MonsterPathPredictor.Tests
                 board, new[] { unkCrane }, new[] { stealth2Hp }, 1, 2,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(m15Res.WillBeTeleportedByCrane);
-            Assert.True(m15Res.CraneTeleportLethalRisk);
-            Assert.Equal(LandingThreatSeverity.High, m15Res.Severity);
+            Assert.False(m15Res.CraneTeleportLethalRisk);
             Assert.Contains("铜盏仙鹤 传送", m15Res.CraneTeleportNote);
-            Assert.Contains("致死!", m15Res.CraneTeleportNote);
+            Assert.DoesNotContain("致死", m15Res.CraneTeleportNote);
 
             // R1-L1: Unnamed monster must NEVER leak "怪物#" raw ID to Chinese HUD!
             var unnamed = MakeMonster(5999, 1003, "", 0, rank: 1);
@@ -711,8 +711,9 @@ namespace MonsterPathPredictor.Tests
                 board, new[] { crA, crB }, new[] { stealth4Hp }, 1, 2,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.False(h2Res.CraneTeleportLethalCertain);
-            Assert.True(h2Res.CraneTeleportLethalRisk);
+            Assert.False(h2Res.CraneTeleportLethalRisk);
             Assert.True(h2Res.CraneTeleportUncertain);
+            Assert.True(h2Res.TotalDirectDamageMax >= 4);
 
             // R2-H3: Invalid edge [0,1,7] must NOT publish tile 7; partial roadblock stop [0,3] must survive alongside full [0,1,2]!
             var forkBoard = new BoardGraph(new[]
@@ -878,13 +879,15 @@ namespace MonsterPathPredictor.Tests
             var h2Overlap = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { c1, c2, c3 }, new[] { stealth6 }, 1, 2,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(h2Overlap.CraneTeleportLethalRisk);
+            Assert.Equal(6, h2Overlap.TotalDirectDamageMax);
+            Assert.False(h2Overlap.CraneTeleportLethalRisk);
             Assert.False(h2Overlap.CraneTeleportLethalCertain);
 
             var cFar = MakeMonster(1305, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤远", 20, rank: 3);
             var h2Disjoint = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { c1, c2, cFar }, new[] { stealth6 }, 1, 2,
                 context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.Equal(4, h2Disjoint.TotalDirectDamageMax);
             Assert.False(h2Disjoint.CraneTeleportLethalRisk);
             Assert.True(h2Disjoint.CraneTeleportUncertain);
 
@@ -1051,21 +1054,31 @@ namespace MonsterPathPredictor.Tests
             }
             var stealth16 = MakePlayer(1, 0, landId: 0, bornLandId: -1, hp: 16, canBeAttacked: false);
             stealth16.HasCompleteBuffInventory = true;
-            Assert.True(LandingThreatPredictor.EvaluateCandidate(board, crReadyList, new[] { stealth16 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 2 }).CraneTeleportLethalRisk);
-            Assert.True(LandingThreatPredictor.EvaluateCandidate(board, crUnkList, new[] { stealth16 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 2 }).CraneTeleportLethalRisk);
+            var r4Ready = LandingThreatPredictor.EvaluateCandidate(board, crReadyList, new[] { stealth16 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 2 });
+            var r4Unk = LandingThreatPredictor.EvaluateCandidate(board, crUnkList, new[] { stealth16 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.Equal(16, r4Ready.TotalDirectDamageMax);
+            Assert.Equal(16, r4Unk.TotalDirectDamageMax);
+            Assert.False(r4Ready.CraneTeleportLethalRisk);
+            Assert.False(r4Unk.CraneTeleportLethalRisk);
 
-            // R4-H4: One ready Crane vs stealthed 3-HP actor: vulnerability (or incomplete buffs) => lethal risk; complete nominal => false!
+            // R4-H4: One ready Crane vs stealthed 3-HP actor: vulnerability => 3 dmg, incomplete buffs => max 4 dmg, complete nominal => 2 dmg (no lethal hints)!
             var h4Crane = MakeMonster(1430, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 1, rank: 1);
             var stealth3Vuln = MakePlayer(1, 0, landId: 2, bornLandId: 2, hp: 3, canBeAttacked: false);
             stealth3Vuln.HasCompleteBuffInventory = true;
             stealth3Vuln.HasSkillDamageVuln = true;
-            Assert.True(LandingThreatPredictor.EvaluateCandidate(board, new[] { h4Crane }, new[] { stealth3Vuln }, 1, 2, context: new LandingEvaluationContext { Difficulty = 2 }).CraneTeleportLethalRisk);
+            var vulnRes = LandingThreatPredictor.EvaluateCandidate(board, new[] { h4Crane }, new[] { stealth3Vuln }, 1, 2, context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.Equal(3, vulnRes.TotalDirectDamageMax);
+            Assert.False(vulnRes.CraneTeleportLethalRisk);
             var stealth3Inc = MakePlayer(1, 0, landId: 2, bornLandId: 2, hp: 3, canBeAttacked: false);
             stealth3Inc.HasCompleteBuffInventory = false;
-            Assert.True(LandingThreatPredictor.EvaluateCandidate(board, new[] { h4Crane }, new[] { stealth3Inc }, 1, 2, context: new LandingEvaluationContext { Difficulty = 2 }).CraneTeleportLethalRisk);
+            var incRes = LandingThreatPredictor.EvaluateCandidate(board, new[] { h4Crane }, new[] { stealth3Inc }, 1, 2, context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.True(incRes.TotalDirectDamageMax >= 3);
+            Assert.False(incRes.CraneTeleportLethalRisk);
             var stealth3Nom = MakePlayer(1, 0, landId: 2, bornLandId: 2, hp: 3, canBeAttacked: false);
             stealth3Nom.HasCompleteBuffInventory = true;
-            Assert.False(LandingThreatPredictor.EvaluateCandidate(board, new[] { h4Crane }, new[] { stealth3Nom }, 1, 2, context: new LandingEvaluationContext { Difficulty = 2 }).CraneTeleportLethalRisk);
+            var nomRes = LandingThreatPredictor.EvaluateCandidate(board, new[] { h4Crane }, new[] { stealth3Nom }, 1, 2, context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.Equal(2, nomRes.TotalDirectDamageMax);
+            Assert.False(nomRes.CraneTeleportLethalRisk);
 
             // R4-H5: Known Born tiles {25,26} exclude Crane & guard at 1 and prevent false 4-HP two-Crane lethal risk;
             // conversely, line 0..19 with NO Born metadata retains +2 guard at 17 facing 18 (step-1 contact)!
@@ -1292,8 +1305,12 @@ namespace MonsterPathPredictor.Tests
                 MakePlayer(3, 2, landId: 2, bornLandId: 11, hp: 2),
                 MakePlayer(4, 3, landId: 3, bornLandId: 12, hp: 2)
             };
-            Assert.True(LandingThreatPredictor.EvaluateCandidate(ring20, h4Ready, h4Players, 1, 2, context: new LandingEvaluationContext { Difficulty = 2 }).CraneTeleportLethalRisk);
-            Assert.True(LandingThreatPredictor.EvaluateCandidate(ring20, h4Unk, h4Players, 1, 2, context: new LandingEvaluationContext { Difficulty = 2 }).CraneTeleportLethalRisk);
+            var r5Ready = LandingThreatPredictor.EvaluateCandidate(ring20, h4Ready, h4Players, 1, 2, context: new LandingEvaluationContext { Difficulty = 2 });
+            var r5Unk = LandingThreatPredictor.EvaluateCandidate(ring20, h4Unk, h4Players, 1, 2, context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.Equal(16, r5Ready.TotalDirectDamageMax);
+            Assert.Equal(16, r5Unk.TotalDirectDamageMax);
+            Assert.False(r5Ready.CraneTeleportLethalRisk);
+            Assert.False(r5Unk.CraneTeleportLethalRisk);
 
             // R5-H13: Line 0..39, rank-1 Guard at 1 faces actor at 2 (Born 30), rank-2 Crane is unplaced in a COMPLETE roster ->
             // Guard AND tile both preserve 100% exact minimum (matching all 40 placements of rank-2 Crane)!
@@ -1337,7 +1354,9 @@ namespace MonsterPathPredictor.Tests
             var m2Res = LandingThreatPredictor.EvaluateCandidate(
                 line15, m2Cranes, new[] { m2Actor32 }, 1, 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(m2Res.CraneTeleportLethalRisk);
+            Assert.Equal(32, m2Res.TotalDirectDamageMin);
+            Assert.Equal(32, m2Res.TotalDirectDamageMax);
+            Assert.False(m2Res.CraneTeleportLethalRisk);
 
             // R5-M6: Lonely spawn with passive UID 99, no haste, observed aggregate 4 -> UID 99 reports 6 before ActionStart => Known & Active!
             var lt = new LonelyHasteTracker();
@@ -1431,16 +1450,20 @@ namespace MonsterPathPredictor.Tests
                 var c2 = MakeMonster(1702, MonsterDiceModel.HeroIdCrane_1045, "鹤2", 2, rank: 3);
                 var stealth6 = MakePlayer(1, 0, landId: 0, bornLandId: -1, hp: 6, canBeAttacked: false);
                 stealth6.HasCompleteBuffInventory = true;
-                Assert.True(LandingThreatPredictor.EvaluateCandidate(
+                var r6Ready = LandingThreatPredictor.EvaluateCandidate(
                     h1Board, new[] { c0, c1, c2 }, new[] { stealth6 }, 1, 0,
-                    context: new LandingEvaluationContext { Difficulty = 2 }).CraneTeleportLethalRisk);
+                    context: new LandingEvaluationContext { Difficulty = 2 });
+                Assert.Equal(6, r6Ready.TotalDirectDamageMax);
+                Assert.False(r6Ready.CraneTeleportLethalRisk);
 
                 c0.ActiveSkillCooldownKnown = false;
                 c1.ActiveSkillCooldownKnown = false;
                 c2.ActiveSkillCooldownKnown = false;
-                Assert.True(LandingThreatPredictor.EvaluateCandidate(
+                var r6Unk = LandingThreatPredictor.EvaluateCandidate(
                     h1Board, new[] { c0, c1, c2 }, new[] { stealth6 }, 1, 0,
-                    context: new LandingEvaluationContext { Difficulty = 2 }).CraneTeleportLethalRisk);
+                    context: new LandingEvaluationContext { Difficulty = 2 });
+                Assert.Equal(6, r6Unk.TotalDirectDamageMax);
+                Assert.False(r6Unk.CraneTeleportLethalRisk);
             }
 
             // R6-H2: Line 0..41, guard at 1 facing actor at 2, earlier immobilized Crane at 38 teleporting teammate from 39,
@@ -1518,7 +1541,8 @@ namespace MonsterPathPredictor.Tests
             var m3Res3 = LandingThreatPredictor.EvaluateCandidate(
                 line10, new[] { m3Crane }, new[] { m3Actor3 }, 1, 2,
                 context: new LandingEvaluationContext { Difficulty = 2, MapId = 82015 });
-            Assert.True(m3Res3.CraneTeleportLethalRisk);
+            Assert.Equal(3, m3Res3.TotalDirectDamageMax);
+            Assert.False(m3Res3.CraneTeleportLethalRisk);
 
             // R6-M4: 300-tile directed ring with extra exit 1->3 at 1,048,576 steps completes in < 25 ms and < 512 KiB!
             var ring300Nodes = new List<LandNodeSnapshot>(300);

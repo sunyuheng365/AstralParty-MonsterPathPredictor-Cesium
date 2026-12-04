@@ -425,10 +425,62 @@ namespace MonsterPathPredictor.Core
             out int minDmg,
             out int maxDmg)
         {
+            GetFeasibleSkillDamageBounds(
+                baseDamage,
+                hasCompleteBuffInventory,
+                hasActiveShield1071101,
+                hasMapMinusTwo8000001,
+                hasUnconditionalMinusOne,
+                hasWhetstone50082,
+                hasWhetstoneActive5008202,
+                preHpMin,
+                preHpMax,
+                maxHp,
+                hasNancyFirewall1201202,
+                hasNancyPassive1201301,
+                distanceSteps,
+                hasVulnPlusOne2000801,
+                hasTrueCulpritPlusTwo10671302,
+                allowUnobservedTrueCulprit,
+                allowUnobservedMapMinusTwo,
+                extraFlatReductionMin,
+                extraFlatReductionMax,
+                vulnPlusOneStacks,
+                out minDmg,
+                out maxDmg,
+                out _);
+        }
+
+        internal static void GetFeasibleSkillDamageBounds(
+            int baseDamage,
+            bool hasCompleteBuffInventory,
+            bool hasActiveShield1071101,
+            bool hasMapMinusTwo8000001,
+            bool hasUnconditionalMinusOne,
+            bool hasWhetstone50082,
+            bool hasWhetstoneActive5008202,
+            int preHpMin,
+            int preHpMax,
+            int maxHp,
+            bool hasNancyFirewall1201202,
+            bool hasNancyPassive1201301,
+            int distanceSteps,
+            bool hasVulnPlusOne2000801,
+            bool hasTrueCulpritPlusTwo10671302,
+            bool allowUnobservedTrueCulprit,
+            bool allowUnobservedMapMinusTwo,
+            long extraFlatReductionMin,
+            long extraFlatReductionMax,
+            int vulnPlusOneStacks,
+            out int minDmg,
+            out int maxDmg,
+            out bool minStrictlyAboveIntMax)
+        {
             if (baseDamage <= 0)
             {
                 minDmg = 0;
                 maxDmg = 0;
+                minStrictlyAboveIntMax = false;
                 return;
             }
 
@@ -479,6 +531,7 @@ namespace MonsterPathPredictor.Core
             int lo = int.MaxValue;
             int hi = 0;
             bool anyCand = false;
+            bool allCandAboveIntMax = true;
             for (int inv = invStart; inv <= invEnd; inv++)
             {
                 long preLo = SaturatingAddLong((long)baseDamage, vulnMin);
@@ -487,12 +540,14 @@ namespace MonsterPathPredictor.Core
                 long rawHi = preHi > minusMin ? preHi - minusMin : 0L;
                 int candLo = inv != 0 ? 0 : (int)Math.Min((long)int.MaxValue, rawLo);
                 int candHi = inv != 0 ? 0 : (int)Math.Min((long)int.MaxValue, rawHi);
+                if (inv != 0 || rawLo <= (long)int.MaxValue) allCandAboveIntMax = false;
                 if (!anyCand || candLo < lo) lo = candLo;
                 if (candHi > hi) hi = candHi;
                 anyCand = true;
             }
             minDmg = anyCand ? lo : 0;
             maxDmg = hi;
+            minStrictlyAboveIntMax = anyCand && minDmg == int.MaxValue && allCandAboveIntMax;
         }
 
         private static long SaturatingAddLong(long a, long b)

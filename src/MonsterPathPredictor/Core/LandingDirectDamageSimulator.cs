@@ -157,6 +157,7 @@ namespace MonsterPathPredictor.Core
         public int SkillId;
         public int MinDist = int.MaxValue;
         public int MinDmgWhenHit = int.MaxValue;
+        public bool AllHitsMinStrictlyAboveIntMax = true;
         public int MaxDmgWhenHit;
         public double HitProbMass;
         public double TotalWeightMass;

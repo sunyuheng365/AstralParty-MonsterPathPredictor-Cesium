@@ -685,84 +685,22 @@ namespace MonsterPathPredictor.Core
                     return;
                 }
 
-                int maxActorDmgPerStrike = MonsterDiceModel.GetMaxFeasibleCraneDamagePerStrike(actor);
-                // V13-R1-H1: Use exact cumulative pre-step actor HP & shield bounds from LandingDirectDamageSimulator
-                // (already reflecting landing brew heal AND all earlier direct-damage skills such as Loudmouth!).
-                bool hasEffectiveActorHp = preStepActorHasHp || (actor != null && actor.HasHp);
-                int actorEffHp = preStepActorHasHp
-                    ? preStepActorMaxHp
-                    : (actor != null && actor.HasHp ? actor.Hp : 0);
-                bool actorMayHaveShield = preStepActorHasHp
-                    ? preStepActorMayHaveShield
-                    : (actor == null || actor.HasSkillDamageInvuln || !actor.HasCompleteBuffInventory);
-                int ComputeGuaranteedMinCraneDmg(int postTeleportDist)
-                {
-                    if (actor == null || !hasEffectiveActorHp || !actor.HasCompleteBuffInventory || actorMayHaveShield)
-                        return 0;
-                    bool hasUncondMinus = actor.HasSkillDamageMinusOne &&
-                                          !actor.HasWhetstoneBuff &&
-                                          !actor.HasWhetstoneActiveBuff &&
-                                          !actor.HasNancyFirewallBuff;
-                    int baseExtra = actor.SkillDamageExtraFlatReduction > 0 ? actor.SkillDamageExtraFlatReduction : 0;
-                    int extraMax = baseExtra + (actor.HasPartner306ReduceBuff ? 1 : 0);
-                    int vulnStacks = actor.SkillDamageVulnStacks > 0 ? actor.SkillDamageVulnStacks : (actor.HasSkillDamageVuln ? 1 : 0);
-                    MonsterDiceModel.GetFeasibleSkillDamageBounds(
-                        MonsterDiceModel.CraneTeleportDamage,
-                        hasCompleteBuffInventory: true,
-                        hasActiveShield1071101: false,
-                        hasMapMinusTwo8000001: actor.HasMapDamageMinusTwo,
-                        hasUnconditionalMinusOne: hasUncondMinus,
-                        hasWhetstone50082: actor.HasWhetstoneBuff,
-                        hasWhetstoneActive5008202: actor.HasWhetstoneActiveBuff,
-                        preHpMin: actorEffHp,
-                        preHpMax: actorEffHp,
-                        maxHp: actor.MaxHp,
-                        hasNancyFirewall1201202: actor.HasNancyFirewallBuff,
-                        hasNancyPassive1201301: actor.HasNancyPvePassiveBuff,
-                        distanceSteps: postTeleportDist,
-                        hasVulnPlusOne2000801: actor.HasSkillDamageVuln,
-                        hasTrueCulpritPlusTwo10671302: actor.HasTrueCulpritMark,
-                        allowUnobservedTrueCulprit: false,
-                        allowUnobservedMapMinusTwo: false,
-                        extraFlatReductionMin: baseExtra,
-                        extraFlatReductionMax: extraMax,
-                        vulnPlusOneStacks: vulnStacks,
-                        out int minDmg,
-                        out _);
-                    return minDmg;
-                }
                 const bool actorLethalCertain = false;
-
-                // V13-R1-H1: When preStepActorHasHp is supplied, actorEffHp is ALREADY remaining HP immediately
-                // before THIS Crane acts (post-brew-heal, post-Loudmouth, post-earlier-Cranes), so THIS Crane deals
-                // 1 strike — NEVER multiply again by cumulative postActorStrikesCertain (which double-counts Crane #1)!
-                int priorMinCraneDmg = ComputeGuaranteedMinCraneDmg(-1);
-                int branchPreActorHp = actorEffHp;
-                if (preStepActorHasHp && actor != null && actor.HasHp && !actor.HasSkillDamageInvuln &&
-                    state.ActorCraneStrikes > 0 && priorMinCraneDmg > 0)
-                {
-                    int stateTightHp = Math.Max(0, actor.Hp - state.ActorCraneStrikes * priorMinCraneDmg);
-                    if (stateTightHp < branchPreActorHp) branchPreActorHp = stateTightHp;
-                }
 
                 if (craneUnplaced)
                 {
-                    int unplacedMinActorDmg = priorMinCraneDmg;
                     // R5-H1 + R5-M1: Enumerate the distinct victim subsets realizable from a single valid board tile
                     // so an unplaced Crane NEVER forces disjoint players to move together when a single-victim tile exists!
                     var victimMasks = CollectUnplacedCraneVictimMasks(
                         board, state, actor, actorLandBefore, trackedTeammates, knownBornTiles, out var originsByMask);
                     bool canHaveZeroVictims = cert == SkillCastCertainty.Uncertain || victimMasks.Contains(0u) || victimMasks.Count == 0;
                     bool anyMaskHitsActor = false;
-                    bool anyMaskLethal = false;
+                    const bool anyMaskLethal = false;
                     for (int vi = 0; vi < victimMasks.Count; vi++)
                     {
                         if ((victimMasks[vi] & 1u) != 0u)
                         {
                             anyMaskHitsActor = true;
-                            long strikeMult = preStepActorHasHp ? 1L : (long)(state.ActorCraneStrikes + 1);
-                            if (maxActorDmgPerStrike > 0 && (actor == null || !actor.HasHp || branchPreActorHp <= strikeMult * maxActorDmgPerStrike))
-                                anyMaskLethal = true;
                         }
                     }
 
@@ -799,16 +737,9 @@ namespace MonsterPathPredictor.Core
                             out bool maskActorHit, out bool maskActorBornMissing,
                             out ushort maskActorStrikes, out ulong maskTmStrikes,
                             out uint maskKoTeammates, out bool maskAnyBornMissing, out bool maskPosChange);
-                        long maskStrikeMult = preStepActorHasHp ? 1L : (long)maskActorStrikes;
-                        bool maskLethal = maskActorHit && maxActorDmgPerStrike > 0 &&
-                            (actor == null || !actor.HasHp || branchPreActorHp <= maskStrikeMult * maxActorDmgPerStrike);
-                        bool maskActorGuaranteedDead = maskActorHit && unplacedMinActorDmg > 0 &&
-                            actor != null && actor.HasHp && branchPreActorHp <= maskStrikeMult * unplacedMinActorDmg;
-                        // V13-R1-H1: A Crane placement mask that GUARANTEED-KILLS the actor cannot survive to face
-                        // subsequent movement combat — skip emitting detached blocker-KO movement branches when a surviving
-                        // branch already exists (or suppress blocker KO subsets if this is the only branch)!
-                        if (maskActorGuaranteedDead && (emittedPrimary || vi + 1 < victimMasks.Count))
-                            continue;
+                        // Player KO during the monster round and lethal warnings are disabled.
+                        const bool maskLethal = false;
+                        const bool maskActorGuaranteedDead = false;
                         var maskPost = new SkillSimulationState(
                             state.AliveTeammatesMask, maskTpBits, state.SwallowCertainFuture, state.SwallowUncertainFuture,
                             maskActorStrikes, maskTmStrikes, maskUnknownTmBits,
@@ -846,20 +777,10 @@ namespace MonsterPathPredictor.Core
                     out uint koCandidateTeammateBits, out bool anyBornMissing, out bool anyEffectivePositionChange,
                     out uint uncertainUnplacedTmTpBits);
 
-                int placedPostDist = (actor != null && actor.BornLandId >= 0 && board.Contains(actor.BornLandId))
-                    ? DirectedDistance(board, m.CurrentLandId, actor.BornLandId)
-                    : -1;
-                if (placedPostDist == int.MaxValue) placedPostDist = -1;
-                int placedMinActorDmg = ComputeGuaranteedMinCraneDmg(placedPostDist);
-                long placedGuarMult = preStepActorHasHp ? 1L : (long)postActorStrikesCertain;
-                long placedRiskMult = preStepActorHasHp ? 1L : (long)postActorStrikesMaxRisk;
-                bool castGuaranteedKillsActor = actorStruckCertain && placedMinActorDmg > 0 &&
-                    actor != null && actor.HasHp && branchPreActorHp <= placedGuarMult * placedMinActorDmg;
-
-                long actorMaxCumDmg = placedRiskMult * maxActorDmgPerStrike;
+                // Player KO during the monster round and lethal warnings are disabled.
+                const bool castGuaranteedKillsActor = false;
                 bool actorAnyStrikePossible = actorStruckCertain || actorStruckUncertain;
-                bool actorLethalRisk = actorAnyStrikePossible && maxActorDmgPerStrike > 0 &&
-                    (actor == null || !actor.HasHp || branchPreActorHp <= actorMaxCumDmg);
+                const bool actorLethalRisk = false;
                 bool craneChangedPositionOrInterception =
                     anyEffectivePositionChange ||
                     postUnknownTmBits != state.UnknownTeleportTeammatesBits ||
@@ -972,11 +893,6 @@ namespace MonsterPathPredictor.Core
                         // R5-L1: Primary baseline of an uncertain Crane is ALREADY no-cast; preserve inherited cause!
                         branchCauseLabel: inheritedSwallowCause,
                         gainedSwallowHaste: gainedSwallow));
-
-                    // V13-R1-H1: If casting Crane GUARANTEES actor death (e.g. 2-HP actor in range <= 3), the cast branch
-                    // CANNOT survive to face subsequent movement combat — do NOT emit post-cast blocker-KO movement branches!
-                    if (castGuaranteedKillsActor)
-                        return;
 
                     var postCast = new SkillSimulationState(
                         state.AliveTeammatesMask, postTpBits, state.SwallowCertainFuture, state.SwallowUncertainFuture,
@@ -1895,9 +1811,8 @@ namespace MonsterPathPredictor.Core
             maxTotalStrikes = canBeAtBorn ? maxHitsAtBorn : 0;
             willBeTeleported = minTotalStrikes >= 1;
             teleportUncertain = maxTotalStrikes > minTotalStrikes;
-            int maxDmgPerStrike = MonsterDiceModel.GetMaxFeasibleCraneDamagePerStrike(actor);
-            lethalRisk = maxTotalStrikes > 0 && maxDmgPerStrike > 0 &&
-                         (actor == null || !actor.HasHp || actor.Hp <= (long)maxTotalStrikes * maxDmgPerStrike);
+            // Player KO during the monster round and lethal warnings are disabled.
+            lethalRisk = false;
         }
 
         private static bool CanCraneReachAnyKnownBorn(BoardGraph board, int craneLandId, IReadOnlyList<int> knownBornTiles)

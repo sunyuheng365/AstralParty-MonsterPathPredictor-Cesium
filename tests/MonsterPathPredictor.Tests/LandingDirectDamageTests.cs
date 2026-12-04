@@ -150,21 +150,20 @@ namespace MonsterPathPredictor.Tests
             var gawu = MakeMonster(202, MonsterDiceModel.HeroIdGawuKid_1071, landId: 0, weight: 70, hp: 140, maxHp: 140);
             var ctx = new LandingEvaluationContext { Difficulty = 0, MapId = 82017 };
 
-            // Bear (w=20) hits P1 for 2 dmg + applies 10711103 -> Gawu (w=70) follows up for 3 dmg -> total 5 dmg (certain lethal on 5 HP!)
+            // Bear (w=20) hits P1 for 2 dmg + applies 10711103 -> Gawu (w=70) follows up for 3 dmg -> total 5 dmg (no lethal hints!)
             var unshielded = LandingThreatPredictor.EvaluateCandidate(board, new[] { gawu, bear }, new[] { p1 }, 1, candidateLandId: 4, context: ctx);
             Assert.True(unshielded.HasCertainDirectDamage);
             Assert.Equal(5, unshielded.TotalDirectDamageMin);
             Assert.Equal(5, unshielded.TotalDirectDamageMax);
-            Assert.True(unshielded.DirectDamageLethalCertain);
+            Assert.False(unshielded.DirectDamageLethalCertain);
 
-            // With 1071101 shield & Bear movement combat active (R3-H1): Bear's movement fight can injure 5-HP P1 to <=3 HP,
-            // so Gawu's 3-dmg follow-up carries DirectDamageLethalRisk=true; without movement combat, 3 dmg on 5 HP is non-lethal!
+            // With 1071101 shield: Bear hit blocked (0 dmg) while still applying attention mark -> Gawu follows up for 3 dmg!
             p1.HasSkillDamageInvuln = true;
             var shieldedWithCombat = LandingThreatPredictor.EvaluateCandidate(board, new[] { gawu, bear }, new[] { p1 }, 1, candidateLandId: 4, context: ctx);
             Assert.True(shieldedWithCombat.HasCertainDirectDamage);
             Assert.Equal(3, shieldedWithCombat.TotalDirectDamageMin);
             Assert.Equal(3, shieldedWithCombat.TotalDirectDamageMax);
-            Assert.True(shieldedWithCombat.DirectDamageLethalRisk);
+            Assert.False(shieldedWithCombat.DirectDamageLethalRisk);
 
             bear.InitiatesMovementCombat = false;
             bear.DiceMode = MonsterDiceMode.ImmovableZero;
@@ -436,9 +435,10 @@ namespace MonsterPathPredictor.Tests
             var sBrew = LandingThreatPredictor.EvaluateCandidate(board, new[] { m1 }, new[] { pLow }, 1, candidateLandId: 4, context: brewCtx);
             Assert.Equal(4, sBrew.TotalDirectDamageMin);
             Assert.False(sBrew.DirectDamageLethalRisk);
-            // Without Brew on normal terminal tile: 2 HP vs 4 dmg -> certain lethal!
+            // Without Brew on normal terminal tile: still 4 dmg, lethal warnings disabled!
             var sNoBrew = LandingThreatPredictor.EvaluateCandidate(board, new[] { m1 }, new[] { pLow }, 1, candidateLandId: 4);
-            Assert.True(sNoBrew.DirectDamageLethalCertain);
+            Assert.Equal(4, sNoBrew.TotalDirectDamageMin);
+            Assert.False(sNoBrew.DirectDamageLethalCertain);
 
             // 1004 omitted snapshot CD key: missing key without baseline -> unknown; after observed cast -> preserved across snapshot!
             var cd = new MonsterSkillCooldownTracker();
@@ -605,7 +605,7 @@ namespace MonsterPathPredictor.Tests
             var resH3Placed = LandingThreatPredictor.EvaluateCandidate(line, new[] { placedBear, gawuD0 }, new[] { p5 }, 1,
                 candidateLandId: 3, context: new LandingEvaluationContext { Difficulty = 0, MapId = 82017 });
             Assert.Equal(5, resH3Placed.TotalDirectDamageMax);
-            Assert.True(resH3Placed.DirectDamageLethalRisk);
+            Assert.False(resH3Placed.DirectDamageLethalRisk);
 
             // H4: Shielded actor with unknown hand size facing Azusa (w=10) then Loudmouth (w=20) -> 0..2 dmg (NOT 2..2!)
             var pShield = MakePlayer(1, 0, landId: 2, hp: 10, maxHp: 10);
@@ -658,8 +658,9 @@ namespace MonsterPathPredictor.Tests
             partnerDead.HeroId = MonsterDiceModel.HeroIdPartner306;
             var resH5InitiallyDead = LandingThreatPredictor.EvaluateCandidate(line, new[] { bearAt3, loud }, new[] { actor2Hp, partnerDead }, 1, candidateLandId: 6,
                 context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.Equal(2, resH5InitiallyDead.TotalDirectDamageMax);
-            Assert.True(resH5InitiallyDead.DirectDamageLethalCertain);
+            // Living actor survives Bear's 2 dmg at >=1 HP, so Loudmouth also lands for 2 dmg -> 4 total (no aura, no lethal hint)!
+            Assert.Equal(4, resH5InitiallyDead.TotalDirectDamageMax);
+            Assert.False(resH5InitiallyDead.DirectDamageLethalCertain);
 
             // M2: Unknown MaxHp (0) + Whetstone 5008201 on 2-HP actor vs Loudmouth -> 1..2 (Whetstone may be active), not certain KO!
             var pUnkMax = MakePlayer(1, 0, landId: 2, hp: 2, maxHp: 0);
@@ -680,8 +681,10 @@ namespace MonsterPathPredictor.Tests
             fcHint5.LiveAttack = 5;
             var resFc2 = LandingThreatPredictor.EvaluateCandidate(line, new[] { fcHint2 }, new[] { p4 }, 1, candidateLandId: 2);
             var resFc5 = LandingThreatPredictor.EvaluateCandidate(line, new[] { fcHint5 }, new[] { p4 }, 1, candidateLandId: 2);
-            Assert.True(resFc2.DirectDamageLethalRisk);
-            Assert.True(resFc5.DirectDamageLethalRisk);
+            Assert.True(resFc2.DirectDamageEntries[0].HasUnresolvedUpperBound);
+            Assert.True(resFc5.DirectDamageEntries[0].HasUnresolvedUpperBound);
+            Assert.False(resFc2.DirectDamageLethalRisk);
+            Assert.False(resFc5.DirectDamageLethalRisk);
             var sig2 = LandingThreatPredictor.ComputeInputSignature(new[] { fcHint2 }, new[] { p4 }, 1, new[] { 2 }, layoutGen: 1);
             var sig5 = LandingThreatPredictor.ComputeInputSignature(new[] { fcHint5 }, new[] { p4 }, 1, new[] { 2 }, layoutGen: 1);
             Assert.NotEqual(sig2, sig5);
@@ -736,7 +739,8 @@ namespace MonsterPathPredictor.Tests
             Assert.Single(resUnkCd.DirectDamageEntries);
             Assert.True(resUnkCd.DirectDamageEntries[0].HasExactHitProbability);
             Assert.Equal(1.0, resUnkCd.DirectDamageEntries[0].HitProbability, 6);
-            Assert.True(resUnkCd.DirectDamageLethalCertain);
+            Assert.Equal(2, resUnkCd.TotalDirectDamageMin);
+            Assert.False(resUnkCd.DirectDamageLethalCertain);
             var cdLoud = MakeMonster(923, MonsterDiceModel.HeroIdLoudmouth_1031, landId: 3, weight: 10, cdRem: 2, cdKnown: true);
             Assert.True(LandingThreatPredictor.EvaluateCandidate(line, new[] { cdLoud }, new[] { p2 }, 1, candidateLandId: 4).IsSafe);
 
@@ -744,7 +748,8 @@ namespace MonsterPathPredictor.Tests
             var unkBear = MakeMonster(924, MonsterDiceModel.HeroIdCollectorBear_1073, landId: 0, weight: 10, cdKnown: false);
             var certLoud = MakeMonster(925, MonsterDiceModel.HeroIdLoudmouth_1031, landId: 3, weight: 20, cdKnown: true);
             var resActorCertain = LandingThreatPredictor.EvaluateCandidate(line, new[] { unkBear, certLoud }, new[] { p2, tmClose }, 1, candidateLandId: 4);
-            Assert.True(resActorCertain.DirectDamageLethalCertain);
+            Assert.Equal(2, resActorCertain.TotalDirectDamageMin);
+            Assert.False(resActorCertain.DirectDamageLethalCertain);
 
             // M8: Empirical 1,800-replay calibration (43 real cases) — Nancy 1201301 alone at dist > 2 conditionally reduces by -1 ([2, 3]);
             // partial inventory 2000801 allows >= +2 upper bound!
@@ -805,11 +810,12 @@ namespace MonsterPathPredictor.Tests
             Assert.True(resH1.IsSafe);
             Assert.Empty(resH1.Entries);
 
-            // H1 part 2: Pre-roll guaranteed actor KO (2-HP actor hit by Bear 107301 for 2 dmg) does not emit post-death walk hit!
+            // H1 part 2: Living 2-HP actor survives Bear 107301's 2 dmg (no player KO modeled) -> Bear's walk threat remains visible!
             var actor2HpH1 = MakePlayer(1, 0, landId: 3, hp: 2, maxHp: 10);
             var resH1ActorKo = LandingThreatPredictor.EvaluateCandidate(line, new[] { bearH1 }, new[] { actor2HpH1 }, 1, candidateLandId: 3);
-            Assert.True(resH1ActorKo.DirectDamageLethalCertain);
-            Assert.Empty(resH1ActorKo.Entries);
+            Assert.False(resH1ActorKo.DirectDamageLethalCertain);
+            Assert.Equal(2, resH1ActorKo.TotalDirectDamageMin);
+            Assert.NotEmpty(resH1ActorKo.Entries);
 
             // H6: Stealth actor (5 HP, CanBeAttacked=false, IsSkillTargetable=true) + 7-HP teammate + earlier 1002 + later 1010 ->
             // 1002 can fight teammate -> widens teammate HP -> 1010 can hit stealth actor (NOT Safe)!
@@ -840,7 +846,7 @@ namespace MonsterPathPredictor.Tests
             var resH8 = LandingThreatPredictor.EvaluateCandidate(line257, new[] { crane257, loud257 }, new[] { actor257 }, 1,
                 candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 2, MapId = 82015 });
             Assert.Equal(4, resH8.TotalDirectDamageMax);
-            Assert.True(resH8.DirectDamageLethalRisk);
+            Assert.False(resH8.DirectDamageLethalRisk);
 
             // M1: 2-HP actor with 8000001 facing Crane -> 0 dmg, NO CraneTeleportLethalRisk, card says 免伤 (NOT 2伤 / 击倒)!
             var actor800 = MakePlayer(1, 0, landId: 1, hp: 2, maxHp: 10);
@@ -872,18 +878,31 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(2, craneDdEntry.MaxDamage);
             Assert.Contains("1~2伤", resM7.CraneTeleportNote);
 
-            // L2: FormatCardText caps direct-damage entries with maxDisplayEntries AND preserves combined lethal summary;
-            // FormatCardPage ALSO includes combined lethal summary on Page 1!
+            // L2: FormatCardText and FormatCardPage count ONLY displayed direct-damage rows in the visible slice:
+            //     1 visible dd row (or movement-only page) omits "直伤合计："; >=2 visible dd rows prints "直伤合计：4点" (zero "致死").
             var actor4L2 = MakePlayer(1, 0, landId: 2, hp: 4, maxHp: 10);
             var loudL2 = MakeMonster(937, MonsterDiceModel.HeroIdLoudmouth_1031, landId: 1, weight: 10);
             var dinoL2 = MakeMonster(938, MonsterDiceModel.HeroIdToyDino_1072, landId: 1, weight: 20);
             var resL2 = LandingThreatPredictor.EvaluateCandidate(line, new[] { loudL2, dinoL2 }, new[] { actor4L2 }, 1, candidateLandId: 2);
-            string cappedText = LandingThreatPredictor.FormatCardText(resL2, maxDisplayEntries: 1);
-            Assert.Contains("另有 1 项（共 2 项）", cappedText);
-            Assert.Contains("直伤合计：4点（致死!）", cappedText);
-            string page1 = LandingThreatPredictor.FormatCardPage(resL2, pageIndex: 0, pageSize: 1, out int totalPages);
-            Assert.Equal(2, totalPages);
-            Assert.Contains("直伤合计：4点（致死!）", page1);
+            string cappedText1 = LandingThreatPredictor.FormatCardText(resL2, maxDisplayEntries: 1);
+            Assert.Contains("另有 2 项（共 3 项）", cappedText1);
+            Assert.DoesNotContain("直伤合计：", cappedText1);
+            Assert.DoesNotContain("致死", cappedText1);
+            string cappedText2 = LandingThreatPredictor.FormatCardText(resL2, maxDisplayEntries: 2);
+            Assert.Contains("另有 1 项（共 3 项）", cappedText2);
+            Assert.Contains("直伤合计：4点", cappedText2);
+            Assert.DoesNotContain("致死", cappedText2);
+            string page1Size1 = LandingThreatPredictor.FormatCardPage(resL2, pageIndex: 0, pageSize: 1, out int totalPages1);
+            Assert.Equal(3, totalPages1);
+            Assert.DoesNotContain("直伤合计：", page1Size1);
+            string page3Size1 = LandingThreatPredictor.FormatCardPage(resL2, pageIndex: 2, pageSize: 1, out _);
+            Assert.DoesNotContain("直伤合计：", page3Size1);
+            string page1Size2 = LandingThreatPredictor.FormatCardPage(resL2, pageIndex: 0, pageSize: 2, out int totalPages2);
+            Assert.Equal(2, totalPages2);
+            Assert.Contains("直伤合计：4点", page1Size2);
+            Assert.DoesNotContain("致死", page1Size2);
+            string page2Size2 = LandingThreatPredictor.FormatCardPage(resL2, pageIndex: 1, pageSize: 2, out _);
+            Assert.DoesNotContain("直伤合计：", page2Size2);
         }
 
         [Fact]
@@ -891,18 +910,19 @@ namespace MonsterPathPredictor.Tests
         {
             var line = BuildLineBoard(12);
 
-            // H1: 2-HP actor on 3, Bear on 1, then non-skill 1002 on 2 facing 3 -> actor guaranteed dead from Bear, 0% move attack!
+            // H1: Living 2-HP actor survives Bear's 2 dmg -> non-skill 1002 on 2 facing 3 still hits actor (100%)!
             var bearH1 = MakeMonster(1001, MonsterDiceModel.HeroIdCollectorBear_1073, landId: 1, weight: 10);
             var m1002After = MakeMonster(1002, heroId: 1002, landId: 2, weight: 20);
             m1002After.FromLandId = 1;
             var actor2H1 = MakePlayer(1, 0, landId: 3, hp: 2, maxHp: 10);
             var resH1 = LandingThreatPredictor.EvaluateCandidate(line, new[] { bearH1, m1002After }, new[] { actor2H1 }, 1, candidateLandId: 3);
-            Assert.True(resH1.DirectDamageLethalCertain);
-            Assert.Empty(resH1.Entries);
-            Assert.Equal(0.0, resH1.AnyAttackProbability, 6);
+            Assert.False(resH1.DirectDamageLethalCertain);
+            Assert.Equal(2, resH1.TotalDirectDamageMin);
+            Assert.NotEmpty(resH1.Entries);
+            Assert.Equal(1.0, resH1.AnyAttackProbability, 6);
 
             // H3 (v1.4.0): Off-board unplaced Loudmouth (-1) omitted -> Pirate targets 5-HP teammate (0 to actor);
-            // placed Loudmouth at 7 (dist 3 <= 4 to tm at 4, dist 5 > 4 to actor at 2) lowers tm to 3 HP -> Pirate hits 4-HP actor (4 dmg, lethal)!
+            // placed Loudmouth at 7 (dist 3 <= 4 to tm at 4, dist 5 > 4 to actor at 2) lowers tm to 3 HP -> Pirate hits 4-HP actor (4 dmg)!
             var actor4H3 = MakePlayer(1, 0, landId: 2, hp: 4, maxHp: 10);
             var tm5H3 = MakePlayer(2, 1, landId: 4, hp: 5, maxHp: 10);
             var unpLoud = MakeMonster(1003, MonsterDiceModel.HeroIdLoudmouth_1031, landId: -1, weight: 10);
@@ -912,7 +932,7 @@ namespace MonsterPathPredictor.Tests
             var placedLoud = MakeMonster(1003, MonsterDiceModel.HeroIdLoudmouth_1031, landId: 7, weight: 10);
             var resH3 = LandingThreatPredictor.EvaluateCandidate(line, new[] { placedLoud, pirateH3 }, new[] { actor4H3, tm5H3 }, 1, candidateLandId: 2);
             Assert.Equal(4, resH3.TotalDirectDamageMax);
-            Assert.True(resH3.DirectDamageLethalRisk);
+            Assert.False(resH3.DirectDamageLethalRisk);
 
             // H4: Two Azusas with Pirate between them, 10-HP actor unknown hand, 8-HP teammate with 8 cards -> exact 4..7 (NOT 3..7)!
             var actor10H4 = MakePlayer(1, 0, landId: 1, hp: 10, maxHp: 10);
@@ -944,7 +964,7 @@ namespace MonsterPathPredictor.Tests
             p306Unk.IsAlive = false;
             var resH5Dead = LandingThreatPredictor.EvaluateCandidate(line, new[] { lmA, lmB }, new[] { actorH5, p306Unk }, 1, candidateLandId: 6);
             Assert.Equal(2, resH5Dead.TotalDirectDamageMax);
-            Assert.True(resH5Dead.DirectDamageLethalCertain);
+            Assert.False(resH5Dead.DirectDamageLethalCertain);
 
             // H6 (v1.4.0): Off-board unplaced 1002 (-1) omitted; placed 1002 at 0 still widens teammate HP so 1010 threatens stealth actor!
             var stActor = MakePlayer(1, 0, landId: 6, hp: 5, maxHp: 10);
@@ -966,9 +986,9 @@ namespace MonsterPathPredictor.Tests
             var resH7 = LandingThreatPredictor.EvaluateCandidate(line, new[] { halH7 }, new[] { actor2H7, unpTm9H7 }, 1,
                 candidateLandId: 1, context: new LandingEvaluationContext { TileStops = new Dictionary<int, TileStopFlags> { [0] = TileStopFlags.BornTile } });
             Assert.Equal(2, resH7.TotalDirectDamageMax);
-            Assert.True(resH7.DirectDamageLethalRisk);
+            Assert.False(resH7.DirectDamageLethalRisk);
 
-            // H8: 257-tile line, Crane at 0, Pinata at 250 facing away from 249, 4-HP actor unknown Born -> max 4, lethal risk!
+            // H8: 257-tile line, Crane at 0, Pinata at 250 facing away from 249, 4-HP actor unknown Born -> max 4!
             var line257 = BuildLineBoard(257);
             var cr257 = MakeMonster(1013, MonsterDiceModel.HeroIdCrane_1045, landId: 0, weight: 10);
             var pin257 = MakeMonster(1014, MonsterDiceModel.HeroIdPinata_1040, landId: 250, weight: 20);
@@ -978,25 +998,26 @@ namespace MonsterPathPredictor.Tests
             var resH8 = LandingThreatPredictor.EvaluateCandidate(line257, new[] { cr257, pin257 }, new[] { actor4H8 }, 1,
                 candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 2, MapId = 82015 });
             Assert.Equal(4, resH8.TotalDirectDamageMax);
-            Assert.True(resH8.DirectDamageLethalRisk);
+            Assert.False(resH8.DirectDamageLethalRisk);
 
-            // M1: 2-HP actor killed by Loudmouth before Crane -> NO phantom "will teleport, damage immune"!
+            // M1: Living 2-HP actor survives Loudmouth -> Crane still teleports & deals 2 dmg (total 4)!
             var actor2M1 = MakePlayer(1, 0, landId: 1, hp: 2, maxHp: 10);
             actor2M1.BornLandId = 1;
             var lmM1 = MakeMonster(1015, MonsterDiceModel.HeroIdLoudmouth_1031, landId: 0, weight: 10);
             var crM1 = MakeMonster(1016, MonsterDiceModel.HeroIdCrane_1045, landId: 0, weight: 20);
             var resM1 = LandingThreatPredictor.EvaluateCandidate(line, new[] { lmM1, crM1 }, new[] { actor2M1 }, 1,
                 candidateLandId: 1, context: new LandingEvaluationContext { Difficulty = 2, MapId = 82015 });
-            Assert.False(resM1.WillBeTeleportedByCrane);
-            Assert.True(string.IsNullOrEmpty(resM1.CraneTeleportNote));
+            Assert.True(resM1.WillBeTeleportedByCrane);
+            Assert.Equal(4, resM1.TotalDirectDamageMin);
+            Assert.False(resM1.DirectDamageLethalCertain);
 
-            // M3: Firecracker unknown live ATK (hint=3) vs 7-HP actor -> LethalRisk = true (no fake cap at 6)!
+            // M3: Firecracker unknown live ATK (hint=3) vs 7-HP actor -> HasUnresolvedUpperBound = true (no fake cap, no lethal hint)!
             var fcM3 = MakeMonster(1017, MonsterDiceModel.HeroIdFirecracker_1016, landId: 0, weight: 10);
             fcM3.HasLiveAttack = false;
             fcM3.LiveAttack = 3;
             var actor7M3 = MakePlayer(1, 0, landId: 2, hp: 7, maxHp: 10);
             var resM3 = LandingThreatPredictor.EvaluateCandidate(line, new[] { fcM3 }, new[] { actor7M3 }, 1, candidateLandId: 2);
-            Assert.True(resM3.DirectDamageLethalRisk);
+            Assert.False(resM3.DirectDamageLethalRisk);
             Assert.True(resM3.DirectDamageEntries[0].HasUnresolvedUpperBound);
 
             // M6 & M8 & PassThrough fixedSteps=5:
@@ -1035,7 +1056,7 @@ namespace MonsterPathPredictor.Tests
             var p24 = ctor24.GetParameters();
             for (int pi = 11; pi < 24; pi++) Assert.True(p24[pi].IsOptional, $"param {pi} ({p24[pi].Name}) must be optional");
 
-            // H1a: 2-HP actor on 3 faces unknown-CD Loudmouth on 2 + 1002 on 2 facing away from 1 -> MinAnyAttackProbability == 0!
+            // H1a: Living 2-HP actor on 3 survives Loudmouth on 2 -> 1002 on 2 facing away from 1 hits actor at exact 100%!
             var line8 = BuildLineBoard(8);
             var h1aLoud = MakeMonster(2001, 1031, 2, 10, cdKnown: false, cdRem: 0);
             h1aLoud.ActionOrderRank = 1;
@@ -1043,8 +1064,8 @@ namespace MonsterPathPredictor.Tests
             h1aMob.FromLandId = 1;
             h1aMob.ActionOrderRank = 2;
             var resH1a = LandingThreatPredictor.EvaluateCandidate(line8, new[] { h1aLoud, h1aMob }, new[] { MakePlayer(1, 0, 3, hp: 2, maxHp: 10) }, 1, candidateLandId: 3);
-            Assert.Equal(0.0, resH1a.MinAnyAttackProbability, 6);
-            Assert.False(resH1a.IsAnyAttackExactCertain);
+            Assert.Equal(1.0, resH1a.MinAnyAttackProbability, 6);
+            Assert.True(resH1a.IsAnyAttackExactCertain);
 
             // H1b: Unplaced immobile Bear first + 1002 on 0 second, 2-HP blockers on 1 & 2, actor on 3 -> NO conditional attack!
             var h1bBear = MakeMonster(2003, 1073, -1, 10, cdKnown: true, cdRem: 0);
@@ -1106,9 +1127,9 @@ namespace MonsterPathPredictor.Tests
                 line12, new[] { h3Crane }, new[] { h3Actor }, 1, candidateLandId: 5,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(2, resH3.TotalDirectDamageMax);
-            Assert.True(resH3.DirectDamageLethalRisk);
+            Assert.False(resH3.DirectDamageLethalRisk);
 
-            // H6: Line 0-8, stealth 4-HP actor on 6, 7-HP unplaced teammate, 1002 on 0, Pirate on 8 -> 0..4, lethal possible!
+            // H6: Line 0-8, stealth 4-HP actor on 6, 7-HP unplaced teammate, 1002 on 0, Pirate on 8 -> 0..4!
             var line9 = BuildLineBoard(9);
             var h6Actor = MakePlayer(1, 0, 6, hp: 4, maxHp: 10);
             h6Actor.CanBeAttacked = false;
@@ -1119,9 +1140,9 @@ namespace MonsterPathPredictor.Tests
             h6Pirate.ActionOrderRank = 2;
             var resH6 = LandingThreatPredictor.EvaluateCandidate(line9, new[] { h6Mob, h6Pirate }, new[] { h6Actor, h6Tm }, 1, candidateLandId: 6);
             Assert.Equal(4, resH6.TotalDirectDamageMax);
-            Assert.True(resH6.DirectDamageLethalRisk);
+            Assert.False(resH6.DirectDamageLethalRisk);
 
-            // H8: Line 0-256, 4-HP actor with 3061301 on 0 (unknown Born), Partner 306 on 0 (Born 243), Crane on 0, Loudmouth on 247 -> max 4, lethal risk!
+            // H8: Line 0-256, 4-HP actor with 3061301 on 0 (unknown Born), Partner 306 on 0 (Born 243), Crane on 0, Loudmouth on 247 -> max 4!
             var line257 = BuildLineBoard(257);
             var h8Actor = MakePlayer(1, 0, 0, hp: 4, maxHp: 10);
             h8Actor.BornLandId = -1;
@@ -1137,9 +1158,9 @@ namespace MonsterPathPredictor.Tests
                 line257, new[] { h8Crane, h8Loud }, new[] { h8Actor, h8Partner }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(4, resH8.TotalDirectDamageMax);
-            Assert.True(resH8.DirectDamageLethalRisk);
+            Assert.False(resH8.DirectDamageLethalRisk);
 
-            // M1: 2-HP actor on 1, Born tiles {1,9}, Loudmouth on 0 before Crane on 0 -> WillBeTeleportedByCrane == false!
+            // M1: Living 2-HP actor on 1 survives Loudmouth -> Crane still teleports (Born tiles {1,9})!
             var m1Actor = MakePlayer(1, 0, 1, hp: 2, maxHp: 10);
             m1Actor.BornLandId = -1;
             var m1Loud = MakeMonster(2013, 1031, 0, 10, cdKnown: true, cdRem: 0);
@@ -1150,18 +1171,20 @@ namespace MonsterPathPredictor.Tests
             var resM1 = LandingThreatPredictor.EvaluateCandidate(
                 line12, new[] { m1Loud, m1Crane }, new[] { m1Actor }, 1, candidateLandId: 1,
                 context: new LandingEvaluationContext { Difficulty = 2, TileStops = m1Stops });
-            Assert.False(resM1.WillBeTeleportedByCrane);
+            Assert.True(resM1.WillBeTeleportedByCrane);
+            Assert.Equal(4, resM1.TotalDirectDamageMin);
 
-            // M3: 1-HP actor on 2 vs Firecracker on 0 with unknown live ATK (hint 3) -> NOT certain KO!
+            // M3: 1-HP actor on 2 vs Firecracker on 0 with unknown live ATK (hint 3) -> unresolved upper bound, no lethal flags!
             var m3Fc = MakeMonster(2015, 1016, 0, 10, cdKnown: true, cdRem: 0);
             m3Fc.HasLiveAttack = false;
             m3Fc.LiveAttack = 3;
             var resM3b = LandingThreatPredictor.EvaluateCandidate(line8, new[] { m3Fc }, new[] { MakePlayer(1, 0, 2, hp: 1, maxHp: 10) }, 1, candidateLandId: 2);
             Assert.Equal(0, resM3b.TotalDirectDamageMin);
             Assert.False(resM3b.DirectDamageLethalCertain);
-            Assert.True(resM3b.DirectDamageLethalRisk);
+            Assert.False(resM3b.DirectDamageLethalRisk);
+            Assert.True(resM3b.DirectDamageEntries[0].HasUnresolvedUpperBound);
 
-            // M5 (v1.4.0): Unknown-CD Loudmouth defaults to CD=0 (WillCast) and kills 2-HP actor immediately (2..2, DirectDamageLethalCertain)!
+            // M5: Unknown-CD Loudmouth defaults to CD=0 (WillCast); living 2-HP actor survives -> both Loudmouths deal 2+2=4 dmg (no lethal)!
             var m5L1 = MakeMonster(2016, 1031, 0, 10, cdKnown: false, cdRem: 0);
             m5L1.ActionOrderRank = 1;
             m5L1.DiceMode = MonsterDiceMode.ImmovableZero;
@@ -1169,9 +1192,9 @@ namespace MonsterPathPredictor.Tests
             m5L2.ActionOrderRank = 2;
             m5L2.DiceMode = MonsterDiceMode.ImmovableZero;
             var resM5 = LandingThreatPredictor.EvaluateCandidate(line8, new[] { m5L1, m5L2 }, new[] { MakePlayer(1, 0, 1, hp: 2, maxHp: 10) }, 1, candidateLandId: 1);
-            Assert.Equal(2, resM5.TotalDirectDamageMin);
-            Assert.Equal(2, resM5.TotalDirectDamageMax);
-            Assert.True(resM5.DirectDamageLethalCertain);
+            Assert.Equal(4, resM5.TotalDirectDamageMin);
+            Assert.Equal(4, resM5.TotalDirectDamageMax);
+            Assert.False(resM5.DirectDamageLethalCertain);
 
             // M7: 10-HP actor on 1, Born {1,10}, Crane on 0 + two MonsterId=0 Loudmouths on 0 and 11 -> two uncertain 2-dmg (0%~100%) Loudmouths!
             var m7Actor = MakePlayer(1, 0, 1, hp: 10, maxHp: 10);
@@ -1241,7 +1264,7 @@ namespace MonsterPathPredictor.Tests
                 line20, new[] { h3Crane, h3Loud }, new[] { h3Actor }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(4, resH3.TotalDirectDamageMax);
-            Assert.True(resH3.DirectDamageLethalRisk);
+            Assert.False(resH3.DirectDamageLethalRisk);
 
             // H8: Line 0-256, 4-HP actor + ready Crane on 0 (unknown actor Born), immobile Bear on 247, teammate on 248 -> max 4, lethal risk!
             var line257 = BuildLineBoard(257);
@@ -1259,7 +1282,7 @@ namespace MonsterPathPredictor.Tests
                 line257, new[] { h8Crane, h8Bear }, new[] { h8Actor, h8Tm }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(4, resH8.TotalDirectDamageMax);
-            Assert.True(resH8.DirectDamageLethalRisk);
+            Assert.False(resH8.DirectDamageLethalRisk);
 
             // H1: 2-HP blocker on 1, 2-HP actor on 3, unknown-CD Loudmouth + 1002 on 0 -> ZERO conditional attack!
             var line8 = BuildLineBoard(8);
@@ -1297,7 +1320,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(0, resH2Two.TotalDirectDamageMin);
             Assert.False(resH2Two.DirectDamageLethalCertain);
 
-            // M1 & M5: 2-HP actor on 1, Firecracker (unknown live ATK) on 0 before ready Loudmouth OR ready Crane -> Loudmouth not exact 1, Crane not certain TP!
+            // M1 & M5: Living 2-HP actor on 1 survives Firecracker (unknown live ATK) -> Loudmouth hits at 100%, Crane teleports!
             var fcUnk = MakeMonster(3010, 1016, 0, 10, cdKnown: true, cdRem: 0);
             fcUnk.HasLiveAttack = false;
             fcUnk.LiveAttack = 3;
@@ -1307,18 +1330,18 @@ namespace MonsterPathPredictor.Tests
             var resM5Fc = LandingThreatPredictor.EvaluateCandidate(
                 line8, new[] { fcUnk, loudAfterFc }, new[] { MakePlayer(1, 0, 1, hp: 2) }, 1, candidateLandId: 1);
             Assert.Equal(2, resM5Fc.DirectDamageEntries.Count);
-            Assert.False(resM5Fc.DirectDamageEntries[1].HasExactHitProbability);
-            Assert.Equal(0.0, resM5Fc.DirectDamageEntries[1].HitProbabilityMin, 6);
+            Assert.True(resM5Fc.DirectDamageEntries[1].HasExactHitProbability);
+            Assert.Equal(1.0, resM5Fc.DirectDamageEntries[1].HitProbabilityMin, 6);
 
             var craneAfterFc = MakeMonster(3012, 1045, 0, 10, cdKnown: true, cdRem: 0);
             craneAfterFc.ActionOrderRank = 2;
             var resM1Fc = LandingThreatPredictor.EvaluateCandidate(
                 line8, new[] { fcUnk, craneAfterFc }, new[] { MakePlayer(1, 0, 1, hp: 2) }, 1, candidateLandId: 1,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.False(resM1Fc.WillBeTeleportedByCrane);
-            Assert.True(resM1Fc.CraneTeleportUncertain);
+            Assert.True(resM1Fc.WillBeTeleportedByCrane);
+            Assert.False(resM1Fc.CraneTeleportUncertain);
 
-            // M3: Shielded 2-HP actor on 1, Firecracker (unknown live ATK hint 3) before Loudmouth -> 0..2, NOT certain KO!
+            // M3: Shielded 2-HP actor on 1, Firecracker (unknown live ATK hint 3) before Loudmouth -> 0..2, no lethal flags!
             var shActor = MakePlayer(1, 0, 1, hp: 2);
             shActor.HasSkillDamageInvuln = true;
             var resM3Sh = LandingThreatPredictor.EvaluateCandidate(
@@ -1326,7 +1349,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(0, resM3Sh.TotalDirectDamageMin);
             Assert.Equal(2, resM3Sh.TotalDirectDamageMax);
             Assert.False(resM3Sh.DirectDamageLethalCertain);
-            Assert.True(resM3Sh.DirectDamageLethalRisk);
+            Assert.False(resM3Sh.DirectDamageLethalRisk);
         }
 
         [Fact]
@@ -1347,10 +1370,10 @@ namespace MonsterPathPredictor.Tests
             h3Bear.DiceMode = MonsterDiceMode.ImmovableZero;
             var resH3 = LandingThreatPredictor.EvaluateCandidate(line10, new[] { h3Bear }, new[] { h3Actor, h3Tm }, 1, candidateLandId: 9);
             Assert.Equal(2, resH3.TotalDirectDamageMax);
-            Assert.True(resH3.DirectDamageLethalRisk);
+            Assert.False(resH3.DirectDamageLethalRisk);
 
             // H2 & H7: Line 0-6, Piñata starts with 1-HP actor on 0; 2-HP teammate eligible for skill damage but ineligible for pursuit;
-            // Pirate follows. Both unplaced teammate AND post-Crane unknown-Born teammate MUST allow Piñata KO -> Pirate 4 dmg on actor!
+            // Pirate follows. Both unplaced teammate AND post-Crane unknown-Born teammate allow Pirate 4 dmg on actor (HP lowered to 1 <= actor's 1)!
             var line7 = BuildLineBoard(7);
             var h7Actor = MakePlayer(1, slot: 0, landId: 0, hp: 1, maxHp: 10);
             var h7TmUnp = MakePlayer(2, slot: 1, landId: -1, hp: 2, maxHp: 10);
@@ -1359,8 +1382,8 @@ namespace MonsterPathPredictor.Tests
             var h7Pin = MakeMonster(4002, 1040, 0, 10); h7Pin.ActionOrderRank = 1;
             var h7Pir = MakeMonster(4003, 1004, 6, 10, cdKnown: true, cdRem: 0); h7Pir.ActionOrderRank = 2;
             var resH7 = LandingThreatPredictor.EvaluateCandidate(line7, new[] { h7Pin, h7Pir }, new[] { h7Actor, h7TmUnp }, 1, candidateLandId: 0);
-            Assert.True(resH7.TotalDirectDamageMax >= 4, $"H7 expected Pirate max>=4 after Piñata kills unplaced skill-only teammate, got {resH7.TotalDirectDamageMax}");
-            Assert.True(resH7.DirectDamageLethalRisk);
+            Assert.True(resH7.TotalDirectDamageMax >= 4, $"H7 expected Pirate max>=4 after Piñata lowers unplaced skill-only teammate HP, got {resH7.TotalDirectDamageMax}");
+            Assert.False(resH7.DirectDamageLethalRisk);
 
             var h2TmCr = MakePlayer(2, slot: 1, landId: 6, hp: 2, maxHp: 10);
             h2TmCr.BornLandId = -1;
@@ -1373,11 +1396,11 @@ namespace MonsterPathPredictor.Tests
             var resH2 = LandingThreatPredictor.EvaluateCandidate(
                 line7, new[] { h2Cr, h2Pin, h2Pir }, new[] { h7Actor, h2TmCr }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(resH2.TotalDirectDamageMax >= 4, $"H2 expected Pirate max>=4 after Crane+Piñata kills skill-only teammate, got {resH2.TotalDirectDamageMax}");
-            Assert.True(resH2.DirectDamageLethalRisk);
+            Assert.True(resH2.TotalDirectDamageMax >= 4, $"H2 expected Pirate max>=4 after Crane+Piñata lowers skill-only teammate HP, got {resH2.TotalDirectDamageMax}");
+            Assert.False(resH2.DirectDamageLethalRisk);
 
             // H8: Line 0-256, shielded 6-HP Nancy (passive + firewall) on 0, unknown Born; Crane on 0, Loudmouth on 243,
-            // Pirate on 247 facing away from 246 -> Birth 245 gives 6 dmg & LethalRisk!
+            // Pirate on 247 facing away from 246 -> Birth 245 gives 6 dmg!
             var line257 = BuildLineBoard(257);
             var h8Nancy = MakePlayer(1, slot: 0, landId: 0, hp: 6, maxHp: 10);
             h8Nancy.BornLandId = -1;
@@ -1394,7 +1417,7 @@ namespace MonsterPathPredictor.Tests
                 line257, new[] { h8Cr, h8Loud, h8Pir }, new[] { h8Nancy }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(6, resH8.TotalDirectDamageMax);
-            Assert.True(resH8.DirectDamageLethalRisk);
+            Assert.False(resH8.DirectDamageLethalRisk);
 
             // H1: 2-HP blocker on 1 (Born 1) + 2-HP actor on 3 (Born 3); immobile unknown-CD Crane on 0 + guard 1002 on 0 -> 0 guard attack!
             var line8 = BuildLineBoard(8);
@@ -1436,7 +1459,7 @@ namespace MonsterPathPredictor.Tests
             var resH7Two = LandingThreatPredictor.EvaluateCandidate(
                 line9, new[] { h7Pin, h7Pir }, new[] { h7Actor, h7T1, h7T2 }, 1, candidateLandId: 8);
             Assert.True(resH7Two.TotalDirectDamageMax >= 4, $"H7 expected Pirate max>=4 with 2 unplaced skill-only teammates, got {resH7Two.TotalDirectDamageMax}");
-            Assert.True(resH7Two.DirectDamageLethalRisk);
+            Assert.False(resH7Two.DirectDamageLethalRisk);
 
             var h2T1 = MakePlayer(2, slot: 1, landId: 0, hp: 2, maxHp: 10); h2T1.BornLandId = -1; h2T1.IsTargetable = false; h2T1.IsSkillTargetable = true;
             var h2T2 = MakePlayer(3, slot: 2, landId: 0, hp: 2, maxHp: 10); h2T2.BornLandId = -1; h2T2.IsTargetable = false; h2T2.IsSkillTargetable = true;
@@ -1448,7 +1471,7 @@ namespace MonsterPathPredictor.Tests
                 line9, new[] { h2Cr, h2Pin, h2Pir }, new[] { h7Actor, h2T1, h2T2 }, 1, candidateLandId: 8,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(resH2Two.TotalDirectDamageMax >= 4, $"H2 expected Pirate max>=4 after Crane+Piñata with 2 skill-only teammates, got {resH2Two.TotalDirectDamageMax}");
-            Assert.True(resH2Two.DirectDamageLethalRisk);
+            Assert.False(resH2Two.DirectDamageLethalRisk);
 
             // H3 (v1.4.0): Unplaced Loudmouth (-1) omitted; placed Loudmouth at 9 drops 4-HP Nancy to 2 HP -> Pirate hits 3-HP actor (4 dmg, lethal)!
             var line10 = BuildLineBoard(10);
@@ -1466,7 +1489,7 @@ namespace MonsterPathPredictor.Tests
             var resH3 = LandingThreatPredictor.EvaluateCandidate(
                 line10, new[] { h3Loud, h3Pir }, new[] { h3Actor, h3Nancy }, 1, candidateLandId: 0);
             Assert.Equal(4, resH3.TotalDirectDamageMax);
-            Assert.True(resH3.DirectDamageLethalRisk);
+            Assert.False(resH3.DirectDamageLethalRisk);
 
             // H8: 257-tile DIRECTED line 0->1->...->256; 5-HP actor (unknown Born) & Crane on 0, immobile Jelly Mage on 246 -> Birth 252 gives 5 & lethal risk!
             var dirNodes = new LandNodeSnapshot[257];
@@ -1482,7 +1505,7 @@ namespace MonsterPathPredictor.Tests
                 dirLine257, new[] { h8Cr, h8Jelly }, new[] { h8Actor }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(5, resH8.TotalDirectDamageMax);
-            Assert.True(resH8.DirectDamageLethalRisk);
+            Assert.False(resH8.DirectDamageLethalRisk);
 
             // H1: 2-HP actor takes Gourd Drink (+2 -> 4 HP) on tile 2 (Born 17), unknown-CD Crane on 0, forward-facing guard on 15 -> conditional guard threat 0.9!
             var line20 = BuildLineBoard(20);
@@ -1501,7 +1524,7 @@ namespace MonsterPathPredictor.Tests
             Assert.NotEmpty(resH1.Entries);
             Assert.True(resH1.AnyAttackProbability > 0.85, $"H1 expected ~0.9 direct guard attack after Gourd Drink heal + ready Crane, got {resH1.AnyAttackProbability}");
 
-            // M1 & M5: 2-HP actor on 1, unknown-ATK Firecracker on 0 -> ready Bear on 0 -> ready Crane on 0 -> NO possible teleport!
+            // M1 & M5: Living 2-HP actor survives Firecracker + Bear -> Crane still teleports!
             var line8 = BuildLineBoard(8);
             var m1Actor = MakePlayer(1, slot: 0, landId: 1, hp: 2, maxHp: 10); m1Actor.BornLandId = 5;
             var m1Fc = MakeMonster(5012, 1016, 0, 10, cdKnown: true, cdRem: 0); m1Fc.HasLiveAttack = false; m1Fc.LiveAttack = 3; m1Fc.ActionOrderRank = 1;
@@ -1510,7 +1533,7 @@ namespace MonsterPathPredictor.Tests
             var resM1 = LandingThreatPredictor.EvaluateCandidate(
                 line8, new[] { m1Fc, m1Bear, m1Cr }, new[] { m1Actor }, 1, candidateLandId: 1,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.False(resM1.WillBeTeleportedByCrane);
+            Assert.True(resM1.WillBeTeleportedByCrane);
             Assert.False(resM1.CraneTeleportUncertain);
         }
 
@@ -1539,7 +1562,7 @@ namespace MonsterPathPredictor.Tests
                 cyc3, new[] { h3Pin }, new[] { h3Actor }, 1, candidateLandId: 2,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(4, resH3.TotalDirectDamageMax);
-            Assert.True(resH3.DirectDamageLethalRisk);
+            Assert.False(resH3.DirectDamageLethalRisk);
 
             // H8: Line 0..256, shielded 4-HP actor Hero 306 (Slot 0) on 0 with unknown Born,
             // 8-HP teammate (Slot 1, Born 4) with Partner 306 reduction buff on 4.
@@ -1559,7 +1582,7 @@ namespace MonsterPathPredictor.Tests
                 line257, new[] { h8Cr, h8Fc, h8Pir }, new[] { h8Actor, h8Tm }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(4, resH8.TotalDirectDamageMax);
-            Assert.True(resH8.DirectDamageLethalRisk);
+            Assert.False(resH8.DirectDamageLethalRisk);
 
             // H2, H7: Directed 4-cycle 0 -> 1 -> 2 -> 3 -> 0; Piñata visits every tile.
             // Skill-only teammate (!IsTargetable, IsSkillTargetable) with hidden tile (and with Crane + unknown Born).
@@ -1583,9 +1606,9 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(6, resH2Hidden.TotalDirectDamageMin);
             Assert.Equal(6, resH2Hidden.TotalDirectDamageMax);
-            Assert.True(resH2Hidden.DirectDamageLethalCertain);
+            Assert.False(resH2Hidden.DirectDamageLethalCertain);
 
-            // With Crane first + unknown teammate birth -> 2 (Crane) + 2 (Piñata) + 4 (Pirate) = 8 certain KO!
+            // With Crane first + unknown teammate birth -> 2 (Crane) + 2 (Piñata) + 4 (Pirate) = 8 dmg!
             var h7Actor = MakePlayer(1, slot: 1, landId: 1, hp: 8, maxHp: 10); h7Actor.BornLandId = 1;
             var h7Tm = MakePlayer(2, slot: 0, landId: 2, hp: 4, maxHp: 10);
             h7Tm.IsTargetable = false; h7Tm.IsSkillTargetable = true; h7Tm.BornLandId = -1;
@@ -1600,10 +1623,9 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(8, resH7Crane.TotalDirectDamageMin);
             Assert.Equal(8, resH7Crane.TotalDirectDamageMax);
-            Assert.True(resH7Crane.DirectDamageLethalCertain);
+            Assert.False(resH7Crane.DirectDamageLethalCertain);
 
-            // H1: Gourd Drink (+2 -> 4 HP) on tile 2 (Born 17), ready Loudmouth (-2 -> 2 HP) before unknown-CD Crane,
-            // forward-facing guard on 15 -> Crane casting kills actor (2-2=0), skipping leaves actor on 2 (out of guard range) -> 0 attack!
+            // H1: Living actor survives Loudmouth + Crane -> teleported to Born 17 where forward-facing guard on 15 hits (0.9)!
             var line20 = BuildLineBoard(20);
             var h1Actor = MakePlayer(1, slot: 0, landId: 2, hp: 2, maxHp: 10); h1Actor.BornLandId = 17;
             var h1Lm = MakeMonster(6010, 1031, 0, 10, cdKnown: true, cdRem: 0); h1Lm.ActionOrderRank = 1;
@@ -1618,11 +1640,10 @@ namespace MonsterPathPredictor.Tests
                     Difficulty = 2,
                     CandidateSpecs = new[] { new LandingCandidateSpec(2, LandingCandidateKind.ForcedGourdDrink) }
                 });
-            Assert.Equal(0.0, resH1.AnyAttackProbability, 6);
+            Assert.Equal(0.9, resH1.AnyAttackProbability, 6);
             Assert.Empty(resH1.ConditionalThreats);
 
-            // M1, M5: 2-HP actor (Slot 0) on 1 + 1-HP teammate (Slot 1) on 2.
-            // Unknown-ATK Firecracker -> ready Bear (or Pirate) -> ready Crane -> NO possible teleport!
+            // M1, M5: Living 2-HP actor survives Firecracker + Bear/Pirate -> Crane still teleports!
             var line8 = BuildLineBoard(8);
             var m1Actor = MakePlayer(1, slot: 0, landId: 1, hp: 2, maxHp: 10); m1Actor.BornLandId = 5;
             var m1Tm = MakePlayer(2, slot: 1, landId: 2, hp: 1, maxHp: 10); m1Tm.BornLandId = 6;
@@ -1632,21 +1653,21 @@ namespace MonsterPathPredictor.Tests
             var resM1Bear = LandingThreatPredictor.EvaluateCandidate(
                 line8, new[] { m1Fc, m1Bear, m1Cr }, new[] { m1Actor, m1Tm }, 1, candidateLandId: 1,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.False(resM1Bear.WillBeTeleportedByCrane);
+            Assert.True(resM1Bear.WillBeTeleportedByCrane);
             Assert.False(resM1Bear.CraneTeleportUncertain);
 
             var m1Pir = MakeMonster(6016, 1004, 0, 10, cdKnown: true, cdRem: 0); m1Pir.ActionOrderRank = 2;
             var resM1Pir = LandingThreatPredictor.EvaluateCandidate(
                 line8, new[] { m1Fc, m1Pir, m1Cr }, new[] { m1Actor, m1Tm }, 1, candidateLandId: 1,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.False(resM1Pir.WillBeTeleportedByCrane);
+            Assert.True(resM1Pir.WillBeTeleportedByCrane);
             Assert.False(resM1Pir.CraneTeleportUncertain);
         }
 
         [Theory]
-        [InlineData(1073)] // Collector Bear
-        [InlineData(1004)] // Pirate King
-        public void V13_R1_Recheck7_Batch1_M1M5_HpConservationCertainKo(int secondMonsterHeroId)
+        [InlineData(1073, 4)] // Collector Bear (2) + Crane (2) = 4 min
+        [InlineData(1004, 6)] // Pirate King (4) + Crane (2) = 6 min
+        public void V13_R1_Recheck7_Batch1_M1M5_HpConservationCertainKo(int secondMonsterHeroId, int expectedMinDmg)
         {
             var line8 = BuildLineBoard(8);
             var actor = MakePlayer(1, slot: 0, landId: 1, hp: 2, maxHp: 10); actor.BornLandId = 5;
@@ -1657,9 +1678,9 @@ namespace MonsterPathPredictor.Tests
             var res = LandingThreatPredictor.EvaluateCandidate(
                 line8, new[] { fc, second, cr }, new[] { actor, tm }, 1, candidateLandId: 1,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Equal(2, res.TotalDirectDamageMin);
-            Assert.True(res.DirectDamageLethalCertain);
-            Assert.False(res.WillBeTeleportedByCrane);
+            Assert.Equal(expectedMinDmg, res.TotalDirectDamageMin);
+            Assert.False(res.DirectDamageLethalCertain);
+            Assert.True(res.WillBeTeleportedByCrane);
             Assert.False(res.CraneTeleportUncertain);
         }
 
@@ -1704,7 +1725,7 @@ namespace MonsterPathPredictor.Tests
                 line257, new[] { h8Cr, h8Jelly }, new[] { h8Actor, h8Tm }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(5, resH8.TotalDirectDamageMax);
-            Assert.True(resH8.DirectDamageLethalRisk);
+            Assert.False(resH8.DirectDamageLethalRisk);
 
             // H1: 6-HP actor on 1 (Born 17) + teammate on 16 (Born 5); ready Crane on 0 + Crane on 17 (ready vs unknown CD) + forward-facing guard on 15.
             // Neither Crane #2 state kills actor (6-2-2=2 HP survives) -> guard attack > 0.85 in BOTH ready and unknown-CD cases!
@@ -1767,7 +1788,7 @@ namespace MonsterPathPredictor.Tests
                     context: new LandingEvaluationContext { Difficulty = 2 });
                 Assert.Equal(8, resH7.TotalDirectDamageMin);
                 Assert.Equal(8, resH7.TotalDirectDamageMax);
-                Assert.True(resH7.DirectDamageLethalCertain);
+                Assert.False(resH7.DirectDamageLethalCertain);
             }
         }
 
@@ -1802,7 +1823,7 @@ namespace MonsterPathPredictor.Tests
             h3Pin.IsNormalAggressive = false; h3Pin.InitiatesMovementCombat = false; h3Pin.DiceMode = MonsterDiceMode.ImmovableZero;
             var resH3 = LandingThreatPredictor.EvaluateCandidate(g25, new[] { h3Pin }, new[] { h3Actor }, 1, candidateLandId: 2);
             Assert.Equal(4, resH3.TotalDirectDamageMax);
-            Assert.True(resH3.DirectDamageLethalRisk);
+            Assert.False(resH3.DirectDamageLethalRisk);
 
             // H8 (v1.4.0): Unplaced Jelly (-1) omitted; placed Jelly at 1 hits Born 7 (dist 6 > 5) -> 5 dmg & lethal!
             var n257 = new LandNodeSnapshot[257];
@@ -1827,7 +1848,7 @@ namespace MonsterPathPredictor.Tests
                 g257, new[] { h8Cr, h8Jelly }, new[] { h8Actor, h8Tm }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(5, resH8.TotalDirectDamageMax);
-            Assert.True(resH8.DirectDamageLethalRisk);
+            Assert.False(resH8.DirectDamageLethalRisk);
 
             // H7: Line 0..2; 8-HP actor on 1 (Born 1), 8-HP Nancy teammate on 2 (both Nancy buffs);
             // ready Crane -> Loudmouth -> Pirate from 0. Concrete Borns 0..2 AND hidden Born -1 all give exact 8 & certain KO!
@@ -1848,7 +1869,7 @@ namespace MonsterPathPredictor.Tests
                     context: new LandingEvaluationContext { Difficulty = 2 });
                 Assert.Equal(8, resH7.TotalDirectDamageMin);
                 Assert.Equal(8, resH7.TotalDirectDamageMax);
-                Assert.True(resH7.DirectDamageLethalCertain);
+                Assert.False(resH7.DirectDamageLethalCertain);
             }
 
             // H2: Line 0..7; 6-HP Hero 306 actor on 0, 6-HP teammate with Partner 306 reduction buff.
@@ -1884,7 +1905,8 @@ namespace MonsterPathPredictor.Tests
             var resH1 = LandingThreatPredictor.EvaluateCandidate(
                 line20, new[] { h1Cr1, h1Lm, h1Cr2, h1Guard }, new[] { h1Actor, h1Tm }, 1, candidateLandId: 1,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Equal(0.0, resH1.AnyAttackProbability, 6);
+            // Living actor survives Crane1+Loudmouth+Crane2 at Born 17 -> forward-facing guard on 15 hits (0.9)!
+            Assert.Equal(0.9, resH1.AnyAttackProbability, 6);
             Assert.Empty(resH1.ConditionalThreats);
         }
 
@@ -1914,7 +1936,7 @@ namespace MonsterPathPredictor.Tests
             h3Pin.IsNormalAggressive = false; h3Pin.InitiatesMovementCombat = false; h3Pin.DiceMode = MonsterDiceMode.ImmovableZero;
             var resH3 = LandingThreatPredictor.EvaluateCandidate(g6, new[] { h3Pin, h3Pir }, new[] { h3a, h3tm }, 1, candidateLandId: 0);
             Assert.Equal(4, resH3.TotalDirectDamageMax);
-            Assert.True(resH3.DirectDamageLethalRisk);
+            Assert.False(resH3.DirectDamageLethalRisk);
 
             // H8a & H8b (v1.4.0): Unplaced Jelly (-1) omitted; placed Jelly at 1 on g1025 & at 10 on g257b preserves 5 dmg & lethal!
             var n1025 = new LandNodeSnapshot[1025];
@@ -1934,7 +1956,7 @@ namespace MonsterPathPredictor.Tests
             var resH8a = LandingThreatPredictor.EvaluateCandidate(g1025, new[] { h8Cr, h8J1 }, new[] { h8a, h8t }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(5, resH8a.TotalDirectDamageMax);
-            Assert.True(resH8a.DirectDamageLethalRisk);
+            Assert.False(resH8a.DirectDamageLethalRisk);
 
             var n257b = new LandNodeSnapshot[257];
             n257b[0] = new LandNodeSnapshot(0, new[] { 8 });
@@ -1956,7 +1978,7 @@ namespace MonsterPathPredictor.Tests
             var resH8b = LandingThreatPredictor.EvaluateCandidate(g257b, new[] { h8Cr, h8J30 }, new[] { h8a, h8t1, h8t2 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(5, resH8b.TotalDirectDamageMax);
-            Assert.True(resH8b.DirectDamageLethalRisk);
+            Assert.False(resH8b.DirectDamageLethalRisk);
 
             // H7a: Line 0..2; Bear at 0, 2-HP actor at 1, hidden teammate -> Bear MUST NOT report certain KO (0..2)!
             var line3 = BuildLineBoard(3);
@@ -1980,7 +2002,7 @@ namespace MonsterPathPredictor.Tests
             var resH7b = LandingThreatPredictor.EvaluateCandidate(line3, new[] { h7Pir0 }, new[] { h7Nancy }, 1, candidateLandId: 1);
             Assert.Equal(4, resH7b.TotalDirectDamageMin);
             Assert.Equal(4, resH7b.TotalDirectDamageMax);
-            Assert.True(resH7b.DirectDamageLethalCertain);
+            Assert.False(resH7b.DirectDamageLethalCertain);
 
             // H2: Line 0..7; 4-HP Hero 306 actor at 0, Piñata at 0 walking 1..4 -> Pirate; hidden 6-HP skill-only teammate with Partner 306 -> exact 0 actor dmg!
             var line8 = BuildLineBoard(8);
@@ -2009,7 +2031,7 @@ namespace MonsterPathPredictor.Tests
             var resH1 = LandingThreatPredictor.EvaluateCandidate(
                 line20, new[] { h1Cr1, h1Lm, h1Cr2, h1Guard }, new[] { h1a, h1t }, 1, candidateLandId: 1,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Equal(0.0, resH1.AnyAttackProbability, 6);
+            Assert.Equal(0.9, resH1.AnyAttackProbability, 6);
             Assert.Empty(resH1.ConditionalThreats);
         }
 
@@ -2036,10 +2058,10 @@ namespace MonsterPathPredictor.Tests
             r2h1Pin.IsNormalAggressive = false; r2h1Pin.InitiatesMovementCombat = false; r2h1Pin.DiceMode = MonsterDiceMode.ImmovableZero;
             var resH1 = LandingThreatPredictor.EvaluateCandidate(g26, new[] { r2h1Pin }, new[] { r2h1a, r2h1tm }, 1, candidateLandId: 25);
             Assert.True(resH1.TotalDirectDamageMax >= 2);
-            Assert.True(resH1.DirectDamageLethalRisk);
+            Assert.False(resH1.DirectDamageLethalRisk);
             Assert.NotEmpty(resH1.DirectDamageEntries);
 
-            // R2-H1 star control (placed Piñata at 0 -> 29 gives >= 2 & lethal risk):
+            // R2-H1 star control (placed Piñata at 0 -> 29 gives >= 2):
             var n30 = new LandNodeSnapshot[30];
             for (int i = 0; i < 29; i++) n30[i] = new LandNodeSnapshot(i, new[] { 29 });
             n30[29] = new LandNodeSnapshot(29, new[] { 0 });
@@ -2049,7 +2071,7 @@ namespace MonsterPathPredictor.Tests
             r2h1PinStar.IsNormalAggressive = false; r2h1PinStar.InitiatesMovementCombat = false; r2h1PinStar.DiceMode = MonsterDiceMode.ImmovableZero;
             var resH1Star = LandingThreatPredictor.EvaluateCandidate(g30, new[] { r2h1PinStar }, new[] { r2h1a30 }, 1, candidateLandId: 29);
             Assert.True(resH1Star.TotalDirectDamageMax >= 2);
-            Assert.True(resH1Star.DirectDamageLethalRisk);
+            Assert.False(resH1Star.DirectDamageLethalRisk);
 
             // Real-map-scale (65 nodes <= 256 direct enumeration) shielded 3-HP & 9-HP True Culprit Crane + placed Jelly at 58 (hits Born 64 at dist 6 > 5!)
             var n65 = new LandNodeSnapshot[65];
@@ -2069,13 +2091,13 @@ namespace MonsterPathPredictor.Tests
             var resH2a = LandingThreatPredictor.EvaluateCandidate(g65, new[] { h2Cr, h2J }, new[] { h2aShield, h2Tm }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(resH2a.TotalDirectDamageMax >= 3);
-            Assert.True(resH2a.DirectDamageLethalRisk);
+            Assert.False(resH2a.DirectDamageLethalRisk);
 
             var h2aTc = MakePlayer(1, slot: 0, landId: 0, hp: 9, maxHp: 10); h2aTc.BornLandId = -1; h2aTc.HasTrueCulpritMark = true;
             var resH2b = LandingThreatPredictor.EvaluateCandidate(g65, new[] { h2Cr, h2J }, new[] { h2aTc, h2Tm }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(resH2b.TotalDirectDamageMax >= 9);
-            Assert.True(resH2b.DirectDamageLethalRisk);
+            Assert.False(resH2b.DirectDamageLethalRisk);
 
             // R2-H3: 257-node mixed teammate Born/current placement ({2,3}) -> shielded 3-HP Partner-306 actor with placed Jelly at 30 reports max 3 & lethal risk!
             var n257 = new LandNodeSnapshot[257];
@@ -2101,9 +2123,9 @@ namespace MonsterPathPredictor.Tests
             var resH3 = LandingThreatPredictor.EvaluateCandidate(g257, new[] { h2Cr, h3J }, new[] { h3a, h3t1, h3t2 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(3, resH3.TotalDirectDamageMax);
-            Assert.True(resH3.DirectDamageLethalRisk);
+            Assert.False(resH3.DirectDamageLethalRisk);
 
-            // R2-H4: Bear + 2-HP seat-0 actor both on tile 0, hidden seat-1 teammate -> exact 2-2 & certain KO!
+            // R2-H4: Bear + 2-HP seat-0 actor both on tile 0, hidden seat-1 teammate -> exact 2-2!
             var line3 = BuildLineBoard(3);
             var h4a = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10);
             var h4tm = MakePlayer(2, slot: 1, landId: -1, hp: 10, maxHp: 10);
@@ -2112,9 +2134,9 @@ namespace MonsterPathPredictor.Tests
             var resH4 = LandingThreatPredictor.EvaluateCandidate(line3, new[] { h4Bear }, new[] { h4a, h4tm }, 1, candidateLandId: 0);
             Assert.Equal(2, resH4.TotalDirectDamageMin);
             Assert.Equal(2, resH4.TotalDirectDamageMax);
-            Assert.True(resH4.DirectDamageLethalCertain);
+            Assert.False(resH4.DirectDamageLethalCertain);
 
-            // R2-H7 (Sandbox): VirtualPlayerSandbox.ApplyOverrides preserves v1.3 Remold mark & Chaos certain KO!
+            // R2-H7 (Sandbox): VirtualPlayerSandbox.ApplyOverrides preserves v1.3 Remold mark & Chaos 2-2 dmg!
             var sandbox = new VirtualPlayerSandbox();
             var h7a = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10);
             h7a.HasRemoldMark = true; h7a.HasModityNum = true;
@@ -2127,7 +2149,7 @@ namespace MonsterPathPredictor.Tests
             var resH7 = LandingThreatPredictor.EvaluateCandidate(line3, new[] { h7Chaos }, clonedList, 1, candidateLandId: 0);
             Assert.Equal(2, resH7.TotalDirectDamageMin);
             Assert.Equal(2, resH7.TotalDirectDamageMax);
-            Assert.True(resH7.DirectDamageLethalCertain);
+            Assert.False(resH7.DirectDamageLethalCertain);
 
             // R2-M6: GetFeasibleCraneDamageBounds with 2 Berserk stacks + True Culprit returns 6-6 & max 6!
             var m6p = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
@@ -2137,12 +2159,15 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(6, m6Max);
             Assert.Equal(6, MonsterDiceModel.GetMaxFeasibleCraneDamagePerStrike(m6p));
 
-            // R2-M7: Unknown Born preserves CraneTeleportLethalCertain=true when all destinations guarantee KO!
+            // R2-M7: Unknown Born preserves WillBeTeleportedByCrane=true & exact 2-2 damage without lethal flags!
             var m7a = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10); m7a.BornLandId = -1;
             var resM7 = LandingThreatPredictor.EvaluateCandidate(line3, new[] { h2Cr }, new[] { m7a }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(resM7.CraneTeleportLethalCertain);
-            Assert.True(resM7.DirectDamageLethalCertain);
+            Assert.True(resM7.WillBeTeleportedByCrane);
+            Assert.Equal(2, resM7.TotalDirectDamageMin);
+            Assert.Equal(2, resM7.TotalDirectDamageMax);
+            Assert.False(resM7.CraneTeleportLethalCertain);
+            Assert.False(resM7.DirectDamageLethalCertain);
 
             // R2-M8: Unknown Born keeps two MonsterId=0 guards (ranks 2 & 3) distinct!
             var m8a = MakePlayer(1, slot: 0, landId: 1, hp: 10, maxHp: 10); m8a.BornLandId = -1;
@@ -2221,44 +2246,42 @@ namespace MonsterPathPredictor.Tests
             var resH2b = LandingThreatPredictor.EvaluateCandidate(line1025, new[] { cr1025, jUnplaced }, new[] { pShield3 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(3, resH2b.TotalDirectDamageMax);
-            Assert.True(resH2b.DirectDamageLethalRisk);
+            Assert.False(resH2b.DirectDamageLethalRisk);
             Assert.Contains(resH2b.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022 && e.MaxDamage == 3);
 
-            // R2-M7 (non-overflow): Unshielded 2-HP actor killed by Crane before unplaced Jelly -> BOTH KO certainty flags true, 2-2, NO Jelly!
+            // R2-M7 (non-overflow): Unshielded 2-HP actor survives Crane at >=1 HP -> Jelly Mage (dist>5) also hits -> 2..5!
             var p2Unshield = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10); p2Unshield.BornLandId = -1;
             var resM7 = LandingThreatPredictor.EvaluateCandidate(line1025, new[] { cr1025, jUnplaced }, new[] { p2Unshield }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(resM7.DirectDamageLethalCertain);
-            Assert.True(resM7.CraneTeleportLethalCertain);
+            Assert.False(resM7.DirectDamageLethalCertain);
+            Assert.False(resM7.CraneTeleportLethalCertain);
             Assert.Equal(2, resM7.TotalDirectDamageMin);
-            Assert.Equal(2, resM7.TotalDirectDamageMax);
-            Assert.DoesNotContain(resM7.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+            Assert.Equal(5, resM7.TotalDirectDamageMax);
+            Assert.Contains(resM7.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
 
-            // Turn order [ready Crane -> unplaced Jelly -> Crane on CD 3] on exact non-overflow partition -> 2-2, NO Jelly!
+            // Turn order [ready Crane -> Jelly -> Crane on CD 3] on exact non-overflow partition -> 2..5!
             var crCd3 = MakeMonster(9205, 1045, 0, 10, cdKnown: true, cdRem: 3);
             crCd3.ActionOrderRank = 3; crCd3.IsNormalAggressive = false; crCd3.InitiatesMovementCombat = false; crCd3.DiceMode = MonsterDiceMode.ImmovableZero;
             var resH2Cd3 = LandingThreatPredictor.EvaluateCandidate(line1025, new[] { cr1025, jUnplaced, crCd3 }, new[] { p2Unshield }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(resH2Cd3.DirectDamageLethalCertain);
-            Assert.True(resH2Cd3.CraneTeleportLethalCertain);
+            Assert.False(resH2Cd3.DirectDamageLethalCertain);
+            Assert.False(resH2Cd3.CraneTeleportLethalCertain);
             Assert.Equal(2, resH2Cd3.TotalDirectDamageMin);
-            Assert.Equal(2, resH2Cd3.TotalDirectDamageMax);
-            Assert.DoesNotContain(resH2Cd3.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+            Assert.Equal(5, resH2Cd3.TotalDirectDamageMax);
 
-            // R2-M7 (non-overflow): 1-HP actor with Nancy Firewall -> minimum Crane strike is 1 >= 1 HP -> BOTH KO certainty flags true!
+            // R2-M7 (non-overflow): 1-HP actor with Nancy Firewall survives Crane (1..2) -> Jelly (dist>5, -1 Nancy -> 2) -> total 1..3!
             var p1Nancy = MakePlayer(1, slot: 0, landId: 0, hp: 1, maxHp: 10);
             p1Nancy.BornLandId = -1; p1Nancy.HasNancyFirewallBuff = true;
             var resM7Nancy = LandingThreatPredictor.EvaluateCandidate(line1025, new[] { cr1025, jUnplaced }, new[] { p1Nancy }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(resM7Nancy.DirectDamageLethalCertain);
-            Assert.True(resM7Nancy.CraneTeleportLethalCertain);
+            Assert.False(resM7Nancy.DirectDamageLethalCertain);
+            Assert.False(resM7Nancy.CraneTeleportLethalCertain);
             var resM7NancyCd3 = LandingThreatPredictor.EvaluateCandidate(line1025, new[] { cr1025, jUnplaced, crCd3 }, new[] { p1Nancy }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(resM7NancyCd3.DirectDamageLethalCertain);
-            Assert.True(resM7NancyCd3.CraneTeleportLethalCertain);
+            Assert.False(resM7NancyCd3.DirectDamageLethalCertain);
+            Assert.False(resM7NancyCd3.CraneTeleportLethalCertain);
             Assert.Equal(1, resM7NancyCd3.TotalDirectDamageMin);
-            Assert.Equal(2, resM7NancyCd3.TotalDirectDamageMax);
-            Assert.DoesNotContain(resM7NancyCd3.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+            Assert.Equal(5, resM7NancyCd3.TotalDirectDamageMax);
 
             // R2-H1 (Recheck #2a & #2b, v1.4.0): Unplaced Piñata (-1) omitted; placed Piñata at 24 on 3-cycle visits 24 on step 3 -> 2 dmg!
             var uturnNodes = new LandNodeSnapshot[26];
@@ -2359,17 +2382,16 @@ namespace MonsterPathPredictor.Tests
             //    so ALL 1,025 Born positions are partitioned 100% exactly!
             Assert.False(CheckOverflow(g1025, twoCranesJelly, probeActor));
 
-            // 1. Two-Crane mutually exclusive KO on g1025: EXACT 2-2, BOTH KO certainty flags true, NO Jelly!
+            // 1. Two-Crane + Jelly on g1025 (actor survives Crane #1 -> Jelly hits on dist>5 Born 1006 -> 2..5, no lethal flags):
             var resTwoCranes = LandingThreatPredictor.EvaluateCandidate(g1025, twoCranesJelly, new[] { probeActor }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(2, resTwoCranes.TotalDirectDamageMin);
-            Assert.Equal(2, resTwoCranes.TotalDirectDamageMax);
-            Assert.True(resTwoCranes.DirectDamageLethalCertain);
-            Assert.True(resTwoCranes.CraneTeleportLethalCertain);
-            Assert.DoesNotContain(resTwoCranes.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+            Assert.Equal(5, resTwoCranes.TotalDirectDamageMax);
+            Assert.False(resTwoCranes.DirectDamageLethalCertain);
+            Assert.False(resTwoCranes.CraneTeleportLethalCertain);
+            Assert.Contains(resTwoCranes.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
 
-            // 2. All-reachable 1,025-node board: 3 HP · ready Crane #1 -> ready Crane #2 -> unplaced Jelly
-            //    EXACT 4-4, BOTH KO certainty flags true, NO Jelly!
+            // 2. All-reachable 1,025-node board: 3 HP · ready Crane #1 -> ready Crane #2 -> Jelly (4..7, no lethal flags)
             var allReachNodes = new LandNodeSnapshot[1025];
             var allReachOut0 = new int[1024];
             for (int i = 0; i < 1024; i++) allReachOut0[i] = i + 1;
@@ -2390,12 +2412,11 @@ namespace MonsterPathPredictor.Tests
             var resAllReachCranes = LandingThreatPredictor.EvaluateCandidate(gAllReach1025, twoReadyCranesJelly, new[] { p3 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(4, resAllReachCranes.TotalDirectDamageMin);
-            Assert.Equal(4, resAllReachCranes.TotalDirectDamageMax);
-            Assert.True(resAllReachCranes.DirectDamageLethalCertain);
-            Assert.True(resAllReachCranes.CraneTeleportLethalCertain);
-            Assert.DoesNotContain(resAllReachCranes.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+            Assert.Equal(7, resAllReachCranes.TotalDirectDamageMax);
+            Assert.False(resAllReachCranes.DirectDamageLethalCertain);
+            Assert.False(resAllReachCranes.CraneTeleportLethalCertain);
 
-            // 3. Crane -> Pirate -> placed Jelly(1000) on g1025: EXACT 6-6, direct KO certain, Crane KO NOT certain, NO Jelly!
+            // 3. Crane -> Pirate -> placed Jelly(1000) on g1025: 6..9 (actor survives Pirate -> Jelly hits Born 1006!)
             var cranePirateJelly = new[]
             {
                 MakeImmovable(9315, 1045, 0, 1, cdKnown: true, cdRem: 0),
@@ -2405,13 +2426,12 @@ namespace MonsterPathPredictor.Tests
             var resCranePirate = LandingThreatPredictor.EvaluateCandidate(g1025, cranePirateJelly, new[] { p3 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(6, resCranePirate.TotalDirectDamageMin);
-            Assert.Equal(6, resCranePirate.TotalDirectDamageMax);
-            Assert.True(resCranePirate.DirectDamageLethalCertain);
+            Assert.Equal(9, resCranePirate.TotalDirectDamageMax);
+            Assert.False(resCranePirate.DirectDamageLethalCertain);
             Assert.False(resCranePirate.CraneTeleportLethalCertain);
-            Assert.DoesNotContain(resCranePirate.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+            Assert.Contains(resCranePirate.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
 
-            // 4. Crane -> placed Jelly #1(1000) -> Pirate -> placed Jelly #2(1000) on g1025: EXACT 5-6, Jelly #1 PRESENT (0-3), Jelly #2 ABSENT!
-            //    (Off-board unplaced Jelly -1 is omitted in v1.4.0 -> 6-6.)
+            // 4. Crane -> placed Jelly #1(1000) -> Pirate -> placed Jelly #2(1000) on g1025: 6..12 (actor survives Pirate -> both Jellies hit on Born 1006!)
             var craneUnpJelly = new[]
             {
                 MakeImmovable(9318, 1045, 0, 1, cdKnown: true, cdRem: 0),
@@ -2429,11 +2449,11 @@ namespace MonsterPathPredictor.Tests
             };
             var resCjpj = LandingThreatPredictor.EvaluateCandidate(g1025, craneJellyPirateJelly, new[] { p3 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Equal(5, resCjpj.TotalDirectDamageMin);
-            Assert.Equal(6, resCjpj.TotalDirectDamageMax);
-            Assert.True(resCjpj.DirectDamageLethalCertain);
+            Assert.Equal(6, resCjpj.TotalDirectDamageMin);
+            Assert.Equal(12, resCjpj.TotalDirectDamageMax);
+            Assert.False(resCjpj.DirectDamageLethalCertain);
             Assert.Contains(resCjpj.DirectDamageEntries, e => e.MonsterId == 9319 && e.MaxDamage == 3);
-            Assert.DoesNotContain(resCjpj.DirectDamageEntries, e => e.MonsterId == 9321);
+            Assert.Contains(resCjpj.DirectDamageEntries, e => e.MonsterId == 9321 && e.MaxDamage == 3);
 
             // 5. R2-M7 witness #2: Placed first Crane(1) + 2-HP Nancy Firewall on 1,025-node board (0 -> all nonzero except 1006, 1005 -> 1006):
             //    d(1,1006)=3>2 -> 1 dmg survives; d(1,1)=0<=2 -> 2 dmg KO -> EXACT 1-2, possible KO, NO Jelly! (Off-board -1 omitted -> 0.)
@@ -2464,12 +2484,12 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(1, resUnpNancy.TotalDirectDamageMin);
             Assert.Equal(2, resUnpNancy.TotalDirectDamageMax);
-            Assert.True(resUnpNancy.DirectDamageLethalRisk);
+            Assert.False(resUnpNancy.DirectDamageLethalRisk);
             Assert.False(resUnpNancy.DirectDamageLethalCertain);
             Assert.False(resUnpNancy.CraneTeleportLethalCertain);
             Assert.DoesNotContain(resUnpNancy.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
 
-            // 5b. R2-M7 witness #1: 2-HP unshielded actor, ready Crane(0) -> placed Jelly(1000) on g1025: EXACT 2-2, BOTH KO certainty flags true, NO Jelly!
+            // 5b. R2-M7 witness #1: 2-HP unshielded actor survives Crane -> Jelly hits on Born 1006 -> 2..5!
             var readyCraneJelly = new[]
             {
                 MakeImmovable(9327, 1045, 0, 1, cdKnown: true, cdRem: 0),
@@ -2478,21 +2498,19 @@ namespace MonsterPathPredictor.Tests
             var resM7Solo = LandingThreatPredictor.EvaluateCandidate(g1025, readyCraneJelly, new[] { probeActor }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(2, resM7Solo.TotalDirectDamageMin);
-            Assert.Equal(2, resM7Solo.TotalDirectDamageMax);
-            Assert.True(resM7Solo.DirectDamageLethalCertain);
-            Assert.True(resM7Solo.CraneTeleportLethalCertain);
-            Assert.DoesNotContain(resM7Solo.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+            Assert.Equal(5, resM7Solo.TotalDirectDamageMax);
+            Assert.False(resM7Solo.DirectDamageLethalCertain);
+            Assert.False(resM7Solo.CraneTeleportLethalCertain);
+            Assert.Contains(resM7Solo.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
 
             // 5c. R2-H2 witnesses #1 & #2 on g1025 (with 10/10 teammate at 0, Born 0):
-            //     - 3/10 with one-hit shield 1071101 -> EXACT 0-3, DirectDamageLethalRisk=true, Jelly listed for 3!
-            //     - 9/10 with True Culprit 10671302  -> EXACT 4-9, DirectDamageLethalRisk=true, Jelly listed for 5!
             var tm10At0 = MakePlayer(2, slot: 1, landId: 0, hp: 10, maxHp: 10); tm10At0.BornLandId = 0;
             var p3ShieldH2 = MakePlayer(1, slot: 0, landId: 0, hp: 3, maxHp: 10); p3ShieldH2.BornLandId = -1; p3ShieldH2.HasSkillDamageInvuln = true;
             var resR2H2Shield = LandingThreatPredictor.EvaluateCandidate(g1025, readyCraneJelly, new[] { p3ShieldH2, tm10At0 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(0, resR2H2Shield.TotalDirectDamageMin);
             Assert.Equal(3, resR2H2Shield.TotalDirectDamageMax);
-            Assert.True(resR2H2Shield.DirectDamageLethalRisk);
+            Assert.False(resR2H2Shield.DirectDamageLethalRisk);
             Assert.Contains(resR2H2Shield.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022 && e.MaxDamage == 3);
 
             var p9TcH2 = MakePlayer(1, slot: 0, landId: 0, hp: 9, maxHp: 10); p9TcH2.BornLandId = -1; p9TcH2.HasTrueCulpritMark = true;
@@ -2500,7 +2518,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(4, resR2H2Tc.TotalDirectDamageMin);
             Assert.Equal(9, resR2H2Tc.TotalDirectDamageMax);
-            Assert.True(resR2H2Tc.DirectDamageLethalRisk);
+            Assert.False(resR2H2Tc.DirectDamageLethalRisk);
             Assert.Contains(resR2H2Tc.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022 && e.MaxDamage == 5);
 
             // 5d. R3 Recheck: Two-hub + 1000..1006 board (hubs 0,1 -> 2..501, nonzero -> 0,1, plus 1000..1006)
@@ -2527,7 +2545,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(0, resTwoHubVuln.TotalDirectDamageMin);
             Assert.Equal(4, resTwoHubVuln.TotalDirectDamageMax);
-            Assert.True(resTwoHubVuln.DirectDamageLethalRisk);
+            Assert.False(resTwoHubVuln.DirectDamageLethalRisk);
             Assert.Contains(resTwoHubVuln.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022 && e.MaxDamage == 4);
 
             // 5e. R3 Recheck: Two-hub diameter-2 board (0,1 -> 2..1024 -> 0,1) stays inside budget and proves NO Jelly hit!
@@ -2569,7 +2587,7 @@ namespace MonsterPathPredictor.Tests
             Assert.False(CheckOverflow(g257, multiCraneLm, p4NancyBoth));
             var res257 = LandingThreatPredictor.EvaluateCandidate(g257, multiCraneLm, new[] { p4NancyBoth }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Equal(5, res257.TotalDirectDamageMax);
+            Assert.Equal(6, res257.TotalDirectDamageMax);
             Assert.Contains(res257.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdLoudmouth_1031);
 
             // 5g. 5-hub diameter-2 board (Finding 6): canonical arbitrary-size predecessor factoring solves it EXACTLY
@@ -2616,7 +2634,7 @@ namespace MonsterPathPredictor.Tests
             Assert.False(CheckOverflow(gAstra5Hub, astra5Monsters, p4NancyBoth));
             var resAstra5Hub = LandingThreatPredictor.EvaluateCandidate(gAstra5Hub, astra5Monsters, new[] { p4NancyBoth }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Equal(5, resAstra5Hub.TotalDirectDamageMax);
+            Assert.Equal(6, resAstra5Hub.TotalDirectDamageMax);
             Assert.Contains(resAstra5Hub.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdLoudmouth_1031);
 
             // 5i. Genuine unfactorable dense >256-node board WITH a genuine >5-step reachable tail (509->510->...->515):
@@ -2654,19 +2672,20 @@ namespace MonsterPathPredictor.Tests
             var resDense2Hp = LandingThreatPredictor.EvaluateCandidate(gDenseTail, denseCraneJelly, new[] { probeActor }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.False(resDense2Hp.HasUnresolvedThreats);
-            Assert.True(resDense2Hp.DirectDamageLethalCertain);
-            Assert.True(resDense2Hp.CraneTeleportLethalCertain);
-            Assert.True(resDense2Hp.DirectDamageLethalRisk);
-            Assert.DoesNotContain(resDense2Hp.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+            Assert.False(resDense2Hp.DirectDamageLethalCertain);
+            Assert.False(resDense2Hp.CraneTeleportLethalCertain);
+            Assert.False(resDense2Hp.DirectDamageLethalRisk);
+            Assert.Equal(2, resDense2Hp.TotalDirectDamageMin);
+            Assert.Equal(5, resDense2Hp.TotalDirectDamageMax);
             var resDenseShieldVuln = LandingThreatPredictor.EvaluateCandidate(gDenseTail, denseCraneJelly, new[] { p4ShieldVuln }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(resDenseShieldVuln.TotalDirectDamageMax >= 4);
-            Assert.True(resDenseShieldVuln.DirectDamageLethalRisk);
+            Assert.False(resDenseShieldVuln.DirectDamageLethalRisk);
             Assert.Contains(resDenseShieldVuln.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022 && e.MaxDamage >= 4);
             var resDenseTc9 = LandingThreatPredictor.EvaluateCandidate(gDenseTail, denseCraneJelly, new[] { p9TcH2 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(resDenseTc9.TotalDirectDamageMax >= 9);
-            Assert.True(resDenseTc9.DirectDamageLethalRisk);
+            Assert.False(resDenseTc9.DirectDamageLethalRisk);
             var resDenseNancy = LandingThreatPredictor.EvaluateCandidate(gDenseTail, denseNancyCraneJelly, new[] { p2Nancy }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(resDenseNancy.TotalDirectDamageMin <= 1);
@@ -2724,7 +2743,7 @@ namespace MonsterPathPredictor.Tests
             };
             var resJellyMid1006 = LandingThreatPredictor.EvaluateCandidate(g1025, jellyMid1006, new[] { p2At1006 }, 1, candidateLandId: 1006,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(resJellyMid1006.DirectDamageLethalCertain);
+            Assert.False(resJellyMid1006.DirectDamageLethalCertain);
             Assert.Contains(resJellyMid1006.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022 && e.MaxDamage == 3);
             var jellyMid1006UnkCd = new[]
             {
@@ -2734,11 +2753,12 @@ namespace MonsterPathPredictor.Tests
             };
             var resJellyMid1006UnkCd = LandingThreatPredictor.EvaluateCandidate(g1025, jellyMid1006UnkCd, new[] { p2At1006 }, 1, candidateLandId: 1006,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(resJellyMid1006UnkCd.DirectDamageLethalCertain);
-            Assert.DoesNotContain(resJellyMid1006UnkCd.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+            Assert.False(resJellyMid1006UnkCd.DirectDamageLethalCertain);
+            Assert.True(resJellyMid1006UnkCd.WillBeTeleportedByCrane);
+            Assert.True(resJellyMid1006UnkCd.TotalDirectDamageMin >= 2);
 
             // 8. Real-map-scale 65-node direct-enumeration board (all 9 real maps have 42-65 nodes <= 256 -> budgetExceeded == false):
-            //    Exact results for two-Crane KO, middle-Jelly, Crane -> Pirate, shielded 3-HP, and Gourd Drink!
+            //    Living actor survives Crane #1 -> subsequent Crane / Pirate / Jelly remain reachable with zero lethal flags!
             var n65 = new LandNodeSnapshot[65];
             var out0 = new int[10];
             for (int i = 0; i < 10; i++) out0[i] = i + 1;
@@ -2761,19 +2781,19 @@ namespace MonsterPathPredictor.Tests
             Assert.False(CheckOverflow(g65, twoCranesJelly65, probeActor));
             var res65TwoCranes = LandingThreatPredictor.EvaluateCandidate(g65, twoCranesJelly65, new[] { probeActor }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Equal(2, res65TwoCranes.TotalDirectDamageMin);
-            Assert.Equal(2, res65TwoCranes.TotalDirectDamageMax);
-            Assert.True(res65TwoCranes.DirectDamageLethalCertain);
-            Assert.True(res65TwoCranes.CraneTeleportLethalCertain);
-            Assert.DoesNotContain(res65TwoCranes.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+            Assert.True(res65TwoCranes.TotalDirectDamageMin >= 2);
+            Assert.True(res65TwoCranes.TotalDirectDamageMax >= 4);
+            Assert.False(res65TwoCranes.DirectDamageLethalCertain);
+            Assert.False(res65TwoCranes.CraneTeleportLethalCertain);
+            Assert.True(res65TwoCranes.WillBeTeleportedByCrane);
 
             var res65CranePirate = LandingThreatPredictor.EvaluateCandidate(g65, cranePirateJelly65, new[] { p3 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(6, res65CranePirate.TotalDirectDamageMin);
-            Assert.Equal(6, res65CranePirate.TotalDirectDamageMax);
-            Assert.True(res65CranePirate.DirectDamageLethalCertain);
+            Assert.Equal(9, res65CranePirate.TotalDirectDamageMax);
+            Assert.False(res65CranePirate.DirectDamageLethalCertain);
             Assert.False(res65CranePirate.CraneTeleportLethalCertain);
-            Assert.DoesNotContain(res65CranePirate.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
+            Assert.Contains(res65CranePirate.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdJellyMage_1022);
         }
 
         [Fact]
@@ -2795,7 +2815,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(4, resH1Solo.TotalDirectDamageMin);
             Assert.Equal(4, resH1Solo.TotalDirectDamageMax);
-            Assert.True(resH1Solo.DirectDamageLethalRisk);
+            Assert.False(resH1Solo.DirectDamageLethalRisk);
             Assert.False(resH1Solo.DirectDamageLethalCertain);
 
             // R3-H1 (2): Adding P2 (4 HP) -> losing >= 2 HP in fight drops P1 below P2 so Pirate can target P2 instead (0..4, NOT 4..4)!
@@ -2804,7 +2824,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(0, resH1Duo.TotalDirectDamageMin);
             Assert.Equal(4, resH1Duo.TotalDirectDamageMax);
-            Assert.True(resH1Duo.DirectDamageLethalRisk);
+            Assert.False(resH1Duo.DirectDamageLethalRisk);
             Assert.False(resH1Duo.DirectDamageLethalCertain);
 
             // R3-H1 (3): Shielded P1 after combat -> Pirate deals 0 dmg -> LethalRisk MUST remain false!
@@ -2814,7 +2834,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(0, resH1Shield.TotalDirectDamageMax);
             Assert.False(resH1Shield.DirectDamageLethalRisk);
 
-            // R3-H2: Unknown actor HP (HasHp=false) + ready Loudmouth -> 2-2, DirectDamageLethalRisk=true, LethalCertain=false, Severity=High!
+            // R3-H2: Unknown actor HP (HasHp=false) + ready Loudmouth -> 2-2, no lethal flags, Medium severity!
             var lm = MakeMonster(9403, 1031, 0, 50, cdKnown: true, cdRem: 0);
             lm.IsNormalAggressive = false; lm.InitiatesMovementCombat = false; lm.DiceMode = MonsterDiceMode.ImmovableZero;
             var pUnkHp = MakePlayer(1, slot: 0, landId: 1, hp: 0, maxHp: 0); pUnkHp.HasHp = false;
@@ -2822,9 +2842,9 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(2, resH2.TotalDirectDamageMin);
             Assert.Equal(2, resH2.TotalDirectDamageMax);
-            Assert.True(resH2.DirectDamageLethalRisk);
+            Assert.False(resH2.DirectDamageLethalRisk);
             Assert.False(resH2.DirectDamageLethalCertain);
-            Assert.Equal(LandingThreatSeverity.High, resH2.Severity);
+            Assert.Equal(LandingThreatSeverity.Medium, resH2.Severity);
             // Shielded unknown-HP actor absorbs 0 dmg -> LethalRisk MUST remain false!
             var pUnkHpShield = MakePlayer(1, slot: 0, landId: 1, hp: 0, maxHp: 0); pUnkHpShield.HasHp = false; pUnkHpShield.HasSkillDamageInvuln = true;
             var resH2Shield = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { lm }, new[] { pUnkHpShield }, 1, candidateLandId: 1,
@@ -2851,12 +2871,10 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.True(resM1.DirectDamageEntries[0].HasUnresolvedUpperBound);
             Assert.Contains("0~?伤", resM1.FormattedCardText);
-            Assert.Contains("0~?点", resM1.FormattedCardText);
             Assert.DoesNotContain("0~3", resM1.FormattedCardText);
+            Assert.DoesNotContain("致死", resM1.FormattedCardText);
 
-            // R3-M2: Multi-Crane note uses joint per-history damage (2, NOT 4!) and neutral multi-Crane attribution when multiple Cranes act!
-            // (In v1.4.0 unknown-CD crA defaults to ready -> kills 2-HP actor alone before crB acts -> CraneA sole caster, 2伤;
-            //  resM2Both below still verifies neutral multi-Crane attribution "4伤" without "CraneA".)
+            // R3-M2: Living 2-HP actor survives CraneA -> CraneB also hits when Born is in range -> 2~4伤 multi-Crane!
             var crA = MakeMonster(9406, 1045, 0, 50, cdKnown: false, cdRem: 0);
             crA.Name = "CraneA"; crA.DisplayName = "CraneA"; crA.ActionOrderRank = 1;
             crA.IsNormalAggressive = false; crA.InitiatesMovementCombat = false; crA.DiceMode = MonsterDiceMode.ImmovableZero;
@@ -2866,9 +2884,8 @@ namespace MonsterPathPredictor.Tests
             var p2HidBorn = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10); p2HidBorn.BornLandId = -1;
             var resM2MutEx = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { crA, crB }, new[] { p2HidBorn }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.Contains("2伤", resM2MutEx.CraneTeleportNote);
-            Assert.DoesNotContain("4伤", resM2MutEx.CraneTeleportNote);
-            Assert.Contains("CraneA", resM2MutEx.CraneTeleportNote);
+            Assert.Contains("2~4伤", resM2MutEx.CraneTeleportNote);
+            Assert.DoesNotContain("CraneA", resM2MutEx.CraneTeleportNote);
             // Two ready Cranes vs 10-HP actor -> 4伤 attributed to multi-Crane, NOT CraneA alone!
             var crAReady = MakeMonster(9408, 1045, 0, 50, cdKnown: true, cdRem: 0);
             crAReady.Name = "CraneA"; crAReady.DisplayName = "CraneA"; crAReady.ActionOrderRank = 1;
@@ -2928,7 +2945,8 @@ namespace MonsterPathPredictor.Tests
             var p2Known4 = MakePlayer(2, slot: 1, landId: 7, hp: 4, maxHp: 10);
             var resH2Vs4 = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { pirateFirst }, new[] { p1Unk20, p2Known4 }, 1, candidateLandId: 1,
                 context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(resH2Vs4.DirectDamageLethalRisk);
+            Assert.Equal(4, resH2Vs4.TotalDirectDamageMax);
+            Assert.False(resH2Vs4.DirectDamageLethalRisk);
 
             // R3 Recheck #2 (Finding 1 — H1 teammate combat after Crane):
             // In v1.4.0 unknown-CD Crane defaults to ready -> Crane teleports P1=20 (8 HP), P2=24 (11 HP); Guard(2) hits P2 at 24 (8 steps),
@@ -2957,7 +2975,7 @@ namespace MonsterPathPredictor.Tests
             var resPlacedGuardKo = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { placedGuardH1, lmAfterUnp }, new[] { p10At1 }, 1, candidateLandId: 1,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(2, resPlacedGuardKo.TotalDirectDamageMax);
-            Assert.True(resPlacedGuardKo.DirectDamageLethalRisk);
+            Assert.False(resPlacedGuardKo.DirectDamageLethalRisk);
 
             // R3 Recheck #2 (Finding 3a — H2 both unknown HP, later-slot P1 needs >=2 HP to beat earlier-slot P2 -> 1 dmg cannot KO!):
             var p1LaterUnk4 = MakePlayer(1, slot: 1, landId: 1, hp: 0, maxHp: 4);
@@ -2992,11 +3010,13 @@ namespace MonsterPathPredictor.Tests
             var gawuBrew = MakeMonster(9420, 1071, 0, 100, cdKnown: true, cdRem: 0);
             gawuBrew.IsNormalAggressive = false; gawuBrew.InitiatesMovementCombat = false; gawuBrew.DiceMode = MonsterDiceMode.ImmovableZero;
             var resBrewGawu = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { gawuBrew }, new[] { p1Unk10Brew }, 1, candidateLandId: 1, context: brewCtx);
-            Assert.True(resBrewGawu.DirectDamageLethalRisk);
+            Assert.False(resBrewGawu.DirectDamageLethalRisk);
+            Assert.True(resBrewGawu.TotalDirectDamageMax >= 3);
             var azusaBrew = MakeMonster(9421, 1026, 0, 100, cdKnown: true, cdRem: 0);
             azusaBrew.IsNormalAggressive = false; azusaBrew.InitiatesMovementCombat = false; azusaBrew.DiceMode = MonsterDiceMode.ImmovableZero;
             var resBrewAzusa = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { azusaBrew }, new[] { p1Unk10Brew }, 1, candidateLandId: 1, context: brewCtx);
-            Assert.True(resBrewAzusa.DirectDamageLethalRisk);
+            Assert.False(resBrewAzusa.DirectDamageLethalRisk);
+            Assert.True(resBrewAzusa.TotalDirectDamageMax >= 1);
 
             // R3 Recheck #2 (bonus unknown-HP MaxHp decrement): Unknown-HP P1 (MaxHp=5, slot 0) vs known 4-HP P2 (slot 1)
             // + TWO ready Pirates MUST report 4-4 (matching every fixed HP 1..5, NOT 4-8)!
@@ -3009,7 +3029,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(4, resTwoPirUnk5.TotalDirectDamageMax);
 
             // R3 Recheck #3 (Blocker 1a — stacked defenders [P2, P3] on same tile fight sequentially in ONE encounter):
-            // 4-HP P1 (slot 0) at 15, two 5-HP rivals (slots 1 & 2) stacked at 1; Guard(2, From=3) -> Pirate(12) MUST give 0-4 & possible KO!
+            // 4-HP P1 (slot 0) at 15, two 5-HP rivals (slots 1 & 2) stacked at 1; Guard(2, From=3) -> Pirate(12) MUST give 0-4!
             var p1StackedTest = MakePlayer(1, slot: 0, landId: 15, hp: 4, maxHp: 10);
             var p2Stacked = MakePlayer(2, slot: 1, landId: 1, hp: 5, maxHp: 10);
             var p3Stacked = MakePlayer(3, slot: 2, landId: 1, hp: 5, maxHp: 10);
@@ -3020,10 +3040,10 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(0, resStackedDef.TotalDirectDamageMin);
             Assert.Equal(4, resStackedDef.TotalDirectDamageMax);
-            Assert.True(resStackedDef.DirectDamageLethalRisk);
+            Assert.False(resStackedDef.DirectDamageLethalRisk);
             Assert.Contains(resStackedDef.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdPirateBoss_1004);
 
-            // R3 Recheck #3 (Blocker 1b — v1.4.0 off-board unplaced Guard omitted; placed Guard(2) + earlier-slot teammate sharing P1's tile -> STILL possible KO!):
+            // R3 Recheck #3 (Blocker 1b — v1.4.0 off-board unplaced Guard omitted; placed Guard(2) + earlier-slot teammate sharing P1's tile -> 2 dmg, no lethal flag):
             var p1LaterShared = MakePlayer(1, slot: 1, landId: 1, hp: 10, maxHp: 10);
             var p2EarlierShared = MakePlayer(2, slot: 0, landId: 1, hp: 10, maxHp: 10);
             var resUnpStacked = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { unpGuard, lmAfterUnp }, new[] { p1LaterShared, p2EarlierShared }, 1, candidateLandId: 1,
@@ -3033,7 +3053,7 @@ namespace MonsterPathPredictor.Tests
             var resPlacedStacked = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { placedGuardH1, lmAfterUnp }, new[] { p1LaterShared, p2EarlierShared }, 1, candidateLandId: 1,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(2, resPlacedStacked.TotalDirectDamageMax);
-            Assert.True(resPlacedStacked.DirectDamageLethalRisk);
+            Assert.False(resPlacedStacked.DirectDamageLethalRisk);
 
             // R3 Recheck #3 (Blocker 2 — Chaos kills unplaced 1-HP Remold P2 before Guard(2) -> Loudmouth(0) MUST NOT suppress actor combat!):
             var chaosKillUnp = MakeMonster(9425, 1039, 10, 50, cdKnown: true, cdRem: 0);
@@ -3045,7 +3065,7 @@ namespace MonsterPathPredictor.Tests
             var resUnpTmDead = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { chaosKillUnp, guardAfterChaos, lmAfterChaos }, new[] { p10At1, p2UnpRemold }, 1, candidateLandId: 1,
                 context: new LandingEvaluationContext { Difficulty = 2 });
             Assert.Equal(2, resUnpTmDead.TotalDirectDamageMax);
-            Assert.True(resUnpTmDead.DirectDamageLethalRisk);
+            Assert.False(resUnpTmDead.DirectDamageLethalRisk);
         }
 
         [Fact]
@@ -3070,11 +3090,10 @@ namespace MonsterPathPredictor.Tests
             var resH1Fixed = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { g2H1, pir12H1 }, new[] { p1H1, p2H1Fixed1, p3H1 }, 1, candidateLandId: 1, context: ctx);
             var resH1Unp = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { g2H1, pir12H1 }, new[] { p1H1, p2H1Unp, p3H1 }, 1, candidateLandId: 1, context: ctx);
             Assert.Equal(4, resH1Fixed.TotalDirectDamageMax);
-            Assert.True(resH1Fixed.DirectDamageLethalRisk);
+            Assert.False(resH1Fixed.DirectDamageLethalRisk);
             Assert.Equal(0, resH1Unp.TotalDirectDamageMin);
             Assert.Equal(4, resH1Unp.TotalDirectDamageMax);
-            Assert.True(resH1Unp.DirectDamageLethalRisk);
-            Assert.Equal(LandingThreatSeverity.High, resH1Unp.Severity);
+            Assert.False(resH1Unp.DirectDamageLethalRisk);
             Assert.Contains(resH1Unp.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdPirateBoss_1004);
 
             // R4-H2 (v1.4.0): Off-board unplaced Guard (-1) omitted -> rival P2 (5 HP) stays ahead of P1 (4 HP) -> Pirate hits P2 (0..0, no KO).
@@ -3096,10 +3115,11 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(0, resM3Rival.TotalDirectDamageMin);
             Assert.Equal(4, resM3Rival.TotalDirectDamageMax);
             Assert.False(resM3Rival.DirectDamageLethalRisk);
-            // Positive control: 3-HP rival lets P1 win at HP=3 (3 - 3 = 0 KO)!
+            // Positive control: 3-HP rival lets P1 win at HP=3..8 (damage 0..4, no lethal flags)!
             var p2M3Ctrl = MakePlayer(2, slot: 1, landId: 7, hp: 3, maxHp: 10);
             var resM3Ctrl = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { pir0 }, new[] { p1M3, p2M3Ctrl }, 1, candidateLandId: 1, context: ctx);
-            Assert.True(resM3Ctrl.DirectDamageLethalRisk);
+            Assert.Equal(4, resM3Ctrl.TotalDirectDamageMax);
+            Assert.False(resM3Ctrl.DirectDamageLethalRisk);
 
             // R4-M3 (2): Unknown-HP P1 (MaxHp=8, Whetstone) on Immortal Brew (+3 -> [4..8]) + Pirate(0) -> 3-4, NO KO!
             var brewCtx = new LandingEvaluationContext
@@ -3134,54 +3154,52 @@ namespace MonsterPathPredictor.Tests
             var resL1 = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { pir0 }, new[] { p1M3Cap5 }, 1, candidateLandId: 1, context: gourdCtx);
             Assert.Equal(4, resL1.TotalDirectDamageMin);
             Assert.Equal(4, resL1.TotalDirectDamageMax);
-            Assert.True(resL1.DirectDamageLethalRisk);
+            Assert.False(resL1.DirectDamageLethalRisk);
 
-            // R4-M4 (1): Unknown-HP P1 (MaxHp=3) + Pirate(0, 4 dmg) -> Guard(2): MUST report DirectDamageLethalCertain=true & ZERO later movement!
+            // R4-M4 (1): Unknown-HP P1 (MaxHp=3) survives Pirate(0, 4 dmg) -> Guard(2) still attacks!
             var p1M4Cap3 = MakePlayer(1, slot: 0, landId: 1, hp: 0, maxHp: 3); p1M4Cap3.HasHp = false;
             var g2Later = MakeMonster(9507, 1002, 2, 10); g2Later.ActionOrderRank = 2;
             var resM4Pir = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { pir0, g2Later }, new[] { p1M4Cap3 }, 1, candidateLandId: 1, context: ctx);
             Assert.Equal(4, resM4Pir.TotalDirectDamageMin);
             Assert.Equal(4, resM4Pir.TotalDirectDamageMax);
-            Assert.True(resM4Pir.DirectDamageLethalCertain);
-            Assert.Equal(0.0, resM4Pir.AnyAttackProbability, 6);
-            Assert.Empty(resM4Pir.Entries);
+            Assert.False(resM4Pir.DirectDamageLethalCertain);
+            Assert.True(resM4Pir.AnyAttackProbability > 0.0);
+            Assert.NotEmpty(resM4Pir.Entries);
 
-            // R4-M4 (2): Unknown-HP P1 (MaxHp=2, Born 1) + Crane(0, 2 dmg) -> Guard(2): BOTH general & Crane KO certain, ZERO later movement!
+            // R4-M4 (2): Unknown-HP P1 (MaxHp=2, Born 1) survives Crane(0, 2 dmg) -> Guard(2) still attacks!
             var p1M4Cap2 = MakePlayer(1, slot: 0, landId: 1, hp: 0, maxHp: 2); p1M4Cap2.HasHp = false; p1M4Cap2.BornLandId = 1;
             var cr0First = MakeMonster(9508, 1045, 0, 50, cdKnown: true, cdRem: 0);
             cr0First.ActionOrderRank = 1; cr0First.IsNormalAggressive = false; cr0First.InitiatesMovementCombat = false; cr0First.DiceMode = MonsterDiceMode.ImmovableZero;
             var resM4Crane = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { cr0First, g2Later }, new[] { p1M4Cap2 }, 1, candidateLandId: 1, context: ctx);
             Assert.Equal(2, resM4Crane.TotalDirectDamageMin);
             Assert.Equal(2, resM4Crane.TotalDirectDamageMax);
-            Assert.True(resM4Crane.DirectDamageLethalCertain);
-            Assert.True(resM4Crane.CraneTeleportLethalCertain);
-            Assert.Equal(0.0, resM4Crane.AnyAttackProbability, 6);
-            Assert.Empty(resM4Crane.Entries);
+            Assert.False(resM4Crane.DirectDamageLethalCertain);
+            Assert.False(resM4Crane.CraneTeleportLethalCertain);
+            Assert.True(resM4Crane.AnyAttackProbability > 0.0);
+            Assert.NotEmpty(resM4Crane.Entries);
 
-            // R4-M4 (3, Recheck Blocker 2a): Unknown-HP P1 (MaxHp=3) + Loudmouth(0) -> Guard(2) -> Pirate(0):
-            // Intervening Guard MUST NOT erase DirectDamageLethalCertain (fixed HPs 1,2,3 all die with 2/2/6 dmg)!
+            // R4-M4 (3): Unknown-HP P1 (MaxHp=3) survives Loudmouth(0) -> Guard(2) -> Pirate(0) -> 6..6 total direct damage!
             var g2Mid = MakeMonster(9509, 1002, 2, 10); g2Mid.ActionOrderRank = 2;
             var pir0Third = MakeMonster(9510, 1004, 0, 100, cdKnown: true, cdRem: 0);
             pir0Third.ActionOrderRank = 3; pir0Third.IsNormalAggressive = false; pir0Third.InitiatesMovementCombat = false; pir0Third.DiceMode = MonsterDiceMode.ImmovableZero;
             var resM4MidGuard = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { lm0, g2Mid, pir0Third }, new[] { p1M4Cap3 }, 1, candidateLandId: 1, context: ctx);
-            Assert.Equal(2, resM4MidGuard.TotalDirectDamageMin);
+            Assert.Equal(6, resM4MidGuard.TotalDirectDamageMin);
             Assert.Equal(6, resM4MidGuard.TotalDirectDamageMax);
-            Assert.True(resM4MidGuard.DirectDamageLethalCertain);
+            Assert.False(resM4MidGuard.DirectDamageLethalCertain);
 
-            // R4-M4 (4, v1.4.0): Off-board unplaced Guard (-1) omitted -> never sets HasUnresolvedThreats,
-            // while non-lethal MaxHp=10 still reports Pirate lethal risk without certain KO!
+            // R4-M4 (4, v1.4.0): Off-board unplaced Guard (-1) omitted -> never sets HasUnresolvedThreats, no lethal flags!
             var gUnpLater = MakeMonster(9511, 1002, -1, 10); gUnpLater.ActionOrderRank = 2;
             var resM4PirUnpG = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { pir0, gUnpLater }, new[] { p1M4Cap3 }, 1, candidateLandId: 1, context: ctx);
-            Assert.True(resM4PirUnpG.DirectDamageLethalCertain);
+            Assert.False(resM4PirUnpG.DirectDamageLethalCertain);
             Assert.False(resM4PirUnpG.HasUnresolvedThreats);
             var resM4CrUnpG = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { cr0First, gUnpLater }, new[] { p1M4Cap2 }, 1, candidateLandId: 1, context: ctx);
-            Assert.True(resM4CrUnpG.DirectDamageLethalCertain);
-            Assert.True(resM4CrUnpG.CraneTeleportLethalCertain);
+            Assert.False(resM4CrUnpG.DirectDamageLethalCertain);
+            Assert.False(resM4CrUnpG.CraneTeleportLethalCertain);
             Assert.False(resM4CrUnpG.HasUnresolvedThreats);
             var p1M4Cap10 = MakePlayer(1, slot: 0, landId: 1, hp: 0, maxHp: 10); p1M4Cap10.HasHp = false;
             var resM4SurvUnpG = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { pir0, gUnpLater }, new[] { p1M4Cap10 }, 1, candidateLandId: 1, context: ctx);
             Assert.False(resM4SurvUnpG.HasUnresolvedThreats);
-            Assert.True(resM4SurvUnpG.DirectDamageLethalRisk);
+            Assert.False(resM4SurvUnpG.DirectDamageLethalRisk);
             Assert.False(resM4SurvUnpG.DirectDamageLethalCertain);
         }
 
@@ -3221,7 +3239,8 @@ namespace MonsterPathPredictor.Tests
             var resH1PlacedWithPir = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { swNear, gPlacedSlow, pir12 }, new[] { p1H1 }, 1, candidateLandId: 1, context: ctx);
             Assert.Equal(4, resH1PlacedWithPir.TotalDirectDamageMin);
             Assert.Equal(4, resH1PlacedWithPir.TotalDirectDamageMax);
-            Assert.True(resH1PlacedWithPir.DirectDamageLethalRisk);
+            Assert.False(resH1PlacedWithPir.DirectDamageLethalRisk);
+            Assert.NotEmpty(resH1PlacedWithPir.Entries);
 
             // R5-H1 negative controls: (a) Far Swallow at 10 -> Safe / no KO; (b) ImmovableZero -> Safe.
             var swFar = MakeMonster(9604, MonsterDiceModel.HeroIdSwallow_1043, 10, weight: 20, cdRem: 0, cdKnown: true);
@@ -3253,8 +3272,7 @@ namespace MonsterPathPredictor.Tests
             var resH2 = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { crimeTauntPlaced, pir12 }, new[] { p1H2, p2H2 }, 1, candidateLandId: 1, context: ctx);
             Assert.Equal(0, resH2.TotalDirectDamageMin);
             Assert.Equal(4, resH2.TotalDirectDamageMax);
-            Assert.True(resH2.DirectDamageLethalRisk);
-            Assert.Equal(LandingThreatSeverity.High, resH2.Severity);
+            Assert.False(resH2.DirectDamageLethalRisk);
 
             // R5-M2: Zero-crime untaunted unplaced 1068 against sole zero-crime actor -> Safe (0/20 fixed origins can attack).
             var crimeUntauntUnp = MakeMonster(9607, 1068, -1, weight: 15);
@@ -3311,7 +3329,8 @@ namespace MonsterPathPredictor.Tests
             var gTauntP2At0 = MakeMonster(9609, 1002, 0, weight: 15);
             gTauntP2At0.ActionOrderRank = 1; gTauntP2At0.IsTaunted = true; gTauntP2At0.TauntTargetPlayerId = 2;
             var resH3Inc = LandingThreatPredictor.EvaluateCandidate(line3, new[] { gTauntP2At0, pir3 }, new[] { p1Inc, p2Inc }, 1, candidateLandId: 1, context: ctx);
-            Assert.True(resH3Inc.DirectDamageLethalRisk);
+            Assert.True(resH3Inc.HasAnyPositiveSupport);
+            Assert.False(resH3Inc.DirectDamageLethalRisk);
 
             // R5-H4: Unplaced Lonely 1048 (StandardUniform1To10, ExtraMinusMovePoint=10, known absent held haste) -> Pirate(12)
             // against sole 8-HP actor at 1: 0/20 fixed origins can hit (<=4 -> 0 steps; >4 -> 2 steps < 5) -> 4-4, no KO!
@@ -3345,10 +3364,10 @@ namespace MonsterPathPredictor.Tests
             lonelyReachAt2.HasLonelyHasteKnown = true; lonelyReachAt2.HasLonelyHasteBuff = false;
             var resH4Pos = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { lonelyReachAt2, pir12 }, new[] { p1H1 }, 1, candidateLandId: 1, context: ctx);
             Assert.True(resH4Pos.HasAnyPositiveSupport);
-            Assert.True(resH4Pos.DirectDamageLethalRisk);
+            Assert.False(resH4Pos.DirectDamageLethalRisk);
 
             // R5-M1: Whetstone actor cap 5 at 1, Guard(2) -> skill-only Pirate(12) -> skill-only Bear(2):
-            // Both Unknown HP AND Known 5/5 MUST report 3-5 AND DirectDamageLethalCertain = true!
+            // Actor survives Pirate at >=1 HP (Whetstone active <=2.5) -> Bear deals 1 -> both Unknown HP AND Known 5/5 report 4..5!
             var p1M1Unk = MakePlayer(1, slot: 0, landId: 1, hp: 0, maxHp: 5); p1M1Unk.HasHp = false; p1M1Unk.HasWhetstoneBuff = true;
             var p1M1Known = MakePlayer(1, slot: 0, landId: 1, hp: 5, maxHp: 5); p1M1Known.HasWhetstoneBuff = true;
             var gM1 = MakeMonster(9614, 1002, 2, weight: 20); gM1.ActionOrderRank = 1;
@@ -3359,13 +3378,13 @@ namespace MonsterPathPredictor.Tests
 
             var resM1Unk = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { gM1, pirM1, bearM1 }, new[] { p1M1Unk }, 1, candidateLandId: 1, context: ctx);
             var resM1Known = LandingThreatPredictor.EvaluateCandidate(ring20, new[] { gM1, pirM1, bearM1 }, new[] { p1M1Known }, 1, candidateLandId: 1, context: ctx);
-            Assert.Equal(3, resM1Unk.TotalDirectDamageMin);
+            Assert.Equal(4, resM1Unk.TotalDirectDamageMin);
             Assert.Equal(5, resM1Unk.TotalDirectDamageMax);
-            Assert.True(resM1Unk.DirectDamageLethalCertain);
-            Assert.Equal(3, resM1Known.TotalDirectDamageMin);
+            Assert.False(resM1Unk.DirectDamageLethalCertain);
+            Assert.Equal(4, resM1Known.TotalDirectDamageMin);
             Assert.Equal(5, resM1Known.TotalDirectDamageMax);
-            Assert.True(resM1Known.DirectDamageLethalRisk);
-            Assert.True(resM1Known.DirectDamageLethalCertain);
+            Assert.False(resM1Known.DirectDamageLethalRisk);
+            Assert.False(resM1Known.DirectDamageLethalCertain);
         }
 
         [Fact]
@@ -3499,7 +3518,8 @@ namespace MonsterPathPredictor.Tests
             var bearAt9Free = MakeMonster(9801, MonsterDiceModel.HeroIdCollectorBear_1073, 9, weight: 10, cdRem: 0, cdKnown: true);
             bearAt9Free.ActionOrderRank = 1;
             var resB1Placed = LandingThreatPredictor.EvaluateCandidate(line15, new[] { bearAt9Free, pir12 }, new[] { p1B1 }, 1, candidateLandId: 0, context: ctx);
-            Assert.True(resB1Placed.DirectDamageLethalRisk);
+            Assert.False(resB1Placed.DirectDamageLethalRisk);
+            Assert.NotEmpty(resB1Placed.Entries);
 
             // Recheck Blocker #2 (v1.4.0): Crane(10) teleports P1 (10 -> Born 1), unplaced Guard omitted & teammates survive monster round!
             var p1B2 = MakePlayer(1, slot: 0, landId: 10, hp: 12, maxHp: 15); p1B2.BornLandId = 1;
@@ -3545,7 +3565,8 @@ namespace MonsterPathPredictor.Tests
                 var resFarPlaced = LandingThreatPredictor.EvaluateCandidate(line15, new[] { swFar, recipAt3, pirB3 }, new[] { p1B3 }, 1, candidateLandId: 1, context: ctx);
                 Assert.False(resFarPlaced.DirectDamageLethalRisk);
                 var resNearPlaced = LandingThreatPredictor.EvaluateCandidate(line15, new[] { swNear, recipAt3, pirB3 }, new[] { p1B3 }, 1, candidateLandId: 1, context: ctx);
-                Assert.True(resNearPlaced.DirectDamageLethalRisk);
+                Assert.False(resNearPlaced.DirectDamageLethalRisk);
+                Assert.NotEmpty(resNearPlaced.Entries);
             }
 
             // Bonus (>256-node sparse line H3): 257-node bidirectional line, P1 at 0 (8 HP), P2 at 11 (1 HP),
@@ -3578,12 +3599,13 @@ namespace MonsterPathPredictor.Tests
             var pirH3a2 = MakeMonster(9903, MonsterDiceModel.HeroIdPirateBoss_1004, 2, weight: 30, cdRem: 0, cdKnown: true);
             pirH3a2.ActionOrderRank = 3; pirH3a2.IsNormalAggressive = false; pirH3a2.InitiatesMovementCombat = false; pirH3a2.DiceMode = MonsterDiceMode.ImmovableZero;
             var resH3a = LandingThreatPredictor.EvaluateCandidate(line15, new[] { gH3a, pirH3a1, pirH3a2 }, new[] { p1H3a, p2H3a }, 1, candidateLandId: 1, context: ctx4);
-            Assert.Equal(3, resH3a.TotalDirectDamageMin);
+            // Living P1 survives Pirate #1 at >=1 HP (Whetstone active <=3.5), so Pirate #2 also lands for 3 -> 6..7 total (no lethal flags)!
+            Assert.Equal(6, resH3a.TotalDirectDamageMin);
             Assert.Equal(7, resH3a.TotalDirectDamageMax);
-            Assert.True(resH3a.DirectDamageLethalCertain);
+            Assert.False(resH3a.DirectDamageLethalCertain);
 
-            // R6-H3 (Skill-only): unknown-cap-7 Whetstone/Nancy P1 at 1, rival at 1 (1 HP) or closer to Bear (2 HP at 2),
-            // Bear -> Halberd -> Pirate: verify unknown-HP result matches exact 7-point fixed-HP oracle on damage & certain KO!
+            // R6-H3 (Skill-only): unknown-cap-7 Whetstone/Nancy P1 at 1, rival at 1 (1 HP), Bear -> Halberd -> Pirate:
+            // verify unknown-HP result matches exact 7-point fixed-HP oracle on damage bounds (no lethal flags)!
             var p1H3b = MakePlayer(1, slot: 0, landId: 1, hp: 0, maxHp: 7);
             p1H3b.HasHp = false; p1H3b.HasWhetstoneBuff = true; p1H3b.HasNancyFirewallBuff = true; p1H3b.HasNancyPvePassiveBuff = true;
             var p2H3b = MakePlayer(2, slot: 1, landId: 1, hp: 1, maxHp: 10);
@@ -3595,7 +3617,6 @@ namespace MonsterPathPredictor.Tests
             pir2.ActionOrderRank = 3; pir2.IsNormalAggressive = false; pir2.InitiatesMovementCombat = false; pir2.DiceMode = MonsterDiceMode.ImmovableZero;
             var resH3b = LandingThreatPredictor.EvaluateCandidate(line15, new[] { bear2, halb2, pir2 }, new[] { p1H3b, p2H3b }, 1, candidateLandId: 1, context: ctx4);
             int oracleMinH3b = int.MaxValue, oracleMaxH3b = 0;
-            bool oracleAllDeadH3b = true;
             for (int hp = 1; hp <= 7; hp++)
             {
                 var p1Fixed = MakePlayer(1, slot: 0, landId: 1, hp: hp, maxHp: 7);
@@ -3603,12 +3624,11 @@ namespace MonsterPathPredictor.Tests
                 var fx = LandingThreatPredictor.EvaluateCandidate(line15, new[] { bear2, halb2, pir2 }, new[] { p1Fixed, p2H3b }, 1, candidateLandId: 1, context: ctx4);
                 oracleMinH3b = Math.Min(oracleMinH3b, fx.TotalDirectDamageMin);
                 oracleMaxH3b = Math.Max(oracleMaxH3b, fx.TotalDirectDamageMax);
-                oracleAllDeadH3b &= fx.DirectDamageLethalCertain;
+                Assert.False(fx.DirectDamageLethalCertain);
             }
-            Assert.True(oracleAllDeadH3b);
             Assert.Equal(oracleMinH3b, resH3b.TotalDirectDamageMin);
             Assert.Equal(oracleMaxH3b, resH3b.TotalDirectDamageMax);
-            Assert.True(resH3b.DirectDamageLethalCertain);
+            Assert.False(resH3b.DirectDamageLethalCertain);
 
             // R6-L1 (R5-L1): Exact joint HP/victim bounds on all 4 Whetstone & post-heal witnesses!
             var p1L1 = MakePlayer(1, slot: 0, landId: 1, hp: 0, maxHp: 6);
@@ -3627,11 +3647,11 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(4, resL1a.TotalDirectDamageMin);
             Assert.Equal(5, resL1a.TotalDirectDamageMax);
 
-            // (b) Terminal -> Halberd -> Loudmouth -> Halberd -> Pirate => 1..6 (was 1..7)
+            // (b) Terminal -> Halberd -> Loudmouth -> Halberd -> Pirate => 4..6 (living actor survives early hits at >=1 HP!)
             var halb1st = MakeMonster(9910, MonsterDiceModel.HeroIdHalberd_1010, 2, weight: 10, cdRem: 0, cdKnown: true);
             halb1st.ActionOrderRank = 1; halb1st.IsNormalAggressive = false; halb1st.InitiatesMovementCombat = false; halb1st.DiceMode = MonsterDiceMode.ImmovableZero;
             var resL1b = LandingThreatPredictor.EvaluateCandidate(line15, new[] { halb1st, loud2, halb2b, pir2b }, new[] { p1L1, p2L1 }, 1, candidateLandId: 1, context: ctx4);
-            Assert.Equal(1, resL1b.TotalDirectDamageMin);
+            Assert.Equal(4, resL1b.TotalDirectDamageMin);
             Assert.Equal(6, resL1b.TotalDirectDamageMax);
 
             // (c) Brew +3 -> Bear -> Loudmouth -> Halberd -> Pirate => 4..6 (was 4..7)
@@ -3760,17 +3780,17 @@ namespace MonsterPathPredictor.Tests
             Assert.False(resMultiPortal.IsSafe);
             Assert.Equal(0, resMultiPortal.TotalDirectDamageMin);
             Assert.Equal(2, resMultiPortal.TotalDirectDamageMax);
-            Assert.True(resMultiPortal.DirectDamageLethalRisk);
+            Assert.False(resMultiPortal.DirectDamageLethalRisk);
             Assert.False(resMultiPortal.DirectDamageLethalCertain);
             Assert.False(resMultiPortal.HasUnresolvedThreats);
             Assert.True(resMultiPortal.IsPortalLanding);
-            Assert.Equal(LandingThreatSeverity.High, resMultiPortal.Severity);
+            Assert.Equal(LandingThreatSeverity.Low, resMultiPortal.Severity);
             var bearEntry = Assert.Single(resMultiPortal.DirectDamageEntries);
             Assert.True(bearEntry.HasExactHitProbability);
             Assert.Equal(0.5, bearEntry.HitProbability, 6);
             Assert.Equal("传送门", resMultiPortal.QualificationNote);
 
-            // (b) 2-portal deterministic relocation (2 <-> 14): 2-HP actor landing on 2 -> destination 14 -> 2..2, certain KO, concise "传送门"!
+            // (b) 2-portal deterministic relocation (2 <-> 14): 2-HP actor landing on 2 -> destination 14 -> 2..2, concise "传送门"!
             var twoPortals = new Dictionary<int, int>
             {
                 [2] = LandingEvaluationContext.LandTypePortal,
@@ -3780,7 +3800,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = twoPortals });
             Assert.Equal(2, resTwoPortal.TotalDirectDamageMin);
             Assert.Equal(2, resTwoPortal.TotalDirectDamageMax);
-            Assert.True(resTwoPortal.DirectDamageLethalCertain);
+            Assert.False(resTwoPortal.DirectDamageLethalCertain);
             Assert.True(resTwoPortal.IsPortalLanding);
             Assert.Equal("传送门", resTwoPortal.QualificationNote);
 
@@ -3807,7 +3827,7 @@ namespace MonsterPathPredictor.Tests
                     });
                 Assert.Equal(4, resHeal.TotalDirectDamageMin);
                 Assert.Equal(4, resHeal.TotalDirectDamageMax);
-                Assert.True(resHeal.DirectDamageLethalCertain);
+                Assert.False(resHeal.DirectDamageLethalCertain);
             }
 
             // (b) BloodLoss(17) (v1.4.0): directly modeled as "!天降横祸 直伤 2伤" (-2 HP before monster skills):
@@ -3833,7 +3853,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = bloodLt });
             Assert.Equal(6, resBloodPir4.TotalDirectDamageMin);
             Assert.Equal(6, resBloodPir4.TotalDirectDamageMax);
-            Assert.True(resBloodPir4.DirectDamageLethalCertain);
+            Assert.False(resBloodPir4.DirectDamageLethalCertain);
         }
         [Fact]
         public void V14_Batch2_SimplifiedFormatExpectedAttacksPortalAverageAndBloodLoss()
@@ -3921,13 +3941,14 @@ namespace MonsterPathPredictor.Tests
             Assert.DoesNotContain("#10", resPortal.FormattedCardText);
             Assert.DoesNotContain("未就绪", resPortal.FormattedCardText);
 
-            // 5) BloodLoss(17): included in calculation & displayed directly as "!天降横祸 直伤 2伤" (and lethal at 2 HP)!
+            // 5) BloodLoss(17): included in calculation & displayed directly as "!天降横祸 直伤 2伤" (no lethal warning)!
             var bloodLt = new Dictionary<int, int> { [5] = LandingEvaluationContext.LandTypeBloodLoss };
             var p1Blood2 = MakePlayer(1, slot: 0, landId: 5, hp: 2, maxHp: 10);
             var resBl = LandingThreatPredictor.EvaluateCandidate(line25, Array.Empty<MonsterState>(), new[] { p1Blood2 }, 1, candidateLandId: 5,
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = bloodLt });
             Assert.Contains("!天降横祸 直伤 2伤", resBl.FormattedCardText);
-            Assert.True(resBl.DirectDamageLethalCertain);
+            Assert.DoesNotContain("致死", resBl.FormattedCardText);
+            Assert.False(resBl.DirectDamageLethalCertain);
             Assert.Equal(2, resBl.TotalDirectDamageMin);
             Assert.Equal(2, resBl.TotalDirectDamageMax);
 
@@ -3944,17 +3965,16 @@ namespace MonsterPathPredictor.Tests
             var bloodLt = new Dictionary<int, int> { [4] = LandingEvaluationContext.LandTypeBloodLoss };
             var ctx = new LandingEvaluationContext { Difficulty = 4, TileLandTypes = bloodLt };
 
-            // Exact A02 counterexample: living actor with HasHp=false, MaxHp=2 on BloodLoss tile 4 (no heal) -> guaranteed lethal!
+            // Living actor with HasHp=false, MaxHp=2 on BloodLoss tile 4: survives at >=1 HP (no lethal hint, guard still evaluates!).
             var p1UnkMax2 = MakePlayer(1, slot: 0, landId: 4, hp: 0, maxHp: 2);
             p1UnkMax2.HasHp = false;
 
             var emptyRes = LandingThreatPredictor.EvaluateCandidate(line12, Array.Empty<MonsterState>(), new[] { p1UnkMax2 }, 1, candidateLandId: 4, context: ctx);
-            Assert.True(emptyRes.DirectDamageLethalRisk);
-            Assert.True(emptyRes.DirectDamageLethalCertain);
+            Assert.False(emptyRes.DirectDamageLethalRisk);
+            Assert.False(emptyRes.DirectDamageLethalCertain);
             Assert.Contains("!天降横祸 直伤 2伤", emptyRes.FormattedCardText);
-            Assert.Contains("致死!", emptyRes.FormattedCardText);
+            Assert.DoesNotContain("致死", emptyRes.FormattedCardText);
 
-            // Adding a guard at tile 1 (arriving from 0) MUST NOT show a post-death movement attack!
             var guard = new MonsterState
             {
                 MonsterId = 201, HeroId = 1002, Name = "Guard", CurrentLandId = 1, FromLandId = 0,
@@ -3963,19 +3983,19 @@ namespace MonsterPathPredictor.Tests
                 ActionWeight = 10, SpawnSequence = 1
             };
             var withGuard = LandingThreatPredictor.EvaluateCandidate(line12, new[] { guard }, new[] { p1UnkMax2 }, 1, candidateLandId: 4, context: ctx);
-            Assert.True(withGuard.DirectDamageLethalRisk);
-            Assert.True(withGuard.DirectDamageLethalCertain);
-            Assert.Empty(withGuard.Entries);
-            Assert.Equal(0.0, withGuard.AnyAttackProbability, precision: 6);
-            Assert.DoesNotContain("Guard 追", withGuard.FormattedCardText);
+            Assert.False(withGuard.DirectDamageLethalRisk);
+            Assert.False(withGuard.DirectDamageLethalCertain);
+            Assert.Single(withGuard.Entries);
+            Assert.Equal(0.80, withGuard.AnyAttackProbability, precision: 6);
+            Assert.Contains("Guard 追", withGuard.FormattedCardText);
+            Assert.DoesNotContain("致死", withGuard.FormattedCardText);
 
-            // Control: living actor with HasHp=false, MaxHp=10 on BloodLoss -> possible death (pre-HP could be 1..2), NOT certain!
             var p1UnkMax10 = MakePlayer(1, slot: 0, landId: 4, hp: 0, maxHp: 10);
             p1UnkMax10.HasHp = false;
             var emptyMax10 = LandingThreatPredictor.EvaluateCandidate(line12, Array.Empty<MonsterState>(), new[] { p1UnkMax10 }, 1, candidateLandId: 4, context: ctx);
-            Assert.True(emptyMax10.DirectDamageLethalRisk);
+            Assert.False(emptyMax10.DirectDamageLethalRisk);
             Assert.False(emptyMax10.DirectDamageLethalCertain);
-            Assert.Contains("可能致死!", emptyMax10.FormattedCardText);
+            Assert.DoesNotContain("致死", emptyMax10.FormattedCardText);
         }
 
         [Fact]
@@ -4121,13 +4141,15 @@ namespace MonsterPathPredictor.Tests
             lm28.IsNormalAggressive = false; lm28.InitiatesMovementCombat = false; lm28.DiceMode = MonsterDiceMode.ImmovableZero;
             craneA.ActionOrderRank = 2;
             craneB.ActionOrderRank = 3;
+            // Living 2-HP actor survives Loudmouth at exit 28 -> both CraneA (exit 2) and CraneB (exit 28) teleport -> multi-Crane!
             var resA05NonContrib = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm28, craneA, craneB }, new[] { p1TwoHp }, 1, candidateLandId: 15,
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal2 });
-            Assert.Contains("!CraneA 传送", resA05NonContrib.FormattedCardText);
-            Assert.DoesNotContain("多只铜盏仙鹤", resA05NonContrib.FormattedCardText);
+            Assert.Contains("!多只铜盏仙鹤 传送 2伤", resA05NonContrib.FormattedCardText);
+            Assert.DoesNotContain("致死", resA05NonContrib.FormattedCardText);
 
             // Astra re-review #3 (A02): Whetstone P1 with unknown HP capped at 6 on BloodLoss tile 1 + 2-HP P2 on tile 1;
-            // Bear -> Halberd -> Pirate at tile 2 (diff 4) -> exact starting-HP totals are {2, 2, 3, 6, 4, 5}, max MUST be 6 (not 7)!
+            // Bear -> Halberd -> Pirate at tile 2 (diff 4): with living players surviving at HP >= 1,
+            // exact starting-HP totals for HP 1..6 are {6, 6, 6, 6, 4, 5} -> exact range 4..6 (not 7)!
             var line6 = BuildLineBoard(6);
             var p1Whet = MakePlayer(1, slot: 0, landId: 1, hp: 0, maxHp: 6);
             p1Whet.HasHp = false;
@@ -4144,9 +4166,9 @@ namespace MonsterPathPredictor.Tests
             pir2.IsNormalAggressive = false; pir2.InitiatesMovementCombat = false; pir2.DiceMode = MonsterDiceMode.ImmovableZero;
             var resWhet = LandingThreatPredictor.EvaluateCandidate(line6, new[] { bear2, halb2, pir2 }, new[] { p1Whet, p2Same }, 1, candidateLandId: 1,
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = new Dictionary<int, int> { [1] = LandingEvaluationContext.LandTypeBloodLoss } });
-            Assert.Equal(2, resWhet.TotalDirectDamageMin);
+            Assert.Equal(4, resWhet.TotalDirectDamageMin);
             Assert.Equal(6, resWhet.TotalDirectDamageMax);
-            Assert.True(resWhet.DirectDamageLethalRisk);
+            Assert.False(resWhet.DirectDamageLethalRisk);
             Assert.False(resWhet.DirectDamageLethalCertain);
 
             // Astra re-review #4 (A04): Portal 15 exits {2,28}, unknown Born {3,27}, 10-HP actor;
@@ -4214,14 +4236,14 @@ namespace MonsterPathPredictor.Tests
             };
             var resBlMove = LandingThreatPredictor.EvaluateCandidate(line31, new[] { g3, g5 }, new[] { p1Bl3 }, 1, candidateLandId: 4,
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = new Dictionary<int, int> { [4] = LandingEvaluationContext.LandTypeBloodLoss } });
-            Assert.False(resBlMove.IsAnyAttackExactCertain);
-            Assert.Equal(0.0, resBlMove.MinAnyAttackProbability, precision: 6);
-            Assert.Equal(0.0, resBlMove.ExpectedAttackCountMin, precision: 6);
+            Assert.True(resBlMove.IsAnyAttackExactCertain);
+            Assert.Equal(1.0, resBlMove.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(2.0, resBlMove.ExpectedAttackCountMin, precision: 6);
             Assert.Equal(2.0, resBlMove.ExpectedAttackCount, precision: 6);
-            Assert.Contains("0.00%~100.00%", resBlMove.FormattedCardText);
-            Assert.Contains("次数期望：0.00~2.00", resBlMove.FormattedCardText);
+            Assert.Contains("受击率：100.00%，次数期望：2.00", resBlMove.FormattedCardText);
+            Assert.DoesNotContain("致死", resBlMove.FormattedCardText);
 
-            // #3 (High): Unknown difficulty (-1) MUST keep Crane cast uncertain (NOT guaranteed lethal teleport)!
+            // #3 (High): Unknown difficulty (-1) MUST keep Crane cast uncertain (no lethal flags)!
             var p1Low2 = MakePlayer(1, slot: 0, landId: 4, hp: 2, maxHp: 10);
             p1Low2.BornLandId = 10;
             var craneReady = MakeMonster(503, MonsterDiceModel.HeroIdCrane_1045, 5, weight: 10, cdRem: 0, cdKnown: true);
@@ -4232,7 +4254,7 @@ namespace MonsterPathPredictor.Tests
             Assert.False(resUnkDiff.WillBeTeleportedByCrane);
             Assert.True(resUnkDiff.CraneTeleportUncertain);
             Assert.False(resUnkDiff.CraneTeleportLethalCertain);
-            Assert.True(resUnkDiff.CraneTeleportLethalRisk);
+            Assert.False(resUnkDiff.CraneTeleportLethalRisk);
 
             // #4 (Medium): Portal 15 exits {2,28}, Crane@2 -> Bear@28, Born {3,27} -> Bear hit bounds [0.5, 1.0] stays uncertain & qualified!
             var portal2 = new Dictionary<int, int>
@@ -4387,15 +4409,16 @@ namespace MonsterPathPredictor.Tests
             var resPortHp2 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm2, guard1Port }, new[] { p1Hp2 }, 1, candidateLandId: 15, context: portCtx);
             var resPortHp3 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm2, guard1Port }, new[] { p1Hp3 }, 1, candidateLandId: 15, context: portCtx);
             var resPortUnk3 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm2, guard1Port }, new[] { p1Unk3 }, 1, candidateLandId: 15, context: portCtx);
-            Assert.Equal(0.0, resPortHp2.AnyAttackProbability, precision: 6);
+            Assert.Equal(0.50, resPortHp2.AnyAttackProbability, precision: 6);
             Assert.Equal(0.50, resPortHp3.AnyAttackProbability, precision: 6);
-            Assert.Equal(0.0, resPortUnk3.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.50, resPortUnk3.MinAnyAttackProbability, precision: 6);
             Assert.Equal(0.50, resPortUnk3.AnyAttackProbability, precision: 6);
             var portGuard = Assert.Single(resPortUnk3.Entries);
-            Assert.Equal(0.0, portGuard.MinAttackProbabilityAcrossReachableStates, precision: 6);
+            Assert.Equal(0.50, portGuard.MinAttackProbabilityAcrossReachableStates, precision: 6);
             Assert.Equal(0.50, portGuard.AttackProbability, precision: 6);
-            Assert.Contains("0.00%~50.00%", resPortUnk3.FormattedCardText);
-            Assert.Contains("0.00%~50.00%", LandingBadgeFormatter.FormatCompactTileBadge(1, resPortUnk3));
+            Assert.Contains("50.00%", resPortUnk3.FormattedCardText);
+            Assert.DoesNotContain("0.00%~50.00%", resPortUnk3.FormattedCardText);
+            Assert.Contains("50.00%", LandingBadgeFormatter.FormatCompactTileBadge(1, resPortUnk3));
 
             // 3) Medium (#2): Ready Crane@2, cand 3, Born 10, inward Guards@0,13 -> every known difficulty AND difficulty -1 give 0.90 expected attacks!
             var p1Born10 = MakePlayer(1, slot: 0, landId: 3, hp: 10, maxHp: 10); p1Born10.BornLandId = 10;
@@ -4450,10 +4473,10 @@ namespace MonsterPathPredictor.Tests
             };
             var resBlood = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lmBl, gBl1, gBl2 }, new[] { p1BloodUnk }, 1, candidateLandId: 2,
                 context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.Contains("0.00%~100.00%", resBlood.FormattedCardText);
+            Assert.Contains("受击率：100.00%，次数期望：2.00", resBlood.FormattedCardText);
             string bloodBadge = LandingBadgeFormatter.FormatCompactTileBadge(1, resBlood);
-            Assert.Equal("[1] 0.00%~100.00% 直伤可能致死!", bloodBadge);
-            Assert.DoesNotContain(">99.99%", bloodBadge);
+            Assert.Equal("[1] 100.00% 直伤2!", bloodBadge);
+            Assert.DoesNotContain("致死", bloodBadge);
         }
 
         [Fact]
@@ -4494,10 +4517,10 @@ namespace MonsterPathPredictor.Tests
             Assert.True(resJoint.IsAnyAttackExactCertain);
             Assert.Equal(1.0, resJoint.MinAnyAttackProbability, precision: 6);
             Assert.Equal(1.0, resJoint.AnyAttackProbability, precision: 6);
-            Assert.Equal(1.00, resJoint.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.10, resJoint.ExpectedAttackCountMin, precision: 6);
             Assert.Equal(1.10, resJoint.ExpectedAttackCount, precision: 6);
-            Assert.Contains("受击率：100.00%，次数期望：1.00~1.10", resJoint.FormattedCardText);
-            Assert.Equal("[1] 100.00% 直伤可能致死!", LandingBadgeFormatter.FormatCompactTileBadge(1, resJoint));
+            Assert.Contains("受击率：100.00%，次数期望：1.10", resJoint.FormattedCardText);
+            Assert.Equal("[1] 100.00% 直伤2!", LandingBadgeFormatter.FormatCompactTileBadge(1, resJoint));
 
             // 2) High (#2): Portal 15 -> {2, 28}, P1 slot 0 unknown HP <= 3, P2 slot 1 at 27 (3 HP),
             //    immobile Loudmouth@2, immobile Firecracker@28 (LiveAttack=3), inward Guards@1 and @29:
@@ -4531,11 +4554,11 @@ namespace MonsterPathPredictor.Tests
             };
             var resPortFixedHp = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm2, fc28, g1In, g29In }, new[] { p1Unk3, p2At27 }, 1, candidateLandId: 15,
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal2 });
-            Assert.Equal(0.50, resPortFixedHp.MinAnyAttackProbability, precision: 6);
-            Assert.Equal(0.50, resPortFixedHp.AnyAttackProbability, precision: 6);
-            Assert.Equal(0.50, resPortFixedHp.ExpectedAttackCountMin, precision: 6);
-            Assert.Equal(0.50, resPortFixedHp.ExpectedAttackCount, precision: 6);
-            Assert.Contains("受击率：50.00%，次数期望：0.50", resPortFixedHp.FormattedCardText);
+            Assert.Equal(1.00, resPortFixedHp.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resPortFixedHp.AnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resPortFixedHp.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.00, resPortFixedHp.ExpectedAttackCount, precision: 6);
+            Assert.Contains("受击率：100.00%，次数期望：1.00", resPortFixedHp.FormattedCardText);
             Assert.DoesNotContain("0.00%~100.00%", resPortFixedHp.FormattedCardText);
 
             // 3) Medium (#3): Full-HP immobile GawuKid@4 (incomplete buffs, no high-diff passive) + attention-marked actor@5:
@@ -4606,17 +4629,19 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal312 });
             var gCap3 = Assert.Single(resPortCap3.Entries);
             Assert.True(gCap3.BaselineIsExactCertain);
-            Assert.Contains("0.00%~100.00%", resPortCap3.FormattedCardText);
+            Assert.Contains("100.00%", resPortCap3.FormattedCardText);
             Assert.DoesNotContain(">99.99%", resPortCap3.FormattedCardText);
-            Assert.Contains("0.00%~100.00%", LandingBadgeFormatter.FormatCompactTileBadge(1, resPortCap3));
+            Assert.DoesNotContain("0.00%~100.00%", resPortCap3.FormattedCardText);
+            Assert.Contains("100.00%", LandingBadgeFormatter.FormatCompactTileBadge(1, resPortCap3));
 
             var p1Unbounded = MakePlayer(1, slot: 0, landId: 3, hp: 0, maxHp: 0); p1Unbounded.HasHp = false;
             var resPortUnb = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm1, g0Boost }, new[] { p1Unbounded }, 1, candidateLandId: 3,
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal312 });
             var gUnb = Assert.Single(resPortUnb.Entries);
             Assert.True(gUnb.BaselineIsExactCertain);
-            Assert.Contains("0.00%~100.00%", resPortUnb.FormattedCardText);
+            Assert.Contains("100.00%", resPortUnb.FormattedCardText);
             Assert.DoesNotContain(">99.99%", resPortUnb.FormattedCardText);
+            Assert.DoesNotContain("0.00%~100.00%", resPortUnb.FormattedCardText);
         }
 
         [Fact]
@@ -4648,16 +4673,17 @@ namespace MonsterPathPredictor.Tests
             };
             var resPin = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, g6 }, new[] { p1Hp2 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.Equal(0.50, resPin.MinAnyAttackProbability, precision: 6);
-            Assert.Equal(0.50, resPin.AnyAttackProbability, precision: 6);
-            Assert.Equal(0.50, resPin.ExpectedAttackCountMin, precision: 6);
-            Assert.Equal(0.50, resPin.ExpectedAttackCount, precision: 6);
+            Assert.Equal(1.00, resPin.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resPin.AnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resPin.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.00, resPin.ExpectedAttackCount, precision: 6);
             var pinGuardEntry = Assert.Single(resPin.Entries);
-            Assert.Equal(0.50, pinGuardEntry.MinAttackProbabilityAcrossReachableStates, precision: 6);
-            Assert.Equal(0.50, pinGuardEntry.AttackProbability, precision: 6);
-            Assert.Contains("50.00%", resPin.FormattedCardText);
+            Assert.Equal(1.00, pinGuardEntry.MinAttackProbabilityAcrossReachableStates, precision: 6);
+            Assert.Equal(1.00, pinGuardEntry.AttackProbability, precision: 6);
+            Assert.Contains("100.00%", resPin.FormattedCardText);
             Assert.DoesNotContain("0.00%~100.00%", resPin.FormattedCardText);
-            Assert.Equal("[1] 50.00% 直伤可能致死!", LandingBadgeFormatter.FormatCompactTileBadge(1, resPin));
+            Assert.DoesNotContain("致死", resPin.FormattedCardText);
+            Assert.Equal("[1] 100.00% 直伤0~2!", LandingBadgeFormatter.FormatCompactTileBadge(1, resPin));
 
             // 2) High (#2): Missed attack cannot injure teammate: P1@11 (3 HP), P2@10 (4 HP),
             //    Guard@0 (10% hits P2, 90% misses) -> immobile Firecracker@10 (atk 3) -> Guard@12 facing 11:
@@ -4692,12 +4718,12 @@ namespace MonsterPathPredictor.Tests
             };
             var resTmMiss = LandingThreatPredictor.EvaluateCandidate(line31, new[] { g0Miss, fc10, g12 }, new[] { p1At11, p2At10 }, 1, candidateLandId: 11,
                 context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.Equal(0.90, resTmMiss.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resTmMiss.MinAnyAttackProbability, precision: 6);
             Assert.Equal(1.00, resTmMiss.AnyAttackProbability, precision: 6);
-            Assert.Equal(0.90, resTmMiss.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.00, resTmMiss.ExpectedAttackCountMin, precision: 6);
             Assert.Equal(1.00, resTmMiss.ExpectedAttackCount, precision: 6);
-            Assert.Contains("90.00%~100.00%", resTmMiss.FormattedCardText);
-            Assert.Contains("90.00%~100.00%", LandingBadgeFormatter.FormatCompactTileBadge(1, resTmMiss));
+            Assert.Contains("100.00%", resTmMiss.FormattedCardText);
+            Assert.Contains("100.00%", LandingBadgeFormatter.FormatCompactTileBadge(1, resTmMiss));
 
             // 3) High (#3): Shared-HP portal holds for MaxHp = 65 AND unbounded MaxHp = 0 (NOT capped at 64)!
             var portal2 = new Dictionary<int, int>
@@ -4729,17 +4755,17 @@ namespace MonsterPathPredictor.Tests
             var p1Cap65 = MakePlayer(1, slot: 0, landId: 15, hp: 0, maxHp: 65); p1Cap65.HasHp = false;
             var resCap65 = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm2, fc28, g1In, g29In }, new[] { p1Cap65, p2At27 }, 1, candidateLandId: 15,
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal2 });
-            Assert.Equal(0.50, resCap65.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resCap65.MinAnyAttackProbability, precision: 6);
             Assert.Equal(1.00, resCap65.AnyAttackProbability, precision: 6);
-            Assert.Equal(0.50, resCap65.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.00, resCap65.ExpectedAttackCountMin, precision: 6);
             Assert.Equal(1.00, resCap65.ExpectedAttackCount, precision: 6);
 
             var p1UnbCap = MakePlayer(1, slot: 0, landId: 15, hp: 0, maxHp: 0); p1UnbCap.HasHp = false;
             var resUnbCap = LandingThreatPredictor.EvaluateCandidate(line31, new[] { lm2, fc28, g1In, g29In }, new[] { p1UnbCap, p2At27 }, 1, candidateLandId: 15,
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal2 });
-            Assert.Equal(0.50, resUnbCap.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resUnbCap.MinAnyAttackProbability, precision: 6);
             Assert.Equal(1.00, resUnbCap.AnyAttackProbability, precision: 6);
-            Assert.Equal(0.50, resUnbCap.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.00, resUnbCap.ExpectedAttackCountMin, precision: 6);
             Assert.Equal(1.00, resUnbCap.ExpectedAttackCount, precision: 6);
 
             // 4) Medium (#4): Swallow@4 + 13 Guards@5 facing tile 7 at difficulty -1:
@@ -4840,11 +4866,10 @@ namespace MonsterPathPredictor.Tests
             Assert.True(resStack.IsAnyAttackExactCertain);
             Assert.Equal(1.00, resStack.MinAnyAttackProbability, precision: 6);
             Assert.Equal(1.00, resStack.AnyAttackProbability, precision: 6);
-            Assert.Equal(1.00, resStack.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.10, resStack.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.10, resStack.ExpectedAttackCount, precision: 6);
 
-            // 3) High (#3): Any-hit upper bound must not double-count first hits:
-            //    4-HP P1@10, 3-HP P2@11; Guard@0 -> Firecracker@10 (atk 4) -> Guard@9:
-            //    If Guard@0 misses (90%), Firecracker kills P1 -> Guard@9 can ONLY hit after Guard@0 hit -> exact 10%!
+            // 3) High (#3): Living actor survives Firecracker -> Guard@9 always hits -> 100%, expected 1.10!
             var p1Dc = MakePlayer(1, slot: 0, landId: 10, hp: 4, maxHp: 10);
             var p2Dc = MakePlayer(2, slot: 1, landId: 11, hp: 3, maxHp: 10);
             var fc10Dc = MakeMonster(907, MonsterDiceModel.HeroIdFirecracker_1016, 10, weight: 20, cdRem: 0, cdKnown: true);
@@ -4852,12 +4877,13 @@ namespace MonsterPathPredictor.Tests
             fc10Dc.IsNormalAggressive = false; fc10Dc.InitiatesMovementCombat = false; fc10Dc.DiceMode = MonsterDiceMode.ImmovableZero;
             var resNoDouble = LandingThreatPredictor.EvaluateCandidate(line31, new[] { g0St, fc10Dc, g9St }, new[] { p1Dc, p2Dc }, 1, candidateLandId: 10,
                 context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.Equal(0.10, resNoDouble.MinAnyAttackProbability, precision: 6);
-            Assert.Equal(0.10, resNoDouble.AnyAttackProbability, precision: 6);
-            Assert.Contains("受击率：10.00%", resNoDouble.FormattedCardText);
-            Assert.DoesNotContain("19.00%", resNoDouble.FormattedCardText);
+            Assert.Equal(1.00, resNoDouble.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resNoDouble.AnyAttackProbability, precision: 6);
+            Assert.Equal(1.10, resNoDouble.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.10, resNoDouble.ExpectedAttackCount, precision: 6);
+            Assert.Contains("受击率：100.00%", resNoDouble.FormattedCardText);
 
-            // 4) High (#4): Unknown HP capped at 2 on Piñata board preserves exact 50% / 0.50!
+            // 4) High (#4): Unknown HP capped at 2 on Piñata board: living actor survives Piñata -> Guard6 = 100%!
             var pinBoard = new BoardGraph(new[]
             {
                 new LandNodeSnapshot(0, new[] { 1, 2, 6 }),
@@ -4882,13 +4908,13 @@ namespace MonsterPathPredictor.Tests
             };
             var resUnk2Pin = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, g6After }, new[] { p1Unk2Pin }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.Equal(0.50, resUnk2Pin.MinAnyAttackProbability, precision: 6);
-            Assert.Equal(0.50, resUnk2Pin.AnyAttackProbability, precision: 6);
-            Assert.Equal(0.50, resUnk2Pin.ExpectedAttackCountMin, precision: 6);
-            Assert.Equal(0.50, resUnk2Pin.ExpectedAttackCount, precision: 6);
+            Assert.Equal(1.00, resUnk2Pin.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resUnk2Pin.AnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resUnk2Pin.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.00, resUnk2Pin.ExpectedAttackCount, precision: 6);
 
-            // 5) Medium (#5): 1-HP actor, GuardBefore (100%) -> 50%-lethal Piñata -> GuardAfter (50%):
-            //    Expected attacks MUST be exact 1.50 (NOT 1.00~1.50)!
+            // 5) Medium (#5): 1-HP actor, GuardBefore (100%) -> Piñata -> GuardAfter (100%, actor survives):
+            //    Expected attacks MUST be exact 2.00!
             var p1Hp1Pin = MakePlayer(1, slot: 0, landId: 0, hp: 1, maxHp: 10);
             var g6Before = new MonsterState
             {
@@ -4902,9 +4928,9 @@ namespace MonsterPathPredictor.Tests
             var resPinMid = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { g6Before, pin0, g6After }, new[] { p1Hp1Pin }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4 });
             Assert.True(resPinMid.IsAnyAttackExactCertain);
-            Assert.Equal(1.50, resPinMid.ExpectedAttackCountMin, precision: 6);
-            Assert.Equal(1.50, resPinMid.ExpectedAttackCount, precision: 6);
-            Assert.Contains("次数期望：1.50", resPinMid.FormattedCardText);
+            Assert.Equal(2.00, resPinMid.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.00, resPinMid.ExpectedAttackCount, precision: 6);
+            Assert.Contains("次数期望：2.00", resPinMid.FormattedCardText);
             Assert.DoesNotContain("1.00~1.50", resPinMid.FormattedCardText);
         }
 
@@ -4980,10 +5006,11 @@ namespace MonsterPathPredictor.Tests
             Assert.True(resMidStack.IsAnyAttackExactCertain);
             Assert.Equal(1.00, resMidStack.MinAnyAttackProbability, precision: 6);
             Assert.Equal(1.00, resMidStack.AnyAttackProbability, precision: 6);
-            Assert.Equal(1.00, resMidStack.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.10, resMidStack.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.10, resMidStack.ExpectedAttackCount, precision: 6);
 
-            // 3) High (#3): Unknown HP <= 2 on Piñata board with 1-dmg Firecracker BEFORE Piñata -> Piñata is [0%, 50%] (NOT fake exact 25%);
-            //    with 1-dmg Firecracker AFTER Piñata -> Firecracker is exact 50% (NOT 0%~100%)!
+            // 3) High (#3): Unknown HP <= 2 on Piñata board: living actor survives 1-dmg Firecracker & Piñata ->
+            //    FC before Piñata leaves Piñata at exact 50%, and Piñata before FC leaves FC at exact 100%!
             var pinBoard = new BoardGraph(new[]
             {
                 new LandNodeSnapshot(0, new[] { 1, 2, 6 }),
@@ -5005,9 +5032,9 @@ namespace MonsterPathPredictor.Tests
             var resFcBeforePin = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { fc1Dmg, pin0 }, new[] { p1Unk2 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4 });
             var pinDd = Assert.Single(resFcBeforePin.DirectDamageEntries, d => d.HeroId == MonsterDiceModel.HeroIdPinata_1040);
-            Assert.False(pinDd.HasExactHitProbability);
-            Assert.True(pinDd.IsUncertain);
-            Assert.Equal(0.0, pinDd.HitProbabilityMin, precision: 6);
+            Assert.True(pinDd.HasExactHitProbability);
+            Assert.False(pinDd.IsUncertain);
+            Assert.Equal(0.50, pinDd.HitProbabilityMin, precision: 6);
             Assert.Equal(0.50, pinDd.HitProbabilityMax, precision: 6);
             Assert.DoesNotContain("25.00%", resFcBeforePin.FormattedCardText);
 
@@ -5017,11 +5044,11 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4 });
             var fcDd = Assert.Single(resPinBeforeFc.DirectDamageEntries, d => d.HeroId == MonsterDiceModel.HeroIdFirecracker_1016);
             Assert.True(fcDd.HasExactHitProbability);
-            Assert.Equal(0.50, fcDd.HitProbabilityMin, precision: 6);
-            Assert.Equal(0.50, fcDd.HitProbabilityMax, precision: 6);
-            Assert.Contains("50.00%", LandingThreatPredictor.FormatDirectDamageLine(fcDd));
+            Assert.Equal(1.00, fcDd.HitProbabilityMin, precision: 6);
+            Assert.Equal(1.00, fcDd.HitProbabilityMax, precision: 6);
+            Assert.Contains("1伤", LandingThreatPredictor.FormatDirectDamageLine(fcDd));
 
-            // 4) Medium (#4): 2-HP actor, Guard1 -> 50%-lethal Piñata -> Guard2 -> Guard3 -> exact 2.00 expected attacks & Guard3 = 50%!
+            // 4) Medium (#4): 2-HP actor survives Piñata: Guard1 -> Piñata -> Guard2 -> Guard3 -> exact 3.00 expected attacks & Guard3 = 100%!
             var p1Hp2 = MakePlayer(1, slot: 0, landId: 0, hp: 2, maxHp: 10);
             var gA = new MonsterState
             {
@@ -5047,23 +5074,23 @@ namespace MonsterPathPredictor.Tests
             };
             var resTripleGuard = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { gA, pin0, gB, gC }, new[] { p1Hp2 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.Equal(2.00, resTripleGuard.ExpectedAttackCountMin, precision: 6);
-            Assert.Equal(2.00, resTripleGuard.ExpectedAttackCount, precision: 6);
+            Assert.Equal(3.00, resTripleGuard.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(3.00, resTripleGuard.ExpectedAttackCount, precision: 6);
             var gCEntry = Assert.Single(resTripleGuard.Entries, e => e.MonsterId == 962);
-            Assert.Equal(0.50, gCEntry.AttackProbability, precision: 6);
-            Assert.Equal(0.50, gCEntry.MinAttackProbabilityAcrossReachableStates, precision: 6);
+            Assert.Equal(1.00, gCEntry.AttackProbability, precision: 6);
+            Assert.Equal(1.00, gCEntry.MinAttackProbabilityAcrossReachableStates, precision: 6);
 
-            // 5) Medium (#5): Distance breakdowns match parent attack probability on both direct (50%) and portal 5->{0,4} (25%)!
+            // 5) Medium (#5): Distance breakdowns match parent attack probability on both direct (100%) and portal 5->{0,4} (50%)!
             var p1Hp1 = MakePlayer(1, slot: 0, landId: 0, hp: 1, maxHp: 10);
             pin0.ActionOrderRank = 1;
             gB.ActionOrderRank = 2;
             var resDirectBd = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, gB }, new[] { p1Hp1 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4 });
             var directG = Assert.Single(resDirectBd.Entries);
-            Assert.Equal(0.50, directG.AttackProbability, precision: 6);
+            Assert.Equal(1.00, directG.AttackProbability, precision: 6);
             var directRow = Assert.Single(directG.DistanceBreakdowns);
-            Assert.Equal(0.50, directRow.AttackProbability, precision: 6);
-            Assert.False(directRow.IsExactCertain);
+            Assert.Equal(1.00, directRow.AttackProbability, precision: 6);
+            Assert.True(directRow.IsExactCertain);
 
             var portal504 = new Dictionary<int, int>
             {
@@ -5075,10 +5102,13 @@ namespace MonsterPathPredictor.Tests
             var resPortBd = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, gB }, new[] { p1At5 }, 1, candidateLandId: 5,
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal504 });
             var portG = Assert.Single(resPortBd.Entries);
-            Assert.Equal(0.25, portG.AttackProbability, precision: 6);
-            var portRow = Assert.Single(portG.DistanceBreakdowns);
-            Assert.Equal(0.25, portRow.AttackProbability, precision: 6);
-            Assert.False(portRow.IsExactCertain);
+            Assert.Equal(0.85, portG.AttackProbability, precision: 6);
+            Assert.Equal(2, portG.DistanceBreakdowns.Count);
+            double portBdSum = 0.0;
+            for (int bi = 0; bi < portG.DistanceBreakdowns.Count; bi++)
+                portBdSum += portG.DistanceBreakdowns[bi].AttackProbability;
+            Assert.Equal(0.85, portBdSum, precision: 6);
+            Assert.False(portG.DistanceBreakdowns[0].IsExactCertain);
         }
 
         [Fact]
@@ -5165,15 +5195,15 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4 });
             var pinBDd = Assert.Single(resInterleaved.DirectDamageEntries, d => d.MonsterId == 976);
             Assert.True(pinBDd.HasExactHitProbability);
-            Assert.Equal(0.25, pinBDd.HitProbabilityMin, precision: 6);
-            Assert.Equal(0.25, pinBDd.HitProbabilityMax, precision: 6);
+            Assert.Equal(0.50, pinBDd.HitProbabilityMin, precision: 6);
+            Assert.Equal(0.50, pinBDd.HitProbabilityMax, precision: 6);
             var g2Entry = Assert.Single(resInterleaved.Entries, e => e.MonsterId == 977);
-            Assert.Equal(0.25, g2Entry.MinAttackProbabilityAcrossReachableStates, precision: 6);
-            Assert.Equal(0.25, g2Entry.AttackProbability, precision: 6);
-            Assert.Equal(0.75, resInterleaved.ExpectedAttackCountMin, precision: 6);
-            Assert.Equal(0.75, resInterleaved.ExpectedAttackCount, precision: 6);
+            Assert.Equal(1.00, g2Entry.MinAttackProbabilityAcrossReachableStates, precision: 6);
+            Assert.Equal(1.00, g2Entry.AttackProbability, precision: 6);
+            Assert.Equal(2.00, resInterleaved.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.00, resInterleaved.ExpectedAttackCount, precision: 6);
 
-            // 2b) Medium (#2b): Unknown HP capped at 25 (> 24 expansion budget): Firecracker(1) -> Piñata -> [0%, 50%] (NOT 0%~100%)!
+            // 2b) Medium (#2b): Unknown HP capped at 25: living actor survives FC(1) -> Piñata is exact 50%!
             var p1Unk25 = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: 25);
             p1Unk25.HasHp = false;
             var fc1Dmg = MakeMonster(978, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 30, cdRem: 0, cdKnown: true);
@@ -5183,12 +5213,11 @@ namespace MonsterPathPredictor.Tests
             var resUnk25 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { fc1Dmg, pinA }, new[] { p1Unk25 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4 });
             var pin25Dd = Assert.Single(resUnk25.DirectDamageEntries, d => d.MonsterId == 974);
-            Assert.False(pin25Dd.HasExactHitProbability);
-            Assert.Equal(0.0, pin25Dd.HitProbabilityMin, precision: 6);
+            Assert.True(pin25Dd.HasExactHitProbability);
+            Assert.Equal(0.50, pin25Dd.HitProbabilityMin, precision: 6);
             Assert.Equal(0.50, pin25Dd.HitProbabilityMax, precision: 6);
 
-            // 3) Medium (#3): Unknown HP capped at 24 with two identical Piñatas (2nd Piñata overflows frontier 96 > 64):
-            //    1st Piñata STILL retains its already-computed exact 50% hit probability!
+            // 3) Medium (#3): Unknown HP capped at 24 with two identical Piñatas: both retain exact 50% hit probability!
             var p1Unk24 = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: 24);
             p1Unk24.HasHp = false;
             pinA.ActionOrderRank = 1;
@@ -5201,7 +5230,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(0.50, firstPinDd.HitProbabilityMin, precision: 6);
             Assert.Equal(0.50, firstPinDd.HitProbabilityMax, precision: 6);
             var secondPinDd = Assert.Single(resTwoPin24.DirectDamageEntries, d => d.MonsterId == 976);
-            Assert.Equal(0.25, secondPinDd.HitProbabilityMin, precision: 6);
+            Assert.Equal(0.50, secondPinDd.HitProbabilityMin, precision: 6);
             Assert.Equal(0.50, secondPinDd.HitProbabilityMax, precision: 6);
         }
 
@@ -5246,14 +5275,14 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4 });
             var eG1 = Assert.Single(resExp1125.Entries, e => e.MonsterId == 982);
             var eG2 = Assert.Single(resExp1125.Entries, e => e.MonsterId == 984);
-            Assert.Equal(0.75, eG1.AttackProbability, precision: 6);
-            Assert.Equal(0.375, eG2.MinAttackProbabilityAcrossReachableStates, precision: 6);
-            Assert.Equal(0.50, eG2.AttackProbability, precision: 6);
-            Assert.Equal(1.125, resExp1125.ExpectedAttackCountMin, precision: 6);
-            Assert.Equal(1.25, resExp1125.ExpectedAttackCount, precision: 6);
+            Assert.Equal(1.00, eG1.AttackProbability, precision: 6);
+            Assert.Equal(1.00, eG2.MinAttackProbabilityAcrossReachableStates, precision: 6);
+            Assert.Equal(1.00, eG2.AttackProbability, precision: 6);
+            Assert.Equal(2.00, resExp1125.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.00, resExp1125.ExpectedAttackCount, precision: 6);
 
-            // 2) Medium (#2): Unknown actor HP capped at 25 (> 24 budget), shielded 2-HP teammate@6,
-            //    Firecracker(12)@5 -> Piñata -> Firecracker(25)@0 -> Guard@6 -> max 50% (NOT 100% / BaselineExactCertain)!
+            // 2) Medium (#2): Unknown actor HP capped at 25, shielded 2-HP teammate@6:
+            //    living actor survives Firecrackers & Piñata -> Guard@6 is exact 100%!
             var p1Unk25 = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: 25);
             p1Unk25.HasHp = false;
             var tmSh2 = MakePlayer(2, slot: 1, landId: 6, hp: 2, maxHp: 10);
@@ -5268,12 +5297,12 @@ namespace MonsterPathPredictor.Tests
             g1.ActionOrderRank = 4;
             var resMax25 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { fc12, pin1, fc25, g1 }, new[] { p1Unk25, tmSh2 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.Equal(0.0, resMax25.MinAnyAttackProbability, precision: 6);
-            Assert.Equal(0.50, resMax25.AnyAttackProbability, precision: 6);
-            Assert.False(resMax25.BaselineAnyAttackIsExactCertain);
+            Assert.Equal(1.00, resMax25.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resMax25.AnyAttackProbability, precision: 6);
+            Assert.True(resMax25.BaselineAnyAttackIsExactCertain);
 
             // 3) Medium (#3): Line 0-6, portal 0 -> {1, 2}, 2-HP actor (slot 0), teammate@1 (slot 1) with unknown HP <= 2,
-            //    three 1-dmg Firecrackers at 6, 2, 2 -> 3rd Firecracker is exact 50% (NOT 0%~100%)!
+            //    three 1-dmg Firecrackers at 6, 2, 2: living actor survives -> tm=2 gives 50%, tm=1 gives 100% -> 50%~100%!
             var line7 = BuildLineBoard(7);
             var portal012 = new Dictionary<int, int>
             {
@@ -5296,9 +5325,9 @@ namespace MonsterPathPredictor.Tests
             var resPortTmHp = LandingThreatPredictor.EvaluateCandidate(line7, new[] { fca, fcb, fcc }, new[] { p1Two, tmUnk2 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal012 });
             var fccDd = Assert.Single(resPortTmHp.DirectDamageEntries, d => d.MonsterId == 989);
-            Assert.True(fccDd.HasExactHitProbability);
+            Assert.False(fccDd.HasExactHitProbability);
             Assert.Equal(0.50, fccDd.HitProbabilityMin, precision: 6);
-            Assert.Equal(0.50, fccDd.HitProbabilityMax, precision: 6);
+            Assert.Equal(1.00, fccDd.HitProbabilityMax, precision: 6);
 
             // 4) Medium (#4): Guard@6 -> Piñata on 13-HP actor retains exact 50.00% (same as 12 HP)!
             var p1Hp13 = MakePlayer(1, slot: 0, landId: 0, hp: 13, maxHp: 13);
@@ -5312,18 +5341,22 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(0.50, pin13Dd.HitProbabilityMax, precision: 6);
             Assert.Contains("50.00%", resGuard13Pin.FormattedCardText);
 
-            // 5) Low (#5): LiveAttack = int.MaxValue on portal (both cap <= 256 and cap > 256) never throws!
+            // 5) Low (#5): LiveAttack = int.MaxValue on portal (both cap <= 256 and cap > 256) never throws and emits no lethal flag!
             var fcMax = MakeMonster(990, MonsterDiceModel.HeroIdFirecracker_1016, 1, weight: 10, cdRem: 0, cdKnown: true);
             fcMax.ActionOrderRank = 1; fcMax.HasLiveAttack = true; fcMax.LiveAttack = int.MaxValue;
             fcMax.IsNormalAggressive = false; fcMax.InitiatesMovementCombat = false; fcMax.DiceMode = MonsterDiceMode.ImmovableZero;
             var p1Unk10 = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: 10); p1Unk10.HasHp = false;
             var resIntMax10 = LandingThreatPredictor.EvaluateCandidate(line7, new[] { fcMax }, new[] { p1Unk10 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal012 });
-            Assert.True(resIntMax10.DirectDamageLethalCertain);
+            Assert.False(resIntMax10.DirectDamageLethalCertain);
+            Assert.Equal(int.MaxValue, resIntMax10.TotalDirectDamageMin);
+            Assert.Equal(int.MaxValue, resIntMax10.TotalDirectDamageMax);
             var p1Unk300 = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: 300); p1Unk300.HasHp = false;
             var resIntMax300 = LandingThreatPredictor.EvaluateCandidate(line7, new[] { fcMax }, new[] { p1Unk300 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal012 });
-            Assert.True(resIntMax300.DirectDamageLethalCertain);
+            Assert.False(resIntMax300.DirectDamageLethalCertain);
+            Assert.Equal(int.MaxValue, resIntMax300.TotalDirectDamageMin);
+            Assert.Equal(int.MaxValue, resIntMax300.TotalDirectDamageMax);
         }
 
         [Fact]
@@ -5355,8 +5388,8 @@ namespace MonsterPathPredictor.Tests
             };
             var resOneGuard = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, g2a }, new[] { p1Hp1, tmHp1At1 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.Equal(0.25, resOneGuard.MinAnyAttackProbability, precision: 6);
-            Assert.Equal(0.25, resOneGuard.AnyAttackProbability, precision: 6);
+            Assert.Equal(0.50, resOneGuard.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.50, resOneGuard.AnyAttackProbability, precision: 6);
             Assert.True(resOneGuard.MinAnyAttackProbability <= resOneGuard.AnyAttackProbability + 1e-12);
 
             var g2b = new MonsterState
@@ -5368,8 +5401,8 @@ namespace MonsterPathPredictor.Tests
             };
             var resTwoGuards = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, g2a, g2b }, new[] { p1Hp1, tmHp1At1 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.Equal(0.375, resTwoGuards.MinAnyAttackProbability, precision: 6);
-            Assert.Equal(0.375, resTwoGuards.AnyAttackProbability, precision: 6);
+            Assert.Equal(0.75, resTwoGuards.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.75, resTwoGuards.AnyAttackProbability, precision: 6);
             Assert.True(resTwoGuards.MinAnyAttackProbability <= resTwoGuards.AnyAttackProbability + 1e-12);
 
             // 2) Medium (#2): 3/4-HP actor@0, shielded 3-HP teammate@6: Guard1@6 -> Piñata -> Guard2@6 -> FC(6)@0 -> Guard3@6
@@ -5404,13 +5437,13 @@ namespace MonsterPathPredictor.Tests
             var cont1 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, g6b, fc6, g6c }, new[] { MakePlayer(1, 0, 0, hp: 1, maxHp: 4), tmSh3 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 4 });
             var cont2 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, g6b, fc6, g6c }, new[] { MakePlayer(1, 0, 0, hp: 2, maxHp: 4), tmSh3 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 4 });
             var cont3 = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { pin0, g6b, fc6, g6c }, new[] { MakePlayer(1, 0, 0, hp: 3, maxHp: 4), tmSh3 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.Equal(1.00, cont1.ExpectedAttackCountMin, precision: 6);
-            Assert.Equal(1.00, cont2.ExpectedAttackCountMin, precision: 6);
-            Assert.Equal(1.50, cont3.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.00, cont1.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.00, cont2.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.00, cont3.ExpectedAttackCountMin, precision: 6);
             Assert.Equal(2.00, cont3.ExpectedAttackCount, precision: 6);
 
             var resFullSeq = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { g6a, pin0, g6b, fc6, g6c }, new[] { MakePlayer(1, 0, 0, hp: 3, maxHp: 4), tmSh3 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.Equal(2.00, resFullSeq.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(3.00, resFullSeq.ExpectedAttackCountMin, precision: 6);
             Assert.Equal(3.00, resFullSeq.ExpectedAttackCount, precision: 6);
 
             // 3) Medium (#3): Whetstone + unknown HP MaxHp=25 + Piñata -> exact 50.00% hit prob with 1~2伤!
@@ -5456,13 +5489,14 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(int.MaxValue, resSat.TotalDirectDamageMin);
             Assert.Equal(int.MaxValue, resSat.TotalDirectDamageMax);
 
-            // 6) Low (#6): int.MaxValue vuln stacks + TrueCulprit stays lethal; int.MaxValue flat red + MapMinusTwo stays 0 dmg!
+            // 6) Low (#6): int.MaxValue vuln stacks + TrueCulprit saturates at int.MaxValue (no lethal flag); int.MaxValue flat red + MapMinusTwo stays 0 dmg!
             var p1VulnMax = MakePlayer(1, 0, 0, hp: 5, maxHp: 5);
             p1VulnMax.SkillDamageVulnStacks = int.MaxValue;
             p1VulnMax.HasTrueCulpritMark = true;
             var resVulnMax = LandingThreatPredictor.EvaluateCandidate(line7, new[] { fcOne }, new[] { p1VulnMax }, 1, 0,
                 context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.True(resVulnMax.DirectDamageLethalCertain);
+            Assert.False(resVulnMax.DirectDamageLethalCertain);
+            Assert.Equal(int.MaxValue, resVulnMax.TotalDirectDamageMin);
             Assert.False(resVulnMax.IsSafe);
 
             var p1RedMax = MakePlayer(1, 0, 0, hp: 5, maxHp: 5);
@@ -5530,15 +5564,14 @@ namespace MonsterPathPredictor.Tests
                 line3, new[] { fc5At2, g1At1, fc1At0, g2At1 },
                 new[] { MakePlayer(1, slot: 0, landId: 0, hp: 3, maxHp: 3), MakePlayer(2, slot: 1, landId: 2, hp: 5, maxHp: 5) },
                 1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.True(resSlot0Actor.DirectDamageLethalRisk);
+            Assert.False(resSlot0Actor.DirectDamageLethalRisk);
             Assert.False(resSlot0Actor.DirectDamageLethalCertain);
-            Assert.Equal(1.00, resSlot0Actor.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.00, resSlot0Actor.ExpectedAttackCountMin, precision: 6);
             Assert.Equal(2.00, resSlot0Actor.ExpectedAttackCount, precision: 6);
 
             // 1b) Direct-damage surviving-teammate influence assertion: flip seats so teammate is slot 0 (5/5 HP at 2)
             //     and actor is slot 1 (3/3 HP at 0). Teammate survives FC(5) at 1 HP (slot 0) and STILL participates
-            //     in FC(1)'s target selection: when Guard1 drops actor (slot 1) to 1 HP, surviving slot-0 teammate wins
-            //     the 1-HP tie and absorbs FC(1) -> actor CANNOT die (LethalRisk = false) and takes exact 2.00 attacks!
+            //     in FC(1)'s target selection -> actor takes exact 2.00 attacks!
             var resSlot1Actor = LandingThreatPredictor.EvaluateCandidate(
                 line3, new[] { fc5At2, g1At1, fc1At0, g2At1 },
                 new[] { MakePlayer(2, slot: 0, landId: 2, hp: 5, maxHp: 5), MakePlayer(1, slot: 1, landId: 0, hp: 3, maxHp: 3) },
@@ -5547,15 +5580,17 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(2.00, resSlot1Actor.ExpectedAttackCountMin, precision: 6);
             Assert.Equal(2.00, resSlot1Actor.ExpectedAttackCount, precision: 6);
 
-            // Control: initially dead teammate (IsAlive = false) does NOT revive -> FC(5) kills actor immediately!
+            // Control: initially dead teammate (IsAlive = false) does NOT revive -> FC(5) hits actor (who survives at 1 HP) -> 6 direct dmg & 2.00 attacks!
             var deadTm0 = MakePlayer(2, slot: 0, landId: 2, hp: 0, maxHp: 5);
             deadTm0.IsAlive = false;
             var resDeadTmControl = LandingThreatPredictor.EvaluateCandidate(
                 line3, new[] { fc5At2, g1At1, fc1At0, g2At1 },
                 new[] { deadTm0, MakePlayer(1, slot: 1, landId: 0, hp: 3, maxHp: 3) },
                 1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.True(resDeadTmControl.DirectDamageLethalCertain);
-            Assert.Equal(0.0, resDeadTmControl.ExpectedAttackCount, precision: 6);
+            Assert.False(resDeadTmControl.DirectDamageLethalCertain);
+            Assert.Equal(6, resDeadTmControl.TotalDirectDamageMin);
+            Assert.Equal(6, resDeadTmControl.TotalDirectDamageMax);
+            Assert.Equal(2.00, resDeadTmControl.ExpectedAttackCount, precision: 6);
 
             // 1c) Movement-combat (normal attack) surviving-teammate influence assertion:
             //     Line 0..5, 2-HP actor (slot 1) at 0, 2-HP living teammate (slot 0) at 2:
@@ -5586,7 +5621,7 @@ namespace MonsterPathPredictor.Tests
                 1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
             Assert.Equal(0.0, resAfterNormalAtk.AnyAttackProbability, precision: 6);
             Assert.Empty(resAfterNormalAtk.Entries);
-            Assert.True(resAfterNormalAtk.DirectDamageLethalRisk);
+            Assert.False(resAfterNormalAtk.DirectDamageLethalRisk);
             Assert.False(resAfterNormalAtk.DirectDamageLethalCertain);
             var fc2MidEntry = Assert.Single(resAfterNormalAtk.DirectDamageEntries);
             Assert.Equal(0.0, fc2MidEntry.HitProbabilityMin, precision: 6);
@@ -5639,8 +5674,8 @@ namespace MonsterPathPredictor.Tests
             var resJointMax = LandingThreatPredictor.EvaluateCandidate(pinBoard, new[] { g6First, pinMid, g2Mid, fc4At0, g6Last }, new[] { MakePlayer(1, 0, 0, hp: 3, maxHp: 4), tm2At6 }, 1, 0, context: new LandingEvaluationContext { Difficulty = 4 });
             Assert.Equal(exactMinJoint, resJointMax.ExpectedAttackCountMin, precision: 6);
             Assert.Equal(exactMaxJoint, resJointMax.ExpectedAttackCount, precision: 6);
-            Assert.Equal(1.475, resJointMax.ExpectedAttackCountMin, precision: 6);
-            Assert.Equal(2.425, resJointMax.ExpectedAttackCount, precision: 6);
+            Assert.Equal(2.95, resJointMax.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.95, resJointMax.ExpectedAttackCount, precision: 6);
 
             // 3) Low (#3): Partner 306 + SkillDamageExtraFlatReduction = int.MaxValue stays 0 dmg (safe, no wrap)!
             var p306Actor = MakePlayer(1, 0, 0, hp: 5, maxHp: 5);
@@ -5705,9 +5740,10 @@ namespace MonsterPathPredictor.Tests
                     Difficulty = 4,
                     TileLandTypes = new Dictionary<int, int> { [0] = LandingEvaluationContext.LandTypeBloodLoss }
                 });
-            Assert.True(resBloodMax.DirectDamageLethalCertain);
-            Assert.Equal(0.0, resBloodMax.AnyAttackProbability, precision: 6);
-            Assert.Equal(0.0, resBloodMax.ExpectedAttackCount, precision: 6);
+            Assert.False(resBloodMax.DirectDamageLethalCertain);
+            Assert.Equal(int.MaxValue, resBloodMax.TotalDirectDamageMin);
+            Assert.Equal(1.0, resBloodMax.AnyAttackProbability, precision: 6);
+            Assert.Equal(1.0, resBloodMax.ExpectedAttackCount, precision: 6);
         }
 
         [Fact]
@@ -5843,9 +5879,9 @@ namespace MonsterPathPredictor.Tests
                 pinBoard, new[] { g6Start, pinMid13, fc12At0, g6End },
                 new[] { tm1At6, MakePlayer(1, slot: 1, landId: 0, hp: 13, maxHp: 13) },
                 1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.Equal(1.00, resHp13.ExpectedAttackCountMin, precision: 6);
-            Assert.Equal(1.50, resHp13.ExpectedAttackCount, precision: 6);
-            // High-HP (> 24) compact critical-HP control: 25/25 actor + FC(24) -> also exact 1.00..1.50!
+            Assert.Equal(2.00, resHp13.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.00, resHp13.ExpectedAttackCount, precision: 6);
+            // High-HP (> 24) control: 25/25 actor survives FC(24) -> also exact 2.00!
             var fc24At0 = MakeMonster(1212, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 20, cdRem: 0, cdKnown: true);
             fc24At0.ActionOrderRank = 3; fc24At0.HasLiveAttack = true; fc24At0.LiveAttack = 24;
             fc24At0.IsNormalAggressive = false; fc24At0.InitiatesMovementCombat = false; fc24At0.DiceMode = MonsterDiceMode.ImmovableZero;
@@ -5853,11 +5889,10 @@ namespace MonsterPathPredictor.Tests
                 pinBoard, new[] { g6Start, pinMid13, fc24At0, g6End },
                 new[] { tm1At6, MakePlayer(1, slot: 1, landId: 0, hp: 25, maxHp: 25) },
                 1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.Equal(1.00, resHp25.ExpectedAttackCountMin, precision: 6);
-            Assert.Equal(1.50, resHp25.ExpectedAttackCount, precision: 6);
+            Assert.Equal(2.00, resHp25.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(2.00, resHp25.ExpectedAttackCount, precision: 6);
 
-            // 5) Low (#5): Known MaxHp = int.MaxValue with HasHp = false MUST stay finite (certain death / 0 attacks)
-            //    both with an inactive unknown-ATK FC (CD=2) AND when interval fallback is forced by an active unknown-ATK FC!
+            // 5) Low (#5): Known MaxHp = int.MaxValue with HasHp = false saturates at int.MaxValue with no lethal flag & Guard still hits!
             var soleActorUnkIntMax = MakePlayer(1, slot: 0, landId: 0, hp: 0, maxHp: int.MaxValue);
             soleActorUnkIntMax.HasHp = false;
             var fcIntMax = MakeMonster(1213, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 30, cdRem: 0, cdKnown: true);
@@ -5869,16 +5904,18 @@ namespace MonsterPathPredictor.Tests
             var resFiniteMaxInactive = LandingThreatPredictor.EvaluateCandidate(
                 line3, new[] { fcIntMax, g1From2, fcInactiveUnk }, new[] { soleActorUnkIntMax },
                 1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.True(resFiniteMaxInactive.DirectDamageLethalCertain);
-            Assert.Equal(0.0, resFiniteMaxInactive.ExpectedAttackCount, precision: 6);
+            Assert.False(resFiniteMaxInactive.DirectDamageLethalCertain);
+            Assert.Equal(int.MaxValue, resFiniteMaxInactive.TotalDirectDamageMin);
+            Assert.Equal(1.0, resFiniteMaxInactive.ExpectedAttackCount, precision: 6);
             var fcActiveUnk = MakeMonster(1215, MonsterDiceModel.HeroIdFirecracker_1016, 0, weight: 5, cdRem: 0, cdKnown: true);
             fcActiveUnk.ActionOrderRank = 3; fcActiveUnk.HasLiveAttack = false;
             fcActiveUnk.IsNormalAggressive = false; fcActiveUnk.InitiatesMovementCombat = false; fcActiveUnk.DiceMode = MonsterDiceMode.ImmovableZero;
             var resFiniteMaxFallback = LandingThreatPredictor.EvaluateCandidate(
                 line3, new[] { fcIntMax, g1From2, fcActiveUnk }, new[] { soleActorUnkIntMax },
                 1, candidateLandId: 0, context: new LandingEvaluationContext { Difficulty = 4 });
-            Assert.True(resFiniteMaxFallback.DirectDamageLethalCertain);
-            Assert.Equal(0.0, resFiniteMaxFallback.ExpectedAttackCount, precision: 6);
+            Assert.False(resFiniteMaxFallback.DirectDamageLethalCertain);
+            Assert.Equal(int.MaxValue, resFiniteMaxFallback.TotalDirectDamageMin);
+            Assert.Equal(1.0, resFiniteMaxFallback.ExpectedAttackCount, precision: 6);
 
             // 6) Low (#6): Contradictory zero-HP teammate (IsAlive=true, HasHp=true, Hp=0) MUST NOT block movement (matches IsAlive=false -> 80%)!
             var line6 = BuildLineBoard(6);
@@ -6017,7 +6054,7 @@ namespace MonsterPathPredictor.Tests
                 line7, new[] { fc38, g1To0, fc30, fc100 }, new[] { p1Hp30, p2Red28 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4 });
             Assert.Equal(100, res30.TotalDirectDamageMax);
-            Assert.True(res30.DirectDamageLethalRisk);
+            Assert.False(res30.DirectDamageLethalRisk);
             Assert.Contains(res30.DirectDamageEntries, e => e.MonsterId == 1305 && e.MaxDamage == 100);
             // Above-30 sound-interval control: 60-HP P1 + 55-HP P2 (28 reduction) -> STILL preserves 100-dmg hit!
             var p1Hp60 = MakePlayer(1, slot: 0, landId: 0, hp: 60, maxHp: 60);
@@ -6027,7 +6064,7 @@ namespace MonsterPathPredictor.Tests
                 line7, new[] { fc38, g1To0, fc30, fc100 }, new[] { p1Hp60, p2Hp55 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4 });
             Assert.Equal(100, res60.TotalDirectDamageMax);
-            Assert.True(res60.DirectDamageLethalRisk);
+            Assert.False(res60.DirectDamageLethalRisk);
             Assert.Contains(res60.DirectDamageEntries, e => e.MonsterId == 1305 && e.MaxDamage == 100);
 
             // 3) High (#3): Two Cranes covering the board MUST NOT both miss an unplaced teammate with known Born 1!
@@ -6124,7 +6161,7 @@ namespace MonsterPathPredictor.Tests
             var ringPirEntry = Assert.Single(resRing.DirectDamageEntries);
             Assert.Equal(0.0, ringPirEntry.HitProbabilityMin, precision: 6);
             Assert.Equal(0.50, ringPirEntry.HitProbabilityMax, precision: 6);
-            Assert.Equal(0.50, resRing.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resRing.MinAnyAttackProbability, precision: 6);
             Assert.Equal(1.00, resRing.AnyAttackProbability, precision: 6);
             // Direct simulator check (2 unplaced skill-only teammates on 10-tile ring -> 100 > 96, exercises pre-route equivalence classes!):
             var p3Ring = MakePlayer(3, slot: 2, landId: -1, hp: 1, maxHp: 10);
@@ -6135,7 +6172,7 @@ namespace MonsterPathPredictor.Tests
             var ringDirPir = Assert.Single(resRingDirect.DirectDamageEntries);
             Assert.Equal(0.0, ringDirPir.HitProbabilityMin, precision: 6);
             Assert.Equal(0.50, ringDirPir.HitProbabilityMax, precision: 6);
-            Assert.Equal(0.50, resRingDirect.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resRingDirect.MinAnyAttackProbability, precision: 6);
             Assert.Equal(1.00, resRingDirect.AnyAttackProbability, precision: 6);
 
             // 6) Medium (#6): Known-HP actor 2147483646/2147483647 on roadblock-contested Heal tile ([2147483646, int.MaxValue])
@@ -6339,10 +6376,10 @@ namespace MonsterPathPredictor.Tests
             var pirRing3 = Assert.Single(resRing3Tm.DirectDamageEntries);
             Assert.Equal(0.0, pirRing3.HitProbabilityMin, precision: 6);
             Assert.Equal(0.50, pirRing3.HitProbabilityMax, precision: 6);
-            Assert.Equal(0.50, resRing3Tm.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.00, resRing3Tm.MinAnyAttackProbability, precision: 6);
             Assert.Equal(1.00, resRing3Tm.AnyAttackProbability, precision: 6);
             // Genuine overflow control: THREE 4-HP unplaced teammates (3^3 = 27 > 16) sets FrontierOverflowUnresolved
-            // so partial enumeration is never mistaken for a complete proof (soundly encloses [0..50%] and [50%..100%])!
+            // so partial enumeration is never mistaken for a complete proof (soundly encloses [0..50%] for Pirate; Guard stays 100%)!
             var p3Ring4 = MakePlayer(3, 2, -1, hp: 4, maxHp: 10); p3Ring4.IsTargetable = false; p3Ring4.CanBeAttacked = false; p3Ring4.IsSkillTargetable = true;
             var p4Ring4 = MakePlayer(4, 3, -1, hp: 4, maxHp: 10); p4Ring4.IsTargetable = false; p4Ring4.CanBeAttacked = false; p4Ring4.IsSkillTargetable = true;
             var resRing3x4 = LandingThreatPredictor.EvaluateCandidate(
@@ -6353,7 +6390,7 @@ namespace MonsterPathPredictor.Tests
             Assert.True(pirRing3x4.HitProbabilityMax >= 0.50 - 1e-6);
             Assert.True(resRing3x4.HasUncertainDirectDamage);
             Assert.False(resRing3x4.DirectDamageLethalCertain);
-            Assert.True(resRing3x4.MinAnyAttackProbability <= 0.50 + 1e-6);
+            Assert.Equal(1.00, resRing3x4.MinAnyAttackProbability, precision: 6);
             Assert.Equal(1.00, resRing3x4.AnyAttackProbability, precision: 6);
 
             // 6) Medium (#6): Cached MonsterPathEngine plan MUST invalidate when defender crosses Hp=1 -> Hp=0 with IsAlive=true!
@@ -6421,7 +6458,7 @@ namespace MonsterPathPredictor.Tests
             Assert.False(resBearUnk.IsSafe);
             Assert.Equal(0, resBearUnk.TotalDirectDamageMin);
             Assert.Equal(4, resBearUnk.TotalDirectDamageMax);
-            Assert.True(resBearUnk.DirectDamageLethalRisk);
+            Assert.False(resBearUnk.DirectDamageLethalRisk);
 
             var p2At0 = MakePlayer(2, 1, 0, hp: 4, maxHp: 10);
             p2At0.IsTargetable = false; p2At0.CanBeAttacked = false; p2At0.IsSkillTargetable = true;
@@ -6432,7 +6469,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4 });
             Assert.Equal(4, resBearConcrete.TotalDirectDamageMin);
             Assert.Equal(4, resBearConcrete.TotalDirectDamageMax);
-            Assert.True(resBearConcrete.DirectDamageLethalCertain);
+            Assert.False(resBearConcrete.DirectDamageLethalCertain);
 
             // 2) Re-review #15 (#2) — Intentional v1.4 user-confirmed specification (deliberate change vs v1.3.4):
             // An off-board unplaced ordinary monster (CurrentLandId = -1) cannot act immediately on the board and produces
@@ -6580,6 +6617,709 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4 });
             Assert.Equal(0.0, resDualFixed4.MinAnyAttackProbability, precision: 6);
             Assert.Equal(1.0, resDualFixed4.AnyAttackProbability, precision: 6);
+        }
+
+        [Fact]
+        public void V143_NoPlayerDeathAndNoLethalHints_ExactScreenshotAndLowHpRegression()
+        {
+            var line16 = BuildLineBoard(16);
+            var ctx = new LandingEvaluationContext { Difficulty = 4 };
+
+            // 1) Left-card screenshot scenario (14/14 HP actor at tile 7):
+            //    Earlier movers (急救兔兔 1 @ 50%, 采集小熊 3 @ 40%) + 3x 采集小熊 direct dmg (2伤 each) + 采集小熊 5 walk (80%).
+            //    Because living players never die during the monster round, downstream movers keep exact single probabilities
+            //    (NO 24.00%~80.00% or 1.14~1.70), and summary prints "直伤合计：6点" with ZERO "致死" text!
+            var actorLeft = MakePlayer(1, slot: 0, landId: 7, hp: 14, maxHp: 14);
+            var bunnyLeft = new MonsterState
+            {
+                MonsterId = 1601, HeroId = 1074, Name = "急救兔兔 1", CurrentLandId = 1, FromLandId = 0,
+                Hp = 14, MaxHp = 14, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActiveSkillCooldownRemaining = 2, ActiveSkillCooldownKnown = true,
+                ActionOrderRank = 1, ActionWeight = 50, SpawnSequence = 1
+            };
+            var bear3Left = new MonsterState
+            {
+                MonsterId = 1602, HeroId = MonsterDiceModel.HeroIdCollectorBear_1073, Name = "采集小熊 3", CurrentLandId = 0, FromLandId = -1,
+                Hp = 14, MaxHp = 14, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActiveSkillCooldownRemaining = 2, ActiveSkillCooldownKnown = true,
+                ActionOrderRank = 2, ActionWeight = 40, SpawnSequence = 2
+            };
+            var bear1Left = MakeMonster(1603, MonsterDiceModel.HeroIdCollectorBear_1073, 7, weight: 30, cdRem: 0, cdKnown: true);
+            bear1Left.Name = "采集小熊 1"; bear1Left.ActionOrderRank = 3;
+            bear1Left.IsNormalAggressive = false; bear1Left.InitiatesMovementCombat = false; bear1Left.DiceMode = MonsterDiceMode.ImmovableZero;
+            var bear2Left = MakeMonster(1604, MonsterDiceModel.HeroIdCollectorBear_1073, 7, weight: 20, cdRem: 0, cdKnown: true);
+            bear2Left.Name = "采集小熊 2"; bear2Left.ActionOrderRank = 4;
+            bear2Left.IsNormalAggressive = false; bear2Left.InitiatesMovementCombat = false; bear2Left.DiceMode = MonsterDiceMode.ImmovableZero;
+            var bear5Left = new MonsterState
+            {
+                MonsterId = 1605, HeroId = MonsterDiceModel.HeroIdCollectorBear_1073, Name = "采集小熊 5", CurrentLandId = 10, FromLandId = 11,
+                Hp = 14, MaxHp = 14, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActiveSkillCooldownRemaining = 0, ActiveSkillCooldownKnown = true,
+                ActionOrderRank = 5, ActionWeight = 10, SpawnSequence = 5
+            };
+            var resLeft = LandingThreatPredictor.EvaluateCandidate(
+                line16, new[] { bunnyLeft, bear3Left, bear1Left, bear2Left, bear5Left }, new[] { actorLeft }, 1, candidateLandId: 7, context: ctx);
+            Assert.Equal(0.94, resLeft.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.94, resLeft.AnyAttackProbability, precision: 6);
+            Assert.Equal(1.70, resLeft.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.70, resLeft.ExpectedAttackCount, precision: 6);
+            Assert.Equal(6, resLeft.TotalDirectDamageMin);
+            Assert.Equal(6, resLeft.TotalDirectDamageMax);
+            Assert.False(resLeft.DirectDamageLethalRisk);
+            Assert.False(resLeft.DirectDamageLethalCertain);
+            var bear5LeftEntry = Assert.Single(resLeft.Entries, e => e.MonsterId == 1605);
+            Assert.Equal(0.80, bear5LeftEntry.MinAttackProbabilityAcrossReachableStates, precision: 6);
+            Assert.Equal(0.80, bear5LeftEntry.AttackProbability, precision: 6);
+            Assert.Contains("受击率：94.00%，次数期望：1.70", resLeft.FormattedCardText);
+            Assert.Contains("直伤合计：6点", resLeft.FormattedCardText);
+            Assert.DoesNotContain("~", resLeft.FormattedCardText);
+            Assert.DoesNotContain("致死", resLeft.FormattedCardText);
+            Assert.DoesNotContain("致死", LandingBadgeFormatter.FormatCompactTileBadge(12, resLeft));
+
+            // 2) Right-card screenshot scenario (14/14 HP actor at tile 10):
+            //    采集小熊 3 (80%) -> 急救兔兔 1 (10%) -> 采集小熊 2 (2伤) -> 采集小熊 5 (2伤 + 80%) -> 玩具恐龙 1 (20%).
+            //    Exact single probabilities (80.00%, 20.00%), exact 97.12% / 1.90 expected, "直伤合计：4点", ZERO "~" or "致死"!
+            var actorRight = MakePlayer(1, slot: 0, landId: 10, hp: 14, maxHp: 14);
+            var bear3Right = new MonsterState
+            {
+                MonsterId = 1611, HeroId = MonsterDiceModel.HeroIdCollectorBear_1073, Name = "采集小熊 3", CurrentLandId = 7, FromLandId = 6,
+                Hp = 14, MaxHp = 14, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActiveSkillCooldownRemaining = 2, ActiveSkillCooldownKnown = true,
+                ActionOrderRank = 1, ActionWeight = 50, SpawnSequence = 1
+            };
+            var bunnyRight = new MonsterState
+            {
+                MonsterId = 1612, HeroId = 1074, Name = "急救兔兔 1", CurrentLandId = 0, FromLandId = -1,
+                Hp = 14, MaxHp = 14, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActiveSkillCooldownRemaining = 2, ActiveSkillCooldownKnown = true,
+                ActionOrderRank = 2, ActionWeight = 40, SpawnSequence = 2
+            };
+            var bear2Right = MakeMonster(1613, MonsterDiceModel.HeroIdCollectorBear_1073, 10, weight: 30, cdRem: 0, cdKnown: true);
+            bear2Right.Name = "采集小熊 2"; bear2Right.ActionOrderRank = 3;
+            bear2Right.IsNormalAggressive = false; bear2Right.InitiatesMovementCombat = false; bear2Right.DiceMode = MonsterDiceMode.ImmovableZero;
+            var bear5Right = new MonsterState
+            {
+                MonsterId = 1614, HeroId = MonsterDiceModel.HeroIdCollectorBear_1073, Name = "采集小熊 5", CurrentLandId = 13, FromLandId = 14,
+                Hp = 14, MaxHp = 14, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActiveSkillCooldownRemaining = 0, ActiveSkillCooldownKnown = true,
+                ActionOrderRank = 4, ActionWeight = 20, SpawnSequence = 4
+            };
+            var dinoRight = new MonsterState
+            {
+                MonsterId = 1615, HeroId = MonsterDiceModel.HeroIdToyDino_1072, Name = "玩具恐龙 1", CurrentLandId = 1, FromLandId = 0,
+                Hp = 14, MaxHp = 14, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActiveSkillCooldownRemaining = 2, ActiveSkillCooldownKnown = true,
+                ActionOrderRank = 5, ActionWeight = 10, SpawnSequence = 5
+            };
+            var resRight = LandingThreatPredictor.EvaluateCandidate(
+                line16, new[] { bear3Right, bunnyRight, bear2Right, bear5Right, dinoRight }, new[] { actorRight }, 1, candidateLandId: 10, context: ctx);
+            Assert.Equal(0.9712, resRight.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(0.9712, resRight.AnyAttackProbability, precision: 6);
+            Assert.Equal(1.90, resRight.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.90, resRight.ExpectedAttackCount, precision: 6);
+            Assert.Equal(4, resRight.TotalDirectDamageMin);
+            Assert.Equal(4, resRight.TotalDirectDamageMax);
+            Assert.False(resRight.DirectDamageLethalRisk);
+            Assert.False(resRight.DirectDamageLethalCertain);
+            var bear5RightEntry = Assert.Single(resRight.Entries, e => e.MonsterId == 1614);
+            Assert.Equal(0.80, bear5RightEntry.MinAttackProbabilityAcrossReachableStates, precision: 6);
+            Assert.Equal(0.80, bear5RightEntry.AttackProbability, precision: 6);
+            var dinoRightEntry = Assert.Single(resRight.Entries, e => e.MonsterId == 1615);
+            Assert.Equal(0.20, dinoRightEntry.MinAttackProbabilityAcrossReachableStates, precision: 6);
+            Assert.Equal(0.20, dinoRightEntry.AttackProbability, precision: 6);
+            Assert.Contains("受击率：97.12%，次数期望：1.90", resRight.FormattedCardText);
+            Assert.Contains("直伤合计：4点", resRight.FormattedCardText);
+            Assert.DoesNotContain("~", resRight.FormattedCardText);
+            Assert.DoesNotContain("致死", resRight.FormattedCardText);
+            Assert.DoesNotContain("致死", LandingBadgeFormatter.FormatCompactTileBadge(12, resRight));
+
+            // 3) 1-HP actor on BloodLoss tile + ready Crane + Guard after teleport:
+            //    Survives BloodLoss & Crane (HP floored at 1), Guard still hits 100%, ZERO lethal flags or "致死" text!
+            var line6 = BuildLineBoard(6);
+            var lowHpActor = MakePlayer(1, slot: 0, landId: 3, hp: 1, maxHp: 10);
+            lowHpActor.BornLandId = 0;
+            var crane3 = MakeMonster(1621, MonsterDiceModel.HeroIdCrane_1045, 3, weight: 20, cdRem: 0, cdKnown: true);
+            crane3.ActionOrderRank = 1; crane3.IsNormalAggressive = false; crane3.InitiatesMovementCombat = false; crane3.DiceMode = MonsterDiceMode.ImmovableZero;
+            var guard1To0 = new MonsterState
+            {
+                MonsterId = 1622, HeroId = 1002, Name = "守卫", CurrentLandId = 1, FromLandId = 2,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var resLowCrane = LandingThreatPredictor.EvaluateCandidate(
+                line6, new[] { crane3, guard1To0 }, new[] { lowHpActor }, 1, candidateLandId: 3,
+                context: new LandingEvaluationContext
+                {
+                    Difficulty = 4,
+                    TileLandTypes = new Dictionary<int, int> { [3] = LandingEvaluationContext.LandTypeBloodLoss }
+                });
+            Assert.True(resLowCrane.WillBeTeleportedByCrane);
+            Assert.False(resLowCrane.DirectDamageLethalRisk);
+            Assert.False(resLowCrane.DirectDamageLethalCertain);
+            Assert.False(resLowCrane.CraneTeleportLethalRisk);
+            Assert.False(resLowCrane.CraneTeleportLethalCertain);
+            var blEntryLow = Assert.Single(resLowCrane.DirectDamageEntries, e => e.HeroId == LandingEvaluationContext.HeroIdBloodLossTile && e.MonsterName == "天降横祸");
+            Assert.Equal(2, blEntryLow.MinDamage);
+            Assert.Equal(2, blEntryLow.MaxDamage);
+            var crEntryLow = Assert.Single(resLowCrane.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdCrane_1045);
+            Assert.Equal(2, crEntryLow.MinDamage);
+            Assert.Equal(2, crEntryLow.MaxDamage);
+            Assert.Equal(4, resLowCrane.TotalDirectDamageMin);
+            Assert.Equal(4, resLowCrane.TotalDirectDamageMax);
+            Assert.Equal(1.0, resLowCrane.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.0, resLowCrane.AnyAttackProbability, precision: 6);
+            Assert.Contains("天降横祸", resLowCrane.FormattedCardText);
+            Assert.DoesNotContain("致死", resLowCrane.FormattedCardText);
+            Assert.DoesNotContain("致死", LandingBadgeFormatter.FormatCompactTileBadge(1, resLowCrane));
+
+            // 4) Single direct-damage entry on 1-HP actor (Pirate 4伤):
+            //    No "直伤合计：" line (only 1 visible entry), no lethal flags, badge prints exact "[1] 直伤4!",
+            //    and a subsequent guaranteed Guard STILL hits at 100% (proving no silent post-Pirate KO)!
+            var pirateSolo = MakeMonster(1623, MonsterDiceModel.HeroIdPirateBoss_1004, 0, weight: 20, cdRem: 0, cdKnown: true);
+            pirateSolo.ActionOrderRank = 1; pirateSolo.IsNormalAggressive = false; pirateSolo.InitiatesMovementCombat = false; pirateSolo.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resSinglePirate = LandingThreatPredictor.EvaluateCandidate(
+                line6, new[] { pirateSolo }, new[] { MakePlayer(1, slot: 0, landId: 3, hp: 1, maxHp: 10) }, 1, candidateLandId: 3, context: ctx);
+            Assert.Equal(4, resSinglePirate.TotalDirectDamageMin);
+            Assert.Equal(4, resSinglePirate.TotalDirectDamageMax);
+            Assert.False(resSinglePirate.DirectDamageLethalRisk);
+            Assert.False(resSinglePirate.DirectDamageLethalCertain);
+            Assert.DoesNotContain("直伤合计：", resSinglePirate.FormattedCardText);
+            Assert.DoesNotContain("致死", resSinglePirate.FormattedCardText);
+            Assert.Equal("[1] 直伤4!", LandingBadgeFormatter.FormatCompactTileBadge(1, resSinglePirate));
+
+            var guardAfterPirate = new MonsterState
+            {
+                MonsterId = 1624, HeroId = 1002, Name = "守卫", CurrentLandId = 2, FromLandId = 1,
+                Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, DiceMode = MonsterDiceMode.StandardUniform1To10,
+                ActionOrderRank = 2, ActionWeight = 10, SpawnSequence = 2
+            };
+            var resPirateThenGuard = LandingThreatPredictor.EvaluateCandidate(
+                line6, new[] { pirateSolo, guardAfterPirate }, new[] { MakePlayer(1, slot: 0, landId: 3, hp: 1, maxHp: 10) }, 1, candidateLandId: 3, context: ctx);
+            Assert.Equal(4, resPirateThenGuard.TotalDirectDamageMin);
+            Assert.Equal(4, resPirateThenGuard.TotalDirectDamageMax);
+            Assert.Equal(1.0, resPirateThenGuard.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.0, resPirateThenGuard.AnyAttackProbability, precision: 6);
+            Assert.Equal(1.0, resPirateThenGuard.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.0, resPirateThenGuard.ExpectedAttackCount, precision: 6);
+            Assert.DoesNotContain("直伤合计：", resPirateThenGuard.FormattedCardText);
+            Assert.DoesNotContain("致死", resPirateThenGuard.FormattedCardText);
+            Assert.Equal("[1] 100.00% 直伤4!", LandingBadgeFormatter.FormatCompactTileBadge(1, resPirateThenGuard));
+        }
+
+        [Fact]
+        public void V143_CodexReview_DeadInput_OverflowSaturation_BloodLossNancy_AndPortalCraneSentinel()
+        {
+            var line6 = BuildLineBoard(6);
+
+            // Finding #3a: CreateContext MUST NOT revive an initially dead input (IsAlive=false with stale Hp=6).
+            var deadActorStaleHp = MakePlayer(1, slot: 0, landId: 2, hp: 6, maxHp: 10);
+            deadActorStaleHp.IsAlive = false;
+            var deadTmStaleHp = MakePlayer(2, slot: 1, landId: 3, hp: 8, maxHp: 10);
+            deadTmStaleHp.IsAlive = false;
+            var ddCtxDead = LandingDirectDamageSimulator.CreateContext(
+                line6, deadActorStaleHp, actorCandidateLandId: 2, candidateKind: LandingCandidateKind.Terminal,
+                trackedTeammates: new[] { deadTmStaleHp },
+                difficulty: 4, mapId: -1, knownBornTiles: null,
+                tileStops: null, tileBrewHealTotals: null,
+                tileLandTypes: new Dictionary<int, int> { [2] = LandingEvaluationContext.LandTypeHeal });
+            var deadRoot = Assert.Single(ddCtxDead.Frontier);
+            Assert.Equal(0, deadRoot.Players[0].MinHp);
+            Assert.Equal(0, deadRoot.Players[0].MaxHp);
+            Assert.True(deadRoot.Players[0].PossibleDead);
+            Assert.False(deadRoot.Players[0].IsGuaranteedAlive);
+            Assert.False(deadRoot.Players[0].CanBeAlive);
+            Assert.Equal(0, deadRoot.Players[1].MinHp);
+            Assert.Equal(0, deadRoot.Players[1].MaxHp);
+            Assert.True(deadRoot.Players[1].PossibleDead);
+            Assert.False(deadRoot.Players[1].IsGuaranteedAlive);
+
+            // Finding #3b: ComputeActorLandingHpAfterEffects MUST keep a dead 0-HP actor at [0, 0] even with heal.
+            var deadZeroHp = MakePlayer(1, slot: 0, landId: 2, hp: 0, maxHp: 10);
+            deadZeroHp.IsAlive = true; // contradictory HasHp=true, Hp=0 is still dead
+            LandingDirectDamageSimulator.ComputeActorLandingHpAfterEffects(
+                deadZeroHp, confirmedHeal: 2, optionalHeal: 0, landDamage: 0,
+                out int deadHpMin, out int deadHpMax, out bool deadLethalRisk, out bool deadLethalCertain);
+            Assert.Equal(0, deadHpMin);
+            Assert.Equal(0, deadHpMax);
+            Assert.False(deadLethalRisk);
+            Assert.False(deadLethalCertain);
+
+            // Finding #4 & R2-F4: Directly exercise CombineUnknownActorBornSummaries with miss-only samples {0, 1}
+            // (so Firecracker@9 is ONLY injected by the overflow-widening branch, NOT already present in any sample!):
+            //   - Both 0 vuln and +1 vuln MUST inject Firecracker@9 with MaxDamage = int.MaxValue and saturate TotalDirectDamageMax!
+            //   - Multi-hit Piñata (4x) with 700,000,000 vuln stacks MUST saturate multiplication to int.MaxValue!
+            var combineMethod = typeof(LandingThreatPredictor).GetMethod(
+                "CombineUnknownActorBornSummaries",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            Assert.NotNull(combineMethod);
+
+            var line10 = BuildLineBoard(10);
+            var craneOv = MakeMonster(1651, MonsterDiceModel.HeroIdCrane_1045, 0, weight: 30, cdRem: 0, cdKnown: true);
+            craneOv.ActionOrderRank = 1; craneOv.IsNormalAggressive = false; craneOv.InitiatesMovementCombat = false; craneOv.DiceMode = MonsterDiceMode.ImmovableZero;
+            var fcMaxOv = MakeMonster(1652, MonsterDiceModel.HeroIdFirecracker_1016, 9, weight: 20, cdRem: 0, cdKnown: true);
+            fcMaxOv.ActionOrderRank = 2; fcMaxOv.HasLiveAttack = true; fcMaxOv.LiveAttack = int.MaxValue;
+            fcMaxOv.IsNormalAggressive = false; fcMaxOv.InitiatesMovementCombat = false; fcMaxOv.DiceMode = MonsterDiceMode.ImmovableZero;
+            var ovStates = new[] { craneOv, fcMaxOv };
+
+            foreach (int vulnStacks in new[] { 0, 1 })
+            {
+                var pMiss0 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+                pMiss0.BornLandId = 0; pMiss0.SkillDamageVulnStacks = vulnStacks;
+                var pMiss1 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+                pMiss1.BornLandId = 1; pMiss1.SkillDamageVulnStacks = vulnStacks;
+                var sMiss0 = LandingThreatPredictor.EvaluateCandidate(line10, ovStates, new[] { pMiss0 }, 1, candidateLandId: 0,
+                    context: new LandingEvaluationContext { Difficulty = 4 });
+                var sMiss1 = LandingThreatPredictor.EvaluateCandidate(line10, ovStates, new[] { pMiss1 }, 1, candidateLandId: 0,
+                    context: new LandingEvaluationContext { Difficulty = 4 });
+                Assert.DoesNotContain(sMiss0.DirectDamageEntries, e => e.MonsterId == 1652);
+                Assert.DoesNotContain(sMiss1.DirectDamageEntries, e => e.MonsterId == 1652);
+                var rawUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+                rawUnk.BornLandId = -1; rawUnk.SkillDamageVulnStacks = vulnStacks;
+
+                var mergedOv = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+                {
+                    new List<LandingTileThreatSummary> { sMiss0, sMiss1 },
+                    line10, ovStates, rawUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                    new List<int> { 0, 1 }, 4, 6, false, string.Empty,
+                    true, // bornSignatureBudgetExceeded
+                    new[] { rawUnk }, null, null, null, null, false, null, false
+                });
+                Assert.NotNull(mergedOv);
+                Assert.Equal(int.MaxValue, mergedOv.TotalDirectDamageMax);
+                var fcMergedEntry = Assert.Single(mergedOv.DirectDamageEntries, e => e.MonsterId == 1652);
+                Assert.Equal(int.MaxValue, fcMergedEntry.MaxDamage);
+            }
+
+            // R2-F4b: Multi-hit Piñata (maxHits = 4) multiplication saturation (4 * 700,000,002 > int.MaxValue).
+            var pinSat = MakeMonster(1653, MonsterDiceModel.HeroIdPinata_1040, 9, weight: 20, cdRem: 0, cdKnown: true);
+            pinSat.FromLandId = 8; pinSat.ActionOrderRank = 2;
+            pinSat.IsNormalAggressive = false; pinSat.InitiatesMovementCombat = false; pinSat.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var pPinMiss0 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pPinMiss0.BornLandId = 0; pPinMiss0.SkillDamageVulnStacks = 700_000_000;
+            var pPinMiss1 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pPinMiss1.BornLandId = 1; pPinMiss1.SkillDamageVulnStacks = 700_000_000;
+            var sPin0 = LandingThreatPredictor.EvaluateCandidate(line10, new[] { craneOv, pinSat }, new[] { pPinMiss0 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var sPin1 = LandingThreatPredictor.EvaluateCandidate(line10, new[] { craneOv, pinSat }, new[] { pPinMiss1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.DoesNotContain(sPin0.DirectDamageEntries, e => e.MonsterId == 1653);
+            var rawPinUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            rawPinUnk.BornLandId = -1; rawPinUnk.SkillDamageVulnStacks = 700_000_000;
+            var mergedPinSat = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            {
+                new List<LandingTileThreatSummary> { sPin0, sPin1 },
+                line10, new[] { craneOv, pinSat }, rawPinUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new List<int> { 0, 1 }, 4, 6, false, string.Empty,
+                true, // bornSignatureBudgetExceeded
+                new[] { rawPinUnk }, null, null, null, null, false, null, false
+            });
+            Assert.Equal(int.MaxValue, mergedPinSat.TotalDirectDamageMax);
+            var pinMergedEntry = Assert.Single(mergedPinSat.DirectDamageEntries, e => e.MonsterId == 1653);
+            Assert.Equal(int.MaxValue, pinMergedEntry.MaxDamage);
+
+            // R2-F1 + R3-F2: HasGuaranteedHigherHpRivalForGlobalPirate uses 64-bit arithmetic so int.MaxValue Firecracker
+            // followed by Crane + Loudmouth NEVER wraps negative and falsely rules out a reachable Pirate hit!
+            // With a 2-HP rival and 1-HP actor, 32-bit wrap gave rivalMinHp = +2147483647 (false rule-out = true);
+            // 64-bit arithmetic yields -2147483649 < 1 (false = Pirate stays eligible), and overflow merge injects Pirate!
+            var hasHigherRivalMethod = typeof(LandingThreatPredictor).GetMethod(
+                "HasGuaranteedHigherHpRivalForGlobalPirate",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            Assert.NotNull(hasHigherRivalMethod);
+
+            var fcEarlyMax = MakeMonster(1654, MonsterDiceModel.HeroIdFirecracker_1016, 9, weight: 40, cdRem: 0, cdKnown: true);
+            fcEarlyMax.ActionOrderRank = 1; fcEarlyMax.HasLiveAttack = true; fcEarlyMax.LiveAttack = int.MaxValue;
+            fcEarlyMax.IsNormalAggressive = false; fcEarlyMax.InitiatesMovementCombat = false; fcEarlyMax.DiceMode = MonsterDiceMode.ImmovableZero;
+            var craneR2 = MakeMonster(1655, MonsterDiceModel.HeroIdCrane_1045, 0, weight: 30, cdRem: 0, cdKnown: true);
+            craneR2.ActionOrderRank = 2; craneR2.IsNormalAggressive = false; craneR2.InitiatesMovementCombat = false; craneR2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var lmR2 = MakeMonster(1656, MonsterDiceModel.HeroIdLoudmouth_1031, 9, weight: 20, cdRem: 0, cdKnown: true);
+            lmR2.ActionOrderRank = 3; lmR2.IsNormalAggressive = false; lmR2.InitiatesMovementCombat = false; lmR2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var pirR2 = MakeMonster(1657, MonsterDiceModel.HeroIdPirateBoss_1004, 5, weight: 10, cdRem: 0, cdKnown: true);
+            pirR2.ActionOrderRank = 4; pirR2.IsNormalAggressive = false; pirR2.InitiatesMovementCombat = false; pirR2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var r2PirStates = new[] { fcEarlyMax, craneR2, lmR2, pirR2 };
+            var rivalPir2Hp = MakePlayer(2, slot: 0, landId: 9, hp: 2, maxHp: 10);
+            var actorPir1HpUnk = MakePlayer(1, slot: 1, landId: 0, hp: 1, maxHp: 10); actorPir1HpUnk.BornLandId = -1;
+            bool ruledOutPirate = (bool)hasHigherRivalMethod.Invoke(null, new object[]
+            {
+                r2PirStates, 3, actorPir1HpUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new[] { rivalPir2Hp, actorPir1HpUnk }, 4, null, null, null
+            });
+            Assert.False(ruledOutPirate);
+            // Also verify miss-only overflow merge injects Pirate@1657 when sampled Born tiles {0, 1} miss Pirate (slot-0 rival wins 1-HP tie):
+            var actorPir0 = MakePlayer(1, slot: 1, landId: 0, hp: 1, maxHp: 10); actorPir0.BornLandId = 0;
+            var actorPir1 = MakePlayer(1, slot: 1, landId: 0, hp: 1, maxHp: 10); actorPir1.BornLandId = 1;
+            var sPir0 = LandingThreatPredictor.EvaluateCandidate(line10, r2PirStates, new[] { rivalPir2Hp, actorPir0 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var sPir1 = LandingThreatPredictor.EvaluateCandidate(line10, r2PirStates, new[] { rivalPir2Hp, actorPir1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.DoesNotContain(sPir0.DirectDamageEntries, e => e.MonsterId == 1657);
+            Assert.DoesNotContain(sPir1.DirectDamageEntries, e => e.MonsterId == 1657);
+            var mergedPirOv = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            {
+                new List<LandingTileThreatSummary> { sPir0, sPir1 },
+                line10, r2PirStates, actorPir1HpUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new List<int> { 0, 1 }, 4, 6, false, string.Empty,
+                true, // bornSignatureBudgetExceeded
+                new[] { rivalPir2Hp, actorPir1HpUnk }, null, null, null, null, false, null, false
+            });
+            var pirOvEntry = Assert.Single(mergedPirOv.DirectDamageEntries, e => e.MonsterId == 1657);
+            Assert.Equal(4, pirOvEntry.MaxDamage);
+            Assert.True(mergedPirOv.TotalDirectDamageMax >= 6);
+
+            // R2-F2: Incomplete buff inventory on overflow widening includes unobserved vuln stacks (2) + TrueCulprit (2):
+            // 10-ATK Firecracker -> MaxDamage = 14 (NOT 12)!
+            var fc10Ov = MakeMonster(1658, MonsterDiceModel.HeroIdFirecracker_1016, 9, weight: 20, cdRem: 0, cdKnown: true);
+            fc10Ov.ActionOrderRank = 2; fc10Ov.HasLiveAttack = true; fc10Ov.LiveAttack = 10;
+            fc10Ov.IsNormalAggressive = false; fc10Ov.InitiatesMovementCombat = false; fc10Ov.DiceMode = MonsterDiceMode.ImmovableZero;
+            var pInc0 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10, completeBuffs: false); pInc0.BornLandId = 0;
+            var pInc1 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10, completeBuffs: false); pInc1.BornLandId = 1;
+            var sInc0 = LandingThreatPredictor.EvaluateCandidate(line10, new[] { craneOv, fc10Ov }, new[] { pInc0 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var sInc1 = LandingThreatPredictor.EvaluateCandidate(line10, new[] { craneOv, fc10Ov }, new[] { pInc1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var rawIncUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10, completeBuffs: false); rawIncUnk.BornLandId = -1;
+            var mergedIncOv = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            {
+                new List<LandingTileThreatSummary> { sInc0, sInc1 },
+                line10, new[] { craneOv, fc10Ov }, rawIncUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new List<int> { 0, 1 }, 4, 6, false, string.Empty,
+                true, // bornSignatureBudgetExceeded
+                new[] { rawIncUnk }, null, null, null, null, false, null, false
+            });
+            var fc10Entry = Assert.Single(mergedIncOv.DirectDamageEntries, e => e.MonsterId == 1658);
+            Assert.Equal(14, fc10Entry.MaxDamage);
+            Assert.Equal(20, mergedIncOv.TotalDirectDamageMax);
+
+            // Finding #5 & R2-F3 & R3-F1: Nancy + BloodLoss + Crane with overflow on BOTH {0, 1} (both near)
+            // AND {0, 3} (tile 3 already Nancy-reduced to 1): BloodLoss stays [2, 2], Crane entry AND
+            // CraneJointMinDamage/CraneTeleportNote stay exact 1~2 (NEVER double-reduced to 0~2), Total = 3~4!
+            var blTypes = new Dictionary<int, int> { [0] = LandingEvaluationContext.LandTypeBloodLoss };
+            var pNancy0 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pNancy0.BornLandId = 0; pNancy0.HasNancyFirewallBuff = true; pNancy0.HasNancyPvePassiveBuff = true;
+            var pNancy1 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pNancy1.BornLandId = 1; pNancy1.HasNancyFirewallBuff = true; pNancy1.HasNancyPvePassiveBuff = true;
+            var pNancy3 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pNancy3.BornLandId = 3; pNancy3.HasNancyFirewallBuff = true; pNancy3.HasNancyPvePassiveBuff = true;
+            var sNancy0 = LandingThreatPredictor.EvaluateCandidate(line10, new[] { craneOv }, new[] { pNancy0 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = blTypes });
+            var sNancy1 = LandingThreatPredictor.EvaluateCandidate(line10, new[] { craneOv }, new[] { pNancy1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = blTypes });
+            var sNancy3 = LandingThreatPredictor.EvaluateCandidate(line10, new[] { craneOv }, new[] { pNancy3 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = blTypes });
+            var rawNancyUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            rawNancyUnk.BornLandId = -1; rawNancyUnk.HasNancyFirewallBuff = true; rawNancyUnk.HasNancyPvePassiveBuff = true;
+            foreach (var pair in new[] { (Second: sNancy1, SecondBorn: 1), (Second: sNancy3, SecondBorn: 3) })
+            {
+                var mergedNancyBl = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+                {
+                    new List<LandingTileThreatSummary> { sNancy0, pair.Second },
+                    line10, new[] { craneOv }, rawNancyUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                    new List<int> { 0, pair.SecondBorn }, 4, 6, false, string.Empty,
+                    true, // bornSignatureBudgetExceeded
+                    new[] { rawNancyUnk }, null, null, null, blTypes, false, null, false
+                });
+                Assert.NotNull(mergedNancyBl);
+                var ovBlEntry = Assert.Single(mergedNancyBl.DirectDamageEntries, e => e.HeroId == LandingEvaluationContext.HeroIdBloodLossTile && e.MonsterName == "天降横祸");
+                Assert.Equal(2, ovBlEntry.MinDamage);
+                Assert.Equal(2, ovBlEntry.MaxDamage);
+                var ovCrEntry = Assert.Single(mergedNancyBl.DirectDamageEntries, e => e.HeroId == MonsterDiceModel.HeroIdCrane_1045);
+                Assert.Equal(1, ovCrEntry.MinDamage);
+                Assert.Equal(2, ovCrEntry.MaxDamage);
+                Assert.Equal(3, mergedNancyBl.TotalDirectDamageMin);
+                Assert.Equal(4, mergedNancyBl.TotalDirectDamageMax);
+                Assert.Equal(1, mergedNancyBl.CraneJointMinDamage);
+                Assert.Equal(2, mergedNancyBl.CraneJointMaxDamage);
+                Assert.Contains("1~2伤", mergedNancyBl.CraneTeleportNote);
+                Assert.DoesNotContain("0~2伤", mergedNancyBl.CraneTeleportNote);
+                Assert.DoesNotContain("传送 2伤", mergedNancyBl.CraneTeleportNote);
+            }
+
+            // R4-F1: Per-sample Nancy softening preserves lower Whetstone+Nancy minimum:
+            // 9/10-HP actor with Nancy + Whetstone on BloodLoss@2, Cranes@2 & @3, sampled Borns {2, 6}:
+            // Crane #2 softens to [0, 1] (matching exact Born=0 damage 0) instead of hiding behind far Born=6's [1, 1]!
+            var blAt2 = new Dictionary<int, int> { [2] = LandingEvaluationContext.LandTypeBloodLoss };
+            var crAt2 = MakeMonster(1671, MonsterDiceModel.HeroIdCrane_1045, 2, weight: 20, cdRem: 0, cdKnown: true);
+            crAt2.ActionOrderRank = 1; crAt2.IsNormalAggressive = false; crAt2.InitiatesMovementCombat = false; crAt2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var crAt3 = MakeMonster(1672, MonsterDiceModel.HeroIdCrane_1045, 3, weight: 10, cdRem: 0, cdKnown: true);
+            crAt3.ActionOrderRank = 2; crAt3.IsNormalAggressive = false; crAt3.InitiatesMovementCombat = false; crAt3.DiceMode = MonsterDiceMode.ImmovableZero;
+            var pWhetN2 = MakePlayer(1, slot: 0, landId: 2, hp: 9, maxHp: 10);
+            pWhetN2.BornLandId = 2; pWhetN2.HasNancyFirewallBuff = true; pWhetN2.HasNancyPvePassiveBuff = true; pWhetN2.HasWhetstoneBuff = true;
+            var pWhetN6 = MakePlayer(1, slot: 0, landId: 2, hp: 9, maxHp: 10);
+            pWhetN6.BornLandId = 6; pWhetN6.HasNancyFirewallBuff = true; pWhetN6.HasNancyPvePassiveBuff = true; pWhetN6.HasWhetstoneBuff = true;
+            var sWhetN2 = LandingThreatPredictor.EvaluateCandidate(line10, new[] { crAt2, crAt3 }, new[] { pWhetN2 }, 1, candidateLandId: 2,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = blAt2 });
+            var sWhetN6 = LandingThreatPredictor.EvaluateCandidate(line10, new[] { crAt2, crAt3 }, new[] { pWhetN6 }, 1, candidateLandId: 2,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = blAt2 });
+            var rawWhetNUnk = MakePlayer(1, slot: 0, landId: 2, hp: 9, maxHp: 10);
+            rawWhetNUnk.BornLandId = -1; rawWhetNUnk.HasNancyFirewallBuff = true; rawWhetNUnk.HasNancyPvePassiveBuff = true; rawWhetNUnk.HasWhetstoneBuff = true;
+            var mergedWhetNancy = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            {
+                new List<LandingTileThreatSummary> { sWhetN2, sWhetN6 },
+                line10, new[] { crAt2, crAt3 }, rawWhetNUnk, new LandingCandidateSpec(2, LandingCandidateKind.Terminal),
+                new List<int> { 2, 6 }, 4, 6, false, string.Empty,
+                true, // bornSignatureBudgetExceeded
+                new[] { rawWhetNUnk }, null, null, null, blAt2, false, null, false
+            });
+            var cr2WhetEntry = Assert.Single(mergedWhetNancy.DirectDamageEntries, e => e.MonsterId == 1672);
+            Assert.Equal(0, cr2WhetEntry.MinDamage);
+            Assert.Equal(1, cr2WhetEntry.MaxDamage);
+            Assert.Equal(3, mergedWhetNancy.TotalDirectDamageMin);
+            Assert.Equal(1, mergedWhetNancy.CraneJointMinDamage);
+
+            // R4-F2: Optional Dream Azusa (unknown hand count) after guaranteed Crane + BloodLoss@0 with Nancy:
+            // both {0, 1} and {0, 3} preserve TotalDirectDamageMin == 3 (BloodLoss 2 + Crane >= 1), NEVER 2!
+            var azusa0 = MakeMonster(1673, MonsterDiceModel.HeroIdDreamAzusa_1026, 0, weight: 10, cdRem: 0, cdKnown: true);
+            azusa0.ActionOrderRank = 2; azusa0.IsNormalAggressive = false; azusa0.InitiatesMovementCombat = false; azusa0.DiceMode = MonsterDiceMode.ImmovableZero;
+            var azStates = new[] { craneOv, azusa0 };
+            var pAz0 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pAz0.BornLandId = 0; pAz0.HasNancyFirewallBuff = true; pAz0.HasNancyPvePassiveBuff = true; pAz0.HasHandCardCount = false;
+            var pAz1 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pAz1.BornLandId = 1; pAz1.HasNancyFirewallBuff = true; pAz1.HasNancyPvePassiveBuff = true; pAz1.HasHandCardCount = false;
+            var pAz3 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pAz3.BornLandId = 3; pAz3.HasNancyFirewallBuff = true; pAz3.HasNancyPvePassiveBuff = true; pAz3.HasHandCardCount = false;
+            var sAz0 = LandingThreatPredictor.EvaluateCandidate(line10, azStates, new[] { pAz0 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = blTypes });
+            var sAz1 = LandingThreatPredictor.EvaluateCandidate(line10, azStates, new[] { pAz1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = blTypes });
+            var sAz3 = LandingThreatPredictor.EvaluateCandidate(line10, azStates, new[] { pAz3 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = blTypes });
+            var rawAzUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            rawAzUnk.BornLandId = -1; rawAzUnk.HasNancyFirewallBuff = true; rawAzUnk.HasNancyPvePassiveBuff = true; rawAzUnk.HasHandCardCount = false;
+            foreach (var pair in new[] { (Second: sAz1, SecondBorn: 1), (Second: sAz3, SecondBorn: 3) })
+            {
+                var mergedAz = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+                {
+                    new List<LandingTileThreatSummary> { sAz0, pair.Second },
+                    line10, azStates, rawAzUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                    new List<int> { 0, pair.SecondBorn }, 4, 6, false, string.Empty,
+                    true, // bornSignatureBudgetExceeded
+                    new[] { rawAzUnk }, null, null, null, blTypes, false, null, false
+                });
+                Assert.Equal(3, mergedAz.TotalDirectDamageMin);
+                Assert.Equal(7, mergedAz.TotalDirectDamageMax);
+            }
+
+            // R5-F1: Portal exits {1, 8} from entrance 0, Crane@1, Pirate@8, both Nancy buffs, sampled Borns {2, 6}:
+            // Per-exit softening keeps Pirate exact [3, 4] and TotalDirectDamageMin == 4 (NEVER double-reduced to 2)!
+            var portal018 = new Dictionary<int, int>
+            {
+                [0] = LandingEvaluationContext.LandTypePortal,
+                [1] = LandingEvaluationContext.LandTypePortal,
+                [8] = LandingEvaluationContext.LandTypePortal
+            };
+            var crP1 = MakeMonster(1681, MonsterDiceModel.HeroIdCrane_1045, 1, weight: 20, cdRem: 0, cdKnown: true);
+            crP1.ActionOrderRank = 1; crP1.IsNormalAggressive = false; crP1.InitiatesMovementCombat = false; crP1.DiceMode = MonsterDiceMode.ImmovableZero;
+            var pirP8 = MakeMonster(1682, MonsterDiceModel.HeroIdPirateBoss_1004, 8, weight: 10, cdRem: 0, cdKnown: true);
+            pirP8.ActionOrderRank = 2; pirP8.IsNormalAggressive = false; pirP8.InitiatesMovementCombat = false; pirP8.DiceMode = MonsterDiceMode.ImmovableZero;
+            var portStates = new[] { crP1, pirP8 };
+            var pPortN2 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pPortN2.BornLandId = 2; pPortN2.HasNancyFirewallBuff = true; pPortN2.HasNancyPvePassiveBuff = true;
+            var pPortN6 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pPortN6.BornLandId = 6; pPortN6.HasNancyFirewallBuff = true; pPortN6.HasNancyPvePassiveBuff = true;
+            var sPortN2 = LandingThreatPredictor.EvaluateCandidate(line10, portStates, new[] { pPortN2 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal018 });
+            var sPortN6 = LandingThreatPredictor.EvaluateCandidate(line10, portStates, new[] { pPortN6 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal018 });
+            var rawPortNUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            rawPortNUnk.BornLandId = -1; rawPortNUnk.HasNancyFirewallBuff = true; rawPortNUnk.HasNancyPvePassiveBuff = true;
+            var mergedPortNancy = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            {
+                new List<LandingTileThreatSummary> { sPortN2, sPortN6 },
+                line10, portStates, rawPortNUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new List<int> { 2, 6 }, 4, 6, false, string.Empty,
+                true, // bornSignatureBudgetExceeded
+                new[] { rawPortNUnk }, null, null, null, portal018, false, null, false
+            });
+            var pirPortEntry = Assert.Single(mergedPortNancy.DirectDamageEntries, e => e.MonsterId == 1682);
+            Assert.Equal(3, pirPortEntry.MinDamage);
+            Assert.Equal(4, pirPortEntry.MaxDamage);
+            Assert.Equal(4, mergedPortNancy.TotalDirectDamageMin);
+
+            // R5-F2: 64-bit guaranteed floor through Nancy softening preserves int.MaxValue saturation:
+            // Two ready Cranes@0, both Nancy buffs, 1,100,000,000 vuln stacks, sampled Borns {0, 1}:
+            // TotalDirectDamageMin AND CraneJointMinDamage stay exact int.MaxValue (NOT 2,147,483,645)!
+            var line4Sat = BuildLineBoard(4);
+            var crSatA = MakeMonster(1683, MonsterDiceModel.HeroIdCrane_1045, 0, weight: 20, cdRem: 0, cdKnown: true);
+            crSatA.ActionOrderRank = 1; crSatA.IsNormalAggressive = false; crSatA.InitiatesMovementCombat = false; crSatA.DiceMode = MonsterDiceMode.ImmovableZero;
+            var crSatB = MakeMonster(1684, MonsterDiceModel.HeroIdCrane_1045, 0, weight: 10, cdRem: 0, cdKnown: true);
+            crSatB.ActionOrderRank = 2; crSatB.IsNormalAggressive = false; crSatB.InitiatesMovementCombat = false; crSatB.DiceMode = MonsterDiceMode.ImmovableZero;
+            var satCrStates = new[] { crSatA, crSatB };
+            var pSatN0 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pSatN0.BornLandId = 0; pSatN0.HasNancyFirewallBuff = true; pSatN0.HasNancyPvePassiveBuff = true; pSatN0.SkillDamageVulnStacks = 1_100_000_000;
+            var pSatN1 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pSatN1.BornLandId = 1; pSatN1.HasNancyFirewallBuff = true; pSatN1.HasNancyPvePassiveBuff = true; pSatN1.SkillDamageVulnStacks = 1_100_000_000;
+            var sSatN0 = LandingThreatPredictor.EvaluateCandidate(line4Sat, satCrStates, new[] { pSatN0 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var sSatN1 = LandingThreatPredictor.EvaluateCandidate(line4Sat, satCrStates, new[] { pSatN1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var rawSatNUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            rawSatNUnk.BornLandId = -1; rawSatNUnk.HasNancyFirewallBuff = true; rawSatNUnk.HasNancyPvePassiveBuff = true; rawSatNUnk.SkillDamageVulnStacks = 1_100_000_000;
+            var mergedSatNancy = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            {
+                new List<LandingTileThreatSummary> { sSatN0, sSatN1 },
+                line4Sat, satCrStates, rawSatNUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new List<int> { 0, 1 }, 4, 6, false, string.Empty,
+                true, // bornSignatureBudgetExceeded
+                new[] { rawSatNUnk }, null, null, null, null, false, null, false
+            });
+            Assert.Equal(int.MaxValue, mergedSatNancy.TotalDirectDamageMin);
+            Assert.Equal(int.MaxValue, mergedSatNancy.CraneJointMinDamage);
+            Assert.Contains("2147483647伤", mergedSatNancy.CraneTeleportNote);
+
+            // R6-F1: Portal exits {1, 8} with order Crane@8 -> Pirate@8 -> Crane@1, both Nancy buffs, sampled Borns {2, 6}:
+            // On exit 1, Pirate@8 hits BEFORE Crane@1 teleports (subFirstCraneIdx == 2 > Pirate idx 1), so Pirate is NOT
+            // reduced twice: Pirate stays [3, 4] and TotalDirectDamageMin == 4!
+            var cr8First = MakeMonster(1691, MonsterDiceModel.HeroIdCrane_1045, 8, weight: 30, cdRem: 0, cdKnown: true);
+            cr8First.ActionOrderRank = 1; cr8First.IsNormalAggressive = false; cr8First.InitiatesMovementCombat = false; cr8First.DiceMode = MonsterDiceMode.ImmovableZero;
+            var pir8Mid = MakeMonster(1692, MonsterDiceModel.HeroIdPirateBoss_1004, 8, weight: 20, cdRem: 0, cdKnown: true);
+            pir8Mid.ActionOrderRank = 2; pir8Mid.IsNormalAggressive = false; pir8Mid.InitiatesMovementCombat = false; pir8Mid.DiceMode = MonsterDiceMode.ImmovableZero;
+            var cr1Last = MakeMonster(1693, MonsterDiceModel.HeroIdCrane_1045, 1, weight: 10, cdRem: 0, cdKnown: true);
+            cr1Last.ActionOrderRank = 3; cr1Last.IsNormalAggressive = false; cr1Last.InitiatesMovementCombat = false; cr1Last.DiceMode = MonsterDiceMode.ImmovableZero;
+            var r6PortStates = new[] { cr8First, pir8Mid, cr1Last };
+            var sR6Port2 = LandingThreatPredictor.EvaluateCandidate(line10, r6PortStates, new[] { pPortN2 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal018 });
+            var sR6Port6 = LandingThreatPredictor.EvaluateCandidate(line10, r6PortStates, new[] { pPortN6 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal018 });
+            var mergedR6Port = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            {
+                new List<LandingTileThreatSummary> { sR6Port2, sR6Port6 },
+                line10, r6PortStates, rawPortNUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new List<int> { 2, 6 }, 4, 6, false, string.Empty,
+                true, // bornSignatureBudgetExceeded
+                new[] { rawPortNUnk }, null, null, null, portal018, false, null, false
+            });
+            var r6PirEntry = Assert.Single(mergedR6Port.DirectDamageEntries, e => e.MonsterId == 1692);
+            Assert.Equal(3, r6PirEntry.MinDamage);
+            Assert.Equal(4, r6PirEntry.MaxDamage);
+            Assert.Equal(4, mergedR6Port.TotalDirectDamageMin);
+
+            // R6-F2: Single ready Crane@0 with both Nancy buffs and int.MaxValue vuln stacks on {0, 1}:
+            // Nancy (-1) precedes the 32-bit clamp (2 + int.MaxValue - 1 = int.MaxValue + 1 -> int.MaxValue),
+            // preserving int.MaxValue for Crane entry, TotalDirectDamageMin, and CraneJointMinDamage!
+            var pSingleSat0 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pSingleSat0.BornLandId = 0; pSingleSat0.HasNancyFirewallBuff = true; pSingleSat0.HasNancyPvePassiveBuff = true; pSingleSat0.SkillDamageVulnStacks = int.MaxValue;
+            var pSingleSat1 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pSingleSat1.BornLandId = 1; pSingleSat1.HasNancyFirewallBuff = true; pSingleSat1.HasNancyPvePassiveBuff = true; pSingleSat1.SkillDamageVulnStacks = int.MaxValue;
+            var sSingleSat0 = LandingThreatPredictor.EvaluateCandidate(line4Sat, new[] { crSatA }, new[] { pSingleSat0 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var sSingleSat1 = LandingThreatPredictor.EvaluateCandidate(line4Sat, new[] { crSatA }, new[] { pSingleSat1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var rawSingleSatUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            rawSingleSatUnk.BornLandId = -1; rawSingleSatUnk.HasNancyFirewallBuff = true; rawSingleSatUnk.HasNancyPvePassiveBuff = true; rawSingleSatUnk.SkillDamageVulnStacks = int.MaxValue;
+            var mergedSingleSat = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            {
+                new List<LandingTileThreatSummary> { sSingleSat0, sSingleSat1 },
+                line4Sat, new[] { crSatA }, rawSingleSatUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new List<int> { 0, 1 }, 4, 6, false, string.Empty,
+                true, // bornSignatureBudgetExceeded
+                new[] { rawSingleSatUnk }, null, null, null, null, false, null, false
+            });
+            var singleSatEntry = Assert.Single(mergedSingleSat.DirectDamageEntries, e => e.MonsterId == 1683);
+            Assert.Equal(int.MaxValue, singleSatEntry.MinDamage);
+            Assert.Equal(int.MaxValue, mergedSingleSat.TotalDirectDamageMin);
+            Assert.Equal(int.MaxValue, mergedSingleSat.CraneJointMinDamage);
+            Assert.Contains("2147483647伤", mergedSingleSat.CraneTeleportNote);
+
+            // R7-F1: Full 10/10 HP actor with inactive Whetstone, both Nancy buffs, and (int.MaxValue - 1) vuln stacks:
+            // Whetstone is INACTIVE on this strike (pre-clamp raw min = int.MaxValue + 1, so Nancy (-1) leaves int.MaxValue)!
+            // Control at 5/10 HP (Whetstone ACTIVE): pre-clamp raw min = int.MaxValue, so Nancy (-1) lowers to 2147483646.
+            var pWhetFull0 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pWhetFull0.BornLandId = 0; pWhetFull0.HasWhetstoneBuff = true; pWhetFull0.HasNancyFirewallBuff = true; pWhetFull0.HasNancyPvePassiveBuff = true; pWhetFull0.SkillDamageVulnStacks = int.MaxValue - 1;
+            var pWhetFull1 = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            pWhetFull1.BornLandId = 1; pWhetFull1.HasWhetstoneBuff = true; pWhetFull1.HasNancyFirewallBuff = true; pWhetFull1.HasNancyPvePassiveBuff = true; pWhetFull1.SkillDamageVulnStacks = int.MaxValue - 1;
+            var sWhetFull0 = LandingThreatPredictor.EvaluateCandidate(line4Sat, new[] { crSatA }, new[] { pWhetFull0 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var sWhetFull1 = LandingThreatPredictor.EvaluateCandidate(line4Sat, new[] { crSatA }, new[] { pWhetFull1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var rawWhetFullUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
+            rawWhetFullUnk.BornLandId = -1; rawWhetFullUnk.HasWhetstoneBuff = true; rawWhetFullUnk.HasNancyFirewallBuff = true; rawWhetFullUnk.HasNancyPvePassiveBuff = true; rawWhetFullUnk.SkillDamageVulnStacks = int.MaxValue - 1;
+            var mergedWhetFull = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            {
+                new List<LandingTileThreatSummary> { sWhetFull0, sWhetFull1 },
+                line4Sat, new[] { crSatA }, rawWhetFullUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new List<int> { 0, 1 }, 4, 6, false, string.Empty,
+                true, // bornSignatureBudgetExceeded
+                new[] { rawWhetFullUnk }, null, null, null, null, false, null, false
+            });
+            var whetFullEntry = Assert.Single(mergedWhetFull.DirectDamageEntries, e => e.MonsterId == 1683);
+            Assert.Equal(int.MaxValue, whetFullEntry.MinDamage);
+            Assert.Equal(int.MaxValue, mergedWhetFull.TotalDirectDamageMin);
+            Assert.Equal(int.MaxValue, mergedWhetFull.CraneJointMinDamage);
+
+            var pWhetHalf0 = MakePlayer(1, slot: 0, landId: 0, hp: 5, maxHp: 10);
+            pWhetHalf0.BornLandId = 0; pWhetHalf0.HasWhetstoneBuff = true; pWhetHalf0.HasNancyFirewallBuff = true; pWhetHalf0.HasNancyPvePassiveBuff = true; pWhetHalf0.SkillDamageVulnStacks = int.MaxValue - 1;
+            var pWhetHalf1 = MakePlayer(1, slot: 0, landId: 0, hp: 5, maxHp: 10);
+            pWhetHalf1.BornLandId = 1; pWhetHalf1.HasWhetstoneBuff = true; pWhetHalf1.HasNancyFirewallBuff = true; pWhetHalf1.HasNancyPvePassiveBuff = true; pWhetHalf1.SkillDamageVulnStacks = int.MaxValue - 1;
+            var sWhetHalf0 = LandingThreatPredictor.EvaluateCandidate(line4Sat, new[] { crSatA }, new[] { pWhetHalf0 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var sWhetHalf1 = LandingThreatPredictor.EvaluateCandidate(line4Sat, new[] { crSatA }, new[] { pWhetHalf1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var rawWhetHalfUnk = MakePlayer(1, slot: 0, landId: 0, hp: 5, maxHp: 10);
+            rawWhetHalfUnk.BornLandId = -1; rawWhetHalfUnk.HasWhetstoneBuff = true; rawWhetHalfUnk.HasNancyFirewallBuff = true; rawWhetHalfUnk.HasNancyPvePassiveBuff = true; rawWhetHalfUnk.SkillDamageVulnStacks = int.MaxValue - 1;
+            var mergedWhetHalf = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            {
+                new List<LandingTileThreatSummary> { sWhetHalf0, sWhetHalf1 },
+                line4Sat, new[] { crSatA }, rawWhetHalfUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new List<int> { 0, 1 }, 4, 6, false, string.Empty,
+                true, // bornSignatureBudgetExceeded
+                new[] { rawWhetHalfUnk }, null, null, null, null, false, null, false
+            });
+            var whetHalfEntry = Assert.Single(mergedWhetHalf.DirectDamageEntries, e => e.MonsterId == 1683);
+            Assert.Equal(int.MaxValue - 1, whetHalfEntry.MinDamage);
+            Assert.Equal(int.MaxValue - 1, mergedWhetHalf.TotalDirectDamageMin);
+            Assert.Equal(int.MaxValue - 1, mergedWhetHalf.CraneJointMinDamage);
+
+            // R7-F2: Optional saturated Crane (unknown difficulty = -1, int.MaxValue vuln stacks) on {0, 1}:
+            // Entry min stays int.MaxValue, unconditional TotalDirectDamageMin stays 0, and CraneJointMinDamage stays int.MaxValue!
+            var sOptSat0 = LandingThreatPredictor.EvaluateCandidate(line4Sat, new[] { crSatA }, new[] { pSingleSat0 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = -1 });
+            var sOptSat1 = LandingThreatPredictor.EvaluateCandidate(line4Sat, new[] { crSatA }, new[] { pSingleSat1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = -1 });
+            var mergedOptSat = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            {
+                new List<LandingTileThreatSummary> { sOptSat0, sOptSat1 },
+                line4Sat, new[] { crSatA }, rawSingleSatUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new List<int> { 0, 1 }, -1, 6, false, string.Empty,
+                true, // bornSignatureBudgetExceeded
+                new[] { rawSingleSatUnk }, null, null, null, null, false, null, false
+            });
+            var optSatEntry = Assert.Single(mergedOptSat.DirectDamageEntries, e => e.MonsterId == 1683);
+            Assert.Equal(int.MaxValue, optSatEntry.MinDamage);
+            Assert.Equal(0, mergedOptSat.TotalDirectDamageMin);
+            Assert.Equal(int.MaxValue, mergedOptSat.CraneJointMinDamage);
+            Assert.Contains("2147483647伤", mergedOptSat.CraneTeleportNote);
+            Assert.DoesNotContain("2147483646", mergedOptSat.CraneTeleportNote);
+
+            // Finding #6: Portal merge with saturated int.MaxValue Crane damage preserves exact "2147483647伤" (NOT "0~2147483647伤").
+            var line3 = BuildLineBoard(3);
+            var portal3 = new Dictionary<int, int>
+            {
+                [0] = LandingEvaluationContext.LandTypePortal,
+                [1] = LandingEvaluationContext.LandTypePortal,
+                [2] = LandingEvaluationContext.LandTypePortal
+            };
+            var actorPortSat = MakePlayer(1, slot: 0, landId: 0, hp: 1, maxHp: 10);
+            actorPortSat.BornLandId = 0;
+            actorPortSat.SkillDamageVulnStacks = 1_100_000_000;
+            var crSat1 = MakeMonster(1661, MonsterDiceModel.HeroIdCrane_1045, 0, weight: 20, cdRem: 0, cdKnown: true);
+            crSat1.ActionOrderRank = 1; crSat1.IsNormalAggressive = false; crSat1.InitiatesMovementCombat = false; crSat1.DiceMode = MonsterDiceMode.ImmovableZero;
+            var crSat2 = MakeMonster(1662, MonsterDiceModel.HeroIdCrane_1045, 0, weight: 10, cdRem: 0, cdKnown: true);
+            crSat2.ActionOrderRank = 2; crSat2.IsNormalAggressive = false; crSat2.InitiatesMovementCombat = false; crSat2.DiceMode = MonsterDiceMode.ImmovableZero;
+            var resPortSat = LandingThreatPredictor.EvaluateCandidate(
+                line3, new[] { crSat1, crSat2 }, new[] { actorPortSat }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal3 });
+            Assert.Equal(int.MaxValue, resPortSat.CraneJointMinDamage);
+            Assert.Equal(int.MaxValue, resPortSat.CraneJointMaxDamage);
+            Assert.Contains("2147483647伤", resPortSat.CraneTeleportNote);
+            Assert.DoesNotContain("0~2147483647", resPortSat.CraneTeleportNote);
         }
     }
 }

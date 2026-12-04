@@ -149,14 +149,16 @@ namespace MonsterPathPredictor.Tests
             Assert.True(sumB.IsAnyAttackExactCertain);
             Assert.Contains("受击率：100.00%，次数期望：2.00", sumB.FullCardText);
 
-            // Case B2: When 1004's pre-move direct-damage skill is ready (0~8 dmg), it can KO P2 before 1004 rolls movement dice -> 1.00~2.00 expected attacks (Owl 1 still guarantees 100.00%!).
+            // Case B2: Even when 1004's pre-move direct-damage skill is ready (0~8 dmg), player KO during the round is not modeled -> exact 2.00 expected attacks and no lethal hint!
             var bossUnknownReady = new MonsterState { MonsterId = 12, Name = "海盗王嘎呜", DisplayName = "海盗王嘎呜", HeroId = 1004, Hp = 80, MaxHp = 80, HasHp = true, IsNormalAggressive = true, InitiatesMovementCombat = true, HasUnresolvedCombatState = true, CurrentLandId = 0, ActionOrderRank = 2 };
             var sumBReady = LandingThreatPredictor.EvaluateCandidate(board, new[] { m1, bossUnknownReady }, playersB, localPlayerId: 2, candidateLandId: 1);
             Assert.Equal(1.0, sumBReady.AnyAttackProbability, 6);
-            Assert.Equal(1.0, sumBReady.ExpectedAttackCountMin, 6);
+            Assert.Equal(2.0, sumBReady.ExpectedAttackCountMin, 6);
             Assert.Equal(2.0, sumBReady.ExpectedAttackCount, 6);
             Assert.True(sumBReady.IsAnyAttackExactCertain);
-            Assert.Contains("受击率：100.00%，次数期望：1.00~2.00", sumBReady.FullCardText);
+            Assert.False(sumBReady.DirectDamageLethalRisk);
+            Assert.Contains("受击率：100.00%，次数期望：2.00", sumBReady.FullCardText);
+            Assert.DoesNotContain("致死", sumBReady.FullCardText);
         }
 
         [Fact]

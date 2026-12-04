@@ -2873,7 +2873,7 @@ namespace MonsterPathPredictor.Tests
                 ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0, ActionOrderRank = 1
             };
 
-            // Loss of invuln + gain of vuln via partial merge -> MUST warn lethal on 3-HP stealthed actor!
+            // Loss of invuln + gain of vuln via partial merge -> Crane damage updates from 0 to 3 (no lethal hint)!
             Invoke(ctrl, "MergePartialPlayerUpdates", new List<TrackedPlayer>
             {
                 new TrackedPlayer
@@ -2884,9 +2884,12 @@ namespace MonsterPathPredictor.Tests
                 }
             });
             var evalLoss = LandingThreatPredictor.EvaluateCandidate(lineBoard, new[] { readyCrane }, roster, 1, 1, context: new LandingEvaluationContext { Difficulty = 2 });
-            Assert.True(evalLoss.CraneTeleportLethalRisk);
+            Assert.True(evalLoss.WillBeTeleportedByCrane);
+            Assert.Equal(3, evalLoss.TotalDirectDamageMin);
+            Assert.Equal(3, evalLoss.TotalDirectDamageMax);
+            Assert.False(evalLoss.CraneTeleportLethalRisk);
 
-            // Gain of invuln via partial merge -> clears lethal warning!
+            // Gain of invuln via partial merge -> blocks Crane damage to 0!
             Invoke(ctrl, "MergePartialPlayerUpdates", new List<TrackedPlayer>
             {
                 new TrackedPlayer
@@ -2897,6 +2900,7 @@ namespace MonsterPathPredictor.Tests
                 }
             });
             var evalGain = LandingThreatPredictor.EvaluateCandidate(lineBoard, new[] { readyCrane }, roster, 1, 1, context: new LandingEvaluationContext { Difficulty = 2 });
+            Assert.Equal(0, evalGain.TotalDirectDamageMax);
             Assert.False(evalGain.CraneTeleportLethalRisk);
 
             // R5-M3: Lost casts for 9 distinct units fold into wildcard; newer 1018 spawn for unit 910 at CD 2 BEFORE drain preserves CD 2!
@@ -3156,11 +3160,13 @@ namespace MonsterPathPredictor.Tests
             Assert.Contains("直伤2!", badge);
 
             pTeammate.Hp = 2;
-            var tmLethal = LandingThreatPredictor.EvaluateCandidate(
+            var tmLowHp = LandingThreatPredictor.EvaluateCandidate(
                 lineBoard, new[] { loudmouth }, new[] { pTeammate }, 20, candidateLandId: 4,
                 context: new LandingEvaluationContext { IsTeammateActor = true, ActorDisplayLabel = "P2" });
-            Assert.Contains("直伤致死!", DashedOverlayRenderer.FormatCompactTileBadge(1, tmLethal));
-            Assert.Contains("[1] P2 直伤致死!", DashedOverlayRenderer.BuildCompactBadgeFallbacks(1, tmLethal));
+            Assert.False(tmLowHp.DirectDamageLethalCertain);
+            Assert.Contains("直伤2!", DashedOverlayRenderer.FormatCompactTileBadge(1, tmLowHp));
+            Assert.DoesNotContain("致死", DashedOverlayRenderer.FormatCompactTileBadge(1, tmLowHp));
+            Assert.Contains("[1] P2 直伤2!", DashedOverlayRenderer.BuildCompactBadgeFallbacks(1, tmLowHp));
         }
 
         [Fact]
@@ -4065,7 +4071,7 @@ namespace MonsterPathPredictor.Tests
             var evalH7 = LandingThreatPredictor.EvaluateCandidate(lineBoard, new[] { readyChaos }, ctrlPlayers, 1, candidateLandId: 0);
             Assert.Equal(2, evalH7.TotalDirectDamageMin);
             Assert.Equal(2, evalH7.TotalDirectDamageMax);
-            Assert.True(evalH7.DirectDamageLethalCertain);
+            Assert.False(evalH7.DirectDamageLethalCertain);
 
             // R2-H8: Pirate 5056 with explicit SkillCds[100401]=1 followed by attributed 1040 damage receipt MUST keep CD=1,
             // while Pirate 907 with NO 5056 still falls back to default CD=3 from the attributed 1040!
@@ -4173,7 +4179,7 @@ namespace MonsterPathPredictor.Tests
             var evalSwap = LandingThreatPredictor.EvaluateCandidate(board, new[] { bear }, ctrlPlayers, 1, candidateLandId: 0);
             Assert.Equal(1, evalSwap.TotalDirectDamageMin);
             Assert.Equal(2, evalSwap.TotalDirectDamageMax);
-            Assert.True(evalSwap.DirectDamageLethalRisk);
+            Assert.False(evalSwap.DirectDamageLethalRisk);
 
             // R2-H8 (Recheck #1): Attributed 1040 (CD 3) followed by same-cast unkeyed SDK SkillUsed MUST KEEP CD 3 (no regression vs v1.3.0)!
             var pirate1040 = new UpdateHeroAttrS2C
@@ -4380,10 +4386,12 @@ namespace MonsterPathPredictor.Tests
             var pirate3 = new MonsterState { MonsterId = 302, HeroId = MonsterDiceModel.HeroIdPirateBoss_1004, Name = "海盗王嘎呜", CurrentLandId = 0, ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0, Hp = 100, MaxHp = 100, HasHp = true, HasCompleteBuffInventory = true, ActionWeight = 10, ActionOrderRank = 2, IsNormalAggressive = false, InitiatesMovementCombat = false, DiceMode = MonsterDiceMode.ImmovableZero };
             var p3Hp = new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 0, BornLandId = 0, Hp = 3, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true };
             var sumM3 = LandingThreatPredictor.EvaluateCandidate(ring, new[] { crane3, pirate3 }, new[] { p3Hp }, 1, candidateLandId: 0, context: evalCtx);
-            Assert.True(sumM3.WillBeTeleportedByCrane && !sumM3.CraneTeleportLethalCertain && sumM3.DirectDamageLethalCertain);
+            Assert.True(sumM3.WillBeTeleportedByCrane && !sumM3.CraneTeleportLethalCertain && !sumM3.DirectDamageLethalCertain);
+            Assert.Equal(6, sumM3.TotalDirectDamageMin);
+            Assert.Equal(6, sumM3.TotalDirectDamageMax);
             var fallbacksM3 = DashedOverlayRenderer.BuildCompactBadgeFallbacks(1, sumM3);
-            Assert.DoesNotContain(fallbacksM3, s => s.Contains("鹤传致死"));
-            Assert.Contains(fallbacksM3, s => s.Contains("直伤致死!"));
+            Assert.DoesNotContain(fallbacksM3, s => s.Contains("致死"));
+            Assert.Contains(fallbacksM3, s => s.Contains("鹤传!"));
 
             var fcUnk = new MonsterState { MonsterId = 303, HeroId = MonsterDiceModel.HeroIdFirecracker_1016, Name = "爆竹精", CurrentLandId = 0, ActiveSkillCooldownKnown = true, ActiveSkillCooldownRemaining = 0, HasLiveAttack = false, LiveAttack = -1, Hp = 100, MaxHp = 100, HasHp = true, HasCompleteBuffInventory = true, ActionWeight = 10, ActionOrderRank = 1, IsNormalAggressive = false, InitiatesMovementCombat = false, DiceMode = MonsterDiceMode.ImmovableZero };
             var p10Hp = new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 0, Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true };
@@ -4647,13 +4655,17 @@ namespace MonsterPathPredictor.Tests
             Assert.False(m4Incomplete);
             var rtP1Cap3 = new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 1, Hp = 0, MaxHp = 3, HasHp = false, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true };
             var m4UnkSum = rtCache.GetOrComputeWithRevision(rtBoard, tracker.LatestLogicalThreatMonsters, new[] { rtP1Cap3 }, 1, new[] { 1 }, 1, 2, LandingThreatPredictor.DefaultMaxDisplayEntries, m4Incomplete, rtCtx);
-            Assert.True(m4UnkSum[0].DirectDamageLethalCertain);
+            Assert.False(m4UnkSum[0].DirectDamageLethalCertain);
+            Assert.Equal(4, m4UnkSum[0].TotalDirectDamageMin);
+            Assert.Equal(4, m4UnkSum[0].TotalDirectDamageMax);
             Assert.False(m4UnkSum[0].HasUnresolvedThreats);
             for (int fhp = 1; fhp <= 3; fhp++)
             {
                 var rtP1Fix = new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 1, Hp = fhp, MaxHp = 3, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true };
                 var m4FixSum = rtCache.GetOrComputeWithRevision(rtBoard, tracker.LatestLogicalThreatMonsters, new[] { rtP1Fix }, 1, new[] { 1 }, 1, 10 + fhp, LandingThreatPredictor.DefaultMaxDisplayEntries, m4Incomplete, rtCtx);
-                Assert.True(m4FixSum[0].DirectDamageLethalCertain);
+                Assert.False(m4FixSum[0].DirectDamageLethalCertain);
+                Assert.Equal(4, m4FixSum[0].TotalDirectDamageMin);
+                Assert.Equal(4, m4FixSum[0].TotalDirectDamageMax);
                 Assert.False(m4FixSum[0].HasUnresolvedThreats);
             }
             var rtP1Surv = new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 1, BornLandId = 1, Hp = 10, MaxHp = 10, HasHp = true, HasCompleteBuffInventory = true, IsAlive = true, IsTargetable = true, IsSkillTargetable = true };

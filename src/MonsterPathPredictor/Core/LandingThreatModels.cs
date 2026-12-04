@@ -581,6 +581,9 @@ namespace MonsterPathPredictor.Core
 
         /// <summary>Internal ordered-monster index used to merge unkeyed MonsterId==0 entries cleanly across Born destinations (V13-R1-M7).</summary>
         internal int SourceMonsterIndex { get; set; } = -1;
+
+        /// <summary>True iff every hitting history attaining MinDamage == int.MaxValue had an unclamped pre-clamp minimum strictly &gt; int.MaxValue.</summary>
+        internal bool MinDamageStrictlyAboveIntMax { get; set; }
     }
 
     /// <summary>
@@ -659,6 +662,7 @@ namespace MonsterPathPredictor.Core
         internal bool HasOtherUnresolvedThreats { get; set; }
         internal bool IsPortalLanding { get; set; }
         internal double CraneTeleportProbability { get; set; } = -1.0;
+        internal IReadOnlyList<LandingTileThreatSummary> PortalExitSummaries { get; set; }
 
         public bool IsSafe =>
             !HasAnyPositiveSupport &&
@@ -906,8 +910,11 @@ namespace MonsterPathPredictor.Core
             HasAnyDirectDamage = hasAnyDirectDamage || TotalDirectDamageMax > 0 || anyEntryEffect;
             HasCertainDirectDamage = hasCertainDirectDamage;
             HasUncertainDirectDamage = hasUncertainDirectDamage;
-            DirectDamageLethalRisk = directDamageLethalRisk || directDamageLethalCertain;
-            DirectDamageLethalCertain = directDamageLethalCertain;
+            // Player KO during the monster round and lethal warnings are disabled; keep constructor signature for compatibility.
+            _ = directDamageLethalRisk;
+            _ = directDamageLethalCertain;
+            DirectDamageLethalRisk = false;
+            DirectDamageLethalCertain = false;
 
             AnyAttackProbability = anyAttackProbability;
             MinAnyAttackProbability = minAnyAttackProbability >= 0.0 ? minAnyAttackProbability : anyAttackProbability;
@@ -929,8 +936,10 @@ namespace MonsterPathPredictor.Core
             ActorDisplayLabel = actorDisplayLabel ?? string.Empty;
             WillBeTeleportedByCrane = willBeTeleportedByCrane;
             CraneTeleportUncertain = craneTeleportUncertain;
-            CraneTeleportLethalRisk = craneTeleportLethalRisk;
-            CraneTeleportLethalCertain = craneTeleportLethalCertain && willBeTeleportedByCrane;
+            _ = craneTeleportLethalRisk;
+            _ = craneTeleportLethalCertain;
+            CraneTeleportLethalRisk = false;
+            CraneTeleportLethalCertain = false;
             CraneTeleportNote = craneTeleportNote ?? string.Empty;
         }
     }

@@ -410,11 +410,13 @@ namespace MonsterPathPredictor.Tests
             var crane = Skill(103, MonsterDiceModel.HeroIdCrane_1045, "铜盏仙鹤", 4, 10, 0, true);
             var p2LowHp = Player(2, 1, 5, hp: 2);
             p2LowHp.BornLandId = 1;
-            var lethal = LandingThreatPredictor.EvaluateCandidate(board, new[] { crane }, new[] { p1, p2LowHp }, 2, candidateLandId: 5, context: ctxP2);
-            Assert.True(lethal.CraneTeleportLethalCertain);
-            var noLegendFallbacks = LandingBadgeFormatter.BuildCompactBadgeFallbacks(1, lethal, hasVisibleLegend: false);
-            Assert.Contains("P2致死!", noLegendFallbacks);
-            Assert.DoesNotContain("[1]P2", noLegendFallbacks);
+            var craneRes = LandingThreatPredictor.EvaluateCandidate(board, new[] { crane }, new[] { p1, p2LowHp }, 2, candidateLandId: 5, context: ctxP2);
+            Assert.True(craneRes.WillBeTeleportedByCrane);
+            Assert.False(craneRes.CraneTeleportLethalCertain);
+            Assert.False(craneRes.CraneTeleportLethalRisk);
+            var noLegendFallbacks = LandingBadgeFormatter.BuildCompactBadgeFallbacks(1, craneRes, hasVisibleLegend: false);
+            Assert.Contains("P2鹤!", noLegendFallbacks);
+            Assert.DoesNotContain("致死", string.Join(" ", noLegendFallbacks));
         }
 
         [Fact]
@@ -602,16 +604,19 @@ namespace MonsterPathPredictor.Tests
         public void V14_R1_ReReview3_Narrow12LegendRangeNeverSplitsDigitsAndStylesHalves()
         {
             var board = Line(10);
-            var p1 = Player(1, 0, 2, 0);
-            p1.MaxHp = 3;
-            p1.HasHp = false;
-            var lm = Skill(201, MonsterDiceModel.HeroIdLoudmouth_1031, "大嗓门", 2, 30, 0, true);
+            var p1 = Player(1, 0, 2, 10);
+            var p2Blocker = Player(2, 1, -1, 10);
+            p2Blocker.IsSkillTargetable = false;
+            var lm = Skill(201, MonsterDiceModel.HeroIdLoudmouth_1031, "大嗓门甲", 2, 30, 0, true);
             lm.ActionOrderRank = 1;
-            var g1 = Chaser(202, "守卫甲", 1, 0, 20); g1.ActionOrderRank = 2;
-            var g2 = Chaser(203, "守卫乙", 1, 0, 10); g2.ActionOrderRank = 3;
-            var summary = LandingThreatPredictor.EvaluateCandidate(board, new[] { lm, g1, g2 }, new[] { p1 }, 1, candidateLandId: 2,
+            var lm2 = Skill(204, MonsterDiceModel.HeroIdLoudmouth_1031, "大嗓门乙", 2, 25, 0, true);
+            lm2.ActionOrderRank = 2;
+            var g1 = Chaser(202, "守卫甲", 0, -1, 20); g1.ActionOrderRank = 3; g1.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var g2 = Chaser(203, "守卫乙", 0, -1, 10); g2.ActionOrderRank = 4; g2.DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers;
+            var summary = LandingThreatPredictor.EvaluateCandidate(board, new[] { lm, lm2, g1, g2 }, new[] { p1, p2Blocker }, 1, candidateLandId: 2,
                 context: new LandingEvaluationContext { Difficulty = 4 });
             Assert.Contains("0.00%~100.00%", summary.FullCardText);
+            Assert.DoesNotContain("致死", summary.FullCardText);
 
             // 12-visual-unit, 3-line probe (Astra Re-review #3 #8 exact counterexample):
             // Must cleanly split "0.00%~100.00%" at the '~' boundary ("0.00%~" / "100.00%") rather than tearing "100.00%" into "10" / "0.0" / "0%"!
@@ -634,7 +639,7 @@ namespace MonsterPathPredictor.Tests
             Assert.True(plan12.Pages.Count >= 1);
             bool sawFirstHalf = false;
             bool sawSecondHalf = false;
-            bool sawLethalStyled = false;
+            bool sawSummaryStyled = false;
             foreach (var pg in plan12.Pages)
             {
                 foreach (var col in pg)
@@ -643,10 +648,9 @@ namespace MonsterPathPredictor.Tests
                     Assert.DoesNotContain("\n0.0\n", col);
                     Assert.DoesNotContain("[1] 0%", col);
                     Assert.DoesNotContain("100.0\n", col);
-                    Assert.DoesNotContain("可能致\n", col);
+                    Assert.DoesNotContain("致死", col);
                     if (col.Contains("0.00%~")) sawFirstHalf = true;
                     if (col.Contains("100.00%")) sawSecondHalf = true;
-                    // Re-review #4 (#7): Every emitted lethal-warning line on actual paginated pages must preserve bold Hazard/Summary styling!
                     var styledPage = LandingCardStyler.StyleLegend(col, _ => LandingThreatSeverity.High);
                     for (int li = 0; li < styledPage.Count; li++)
                     {
@@ -654,23 +658,18 @@ namespace MonsterPathPredictor.Tests
                         for (int si = 0; si < segs.Count; si++)
                         {
                             var seg = segs[si];
-                            if (seg.Text.Contains("可能") || seg.Text.Contains("致死"))
-                            {
-                                Assert.True(seg.Bold && (seg.Role == CardTextRole.Hazard || seg.Role == CardTextRole.Summary),
-                                    "Lethal fragment lost bold hazard/summary styling: '" + seg.Text + "' in:\n" + col);
-                                sawLethalStyled = true;
-                            }
                             if (seg.Text.Contains("直伤合计") || seg.Text == "：")
                             {
                                 Assert.True(seg.Bold && seg.Role == CardTextRole.Summary,
                                     "Wrapped summary heading lost bold Summary styling: '" + seg.Text + "' in:\n" + col);
+                                sawSummaryStyled = true;
                             }
                         }
                     }
                 }
             }
             Assert.True(sawFirstHalf && sawSecondHalf, "Expected intact split halves '0.00%~' and '100.00%' across 12-unit legend pages.");
-            Assert.True(sawLethalStyled, "Expected lethal warning lines in 12-unit legend pages to be verified through StyleLegend.");
+            Assert.True(sawSummaryStyled, "Expected direct-damage summary lines in 12-unit legend pages to keep bold Summary styling.");
 
             // Both split halves must keep bold Number styling when styled as standalone legend lines.
             var styledHalves = LandingCardStyler.StyleLegend("[1] 0.00%~\n  100.00%\n[1] 100.00%", _ => LandingThreatSeverity.High);

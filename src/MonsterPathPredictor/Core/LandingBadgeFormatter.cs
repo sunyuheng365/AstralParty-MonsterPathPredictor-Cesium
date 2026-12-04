@@ -12,19 +12,15 @@ namespace MonsterPathPredictor.Core
     public static class LandingBadgeFormatter
     {
         /// <summary>
-        /// Badge core without the "[n] 【seat】stop " prefix: "70.00%", "88.00% 鹤传致死!", "直伤2!" — or empty when
+        /// Badge core without the "[n] 【seat】stop " prefix: "70.00%", "88.00% 鹤传!", "直伤2!" — or empty when
         /// the summary carries neither baseline attack support nor a hazard.
         /// </summary>
         public static string FormatThreatCore(LandingTileThreatSummary summary)
         {
             if (summary == null || summary.IsSafe) return string.Empty;
             string craneShort = summary.WillBeTeleportedByCrane
-                ? (summary.CraneTeleportLethalCertain
-                    ? "鹤传致死!"
-                    : (summary.CraneTeleportLethalRisk ? "鹤传可能致死!" : "鹤传!"))
-                : (summary.CraneTeleportUncertain
-                    ? (summary.CraneTeleportLethalRisk ? "鹤传可能致死?" : "鹤传?")
-                    : string.Empty);
+                ? "鹤传!"
+                : (summary.CraneTeleportUncertain ? "鹤传?" : string.Empty);
 
             string directShort = FormatCompactDirectDamageShort(summary, !string.IsNullOrEmpty(craneShort));
             string hazardParts = string.Empty;
@@ -129,8 +125,6 @@ namespace MonsterPathPredictor.Core
                 }
             }
             if (!hasNonCraneEntry && hasCraneShort) return string.Empty;
-            if (summary.DirectDamageLethalCertain) return "直伤致死!";
-            if (summary.DirectDamageLethalRisk) return summary.HasUncertainDirectDamage ? "直伤可能致死?" : "直伤可能致死!";
             if (HasAnyUnresolvedDirectDamageUpperBound(summary))
             {
                 return "直伤" + summary.TotalDirectDamageMin + "~?";
@@ -179,9 +173,6 @@ namespace MonsterPathPredictor.Core
             bool isTeammate = summary != null && summary.IsTeammateActor;
             string compactSeat = isTeammate ? FormatCompactTeammateSeatTag(summary.ActorDisplayLabel) : string.Empty;
             string spacedSeat = isTeammate ? (" " + compactSeat) : string.Empty;
-            bool hasLethalHazard = summary != null &&
-                (summary.CraneTeleportLethalCertain || summary.DirectDamageLethalCertain ||
-                 summary.CraneTeleportLethalRisk || summary.DirectDamageLethalRisk);
             if (summary != null)
             {
                 if (summary.IsSafe)
@@ -209,65 +200,15 @@ namespace MonsterPathPredictor.Core
                 }
                 else if (summary.WillBeTeleportedByCrane)
                 {
-                    // R3-M3: Use Crane-specific lethal labels ONLY when Crane itself causes the KO / KO risk;
-                    // when a different direct-damage source (e.g. Pirate) causes the KO, emit a source-neutral lethal badge!
-                    if (summary.CraneTeleportLethalCertain)
-                    {
-                        AddUnique("[" + tag + "]" + spacedSeat + " 鹤传致死!");
-                        AddUnique("[" + tag + "]" + compactSeat + "致死!");
-                        if (!hasVisibleLegend) { AddUnique(compactSeat + "致死!"); AddUnique("致死!"); }
-                    }
-                    else if (summary.DirectDamageLethalCertain)
-                    {
-                        AddUnique("[" + tag + "]" + spacedSeat + " 直伤致死!");
-                        AddUnique("[" + tag + "]" + compactSeat + "致死!");
-                        if (!hasVisibleLegend) { AddUnique(compactSeat + "致死!"); AddUnique("致死!"); }
-                    }
-                    else if (summary.CraneTeleportLethalRisk)
-                    {
-                        AddUnique("[" + tag + "]" + spacedSeat + " 鹤传可能致死!");
-                        AddUnique("[" + tag + "]" + compactSeat + "可能致死!");
-                        if (!hasVisibleLegend) { AddUnique(compactSeat + "可能致死!"); AddUnique("可能致死!"); }
-                    }
-                    else if (summary.DirectDamageLethalRisk)
-                    {
-                        AddUnique("[" + tag + "]" + spacedSeat + " 直伤可能致死!");
-                        AddUnique("[" + tag + "]" + compactSeat + "可能致死!");
-                        if (!hasVisibleLegend) { AddUnique(compactSeat + "可能致死!"); AddUnique("可能致死!"); }
-                    }
-                    else
-                    {
-                        AddUnique("[" + tag + "]" + spacedSeat + " 鹤传!");
-                        AddUnique("[" + tag + "]" + compactSeat + "鹤!");
-                        if (!hasVisibleLegend) { AddUnique(compactSeat + "鹤!"); AddUnique("鹤!"); }
-                    }
-                }
-                else if (summary.DirectDamageLethalCertain)
-                {
-                    AddUnique("[" + tag + "]" + spacedSeat + " 直伤致死!");
-                    AddUnique("[" + tag + "]" + compactSeat + "致死!");
-                    if (!hasVisibleLegend) { AddUnique(compactSeat + "致死!"); AddUnique("致死!"); }
-                }
-                else if (summary.DirectDamageLethalRisk)
-                {
-                    AddUnique("[" + tag + "]" + spacedSeat + " 直伤可能致死!");
-                    AddUnique("[" + tag + "]" + compactSeat + "可能致死!");
-                    if (!hasVisibleLegend) { AddUnique(compactSeat + "可能致死!"); AddUnique("可能致死!"); }
+                    AddUnique("[" + tag + "]" + spacedSeat + " 鹤传!");
+                    AddUnique("[" + tag + "]" + compactSeat + "鹤!");
+                    if (!hasVisibleLegend) { AddUnique(compactSeat + "鹤!"); AddUnique("鹤!"); }
                 }
                 else if (summary.CraneTeleportUncertain)
                 {
-                    if (summary.CraneTeleportLethalRisk)
-                    {
-                        AddUnique("[" + tag + "]" + spacedSeat + " 鹤传可能致死?");
-                        AddUnique("[" + tag + "]" + compactSeat + "可能致死?");
-                        if (!hasVisibleLegend) { AddUnique(compactSeat + "可能致死?"); AddUnique("可能致死?"); }
-                    }
-                    else
-                    {
-                        AddUnique("[" + tag + "]" + spacedSeat + " 鹤传?");
-                        AddUnique("[" + tag + "]" + compactSeat + "鹤?");
-                        if (!hasVisibleLegend) { AddUnique(compactSeat + "鹤?"); AddUnique("鹤?"); }
-                    }
+                    AddUnique("[" + tag + "]" + spacedSeat + " 鹤传?");
+                    AddUnique("[" + tag + "]" + compactSeat + "鹤?");
+                    if (!hasVisibleLegend) { AddUnique(compactSeat + "鹤?"); AddUnique("鹤?"); }
                 }
                 else if (summary.HasAnyDirectDamage && HasAnyUnresolvedDirectDamageUpperBound(summary))
                 {
@@ -317,18 +258,14 @@ namespace MonsterPathPredictor.Core
                     if (!hasVisibleLegend) AddUnique(compactSeat + "待确认?");
                 }
             }
-            // A11: When no legend is visible on screen, never degrade a lethal warning to a bare index/seat badge without a hazard!
-            if (hasVisibleLegend || !hasLethalHazard)
+            string squeezeUncSuffix = (summary != null && summary.HasReachableUnplacedCombatant) ? "?" : string.Empty;
+            if (isTeammate)
             {
-                string squeezeUncSuffix = (summary != null && summary.HasReachableUnplacedCombatant) ? "?" : string.Empty;
-                if (isTeammate)
-                {
-                    AddUnique("[" + tag + "]" + compactSeat + squeezeUncSuffix);
-                }
-                else
-                {
-                    AddUnique("[" + tag + "]" + squeezeUncSuffix);
-                }
+                AddUnique("[" + tag + "]" + compactSeat + squeezeUncSuffix);
+            }
+            else
+            {
+                AddUnique("[" + tag + "]" + squeezeUncSuffix);
             }
             return list;
         }

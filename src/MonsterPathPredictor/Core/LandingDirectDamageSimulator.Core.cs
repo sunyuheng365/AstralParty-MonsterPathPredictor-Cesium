@@ -110,26 +110,25 @@ namespace MonsterPathPredictor.Core
             {
                 var p = meta[i];
                 int effLand = i == 0 ? actorCandidateLandId : p.LandId;
-                int hpMin = p.HasHp ? Math.Max(0, p.Hp) : 1;
-                int hpMax = p.HasHp ? Math.Max(0, p.Hp) : (p.MaxHp > 0 ? p.MaxHp : int.MaxValue);
+                bool initAlive = p.IsAlive && (!p.HasHp || p.Hp > 0);
+                int hpMin = !initAlive ? 0 : (p.HasHp ? Math.Max(0, p.Hp) : 1);
+                int hpMax = !initAlive ? 0 : (p.HasHp ? Math.Max(0, p.Hp) : (p.MaxHp > 0 ? p.MaxHp : int.MaxValue));
                 // V13-R1-M2: Never substitute unknown MaxHp (<=0) with current Hp, or Whetstone <=50% becomes falsely inactive!
                 int maxCap = p.MaxHp > 0 ? p.MaxHp : 0;
                 bool posUnknown = effLand < 0 || (board != null && !board.Contains(effLand));
-                bool bloodLossLethalRisk = false;
-                bool bloodLossLethalCertain = false;
-                if (i == 0 && (totalConfirmedHeal > 0 || optionalLandHeal > 0 || possibleLandDamage > 0))
+                if (i == 0 && initAlive && (totalConfirmedHeal > 0 || optionalLandHeal > 0 || possibleLandDamage > 0))
                 {
                     ComputeActorLandingHpAfterEffects(
                         p, totalConfirmedHeal, optionalLandHeal, possibleLandDamage,
-                        out hpMin, out hpMax, out bloodLossLethalRisk, out bloodLossLethalCertain);
+                        out hpMin, out hpMax, out _, out _);
                 }
                 initPlayers[i] = new DirectDamagePlayerSim
                 {
                     MinHp = hpMin,
                     MaxHp = hpMax,
                     MaxHpCap = maxCap,
-                    HasHp = p.HasHp,
-                    HasFiniteMaxHp = p.HasHp || p.MaxHp > 0,
+                    HasHp = !initAlive || p.HasHp,
+                    HasFiniteMaxHp = !initAlive || p.HasHp || p.MaxHp > 0,
                     EffectiveLandId = effLand,
                     // V13-R1-H7: Unplaced current tile is distinct from an unknown post-Crane Born tile!
                     BornUnknown = false,
@@ -142,13 +141,19 @@ namespace MonsterPathPredictor.Core
                     GawuAttentionUncertain = !p.HasCompleteBuffInventory && !p.HasGawuAttentionMark,
                     HandMin = p.HasHandCardCount ? Math.Max(0, p.HandCardCount) : 0,
                     HandMax = p.HasHandCardCount ? Math.Max(0, p.HandCardCount) : int.MaxValue,
-                    PossibleDead = (p.HasHp && hpMin <= 0) || bloodLossLethalRisk,
-                    DirectDamagePossibleDead = bloodLossLethalRisk,
-                    DirectDamageGuaranteedDead = bloodLossLethalCertain
+                    PossibleDead = !initAlive,
+                    DirectDamagePossibleDead = false,
+                    DirectDamageGuaranteedDead = false
                 };
             }
 
-            ctx.InitialActorMinHp = actor.HasHp ? initPlayers[0].MinHp : 0;
+            bool actorInitAlive = actor.IsAlive && (!actor.HasHp || actor.Hp > 0);
+            if (!actorInitAlive)
+            {
+                ctx.HasBloodLossLanding = false;
+                ctx.ActorBrewHealApplied = 0;
+            }
+            ctx.InitialActorMinHp = (actorInitAlive && actor.HasHp) ? initPlayers[0].MinHp : 0;
             int initBloodLossDmg = ctx.HasBloodLossLanding ? LandingEvaluationContext.BloodLossTileDamageAmount : 0;
             var rootHistory = new DirectDamageHistory
             {
@@ -198,6 +203,14 @@ namespace MonsterPathPredictor.Core
                 return;
             }
 
+            bool initAlive = actor.IsAlive && (!actor.HasHp || actor.Hp > 0);
+            if (!initAlive)
+            {
+                hpMin = 0;
+                hpMax = 0;
+                return;
+            }
+
             long preMin = actor.HasHp ? Math.Max(0L, (long)actor.Hp) : 1L;
             long preMax = actor.HasHp ? Math.Max(0L, (long)actor.Hp) : (actor.MaxHp > 0 ? (long)actor.MaxHp : (long)int.MaxValue);
             long confHeal = Math.Max(0L, (long)confirmedHeal);
@@ -232,10 +245,11 @@ namespace MonsterPathPredictor.Core
             bool unboundedMax = !actor.HasHp && actor.MaxHp <= 0;
             if (landDamage > 0)
             {
-                hpMin = Math.Max(0, healedMin - landDamage);
-                hpMax = unboundedMax ? int.MaxValue : Math.Max(0, healedMax - landDamage);
-                lethalRisk = healedMin <= landDamage;
-                lethalCertain = !unboundedMax && healedMax <= landDamage;
+                hpMin = Math.Max(1, healedMin - landDamage);
+                hpMax = unboundedMax ? int.MaxValue : Math.Max(1, healedMax - landDamage);
+                // Player KO during the monster round and lethal hints are disabled.
+                lethalRisk = false;
+                lethalCertain = false;
             }
             else
             {
@@ -323,8 +337,8 @@ namespace MonsterPathPredictor.Core
                         branch.Players[pi].HasFiniteMaxHp = true;
                         bool deadAtStart = hp <= 0;
                         branch.Players[pi].PossibleDead = deadAtStart;
-                        branch.Players[pi].DirectDamagePossibleDead = deadAtStart && branch.Players[pi].DirectDamagePossibleDead;
-                        branch.Players[pi].DirectDamageGuaranteedDead = deadAtStart && branch.Players[pi].DirectDamagePossibleDead;
+                        branch.Players[pi].DirectDamagePossibleDead = false;
+                        branch.Players[pi].DirectDamageGuaranteedDead = false;
                         branch.HasWorldUncertainty = true;
                         branch.ProbabilityWeight = worldWeight;
                         branch.StochasticProb = root.StochasticProb;
@@ -938,11 +952,30 @@ namespace MonsterPathPredictor.Core
             out int maxDmg,
             int extraPartnerReduceMin = 0,
             int extraPartnerReduceMax = 0,
-            bool assumeSurvivesRound = false)
+            bool assumeSurvivesRound = true)
         {
             ApplySingleHitToPlayerBounds(
                 meta, ref ps, baseDamage, baseDamage, distanceSteps, mapId,
-                out minDmg, out maxDmg, extraPartnerReduceMin, extraPartnerReduceMax,
+                out minDmg, out maxDmg, out _, extraPartnerReduceMin, extraPartnerReduceMax,
+                unboundedUpper: false, assumeSurvivesRound: assumeSurvivesRound);
+        }
+
+        internal static void ApplySingleHitToPlayer(
+            TrackedPlayer meta,
+            ref DirectDamagePlayerSim ps,
+            int baseDamage,
+            int distanceSteps,
+            int mapId,
+            out int minDmg,
+            out int maxDmg,
+            out bool minStrictlyAboveIntMax,
+            int extraPartnerReduceMin = 0,
+            int extraPartnerReduceMax = 0,
+            bool assumeSurvivesRound = true)
+        {
+            ApplySingleHitToPlayerBounds(
+                meta, ref ps, baseDamage, baseDamage, distanceSteps, mapId,
+                out minDmg, out maxDmg, out minStrictlyAboveIntMax, extraPartnerReduceMin, extraPartnerReduceMax,
                 unboundedUpper: false, assumeSurvivesRound: assumeSurvivesRound);
         }
 
@@ -958,8 +991,30 @@ namespace MonsterPathPredictor.Core
             int extraPartnerReduceMin = 0,
             int extraPartnerReduceMax = 0,
             bool unboundedUpper = false,
-            bool assumeSurvivesRound = false)
+            bool assumeSurvivesRound = true)
         {
+            ApplySingleHitToPlayerBounds(
+                meta, ref ps, baseDamageMin, baseDamageMax, distanceSteps, mapId,
+                out minDmg, out maxDmg, out _, extraPartnerReduceMin, extraPartnerReduceMax,
+                unboundedUpper: unboundedUpper, assumeSurvivesRound: assumeSurvivesRound);
+        }
+
+        internal static void ApplySingleHitToPlayerBounds(
+            TrackedPlayer meta,
+            ref DirectDamagePlayerSim ps,
+            int baseDamageMin,
+            int baseDamageMax,
+            int distanceSteps,
+            int mapId,
+            out int minDmg,
+            out int maxDmg,
+            out bool minStrictlyAboveIntMax,
+            int extraPartnerReduceMin = 0,
+            int extraPartnerReduceMax = 0,
+            bool unboundedUpper = false,
+            bool assumeSurvivesRound = true)
+        {
+            minStrictlyAboveIntMax = false;
             if (baseDamageMax <= 0 && !unboundedUpper)
             {
                 minDmg = 0;
@@ -1016,7 +1071,8 @@ namespace MonsterPathPredictor.Core
                 extraFlatReductionMax: totalExtraFlatRedMax,
                 vulnPlusOneStacks: vulnStacks,
                 out minDmg,
-                out maxDmg);
+                out maxDmg,
+                out bool rawMinAboveIntMax);
 
             if (effBaseMax != effBaseMin)
             {
@@ -1062,6 +1118,7 @@ namespace MonsterPathPredictor.Core
                 ps.ShieldPossibleUnobserved = false;
                 ps.ShieldConsumed = true;
             }
+            minStrictlyAboveIntMax = !forceZeroMin && minDmg == int.MaxValue && rawMinAboveIntMax;
 
             // R4-M3: When pre-hit HP straddles Whetstone's <=50% threshold (whetThresh = MaxHpCap / 2), evaluate
             // low [effPreHpMin..whetThresh] (Whetstone active) and high [whetThresh+1..effPreHpMax] (Whetstone inactive)

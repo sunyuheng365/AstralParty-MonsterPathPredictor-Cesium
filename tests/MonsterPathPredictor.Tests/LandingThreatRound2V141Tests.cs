@@ -521,7 +521,10 @@ namespace MonsterPathPredictor.Tests
             var p3 = MakePlayer(3, 2, -1, hp: 1, maxHp: 10, targetable: false, attackable: false, skillTargetable: true);
             var ctx = new LandingEvaluationContext { Difficulty = 4 };
 
-            // Independent verification across all 144 concrete placements
+            // Independent verification across all 144 concrete placements (living players never KO during the round;
+            // P2@5/6/7 blocks Guard (0%), while other placements allow Guard to hit P1 (100%)).
+            double minExactAny = 1.0;
+            double maxExactAny = 0.0;
             for (int t2 = 0; t2 < 12; t2++)
             {
                 for (int t3 = 0; t3 < 12; t3++)
@@ -530,17 +533,24 @@ namespace MonsterPathPredictor.Tests
                         ring12, new[] { fc0, pir8, g4 },
                         new[] { p1, MakePlayer(2, 1, t2, hp: 5, maxHp: 10), MakePlayer(3, 2, t3, hp: 1, maxHp: 10, targetable: false, attackable: false, skillTargetable: true) },
                         1, 8, context: ctx);
-                    Assert.Equal(0.0, rc.AnyAttackProbability, precision: 6);
+                    if (rc.AnyAttackProbability < minExactAny) minExactAny = rc.AnyAttackProbability;
+                    if (rc.AnyAttackProbability > maxExactAny) maxExactAny = rc.AnyAttackProbability;
+                    Assert.False(rc.DirectDamageLethalRisk);
                 }
             }
+            Assert.Equal(0.0, minExactAny, precision: 6);
+            Assert.Equal(1.0, maxExactAny, precision: 6);
 
             var res = LandingThreatPredictor.EvaluateCandidate(ring12, new[] { fc0, pir8, g4 }, new[] { p1, p2, p3 }, 1, 8, context: ctx);
-            Assert.Empty(res.Entries);
-            Assert.Equal(0.0, res.AnyAttackProbability, precision: 6);
-            Assert.Equal(0.0, res.ExpectedAttackCount, precision: 6);
+            Assert.Single(res.Entries);
+            Assert.Equal(0.0, res.MinAnyAttackProbability, precision: 6);
+            Assert.Equal(1.0, res.AnyAttackProbability, precision: 6);
+            Assert.Equal(0.0, res.ExpectedAttackCountMin, precision: 6);
+            Assert.Equal(1.0, res.ExpectedAttackCount, precision: 6);
             Assert.Equal(2, res.TotalDirectDamageMin);
             Assert.Equal(4, res.TotalDirectDamageMax);
-            Assert.True(res.DirectDamageLethalRisk);
+            Assert.False(res.DirectDamageLethalRisk);
+            Assert.False(res.DirectDamageLethalCertain);
         }
 
         [Fact]
@@ -686,7 +696,8 @@ namespace MonsterPathPredictor.Tests
             Assert.False(res.IsSafe);
             Assert.Equal(0, res.TotalDirectDamageMin);
             Assert.Equal(4, res.TotalDirectDamageMax);
-            Assert.True(res.DirectDamageLethalRisk);
+            Assert.False(res.DirectDamageLethalRisk);
+            Assert.False(res.DirectDamageLethalCertain);
         }
 
         [Fact]

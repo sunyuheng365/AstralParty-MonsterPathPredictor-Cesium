@@ -807,10 +807,8 @@ namespace MonsterPathPredictor.Core
                 : (summary.TotalDirectDamageMin == summary.TotalDirectDamageMax
                     ? summary.TotalDirectDamageMin.ToString(CultureInfo.InvariantCulture) + "点"
                     : summary.TotalDirectDamageMin.ToString(CultureInfo.InvariantCulture) + "~" + summary.TotalDirectDamageMax.ToString(CultureInfo.InvariantCulture) + "点");
-            string lethalStr = summary.DirectDamageLethalCertain
-                ? "（致死!）"
-                : (summary.DirectDamageLethalRisk ? "（可能致死!）" : string.Empty);
-            return "直伤合计：" + dmgStr + lethalStr;
+            // Lethal warnings are disabled (player KO during the monster round is not modeled).
+            return "直伤合计：" + dmgStr;
         }
 
         private static List<string> GetDirectDamageDisplayLines(LandingTileThreatSummary summary)
@@ -830,8 +828,7 @@ namespace MonsterPathPredictor.Core
         private static bool ShouldShowDirectDamageSummaryLine(LandingTileThreatSummary summary, int visibleDirectDamageLineCount, out string summaryLine)
         {
             summaryLine = FormatDirectDamageSummaryLine(summary);
-            return !string.IsNullOrEmpty(summaryLine) &&
-                   (visibleDirectDamageLineCount >= 2 || summary.DirectDamageLethalRisk || summary.DirectDamageLethalCertain);
+            return !string.IsNullOrEmpty(summaryLine) && visibleDirectDamageLineCount >= 2;
         }
 
         public static List<string> GetAllThreatLines(LandingTileThreatSummary summary)
@@ -944,7 +941,8 @@ namespace MonsterPathPredictor.Core
                 hasBodyLines = true;
             }
 
-            if (ShouldShowDirectDamageSummaryLine(summary, ddLines.Count, out string ddSumLine))
+            int displayedDdCount = Math.Min(shownDetails, ddLines.Count);
+            if (ShouldShowDirectDamageSummaryLine(summary, displayedDdCount, out string ddSumLine))
             {
                 if (hasLines) sb.Append('\n');
                 sb.Append(ddSumLine);
@@ -1024,7 +1022,8 @@ namespace MonsterPathPredictor.Core
                   .Append(totalPages.ToString(CultureInfo.InvariantCulture))
                   .Append(" 页");
             }
-            if (ShouldShowDirectDamageSummaryLine(summary, ddLines.Count, out string ddSumLine))
+            int displayedPageDdCount = Math.Max(0, Math.Min(end, ddLines.Count) - start);
+            if (ShouldShowDirectDamageSummaryLine(summary, displayedPageDdCount, out string ddSumLine))
             {
                 sb.Append('\n').Append(ddSumLine);
             }
@@ -1121,6 +1120,7 @@ namespace MonsterPathPredictor.Core
                 HasOtherUnresolvedThreats = s.HasOtherUnresolvedThreats,
                 IsPortalLanding = s.IsPortalLanding,
                 CraneTeleportProbability = s.CraneTeleportProbability,
+                PortalExitSummaries = s.PortalExitSummaries,
                 ExpectedAttackCountMinOverride = s.ExpectedAttackCountMinOverride,
                 ExpectedAttackCountMaxOverride = s.ExpectedAttackCountMaxOverride
             };

@@ -213,24 +213,28 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(LandingCandidateKind.OptionalFillingStation, sum.CandidateKind);
             Assert.False(sum.HasAnyPositiveSupport); // 0 movement combat attacks!
             Assert.True(sum.WillBeTeleportedByCrane);
-            Assert.True(sum.CraneTeleportLethalRisk);
+            Assert.False(sum.CraneTeleportLethalRisk);
+            Assert.False(sum.CraneTeleportLethalCertain);
             Assert.False(sum.IsSafe);
             Assert.Equal(LandingThreatSeverity.High, sum.Severity);
             Assert.Contains("【P2 保障点】", sum.FormattedCardText);
             Assert.Contains("铜盏仙鹤", sum.FormattedCardText);
+            Assert.DoesNotContain("致死", sum.FormattedCardText);
 
 #if HAS_GAME_REFS
-            // Codex #9, Mid Med #6 & R2-H2: Compact dense-fallback badge preserves lethal risk without claiming false certainty!
+            // Compact dense-fallback badge preserves Crane teleport & seat/stop tags without any lethal suffix.
             string badge = DashedOverlayRenderer.FormatCompactTileBadge(1, sum);
             Assert.Contains("【P2】", badge);
             Assert.Contains("保障点", badge);
-            Assert.Contains("鹤传可能致死!", badge);
+            Assert.Contains("鹤传!", badge);
+            Assert.DoesNotContain("致死", badge);
             var fallbacks = DashedOverlayRenderer.BuildCompactBadgeFallbacks(1, sum);
             Assert.True(fallbacks.Count >= 3);
             Assert.Contains("P2", fallbacks[0]);
-            Assert.Contains("可能致死!", fallbacks[0]);
+            Assert.Contains("鹤传!", fallbacks[0]);
             Assert.Contains("P2", fallbacks[1]);
-            Assert.Contains("可能致死!", fallbacks[1]);
+            Assert.Contains("鹤!", fallbacks[1]);
+            Assert.DoesNotContain("致死", string.Join(" ", fallbacks));
             Assert.Equal("[1]P2", fallbacks[fallbacks.Count - 1]);
 #endif
         }
@@ -274,8 +278,8 @@ namespace MonsterPathPredictor.Tests
             Assert.Null(FindSpec(specs, 2)); // tile 2 had NO search evidence -> must NOT be invented!
 
 #if HAS_GAME_REFS
-            // R1-M15 + R1-L1: Compact badge for uncertain-CD Crane with lethal risk preserves "可能致死" across fallbacks
-            // and never prints raw "落点 #" candidate IDs.
+            // Public summary constructor normalizes all four lethal flags to false (preserving binary signature)
+            // so uncertain-CD Crane stays Uncertain severity and emits zero "致死" text across badge & fallbacks.
             var sum = new LandingTileThreatSummary(
                 candidateLandId: 77,
                 entries: Array.Empty<LandingMonsterThreatEntry>(),
@@ -288,17 +292,35 @@ namespace MonsterPathPredictor.Tests
                 isConditionalOnCurrentStatus: false,
                 qualificationNote: string.Empty,
                 formattedCardText: string.Empty,
+                hasEarlierCombatReduction: false,
+                fullCardText: null,
+                minAnyAttackProbability: -1.0,
+                minAnyAttackHasPositiveSupport: false,
+                baselineAnyAttackIsExactCertain: false,
                 candidateKind: LandingCandidateKind.OptionalFillingStation,
+                isTeammateActor: false,
+                actorDisplayLabel: null,
                 willBeTeleportedByCrane: false,
                 craneTeleportUncertain: true,
                 craneTeleportLethalRisk: true,
-                craneTeleportLethalCertain: false);
+                craneTeleportNote: null,
+                craneTeleportLethalCertain: true,
+                directDamageEntries: null,
+                directDamageLethalRisk: true,
+                directDamageLethalCertain: true);
+            Assert.False(sum.CraneTeleportLethalRisk);
+            Assert.False(sum.CraneTeleportLethalCertain);
+            Assert.False(sum.DirectDamageLethalRisk);
+            Assert.False(sum.DirectDamageLethalCertain);
+            Assert.Equal(LandingThreatSeverity.Uncertain, sum.Severity);
             string badge = DashedOverlayRenderer.FormatCompactTileBadge(1, sum);
-            Assert.Contains("鹤传可能致死?", badge);
+            Assert.Contains("鹤传?", badge);
+            Assert.DoesNotContain("致死", badge);
             var fallbacks = DashedOverlayRenderer.BuildCompactBadgeFallbacks(1, sum);
             Assert.True(fallbacks.Count >= 3);
-            Assert.Contains("可能致死?", fallbacks[0]);
-            Assert.Contains("可能致死?", fallbacks[1]);
+            Assert.Contains("鹤传?", fallbacks[0]);
+            Assert.Contains("鹤?", fallbacks[1]);
+            Assert.DoesNotContain("致死", string.Join(" ", fallbacks));
 #endif
         }
     }

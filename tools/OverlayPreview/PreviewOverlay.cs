@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using MonsterPathPredictor.Core;
 
 namespace MonsterPathPredictor.OverlayPreview
@@ -14,6 +16,8 @@ namespace MonsterPathPredictor.OverlayPreview
         public float W, H, TextW, TextH;
         public int EffFont;
         public bool Compact;
+        public bool Quiet;
+        public LandingThreatSeverity Severity;
         public float PadX, PadY, LineSpacing, Outline, BorderWidth;
         public Color Border, Fill;
         public List<PvLine> Lines;
@@ -41,17 +45,27 @@ namespace MonsterPathPredictor.OverlayPreview
         private readonly TextEngine _te;
         private readonly PreviewProfile _profile;
         private readonly float _viewW, _viewH;
+        private readonly LandingCardVisualStyle _visualStyle;
+        private readonly Bitmap _blurredBackdrop;
         private readonly List<LayoutRect> _placed = new List<LayoutRect>(32);
         private readonly List<Action<Graphics>> _lineOps = new List<Action<Graphics>>();
         private readonly List<Action<Graphics>> _pillOps = new List<Action<Graphics>>();
         public readonly List<string> Log = new List<string>();
 
-        public PreviewOverlay(TextEngine te, PreviewProfile profile, float viewW, float viewH)
+        public PreviewOverlay(
+            TextEngine te,
+            PreviewProfile profile,
+            float viewW,
+            float viewH,
+            LandingCardVisualStyle visualStyle = LandingCardVisualStyle.Default,
+            Bitmap blurredBackdrop = null)
         {
             _te = te;
             _profile = profile;
             _viewW = viewW;
             _viewH = viewH;
+            _visualStyle = PredictorSettings.NormalizeLandingCardStyle(visualStyle);
+            _blurredBackdrop = blurredBackdrop;
         }
 
         internal static Color C(float r, float g, float b, float a)
@@ -93,12 +107,40 @@ namespace MonsterPathPredictor.OverlayPreview
 
         private void DrawBox(Graphics g, CardBox box, float left, float top)
         {
-            float r = Math.Min(6f, Math.Min(box.W, box.H) * 0.5f);
-            using (var path = RoundRect(left, top, box.W, box.H, r))
+            if (_visualStyle != LandingCardVisualStyle.Default)
             {
-                using (var br = new SolidBrush(box.Fill)) g.FillPath(br, path);
-                if (box.BorderWidth > 0f)
-                    using (var pen = new Pen(box.Border, box.BorderWidth)) g.DrawPath(pen, path);
+                int cw = Math.Max(1, (int)Math.Round(box.W));
+                int ch = Math.Max(1, (int)Math.Round(box.H));
+                bool isCompact = LandingGlassSurface.IsCompactCard(ch);
+                float glassR = LandingGlassSurface.GetCornerRadius(_visualStyle, box.Quiet, cw, ch, isCompact);
+                if (_blurredBackdrop != null)
+                {
+                    var clipState = g.Save();
+                    using (var clipPath = RoundRect(left, top, box.W, box.H, glassR))
+                    {
+                        g.SetClip(clipPath, CombineMode.Intersect);
+                        g.DrawImage(_blurredBackdrop, 0f, 0f, _viewW, _viewH);
+                    }
+                    g.Restore(clipState);
+                }
+                var glass = LandingGlassSurface.RenderExactCard(cw, ch, _visualStyle, box.Severity, box.Quiet, _blurredBackdrop != null);
+                if (glass != null)
+                {
+                    using (var bmp = GlassBitmapToGdi(glass))
+                    {
+                        g.DrawImage(bmp, left - glass.OutsetPx, top - glass.OutsetPx, glass.Width, glass.Height);
+                    }
+                }
+            }
+            else
+            {
+                float r = Math.Min(6f, Math.Min(box.W, box.H) * 0.5f);
+                using (var path = RoundRect(left, top, box.W, box.H, r))
+                {
+                    using (var br = new SolidBrush(box.Fill)) g.FillPath(br, path);
+                    if (box.BorderWidth > 0f)
+                        using (var pen = new Pen(box.Border, box.BorderWidth)) g.DrawPath(pen, path);
+                }
             }
             float tx = box.Compact ? (float)Math.Round((box.W - box.TextW) * 0.5f) : box.PadX;
             float ty = (float)Math.Round(Math.Max(box.PadY, (box.H - box.TextH) * 0.5f));
@@ -106,6 +148,39 @@ namespace MonsterPathPredictor.OverlayPreview
             g.SetClip(new RectangleF(left, top, box.W, box.H));
             _te.Draw(g, box.Lines, box.EffFont, box.LineSpacing, left + tx, top + ty, box.TextW, box.Compact, box.Outline);
             g.Restore(state);
+        }
+
+        private static Bitmap GlassBitmapToGdi(GlassSurfaceBitmap glass)
+        {
+            var bmp = new Bitmap(glass.Width, glass.Height, PixelFormat.Format32bppArgb);
+            var rect = new Rectangle(0, 0, glass.Width, glass.Height);
+            var data = bmp.LockBits(rect, ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                int w = glass.Width;
+                int h = glass.Height;
+                byte[] src = glass.Rgba;
+                byte[] row = new byte[w * 4];
+                for (int y = 0; y < h; y++)
+                {
+                    int srcRow = y * w * 4;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int si = srcRow + x * 4;
+                        int di = x * 4;
+                        row[di] = src[si + 2];     // B
+                        row[di + 1] = src[si + 1]; // G
+                        row[di + 2] = src[si];     // R
+                        row[di + 3] = src[si + 3]; // A
+                    }
+                    Marshal.Copy(row, 0, IntPtr.Add(data.Scan0, y * data.Stride), w * 4);
+                }
+            }
+            finally
+            {
+                bmp.UnlockBits(data);
+            }
+            return bmp;
         }
 
         internal static GraphicsPath RoundRect(float x, float y, float w, float h, float r)

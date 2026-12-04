@@ -1,0 +1,707 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using FairyGUI;
+using MonsterPathPredictor.Core;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace MonsterPathPredictor.Runtime
+{
+    /// <summary>
+    /// Cached HiDPI procedural 9-slice glass textures plus optional low-resolution shared live board
+    /// backdrop blur for experimental <see cref="LandingCardVisualStyle.FrostedGlass"/> and
+    /// <see cref="LandingCardVisualStyle.LiquidGlass"/> landing cards.
+    /// Automatically falls back to pure procedural glass if live capture, URP composition, or RT creation
+    /// fails on any device, and releases all GPU resources immediately when disabled, hidden, or disposed.
+    /// </summary>
+    internal sealed class LandingGlassBackdrop : IDisposable
+    {
+        internal sealed class CachedGlassTexture
+        {
+            public Texture2D Texture;
+            public NTexture NTex;
+            public Rect Scale9Grid;
+            public Vector2 TextureScale;
+            public int OutsetPx;
+            public float CornerRadiusPx;
+        }
+
+        private readonly Dictionary<int, CachedGlassTexture> _proceduralCache = new Dictionary<int, CachedGlassTexture>(24);
+        private GameObject _captureCamGo;
+        private Camera _captureCam;
+        private RenderTexture _captureRt;
+        private RenderTexture _pyr1Rt;
+        private RenderTexture _pyr2Rt;
+        private RenderTexture _finalRt;
+        private NTexture _backdropNTex;
+
+        private LandingCardVisualStyle _lastBlurStyle = LandingCardVisualStyle.Default;
+        private int _lastStageW;
+        private int _lastStageH;
+        private Rect _lastCamRect;
+        private Vector3 _lastCamPos;
+        private Quaternion _lastCamRot;
+        private float _lastCamFov;
+        private float _lastCamOrthoSize;
+        private bool _lastCamOrtho;
+        private float _lastCaptureTime = -999f;
+        private float _disabledUntilTime = -999f;
+        private bool _bindingFailedPermanently;
+        private bool _hasValidBackdrop;
+        private int _liveBackdropVersion;
+
+        public float BackdropViewportX { get; private set; }
+        public float BackdropViewportY { get; private set; }
+        public float BackdropViewportW { get; private set; }
+        public float BackdropViewportH { get; private set; }
+
+        public bool HasProceduralTextures => _proceduralCache.Count > 0;
+        public bool HasAnyResources =>
+            _hasValidBackdrop ||
+            _proceduralCache.Count > 0 ||
+            _backdropNTex != null ||
+            !ReferenceEquals(_captureRt, null) ||
+            !ReferenceEquals(_pyr1Rt, null) ||
+            !ReferenceEquals(_pyr2Rt, null) ||
+            !ReferenceEquals(_finalRt, null) ||
+            !ReferenceEquals(_captureCamGo, null);
+
+        public bool HasLiveBackdrop
+        {
+            get
+            {
+                if (!_hasValidBackdrop || _backdropNTex == null || _backdropNTex.disposed || ReferenceEquals(_finalRt, null))
+                    return false;
+                try
+                {
+                    return IsRenderTextureCreatedCore(_finalRt);
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+        }
+
+        public NTexture LiveBackdropTexture => HasLiveBackdrop ? _backdropNTex : null;
+        public int LiveBackdropVersion => _liveBackdropVersion;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool IsRenderTextureCreatedCore(RenderTexture rt)
+        {
+            return rt != null && rt.IsCreated();
+        }
+
+        private static bool IsAliveUnityObject(UnityEngine.Object obj)
+        {
+            if (ReferenceEquals(obj, null)) return false;
+            try { return IsAliveUnityObjectCore(obj); } catch { return false; }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool IsAliveUnityObjectCore(UnityEngine.Object obj) => obj != null;
+
+        private static int MakeKey(
+            LandingCardVisualStyle style,
+            LandingThreatSeverity severity,
+            bool isQuiet,
+            bool hasLiveBackdrop,
+            bool isCompact,
+            int pixelScale)
+        {
+            int scaleBit = pixelScale >= 2 ? 1 : 0;
+            return ((int)style << 10) | ((int)severity << 5) | (isQuiet ? 8 : 0) | (hasLiveBackdrop ? 4 : 0) | (isCompact ? 2 : 0) | scaleBit;
+        }
+
+        public CachedGlassTexture GetOrCreateNineSlice(
+            LandingCardVisualStyle style,
+            LandingThreatSeverity severity,
+            bool isQuiet,
+            bool hasLiveBackdrop,
+            bool isCompact = false,
+            int pixelScale = 1)
+        {
+            var norm = PredictorSettings.NormalizeLandingCardStyle(style);
+            if (norm == LandingCardVisualStyle.Default) return null;
+
+            int scale = pixelScale >= 2 ? 2 : 1;
+            int key = MakeKey(norm, severity, isQuiet, hasLiveBackdrop, isCompact, scale);
+            if (_proceduralCache.TryGetValue(key, out var cached) &&
+                cached != null &&
+                IsAliveUnityObject(cached.Texture) &&
+                cached.NTex != null &&
+                !cached.NTex.disposed)
+            {
+                return cached;
+            }
+
+            try
+            {
+                var bmp = LandingGlassSurface.GenerateNineSlice(norm, severity, isQuiet, hasLiveBackdrop, isCompact, scale);
+                if (bmp == null || bmp.Rgba == null) return null;
+                var entry = UploadNineSliceTextureCore(bmp);
+                if (entry != null) _proceduralCache[key] = entry;
+                return entry;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static CachedGlassTexture UploadNineSliceTextureCore(GlassSurfaceBitmap bmp)
+        {
+            int w = bmp.Width;
+            int h = bmp.Height;
+            Texture2D tex = null;
+            NTexture ntex = null;
+            bool transferred = false;
+            try
+            {
+                tex = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: false);
+                tex.wrapMode = TextureWrapMode.Clamp;
+                tex.filterMode = FilterMode.Bilinear;
+
+                // Flip top-down Core RGBA buffer to Unity's bottom-up SetPixels32 convention
+                // so the bright iOS top specular rim sits at the TOP of the card and shadow at the BOTTOM.
+                var pixels = new Color32[w * h];
+                byte[] src = bmp.Rgba;
+                for (int topY = 0; topY < h; topY++)
+                {
+                    int unityY = h - 1 - topY;
+                    int srcRow = topY * w * 4;
+                    int dstRow = unityY * w;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int si = srcRow + x * 4;
+                        pixels[dstRow + x] = new Color32(src[si], src[si + 1], src[si + 2], src[si + 3]);
+                    }
+                }
+                tex.SetPixels32(pixels);
+                tex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+
+                ntex = new NTexture(tex);
+                ntex.destroyMethod = DestroyMethod.None;
+                var entry = new CachedGlassTexture
+                {
+                    Texture = tex,
+                    NTex = ntex,
+                    Scale9Grid = new Rect(bmp.Scale9X, bmp.Scale9Y, bmp.Scale9W, bmp.Scale9H),
+                    TextureScale = new Vector2(bmp.PixelScale, bmp.PixelScale),
+                    OutsetPx = bmp.OutsetPx,
+                    CornerRadiusPx = bmp.CornerRadiusPx
+                };
+                transferred = true;
+                return entry;
+            }
+            finally
+            {
+                if (!transferred)
+                {
+                    if (ntex != null)
+                    {
+                        try { ntex.Dispose(); } catch { }
+                    }
+                    if (!ReferenceEquals(tex, null))
+                    {
+                        try { DestroyUnityObjectCore(tex); } catch { }
+                    }
+                }
+            }
+        }
+
+        private static bool IsPermanentBindingException(Exception ex)
+        {
+            for (var cur = ex; cur != null; cur = cur.InnerException)
+            {
+                if (cur is System.Security.SecurityException ||
+                    cur is MissingMethodException ||
+                    cur is TypeLoadException ||
+                    cur is EntryPointNotFoundException ||
+                    cur is MethodAccessException ||
+                    cur is FieldAccessException ||
+                    cur is TypeInitializationException)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        internal static bool TryComputeCaptureDimensions(float vpW, float vpH, out int capW, out int capH)
+        {
+            capW = 0;
+            capH = 0;
+            if (vpW < 64f || vpH < 64f || float.IsNaN(vpW) || float.IsNaN(vpH) || float.IsInfinity(vpW) || float.IsInfinity(vpH))
+                return false;
+
+            float maxFitScale = Math.Min(480f / vpW, 270f / vpH);
+            float scale = Math.Min(0.25f, maxFitScale);
+            float minDim = Math.Min(vpW, vpH);
+            if (minDim * scale < 32f)
+            {
+                scale = Math.Min(1f, Math.Min(32f / minDim, maxFitScale));
+            }
+            int cw = (int)Math.Round(vpW * scale);
+            int ch = (int)Math.Round(vpH * scale);
+            if (cw < 32 || ch < 32)
+                return false;
+
+            capW = cw;
+            capH = ch;
+            return true;
+        }
+
+        public void SuspendLiveBackdrop(float cooldownSeconds)
+        {
+            ReleaseLiveBackdrop();
+            float now = 0f;
+            try { now = ReadUnscaledTimeSafe(); } catch { }
+            float until = now + Math.Max(1f, cooldownSeconds);
+            if (until > _disabledUntilTime) _disabledUntilTime = until;
+        }
+
+        public bool TryUpdateLiveBackdrop(Camera mainCamera, LandingCardVisualStyle style, float stageW, float stageH)
+        {
+            var norm = PredictorSettings.NormalizeLandingCardStyle(style);
+            if (_bindingFailedPermanently || norm == LandingCardVisualStyle.Default || !IsAliveUnityObject(mainCamera) || stageW < 64f || stageH < 64f)
+            {
+                if (_hasValidBackdrop || !ReferenceEquals(_captureRt, null) || !ReferenceEquals(_finalRt, null))
+                    ReleaseLiveBackdrop();
+                return false;
+            }
+
+            try
+            {
+                return TryUpdateLiveBackdropCore(mainCamera, norm, stageW, stageH);
+            }
+            catch (Exception ex)
+            {
+                ReleaseLiveBackdrop();
+                // Binding / ECall / missing-method exceptions won't recover on retries; disable live capture cleanly.
+                if (IsPermanentBindingException(ex))
+                {
+                    _bindingFailedPermanently = true;
+                }
+                else
+                {
+                    try { _disabledUntilTime = ReadUnscaledTimeSafe() + 10f; } catch { _disabledUntilTime = float.PositiveInfinity; }
+                }
+                return false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static float ReadUnscaledTimeSafe()
+        {
+            try { return Time.unscaledTime; } catch { return 0f; }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool IsUrpCompositionSupported(Camera mainCamera, int uiLayer)
+        {
+            try
+            {
+                var urpData = mainCamera.GetComponent("UniversalAdditionalCameraData");
+                if (ReferenceEquals(urpData, null) || urpData == null) return true;
+
+                var t = urpData.GetType();
+                // Overlay cameras (renderType != 0) cannot be independently replicated via Base Camera.CopyFrom.
+                var rtProp = t.GetProperty("renderType", BindingFlags.Public | BindingFlags.Instance);
+                if (rtProp != null)
+                {
+                    object rtVal = rtProp.GetValue(urpData, null);
+                    if (rtVal != null && Convert.ToInt32(rtVal) != 0) return false;
+                }
+
+                // Explicit URP renderer index (>= 0) only matches a fresh helper camera if it equals the URP asset's
+                // configured default renderer index (m_DefaultRendererIndex); -1 always uses the asset default.
+                var idxField = t.GetField("m_RendererIndex", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                if (idxField != null)
+                {
+                    object idxVal = idxField.GetValue(urpData);
+                    if (idxVal != null)
+                    {
+                        int camRendererIdx = Convert.ToInt32(idxVal);
+                        if (camRendererIdx >= 0)
+                        {
+                            var pipeline = GraphicsSettings.currentRenderPipeline;
+                            if (ReferenceEquals(pipeline, null) || pipeline == null) return false;
+                            var defField = pipeline.GetType().GetField("m_DefaultRendererIndex", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                            if (defField == null) return false;
+                            object defVal = defField.GetValue(pipeline);
+                            if (defVal == null || Convert.ToInt32(defVal) != camRendererIdx) return false;
+                        }
+                    }
+                }
+
+                // If the base camera stacks non-UI overlay cameras, a single CopyFrom capture would miss their board output.
+                var stackProp = t.GetProperty("cameraStack", BindingFlags.Public | BindingFlags.Instance);
+                if (stackProp != null && stackProp.GetValue(urpData, null) is IEnumerable stack)
+                {
+                    int uiMask = uiLayer >= 0 ? (1 << uiLayer) : 0;
+                    foreach (object item in stack)
+                    {
+                        if (item is Camera overlayCam && overlayCam != null && overlayCam.enabled)
+                        {
+                            if ((overlayCam.cullingMask & ~uiMask) != 0) return false;
+                        }
+                    }
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (IsPermanentBindingException(ex))
+                {
+                    throw;
+                }
+                return false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool TryUpdateLiveBackdropCore(Camera mainCamera, LandingCardVisualStyle norm, float stageW, float stageH)
+        {
+            float now = ReadUnscaledTimeSafe();
+            if (now < _disabledUntilTime)
+            {
+                return false;
+            }
+
+            // Refuse cameras rendering offscreen or with clipped/degenerate viewports outside [0, 1].
+            if (!ReferenceEquals(mainCamera.targetTexture, null) && mainCamera.targetTexture != null)
+            {
+                ReleaseLiveBackdrop();
+                return false;
+            }
+            Rect camRect = mainCamera.rect;
+            if (camRect.width <= 0.01f || camRect.height <= 0.01f ||
+                camRect.x < -0.001f || camRect.y < -0.001f ||
+                camRect.xMax > 1.001f || camRect.yMax > 1.001f)
+            {
+                ReleaseLiveBackdrop();
+                return false;
+            }
+
+            int uiLayer = LayerMask.NameToLayer(StageCamera.LayerName);
+            if (!IsUrpCompositionSupported(mainCamera, uiLayer))
+            {
+                ReleaseLiveBackdrop();
+                _disabledUntilTime = now + 10f;
+                return false;
+            }
+
+            int sw = Math.Max(64, (int)Math.Round(stageW));
+            int sh = Math.Max(64, (int)Math.Round(stageH));
+            float vpX = camRect.x * stageW;
+            float vpY = (1f - (camRect.y + camRect.height)) * stageH;
+            float vpW = camRect.width * stageW;
+            float vpH = camRect.height * stageH;
+            if (vpW < 64f || vpH < 64f)
+            {
+                ReleaseLiveBackdrop();
+                return false;
+            }
+
+            try
+            {
+                Vector3 camPos = mainCamera.transform.position;
+                Quaternion camRot = mainCamera.transform.rotation;
+                float camFov = mainCamera.fieldOfView;
+                bool camOrtho = mainCamera.orthographic;
+                float camOrthoSize = mainCamera.orthographicSize;
+
+                bool rectChanged =
+                    Math.Abs(camRect.x - _lastCamRect.x) > 0.0005f ||
+                    Math.Abs(camRect.y - _lastCamRect.y) > 0.0005f ||
+                    Math.Abs(camRect.width - _lastCamRect.width) > 0.0005f ||
+                    Math.Abs(camRect.height - _lastCamRect.height) > 0.0005f;
+                bool sizeOrStyleChanged = sw != _lastStageW || sh != _lastStageH || rectChanged || norm != _lastBlurStyle || !HasLiveBackdrop;
+                bool camMoved = (camPos - _lastCamPos).sqrMagnitude > 0.0004f ||
+                                Quaternion.Angle(camRot, _lastCamRot) > 0.05f ||
+                                camOrtho != _lastCamOrtho ||
+                                Math.Abs(camFov - _lastCamFov) > 0.05f ||
+                                Math.Abs(camOrthoSize - _lastCamOrthoSize) > 0.01f;
+
+                // Enforce a minimum 50ms (~20 Hz) capture budget even during continuous panning, while allowing
+                // immediate recapture when resizing or changing style.
+                float elapsed = now - _lastCaptureTime;
+                if (!sizeOrStyleChanged && (elapsed < 0.05f || (!camMoved && elapsed < 0.10f)))
+                {
+                    return HasLiveBackdrop;
+                }
+
+                // Aspect-preserving low-resolution pyramid sizing matching the source camera viewport.
+                if (!TryComputeCaptureDimensions(vpW, vpH, out int capW, out int capH))
+                {
+                    ReleaseLiveBackdrop();
+                    return false;
+                }
+                int pyr1W = Math.Max(16, capW / 2);
+                int pyr1H = Math.Max(16, capH / 2);
+                int pyr2W = Math.Max(8, pyr1W / 2);
+                int pyr2H = Math.Max(8, pyr1H / 2);
+                bool needPyr2 = norm == LandingCardVisualStyle.FrostedGlass;
+                int finalW = needPyr2 ? pyr1W : capW;
+                int finalH = needPyr2 ? pyr1H : capH;
+
+                bool okCap = EnsureRenderTarget(ref _captureRt, capW, capH, depthBits: 16, out _);
+                bool okP1 = okCap && EnsureRenderTarget(ref _pyr1Rt, pyr1W, pyr1H, depthBits: 0, out _);
+                bool okP2 = true;
+                if (needPyr2)
+                {
+                    okP2 = okP1 && EnsureRenderTarget(ref _pyr2Rt, pyr2W, pyr2H, depthBits: 0, out _);
+                }
+                else
+                {
+                    DestroyRenderTexture(ref _pyr2Rt);
+                }
+                bool finalRecreated = false;
+                bool okFinal = okP1 && okP2 && EnsureRenderTarget(ref _finalRt, finalW, finalH, depthBits: 0, out finalRecreated);
+                if (!okCap || !okP1 || !okP2 || !okFinal)
+                {
+                    ReleaseLiveBackdrop();
+                    _disabledUntilTime = now + 10f;
+                    return false;
+                }
+
+                if (ReferenceEquals(_captureCamGo, null) || _captureCamGo == null || ReferenceEquals(_captureCam, null) || _captureCam == null)
+                {
+                    GameObject go = null;
+                    bool attached = false;
+                    try
+                    {
+                        go = new GameObject("MonsterPathPredictor.GlassBackdropCam");
+                        go.hideFlags = HideFlags.HideAndDontSave;
+                        var cam = go.AddComponent<Camera>();
+                        cam.enabled = false;
+                        _captureCamGo = go;
+                        _captureCam = cam;
+                        attached = true;
+                    }
+                    finally
+                    {
+                        if (!attached && !ReferenceEquals(go, null))
+                        {
+                            try { DestroyUnityObjectCore(go); } catch { }
+                        }
+                    }
+                }
+
+                _captureCam.CopyFrom(mainCamera);
+                _captureCam.enabled = false;
+                _captureCam.allowMSAA = false;
+                _captureCam.allowHDR = false;
+                _captureCam.rect = new Rect(0f, 0f, 1f, 1f);
+                _captureCam.aspect = vpW / Math.Max(1f, vpH);
+                if (uiLayer >= 0) _captureCam.cullingMask &= ~(1 << uiLayer);
+
+                // Save/restore RenderTexture.active across BOTH Camera.Render() and Graphics.Blit().
+                var prevActiveRt = RenderTexture.active;
+                try
+                {
+                    _captureCam.targetTexture = _captureRt;
+                    try
+                    {
+                        _captureCam.Render();
+                    }
+                    finally
+                    {
+                        _captureCam.targetTexture = null;
+                    }
+
+                    // Pure hardware bilinear blur pyramid: works identically on DX11/DX12/GLES3/Vulkan with
+                    // zero custom shader uniform dependencies or shader-stripping risk.
+                    if (needPyr2)
+                    {
+                        Graphics.Blit(_captureRt, _pyr1Rt);
+                        Graphics.Blit(_pyr1Rt, _pyr2Rt);
+                        Graphics.Blit(_pyr2Rt, _finalRt);
+                    }
+                    else
+                    {
+                        // Liquid Glass: lighter optical softening so underlying board hues remain lively and clear.
+                        Graphics.Blit(_captureRt, _pyr1Rt);
+                        Graphics.Blit(_pyr1Rt, _finalRt);
+                    }
+                }
+                finally
+                {
+                    RenderTexture.active = prevActiveRt;
+                }
+
+                // Publish NTexture wrapper ONLY after render & blur passes succeeded cleanly.
+                if (finalRecreated || _backdropNTex == null || _backdropNTex.disposed)
+                {
+                    if (_backdropNTex != null)
+                    {
+                        try { _backdropNTex.Dispose(); } catch { }
+                        _backdropNTex = null;
+                    }
+                    var wrapped = new NTexture(_finalRt);
+                    wrapped.destroyMethod = DestroyMethod.None;
+                    _backdropNTex = wrapped;
+                    _liveBackdropVersion++;
+                }
+
+                BackdropViewportX = vpX;
+                BackdropViewportY = vpY;
+                BackdropViewportW = vpW;
+                BackdropViewportH = vpH;
+                _lastStageW = sw;
+                _lastStageH = sh;
+                _lastCamRect = camRect;
+                _lastBlurStyle = norm;
+                _lastCamPos = camPos;
+                _lastCamRot = camRot;
+                _lastCamFov = camFov;
+                _lastCamOrtho = camOrtho;
+                _lastCamOrthoSize = camOrthoSize;
+                _lastCaptureTime = now;
+                _hasValidBackdrop = true;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                if (IsPermanentBindingException(ex))
+                {
+                    throw;
+                }
+                ReleaseLiveBackdrop();
+                _disabledUntilTime = now + 10f;
+                return false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool EnsureRenderTarget(ref RenderTexture rt, int width, int height, int depthBits, out bool recreated)
+        {
+            recreated = false;
+            if (!ReferenceEquals(rt, null) && rt != null && rt.width == width && rt.height == height && rt.IsCreated())
+                return true;
+
+            DestroyRenderTexture(ref rt);
+            RenderTexture created = null;
+            bool published = false;
+            try
+            {
+                created = new RenderTexture(width, height, depthBits, RenderTextureFormat.Default);
+                created.hideFlags = HideFlags.HideAndDontSave;
+                created.wrapMode = TextureWrapMode.Clamp;
+                created.filterMode = FilterMode.Bilinear;
+                if (!created.Create() || !created.IsCreated())
+                {
+                    return false;
+                }
+                rt = created;
+                recreated = true;
+                published = true;
+                return true;
+            }
+            finally
+            {
+                if (!published && !ReferenceEquals(created, null))
+                {
+                    try { DestroyRenderTextureCore(created); } catch { }
+                }
+            }
+        }
+
+        public void ReleaseLiveBackdrop()
+        {
+            bool hadBackdrop = _hasValidBackdrop || _backdropNTex != null ||
+                !ReferenceEquals(_captureRt, null) || !ReferenceEquals(_pyr1Rt, null) ||
+                !ReferenceEquals(_pyr2Rt, null) || !ReferenceEquals(_finalRt, null);
+            _hasValidBackdrop = false;
+            if (_backdropNTex != null)
+            {
+                try { _backdropNTex.Dispose(); } catch { }
+                _backdropNTex = null;
+            }
+            if (hadBackdrop)
+            {
+                _liveBackdropVersion++;
+            }
+            DestroyRenderTexture(ref _captureRt);
+            DestroyRenderTexture(ref _pyr1Rt);
+            DestroyRenderTexture(ref _pyr2Rt);
+            DestroyRenderTexture(ref _finalRt);
+            if (!ReferenceEquals(_captureCam, null))
+            {
+                try { ClearCameraTargetCore(_captureCam); } catch { }
+                _captureCam = null;
+            }
+            if (!ReferenceEquals(_captureCamGo, null))
+            {
+                try { DestroyUnityObjectCore(_captureCamGo); } catch { }
+                _captureCamGo = null;
+            }
+            BackdropViewportX = 0f;
+            BackdropViewportY = 0f;
+            BackdropViewportW = 0f;
+            BackdropViewportH = 0f;
+            _lastStageW = 0;
+            _lastStageH = 0;
+            _lastCamRect = default;
+            _lastBlurStyle = LandingCardVisualStyle.Default;
+        }
+
+        public void ReleaseAll()
+        {
+            ReleaseLiveBackdrop();
+
+            foreach (var kv in _proceduralCache)
+            {
+                var entry = kv.Value;
+                if (entry == null) continue;
+                try { entry.NTex?.Dispose(); } catch { }
+                if (!ReferenceEquals(entry.Texture, null))
+                {
+                    try { DestroyUnityObjectCore(entry.Texture); } catch { }
+                }
+            }
+            _proceduralCache.Clear();
+        }
+
+        public void Dispose()
+        {
+            ReleaseAll();
+        }
+
+        private static void DestroyRenderTexture(ref RenderTexture rt)
+        {
+            if (ReferenceEquals(rt, null)) return;
+            try { DestroyRenderTextureCore(rt); } catch { }
+            rt = null;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ClearCameraTargetCore(Camera cam)
+        {
+            if (cam != null) cam.targetTexture = null;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void DestroyUnityObjectCore(UnityEngine.Object obj)
+        {
+            if (obj != null) UnityEngine.Object.Destroy(obj);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void DestroyRenderTextureCore(RenderTexture rt)
+        {
+            try
+            {
+                if (RenderTexture.active == rt) RenderTexture.active = null;
+            }
+            catch { }
+            try { if (rt != null && rt.IsCreated()) rt.Release(); } catch { }
+            try { if (rt != null) UnityEngine.Object.Destroy(rt); } catch { }
+        }
+    }
+}

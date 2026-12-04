@@ -455,6 +455,7 @@ namespace MonsterPathPredictor.Core
             if (before.ShowStepNumbers != after.ShowStepNumbers) _values["showStepNumbers"] = after.ShowStepNumbers;
             if (before.ShowDeterministicPercent != after.ShowDeterministicPercent) _values["showDeterministicPercent"] = after.ShowDeterministicPercent;
             if (before.ShowLandingThreatHints != after.ShowLandingThreatHints) _values["showLandingThreatHints"] = after.ShowLandingThreatHints;
+            if (before.LandingCardStyle != after.LandingCardStyle) _values["landingCardStyle"] = PredictorSettings.FormatLandingCardStyle(after.LandingCardStyle);
             if (before.ShowIdleAllPlayerThreats != after.ShowIdleAllPlayerThreats) _values["showIdleAllPlayerThreats"] = after.ShowIdleAllPlayerThreats;
             if (before.HideIdleThreatsOnTeammateMove != after.HideIdleThreatsOnTeammateMove) _values["hideIdleThreatsOnTeammateMove"] = after.HideIdleThreatsOnTeammateMove;
             if (before.PostCombatMode != after.PostCombatMode) _values["postCombatMode"] = PredictorSettings.FormatPostCombatMode(after.PostCombatMode);
@@ -467,7 +468,7 @@ namespace MonsterPathPredictor.Core
         }
 
         /// <summary>
-        /// Records the exact 17 route-style keys reset by <see cref="PredictorSettings.ResetStyleToDefaults"/>
+        /// Records the exact 18 style keys reset by <see cref="PredictorSettings.ResetStyleToDefaults"/>
         /// (deliberately excluding <c>previewSteps</c> so a failed style reset never overwrites an external depth edit).
         /// </summary>
         public void RecordAllStyleKeys(PredictorSettings settings)
@@ -484,6 +485,7 @@ namespace MonsterPathPredictor.Core
             _values["showStepNumbers"] = settings.ShowStepNumbers;
             _values["showDeterministicPercent"] = settings.ShowDeterministicPercent;
             _values["showLandingThreatHints"] = settings.ShowLandingThreatHints;
+            _values["landingCardStyle"] = PredictorSettings.FormatLandingCardStyle(settings.LandingCardStyle);
             _values["postCombatMode"] = PredictorSettings.FormatPostCombatMode(settings.PostCombatMode);
             _values["deterministicColor"] = settings.DeterministicColorHex;
             _values["majorBranchColor"] = settings.MajorBranchColorHex;
@@ -511,6 +513,7 @@ namespace MonsterPathPredictor.Core
                     case "showStepNumbers": target.ShowStepNumbers = (bool)kv.Value; break;
                     case "showDeterministicPercent": target.ShowDeterministicPercent = (bool)kv.Value; break;
                     case "showLandingThreatHints": target.ShowLandingThreatHints = (bool)kv.Value; break;
+                    case "landingCardStyle": target.LandingCardStyle = PredictorSettings.ParseLandingCardStyle((string)kv.Value); break;
                     case "showIdleAllPlayerThreats": target.ShowIdleAllPlayerThreats = (bool)kv.Value; break;
                     case "hideIdleThreatsOnTeammateMove": target.HideIdleThreatsOnTeammateMove = (bool)kv.Value; break;
                     case "postCombatMode": target.PostCombatMode = PredictorSettings.ParsePostCombatMode((string)kv.Value); break;
@@ -943,6 +946,7 @@ namespace MonsterPathPredictor.Core
                 ShowStepNumbers = store.GetBool("showStepNumbers", true),
                 ShowDeterministicPercent = store.GetBool("showDeterministicPercent", false),
                 ShowLandingThreatHints = store.GetBool("showLandingThreatHints", true),
+                LandingCardStyle = PredictorSettings.ParseLandingCardStyle(store.GetString("landingCardStyle", "default")),
                 ShowIdleAllPlayerThreats = store.GetBool("showIdleAllPlayerThreats", false),
                 HideIdleThreatsOnTeammateMove = store.GetBool("hideIdleThreatsOnTeammateMove", false),
                 SimulateCombatOnFork = store.GetBool("simulateCombatOnFork", true),

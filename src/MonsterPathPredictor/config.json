@@ -17,6 +17,7 @@
   "closePickerOnSelect": false,
   "clearHotkey": "Escape",
   "excludedPlayerBuffIds": "",
+  "landingCardStyle": "default",
   "dashLength": 12.0,
   "gapLength": 8.0,
   "dashSpeed": 26.0,
@@ -97,6 +98,10 @@
     "excludedPlayerBuffIds": {
       "zh-Hans": "额外排除出怪物追踪名单的玩家 Buff ID（逗号分隔，例如隐身类特殊 Buff）",
       "en": "Extra comma-separated player Buff IDs excluded from monster tracking"
+    },
+    "landingCardStyle": {
+      "zh-Hans": "【实验性】怪物攻击概率样式框材质：default（默认）/ frosted（磨砂玻璃）/ liquid（液态玻璃）",
+      "en": "Experimental landing attack-probability card style: default | frosted | liquid"
     },
     "dashLength": {
       "zh-Hans": "虚线单段长度（像素，范围 4-40）",

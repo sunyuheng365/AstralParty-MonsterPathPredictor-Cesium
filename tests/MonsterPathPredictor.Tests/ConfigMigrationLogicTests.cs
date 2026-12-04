@@ -139,8 +139,9 @@ namespace MonsterPathPredictor.Tests
             resetWithCustomDepth.ResetStyleToDefaults();
             patch.RecordAllStyleKeys(resetWithCustomDepth);
             Assert.True(patch.HasPending);
-            Assert.Equal(17, patch.Entries.Count);
+            Assert.Equal(18, patch.Entries.Count);
             Assert.True(patch.Entries.ContainsKey("showLandingThreatHints"));
+            Assert.Equal("default", patch.Entries["landingCardStyle"]);
             Assert.False(patch.Entries.ContainsKey("previewSteps"));
 
             // Simulate failed reset followed by external previewSteps=8 edit on disk -> replay preserves 8!

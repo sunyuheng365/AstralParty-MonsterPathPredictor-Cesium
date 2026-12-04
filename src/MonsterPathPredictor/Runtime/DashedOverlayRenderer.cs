@@ -71,6 +71,11 @@ namespace MonsterPathPredictor.Runtime
         {
             public GComponent Root;
             public GGraph Bg;
+            public GComponent BackdropClipHost;
+            public GComponent BackdropHost;
+            public GImage BackdropImg;
+            public GGraph BackdropMask;
+            public GImage GlassBg;
             public GTextField Text;
             public string LastText;
             public int LastFontSize;
@@ -81,6 +86,15 @@ namespace MonsterPathPredictor.Runtime
             public LandingThreatSeverity LastSeverity;
             public bool LastHasTitleRow;
             public int LastLegendVersion;
+            public int LastCardVisualStyle;
+            public bool LastGlassLiveBackdrop;
+            public int LastGlassBackdropVersion;
+            public int LastGlassPixelScale;
+            public bool ActiveGlassBackdrop;
+            public float LastBackdropX;
+            public float LastBackdropY;
+            public float LastBackdropStageW;
+            public float LastBackdropStageH;
             public float LastMaxWidth;
             public float LastMaxHeight;
             public bool LastClipped;
@@ -95,6 +109,13 @@ namespace MonsterPathPredictor.Runtime
         private GComponent _layer;
         private GComponent _lineLayer;
         private GComponent _pillLayer;
+        private readonly LandingGlassBackdrop _glassBackdrop = new LandingGlassBackdrop();
+        private LandingCardVisualStyle _activeLandingCardVisualStyle = LandingCardVisualStyle.Default;
+        private bool _activeGlassLiveBackdrop;
+        private int _activeGlassBackdropVersion;
+        private int _activeGlassPixelScale = 1;
+        private float _activeStageW;
+        private float _activeStageH;
         private readonly List<GGraph> _lineGraphPool = new List<GGraph>();
         private readonly List<PooledPill> _pillPool = new List<PooledPill>();
         private long _stableHeaderMonsterId;
@@ -162,6 +183,7 @@ namespace MonsterPathPredictor.Runtime
         private float _cachedDenseSingleMaxW;
         private float _cachedDenseSingleMaxH;
         private Color _cachedDenseLegendAccent;
+        private LandingThreatSeverity _cachedDenseLegendSeverity = LandingThreatSeverity.Safe;
         private int _cachedDenseColFont;
         private float _cachedDenseColMaxW;
         private float _cachedDenseLegendMaxH;
@@ -336,10 +358,123 @@ namespace MonsterPathPredictor.Runtime
             return _layer;
         }
 
+        private void DetachAllPillGlassTextures(bool detachProcedural)
+        {
+            for (int i = 0; i < _pillPool.Count; i++)
+            {
+                var p = _pillPool[i];
+                if (p == null) continue;
+                try
+                {
+                    if (p.BackdropImg != null && !p.BackdropImg.isDisposed)
+                        p.BackdropImg.texture = null;
+                    if (p.BackdropClipHost != null && !p.BackdropClipHost.isDisposed)
+                        p.BackdropClipHost.visible = false;
+                    if (p.BackdropHost != null && !p.BackdropHost.isDisposed)
+                        p.BackdropHost.visible = false;
+                }
+                catch { }
+                p.ActiveGlassBackdrop = false;
+                p.LastGlassLiveBackdrop = false;
+                p.LastGlassBackdropVersion = 0;
+
+                if (detachProcedural)
+                {
+                    try
+                    {
+                        if (p.GlassBg != null && !p.GlassBg.isDisposed)
+                        {
+                            p.GlassBg.texture = null;
+                            p.GlassBg.visible = false;
+                        }
+                    }
+                    catch { }
+                    p.LastCardVisualStyle = 0;
+                    p.LastGlassPixelScale = 0;
+                }
+            }
+        }
+
+        private void ReleaseAllGlassResources()
+        {
+            DetachAllPillGlassTextures(detachProcedural: true);
+            _glassBackdrop.ReleaseAll();
+            _activeGlassLiveBackdrop = false;
+            _activeGlassBackdropVersion = _glassBackdrop.LiveBackdropVersion;
+        }
+
+        private static void DisposeBackdropWidgets(PooledPill p)
+        {
+            if (p == null) return;
+            try
+            {
+                if (p.BackdropHost != null && !p.BackdropHost.isDisposed)
+                    p.BackdropHost.mask = null;
+            }
+            catch { }
+            try
+            {
+                if (p.BackdropImg != null && !p.BackdropImg.isDisposed)
+                {
+                    p.BackdropImg.texture = null;
+                    p.BackdropImg.visible = false;
+                    p.BackdropImg.RemoveFromParent();
+                    p.BackdropImg.Dispose();
+                }
+            }
+            catch { }
+            try
+            {
+                if (p.BackdropMask != null && !p.BackdropMask.isDisposed)
+                {
+                    p.BackdropMask.visible = false;
+                    p.BackdropMask.RemoveFromParent();
+                    p.BackdropMask.Dispose();
+                }
+            }
+            catch { }
+            try
+            {
+                if (p.BackdropHost != null && !p.BackdropHost.isDisposed)
+                {
+                    p.BackdropHost.visible = false;
+                    p.BackdropHost.RemoveFromParent();
+                    p.BackdropHost.Dispose();
+                }
+            }
+            catch { }
+            try
+            {
+                if (p.BackdropClipHost != null && !p.BackdropClipHost.isDisposed)
+                {
+                    if (p.BackdropClipHost.container != null) p.BackdropClipHost.container.clipRect = null;
+                    p.BackdropClipHost.visible = false;
+                    p.BackdropClipHost.RemoveFromParent();
+                    p.BackdropClipHost.Dispose();
+                }
+            }
+            catch { }
+            p.BackdropImg = null;
+            p.BackdropMask = null;
+            p.BackdropHost = null;
+            p.BackdropClipHost = null;
+            p.ActiveGlassBackdrop = false;
+        }
+
+        private static bool HasDetachedBackdropChildren(PooledPill p)
+        {
+            if (p == null) return false;
+            if (p.BackdropClipHost != null && !p.BackdropClipHost.isDisposed && p.BackdropClipHost.parent != p.Root) return true;
+            if (p.BackdropHost != null && !p.BackdropHost.isDisposed && (p.BackdropClipHost == null || p.BackdropClipHost.isDisposed || p.BackdropHost.parent != p.BackdropClipHost)) return true;
+            if (p.BackdropImg != null && !p.BackdropImg.isDisposed && (p.BackdropHost == null || p.BackdropHost.isDisposed || p.BackdropImg.parent != p.BackdropHost)) return true;
+            if (p.BackdropMask != null && !p.BackdropMask.isDisposed && (p.BackdropHost == null || p.BackdropHost.isDisposed || p.BackdropMask.parent != p.BackdropHost)) return true;
+            return false;
+        }
+
         public void HideAll(bool force = false)
         {
             // Even when idle (!_hasVisibleWidgets), inspect pooled pills for any externally reparented
-            // Bg/Text children so a child detached after hide can never remain visible.
+            // children and ensure no GPU glass textures survive hide.
             if (!force && !_hasVisibleWidgets)
             {
                 for (int i = 0; i < _pillPool.Count; i++)
@@ -348,7 +483,12 @@ namespace MonsterPathPredictor.Runtime
                     if (p == null) continue;
                     bool detachedBg = p.Bg != null && !p.Bg.isDisposed && p.Bg.parent != p.Root;
                     bool detachedText = p.Text != null && !p.Text.isDisposed && p.Text.parent != p.Root;
-                    if (detachedBg || detachedText) HidePooledPill(p);
+                    bool detachedGlass = p.GlassBg != null && !p.GlassBg.isDisposed && p.GlassBg.parent != p.Root;
+                    if (detachedBg || detachedText || detachedGlass || HasDetachedBackdropChildren(p)) HidePooledPill(p);
+                }
+                if (_activeGlassLiveBackdrop || _glassBackdrop.HasAnyResources)
+                {
+                    ReleaseAllGlassResources();
                 }
                 return;
             }
@@ -361,6 +501,7 @@ namespace MonsterPathPredictor.Runtime
                 }
                 catch { }
             }
+            ReleaseAllGlassResources();
             for (int i = 0; i < _pillPool.Count; i++)
             {
                 HidePooledPill(_pillPool[i]);
@@ -392,6 +533,26 @@ namespace MonsterPathPredictor.Runtime
             catch { }
             try
             {
+                if (p.GlassBg != null && !p.GlassBg.isDisposed && p.GlassBg.parent != p.Root)
+                {
+                    p.GlassBg.texture = null;
+                    p.GlassBg.visible = false;
+                    p.GlassBg.RemoveFromParent();
+                    p.GlassBg.Dispose();
+                    p.GlassBg = null;
+                }
+            }
+            catch { }
+            try
+            {
+                if (HasDetachedBackdropChildren(p))
+                {
+                    DisposeBackdropWidgets(p);
+                }
+            }
+            catch { }
+            try
+            {
                 if (p.Text != null && !p.Text.isDisposed && p.Text.parent != p.Root)
                 {
                     p.Text.visible = false;
@@ -405,6 +566,39 @@ namespace MonsterPathPredictor.Runtime
         private static void DisposePooledPill(PooledPill p)
         {
             if (p == null) return;
+            try
+            {
+                if (p.BackdropImg != null && !p.BackdropImg.isDisposed)
+                    p.BackdropImg.texture = null;
+                if (p.BackdropHost != null && !p.BackdropHost.isDisposed)
+                    p.BackdropHost.mask = null;
+            }
+            catch { }
+            try
+            {
+                if (p.GlassBg != null && !p.GlassBg.isDisposed)
+                    p.GlassBg.texture = null;
+            }
+            catch { }
+            try
+            {
+                // Independently dispose any detached backdrop host/image/mask children before Root.Dispose().
+                if (p.Root == null || p.Root.isDisposed || HasDetachedBackdropChildren(p))
+                {
+                    DisposeBackdropWidgets(p);
+                }
+            }
+            catch { }
+            try
+            {
+                if (p.GlassBg != null && !p.GlassBg.isDisposed && (p.Root == null || p.Root.isDisposed || p.GlassBg.parent != p.Root))
+                {
+                    p.GlassBg.visible = false;
+                    p.GlassBg.RemoveFromParent();
+                    p.GlassBg.Dispose();
+                }
+            }
+            catch { }
             try
             {
                 if (p.Bg != null && !p.Bg.isDisposed && (p.Root == null || p.Root.isDisposed || p.Bg.parent != p.Root))
@@ -750,9 +944,25 @@ namespace MonsterPathPredictor.Runtime
             }
 
             // 7. Post-dice selectable landing-tile monster threat hints (visible even when no monster is selected)
-            if (hasLandingThreats)
+            _activeLandingCardVisualStyle = PredictorSettings.NormalizeLandingCardStyle(settings.LandingCardStyle);
+            _activeStageW = layer.width;
+            _activeStageH = layer.height;
+            _activeGlassPixelScale = ResolveActiveGlassPixelScale();
+            bool allowLandingRender = SyncGlassLifecycleForViewportAndStyle(hasLandingThreats, layer.width, layer.height);
+            if (allowLandingRender && hasLandingThreats)
             {
                 RenderLandingThreatHints(layer, camera, camPos, camForward, board, landingThreats, settings, hOffset, nearClipDist, farClipDist);
+                // Determine live backdrop usage strictly from retained visible pills AFTER layout/probes/rollback;
+                // if no displayed card actually uses the live texture, suspend capture with a cooldown.
+                if (_activeLandingCardVisualStyle != LandingCardVisualStyle.Default &&
+                    (_activeGlassLiveBackdrop || _glassBackdrop.HasLiveBackdrop) &&
+                    !HasAnyRetainedLiveBackdropCard())
+                {
+                    DetachAllPillGlassTextures(detachProcedural: false);
+                    _glassBackdrop.SuspendLiveBackdrop(10f);
+                    _activeGlassLiveBackdrop = false;
+                    _activeGlassBackdropVersion = _glassBackdrop.LiveBackdropVersion;
+                }
             }
 
             for (int i = _usedLineGraphs; i < _lineGraphPool.Count; i++)
@@ -863,6 +1073,84 @@ namespace MonsterPathPredictor.Runtime
             DrawQuad(quad, color);
         }
 
+        private static int ResolveActiveGlassPixelScale()
+        {
+            try
+            {
+                float sf = GRoot.contentScaleFactor;
+                return LandingGlassSurface.NormalizePixelScale(sf);
+            }
+            catch
+            {
+                return 1;
+            }
+        }
+
+        internal bool HasAnyRetainedLiveBackdropCard()
+        {
+            int count = Math.Min(_usedPills, _pillPool.Count);
+            for (int i = 0; i < count; i++)
+            {
+                var p = _pillPool[i];
+                if (p != null && p.ActiveGlassBackdrop &&
+                    p.Root != null && !p.Root.isDisposed && p.Root.visible &&
+                    p.BackdropClipHost != null && !p.BackdropClipHost.isDisposed && p.BackdropClipHost.visible)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        internal bool SyncGlassLifecycleForViewportAndStyle(bool hasLandingThreats, float viewW, float viewH)
+        {
+            var tier = OverlayTokens.ResolveTier(viewW, viewH);
+            bool viewportUndersized = OverlayTokens.MaxCardWidth(viewW, tier) < 36f || OverlayTokens.MaxCardHeight(viewH) < 18f;
+            if (_activeLandingCardVisualStyle == LandingCardVisualStyle.Default || viewportUndersized)
+            {
+                if (_glassBackdrop.HasAnyResources || _activeGlassLiveBackdrop)
+                {
+                    ReleaseAllGlassResources();
+                }
+                return !viewportUndersized;
+            }
+            if (!hasLandingThreats && (_activeGlassLiveBackdrop || _glassBackdrop.HasLiveBackdrop))
+            {
+                ReleaseLiveBackdropIfActive();
+            }
+            return true;
+        }
+
+        private void ReleaseLiveBackdropIfActive()
+        {
+            if (_activeGlassLiveBackdrop || _glassBackdrop.HasLiveBackdrop)
+            {
+                DetachAllPillGlassTextures(detachProcedural: false);
+                _glassBackdrop.ReleaseLiveBackdrop();
+            }
+            _activeGlassLiveBackdrop = false;
+            _activeGlassBackdropVersion = _glassBackdrop.LiveBackdropVersion;
+        }
+
+        private void UpdateLiveBackdropForLandingCards(Camera camera, float stageW, float stageH)
+        {
+            if (_activeLandingCardVisualStyle == LandingCardVisualStyle.Default)
+            {
+                if (_glassBackdrop.HasAnyResources)
+                    ReleaseAllGlassResources();
+                else
+                    ReleaseLiveBackdropIfActive();
+                return;
+            }
+            int prevVer = _glassBackdrop.LiveBackdropVersion;
+            _activeGlassLiveBackdrop = _glassBackdrop.TryUpdateLiveBackdrop(camera, _activeLandingCardVisualStyle, stageW, stageH);
+            _activeGlassBackdropVersion = _glassBackdrop.LiveBackdropVersion;
+            if (_activeGlassBackdropVersion != prevVer)
+            {
+                DetachAllPillGlassTextures(detachProcedural: false);
+            }
+        }
+
         private void RenderLandingThreatHints(
             GComponent layer,
             Camera camera,
@@ -880,7 +1168,11 @@ namespace MonsterPathPredictor.Runtime
             var tier = OverlayTokens.ResolveTier(viewW, viewH);
             float maxCardW = OverlayTokens.MaxCardWidth(viewW, tier);
             float maxCardH = OverlayTokens.MaxCardHeight(viewH);
-            if (maxCardW < 36f || maxCardH < 18f) return;
+            if (maxCardW < 36f || maxCardH < 18f)
+            {
+                ReleaseAllGlassResources();
+                return;
+            }
 
             _visibleLandingScratch.Clear();
             _tileMarkerScratch.Clear();
@@ -901,7 +1193,13 @@ namespace MonsterPathPredictor.Runtime
                 if (!summary.IsSafe) riskCount++;
                 visible.Add((summary, tilePt, accent, visible.Count + 1));
             }
-            if (visible.Count == 0) return;
+            if (visible.Count == 0)
+            {
+                ReleaseLiveBackdropIfActive();
+                return;
+            }
+
+            UpdateLiveBackdropForLandingCards(camera, viewW, viewH);
 
             for (int mi = 0; mi < _tileMarkerScratch.Count; mi++)
             {
@@ -1294,12 +1592,14 @@ namespace MonsterPathPredictor.Runtime
             _legendTagSeverityVersion++;
             int worstIdx = DenseLegendPlanner.FindWorstEntryIndex(entries);
             Color legendAccent = worstIdx >= 0 ? visible[worstIdx].Accent : LandingSafeColor;
+            LandingThreatSeverity legendSeverity = worstIdx >= 0 ? visible[worstIdx].Summary.Severity : LandingThreatSeverity.Safe;
 
             _cachedDenseCardFont = cardFont;
             _cachedDenseViewW = viewWInt;
             _cachedDenseViewH = viewHInt;
             _cachedDenseLegendMaxW = legendMaxW;
             _cachedDenseLegendAccent = legendAccent;
+            _cachedDenseLegendSeverity = legendSeverity;
             _cachedDenseLegendMaxH = legendMaxH;
 
             // Shared engine-neutral planner (Core.DenseLegendPlanner); probes measure real styled FairyGUI cards.
@@ -1312,7 +1612,7 @@ namespace MonsterPathPredictor.Runtime
                 legendMaxH,
                 (string text, int font, float maxW, float maxH, out float width) =>
                 {
-                    var probe = PrepareLandingCard(text, font, legendAccent, isSafe: false, maxW, maxH, out bool probeClipped, LandingCardStyle.Legend);
+                    var probe = PrepareLandingCard(text, font, legendAccent, isSafe: false, maxW, maxH, out bool probeClipped, LandingCardStyle.Legend, legendSeverity);
                     bool fits = probe.HasContent && !probeClipped;
                     width = probe.Width;
                     _usedPills--;
@@ -1372,7 +1672,8 @@ namespace MonsterPathPredictor.Runtime
                     _cachedDenseSingleMaxW,
                     _cachedDenseSingleMaxH,
                     out bool singleClipped,
-                    LandingCardStyle.Legend);
+                    LandingCardStyle.Legend,
+                    _cachedDenseLegendSeverity);
                 if (singleLegend.HasContent && !singleClipped)
                 {
                     float dockX = Math.Max(6f + singleLegend.Width * 0.5f, cursorRightX - singleLegend.Width * 0.5f);
@@ -1416,7 +1717,8 @@ namespace MonsterPathPredictor.Runtime
                         _cachedDenseColMaxW,
                         _cachedDenseLegendMaxH,
                         out bool colClipped,
-                        LandingCardStyle.Legend);
+                        LandingCardStyle.Legend,
+                        _cachedDenseLegendSeverity);
                     if (!colCard.HasContent || colClipped)
                     {
                         // D5-M6: Hide any unrenderable/clipped column cleanly without thrashing the cache every frame!
@@ -1579,6 +1881,10 @@ namespace MonsterPathPredictor.Runtime
                 pill.LastStyle != (int)style ||
                 pill.LastSeverity != severity ||
                 pill.LastHasTitleRow != hasTitleRow ||
+                pill.LastCardVisualStyle != (int)_activeLandingCardVisualStyle ||
+                pill.LastGlassLiveBackdrop != _activeGlassLiveBackdrop ||
+                pill.LastGlassBackdropVersion != _activeGlassBackdropVersion ||
+                pill.LastGlassPixelScale != _activeGlassPixelScale ||
                 (style == LandingCardStyle.Legend && pill.LastLegendVersion != _legendTagSeverityVersion) ||
                 Math.Abs(pill.LastMaxWidth - maxCardW) >= 1f ||
                 Math.Abs(pill.LastMaxHeight - maxCardH) >= 1f ||
@@ -1683,12 +1989,7 @@ namespace MonsterPathPredictor.Runtime
             if (measureOk && w > 0f && h > 0f)
             {
                 pill.Root.SetSize(w, h);
-                pill.Bg.SetSize(w, h);
-                float r = Math.Min(6f, Math.Min(w, h) * 0.5f);
-                float borderAlpha = quietStyle ? OverlayTokens.QuietBorderAlpha : (styled ? OverlayTokens.CardBorderAlpha : 0.75f);
-                float borderWidth = quietStyle ? OverlayTokens.QuietBorderWidth : OverlayTokens.CardBorderWidth;
-                var borderCol = new Color(accentColor.r, accentColor.g, accentColor.b, borderAlpha);
-                pill.Bg.shape.DrawRoundRect(borderWidth, borderCol, quietStyle ? LandingQuietBg : LandingCardBg, r, r, r, r);
+                ApplyLandingCardVisualSurface(pill, w, h, accentColor, quietStyle, styled, severity);
                 float tx = isSafe ? (float)Math.Round((w - tw) * 0.5f) : padX;
                 float ty = (float)Math.Round(Math.Max(padY, (h - th) * 0.5f));
                 pill.Text.SetXY(tx, ty);
@@ -1697,6 +1998,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 measureOk = false;
                 clipped = false;
+                HidePillGlassLayers(pill);
                 try { pill.Text.text = string.Empty; } catch { }
                 try { pill.Root.visible = false; } catch { }
                 w = 0f;
@@ -1713,11 +2015,238 @@ namespace MonsterPathPredictor.Runtime
             pill.LastStyle = (int)style;
             pill.LastSeverity = severity;
             pill.LastHasTitleRow = hasTitleRow;
+            pill.LastCardVisualStyle = (int)_activeLandingCardVisualStyle;
+            pill.LastGlassLiveBackdrop = _activeGlassLiveBackdrop;
+            pill.LastGlassBackdropVersion = _activeGlassBackdropVersion;
+            pill.LastGlassPixelScale = _activeGlassPixelScale;
             pill.LastLegendVersion = style == LandingCardStyle.Legend ? _legendTagSeverityVersion : 0;
             pill.LastMaxWidth = maxCardW;
             pill.LastMaxHeight = maxCardH;
             pill.LastClipped = clipped;
             pill.HasContent = measureOk;
+        }
+
+        private static void HidePillGlassLayers(PooledPill pill)
+        {
+            if (pill == null) return;
+            try
+            {
+                if (pill.GlassBg != null && !pill.GlassBg.isDisposed)
+                {
+                    pill.GlassBg.visible = false;
+                }
+            }
+            catch { }
+            try
+            {
+                if (pill.BackdropImg != null && !pill.BackdropImg.isDisposed)
+                {
+                    pill.BackdropImg.texture = null;
+                }
+                if (pill.BackdropClipHost != null && !pill.BackdropClipHost.isDisposed)
+                {
+                    pill.BackdropClipHost.visible = false;
+                }
+                if (pill.BackdropHost != null && !pill.BackdropHost.isDisposed)
+                {
+                    pill.BackdropHost.visible = false;
+                }
+            }
+            catch { }
+            pill.ActiveGlassBackdrop = false;
+        }
+
+        private void ApplyLandingCardVisualSurface(
+            PooledPill pill,
+            float w,
+            float h,
+            Color accentColor,
+            bool quietStyle,
+            bool styled,
+            LandingThreatSeverity severity)
+        {
+            var visualStyle = _activeLandingCardVisualStyle;
+            if (visualStyle != LandingCardVisualStyle.Default)
+            {
+                bool isCompact = LandingGlassSurface.IsCompactCard(h);
+                bool useLiveBackdrop = _activeGlassLiveBackdrop && _glassBackdrop.LiveBackdropTexture != null;
+                var entry = _glassBackdrop.GetOrCreateNineSlice(
+                    visualStyle, severity, quietStyle, useLiveBackdrop, isCompact, _activeGlassPixelScale);
+                if (entry != null && entry.NTex != null && !entry.NTex.disposed)
+                {
+                    bool glassApplied = false;
+                    GImage createdGlassBg = null;
+                    bool committedGlassBg = false;
+                    try
+                    {
+                        if (pill.GlassBg == null || pill.GlassBg.isDisposed || pill.GlassBg.parent != pill.Root)
+                        {
+                            createdGlassBg = new GImage { touchable = false };
+                            int textIdx = pill.Root.GetChildIndex(pill.Text);
+                            pill.Root.AddChildAt(createdGlassBg, Math.Max(0, textIdx));
+                            pill.GlassBg = createdGlassBg;
+                            committedGlassBg = true;
+                        }
+
+                        pill.GlassBg.texture = entry.NTex;
+                        if (pill.GlassBg.displayObject is FairyGUI.Image nativeImg)
+                        {
+                            nativeImg.scale9Grid = entry.Scale9Grid;
+                            nativeImg.textureScale = entry.TextureScale;
+                        }
+                        float outset = entry.OutsetPx;
+                        pill.GlassBg.SetXY(-outset, -outset);
+                        pill.GlassBg.SetSize(w + outset * 2f, h + outset * 2f);
+                        pill.GlassBg.visible = true;
+                        pill.Bg.visible = false;
+                        glassApplied = true;
+                    }
+                    catch
+                    {
+                        glassApplied = false;
+                    }
+                    finally
+                    {
+                        if (!committedGlassBg && createdGlassBg != null)
+                        {
+                            try
+                            {
+                                if (!createdGlassBg.isDisposed)
+                                {
+                                    createdGlassBg.texture = null;
+                                    createdGlassBg.RemoveFromParent();
+                                    createdGlassBg.Dispose();
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+
+                    if (glassApplied)
+                    {
+                        bool keepGlassSurface = true;
+                        if (useLiveBackdrop)
+                        {
+                            GComponent createdClipHost = null;
+                            GComponent createdHost = null;
+                            GImage createdImg = null;
+                            GGraph createdMask = null;
+                            bool committedBackdrop = false;
+                            try
+                            {
+                                bool needCreate =
+                                    pill.BackdropClipHost == null || pill.BackdropClipHost.isDisposed || pill.BackdropClipHost.parent != pill.Root ||
+                                    pill.BackdropHost == null || pill.BackdropHost.isDisposed || pill.BackdropHost.parent != pill.BackdropClipHost ||
+                                    pill.BackdropImg == null || pill.BackdropImg.isDisposed || pill.BackdropImg.parent != pill.BackdropHost ||
+                                    pill.BackdropMask == null || pill.BackdropMask.isDisposed || pill.BackdropMask.parent != pill.BackdropHost;
+                                if (needCreate)
+                                {
+                                    DisposeBackdropWidgets(pill);
+                                    // Separate outer clipRect container (no mask) from inner masked container (no clipRect):
+                                    // FairyGUI.Container.Update skips _clipRect when _mask is set on the SAME container,
+                                    // so nesting guarantees exact rectangular containment even on devices without stencil!
+                                    createdClipHost = new GComponent { touchable = false };
+                                    createdHost = new GComponent { touchable = false };
+                                    createdImg = new GImage { touchable = false };
+                                    createdMask = new GGraph { touchable = false };
+                                    createdHost.AddChild(createdImg);
+                                    createdHost.AddChild(createdMask);
+                                    createdHost.mask = createdMask.displayObject;
+                                    createdClipHost.AddChild(createdHost);
+                                    pill.Root.AddChildAt(createdClipHost, 0);
+                                    pill.BackdropClipHost = createdClipHost;
+                                    pill.BackdropHost = createdHost;
+                                    pill.BackdropImg = createdImg;
+                                    pill.BackdropMask = createdMask;
+                                    committedBackdrop = true;
+                                }
+
+                                float glassRadius = LandingGlassSurface.GetCornerRadius(visualStyle, quietStyle, w, h, isCompact);
+                                pill.BackdropClipHost.SetXY(0f, 0f);
+                                pill.BackdropClipHost.SetSize(w, h);
+                                if (pill.BackdropClipHost.container != null)
+                                {
+                                    pill.BackdropClipHost.container.clipRect = new Rect(0f, 0f, w, h);
+                                }
+                                pill.BackdropHost.SetXY(0f, 0f);
+                                pill.BackdropHost.SetSize(w, h);
+                                pill.BackdropMask.SetXY(0f, 0f);
+                                pill.BackdropMask.SetSize(w, h);
+                                pill.BackdropMask.shape.DrawRoundRect(0f, Color.clear, Color.white, glassRadius, glassRadius, glassRadius, glassRadius);
+                                pill.BackdropHost.mask = pill.BackdropMask.displayObject;
+                                pill.BackdropImg.texture = _glassBackdrop.LiveBackdropTexture;
+                                float vpW = _glassBackdrop.BackdropViewportW > 0f ? _glassBackdrop.BackdropViewportW : _activeStageW;
+                                float vpH = _glassBackdrop.BackdropViewportH > 0f ? _glassBackdrop.BackdropViewportH : _activeStageH;
+                                pill.BackdropImg.SetSize(vpW, vpH);
+                                pill.BackdropHost.visible = true;
+                                pill.BackdropClipHost.visible = true;
+                                pill.ActiveGlassBackdrop = true;
+                                pill.LastBackdropStageW = -1f;
+                            }
+                            catch
+                            {
+                                // Unwind partially constructed backdrop widgets cleanly and switch GlassBg to the
+                                // opaque procedural-only tint; if that lookup/rebind also fails, fall through to solid Bg!
+                                DisposeBackdropWidgets(pill);
+                                pill.ActiveGlassBackdrop = false;
+                                keepGlassSurface = false;
+                                try
+                                {
+                                    var procOnly = _glassBackdrop.GetOrCreateNineSlice(
+                                        visualStyle, severity, quietStyle, hasLiveBackdrop: false, isCompact, _activeGlassPixelScale);
+                                    if (procOnly != null && procOnly.NTex != null && !procOnly.NTex.disposed &&
+                                        pill.GlassBg != null && !pill.GlassBg.isDisposed)
+                                    {
+                                        pill.GlassBg.texture = procOnly.NTex;
+                                        if (pill.GlassBg.displayObject is FairyGUI.Image fbImg)
+                                        {
+                                            fbImg.scale9Grid = procOnly.Scale9Grid;
+                                            fbImg.textureScale = procOnly.TextureScale;
+                                        }
+                                        keepGlassSurface = true;
+                                    }
+                                }
+                                catch
+                                {
+                                    keepGlassSurface = false;
+                                }
+                            }
+                            finally
+                            {
+                                if (!committedBackdrop)
+                                {
+                                    try { if (createdHost != null && !createdHost.isDisposed) createdHost.mask = null; } catch { }
+                                    try { if (createdImg != null && !createdImg.isDisposed) { createdImg.texture = null; createdImg.RemoveFromParent(); createdImg.Dispose(); } } catch { }
+                                    try { if (createdMask != null && !createdMask.isDisposed) { createdMask.RemoveFromParent(); createdMask.Dispose(); } } catch { }
+                                    try { if (createdHost != null && !createdHost.isDisposed) { createdHost.RemoveFromParent(); createdHost.Dispose(); } } catch { }
+                                    try { if (createdClipHost != null && !createdClipHost.isDisposed) { createdClipHost.RemoveFromParent(); createdClipHost.Dispose(); } } catch { }
+                                }
+                            }
+                        }
+                        else
+                        {
+                            if (pill.BackdropImg != null && !pill.BackdropImg.isDisposed)
+                                pill.BackdropImg.texture = null;
+                            if (pill.BackdropClipHost != null && !pill.BackdropClipHost.isDisposed)
+                                pill.BackdropClipHost.visible = false;
+                            if (pill.BackdropHost != null && !pill.BackdropHost.isDisposed)
+                                pill.BackdropHost.visible = false;
+                            pill.ActiveGlassBackdrop = false;
+                        }
+                        if (keepGlassSurface) return;
+                    }
+                }
+            }
+
+            // Classic default surface (also clean automatic fallback if GPU texture creation fails).
+            HidePillGlassLayers(pill);
+            pill.Bg.visible = true;
+            pill.Bg.SetSize(w, h);
+            float r = Math.Min(6f, Math.Min(w, h) * 0.5f);
+            float borderAlpha = quietStyle ? OverlayTokens.QuietBorderAlpha : (styled ? OverlayTokens.CardBorderAlpha : 0.75f);
+            float borderWidth = quietStyle ? OverlayTokens.QuietBorderWidth : OverlayTokens.CardBorderWidth;
+            var borderCol = new Color(accentColor.r, accentColor.g, accentColor.b, borderAlpha);
+            pill.Bg.shape.DrawRoundRect(borderWidth, borderCol, quietStyle ? LandingQuietBg : LandingCardBg, r, r, r, r);
         }
 
         private void RenderVirtualGhosts(
@@ -2116,6 +2645,8 @@ namespace MonsterPathPredictor.Runtime
                         pill.Root.SetSize(w, h);
                         if (pill.Root.container != null && pill.Root.container.clipRect.HasValue)
                             pill.Root.container.clipRect = new Rect(0f, 0f, w, h);
+                        HidePillGlassLayers(pill);
+                        pill.Bg.visible = true;
                         pill.Bg.SetSize(w, h);
                         float r = Math.Min(6f, Math.Min(h, w) * 0.5f);
                         var pillBorder = new Color(textColor.r, textColor.g, textColor.b, 0.38f * alphaFactor);
@@ -2128,6 +2659,7 @@ namespace MonsterPathPredictor.Runtime
                 if (!measureOk)
                 {
                     // Never pass NaN/invalid dimensions into FairyGUI positioning; keep hidden for clean retry!
+                    HidePillGlassLayers(pill);
                     try { pill.Text.text = string.Empty; } catch { }
                     try { pill.Text.SetXY(0f, 0f); } catch { }
                     try { pill.Root.visible = false; } catch { }
@@ -2142,6 +2674,10 @@ namespace MonsterPathPredictor.Runtime
                 pill.LastColor = textColor;
                 pill.LastCompact = compact;
                 pill.LastMultilineCard = false;
+                pill.LastCardVisualStyle = 0;
+                pill.LastGlassLiveBackdrop = false;
+                pill.LastGlassBackdropVersion = 0;
+                pill.LastGlassPixelScale = 0;
                 pill.LastMaxWidth = maxPillWidth;
                 pill.LastMaxHeight = maxPillHeight;
                 // Only cache as final when text measurement succeeded so transient font errors retry next frame.
@@ -2163,6 +2699,27 @@ namespace MonsterPathPredictor.Runtime
                 pill.LastX = left;
                 pill.LastY = top;
                 pill.HasPos = true;
+            }
+            if (pill.ActiveGlassBackdrop && pill.BackdropImg != null && !pill.BackdropImg.isDisposed)
+            {
+                float vpX = _glassBackdrop.BackdropViewportX;
+                float vpY = _glassBackdrop.BackdropViewportY;
+                float vpW = _glassBackdrop.BackdropViewportW > 0f ? _glassBackdrop.BackdropViewportW : _activeStageW;
+                float vpH = _glassBackdrop.BackdropViewportH > 0f ? _glassBackdrop.BackdropViewportH : _activeStageH;
+                float bx = vpX - left;
+                float by = vpY - top;
+                if (Math.Abs(bx - pill.LastBackdropX) >= 0.5f ||
+                    Math.Abs(by - pill.LastBackdropY) >= 0.5f ||
+                    Math.Abs(vpW - pill.LastBackdropStageW) >= 0.5f ||
+                    Math.Abs(vpH - pill.LastBackdropStageH) >= 0.5f)
+                {
+                    pill.BackdropImg.SetXY(bx, by);
+                    pill.BackdropImg.SetSize(vpW, vpH);
+                    pill.LastBackdropX = bx;
+                    pill.LastBackdropY = by;
+                    pill.LastBackdropStageW = vpW;
+                    pill.LastBackdropStageH = vpH;
+                }
             }
 
             if (!pill.Root.visible) pill.Root.visible = true;
@@ -2365,7 +2922,15 @@ namespace MonsterPathPredictor.Runtime
             if (_usedPills < _pillPool.Count)
             {
                 var existing = _pillPool[_usedPills];
-                if (existing != null &&
+                bool glassOk = existing != null &&
+                    (existing.GlassBg == null || (!existing.GlassBg.isDisposed && existing.GlassBg.parent == existing.Root)) &&
+                    (existing.BackdropClipHost == null ||
+                        (!existing.BackdropClipHost.isDisposed && existing.BackdropClipHost.parent == existing.Root &&
+                         existing.BackdropHost != null && !existing.BackdropHost.isDisposed && existing.BackdropHost.parent == existing.BackdropClipHost &&
+                         existing.BackdropImg != null && !existing.BackdropImg.isDisposed && existing.BackdropImg.parent == existing.BackdropHost &&
+                         existing.BackdropMask != null && !existing.BackdropMask.isDisposed && existing.BackdropMask.parent == existing.BackdropHost)) &&
+                    (existing.BackdropClipHost != null || (existing.BackdropHost == null && existing.BackdropImg == null && existing.BackdropMask == null));
+                if (glassOk &&
                     existing.Root != null && !existing.Root.isDisposed && existing.Root.parent == _pillLayer &&
                     existing.Bg != null && !existing.Bg.isDisposed && existing.Bg.parent == existing.Root &&
                     existing.Text != null && !existing.Text.isDisposed && existing.Text.parent == existing.Root)
@@ -2448,12 +3013,17 @@ namespace MonsterPathPredictor.Runtime
                 }
                 catch { }
             }
+            DetachAllPillGlassTextures(detachProcedural: true);
             for (int i = 0; i < _pillPool.Count; i++)
             {
                 DisposePooledPill(_pillPool[i]);
             }
             _lineGraphPool.Clear();
             _pillPool.Clear();
+            _glassBackdrop.Dispose();
+            _activeLandingCardVisualStyle = LandingCardVisualStyle.Default;
+            _activeGlassLiveBackdrop = false;
+            _activeGlassBackdropVersion = 0;
             ClearStableHeaderCache();
             _cachedLabelPlan = null;
             _cachedHeaderText = string.Empty;

@@ -360,6 +360,8 @@ namespace MonsterPathPredictor.Core
         public enum StyleRowKind
         {
             SaveWarning,
+            ExperimentalCardStyleHeader,
+            LandingCardStyleDropdown,
             LineWidth,
             DashSpeed,
             DashLength,
@@ -413,7 +415,19 @@ namespace MonsterPathPredictor.Core
             float sectionH = Math.Min(capH, 18f);
             rowGap = capH < 24f ? 1f : 3f;
 
-            var items = new List<StyleRowItem>(26);
+            var items = new List<StyleRowItem>(28);
+            bool combinedCompactDropdown = capH < (sectionH + rowGap + rowH);
+            if (combinedCompactDropdown)
+            {
+                // Ultra-cramped panel height (e.g. 80-100px): keep the experimental selector interactive on page 1
+                // instead of stranding an orphan header on page 1 while pushing the dropdown onto page 2.
+                items.Add(new StyleRowItem(StyleRowKind.LandingCardStyleDropdown, rowH, startIndex: 1, count: 1));
+            }
+            else
+            {
+                items.Add(new StyleRowItem(StyleRowKind.ExperimentalCardStyleHeader, sectionH));
+                items.Add(new StyleRowItem(StyleRowKind.LandingCardStyleDropdown, rowH));
+            }
             if (hasSaveWarn) items.Add(new StyleRowItem(StyleRowKind.SaveWarning, warnH));
             if (sections) items.Add(new StyleRowItem(StyleRowKind.SectionLine, sectionH));
             items.Add(new StyleRowItem(StyleRowKind.LineWidth, stepperH));
@@ -473,6 +487,64 @@ namespace MonsterPathPredictor.Core
 
             items.Add(new StyleRowItem(StyleRowKind.ResetDefaults, rowH));
             return items;
+        }
+
+        /// <summary>
+        /// Computes strictly in-bounds floating dropdown menu geometry inside <c>[0, panelHeight]</c>,
+        /// opening below the trigger when space permits and flipping/clamping cleanly on compact viewports.
+        /// </summary>
+        public static void ComputeDropdownOverlayGeometry(
+            float triggerTopY,
+            float triggerBottomY,
+            float triggerW,
+            float preferredItemH,
+            int optionCount,
+            float panelHeight,
+            out float menuY,
+            out float menuW,
+            out float menuH,
+            out float itemH,
+            out float padY,
+            out float gap)
+        {
+            int count = Math.Max(1, optionCount);
+            float safePanelH = Math.Max(8f, panelHeight);
+            menuW = Math.Max(16f, triggerW);
+            padY = safePanelH < 64f ? 1f : 3f;
+            gap = safePanelH < 64f ? 1f : 2f;
+
+            float maxMenuH = Math.Max(4f, safePanelH - 4f);
+            float prefItem = Math.Max(8f, preferredItemH);
+            float idealH = padY * 2f + count * prefItem + (count - 1) * gap;
+            if (idealH <= maxMenuH)
+            {
+                itemH = prefItem;
+                menuH = idealH;
+            }
+            else
+            {
+                float usableItemsH = Math.Max(count * 4f, maxMenuH - padY * 2f - (count - 1) * gap);
+                itemH = Math.Max(4f, (float)Math.Floor(usableItemsH / count));
+                menuH = Math.Min(maxMenuH, padY * 2f + count * itemH + (count - 1) * gap);
+            }
+
+            float belowY = triggerBottomY + 2f;
+            if (belowY + menuH <= safePanelH - 2f)
+            {
+                menuY = Math.Max(2f, belowY);
+            }
+            else
+            {
+                float aboveY = triggerTopY - menuH - 2f;
+                if (aboveY >= 2f)
+                {
+                    menuY = aboveY;
+                }
+                else
+                {
+                    menuY = Math.Max(2f, Math.Min(safePanelH - menuH - 2f, belowY));
+                }
+            }
         }
 
         public enum VirtualRowKind

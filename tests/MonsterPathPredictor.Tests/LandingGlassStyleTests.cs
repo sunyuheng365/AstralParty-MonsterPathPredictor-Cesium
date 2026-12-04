@@ -1,0 +1,476 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
+using MonsterPathPredictor.Core;
+#if HAS_GAME_REFS
+using MonsterPathPredictor.Runtime;
+using UnityEngine;
+#endif
+using Xunit;
+
+namespace MonsterPathPredictor.Tests
+{
+    public class LandingGlassStyleTests
+    {
+        private sealed class SimpleConfigStore : IConfigStore
+        {
+            public readonly Dictionary<string, object> Data = new Dictionary<string, object>(StringComparer.Ordinal);
+            public long StoreRevision => 1;
+            public bool Has(string key) => Data.ContainsKey(key);
+            public bool TryGetInt(string key, out int value)
+            {
+                value = 0;
+                if (Data.TryGetValue(key, out var v) && v is int i) { value = i; return true; }
+                return false;
+            }
+            public bool GetBool(string key, bool defaultValue) => Data.TryGetValue(key, out var v) && v is bool b ? b : defaultValue;
+            public int GetInt(string key, int defaultValue) => TryGetInt(key, out int i) ? i : defaultValue;
+            public float GetFloat(string key, float defaultValue) => Data.TryGetValue(key, out var v) && v is float f ? f : defaultValue;
+            public string GetString(string key, string defaultValue) => Data.TryGetValue(key, out var v) && v is string s ? s : defaultValue;
+            public void Set(string key, bool value) => Data[key] = value;
+            public void Set(string key, int value) => Data[key] = value;
+            public void Set(string key, float value) => Data[key] = value;
+            public void Set(string key, string value) => Data[key] = value;
+            public ConfigReloadStatus ReloadIfChanged() => ConfigReloadStatus.Unchanged;
+            public bool TrySaveIfRevisionMatches(long expectedRevision, bool hasPendingLocalChanges, out bool saved, out bool conflictReloaded, out bool reloadFailed)
+            {
+                saved = true;
+                conflictReloaded = false;
+                reloadFailed = false;
+                return true;
+            }
+            public bool Save() => true;
+        }
+
+        [Theory]
+        [InlineData("default", LandingCardVisualStyle.Default)]
+        [InlineData("DEFAULT", LandingCardVisualStyle.Default)]
+        [InlineData("默认", LandingCardVisualStyle.Default)]
+        [InlineData("0", LandingCardVisualStyle.Default)]
+        [InlineData("frosted", LandingCardVisualStyle.FrostedGlass)]
+        [InlineData("frosted_glass", LandingCardVisualStyle.FrostedGlass)]
+        [InlineData("frostedglass", LandingCardVisualStyle.FrostedGlass)]
+        [InlineData("磨砂玻璃", LandingCardVisualStyle.FrostedGlass)]
+        [InlineData("毛玻璃", LandingCardVisualStyle.FrostedGlass)]
+        [InlineData("1", LandingCardVisualStyle.FrostedGlass)]
+        [InlineData("liquid", LandingCardVisualStyle.LiquidGlass)]
+        [InlineData("liquid_glass", LandingCardVisualStyle.LiquidGlass)]
+        [InlineData("liquidglass", LandingCardVisualStyle.LiquidGlass)]
+        [InlineData("液态玻璃", LandingCardVisualStyle.LiquidGlass)]
+        [InlineData("2", LandingCardVisualStyle.LiquidGlass)]
+        [InlineData("", LandingCardVisualStyle.Default)]
+        [InlineData("unknown-style", LandingCardVisualStyle.Default)]
+        public void ParseLandingCardStyle_RecognizesCanonicalAliasesAndFallsBackSafely(string raw, LandingCardVisualStyle expected)
+        {
+            Assert.Equal(expected, PredictorSettings.ParseLandingCardStyle(raw));
+        }
+
+        [Fact]
+        public void Settings_RoundTripCloneClampEqualityAndReset()
+        {
+            var s = new PredictorSettings();
+            Assert.Equal(LandingCardVisualStyle.Default, s.LandingCardStyle);
+            Assert.Equal("默认", PredictorSettings.FormatLandingCardStyleLabel(LandingCardVisualStyle.Default));
+            Assert.Equal("磨砂玻璃", PredictorSettings.FormatLandingCardStyleLabel(LandingCardVisualStyle.FrostedGlass));
+            Assert.Equal("液态玻璃", PredictorSettings.FormatLandingCardStyleLabel(LandingCardVisualStyle.LiquidGlass));
+
+            foreach (LandingCardVisualStyle mode in new[]
+            {
+                LandingCardVisualStyle.Default,
+                LandingCardVisualStyle.FrostedGlass,
+                LandingCardVisualStyle.LiquidGlass
+            })
+            {
+                string key = PredictorSettings.FormatLandingCardStyle(mode);
+                Assert.Equal(mode, PredictorSettings.ParseLandingCardStyle(key));
+            }
+
+            s.LandingCardStyle = (LandingCardVisualStyle)99;
+            s.ClampInPlace();
+            Assert.Equal(LandingCardVisualStyle.Default, s.LandingCardStyle);
+
+            var a = new PredictorSettings { LandingCardStyle = LandingCardVisualStyle.FrostedGlass };
+            var b = a.Clone();
+            Assert.Equal(LandingCardVisualStyle.FrostedGlass, b.LandingCardStyle);
+            Assert.True(a.StyleSettingsEqual(b));
+
+            b.LandingCardStyle = LandingCardVisualStyle.LiquidGlass;
+            Assert.False(a.StyleSettingsEqual(b));
+
+            b.ResetStyleToDefaults();
+            Assert.Equal(LandingCardVisualStyle.Default, b.LandingCardStyle);
+        }
+
+        [Fact]
+        public void ConfigPersistence_RoundTripsLandingCardStyleAndPreservesAcrossExternalReload()
+        {
+            var before = new PredictorSettings();
+            var after = before.Clone();
+            after.LandingCardStyle = LandingCardVisualStyle.LiquidGlass;
+
+            var patch = new StylePendingPatch();
+            patch.RecordDiff(before, after);
+            Assert.Single(patch.Entries);
+            Assert.Equal("liquid", (string)patch.Entries["landingCardStyle"]);
+
+            var reloaded = new PredictorSettings { LineWidth = 5.0f, LandingCardStyle = LandingCardVisualStyle.Default };
+            patch.ApplyTo(reloaded);
+            Assert.Equal(5.0f, reloaded.LineWidth);
+            Assert.Equal(LandingCardVisualStyle.LiquidGlass, reloaded.LandingCardStyle);
+
+            var store = new SimpleConfigStore();
+            store.Set("configVersion", 3);
+            store.Set("landingCardStyle", "frosted");
+            var coordinator = new ConfigPersistenceCoordinator();
+            var read = coordinator.Load(store, false, raw => raw, null, out _, null);
+            Assert.Equal(LandingCardVisualStyle.FrostedGlass, read.LandingCardStyle);
+
+            Assert.True(coordinator.SaveStylePatch(store, patch, raw => raw, out _));
+            Assert.Equal("liquid", store.GetString("landingCardStyle", "default"));
+
+            after.ResetStyleToDefaults();
+            patch.Clear();
+            patch.RecordAllStyleKeys(after);
+            patch.ApplyTo(reloaded);
+            Assert.Equal(LandingCardVisualStyle.Default, reloaded.LandingCardStyle);
+        }
+
+        [Fact]
+        public void StyleTab_PlacesExperimentalHeaderAndDropdownAtVeryTop_AndDropdownFitsBounds()
+        {
+            var rowsNoWarn = PopupPagination.BuildStyleRows(maxContentH: 420f, contentW: 320f, hasSaveWarn: false, out _);
+            Assert.True(rowsNoWarn.Count >= 3);
+            Assert.Equal(PopupPagination.StyleRowKind.ExperimentalCardStyleHeader, rowsNoWarn[0].Kind);
+            Assert.Equal(PopupPagination.StyleRowKind.LandingCardStyleDropdown, rowsNoWarn[1].Kind);
+            Assert.Equal(PopupPagination.StyleRowKind.SectionLine, rowsNoWarn[2].Kind);
+
+            var rowsWithWarn = PopupPagination.BuildStyleRows(maxContentH: 420f, contentW: 320f, hasSaveWarn: true, out _);
+            Assert.Equal(PopupPagination.StyleRowKind.ExperimentalCardStyleHeader, rowsWithWarn[0].Kind);
+            Assert.Equal(PopupPagination.StyleRowKind.LandingCardStyleDropdown, rowsWithWarn[1].Kind);
+            Assert.Equal(PopupPagination.StyleRowKind.SaveWarning, rowsWithWarn[2].Kind);
+            Assert.Equal(PopupPagination.StyleRowKind.SectionLine, rowsWithWarn[3].Kind);
+
+            // Ultra-cramped panel height (e.g. 80-100px panel -> maxContentH 24..32px):
+            // Page 1 must keep the interactive dropdown row (combined compact mode) rather than stranding an orphan header.
+            var rowsCramped = PopupPagination.BuildStyleRows(maxContentH: 28f, contentW: 120f, hasSaveWarn: true, out float crampedGap);
+            var crampedPages = PopupPagination.PaginateStyleRows(rowsCramped, crampedGap, 28f);
+            Assert.True(crampedPages.Count >= 1 && crampedPages[0].Count >= 1);
+            Assert.Equal(PopupPagination.StyleRowKind.LandingCardStyleDropdown, rowsCramped[crampedPages[0].StartIndex].Kind);
+            Assert.Equal(1, rowsCramped[crampedPages[0].StartIndex].StartIndex);
+
+            // Normal placement: opens directly below trigger.
+            PopupPagination.ComputeDropdownOverlayGeometry(
+                triggerTopY: 90f, triggerBottomY: 114f, triggerW: 280f, preferredItemH: 24f,
+                optionCount: 3, panelHeight: 420f,
+                out float menuY, out float menuW, out float menuH, out float itemH, out _, out _);
+            Assert.Equal(280f, menuW);
+            Assert.True(menuY >= 114f && menuY + menuH <= 420f);
+            Assert.Equal(24f, itemH);
+
+            // Near bottom edge: flips cleanly above trigger while staying in-bounds.
+            PopupPagination.ComputeDropdownOverlayGeometry(
+                triggerTopY: 200f, triggerBottomY: 224f, triggerW: 240f, preferredItemH: 24f,
+                optionCount: 3, panelHeight: 240f,
+                out float flipY, out _, out float flipH, out _, out _, out _);
+            Assert.True(flipY >= 0f && flipY + flipH <= 200f);
+
+            // Cramped viewport: shrinks cleanly and never exceeds [0, panelHeight].
+            PopupPagination.ComputeDropdownOverlayGeometry(
+                triggerTopY: 24f, triggerBottomY: 42f, triggerW: 120f, preferredItemH: 24f,
+                optionCount: 3, panelHeight: 56f,
+                out float crampedY, out _, out float crampedH, out float crampedItemH, out _, out _);
+            Assert.True(crampedY >= 0f && crampedY + crampedH <= 56f);
+            Assert.True(crampedItemH >= 4f);
+        }
+
+        [Fact]
+        public void GlassSurface_AnalyticalGeometry_StyleDistinction_AndSeverityTinting()
+        {
+            Assert.Null(LandingGlassSurface.GenerateNineSlice(LandingCardVisualStyle.Default, LandingThreatSeverity.High, false, false));
+            Assert.Null(LandingGlassSurface.RenderExactCard(160, 64, LandingCardVisualStyle.Default, LandingThreatSeverity.High, false, false));
+
+            var frostedNoLive = LandingGlassSurface.GenerateNineSlice(LandingCardVisualStyle.FrostedGlass, LandingThreatSeverity.High, false, false);
+            var frostedLive = LandingGlassSurface.GenerateNineSlice(LandingCardVisualStyle.FrostedGlass, LandingThreatSeverity.High, false, true);
+            var liquidNoLive = LandingGlassSurface.GenerateNineSlice(LandingCardVisualStyle.LiquidGlass, LandingThreatSeverity.High, false, false);
+            var liquidLive = LandingGlassSurface.GenerateNineSlice(LandingCardVisualStyle.LiquidGlass, LandingThreatSeverity.High, false, true);
+            var frostedSafe = LandingGlassSurface.GenerateNineSlice(LandingCardVisualStyle.FrostedGlass, LandingThreatSeverity.Safe, false, false);
+
+            foreach (var bmp in new[] { frostedNoLive, frostedLive, liquidNoLive, liquidLive, frostedSafe })
+            {
+                Assert.NotNull(bmp);
+                Assert.Equal(LandingGlassSurface.NineSliceTextureSize, bmp.Width);
+                Assert.Equal(LandingGlassSurface.NineSliceTextureSize, bmp.Height);
+                Assert.Equal(bmp.Width * bmp.Height * 4, bmp.Rgba.Length);
+                Assert.True(bmp.Scale9X > 0 && bmp.Scale9Y > 0);
+                Assert.True(bmp.Scale9W > 0 && bmp.Scale9H > 0);
+                Assert.True(bmp.Scale9X + bmp.Scale9W < bmp.Width);
+                Assert.True(bmp.Scale9Y + bmp.Scale9H < bmp.Height);
+
+                // Extreme outer corner (0, 0) must stay transparent.
+                Assert.Equal(0, bmp.Rgba[3]);
+
+                // Bottom drop shadow band outside card bottom edge must be visible.
+                int shadowX = bmp.Width / 2;
+                int shadowY = bmp.Height - bmp.OutsetPx + 1;
+                Assert.True(bmp.Rgba[(shadowY * bmp.Width + shadowX) * 4 + 3] > 0);
+
+                // Top specular rim at card top center must be brighter than interior center.
+                int rimIdx = (bmp.OutsetPx * bmp.Width + bmp.Width / 2) * 4;
+                int midIdx = ((bmp.Height / 2) * bmp.Width + bmp.Width / 2) * 4;
+                int rimLum = bmp.Rgba[rimIdx] + bmp.Rgba[rimIdx + 1] + bmp.Rgba[rimIdx + 2];
+                int midLum = bmp.Rgba[midIdx] + bmp.Rgba[midIdx + 1] + bmp.Rgba[midIdx + 2];
+                Assert.True(rimLum > midLum, $"Expected top rim ({rimLum}) brighter than interior ({midLum}).");
+            }
+
+            // Liquid Glass has fuller capsule radius and deeper shadow outset than Frosted Glass.
+            Assert.True(liquidNoLive.CornerRadiusPx > frostedNoLive.CornerRadiusPx);
+            Assert.True(liquidNoLive.OutsetPx > frostedNoLive.OutsetPx);
+
+            // Live backdrop mode lowers interior opacity so the real blurred game board shines through.
+            int centerIdx = ((64) * 128 + 64) * 4;
+            Assert.True(frostedLive.Rgba[centerIdx + 3] < frostedNoLive.Rgba[centerIdx + 3]);
+            Assert.True(liquidLive.Rgba[centerIdx + 3] < liquidNoLive.Rgba[centerIdx + 3]);
+
+            // Liquid Glass interior is more translucent than matte Frosted Glass.
+            Assert.True(liquidNoLive.Rgba[centerIdx + 3] < frostedNoLive.Rgba[centerIdx + 3]);
+
+            // Frosted Glass exhibits matte micro-grain pixel variation, while Liquid Glass is optically smooth.
+            double frostedNoise = MeasureHorizontalLumaDelta(frostedNoLive, y: 64, x0: 44, x1: 84);
+            double liquidNoise = MeasureHorizontalLumaDelta(liquidNoLive, y: 64, x0: 44, x1: 84);
+            Assert.True(frostedNoise > liquidNoise * 3.0, $"Expected frosted grain ({frostedNoise:F2}) >> liquid smoothness ({liquidNoise:F2}).");
+
+            // Severity tinting shifts High (red) vs Safe (green) noticeably.
+            int highRG = frostedNoLive.Rgba[centerIdx] - frostedNoLive.Rgba[centerIdx + 1];
+            int safeRG = frostedSafe.Rgba[centerIdx] - frostedSafe.Rgba[centerIdx + 1];
+            Assert.True(highRG > safeRG);
+
+            // Exact card dimensions include symmetric shadow outset.
+            var exact = LandingGlassSurface.RenderExactCard(180, 68, LandingCardVisualStyle.LiquidGlass, LandingThreatSeverity.Medium, false, true);
+            Assert.NotNull(exact);
+            Assert.Equal(180 + exact.OutsetPx * 2, exact.Width);
+            Assert.Equal(68 + exact.OutsetPx * 2, exact.Height);
+
+            // HiDPI 2x generation doubles source pixel dimensions and 9-slice coordinates while keeping logical outset/radius.
+            var liquid2x = LandingGlassSurface.GenerateNineSlice(LandingCardVisualStyle.LiquidGlass, LandingThreatSeverity.High, false, false, isCompact: false, pixelScale: 2);
+            Assert.NotNull(liquid2x);
+            Assert.Equal(2, liquid2x.PixelScale);
+            Assert.Equal(LandingGlassSurface.NineSliceTextureSize * 2, liquid2x.Width);
+            Assert.Equal(LandingGlassSurface.NineSliceTextureSize * 2, liquid2x.Height);
+            Assert.Equal(liquidNoLive.OutsetPx, liquid2x.OutsetPx);
+            Assert.Equal(liquidNoLive.Scale9X * 2, liquid2x.Scale9X);
+            Assert.Equal(liquidNoLive.Scale9W * 2, liquid2x.Scale9W);
+            Assert.Equal(2, LandingGlassSurface.NormalizePixelScale(2.0f));
+            Assert.Equal(1, LandingGlassSurface.NormalizePixelScale(1.0f));
+
+            // Compact badge slice geometry (24px tall liquid risk badge) never compresses vertical 9-slice margins!
+            Assert.True(LandingGlassSurface.IsCompactCard(24f));
+            Assert.False(LandingGlassSurface.IsCompactCard(64f));
+            var compactLiquid = LandingGlassSurface.GenerateNineSlice(LandingCardVisualStyle.LiquidGlass, LandingThreatSeverity.High, false, true, isCompact: true, pixelScale: 2);
+            Assert.NotNull(compactLiquid);
+            int logicalMargin = compactLiquid.Scale9Y / compactLiquid.PixelScale;
+            Assert.True(logicalMargin * 2 <= 24 + compactLiquid.OutsetPx * 2,
+                $"Expected 2*margin ({logicalMargin * 2}) <= compact badge image height ({24 + compactLiquid.OutsetPx * 2}).");
+        }
+
+        private static double MeasureHorizontalLumaDelta(GlassSurfaceBitmap bmp, int y, int x0, int x1)
+        {
+            double sum = 0.0;
+            int count = 0;
+            for (int x = x0 + 1; x <= x1; x++)
+            {
+                int a = (y * bmp.Width + (x - 1)) * 4;
+                int b = (y * bmp.Width + x) * 4;
+                int lA = bmp.Rgba[a] + bmp.Rgba[a + 1] + bmp.Rgba[a + 2];
+                int lB = bmp.Rgba[b] + bmp.Rgba[b + 1] + bmp.Rgba[b + 2];
+                sum += Math.Abs(lB - lA);
+                count++;
+            }
+            return count > 0 ? sum / count : 0.0;
+        }
+
+#if HAS_GAME_REFS
+        private static int CountNewObjInstructions(MethodInfo method)
+        {
+            var opcodes = new Dictionary<int, OpCode>();
+            foreach (var f in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
+            {
+                if (f.FieldType == typeof(OpCode))
+                {
+                    var oc = (OpCode)f.GetValue(null);
+                    opcodes[(ushort)oc.Value] = oc;
+                }
+            }
+
+            byte[] il = method.GetMethodBody().GetILAsByteArray();
+            int i = 0;
+            int newobjCount = 0;
+            while (i < il.Length)
+            {
+                int opId = il[i] == 0xFE ? (0xFE00 + il[++i]) : il[i];
+                i++;
+                Assert.True(opcodes.TryGetValue(opId, out var op), $"Unknown IL opcode 0x{opId:X}");
+                if (op == OpCodes.Newobj) newobjCount++;
+                switch (op.OperandType)
+                {
+                    case OperandType.InlineNone: break;
+                    case OperandType.ShortInlineBrTarget:
+                    case OperandType.ShortInlineI:
+                    case OperandType.ShortInlineVar: i += 1; break;
+                    case OperandType.InlineVar: i += 2; break;
+                    case OperandType.InlineI8:
+                    case OperandType.InlineR: i += 8; break;
+                    case OperandType.InlineSwitch:
+                        int n = BitConverter.ToInt32(il, i);
+                        i += 4 + n * 4;
+                        break;
+                    default: i += 4; break;
+                }
+            }
+            return newobjCount;
+        }
+
+        [Fact]
+        public void RuntimeWiring_ZeroAllocDecodedIL_FailureFallbacks_FullCleanup_AndDropdownSuppression()
+        {
+            const BindingFlags AnyInstance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+
+            var prepMi = typeof(DashedOverlayRenderer).GetMethod("PrepareLandingCard", AnyInstance);
+            Assert.NotNull(prepMi);
+            Assert.Equal(0, CountNewObjInstructions(prepMi));
+
+            Assert.NotNull(typeof(DashedOverlayRenderer).GetField("_glassBackdrop", AnyInstance));
+            var pooledPillType = typeof(DashedOverlayRenderer).GetNestedType("PooledPill", AnyInstance);
+            Assert.NotNull(pooledPillType);
+            Assert.NotNull(pooledPillType.GetField("GlassBg"));
+            Assert.NotNull(pooledPillType.GetField("BackdropClipHost"));
+            Assert.NotNull(pooledPillType.GetField("BackdropHost"));
+            Assert.NotNull(pooledPillType.GetField("LastCardVisualStyle"));
+            Assert.NotNull(pooledPillType.GetField("LastGlassBackdropVersion"));
+            Assert.NotNull(pooledPillType.GetField("LastGlassPixelScale"));
+
+            // Aspect-preserving capture dimensions on standard, ultrawide, narrow (320x128), and extreme slit viewports.
+            Assert.True(LandingGlassBackdrop.TryComputeCaptureDimensions(1920f, 1080f, out int w1080, out int h1080));
+            Assert.Equal(480, w1080);
+            Assert.Equal(270, h1080);
+            Assert.True(LandingGlassBackdrop.TryComputeCaptureDimensions(320f, 128f, out int wNarrow, out int hNarrow));
+            Assert.Equal(80, wNarrow);
+            Assert.Equal(32, hNarrow);
+            Assert.False(LandingGlassBackdrop.TryComputeCaptureDimensions(1200f, 64f, out _, out _));
+
+            // Exercise real failure paths in headless .NET 8 (non-Default upload failure + permanent binding exception + suspend cooldown).
+            using (var backdrop = new LandingGlassBackdrop())
+            {
+                Assert.False(backdrop.HasLiveBackdrop);
+                Assert.Null(backdrop.GetOrCreateNineSlice(LandingCardVisualStyle.Default, LandingThreatSeverity.High, false, false));
+                Assert.Null(backdrop.GetOrCreateNineSlice(LandingCardVisualStyle.FrostedGlass, LandingThreatSeverity.High, false, false, isCompact: false, pixelScale: 2));
+                Assert.Null(backdrop.GetOrCreateNineSlice(LandingCardVisualStyle.LiquidGlass, LandingThreatSeverity.Medium, false, true, isCompact: true, pixelScale: 1));
+                Assert.False(backdrop.HasProceduralTextures);
+
+                var fakeCam = (Camera)RuntimeHelpers.GetUninitializedObject(typeof(Camera));
+                Assert.False(backdrop.TryUpdateLiveBackdrop(fakeCam, LandingCardVisualStyle.LiquidGlass, 1920f, 1080f));
+                Assert.False(backdrop.HasLiveBackdrop);
+
+                // Verify permanent binding exception classification directly (including TargetInvocationException wrapping) and SuspendLiveBackdrop cooldown.
+                var isPermMi = typeof(LandingGlassBackdrop).GetMethod("IsPermanentBindingException", BindingFlags.Static | BindingFlags.NonPublic);
+                Assert.NotNull(isPermMi);
+                Assert.True((bool)isPermMi.Invoke(null, new object[] { new System.Security.SecurityException("ecall") }));
+                Assert.True((bool)isPermMi.Invoke(null, new object[] { new TargetInvocationException(new System.Security.SecurityException("wrapped")) }));
+                Assert.True((bool)isPermMi.Invoke(null, new object[] { new MissingMethodException("missing") }));
+                Assert.False((bool)isPermMi.Invoke(null, new object[] { new InvalidOperationException("transient") }));
+                Assert.False((bool)isPermMi.Invoke(null, new object[] { new TargetInvocationException(new InvalidOperationException("wrapped-transient")) }));
+
+                backdrop.SuspendLiveBackdrop(10f);
+                float disabledUntil = (float)typeof(LandingGlassBackdrop).GetField("_disabledUntilTime", AnyInstance).GetValue(backdrop);
+                Assert.True(disabledUntil >= 9f);
+                backdrop.ReleaseAll();
+            }
+
+            // Seed procedural cache & verify ALL glass resources release on HideAll, switch to Default, undersized viewport, and Dispose!
+            var renderer = new DashedOverlayRenderer();
+            var backdropField = typeof(DashedOverlayRenderer).GetField("_glassBackdrop", AnyInstance);
+            var backdropInst = (LandingGlassBackdrop)backdropField.GetValue(renderer);
+            var cacheField = typeof(LandingGlassBackdrop).GetField("_proceduralCache", AnyInstance);
+            var cacheDict = (IDictionary)cacheField.GetValue(backdropInst);
+            var cachedType = typeof(LandingGlassBackdrop).GetNestedType("CachedGlassTexture", AnyInstance);
+            var dummyEntry = Activator.CreateInstance(cachedType);
+
+            // 1) Forced HideAll releases procedural cache to 0.
+            cacheDict[1] = dummyEntry;
+            Assert.Single(cacheDict);
+            renderer.HideAll(force: true);
+            Assert.Empty(cacheDict);
+
+            // 2) Idle HideAll (force: false) also releases any lingering glass cache.
+            cacheDict[2] = dummyEntry;
+            Assert.Single(cacheDict);
+            renderer.HideAll(force: false);
+            Assert.Empty(cacheDict);
+
+            // 3) Switching active visual style back to Default releases procedural cache to 0.
+            cacheDict[3] = dummyEntry;
+            Assert.Single(cacheDict);
+            typeof(DashedOverlayRenderer).GetField("_activeLandingCardVisualStyle", AnyInstance).SetValue(renderer, LandingCardVisualStyle.Default);
+            typeof(DashedOverlayRenderer).GetMethod("UpdateLiveBackdropForLandingCards", AnyInstance).Invoke(renderer, new object[] { null, 1920f, 1080f });
+            Assert.Empty(cacheDict);
+
+            // 4a) Undersized viewport with route-only (!hasLandingThreats) in LiquidGlass releases procedural cache to 0!
+            cacheDict[40] = dummyEntry;
+            Assert.Single(cacheDict);
+            typeof(DashedOverlayRenderer).GetField("_activeLandingCardVisualStyle", AnyInstance).SetValue(renderer, LandingCardVisualStyle.LiquidGlass);
+            Assert.False(renderer.SyncGlassLifecycleForViewportAndStyle(hasLandingThreats: false, viewW: 40f, viewH: 20f));
+            Assert.Empty(cacheDict);
+
+            // 4b) Undersized viewport early return in RenderLandingThreatHints releases procedural cache even in LiquidGlass!
+            cacheDict[4] = dummyEntry;
+            Assert.Single(cacheDict);
+            Assert.False(renderer.HasAnyRetainedLiveBackdropCard());
+            var tinyLayer = (FairyGUI.GComponent)RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GComponent));
+            typeof(FairyGUI.GObject).GetField("_width", AnyInstance).SetValue(tinyLayer, 40f);
+            typeof(FairyGUI.GObject).GetField("_height", AnyInstance).SetValue(tinyLayer, 20f);
+            var renderLandingMi = typeof(DashedOverlayRenderer).GetMethod("RenderLandingThreatHints", AnyInstance);
+            Assert.NotNull(renderLandingMi);
+            renderLandingMi.Invoke(renderer, new object[]
+            {
+                tinyLayer, null, Vector3.zero, Vector3.forward, null,
+                Array.Empty<LandingTileThreatSummary>(), new PredictorSettings { LandingCardStyle = LandingCardVisualStyle.LiquidGlass },
+                0.45f, 0.01f, 100f
+            });
+            Assert.Empty(cacheDict);
+
+            // 5) Dispose releases procedural cache to 0.
+            cacheDict[5] = dummyEntry;
+            Assert.Single(cacheDict);
+            renderer.Dispose();
+            Assert.Empty(cacheDict);
+
+            // 6) Dropdown open blocks board clicks; dismissal suppresses ONLY the dismissing touch/frame,
+            //    and after touch release a fresh subsequent board click MUST succeed (ContainsStagePoint == false)!
+            var popup = new MonsterPickerPopup();
+            var openField = typeof(MonsterPickerPopup).GetField("_cardStyleDropdownOpen", AnyInstance);
+            var touchIdField = typeof(MonsterPickerPopup).GetField("_dropdownDismissSuppressTouchId", AnyInstance);
+            var frameField = typeof(MonsterPickerPopup).GetField("_dropdownDismissSuppressFrame", AnyInstance);
+            var activeTouches = (HashSet<int>)typeof(MonsterPickerPopup).GetField("_activePopupTouchIds", AnyInstance).GetValue(popup);
+
+            Assert.False(popup.ContainsStagePoint(new Vector2(10f, 10f)));
+            openField.SetValue(popup, true);
+            Assert.True(popup.ContainsStagePoint(new Vector2(10f, 10f)));
+
+            // Simulate dismissal on touchId 7 (dropdown closed, touch still held before release).
+            openField.SetValue(popup, false);
+            touchIdField.SetValue(popup, 7);
+            frameField.SetValue(popup, -1);
+            activeTouches.Add(7);
+            Assert.True(popup.ContainsStagePoint(new Vector2(10f, 10f)));
+
+            // Simulate touch release via OnDropdownTouchReleased(7) -> subsequent fresh board click is NOT blocked!
+            popup.OnDropdownTouchReleased(7);
+            Assert.False(popup.ContainsStagePoint(new Vector2(10f, 10f)));
+            Assert.Equal(int.MinValue, (int)touchIdField.GetValue(popup));
+            Assert.Equal(-1, (int)frameField.GetValue(popup));
+        }
+#endif
+    }
+}

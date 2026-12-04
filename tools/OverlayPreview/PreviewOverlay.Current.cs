@@ -49,6 +49,8 @@ namespace MonsterPathPredictor.OverlayPreview
             var box = new CardBox
             {
                 Compact = compact,
+                Quiet = quiet,
+                Severity = sev,
                 PadX = compact ? OverlayTokens.QuietPadX : OverlayTokens.CardPadX,
                 PadY = compact ? OverlayTokens.QuietPadY : OverlayTokens.CardPadY,
                 LineSpacing = OverlayTokens.CardLineSpacing,
@@ -191,17 +193,18 @@ namespace MonsterPathPredictor.OverlayPreview
             }
             int worst = DenseLegendPlanner.FindWorstEntryIndex(entries);
             Color legendAccent = worst >= 0 ? visible[worst].Accent : ToColor(OverlayTokens.Safe);
+            LandingThreatSeverity legendSeverity = worst >= 0 ? visible[worst].S.Severity : LandingThreatSeverity.Safe;
             float legendMaxW = DenseLegendPlanner.ComputeLegendMaxWidth(_viewW);
             float legendMaxH = Math.Max(0f, (float)Math.Floor(_viewH) - 12f);
             var plan = DenseLegendPlanner.Plan(entries, badgeTexts, cardFont, legendMaxW, legendMaxH,
                 (string text, int font, float mw, float mh, out float width) =>
                 {
-                    var probe = StyledCard(text, font, legendAccent, false, mw, mh, Style.Legend, LandingThreatSeverity.Safe, false);
+                    var probe = StyledCard(text, font, legendAccent, false, mw, mh, Style.Legend, legendSeverity, false);
                     width = probe.W;
                     return probe.Ok && !probe.Clipped;
                 },
                 groupSafeEntries: true);
-            PlaceLegend(plan, (t, f, mw, mh) => StyledCard(t, f, legendAccent, false, mw, mh, Style.Legend, LandingThreatSeverity.Safe, false),
+            PlaceLegend(plan, (t, f, mw, mh) => StyledCard(t, f, legendAccent, false, mw, mh, Style.Legend, legendSeverity, false),
                 out var visibleLegendTags, out bool legendBannerPlaced);
 
             int badgeFont = OverlayTokens.BadgeFont(cardFont);

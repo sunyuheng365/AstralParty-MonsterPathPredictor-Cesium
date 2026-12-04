@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using CesiumLoader.SDK.Engine;
 using CesiumLoader.SDK.Inputs;
 using FairyGUI;
 using UnityEngine;
@@ -116,6 +117,17 @@ namespace MonsterPathPredictor.Runtime
         private int _monsterPageIndex;
         private int _virtualPageIndex;
         private int _stylePageIndex;
+        private bool _cardStyleDropdownOpen;
+        private bool _cardStyleDropdownHasAnchor;
+        private float _cardStyleDropdownTriggerTopY;
+        private float _cardStyleDropdownTriggerBottomY;
+        private float _cardStyleDropdownTriggerW;
+        private float _cardStyleDropdownItemH;
+        private GComponent _cardStyleDropdownTrigger;
+        private GComponent _cardStyleDropdownLayer;
+        private GComponent _cardStyleDropdownOverlay;
+        private int _dropdownDismissSuppressFrame = -1;
+        private int _dropdownDismissSuppressTouchId = int.MinValue;
         private string _lastSignature = string.Empty;
         private readonly List<LiveMonsterInfo> _visibleMonstersBuf = new List<LiveMonsterInfo>(16);
         private readonly StringBuilder _sigBuilder = new StringBuilder(320);
@@ -393,6 +405,7 @@ namespace MonsterPathPredictor.Runtime
         {
             _isOpen = false;
             _temporarilyHidden = false;
+            CloseCardStyleDropdown();
             // R9-M8: Clear reference-bearing scratch list unconditionally BEFORE any Unity/FairyGUI call
             // so even an early teardown or headless test never leaves LiveMonsterInfo.CharacterRef retained!
             _visibleMonstersBuf.Clear();
@@ -424,6 +437,7 @@ namespace MonsterPathPredictor.Runtime
             _temporarilyHidden = hidden;
             if (hidden)
             {
+                CloseCardStyleDropdown();
                 CancelStageClicksForActiveTouches();
                 _activePopupTouchIds.Clear();
                 _mouseOriginatedTouchIds.Clear();
@@ -448,6 +462,13 @@ namespace MonsterPathPredictor.Runtime
 
         public bool ContainsStagePoint(Vector2 stagePos)
         {
+            // While the experimental dropdown is open — or during the same-frame/held-press dismissal
+            // gesture that just closed it — consume all board pointer presses through release so
+            // outside-taps never click through to monsters or tiles behind the popup.
+            if (_cardStyleDropdownOpen || IsDropdownDismissSuppressionActive())
+            {
+                return true;
+            }
             if (_touchEntryBtn != null && !_touchEntryBtn.isDisposed && _touchEntryBtn.visible)
             {
                 try
@@ -509,9 +530,14 @@ namespace MonsterPathPredictor.Runtime
             {
                 if (!_suppressedByViewport)
                 {
+                    CloseCardStyleDropdown();
                     CancelPendingPress();
                     _suppressedByViewport = true;
                     _lastSignature = string.Empty;
+                }
+                else if (_cardStyleDropdownOpen || _cardStyleDropdownLayer != null)
+                {
+                    CloseCardStyleDropdown();
                 }
                 if (_root != null && !_root.isDisposed) _root.visible = false;
                 return;
@@ -731,6 +757,7 @@ namespace MonsterPathPredictor.Runtime
                 _root.SetXY(x, y);
             }
             ClampToStage();
+            SyncCardStyleDropdownOverlay(settings, padX, contentY, totalHeight, stageWidth, stageHeight);
 
             // Commit signature only AFTER full tab construction, layout, and every text measurement succeed.
             _hasRenderedContent = true;
@@ -767,6 +794,7 @@ namespace MonsterPathPredictor.Runtime
 
         private void StepActivePage(int delta)
         {
+            CloseCardStyleDropdown();
             if (_activeTab == PickerPopupTab.Monsters)
                 _monsterPageIndex = Math.Max(0, _monsterPageIndex + delta);
             else if (_activeTab == PickerPopupTab.VirtualMove)
@@ -779,6 +807,20 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnPopupTouchBegin(EventContext ctx)
         {
+            if (_cardStyleDropdownOpen && ctx != null && ctx.inputEvent != null)
+            {
+                Vector2 stagePos = ctx.inputEvent.position;
+                bool insideMenu = IsStagePointInsideWidget(_cardStyleDropdownOverlay, stagePos);
+                if (!insideMenu)
+                {
+                    ctx.StopPropagation();
+                    BeginDropdownDismissSuppression(ctx);
+                    CloseCardStyleDropdown();
+                    _popupLocalRevision++;
+                    _lastSignature = string.Empty;
+                    return;
+                }
+            }
             int touchId = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : 0;
             // Clear any expired footer/pager capture from a prior released press before starting a new press on touchId!
             if (!_activePopupTouchIds.Contains(touchId))
@@ -797,18 +839,30 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        internal void OnDropdownTouchReleased(int touchId)
+        {
+            if (touchId == int.MinValue || touchId == _dropdownDismissSuppressTouchId)
+            {
+                _dropdownDismissSuppressTouchId = int.MinValue;
+            }
+            if (touchId != int.MinValue)
+            {
+                _activePopupTouchIds.Remove(touchId);
+                _mouseOriginatedTouchIds.Remove(touchId);
+            }
+        }
+
         private void OnStageTouchEnd(EventContext ctx)
         {
-            if (_activePopupTouchIds.Count == 0) return;
             if (ctx == null || ctx.inputEvent == null)
             {
-                // Unidentified end event: reconcile against live Stage touches instead of wiping held fingers!
-                ReconcileActiveTouchesWithStage();
+                // Unidentified end event: clear held dropdown-dismiss touch & reconcile against live Stage touches.
+                OnDropdownTouchReleased(int.MinValue);
+                if (_activePopupTouchIds.Count > 0) ReconcileActiveTouchesWithStage();
                 return;
             }
             int tid = ctx.inputEvent.touchId;
-            _activePopupTouchIds.Remove(tid);
-            _mouseOriginatedTouchIds.Remove(tid);
+            OnDropdownTouchReleased(tid);
         }
 
         private void ReconcileActiveTouchesWithStage()
@@ -902,11 +956,122 @@ namespace MonsterPathPredictor.Runtime
         private void SwitchTab(PickerPopupTab tab)
         {
             if (_activeTab == tab) return;
+            CloseCardStyleDropdown();
             // Cancel any held pager button from the outgoing tab so releasing it cannot advance the newly active tab!
             _pagerPressCapturesByTouchId.Clear();
             _activeTab = tab;
             _popupLocalRevision++;
             _lastSignature = string.Empty;
+        }
+
+        private static bool IsStagePointInsideWidget(GObject widget, Vector2 stagePos)
+        {
+            if (widget == null || widget.isDisposed || !widget.visible) return false;
+            try
+            {
+                Vector2 local = widget.GlobalToLocal(stagePos);
+                return local.x >= 0f && local.x <= widget.width && local.y >= 0f && local.y <= widget.height;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void BeginDropdownDismissSuppression(EventContext ctx)
+        {
+            try { _dropdownDismissSuppressFrame = UnityTime.FrameCount; } catch { _dropdownDismissSuppressFrame = -1; }
+            if (ctx != null && ctx.inputEvent != null)
+            {
+                int touchId = ctx.inputEvent.touchId;
+                _dropdownDismissSuppressTouchId = touchId;
+                _activePopupTouchIds.Add(touchId);
+                bool isMouse = touchId < 0 || (touchId == 0 && !Stage.touchScreen);
+                if (isMouse) _mouseOriginatedTouchIds.Add(touchId);
+            }
+            else
+            {
+                _dropdownDismissSuppressTouchId = int.MinValue;
+            }
+        }
+
+        private bool IsDropdownDismissSuppressionActive()
+        {
+            if (_dropdownDismissSuppressFrame < 0 && _dropdownDismissSuppressTouchId == int.MinValue)
+                return false;
+
+            int nowFrame = -1;
+            try { nowFrame = UnityTime.FrameCount; } catch { }
+            if (_dropdownDismissSuppressFrame >= 0 && nowFrame == _dropdownDismissSuppressFrame)
+                return true;
+
+            // On any frame AFTER the dismiss frame, a fresh mouse button press (MouseDown) proves the
+            // dismissing gesture has already ended and must NEVER be suppressed!
+            try
+            {
+                if (InputService.IsMouseButtonPressed(0) || InputService.IsMouseButtonPressed(1))
+                {
+                    _dropdownDismissSuppressFrame = -1;
+                    _dropdownDismissSuppressTouchId = int.MinValue;
+                    return false;
+                }
+            }
+            catch { }
+
+            if (_dropdownDismissSuppressTouchId != int.MinValue)
+            {
+                if (_activePopupTouchIds.Contains(_dropdownDismissSuppressTouchId))
+                {
+                    try { ReconcileActiveTouchesWithStage(); } catch { }
+                    if (_activePopupTouchIds.Contains(_dropdownDismissSuppressTouchId))
+                        return true;
+                }
+            }
+
+            _dropdownDismissSuppressFrame = -1;
+            _dropdownDismissSuppressTouchId = int.MinValue;
+            return false;
+        }
+
+        private void CloseCardStyleDropdown()
+        {
+            _cardStyleDropdownOpen = false;
+            _cardStyleDropdownHasAnchor = false;
+            DisposeCardStyleDropdownOverlay();
+        }
+
+        private void DisposeCardStyleDropdownOverlay()
+        {
+            if (_cardStyleDropdownLayer != null)
+            {
+                try
+                {
+                    if (!_cardStyleDropdownLayer.isDisposed)
+                    {
+                        if (_cardStyleDropdownLayer.parent != null)
+                            _cardStyleDropdownLayer.parent.RemoveChild(_cardStyleDropdownLayer, true);
+                        else
+                            _cardStyleDropdownLayer.Dispose();
+                    }
+                }
+                catch { }
+                _cardStyleDropdownLayer = null;
+            }
+            if (_cardStyleDropdownOverlay != null)
+            {
+                try
+                {
+                    if (!_cardStyleDropdownOverlay.isDisposed)
+                    {
+                        if (_cardStyleDropdownOverlay.parent != null)
+                            _cardStyleDropdownOverlay.parent.RemoveChild(_cardStyleDropdownOverlay, true);
+                        else
+                            _cardStyleDropdownOverlay.Dispose();
+                    }
+                }
+                catch { }
+                _cardStyleDropdownOverlay = null;
+            }
         }
     }
 }

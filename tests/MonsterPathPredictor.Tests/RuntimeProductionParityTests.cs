@@ -5298,12 +5298,13 @@ namespace MonsterPathPredictor.Tests
         {
             string[] expectedTrailing =
             {
+                "landingCardStyle",
                 "dashLength", "gapLength", "dashSpeed", "lineWidth", "heightOffset", "fontSize",
                 "deterministicColor", "majorBranchColor", "minorBranchColor",
                 "postCombatColor", "guideRedColor", "guideBlueColor"
             };
 
-            // 1) Repo default config.json has both new toggles default false AND all 12 style keys right before _comments!
+            // 1) Repo default config.json has both new toggles default false AND all 13 trailing style keys right before _comments!
             string repoRoot = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
             string cfgPath = System.IO.Path.Combine(repoRoot, "src", "MonsterPathPredictor", "config.json");
             Assert.True(System.IO.File.Exists(cfgPath), $"Missing {cfgPath}");
@@ -5315,6 +5316,7 @@ namespace MonsterPathPredictor.Tests
                 Assert.Equal("_comments", rootKeys[rootKeys.Count - 1]);
                 var actualTrailing = rootKeys.GetRange(rootKeys.Count - 1 - expectedTrailing.Length, expectedTrailing.Length);
                 Assert.Equal(expectedTrailing, actualTrailing);
+                Assert.Equal("default", doc.RootElement.GetProperty("landingCardStyle").GetString());
                 Assert.False(doc.RootElement.GetProperty("showIdleAllPlayerThreats").GetBoolean());
                 Assert.False(doc.RootElement.GetProperty("hideIdleThreatsOnTeammateMove").GetBoolean());
 
@@ -5326,26 +5328,28 @@ namespace MonsterPathPredictor.Tests
                 Assert.Equal("虚线单段长度（像素，范围 4-40）", commentsEl.GetProperty("dashLength").GetProperty("zh-Hans").GetString());
             }
 
-            // 2) OrderConfigEntriesForSave reorders out-of-order root + _comments maps identically!
+            // 2) OrderConfigEntriesForSave reorders out-of-order root + _comments maps identically (including landingCardStyle)!
             var scrambled = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 ["dashLength"] = 12.0,
                 ["guideBlueColor"] = "#42ADFFFA",
                 ["enabled"] = true,
+                ["landingCardStyle"] = "liquid",
                 ["showIdleAllPlayerThreats"] = false,
                 ["hideIdleThreatsOnTeammateMove"] = false,
                 ["_comments"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["guideRedColor"] = "r",
                     ["enabled"] = "e",
-                    ["dashLength"] = "d"
+                    ["dashLength"] = "d",
+                    ["landingCardStyle"] = "s"
                 }
             };
             var ordered = MonsterPathPredictor.Config.PredictorConfig.OrderConfigEntriesForSave(scrambled);
             var orderedKeys = new List<string>(ordered.Keys);
-            Assert.Equal(new[] { "enabled", "showIdleAllPlayerThreats", "hideIdleThreatsOnTeammateMove", "dashLength", "guideBlueColor", "_comments" }, orderedKeys);
+            Assert.Equal(new[] { "enabled", "showIdleAllPlayerThreats", "hideIdleThreatsOnTeammateMove", "landingCardStyle", "dashLength", "guideBlueColor", "_comments" }, orderedKeys);
             var orderedCommentKeys = new List<string>(((IDictionary<string, object>)ordered["_comments"]).Keys);
-            Assert.Equal(new[] { "enabled", "dashLength", "guideRedColor" }, orderedCommentKeys);
+            Assert.Equal(new[] { "enabled", "landingCardStyle", "dashLength", "guideRedColor" }, orderedCommentKeys);
 
             // 3) StylePendingPatch + PredictorSettings round-trip both new toggles (default false)
             var baseSet = new PredictorSettings();

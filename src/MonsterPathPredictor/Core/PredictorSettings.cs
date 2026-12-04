@@ -5,6 +5,16 @@ using System.Globalization;
 namespace MonsterPathPredictor.Core
 {
     /// <summary>
+    /// Visual material preset for landing attack-probability cards (experimental F10 Style dropdown).
+    /// </summary>
+    public enum LandingCardVisualStyle
+    {
+        Default = 0,
+        FrostedGlass = 1,
+        LiquidGlass = 2
+    }
+
+    /// <summary>
     /// Pure managed configuration model with safe clamping, PostCombatMode & CSV buff ID parsing.
     /// </summary>
     public sealed class PredictorSettings
@@ -23,6 +33,7 @@ namespace MonsterPathPredictor.Core
         public bool ShowStepNumbers { get; set; } = true;
         public bool ShowDeterministicPercent { get; set; } = false;
         public bool ShowLandingThreatHints { get; set; } = true;
+        public LandingCardVisualStyle LandingCardStyle { get; set; } = LandingCardVisualStyle.Default;
         public bool ShowIdleAllPlayerThreats { get; set; } = false;
         public bool HideIdleThreatsOnTeammateMove { get; set; } = false;
         public bool SimulateCombatOnFork { get; set; } = true;
@@ -60,6 +71,7 @@ namespace MonsterPathPredictor.Core
             PostCombatColorHex = StyleColor.NormalizeHex(PostCombatColorHex, StyleColor.DefaultPostCombatHex);
             GuideRedColorHex = StyleColor.NormalizeHex(GuideRedColorHex, StyleColor.DefaultGuideRedHex);
             GuideBlueColorHex = StyleColor.NormalizeHex(GuideBlueColorHex, StyleColor.DefaultGuideBlueHex);
+            LandingCardStyle = NormalizeLandingCardStyle(LandingCardStyle);
         }
 
         public void ResetStyleToDefaults()
@@ -74,6 +86,7 @@ namespace MonsterPathPredictor.Core
             ShowStepNumbers = true;
             ShowDeterministicPercent = false;
             ShowLandingThreatHints = true;
+            LandingCardStyle = LandingCardVisualStyle.Default;
             PostCombatMode = PostCombatMode.ContinueByGuide;
             DeterministicColorHex = StyleColor.DefaultDeterministicHex;
             MajorBranchColorHex = StyleColor.DefaultMajorBranchHex;
@@ -97,6 +110,7 @@ namespace MonsterPathPredictor.Core
                    ShowStepNumbers == other.ShowStepNumbers &&
                    ShowDeterministicPercent == other.ShowDeterministicPercent &&
                    ShowLandingThreatHints == other.ShowLandingThreatHints &&
+                   LandingCardStyle == other.LandingCardStyle &&
                    ShowIdleAllPlayerThreats == other.ShowIdleAllPlayerThreats &&
                    HideIdleThreatsOnTeammateMove == other.HideIdleThreatsOnTeammateMove &&
                    PostCombatMode == other.PostCombatMode &&
@@ -144,6 +158,7 @@ namespace MonsterPathPredictor.Core
                 ShowStepNumbers = ShowStepNumbers,
                 ShowDeterministicPercent = ShowDeterministicPercent,
                 ShowLandingThreatHints = ShowLandingThreatHints,
+                LandingCardStyle = LandingCardStyle,
                 ShowIdleAllPlayerThreats = ShowIdleAllPlayerThreats,
                 HideIdleThreatsOnTeammateMove = HideIdleThreatsOnTeammateMove,
                 SimulateCombatOnFork = SimulateCombatOnFork,
@@ -180,6 +195,44 @@ namespace MonsterPathPredictor.Core
                 case PostCombatMode.StopAtFirstCombat: return "stop";
                 case PostCombatMode.RedBlueAfterCombat: return "redBlue";
                 default: return "continue";
+            }
+        }
+
+        public static LandingCardVisualStyle NormalizeLandingCardStyle(LandingCardVisualStyle style)
+        {
+            return style == LandingCardVisualStyle.FrostedGlass || style == LandingCardVisualStyle.LiquidGlass
+                ? style
+                : LandingCardVisualStyle.Default;
+        }
+
+        public static LandingCardVisualStyle ParseLandingCardStyle(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return LandingCardVisualStyle.Default;
+            string s = raw.Trim().ToLowerInvariant();
+            if (s == "frosted" || s == "frostedglass" || s == "frosted_glass" || s == "1" || s == "磨砂玻璃" || s == "毛玻璃")
+                return LandingCardVisualStyle.FrostedGlass;
+            if (s == "liquid" || s == "liquidglass" || s == "liquid_glass" || s == "2" || s == "液态玻璃")
+                return LandingCardVisualStyle.LiquidGlass;
+            return LandingCardVisualStyle.Default;
+        }
+
+        public static string FormatLandingCardStyle(LandingCardVisualStyle style)
+        {
+            switch (style)
+            {
+                case LandingCardVisualStyle.FrostedGlass: return "frosted";
+                case LandingCardVisualStyle.LiquidGlass: return "liquid";
+                default: return "default";
+            }
+        }
+
+        public static string FormatLandingCardStyleLabel(LandingCardVisualStyle style)
+        {
+            switch (style)
+            {
+                case LandingCardVisualStyle.FrostedGlass: return "磨砂玻璃";
+                case LandingCardVisualStyle.LiquidGlass: return "液态玻璃";
+                default: return "默认";
             }
         }
 

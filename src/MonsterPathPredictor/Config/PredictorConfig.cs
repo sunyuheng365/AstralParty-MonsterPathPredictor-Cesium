@@ -1082,6 +1082,7 @@ namespace MonsterPathPredictor.Config
             // right before "_comments". Add any future dashed-line/style keys to TrailingStyleKeys below.
             internal static readonly string[] TrailingStyleKeys =
             {
+                "landingCardStyle",
                 "dashLength", "gapLength", "dashSpeed", "lineWidth", "heightOffset", "fontSize",
                 "deterministicColor", "majorBranchColor", "minorBranchColor",
                 "postCombatColor", "guideRedColor", "guideBlueColor"
@@ -1584,6 +1585,11 @@ namespace MonsterPathPredictor.Config
 
             // NOTE FOR MAINTAINERS: Keep ALL dashed-line & visual style keys grouped at the very end of config.json
             // right before "_comments" (matching ModConfigStoreAdapter.TrailingStyleKeys).
+            RegisterDefault(cfg, "landingCardStyle", "default", ConfigDoc.Of(
+                "【实验性】怪物攻击概率样式框材质：default（默认）/ frosted（磨砂玻璃）/ liquid（液态玻璃）",
+                "【實驗性】怪物攻擊機率樣式框材質：default（預設）/ frosted（磨砂玻璃）/ liquid（液態玻璃）",
+                "Experimental landing attack-probability card style: default | frosted | liquid"));
+
             RegisterDefault(cfg, "dashLength", 12.0f, ConfigDoc.Of(
                 "虚线单段长度（像素，范围 4-40）",
                 "虛線單段長度（像素，範圍 4-40）",

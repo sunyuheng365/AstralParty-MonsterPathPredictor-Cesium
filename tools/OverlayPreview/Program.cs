@@ -7,6 +7,7 @@ using System.Drawing.Text;
 using System.IO;
 using System.Linq;
 using System.Text;
+using MonsterPathPredictor.Core;
 
 namespace MonsterPathPredictor.OverlayPreview
 {
@@ -26,6 +27,13 @@ namespace MonsterPathPredictor.OverlayPreview
             report.AppendLine();
             using (var te = new TextEngine())
             {
+                if (string.Equals(which, "glass", StringComparison.OrdinalIgnoreCase))
+                {
+                    RenderGlassComparisonSuite(te, outDir, report);
+                    File.WriteAllText(Path.Combine(outDir, "report.md"), report.ToString(), new UTF8Encoding(false));
+                    Console.WriteLine("glass preview written to " + outDir);
+                    return 0;
+                }
                 foreach (var sc in Scenarios.BuildAll())
                 {
                     report.AppendLine("## " + sc.Id + " — " + sc.Title);
@@ -79,6 +87,149 @@ namespace MonsterPathPredictor.OverlayPreview
             File.WriteAllText(Path.Combine(outDir, "report.md"), report.ToString(), new UTF8Encoding(false));
             Console.WriteLine("preview written to " + outDir);
             return 0;
+        }
+
+        private static void RenderGlassComparisonSuite(TextEngine te, string outDir, StringBuilder report)
+        {
+            report.AppendLine("## v1.4.3 Experimental Glass Card Style Comparison");
+            report.AppendLine();
+            foreach (var sc in Scenarios.BuildAll())
+            {
+                using (var defBmp = RenderSceneGlass(te, sc, LandingCardVisualStyle.Default, simulateLiveBackdrop: false))
+                using (var frostedLive = RenderSceneGlass(te, sc, LandingCardVisualStyle.FrostedGlass, simulateLiveBackdrop: true))
+                using (var liquidLive = RenderSceneGlass(te, sc, LandingCardVisualStyle.LiquidGlass, simulateLiveBackdrop: true))
+                using (var frostedFallback = RenderSceneGlass(te, sc, LandingCardVisualStyle.FrostedGlass, simulateLiveBackdrop: false))
+                using (var liquidFallback = RenderSceneGlass(te, sc, LandingCardVisualStyle.LiquidGlass, simulateLiveBackdrop: false))
+                {
+                    defBmp.Save(Path.Combine(outDir, sc.Id + ".default.png"), ImageFormat.Png);
+                    frostedLive.Save(Path.Combine(outDir, sc.Id + ".frosted-live.png"), ImageFormat.Png);
+                    liquidLive.Save(Path.Combine(outDir, sc.Id + ".liquid-live.png"), ImageFormat.Png);
+                    frostedFallback.Save(Path.Combine(outDir, sc.Id + ".frosted-fallback.png"), ImageFormat.Png);
+                    liquidFallback.Save(Path.Combine(outDir, sc.Id + ".liquid-fallback.png"), ImageFormat.Png);
+
+                    using (var cmpLive = ThreeWayCompare(
+                        te, sc,
+                        ("默认", "传统高对比深色卡片 + 边框", defBmp),
+                        ("磨砂玻璃（实时模糊底图）", "iOS 哑光磨砂颗粒 + 顶部高光描边 + 棋盘背景模糊", frostedLive),
+                        ("液态玻璃（实时模糊底图）", "更通透大圆角 + 上半弧面光泽 + 边缘折射亮边", liquidLive)))
+                    {
+                        cmpLive.Save(Path.Combine(outDir, sc.Id + ".glass-3way-live.png"), ImageFormat.Png);
+                    }
+                    using (var cmpFallback = ThreeWayCompare(
+                        te, sc,
+                        ("默认", "传统高对比深色卡片 + 边框", defBmp),
+                        ("磨砂玻璃（纯程序化回退）", "设备不支持实时截图时的自动回退质感", frostedFallback),
+                        ("液态玻璃（纯程序化回退）", "设备不支持实时截图时的自动回退质感", liquidFallback)))
+                    {
+                        cmpFallback.Save(Path.Combine(outDir, sc.Id + ".glass-3way-fallback.png"), ImageFormat.Png);
+                    }
+                    report.AppendLine("- " + sc.Id + ": generated default, frosted-live, liquid-live, frosted-fallback, liquid-fallback, 3way-live, 3way-fallback.");
+                }
+            }
+        }
+
+        private static Bitmap RenderSceneGlass(TextEngine te, Scenario sc, LandingCardVisualStyle style, bool simulateLiveBackdrop)
+        {
+            var bmp = new Bitmap(sc.ViewW, sc.ViewH, PixelFormat.Format32bppArgb);
+            Bitmap blurred = null;
+            try
+            {
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                    DrawBoard(te, g, sc);
+                }
+                if (simulateLiveBackdrop && style != LandingCardVisualStyle.Default)
+                {
+                    blurred = BuildBlurPyramid(bmp, style);
+                }
+                using (var g = Graphics.FromImage(bmp))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                    var ov = new PreviewOverlay(te, PreviewProfile.Current, sc.ViewW, sc.ViewH, style, blurred);
+                    ov.RenderCurrent(sc);
+                    ov.Flush(g);
+                }
+                return bmp;
+            }
+            catch
+            {
+                bmp.Dispose();
+                throw;
+            }
+            finally
+            {
+                if (blurred != null) blurred.Dispose();
+            }
+        }
+
+        private static Bitmap BuildBlurPyramid(Bitmap src, LandingCardVisualStyle style)
+        {
+            int w = src.Width, h = src.Height;
+            int capW = Math.Max(160, Math.Min(480, w / 4));
+            int capH = Math.Max(90, Math.Min(270, h / 4));
+            int p1W = Math.Max(80, capW / 2);
+            int p1H = Math.Max(45, capH / 2);
+            int p2W = Math.Max(40, p1W / 2);
+            int p2H = Math.Max(24, p1H / 2);
+
+            Bitmap ResizeBilinear(Bitmap input, int tw, int th)
+            {
+                var dst = new Bitmap(tw, th, PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(dst))
+                {
+                    g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g.PixelOffsetMode = PixelOffsetMode.Half;
+                    g.CompositingQuality = CompositingQuality.HighQuality;
+                    g.DrawImage(input, 0, 0, tw, th);
+                }
+                return dst;
+            }
+
+            using (var cap = ResizeBilinear(src, capW, capH))
+            using (var p1 = ResizeBilinear(cap, p1W, p1H))
+            {
+                if (style == LandingCardVisualStyle.FrostedGlass)
+                {
+                    using (var p2 = ResizeBilinear(p1, p2W, p2H))
+                    using (var up = ResizeBilinear(p2, p1W, p1H))
+                    {
+                        return ResizeBilinear(up, w, h);
+                    }
+                }
+                using (var up = ResizeBilinear(p1, capW, capH))
+                {
+                    return ResizeBilinear(up, w, h);
+                }
+            }
+        }
+
+        private static Bitmap ThreeWayCompare(
+            TextEngine te,
+            Scenario sc,
+            (string Title, string Sub, Bitmap Bmp) a,
+            (string Title, string Sub, Bitmap Bmp) b,
+            (string Title, string Sub, Bitmap Bmp) c)
+        {
+            const int Gap = 16;
+            int cellW = Math.Max(a.Bmp.Width, 640);
+            int cellH = a.Bmp.Height;
+            var bmp = new Bitmap(cellW + Gap * 2, (cellH + CaptionH) * 3 + Gap * 4, PixelFormat.Format32bppArgb);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.FromArgb(255, 18, 20, 26));
+                var items = new[] { a, b, c };
+                for (int i = 0; i < items.Length; i++)
+                {
+                    int y = Gap + i * (cellH + CaptionH + Gap);
+                    DrawCaption(te, g, Gap, y, sc.Title + " · " + items[i].Title, items[i].Sub);
+                    g.DrawImage(items[i].Bmp, Gap, y + CaptionH);
+                }
+            }
+            return bmp;
         }
 
         private static Bitmap RenderScene(TextEngine te, Scenario sc, PreviewProfile profile, StringBuilder report)

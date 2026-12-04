@@ -103,7 +103,7 @@ namespace MonsterPathPredictor.Runtime
             _tabHost.AddChild(_tabTrack);
             _tabMonstersBtn = CreateStyledButton("怪物列表", 96f, 24f, Color.clear, Color.clear, TextSecondary, () => SwitchTab(PickerPopupTab.Monsters), fontSize: 12, radius: RadiusButton);
             _tabVirtualBtn = CreateStyledButton("虚拟走位", 96f, 24f, Color.clear, Color.clear, TextSecondary, () => SwitchTab(PickerPopupTab.VirtualMove), fontSize: 12, radius: RadiusButton);
-            _tabStyleBtn = CreateStyledButton("路线样式", 96f, 24f, Color.clear, Color.clear, TextSecondary, () => SwitchTab(PickerPopupTab.RouteStyle), fontSize: 12, radius: RadiusButton);
+            _tabStyleBtn = CreateStyledButton("样式", 96f, 24f, Color.clear, Color.clear, TextSecondary, () => SwitchTab(PickerPopupTab.RouteStyle), fontSize: 12, radius: RadiusButton);
             _tabHost.AddChild(_tabMonstersBtn);
             _tabHost.AddChild(_tabVirtualBtn);
             _tabHost.AddChild(_tabStyleBtn);
@@ -462,7 +462,7 @@ namespace MonsterPathPredictor.Runtime
             string[] virtualCands = virtualOverrideCount > 0
                 ? new[] { "虚拟(" + virtualOverrideCount + ")", "虚(" + virtualOverrideCount + ")", "虚" + virtualOverrideCount, "虚" }
                 : new[] { "虚拟走位", "虚拟", "虚" };
-            string[] styleCands = { "路线样式", "样式", "样" };
+            string[] styleCands = { "样式", "样" };
 
             StyleTabButton(_tabMonstersBtn, monstersCands, tabW, tabBtnH, _activeTab == PickerPopupTab.Monsters, accentViolet: false);
             StyleTabButton(_tabVirtualBtn, virtualCands, tabW, tabBtnH, _activeTab == PickerPopupTab.VirtualMove, accentViolet: virtualOverrideCount > 0);
@@ -668,6 +668,8 @@ namespace MonsterPathPredictor.Runtime
             else if (_activeTab == PickerPopupTab.RouteStyle)
             {
                 sb.Append("ST:")
+                  .Append((int)settings.LandingCardStyle).Append(':')
+                  .Append(_cardStyleDropdownOpen ? '1' : '0').Append(':')
                   .Append((int)Math.Round(settings.LineWidth * 10f)).Append(':')
                   .Append((int)Math.Round(settings.DashSpeed)).Append(':')
                   .Append((int)Math.Round(settings.DashLength)).Append(':')
@@ -719,6 +721,12 @@ namespace MonsterPathPredictor.Runtime
             _monsterPageIndex = 0;
             _virtualPageIndex = 0;
             _stylePageIndex = 0;
+            _cardStyleDropdownOpen = false;
+            _cardStyleDropdownHasAnchor = false;
+            _cardStyleDropdownTrigger = null;
+            _dropdownDismissSuppressFrame = -1;
+            _dropdownDismissSuppressTouchId = int.MinValue;
+            DisposeCardStyleDropdownOverlay();
             try
             {
                 if (_hookedStage != null) _hookedStage.onTouchEnd.Remove(OnStageTouchEnd);

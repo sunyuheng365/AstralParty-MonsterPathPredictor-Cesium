@@ -79,6 +79,8 @@ namespace MonsterPathPredictor.Runtime
         {
             float y = 0f;
             float maxH = layout.MaxContentHeight;
+            _cardStyleDropdownHasAnchor = false;
+            _cardStyleDropdownTrigger = null;
             if (rows == null || slice.Count == 0) return Math.Min(maxH, 32f);
 
             var activeRole = _selectedColorRole;
@@ -228,6 +230,106 @@ namespace MonsterPathPredictor.Runtime
                         if (warn.singleLine) FitSingleLineText(warn, chosenWarn, warnW);
                         else warn.text = warnCands[0];
                         _contentHost.AddChild(warn);
+                        break;
+                    }
+                    case PopupPagination.StyleRowKind.ExperimentalCardStyleHeader:
+                    {
+                        float maxHdrW = Math.Max(4f, contentW - 4f);
+                        var expTf = new GTextField
+                        {
+                            touchable = false,
+                            autoSize = AutoSizeType.None,
+                            singleLine = true,
+                            verticalAlign = VertAlignType.Middle,
+                            textFormat = CreateTextFormat(contentW < 120f ? 9 : 11, Accent, bold: true, align: AlignType.Left)
+                        };
+                        expTf.SetXY(2f, y);
+                        expTf.SetSize(maxHdrW, item.Height);
+                        string[] expCands =
+                        {
+                            "【实验性开关】怪物攻击概率样式框",
+                            "【实验】怪物攻击概率样式框",
+                            "【实验】概率样式框",
+                            "概率样式框",
+                            "样式框"
+                        };
+                        FitBestCandidate(expTf, expCands, maxHdrW);
+                        _contentHost.AddChild(expTf);
+                        break;
+                    }
+                    case PopupPagination.StyleRowKind.LandingCardStyleDropdown:
+                    {
+                        var curStyle = settings != null
+                            ? PredictorSettings.NormalizeLandingCardStyle(settings.LandingCardStyle)
+                            : LandingCardVisualStyle.Default;
+                        bool isGlass = curStyle != LandingCardVisualStyle.Default;
+                        bool isOpen = _cardStyleDropdownOpen;
+                        string curLabel = PredictorSettings.FormatLandingCardStyleLabel(curStyle);
+                        string arrow = isOpen ? "▴" : "▾";
+                        int ddFont = (contentW < 100f || item.Height < 15f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, item.Height - 2f))) : 12;
+
+                        var trigger = CreateStyledButton(
+                            curLabel + " " + arrow,
+                            contentW,
+                            item.Height,
+                            isOpen ? AccentSoft : (isGlass ? VioletSoft : Surface2),
+                            isOpen ? WithAlpha(Accent, 0.85f) : (isGlass ? WithAlpha(Violet, 0.65f) : HairlineStrong),
+                            isOpen ? Accent : TextPrimary,
+                            () =>
+                            {
+                                _cardStyleDropdownOpen = !_cardStyleDropdownOpen;
+                                _popupLocalRevision++;
+                                _lastSignature = string.Empty;
+                            },
+                            fontSize: ddFont,
+                            radius: RadiusCard,
+                            hoverFill: isOpen ? AccentSoft : Surface2Hover,
+                            hoverBorder: WithAlpha(Accent, 0.75f),
+                            hoverText: TextPrimary);
+
+                        var trigSkin = GetSkin(trigger);
+                        if (trigSkin != null && trigSkin.Label != null)
+                        {
+                            float arrowW = contentW < 72f ? 10f : 18f;
+                            float leftPad = contentW < 72f ? 4f : 10f;
+                            trigSkin.Label.align = AlignType.Left;
+                            trigSkin.LabelInsetLeft = leftPad;
+                            trigSkin.LabelInsetRight = arrowW + 4f;
+                            trigSkin.ApplyLabelLayout();
+                            bool combinedCompact = item.StartIndex > 0;
+                            string[] trigCands = combinedCompact
+                                ? new[]
+                                {
+                                    "【实验】样式框: " + curLabel,
+                                    "样式框: " + curLabel,
+                                    curLabel,
+                                    curLabel.Substring(0, Math.Min(2, curLabel.Length))
+                                }
+                                : new[] { curLabel, curLabel.Substring(0, Math.Min(2, curLabel.Length)) };
+                            FitBestCandidate(trigSkin.Label, trigCands, Math.Max(4f, contentW - leftPad - arrowW - 4f));
+
+                            var arrowTf = new GTextField
+                            {
+                                touchable = false,
+                                autoSize = AutoSizeType.None,
+                                singleLine = true,
+                                verticalAlign = VertAlignType.Middle,
+                                textFormat = CreateTextFormat(Math.Max(8, ddFont - 1), isOpen ? Accent : TextSecondary, bold: true, align: AlignType.Right),
+                                text = arrow
+                            };
+                            arrowTf.SetXY(Math.Max(0f, contentW - arrowW - 6f), 0f);
+                            arrowTf.SetSize(arrowW, item.Height);
+                            trigger.AddChild(arrowTf);
+                        }
+
+                        trigger.SetXY(0f, y);
+                        _contentHost.AddChild(trigger);
+                        _cardStyleDropdownTrigger = trigger;
+                        _cardStyleDropdownHasAnchor = true;
+                        _cardStyleDropdownTriggerTopY = y;
+                        _cardStyleDropdownTriggerBottomY = y + item.Height;
+                        _cardStyleDropdownTriggerW = contentW;
+                        _cardStyleDropdownItemH = Math.Max(20f, Math.Min(26f, item.Height));
                         break;
                     }
                     case PopupPagination.StyleRowKind.SectionLine:
@@ -442,7 +544,11 @@ namespace MonsterPathPredictor.Runtime
                     case PopupPagination.StyleRowKind.ResetDefaults:
                     {
                         int rFont = (contentW < 80f || item.Height < 14f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, item.Height - 2f))) : 12;
-                        var resetBtn = CreateDangerButton("重置", contentW, item.Height, () => StyleResetRequested?.Invoke(), fontSize: rFont);
+                        var resetBtn = CreateDangerButton("重置", contentW, item.Height, () =>
+                        {
+                            CloseCardStyleDropdown();
+                            StyleResetRequested?.Invoke();
+                        }, fontSize: rFont);
                         var resetSkin = GetSkin(resetBtn);
                         if (resetSkin != null && resetSkin.Label != null)
                         {
@@ -459,6 +565,168 @@ namespace MonsterPathPredictor.Runtime
             }
 
             return Math.Min(maxH, Math.Max(0f, y));
+        }
+
+        private static readonly LandingCardVisualStyle[] CardStyleDropdownOptions =
+        {
+            LandingCardVisualStyle.Default,
+            LandingCardVisualStyle.FrostedGlass,
+            LandingCardVisualStyle.LiquidGlass
+        };
+
+        private void SyncCardStyleDropdownOverlay(
+            PredictorSettings settings,
+            float padX,
+            float contentY,
+            float panelHeight,
+            float stageWidth,
+            float stageHeight)
+        {
+            DisposeCardStyleDropdownOverlay();
+            if (!_cardStyleDropdownOpen)
+            {
+                return;
+            }
+            if (_activeTab != PickerPopupTab.RouteStyle ||
+                !_cardStyleDropdownHasAnchor ||
+                !_isOpen ||
+                _temporarilyHidden ||
+                _suppressedByViewport ||
+                _root == null ||
+                _root.isDisposed ||
+                !_root.visible)
+            {
+                // Explicitly clear open state when the trigger disappears or popup hides so growing
+                // the viewport later can never resurrect a stale dropdown without a user click.
+                _cardStyleDropdownOpen = false;
+                return;
+            }
+
+            var curStyle = settings != null
+                ? PredictorSettings.NormalizeLandingCardStyle(settings.LandingCardStyle)
+                : LandingCardVisualStyle.Default;
+
+            PopupPagination.ComputeDropdownOverlayGeometry(
+                contentY + _cardStyleDropdownTriggerTopY,
+                contentY + _cardStyleDropdownTriggerBottomY,
+                _cardStyleDropdownTriggerW,
+                _cardStyleDropdownItemH,
+                CardStyleDropdownOptions.Length,
+                panelHeight,
+                out float menuY,
+                out float menuW,
+                out float menuH,
+                out float optH,
+                out float padY,
+                out float gap);
+
+            var menu = new GComponent { touchable = true, opaque = true };
+            menu.SetSize(menuW, menuH);
+            // Stop touch propagation on the menu container so clicks inside the menu never reach the dismiss shield.
+            menu.onTouchBegin.Add(ctx =>
+            {
+                ctx?.StopPropagation();
+                BeginDropdownDismissSuppression(ctx);
+            });
+
+            var bg = new GGraph { touchable = false };
+            DrawRound(bg, menuW, menuH, RadiusCard, Surface1, WithAlpha(Accent, 0.72f));
+            menu.AddChild(bg);
+
+            float padXOpt = menuW < 80f ? 2f : 4f;
+            float optW = Math.Max(8f, menuW - padXOpt * 2f);
+            int optFont = (optW < 72f || optH < 15f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, optH - 2f))) : 12;
+
+            for (int i = 0; i < CardStyleDropdownOptions.Length; i++)
+            {
+                var optStyle = CardStyleDropdownOptions[i];
+                bool selected = optStyle == curStyle;
+                string label = PredictorSettings.FormatLandingCardStyleLabel(optStyle);
+                string shown = selected ? ("✓ " + label) : ("   " + label);
+                var captured = optStyle;
+
+                var optBtn = CreateStyledButton(
+                    shown,
+                    optW,
+                    optH,
+                    selected ? AccentSoft : new Color(1f, 1f, 1f, 0.02f),
+                    selected ? WithAlpha(Accent, 0.55f) : Color.clear,
+                    selected ? Accent : TextPrimary,
+                    () =>
+                    {
+                        BeginDropdownDismissSuppression(null);
+                        CloseCardStyleDropdown();
+                        _popupLocalRevision++;
+                        _lastSignature = string.Empty;
+                        StyleMutationRequested?.Invoke(s => s.LandingCardStyle = captured);
+                    },
+                    fontSize: optFont,
+                    radius: RadiusButton,
+                    hoverFill: selected ? AccentSoft : Surface2Hover,
+                    hoverBorder: selected ? WithAlpha(Accent, 0.75f) : HairlineStrong,
+                    hoverText: selected ? Accent : TextPrimary);
+
+                var optSkin = GetSkin(optBtn);
+                if (optSkin != null && optSkin.Label != null)
+                {
+                    float insetL = optW < 72f ? 3f : 8f;
+                    optSkin.Label.align = AlignType.Left;
+                    optSkin.LabelInsetLeft = insetL;
+                    optSkin.LabelInsetRight = 4f;
+                    optSkin.ApplyLabelLayout();
+                    FitBestCandidate(optSkin.Label, new[] { shown, label }, Math.Max(4f, optW - insetL - 4f));
+                }
+
+                optBtn.SetXY(padXOpt, padY + i * (optH + gap));
+                menu.AddChild(optBtn);
+            }
+
+            if (GRoot.inst != null && !GRoot.inst.isDisposed)
+            {
+                float fullW = Math.Max(stageWidth, GRoot.inst.width);
+                float fullH = Math.Max(stageHeight, GRoot.inst.height);
+                var layer = new GComponent
+                {
+                    name = "MonsterPathPredictor.CardStyleDropdownLayer",
+                    touchable = true,
+                    opaque = false,
+                    sortingOrder = _root.sortingOrder + 1
+                };
+                layer.SetXY(0f, 0f);
+                layer.SetSize(fullW, fullH);
+
+                // Full-stage transparent dismiss shield mounted strictly above _root (sortingOrder + 1)
+                // so outside presses (whether over an exposed stepper/footer inside the popup OR over
+                // the game board behind it) ONLY dismiss the dropdown and never activate underlying targets.
+                var shield = new GGraph { touchable = true };
+                shield.SetXY(0f, 0f);
+                shield.SetSize(fullW, fullH);
+                shield.DrawRect(fullW, fullH, 0, Color.clear, Color.clear);
+                shield.onTouchBegin.Add(ctx =>
+                {
+                    ctx?.StopPropagation();
+                    BeginDropdownDismissSuppression(ctx);
+                    CloseCardStyleDropdown();
+                    _popupLocalRevision++;
+                    _lastSignature = string.Empty;
+                });
+                layer.AddChild(shield);
+
+                float menuStageX = Math.Max(0f, Math.Min(Math.Max(0f, fullW - menuW), _root.x + padX));
+                float menuStageY = Math.Max(0f, Math.Min(Math.Max(0f, fullH - menuH), _root.y + menuY));
+                menu.SetXY(menuStageX, menuStageY);
+                layer.AddChild(menu);
+
+                GRoot.inst.AddChild(layer);
+                _cardStyleDropdownLayer = layer;
+                _cardStyleDropdownOverlay = menu;
+            }
+            else
+            {
+                menu.SetXY(padX, menuY);
+                _root.AddChild(menu);
+                _cardStyleDropdownOverlay = menu;
+            }
         }
 
         private void AddPresetSwatchRow(int startIdx, int count, float y, float contentW, float swatchH, RouteColorRole activeRole, RgbaColor activeRgba)

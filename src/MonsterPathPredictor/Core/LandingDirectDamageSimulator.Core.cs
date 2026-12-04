@@ -102,7 +102,9 @@ namespace MonsterPathPredictor.Core
 
             long totalConfirmedHealLong = Math.Max(0L, (long)brewHeal) + Math.Max(0L, (long)confirmedLandHeal);
             int totalConfirmedHeal = (int)Math.Min((long)int.MaxValue, totalConfirmedHealLong);
+            int totalMaxLandingHeal = (int)Math.Min((long)int.MaxValue, totalConfirmedHealLong + Math.Max(0L, (long)optionalLandHeal));
             ctx.ActorBrewHealApplied = totalConfirmedHeal;
+            ctx.ActorMaxLandingHeal = totalMaxLandingHeal;
             ctx.LandingTileHpChangeUncertain = landingHpUncertain;
             ctx.LandingTileHpChangeNote = landingHpNote;
 
@@ -152,6 +154,7 @@ namespace MonsterPathPredictor.Core
             {
                 ctx.HasBloodLossLanding = false;
                 ctx.ActorBrewHealApplied = 0;
+                ctx.ActorMaxLandingHeal = 0;
             }
             ctx.InitialActorMinHp = (actorInitAlive && actor.HasHp) ? initPlayers[0].MinHp : 0;
             int initBloodLossDmg = ctx.HasBloodLossLanding ? LandingEvaluationContext.BloodLossTileDamageAmount : 0;
@@ -159,6 +162,7 @@ namespace MonsterPathPredictor.Core
             {
                 Players = initPlayers,
                 ActorCumMinDmg = initBloodLossDmg,
+                ActorCumMinDmgLong = initBloodLossDmg,
                 ActorCumMaxDmg = initBloodLossDmg,
                 ProbabilityWeight = 1.0,
                 HasUncertainty = false,
@@ -968,14 +972,14 @@ namespace MonsterPathPredictor.Core
             int mapId,
             out int minDmg,
             out int maxDmg,
-            out bool minStrictlyAboveIntMax,
+            out long minDmgLong,
             int extraPartnerReduceMin = 0,
             int extraPartnerReduceMax = 0,
             bool assumeSurvivesRound = true)
         {
             ApplySingleHitToPlayerBounds(
                 meta, ref ps, baseDamage, baseDamage, distanceSteps, mapId,
-                out minDmg, out maxDmg, out minStrictlyAboveIntMax, extraPartnerReduceMin, extraPartnerReduceMax,
+                out minDmg, out maxDmg, out minDmgLong, extraPartnerReduceMin, extraPartnerReduceMax,
                 unboundedUpper: false, assumeSurvivesRound: assumeSurvivesRound);
         }
 
@@ -1008,13 +1012,13 @@ namespace MonsterPathPredictor.Core
             int mapId,
             out int minDmg,
             out int maxDmg,
-            out bool minStrictlyAboveIntMax,
+            out long minDmgLong,
             int extraPartnerReduceMin = 0,
             int extraPartnerReduceMax = 0,
             bool unboundedUpper = false,
             bool assumeSurvivesRound = true)
         {
-            minStrictlyAboveIntMax = false;
+            minDmgLong = 0L;
             if (baseDamageMax <= 0 && !unboundedUpper)
             {
                 minDmg = 0;
@@ -1072,7 +1076,7 @@ namespace MonsterPathPredictor.Core
                 vulnPlusOneStacks: vulnStacks,
                 out minDmg,
                 out maxDmg,
-                out bool rawMinAboveIntMax);
+                out long rawMinDmgLong);
 
             if (effBaseMax != effBaseMin)
             {
@@ -1118,7 +1122,7 @@ namespace MonsterPathPredictor.Core
                 ps.ShieldPossibleUnobserved = false;
                 ps.ShieldConsumed = true;
             }
-            minStrictlyAboveIntMax = !forceZeroMin && minDmg == int.MaxValue && rawMinAboveIntMax;
+            minDmgLong = forceZeroMin ? 0L : rawMinDmgLong;
 
             // R4-M3: When pre-hit HP straddles Whetstone's <=50% threshold (whetThresh = MaxHpCap / 2), evaluate
             // low [effPreHpMin..whetThresh] (Whetstone active) and high [whetThresh+1..effPreHpMax] (Whetstone inactive)
@@ -1320,8 +1324,10 @@ namespace MonsterPathPredictor.Core
                 folded.ActorCumExpectedAttacksMin = Math.Min(folded.ActorCumExpectedAttacksMin, o.ActorCumExpectedAttacksMin);
                 folded.ActorCumExpectedAttacksMax = Math.Max(folded.ActorCumExpectedAttacksMax, o.ActorCumExpectedAttacksMax);
                 folded.ActorCumMinDmg = Math.Min(folded.ActorCumMinDmg, o.ActorCumMinDmg);
+                folded.ActorCumMinDmgLong = Math.Min(folded.ActorCumMinDmgLong, o.ActorCumMinDmgLong);
                 folded.ActorCumMaxDmg = Math.Max(folded.ActorCumMaxDmg, o.ActorCumMaxDmg);
                 folded.ActorCraneCumMinDmg = Math.Min(folded.ActorCraneCumMinDmg, o.ActorCraneCumMinDmg);
+                folded.ActorCraneCumMinDmgLong = Math.Min(folded.ActorCraneCumMinDmgLong, o.ActorCraneCumMinDmgLong);
                 folded.ActorCraneCumMaxDmg = Math.Max(folded.ActorCraneCumMaxDmg, o.ActorCraneCumMaxDmg);
                 folded.ActorAnyHit |= o.ActorAnyHit;
                 folded.ActorHasUnboundedDamage |= o.ActorHasUnboundedDamage;
@@ -1388,8 +1394,10 @@ namespace MonsterPathPredictor.Core
                 a.HasWorldUncertainty != b.HasWorldUncertainty ||
                 !EpistemicPathEquals(a.EpistemicPath, b.EpistemicPath) ||
                 a.ActorCumMinDmg != b.ActorCumMinDmg ||
+                a.ActorCumMinDmgLong != b.ActorCumMinDmgLong ||
                 a.ActorCumMaxDmg != b.ActorCumMaxDmg ||
                 a.ActorCraneCumMinDmg != b.ActorCraneCumMinDmg ||
+                a.ActorCraneCumMinDmgLong != b.ActorCraneCumMinDmgLong ||
                 a.ActorCraneCumMaxDmg != b.ActorCraneCumMaxDmg ||
                 a.ActorAnyHit != b.ActorAnyHit ||
                 a.ActorHasUnboundedDamage != b.ActorHasUnboundedDamage ||

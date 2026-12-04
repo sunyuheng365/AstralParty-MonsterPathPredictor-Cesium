@@ -582,8 +582,13 @@ namespace MonsterPathPredictor.Core
         /// <summary>Internal ordered-monster index used to merge unkeyed MonsterId==0 entries cleanly across Born destinations (V13-R1-M7).</summary>
         internal int SourceMonsterIndex { get; set; } = -1;
 
-        /// <summary>True iff every hitting history attaining MinDamage == int.MaxValue had an unclamped pre-clamp minimum strictly &gt; int.MaxValue.</summary>
-        internal bool MinDamageStrictlyAboveIntMax { get; set; }
+        private long? _minDamageLong;
+        /// <summary>Exact unclamped 64-bit per-hit minimum damage before 32-bit clamping (falls back to MinDamage).</summary>
+        internal long MinDamageLong
+        {
+            get => _minDamageLong ?? MinDamage;
+            set => _minDamageLong = value < 0L ? 0L : value;
+        }
     }
 
     /// <summary>
@@ -656,12 +661,17 @@ namespace MonsterPathPredictor.Core
         public string CraneTeleportNote { get; }
         internal int CraneJointMinDamage { get; set; } = -1;
         internal int CraneJointMaxDamage { get; set; } = -1;
+        internal long? TotalDirectDamageMinLong { get; set; }
+        internal long? CraneJointMinDamageLong { get; set; }
+        internal long EffectiveTotalDirectDamageMinLong => TotalDirectDamageMinLong ?? TotalDirectDamageMin;
+        internal long EffectiveCraneJointMinDamageLong => CraneJointMinDamageLong ?? CraneJointMinDamage;
         internal string CraneJointCasterLabel { get; set; }
         internal bool HasReachableUnplacedCombatant { get; set; }
         internal string ReachableUnplacedCombatantLabel { get; set; }
         internal bool HasOtherUnresolvedThreats { get; set; }
         internal bool IsPortalLanding { get; set; }
         internal double CraneTeleportProbability { get; set; } = -1.0;
+        internal int? EffectiveActorMaxLandingHeal { get; set; }
         internal IReadOnlyList<LandingTileThreatSummary> PortalExitSummaries { get; set; }
 
         public bool IsSafe =>

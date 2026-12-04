@@ -803,10 +803,11 @@ namespace MonsterPathPredictor.Core
                         posAtk.HasUncertainty = true;
                         TightenHighestHpBranchCondition(posAtk, w.Idx);
                         ResolvePartner306ReduceBounds(ctx, posAtk, w.Idx, out int p306MinS, out int p306MaxS, monster);
-                        ApplySingleHitToPlayerBounds(ctx.PlayerMeta[w.Idx], ref posAtk.Players[w.Idx], 1, Math.Max(1, baseMax), w.Dist, ctx.MapId, out int sMinD, out int sMaxD, out bool sMinAbove, p306MinS, p306MaxS, unboundedUpper, assumeSurvivesRound: true);
+                        ApplySingleHitToPlayerBounds(ctx.PlayerMeta[w.Idx], ref posAtk.Players[w.Idx], 1, Math.Max(1, baseMax), w.Dist, ctx.MapId, out int sMinD, out int sMaxD, out long sMinDLong, p306MinS, p306MaxS, unboundedUpper, assumeSurvivesRound: true);
                         if (w.Idx == 0)
                         {
                             posAtk.ActorCumMinDmg = SaturatingAdd(posAtk.ActorCumMinDmg, sMinD);
+                            posAtk.ActorCumMinDmgLong = SaturatingAddLong(posAtk.ActorCumMinDmgLong, sMinDLong);
                             posAtk.ActorCumMaxDmg = SaturatingAdd(posAtk.ActorCumMaxDmg, sMaxD);
                             posAtk.ActorAnyHit = true;
                             posAtk.HitByCurrentMonster = true;
@@ -815,7 +816,7 @@ namespace MonsterPathPredictor.Core
                                 isUncertain: true,
                                 teleportsToBorn: false, appliesAttention: false, isUncondGawu: false, isPassThrough: false,
                                 fromUncertainHistory: true,
-                                minStrictlyAboveIntMax: sMinAbove);
+                                minDLong: sMinDLong);
                         }
                         else
                         {
@@ -832,18 +833,19 @@ namespace MonsterPathPredictor.Core
                     if (isUncCast || ambiguousWinner || baseUncertain || canHaveNoHitBranch) branch.HasUncertainty = true;
                     TightenHighestHpBranchCondition(branch, w.Idx);
                     int minD = 0, maxD = 0;
-                    bool minAbove = false;
+                    long minDLong = 0L;
                     bool hitWasUnbounded = false;
                     if (baseMax > 0 || unboundedUpper)
                     {
                         bool preShield = branch.Players[w.Idx].ShieldActive;
                         ResolvePartner306ReduceBounds(ctx, branch, w.Idx, out int p306Min, out int p306Max, monster);
-                        ApplySingleHitToPlayerBounds(ctx.PlayerMeta[w.Idx], ref branch.Players[w.Idx], baseMin, baseMax, w.Dist, ctx.MapId, out minD, out maxD, out minAbove, p306Min, p306Max, unboundedUpper, assumeSurvivesRound: true);
+                        ApplySingleHitToPlayerBounds(ctx.PlayerMeta[w.Idx], ref branch.Players[w.Idx], baseMin, baseMax, w.Dist, ctx.MapId, out minD, out maxD, out minDLong, p306Min, p306Max, unboundedUpper, assumeSurvivesRound: true);
                         hitWasUnbounded = unboundedUpper && !preShield;
                     }
                     if (w.Idx == 0)
                     {
                         branch.ActorCumMinDmg = SaturatingAdd(branch.ActorCumMinDmg, minD);
+                        branch.ActorCumMinDmgLong = SaturatingAddLong(branch.ActorCumMinDmgLong, minDLong);
                         branch.ActorCumMaxDmg = SaturatingAdd(branch.ActorCumMaxDmg, maxD);
                         branch.ActorAnyHit = true;
                         branch.HitByCurrentMonster = true;
@@ -857,7 +859,7 @@ namespace MonsterPathPredictor.Core
                             isUncertain: isUncCast || ambiguousWinner || baseUncertain || canHaveNoHitBranch,
                             teleportsToBorn: false, appliesAttention: false, isUncondGawu: false, isPassThrough: false,
                             fromUncertainHistory: branch.HasAnyUncertainty,
-                            minStrictlyAboveIntMax: minAbove);
+                            minDLong: minDLong);
                         if (string.IsNullOrEmpty(acc.ConditionNote)) acc.ConditionNote = condNote;
                     }
                     else
@@ -1020,7 +1022,7 @@ namespace MonsterPathPredictor.Core
                     }
                     ResolvePartner306ReduceBounds(ctx, branch, w.Idx, out int p306Min, out int p306Max, monster);
                     ApplySingleHitToPlayer(ctx.PlayerMeta[w.Idx], ref branch.Players[w.Idx],
-                        MonsterDiceModel.CollectorBearDamage, w.NancyDist, ctx.MapId, out int minD, out int maxD, out bool minAbove, p306Min, p306Max, assumeSurvivesRound: true);
+                        MonsterDiceModel.CollectorBearDamage, w.NancyDist, ctx.MapId, out int minD, out int maxD, out long minDLong, p306Min, p306Max, assumeSurvivesRound: true);
                     // Codex #4: 1073 applies 10711103 (嘎呜的关注) independent of whether 1071101 shield zeroed HP loss!
                     branch.Players[w.Idx].HasGawuAttention = true;
                     branch.Players[w.Idx].GawuAttentionUncertain = false;
@@ -1028,6 +1030,7 @@ namespace MonsterPathPredictor.Core
                     if (w.Idx == 0)
                     {
                         branch.ActorCumMinDmg = SaturatingAdd(branch.ActorCumMinDmg, minD);
+                        branch.ActorCumMinDmgLong = SaturatingAddLong(branch.ActorCumMinDmgLong, minDLong);
                         branch.ActorCumMaxDmg = SaturatingAdd(branch.ActorCumMaxDmg, maxD);
                         branch.ActorAnyHit = true;
                         branch.HitByCurrentMonster = true;
@@ -1036,7 +1039,7 @@ namespace MonsterPathPredictor.Core
                             isUncertain: isUncCast || ambig || canHaveNoHitBranch,
                             teleportsToBorn: false, appliesAttention: true, isUncondGawu: false, isPassThrough: false,
                             fromUncertainHistory: branch.HasAnyUncertainty,
-                            minStrictlyAboveIntMax: minAbove);
+                            minDLong: minDLong);
                         if (string.IsNullOrEmpty(acc.ConditionNote))
                             acc.ConditionNote = isUncCast ? "冷却待确认·5格内最近+关注" : "5格内最近+挂关注";
                     }
@@ -1086,7 +1089,7 @@ namespace MonsterPathPredictor.Core
                 {
                     bool useUnconditional = branchBothModes ? (mi == 1) : uncondCertain;
                     // V13-R1-H4 + M5: Branch hit/miss per uncertain player so a possible hit NEVER consumes shield or HP on the miss history!
-                    var subBranches = new List<(DirectDamageHistory Hist, bool ActorHit, int ActorDist, int ActorMinD, int ActorMaxD, bool ActorMinAbove, bool ActorUnc, bool ActorUncond)>(4);
+                    var subBranches = new List<(DirectDamageHistory Hist, bool ActorHit, int ActorDist, int ActorMinD, int ActorMaxD, long ActorMinDLong, bool ActorUnc, bool ActorUncond)>(4);
                     var seed = h.Clone();
                     seed.ProbabilityWeight = modeWeight;
                     if (branchBothModes)
@@ -1094,11 +1097,11 @@ namespace MonsterPathPredictor.Core
                         seed.HasUncertainty = true;
                         seed.EpistemicPath = AppendEpistemicStep(h.EpistemicPath, modeForkId, mi);
                     }
-                    subBranches.Add((seed, false, -1, 0, 0, false, branchBothModes, false));
+                    subBranches.Add((seed, false, -1, 0, 0, 0L, branchBothModes, false));
 
                     for (int pi = 0; pi < h.Players.Length; pi++)
                     {
-                        var nextSubs = new List<(DirectDamageHistory Hist, bool ActorHit, int ActorDist, int ActorMinD, int ActorMaxD, bool ActorMinAbove, bool ActorUnc, bool ActorUncond)>(subBranches.Count * 2);
+                        var nextSubs = new List<(DirectDamageHistory Hist, bool ActorHit, int ActorDist, int ActorMinD, int ActorMaxD, long ActorMinDLong, bool ActorUnc, bool ActorUncond)>(subBranches.Count * 2);
                         for (int si = 0; si < subBranches.Count; si++)
                         {
                             var sb = subBranches[si];
@@ -1156,7 +1159,7 @@ namespace MonsterPathPredictor.Core
                                 {
                                     missH.Players[pi].FeasibleUnknownTiles = gawuOutOfRangeTiles;
                                 }
-                                nextSubs.Add((missH, sb.ActorHit, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, sb.ActorMinAbove, true, sb.ActorUncond));
+                                nextSubs.Add((missH, sb.ActorHit, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, sb.ActorMinDLong, true, sb.ActorUncond));
 
                                 hitH.ProbabilityWeight = splitW;
                                 hitH.EpistemicPath = AppendEpistemicStep(hitH.EpistemicPath, pForkId, 1);
@@ -1172,20 +1175,21 @@ namespace MonsterPathPredictor.Core
                                 }
                                 ResolvePartner306ReduceBounds(ctx, hitH, pi, out int p306Min, out int p306Max, monster);
                                 ApplySingleHitToPlayer(ctx.PlayerMeta[pi], ref hitH.Players[pi],
-                                    MonsterDiceModel.GawuDamage, dist, ctx.MapId, out int minD, out int maxD, out bool minAbove, p306Min, p306Max, assumeSurvivesRound: true);
+                                    MonsterDiceModel.GawuDamage, dist, ctx.MapId, out int minD, out int maxD, out long minDLong, p306Min, p306Max, assumeSurvivesRound: true);
                                 hitH.Players[pi].HasGawuAttention = false;
                                 hitH.Players[pi].GawuAttentionUncertain = false;
                                 if (pi == 0)
                                 {
                                     hitH.ActorCumMinDmg = SaturatingAdd(hitH.ActorCumMinDmg, minD);
+                                    hitH.ActorCumMinDmgLong = SaturatingAddLong(hitH.ActorCumMinDmgLong, minDLong);
                                     hitH.ActorCumMaxDmg = SaturatingAdd(hitH.ActorCumMaxDmg, maxD);
                                     hitH.ActorAnyHit = true;
                                     hitH.HitByCurrentMonster = true;
-                                    nextSubs.Add((hitH, true, dist, minD, maxD, minAbove, true, useUnconditional));
+                                    nextSubs.Add((hitH, true, dist, minD, maxD, minDLong, true, useUnconditional));
                                 }
                                 else
                                 {
-                                    nextSubs.Add((hitH, sb.ActorHit, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, sb.ActorMinAbove, true, sb.ActorUncond));
+                                    nextSubs.Add((hitH, sb.ActorHit, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, sb.ActorMinDLong, true, sb.ActorUncond));
                                 }
                             }
                             else
@@ -1199,9 +1203,9 @@ namespace MonsterPathPredictor.Core
                                 bool preShield = bh.Players[pi].ShieldActive;
                                 ResolvePartner306ReduceBounds(ctx, bh, pi, out int p306Min, out int p306Max, monster);
                                 ApplySingleHitToPlayer(ctx.PlayerMeta[pi], ref bh.Players[pi],
-                                    MonsterDiceModel.GawuDamage, dist, ctx.MapId, out int minD, out int maxD, out bool minAbove, p306Min, p306Max, assumeSurvivesRound: true);
+                                    MonsterDiceModel.GawuDamage, dist, ctx.MapId, out int minD, out int maxD, out long minDLong, p306Min, p306Max, assumeSurvivesRound: true);
                                 int effMinD = hitsCertain ? minD : 0;
-                                bool effMinAbove = hitsCertain && minAbove;
+                                long effMinDLong = hitsCertain ? minDLong : 0L;
                                 if (!hitsCertain)
                                 {
                                     if (bh.Players[pi].HasHp && preMaxHp > bh.Players[pi].MaxHp) bh.Players[pi].MaxHp = preMaxHp;
@@ -1215,14 +1219,15 @@ namespace MonsterPathPredictor.Core
                                 if (pi == 0)
                                 {
                                     bh.ActorCumMinDmg = SaturatingAdd(bh.ActorCumMinDmg, effMinD);
+                                    bh.ActorCumMinDmgLong = SaturatingAddLong(bh.ActorCumMinDmgLong, effMinDLong);
                                     bh.ActorCumMaxDmg = SaturatingAdd(bh.ActorCumMaxDmg, maxD);
                                     bh.ActorAnyHit = true;
                                     bh.HitByCurrentMonster = true;
-                                    nextSubs.Add((bh, true, dist, effMinD, maxD, effMinAbove, !hitsCertain || sb.ActorUnc, useUnconditional));
+                                    nextSubs.Add((bh, true, dist, effMinD, maxD, effMinDLong, !hitsCertain || sb.ActorUnc, useUnconditional));
                                 }
                                 else
                                 {
-                                    nextSubs.Add((bh, sb.ActorHit, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, sb.ActorMinAbove, !hitsCertain || sb.ActorUnc, sb.ActorUncond));
+                                    nextSubs.Add((bh, sb.ActorHit, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, sb.ActorMinDLong, !hitsCertain || sb.ActorUnc, sb.ActorUncond));
                                 }
                             }
                         }
@@ -1239,7 +1244,7 @@ namespace MonsterPathPredictor.Core
                                 isUncertain: sb.ActorUnc || branchBothModes, teleportsToBorn: false, appliesAttention: false,
                                 isUncondGawu: sb.ActorUncond, isPassThrough: false,
                                 fromUncertainHistory: sb.Hist.HasAnyUncertainty,
-                                minStrictlyAboveIntMax: sb.ActorMinAbove);
+                                minDLong: sb.ActorMinDLong);
                             acc.ConditionNote = sb.ActorUncond
                                 ? (branchBothModes ? "高难≤60%血待确认·5格内" : "≤60%血5格内无条件")
                                 : (sb.ActorUnc ? "关注标记待确认" : "5格内带关注标记");
@@ -1289,7 +1294,7 @@ namespace MonsterPathPredictor.Core
                 }
 
                 // V13-R1-H4 + M5 + M9: Preserve BOTH miss (with tightened hand bounds + discard for Azusa!) and hit states!
-                var subBranches = new List<(DirectDamageHistory Hist, bool ActorHit, int ActorDist, int ActorMinD, int ActorMaxD, bool ActorMinAbove, bool ActorUnc)>(4);
+                var subBranches = new List<(DirectDamageHistory Hist, bool ActorHit, int ActorDist, int ActorMinD, int ActorMaxD, long ActorMinDLong, bool ActorUnc)>(4);
                 var seed = h.Clone();
                 seed.ProbabilityWeight = castWeight;
                 if (isUncCast)
@@ -1297,11 +1302,11 @@ namespace MonsterPathPredictor.Core
                     seed.HasUncertainty = true;
                     seed.EpistemicPath = AppendEpistemicStep(h.EpistemicPath, castForkId, 1);
                 }
-                subBranches.Add((seed, false, -1, 0, 0, false, isUncCast));
+                subBranches.Add((seed, false, -1, 0, 0, 0L, isUncCast));
 
                 for (int pi = 0; pi < h.Players.Length; pi++)
                 {
-                    var nextSubs = new List<(DirectDamageHistory Hist, bool ActorHit, int ActorDist, int ActorMinD, int ActorMaxD, bool ActorMinAbove, bool ActorUnc)>(subBranches.Count * 2);
+                    var nextSubs = new List<(DirectDamageHistory Hist, bool ActorHit, int ActorDist, int ActorMinD, int ActorMaxD, long ActorMinDLong, bool ActorUnc)>(subBranches.Count * 2);
                     for (int si = 0; si < subBranches.Count; si++)
                     {
                         var sb = subBranches[si];
@@ -1366,7 +1371,7 @@ namespace MonsterPathPredictor.Core
                         bool splitThisPlayer = condUnc && nextSubs.Count + (subBranches.Count - si) < 16;
                         if (condUnc) stepUncertain = true;
 
-                        void ApplyMultiHit(DirectDamageHistory targetHist, bool tightenAzusaHitHand, out int outMinD, out int outMaxD, out bool outMinAbove)
+                        void ApplyMultiHit(DirectDamageHistory targetHist, bool tightenAzusaHitHand, out int outMinD, out int outMaxD, out long outMinDLong)
                         {
                             if (isAzusa)
                             {
@@ -1397,7 +1402,7 @@ namespace MonsterPathPredictor.Core
                                 }
                             }
                             ResolvePartner306ReduceBounds(ctx, targetHist, pi, out int p306Min, out int p306Max, isCrane ? null : monster);
-                            ApplySingleHitToPlayerBounds(ctx.PlayerMeta[pi], ref targetHist.Players[pi], baseMin, baseMax, damageDist, ctx.MapId, out outMinD, out outMaxD, out outMinAbove, p306Min, p306Max, assumeSurvivesRound: true);
+                            ApplySingleHitToPlayerBounds(ctx.PlayerMeta[pi], ref targetHist.Players[pi], baseMin, baseMax, damageDist, ctx.MapId, out outMinD, out outMaxD, out outMinDLong, p306Min, p306Max, assumeSurvivesRound: true);
                         }
 
                         if (splitThisPlayer)
@@ -1470,7 +1475,7 @@ namespace MonsterPathPredictor.Core
                             {
                                 missH.Players[pi].FeasibleUnknownTiles = splitOutOfRangeTiles;
                             }
-                            nextSubs.Add((missH, sb.ActorHit, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, sb.ActorMinAbove, true));
+                            nextSubs.Add((missH, sb.ActorHit, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, sb.ActorMinDLong, true));
 
                             hitH.ProbabilityWeight = splitW;
                             hitH.EpistemicPath = AppendEpistemicStep(hitH.EpistemicPath, pForkId, 1);
@@ -1484,24 +1489,26 @@ namespace MonsterPathPredictor.Core
                             {
                                 hitH.Players[pi].FeasibleUnknownTiles = splitInRangeTiles;
                             }
-                            ApplyMultiHit(hitH, tightenAzusaHitHand: azusaStraddles, out int minD, out int maxD, out bool minAbove);
+                            ApplyMultiHit(hitH, tightenAzusaHitHand: azusaStraddles, out int minD, out int maxD, out long minDLong);
                             if (pi == 0)
                             {
                                 hitH.ActorCumMinDmg = SaturatingAdd(hitH.ActorCumMinDmg, minD);
+                                hitH.ActorCumMinDmgLong = SaturatingAddLong(hitH.ActorCumMinDmgLong, minDLong);
                                 hitH.ActorCumMaxDmg = SaturatingAdd(hitH.ActorCumMaxDmg, maxD);
                                 hitH.ActorAnyHit = true;
                                 hitH.HitByCurrentMonster = true;
                                 if (isCrane)
                                 {
                                     hitH.ActorCraneCumMinDmg = SaturatingAdd(hitH.ActorCraneCumMinDmg, minD);
+                                    hitH.ActorCraneCumMinDmgLong = SaturatingAddLong(hitH.ActorCraneCumMinDmgLong, minDLong);
                                     hitH.ActorCraneCumMaxDmg = SaturatingAdd(hitH.ActorCraneCumMaxDmg, maxD);
                                     hitH.ActorCraneAnyHit = true;
                                 }
-                                nextSubs.Add((hitH, true, dist, minD, maxD, minAbove, true));
+                                nextSubs.Add((hitH, true, dist, minD, maxD, minDLong, true));
                             }
                             else
                             {
-                                nextSubs.Add((hitH, sb.ActorHit, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, sb.ActorMinAbove, true));
+                                nextSubs.Add((hitH, sb.ActorHit, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, sb.ActorMinDLong, true));
                             }
                         }
                         else
@@ -1513,9 +1520,9 @@ namespace MonsterPathPredictor.Core
                             }
                             int preMaxHp = bh.Players[pi].MaxHp;
                             bool preShield = bh.Players[pi].ShieldActive;
-                            ApplyMultiHit(bh, tightenAzusaHitHand: false, out int minD, out int maxD, out bool minAbove);
+                            ApplyMultiHit(bh, tightenAzusaHitHand: false, out int minD, out int maxD, out long minDLong);
                             int effMinD = condUnc ? 0 : minD;
-                            bool effMinAbove = !condUnc && minAbove;
+                            long effMinDLong = condUnc ? 0L : minDLong;
                             if (condUnc)
                             {
                                 if (bh.Players[pi].HasHp && preMaxHp > bh.Players[pi].MaxHp) bh.Players[pi].MaxHp = preMaxHp;
@@ -1529,20 +1536,22 @@ namespace MonsterPathPredictor.Core
                             if (pi == 0)
                             {
                                 bh.ActorCumMinDmg = SaturatingAdd(bh.ActorCumMinDmg, effMinD);
+                                bh.ActorCumMinDmgLong = SaturatingAddLong(bh.ActorCumMinDmgLong, effMinDLong);
                                 bh.ActorCumMaxDmg = SaturatingAdd(bh.ActorCumMaxDmg, maxD);
                                 bh.ActorAnyHit = true;
                                 bh.HitByCurrentMonster = true;
                                 if (isCrane)
                                 {
                                     bh.ActorCraneCumMinDmg = SaturatingAdd(bh.ActorCraneCumMinDmg, effMinD);
+                                    bh.ActorCraneCumMinDmgLong = SaturatingAddLong(bh.ActorCraneCumMinDmgLong, effMinDLong);
                                     bh.ActorCraneCumMaxDmg = SaturatingAdd(bh.ActorCraneCumMaxDmg, maxD);
                                     bh.ActorCraneAnyHit = true;
                                 }
-                                nextSubs.Add((bh, true, dist, effMinD, maxD, effMinAbove, isUncCast || condUnc || sb.ActorUnc));
+                                nextSubs.Add((bh, true, dist, effMinD, maxD, effMinDLong, isUncCast || condUnc || sb.ActorUnc));
                             }
                             else
                             {
-                                nextSubs.Add((bh, sb.ActorHit, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, sb.ActorMinAbove, isUncCast || condUnc || sb.ActorUnc));
+                                nextSubs.Add((bh, sb.ActorHit, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, sb.ActorMinDLong, isUncCast || condUnc || sb.ActorUnc));
                             }
                         }
                     }
@@ -1559,7 +1568,7 @@ namespace MonsterPathPredictor.Core
                             isUncertain: sb.ActorUnc, teleportsToBorn: isCrane, appliesAttention: false,
                             isUncondGawu: false, isPassThrough: false,
                             fromUncertainHistory: sb.Hist.HasAnyUncertainty,
-                            minStrictlyAboveIntMax: sb.ActorMinAbove);
+                            minDLong: sb.ActorMinDLong);
                         if (string.IsNullOrEmpty(acc.ConditionNote))
                             acc.ConditionNote = GetDefaultSkillConditionNote(monster, baseUncertain: false, isUncertain: sb.ActorUnc);
                     }
@@ -2079,6 +2088,7 @@ namespace MonsterPathPredictor.Core
                             // V13-R1-M4: Walk jo.StepTiles in exact step order (1..4) so revisited tiles apply multiple
                             // hits and Partner 306 survival is evaluated at the exact step of each player's impact!
                             int actorSumMin = 0, actorSumMax = 0, actorHits = 0;
+                            long actorSumMinLong = 0L;
                             var stepTiles = jo.StepTiles;
                             if (stepTiles != null && stepTiles.Length > 0)
                             {
@@ -2107,11 +2117,12 @@ namespace MonsterPathPredictor.Core
                                         if (!hitMaskBuf[pi]) continue;
                                         ApplySingleHitToPlayer(ctx.PlayerMeta[pi], ref branch.Players[pi],
                                             MonsterDiceModel.PinataPassDamage, 0, ctx.MapId,
-                                            out int dMin, out int dMax, p306MinBuf[pi], p306MaxBuf[pi], assumeSurvivesRound: true);
+                                            out int dMin, out int dMax, out long dMinLong, p306MinBuf[pi], p306MaxBuf[pi], assumeSurvivesRound: true);
                                         if (pi == 0)
                                         {
                                             actorHits++;
                                             actorSumMin = SaturatingAdd(actorSumMin, guarAliveBuf[0] ? dMin : 0);
+                                            actorSumMinLong = SaturatingAddLong(actorSumMinLong, guarAliveBuf[0] ? dMinLong : 0L);
                                             actorSumMax = SaturatingAdd(actorSumMax, dMax);
                                         }
                                     }
@@ -2122,6 +2133,7 @@ namespace MonsterPathPredictor.Core
                             {
                                 if (pwIdx == 0) worldActorHitProb += jo.Probability;
                                 branch.ActorCumMinDmg = SaturatingAdd(branch.ActorCumMinDmg, actorSumMin);
+                                branch.ActorCumMinDmgLong = SaturatingAddLong(branch.ActorCumMinDmgLong, actorSumMinLong);
                                 branch.ActorCumMaxDmg = SaturatingAdd(branch.ActorCumMaxDmg, actorSumMax);
                                 branch.ActorAnyHit = true;
                                 branch.HitByCurrentMonster = true;
@@ -2134,7 +2146,8 @@ namespace MonsterPathPredictor.Core
                                 RecordActorHitSample(acc, d < int.MaxValue ? d : -1, actorSumMin, actorSumMax, branch.ProbabilityWeight,
                                     isUncertain: pinataStepUnc, teleportsToBorn: false, appliesAttention: false,
                                     isUncondGawu: false, isPassThrough: true,
-                                    fromUncertainHistory: vh.HasUncertainty);
+                                    fromUncertainHistory: vh.HasUncertainty,
+                                    minDLong: actorSumMinLong);
                                 if (string.IsNullOrEmpty(acc.ConditionNote)) acc.ConditionNote = "固定4步经过路径";
                             }
                             else
@@ -2454,15 +2467,17 @@ namespace MonsterPathPredictor.Core
             // R2-H1: Apply single-pass lower bound for minimum damage (an omitted origin on a 3-cycle can hit only once!)
             // while accumulating up to maxPassHits for the conservative upper bound!
             int singlePassMin = 0;
+            long singlePassMinLong = 0L;
             int afterSinglePassMaxHp = ovHit.Players[0].MaxHp;
             int totalMax = 0;
             for (int hk = 0; hk < maxPassHits; hk++)
             {
                 ApplySingleHitToPlayer(ctx.PlayerMeta[0], ref ovHit.Players[0], MonsterDiceModel.PinataPassDamage, 0, ctx.MapId,
-                    out int hMin, out int hMax, rMin, rMax);
+                    out int hMin, out int hMax, out long hMinLong, rMin, rMax);
                 if (hk == 0)
                 {
                     singlePassMin = hMin;
+                    singlePassMinLong = hMinLong;
                     afterSinglePassMaxHp = ovHit.Players[0].MaxHp;
                 }
                 totalMax = SaturatingAdd(totalMax, hMax);
@@ -2471,6 +2486,7 @@ namespace MonsterPathPredictor.Core
             if (afterSinglePassMaxHp > ovHit.Players[0].MaxHp)
                 ovHit.Players[0].MaxHp = afterSinglePassMaxHp;
             ovHit.ActorCumMinDmg = SaturatingAdd(ovHit.ActorCumMinDmg, singlePassMin);
+            ovHit.ActorCumMinDmgLong = SaturatingAddLong(ovHit.ActorCumMinDmgLong, singlePassMinLong);
             ovHit.ActorCumMaxDmg = SaturatingAdd(ovHit.ActorCumMaxDmg, totalMax);
             ovHit.ActorAnyHit = true;
             ovHit.HitByCurrentMonster = true;
@@ -2480,7 +2496,7 @@ namespace MonsterPathPredictor.Core
             RecordStochasticWorldProb(acc, 1.0);
             RecordActorHitSample(acc, minDistFromSource, singlePassMin, totalMax, ovHit.ProbabilityWeight,
                 isUncertain: true, teleportsToBorn: false, appliesAttention: false, isUncondGawu: false,
-                isPassThrough: true, fromUncertainHistory: true);
+                isPassThrough: true, fromUncertainHistory: true, minDLong: singlePassMinLong);
             if (string.IsNullOrEmpty(acc.ConditionNote)) acc.ConditionNote = "4步路过伤害(预算保守上界)";
             nextFrontier.Add(ovHit);
         }
@@ -2941,7 +2957,7 @@ namespace MonsterPathPredictor.Core
             bool isUncondGawu,
             bool isPassThrough,
             bool fromUncertainHistory = false,
-            bool minStrictlyAboveIntMax = false)
+            long minDLong = -1L)
         {
             bool firstHit = !acc.AnyHit;
             acc.AnyHit = true;
@@ -2953,7 +2969,8 @@ namespace MonsterPathPredictor.Core
             if (isPassThrough) acc.IsPassThrough = true;
             if (dist >= 0 && dist < acc.MinDist) acc.MinDist = dist;
             if (firstHit || minD < acc.MinDmgWhenHit) acc.MinDmgWhenHit = minD;
-            if (!minStrictlyAboveIntMax) acc.AllHitsMinStrictlyAboveIntMax = false;
+            long effMinLong = minDLong >= 0L ? minDLong : (minD > 0 ? (long)minD : 0L);
+            if (firstHit || effMinLong < acc.MinDmgWhenHitLong) acc.MinDmgWhenHitLong = effMinLong;
             if (maxD > acc.MaxDmgWhenHit) acc.MaxDmgWhenHit = maxD;
             acc.HitProbMass += probWeight;
         }
@@ -3039,6 +3056,13 @@ namespace MonsterPathPredictor.Core
             if (sum >= int.MaxValue) return int.MaxValue;
             if (sum <= 0L) return 0;
             return (int)sum;
+        }
+
+        private static long SaturatingAddLong(long a, long b)
+        {
+            if (b <= 0L) return a > 0L ? a : 0L;
+            long baseVal = a > 0L ? a : 0L;
+            return baseVal > long.MaxValue - b ? long.MaxValue : baseVal + b;
         }
 
         private static void ReduceEpistemicTree(
@@ -3414,6 +3438,7 @@ namespace MonsterPathPredictor.Core
             var res = new DirectDamageSimulationResult
             {
                 ActorBrewHealApplied = ctx != null ? ctx.ActorBrewHealApplied : 0,
+                ActorMaxLandingHeal = ctx != null ? ctx.ActorMaxLandingHeal : 0,
                 HasUnresolved = ctx != null && ctx.FrontierOverflowUnresolved
             };
             if (ctx == null || ctx.Frontier.Count == 0) return res;
@@ -3521,7 +3546,7 @@ namespace MonsterPathPredictor.Core
                     conditionNote: acc.ConditionNote)
                 {
                     SourceMonsterIndex = orderedKeys[ki],
-                    MinDamageStrictlyAboveIntMax = minD == int.MaxValue && acc.AllHitsMinStrictlyAboveIntMax
+                    MinDamageLong = acc.MinDmgWhenHitLong == long.MaxValue ? minD : acc.MinDmgWhenHitLong
                 });
 
                 // V13-R1-L1: Guaranteed 0-damage strikes with no teleport/attention stay informational and do not raise threat!
@@ -3534,12 +3559,12 @@ namespace MonsterPathPredictor.Core
                 }
             }
 
-            int totalMin = 0;
+            long totalMinLong = 0L;
             bool hasTotalMinSample = false;
             int totalMax = 0;
             bool anyCraneHit = false;
             bool allHistoriesCraneHit = ctx.Frontier.Count > 0;
-            int craneHitMin = int.MaxValue;
+            long craneHitMinLong = long.MaxValue;
             int craneHitMax = 0;
             bool actorHasHp = ctx.PlayerMeta.Length > 0 && ctx.PlayerMeta[0].HasHp;
             for (int hi = 0; hi < ctx.Frontier.Count; hi++)
@@ -3551,17 +3576,17 @@ namespace MonsterPathPredictor.Core
                 int hpLossFloor = (actorHasHp && !h.ActorCombatPossible && ctx.InitialActorMinHp > 0 && h.Players.Length > 0 && h.Players[0].HasHp)
                     ? Math.Max(0, ctx.InitialActorMinHp - h.Players[0].MaxHp)
                     : 0;
-                int effMinDmg = Math.Max(h.ActorCumMinDmg, hpLossFloor);
-                if (!hasTotalMinSample || effMinDmg < totalMin)
+                long effMinDmgLong = Math.Max(h.ActorCumMinDmgLong, (long)hpLossFloor);
+                if (!hasTotalMinSample || effMinDmgLong < totalMinLong)
                 {
-                    totalMin = effMinDmg;
+                    totalMinLong = effMinDmgLong;
                     hasTotalMinSample = true;
                 }
                 if (h.ActorCumMaxDmg > totalMax) totalMax = h.ActorCumMaxDmg;
                 if (h.ActorCraneAnyHit)
                 {
                     anyCraneHit = true;
-                    if (h.ActorCraneCumMinDmg < craneHitMin) craneHitMin = h.ActorCraneCumMinDmg;
+                    if (h.ActorCraneCumMinDmgLong < craneHitMinLong) craneHitMinLong = h.ActorCraneCumMinDmgLong;
                     if (h.ActorCraneCumMaxDmg > craneHitMax) craneHitMax = h.ActorCraneCumMaxDmg;
                 }
                 else
@@ -3570,7 +3595,8 @@ namespace MonsterPathPredictor.Core
                 }
                 if (h.ActorHasUnboundedDamage) res.HasUnresolved = true;
             }
-            res.TotalMinDamage = hasTotalMinSample ? totalMin : 0;
+            res.TotalMinDamageLong = hasTotalMinSample ? totalMinLong : 0L;
+            res.TotalMinDamage = res.TotalMinDamageLong > int.MaxValue ? int.MaxValue : (int)res.TotalMinDamageLong;
             res.TotalMaxDamage = totalMax;
             // Player KO during the monster round and lethal warnings are disabled.
             res.LethalCertain = false;
@@ -3578,7 +3604,8 @@ namespace MonsterPathPredictor.Core
             res.HasCraneHit = anyCraneHit;
             res.CranePossibleTeleport = anyCraneHit;
             res.CraneWillTeleport = anyCraneHit && allHistoriesCraneHit && !ctx.FrontierOverflowUnresolved;
-            res.CraneHitMinDamage = anyCraneHit ? craneHitMin : 0;
+            res.CraneHitMinDamageLong = anyCraneHit ? craneHitMinLong : 0L;
+            res.CraneHitMinDamage = res.CraneHitMinDamageLong > int.MaxValue ? int.MaxValue : (int)res.CraneHitMinDamageLong;
             res.CraneHitMaxDamage = anyCraneHit ? craneHitMax : 0;
             res.CraneLethalRisk = false;
             res.CraneLethalCertain = false;

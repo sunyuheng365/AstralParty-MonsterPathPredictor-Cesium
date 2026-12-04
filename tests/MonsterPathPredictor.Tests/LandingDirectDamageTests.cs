@@ -6861,6 +6861,16 @@ namespace MonsterPathPredictor.Tests
                 "CombineUnknownActorBornSummaries",
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
             Assert.NotNull(combineMethod);
+            object InvokeWithDefaults(System.Reflection.MethodInfo mi, object[] provided)
+            {
+                var parms = mi.GetParameters();
+                if (provided.Length == parms.Length) return mi.Invoke(null, provided);
+                var padded = new object[parms.Length];
+                Array.Copy(provided, padded, provided.Length);
+                for (int pi = provided.Length; pi < parms.Length; pi++) padded[pi] = parms[pi].DefaultValue;
+                return mi.Invoke(null, padded);
+            }
+            LandingTileThreatSummary InvokeCombine(object[] args) => (LandingTileThreatSummary)InvokeWithDefaults(combineMethod, args);
 
             var line10 = BuildLineBoard(10);
             var craneOv = MakeMonster(1651, MonsterDiceModel.HeroIdCrane_1045, 0, weight: 30, cdRem: 0, cdKnown: true);
@@ -6885,7 +6895,7 @@ namespace MonsterPathPredictor.Tests
                 var rawUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
                 rawUnk.BornLandId = -1; rawUnk.SkillDamageVulnStacks = vulnStacks;
 
-                var mergedOv = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+                var mergedOv = InvokeCombine(new object[]
                 {
                     new List<LandingTileThreatSummary> { sMiss0, sMiss1 },
                     line10, ovStates, rawUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
@@ -6914,7 +6924,7 @@ namespace MonsterPathPredictor.Tests
             Assert.DoesNotContain(sPin0.DirectDamageEntries, e => e.MonsterId == 1653);
             var rawPinUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
             rawPinUnk.BornLandId = -1; rawPinUnk.SkillDamageVulnStacks = 700_000_000;
-            var mergedPinSat = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            var mergedPinSat = InvokeCombine(new object[]
             {
                 new List<LandingTileThreatSummary> { sPin0, sPin1 },
                 line10, new[] { craneOv, pinSat }, rawPinUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
@@ -6934,6 +6944,7 @@ namespace MonsterPathPredictor.Tests
                 "HasGuaranteedHigherHpRivalForGlobalPirate",
                 System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
             Assert.NotNull(hasHigherRivalMethod);
+            bool InvokeHasHigherRival(object[] args) => (bool)InvokeWithDefaults(hasHigherRivalMethod, args);
 
             var fcEarlyMax = MakeMonster(1654, MonsterDiceModel.HeroIdFirecracker_1016, 9, weight: 40, cdRem: 0, cdKnown: true);
             fcEarlyMax.ActionOrderRank = 1; fcEarlyMax.HasLiveAttack = true; fcEarlyMax.LiveAttack = int.MaxValue;
@@ -6945,15 +6956,17 @@ namespace MonsterPathPredictor.Tests
             var pirR2 = MakeMonster(1657, MonsterDiceModel.HeroIdPirateBoss_1004, 5, weight: 10, cdRem: 0, cdKnown: true);
             pirR2.ActionOrderRank = 4; pirR2.IsNormalAggressive = false; pirR2.InitiatesMovementCombat = false; pirR2.DiceMode = MonsterDiceMode.ImmovableZero;
             var r2PirStates = new[] { fcEarlyMax, craneR2, lmR2, pirR2 };
+            // R8-F2: With an initially living slot-0 rival (always retaining HP >= 1 under no-KO), a 1-HP slot-1 actor
+            // can NEVER out-HP or win a tie against the slot-0 rival -> HasGuaranteedHigherHpRivalForGlobalPirate == true
+            // and the overflow merge MUST exclude Pirate@1657 (matching all 10 fixed Born destinations)!
             var rivalPir2Hp = MakePlayer(2, slot: 0, landId: 9, hp: 2, maxHp: 10);
             var actorPir1HpUnk = MakePlayer(1, slot: 1, landId: 0, hp: 1, maxHp: 10); actorPir1HpUnk.BornLandId = -1;
-            bool ruledOutPirate = (bool)hasHigherRivalMethod.Invoke(null, new object[]
+            bool ruledOut1HpPirate = InvokeHasHigherRival(new object[]
             {
                 r2PirStates, 3, actorPir1HpUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
                 new[] { rivalPir2Hp, actorPir1HpUnk }, 4, null, null, null
             });
-            Assert.False(ruledOutPirate);
-            // Also verify miss-only overflow merge injects Pirate@1657 when sampled Born tiles {0, 1} miss Pirate (slot-0 rival wins 1-HP tie):
+            Assert.True(ruledOut1HpPirate);
             var actorPir0 = MakePlayer(1, slot: 1, landId: 0, hp: 1, maxHp: 10); actorPir0.BornLandId = 0;
             var actorPir1 = MakePlayer(1, slot: 1, landId: 0, hp: 1, maxHp: 10); actorPir1.BornLandId = 1;
             var sPir0 = LandingThreatPredictor.EvaluateCandidate(line10, r2PirStates, new[] { rivalPir2Hp, actorPir0 }, 1, candidateLandId: 0,
@@ -6962,13 +6975,51 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4 });
             Assert.DoesNotContain(sPir0.DirectDamageEntries, e => e.MonsterId == 1657);
             Assert.DoesNotContain(sPir1.DirectDamageEntries, e => e.MonsterId == 1657);
-            var mergedPirOv = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            var mergedPir1HpExcl = InvokeCombine(new object[]
             {
                 new List<LandingTileThreatSummary> { sPir0, sPir1 },
                 line10, r2PirStates, actorPir1HpUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
                 new List<int> { 0, 1 }, 4, 6, false, string.Empty,
                 true, // bornSignatureBudgetExceeded
                 new[] { rivalPir2Hp, actorPir1HpUnk }, null, null, null, null, false, null, false
+            });
+            Assert.DoesNotContain(mergedPir1HpExcl.DirectDamageEntries, e => e.MonsterId == 1657);
+
+            // R2-F1 64-bit wrap control (genuinely reachable Pirate hit): 3-HP Nancy actor (slot 1) vs 4-HP rival (slot 0).
+            // Firecracker(int.MaxValue) drops rival 4 -> 1 HP (64-bit prevents 32-bit wrap!).
+            // On sampled Born {0, 1} Crane deals 2 -> actor drops 3 -> 1 HP (slot-0 rival wins 1-HP tie, Pirate misses);
+            // on Born 3 Nancy cuts Crane to 1 -> actor stays 2 HP > rival 1 HP -> Pirate genuinely hits!
+            var rivalPir4Hp = MakePlayer(2, slot: 0, landId: 9, hp: 4, maxHp: 10);
+            var actorPir3Unk = MakePlayer(1, slot: 1, landId: 0, hp: 3, maxHp: 10);
+            actorPir3Unk.BornLandId = -1; actorPir3Unk.HasNancyFirewallBuff = true; actorPir3Unk.HasNancyPvePassiveBuff = true;
+            bool ruledOut3HpPirate = InvokeHasHigherRival(new object[]
+            {
+                r2PirStates, 3, actorPir3Unk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new[] { rivalPir4Hp, actorPir3Unk }, 4, null, null, null
+            });
+            Assert.False(ruledOut3HpPirate);
+            var actorPir3B0 = MakePlayer(1, slot: 1, landId: 0, hp: 3, maxHp: 10);
+            actorPir3B0.BornLandId = 0; actorPir3B0.HasNancyFirewallBuff = true; actorPir3B0.HasNancyPvePassiveBuff = true;
+            var actorPir3B1 = MakePlayer(1, slot: 1, landId: 0, hp: 3, maxHp: 10);
+            actorPir3B1.BornLandId = 1; actorPir3B1.HasNancyFirewallBuff = true; actorPir3B1.HasNancyPvePassiveBuff = true;
+            var actorPir3B3 = MakePlayer(1, slot: 1, landId: 0, hp: 3, maxHp: 10);
+            actorPir3B3.BornLandId = 3; actorPir3B3.HasNancyFirewallBuff = true; actorPir3B3.HasNancyPvePassiveBuff = true;
+            var sPir3B0 = LandingThreatPredictor.EvaluateCandidate(line10, r2PirStates, new[] { rivalPir4Hp, actorPir3B0 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var sPir3B1 = LandingThreatPredictor.EvaluateCandidate(line10, r2PirStates, new[] { rivalPir4Hp, actorPir3B1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            var sPir3B3 = LandingThreatPredictor.EvaluateCandidate(line10, r2PirStates, new[] { rivalPir4Hp, actorPir3B3 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4 });
+            Assert.DoesNotContain(sPir3B0.DirectDamageEntries, e => e.MonsterId == 1657);
+            Assert.DoesNotContain(sPir3B1.DirectDamageEntries, e => e.MonsterId == 1657);
+            Assert.Contains(sPir3B3.DirectDamageEntries, e => e.MonsterId == 1657);
+            var mergedPirOv = InvokeCombine(new object[]
+            {
+                new List<LandingTileThreatSummary> { sPir3B0, sPir3B1 },
+                line10, r2PirStates, actorPir3Unk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new List<int> { 0, 1 }, 4, 6, false, string.Empty,
+                true, // bornSignatureBudgetExceeded
+                new[] { rivalPir4Hp, actorPir3Unk }, null, null, null, null, false, null, false
             });
             var pirOvEntry = Assert.Single(mergedPirOv.DirectDamageEntries, e => e.MonsterId == 1657);
             Assert.Equal(4, pirOvEntry.MaxDamage);
@@ -6986,7 +7037,7 @@ namespace MonsterPathPredictor.Tests
             var sInc1 = LandingThreatPredictor.EvaluateCandidate(line10, new[] { craneOv, fc10Ov }, new[] { pInc1 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4 });
             var rawIncUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10, completeBuffs: false); rawIncUnk.BornLandId = -1;
-            var mergedIncOv = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            var mergedIncOv = InvokeCombine(new object[]
             {
                 new List<LandingTileThreatSummary> { sInc0, sInc1 },
                 line10, new[] { craneOv, fc10Ov }, rawIncUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
@@ -7018,7 +7069,7 @@ namespace MonsterPathPredictor.Tests
             rawNancyUnk.BornLandId = -1; rawNancyUnk.HasNancyFirewallBuff = true; rawNancyUnk.HasNancyPvePassiveBuff = true;
             foreach (var pair in new[] { (Second: sNancy1, SecondBorn: 1), (Second: sNancy3, SecondBorn: 3) })
             {
-                var mergedNancyBl = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+                var mergedNancyBl = InvokeCombine(new object[]
                 {
                     new List<LandingTileThreatSummary> { sNancy0, pair.Second },
                     line10, new[] { craneOv }, rawNancyUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
@@ -7060,7 +7111,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = blAt2 });
             var rawWhetNUnk = MakePlayer(1, slot: 0, landId: 2, hp: 9, maxHp: 10);
             rawWhetNUnk.BornLandId = -1; rawWhetNUnk.HasNancyFirewallBuff = true; rawWhetNUnk.HasNancyPvePassiveBuff = true; rawWhetNUnk.HasWhetstoneBuff = true;
-            var mergedWhetNancy = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            var mergedWhetNancy = InvokeCombine(new object[]
             {
                 new List<LandingTileThreatSummary> { sWhetN2, sWhetN6 },
                 line10, new[] { crAt2, crAt3 }, rawWhetNUnk, new LandingCandidateSpec(2, LandingCandidateKind.Terminal),
@@ -7095,7 +7146,7 @@ namespace MonsterPathPredictor.Tests
             rawAzUnk.BornLandId = -1; rawAzUnk.HasNancyFirewallBuff = true; rawAzUnk.HasNancyPvePassiveBuff = true; rawAzUnk.HasHandCardCount = false;
             foreach (var pair in new[] { (Second: sAz1, SecondBorn: 1), (Second: sAz3, SecondBorn: 3) })
             {
-                var mergedAz = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+                var mergedAz = InvokeCombine(new object[]
                 {
                     new List<LandingTileThreatSummary> { sAz0, pair.Second },
                     line10, azStates, rawAzUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
@@ -7130,7 +7181,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal018 });
             var rawPortNUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
             rawPortNUnk.BornLandId = -1; rawPortNUnk.HasNancyFirewallBuff = true; rawPortNUnk.HasNancyPvePassiveBuff = true;
-            var mergedPortNancy = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            var mergedPortNancy = InvokeCombine(new object[]
             {
                 new List<LandingTileThreatSummary> { sPortN2, sPortN6 },
                 line10, portStates, rawPortNUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
@@ -7162,7 +7213,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4 });
             var rawSatNUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
             rawSatNUnk.BornLandId = -1; rawSatNUnk.HasNancyFirewallBuff = true; rawSatNUnk.HasNancyPvePassiveBuff = true; rawSatNUnk.SkillDamageVulnStacks = 1_100_000_000;
-            var mergedSatNancy = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            var mergedSatNancy = InvokeCombine(new object[]
             {
                 new List<LandingTileThreatSummary> { sSatN0, sSatN1 },
                 line4Sat, satCrStates, rawSatNUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
@@ -7188,7 +7239,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal018 });
             var sR6Port6 = LandingThreatPredictor.EvaluateCandidate(line10, r6PortStates, new[] { pPortN6 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal018 });
-            var mergedR6Port = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            var mergedR6Port = InvokeCombine(new object[]
             {
                 new List<LandingTileThreatSummary> { sR6Port2, sR6Port6 },
                 line10, r6PortStates, rawPortNUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
@@ -7214,7 +7265,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4 });
             var rawSingleSatUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
             rawSingleSatUnk.BornLandId = -1; rawSingleSatUnk.HasNancyFirewallBuff = true; rawSingleSatUnk.HasNancyPvePassiveBuff = true; rawSingleSatUnk.SkillDamageVulnStacks = int.MaxValue;
-            var mergedSingleSat = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            var mergedSingleSat = InvokeCombine(new object[]
             {
                 new List<LandingTileThreatSummary> { sSingleSat0, sSingleSat1 },
                 line4Sat, new[] { crSatA }, rawSingleSatUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
@@ -7241,7 +7292,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4 });
             var rawWhetFullUnk = MakePlayer(1, slot: 0, landId: 0, hp: 10, maxHp: 10);
             rawWhetFullUnk.BornLandId = -1; rawWhetFullUnk.HasWhetstoneBuff = true; rawWhetFullUnk.HasNancyFirewallBuff = true; rawWhetFullUnk.HasNancyPvePassiveBuff = true; rawWhetFullUnk.SkillDamageVulnStacks = int.MaxValue - 1;
-            var mergedWhetFull = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            var mergedWhetFull = InvokeCombine(new object[]
             {
                 new List<LandingTileThreatSummary> { sWhetFull0, sWhetFull1 },
                 line4Sat, new[] { crSatA }, rawWhetFullUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
@@ -7264,7 +7315,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = 4 });
             var rawWhetHalfUnk = MakePlayer(1, slot: 0, landId: 0, hp: 5, maxHp: 10);
             rawWhetHalfUnk.BornLandId = -1; rawWhetHalfUnk.HasWhetstoneBuff = true; rawWhetHalfUnk.HasNancyFirewallBuff = true; rawWhetHalfUnk.HasNancyPvePassiveBuff = true; rawWhetHalfUnk.SkillDamageVulnStacks = int.MaxValue - 1;
-            var mergedWhetHalf = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            var mergedWhetHalf = InvokeCombine(new object[]
             {
                 new List<LandingTileThreatSummary> { sWhetHalf0, sWhetHalf1 },
                 line4Sat, new[] { crSatA }, rawWhetHalfUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
@@ -7283,7 +7334,7 @@ namespace MonsterPathPredictor.Tests
                 context: new LandingEvaluationContext { Difficulty = -1 });
             var sOptSat1 = LandingThreatPredictor.EvaluateCandidate(line4Sat, new[] { crSatA }, new[] { pSingleSat1 }, 1, candidateLandId: 0,
                 context: new LandingEvaluationContext { Difficulty = -1 });
-            var mergedOptSat = (LandingTileThreatSummary)combineMethod.Invoke(null, new object[]
+            var mergedOptSat = InvokeCombine(new object[]
             {
                 new List<LandingTileThreatSummary> { sOptSat0, sOptSat1 },
                 line4Sat, new[] { crSatA }, rawSingleSatUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
@@ -7297,6 +7348,152 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(int.MaxValue, mergedOptSat.CraneJointMinDamage);
             Assert.Contains("2147483647伤", mergedOptSat.CraneTeleportNote);
             Assert.DoesNotContain("2147483646", mergedOptSat.CraneTeleportNote);
+
+            // R8-F1: Two optional ready Cranes@0 (unknown difficulty = -1), both Nancy buffs, 1,100,000,000 vuln stacks:
+            // Both Cranes cast together (unclamped sum = 2,200,000,004 -> Nancy-reduced = 2,200,000,002 -> int.MaxValue),
+            // so CraneJointMinDamage stays 2147483647 (NEVER 2147483645)!
+            var sTwoOpt0 = LandingThreatPredictor.EvaluateCandidate(line4Sat, satCrStates, new[] { pSatN0 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = -1 });
+            var sTwoOpt1 = LandingThreatPredictor.EvaluateCandidate(line4Sat, satCrStates, new[] { pSatN1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = -1 });
+            var mergedTwoOpt = InvokeCombine(new object[]
+            {
+                new List<LandingTileThreatSummary> { sTwoOpt0, sTwoOpt1 },
+                line4Sat, satCrStates, rawSatNUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new List<int> { 0, 1 }, -1, 6, false, string.Empty,
+                true, // bornSignatureBudgetExceeded
+                new[] { rawSatNUnk }, null, null, null, null, false, null, false
+            });
+            Assert.Equal(0, mergedTwoOpt.TotalDirectDamageMin);
+            Assert.Equal(int.MaxValue, mergedTwoOpt.CraneJointMinDamage);
+            Assert.Contains("2147483647伤", mergedTwoOpt.CraneTeleportNote);
+            Assert.DoesNotContain("2147483645", mergedTwoOpt.CraneTeleportNote);
+
+            // R9-F1: 8-tile line, portal entrance 1 -> exits {0, 5}, Cranes at 0 and 4, difficulty -1, both Nancy buffs:
+            // Difficulty merge preserves per-(difficulty, exit) atomic leaves so Nancy subtracts ONCE per single-Crane hit:
+            // - With 2,147,483,646 vuln stacks: CraneJointMinDamage == 2147483647 (NOT 2147483646)!
+            // - With 0 vuln stacks: CraneJointMinDamage == 1 (NOT 0)!
+            var line8 = BuildLineBoard(8);
+            var portal105 = new Dictionary<int, int>
+            {
+                [1] = LandingEvaluationContext.LandTypePortal,
+                [0] = LandingEvaluationContext.LandTypePortal,
+                [5] = LandingEvaluationContext.LandTypePortal
+            };
+            var crAt0R9 = MakeMonster(1695, MonsterDiceModel.HeroIdCrane_1045, 0, weight: 20, cdRem: 0, cdKnown: true);
+            crAt0R9.ActionOrderRank = 1; crAt0R9.IsNormalAggressive = false; crAt0R9.InitiatesMovementCombat = false; crAt0R9.DiceMode = MonsterDiceMode.ImmovableZero;
+            var crAt4R9 = MakeMonster(1696, MonsterDiceModel.HeroIdCrane_1045, 4, weight: 10, cdRem: 0, cdKnown: true);
+            crAt4R9.ActionOrderRank = 2; crAt4R9.IsNormalAggressive = false; crAt4R9.InitiatesMovementCombat = false; crAt4R9.DiceMode = MonsterDiceMode.ImmovableZero;
+            var r9CraneStates = new[] { crAt0R9, crAt4R9 };
+            foreach (var (r9Stacks, expectedCraneMin) in new[] { (2_147_483_646, int.MaxValue), (0, 1) })
+            {
+                var pR9B2 = MakePlayer(1, slot: 0, landId: 1, hp: 10, maxHp: 10);
+                pR9B2.BornLandId = 2; pR9B2.HasNancyFirewallBuff = true; pR9B2.HasNancyPvePassiveBuff = true; pR9B2.SkillDamageVulnStacks = r9Stacks;
+                var pR9B3 = MakePlayer(1, slot: 0, landId: 1, hp: 10, maxHp: 10);
+                pR9B3.BornLandId = 3; pR9B3.HasNancyFirewallBuff = true; pR9B3.HasNancyPvePassiveBuff = true; pR9B3.SkillDamageVulnStacks = r9Stacks;
+                var sR9B2 = LandingThreatPredictor.EvaluateCandidate(line8, r9CraneStates, new[] { pR9B2 }, 1, candidateLandId: 1,
+                    context: new LandingEvaluationContext { Difficulty = -1, TileLandTypes = portal105 });
+                var sR9B3 = LandingThreatPredictor.EvaluateCandidate(line8, r9CraneStates, new[] { pR9B3 }, 1, candidateLandId: 1,
+                    context: new LandingEvaluationContext { Difficulty = -1, TileLandTypes = portal105 });
+                var rawR9Unk = MakePlayer(1, slot: 0, landId: 1, hp: 10, maxHp: 10);
+                rawR9Unk.BornLandId = -1; rawR9Unk.HasNancyFirewallBuff = true; rawR9Unk.HasNancyPvePassiveBuff = true; rawR9Unk.SkillDamageVulnStacks = r9Stacks;
+                var mergedR9F1 = InvokeCombine(new object[]
+                {
+                    new List<LandingTileThreatSummary> { sR9B2, sR9B3 },
+                    line8, r9CraneStates, rawR9Unk, new LandingCandidateSpec(1, LandingCandidateKind.Terminal),
+                    new List<int> { 2, 3 }, -1, 6, false, string.Empty,
+                    true, // bornSignatureBudgetExceeded
+                    new[] { rawR9Unk }, null, null, null, portal105, false, null, false
+                });
+                Assert.Equal(0, mergedR9F1.TotalDirectDamageMin);
+                Assert.Equal(expectedCraneMin, mergedR9F1.CraneJointMinDamage);
+
+                // R10-F1: Same portal fixture with unknown starting HP and MaxHp = 65 (2 diffs * 65 HPs * 2 exits = 260 leaves > 256):
+                // Preserving grouped child trees avoids any flat-list cutoff so CraneJointMinDamage still matches exact!
+                var pR10B2 = MakePlayer(1, slot: 0, landId: 1, hp: 0, maxHp: 65);
+                pR10B2.HasHp = false; pR10B2.BornLandId = 2; pR10B2.HasNancyFirewallBuff = true; pR10B2.HasNancyPvePassiveBuff = true; pR10B2.SkillDamageVulnStacks = r9Stacks;
+                var pR10B3 = MakePlayer(1, slot: 0, landId: 1, hp: 0, maxHp: 65);
+                pR10B3.HasHp = false; pR10B3.BornLandId = 3; pR10B3.HasNancyFirewallBuff = true; pR10B3.HasNancyPvePassiveBuff = true; pR10B3.SkillDamageVulnStacks = r9Stacks;
+                var sR10B2 = LandingThreatPredictor.EvaluateCandidate(line8, r9CraneStates, new[] { pR10B2 }, 1, candidateLandId: 1,
+                    context: new LandingEvaluationContext { Difficulty = -1, TileLandTypes = portal105 });
+                var sR10B3 = LandingThreatPredictor.EvaluateCandidate(line8, r9CraneStates, new[] { pR10B3 }, 1, candidateLandId: 1,
+                    context: new LandingEvaluationContext { Difficulty = -1, TileLandTypes = portal105 });
+                var rawR10Unk = MakePlayer(1, slot: 0, landId: 1, hp: 0, maxHp: 65);
+                rawR10Unk.HasHp = false; rawR10Unk.BornLandId = -1; rawR10Unk.HasNancyFirewallBuff = true; rawR10Unk.HasNancyPvePassiveBuff = true; rawR10Unk.SkillDamageVulnStacks = r9Stacks;
+                var mergedR10F1 = InvokeCombine(new object[]
+                {
+                    new List<LandingTileThreatSummary> { sR10B2, sR10B3 },
+                    line8, r9CraneStates, rawR10Unk, new LandingCandidateSpec(1, LandingCandidateKind.Terminal),
+                    new List<int> { 2, 3 }, -1, 6, false, string.Empty,
+                    true, // bornSignatureBudgetExceeded
+                    new[] { rawR10Unk }, null, null, null, portal105, false, null, false
+                });
+                Assert.Equal(0, mergedR10F1.TotalDirectDamageMin);
+                Assert.Equal(expectedCraneMin, mergedR10F1.CraneJointMinDamage);
+            }
+
+            // R9-F2a: Portal entrance 0 -> exits {1, 2} with +3 Brew ONLY on exit 2 (entrance 0 has no Brew):
+            // Portal evaluation applies ONLY entrance heal (0), so 1-HP slot-1 actor NEVER out-HPs living slot-0 rival
+            // and the overflow merge MUST exclude Pirate@1657!
+            var portal012 = new Dictionary<int, int>
+            {
+                [0] = LandingEvaluationContext.LandTypePortal,
+                [1] = LandingEvaluationContext.LandTypePortal,
+                [2] = LandingEvaluationContext.LandTypePortal
+            };
+            var brewOnExit2Only = new Dictionary<int, int> { [2] = 3 };
+            var sR9BrewB0 = LandingThreatPredictor.EvaluateCandidate(line10, r2PirStates, new[] { rivalPir2Hp, actorPir0 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal012, TileBrewHealTotals = brewOnExit2Only });
+            var sR9BrewB1 = LandingThreatPredictor.EvaluateCandidate(line10, r2PirStates, new[] { rivalPir2Hp, actorPir1 }, 1, candidateLandId: 0,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal012, TileBrewHealTotals = brewOnExit2Only });
+            Assert.DoesNotContain(sR9BrewB0.DirectDamageEntries, e => e.MonsterId == 1657);
+            Assert.DoesNotContain(sR9BrewB1.DirectDamageEntries, e => e.MonsterId == 1657);
+            var mergedR9BrewExit = InvokeCombine(new object[]
+            {
+                new List<LandingTileThreatSummary> { sR9BrewB0, sR9BrewB1 },
+                line10, r2PirStates, actorPir1HpUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new List<int> { 0, 1 }, 4, 6, false, string.Empty,
+                true, // bornSignatureBudgetExceeded
+                new[] { rivalPir2Hp, actorPir1HpUnk }, null, null, brewOnExit2Only, portal012, false, null, false
+            });
+            Assert.DoesNotContain(mergedR9BrewExit.DirectDamageEntries, e => e.MonsterId == 1657);
+
+            // R9-F2b: Single-exit portal entrance 1 -> exit 0 with +2 Gourd on entrance 1 via TileStops[1]:
+            // Entrance Gourd raises 1-HP slot-1 Nancy actor to 3 HP; on Born 3/4 Nancy reduces Crane@0 to 1 -> actor 2 HP > rival 1 HP
+            // so Pirate@1657 genuinely hits on Born 3, while missing on {0, 1}; overflow merge over {0, 1} MUST include Pirate@1657!
+            var portal10 = new Dictionary<int, int>
+            {
+                [1] = LandingEvaluationContext.LandTypePortal,
+                [0] = LandingEvaluationContext.LandTypePortal
+            };
+            var gourdAtEntrance1 = new Dictionary<int, TileStopFlags> { [1] = TileStopFlags.ForcedGourdDrink };
+            var actorGourdB0 = MakePlayer(1, slot: 1, landId: 1, hp: 1, maxHp: 10);
+            actorGourdB0.BornLandId = 0; actorGourdB0.HasNancyFirewallBuff = true; actorGourdB0.HasNancyPvePassiveBuff = true;
+            var actorGourdB1 = MakePlayer(1, slot: 1, landId: 1, hp: 1, maxHp: 10);
+            actorGourdB1.BornLandId = 1; actorGourdB1.HasNancyFirewallBuff = true; actorGourdB1.HasNancyPvePassiveBuff = true;
+            var actorGourdB3 = MakePlayer(1, slot: 1, landId: 1, hp: 1, maxHp: 10);
+            actorGourdB3.BornLandId = 3; actorGourdB3.HasNancyFirewallBuff = true; actorGourdB3.HasNancyPvePassiveBuff = true;
+            var actorGourdUnk = MakePlayer(1, slot: 1, landId: 1, hp: 1, maxHp: 10);
+            actorGourdUnk.BornLandId = -1; actorGourdUnk.HasNancyFirewallBuff = true; actorGourdUnk.HasNancyPvePassiveBuff = true;
+            var sGourdB0 = LandingThreatPredictor.EvaluateCandidate(line10, r2PirStates, new[] { rivalPir2Hp, actorGourdB0 }, 1, candidateLandId: 1,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal10, TileStops = gourdAtEntrance1 });
+            var sGourdB1 = LandingThreatPredictor.EvaluateCandidate(line10, r2PirStates, new[] { rivalPir2Hp, actorGourdB1 }, 1, candidateLandId: 1,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal10, TileStops = gourdAtEntrance1 });
+            var sGourdB3 = LandingThreatPredictor.EvaluateCandidate(line10, r2PirStates, new[] { rivalPir2Hp, actorGourdB3 }, 1, candidateLandId: 1,
+                context: new LandingEvaluationContext { Difficulty = 4, TileLandTypes = portal10, TileStops = gourdAtEntrance1 });
+            Assert.DoesNotContain(sGourdB0.DirectDamageEntries, e => e.MonsterId == 1657);
+            Assert.DoesNotContain(sGourdB1.DirectDamageEntries, e => e.MonsterId == 1657);
+            Assert.Contains(sGourdB3.DirectDamageEntries, e => e.MonsterId == 1657);
+            var mergedR9Gourd = InvokeCombine(new object[]
+            {
+                new List<LandingTileThreatSummary> { sGourdB0, sGourdB1 },
+                line10, r2PirStates, actorGourdUnk, new LandingCandidateSpec(0, LandingCandidateKind.Terminal),
+                new List<int> { 0, 1 }, 4, 6, false, string.Empty,
+                true, // bornSignatureBudgetExceeded
+                new[] { rivalPir2Hp, actorGourdUnk }, null, gourdAtEntrance1, null, portal10, false, null, false
+            });
+            var gourdPirEntry = Assert.Single(mergedR9Gourd.DirectDamageEntries, e => e.MonsterId == 1657);
+            Assert.Equal(4, gourdPirEntry.MaxDamage);
 
             // Finding #6: Portal merge with saturated int.MaxValue Crane damage preserves exact "2147483647伤" (NOT "0~2147483647伤").
             var line3 = BuildLineBoard(3);

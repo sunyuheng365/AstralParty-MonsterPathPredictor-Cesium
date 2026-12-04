@@ -1114,12 +1114,15 @@ namespace MonsterPathPredictor.Core
             {
                 CraneJointMinDamage = s.CraneJointMinDamage,
                 CraneJointMaxDamage = s.CraneJointMaxDamage,
+                TotalDirectDamageMinLong = s.TotalDirectDamageMinLong,
+                CraneJointMinDamageLong = s.CraneJointMinDamageLong,
                 CraneJointCasterLabel = s.CraneJointCasterLabel,
                 HasReachableUnplacedCombatant = s.HasReachableUnplacedCombatant,
                 ReachableUnplacedCombatantLabel = s.ReachableUnplacedCombatantLabel,
                 HasOtherUnresolvedThreats = s.HasOtherUnresolvedThreats,
                 IsPortalLanding = s.IsPortalLanding,
                 CraneTeleportProbability = s.CraneTeleportProbability,
+                EffectiveActorMaxLandingHeal = s.EffectiveActorMaxLandingHeal,
                 PortalExitSummaries = s.PortalExitSummaries,
                 ExpectedAttackCountMinOverride = s.ExpectedAttackCountMinOverride,
                 ExpectedAttackCountMaxOverride = s.ExpectedAttackCountMaxOverride

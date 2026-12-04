@@ -474,13 +474,13 @@ namespace MonsterPathPredictor.Core
             int vulnPlusOneStacks,
             out int minDmg,
             out int maxDmg,
-            out bool minStrictlyAboveIntMax)
+            out long minDmgLong)
         {
             if (baseDamage <= 0)
             {
                 minDmg = 0;
                 maxDmg = 0;
-                minStrictlyAboveIntMax = false;
+                minDmgLong = 0L;
                 return;
             }
 
@@ -528,26 +528,24 @@ namespace MonsterPathPredictor.Core
             int invStart = hasActiveShield1071101 ? 1 : 0;
             int invEnd = (!hasCompleteBuffInventory || hasActiveShield1071101) ? 1 : 0;
 
-            int lo = int.MaxValue;
+            long loLong = long.MaxValue;
             int hi = 0;
             bool anyCand = false;
-            bool allCandAboveIntMax = true;
             for (int inv = invStart; inv <= invEnd; inv++)
             {
                 long preLo = SaturatingAddLong((long)baseDamage, vulnMin);
                 long preHi = SaturatingAddLong((long)baseDamage, vulnMax);
                 long rawLo = preLo > minusMax ? preLo - minusMax : 0L;
                 long rawHi = preHi > minusMin ? preHi - minusMin : 0L;
-                int candLo = inv != 0 ? 0 : (int)Math.Min((long)int.MaxValue, rawLo);
+                long candLoLong = inv != 0 ? 0L : rawLo;
                 int candHi = inv != 0 ? 0 : (int)Math.Min((long)int.MaxValue, rawHi);
-                if (inv != 0 || rawLo <= (long)int.MaxValue) allCandAboveIntMax = false;
-                if (!anyCand || candLo < lo) lo = candLo;
+                if (!anyCand || candLoLong < loLong) loLong = candLoLong;
                 if (candHi > hi) hi = candHi;
                 anyCand = true;
             }
-            minDmg = anyCand ? lo : 0;
+            minDmgLong = anyCand ? loLong : 0L;
+            minDmg = minDmgLong > int.MaxValue ? int.MaxValue : (int)minDmgLong;
             maxDmg = hi;
-            minStrictlyAboveIntMax = anyCand && minDmg == int.MaxValue && allCandAboveIntMax;
         }
 
         private static long SaturatingAddLong(long a, long b)

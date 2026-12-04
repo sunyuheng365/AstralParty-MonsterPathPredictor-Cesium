@@ -96,8 +96,10 @@ namespace MonsterPathPredictor.Core
     {
         public DirectDamagePlayerSim[] Players; // [0] = actor, [1..n-1] = teammates
         public int ActorCumMinDmg;
+        public long ActorCumMinDmgLong;
         public int ActorCumMaxDmg;
         public int ActorCraneCumMinDmg;
+        public long ActorCraneCumMinDmgLong;
         public int ActorCraneCumMaxDmg;
         public double ProbabilityWeight;
         public double StochasticProb = 1.0;
@@ -126,8 +128,10 @@ namespace MonsterPathPredictor.Core
             {
                 Players = copy,
                 ActorCumMinDmg = ActorCumMinDmg,
+                ActorCumMinDmgLong = ActorCumMinDmgLong,
                 ActorCumMaxDmg = ActorCumMaxDmg,
                 ActorCraneCumMinDmg = ActorCraneCumMinDmg,
+                ActorCraneCumMinDmgLong = ActorCraneCumMinDmgLong,
                 ActorCraneCumMaxDmg = ActorCraneCumMaxDmg,
                 ProbabilityWeight = ProbabilityWeight,
                 StochasticProb = StochasticProb,
@@ -157,7 +161,7 @@ namespace MonsterPathPredictor.Core
         public int SkillId;
         public int MinDist = int.MaxValue;
         public int MinDmgWhenHit = int.MaxValue;
-        public bool AllHitsMinStrictlyAboveIntMax = true;
+        public long MinDmgWhenHitLong = long.MaxValue;
         public int MaxDmgWhenHit;
         public double HitProbMass;
         public double TotalWeightMass;
@@ -193,6 +197,7 @@ namespace MonsterPathPredictor.Core
         public Dictionary<int, DirectDamagePerMonsterAccum> ByMonsterIdx = new Dictionary<int, DirectDamagePerMonsterAccum>(8);
         public bool FrontierOverflowUnresolved;
         public int ActorBrewHealApplied;
+        public int ActorMaxLandingHeal;
         public int InitialActorMinHp;
         public bool HasBloodLossLanding;
         public bool LandingTileHpChangeUncertain;
@@ -261,6 +266,7 @@ namespace MonsterPathPredictor.Core
     {
         public List<LandingDirectDamageEntry> Entries = new List<LandingDirectDamageEntry>();
         public int TotalMinDamage;
+        public long TotalMinDamageLong;
         public int TotalMaxDamage;
         public bool HasAnyDirectDamage;
         public bool HasCertainDirectDamage;
@@ -269,10 +275,12 @@ namespace MonsterPathPredictor.Core
         public bool LethalCertain;
         public bool HasUnresolved;
         public int ActorBrewHealApplied;
+        public int ActorMaxLandingHeal;
         public bool HasCraneHit;
         public bool CraneWillTeleport;
         public bool CranePossibleTeleport;
         public int CraneHitMinDamage;
+        public long CraneHitMinDamageLong;
         public int CraneHitMaxDamage;
         public bool CraneLethalRisk;
         public bool CraneLethalCertain;

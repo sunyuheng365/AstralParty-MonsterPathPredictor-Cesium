@@ -732,7 +732,9 @@ namespace MonsterPathPredictor.Core
             bool hpSensitive = a.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 ||
                                b.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 ||
                                a.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 ||
-                               b.HeroId == MonsterDiceModel.HeroIdGawuKid_1071;
+                               b.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 ||
+                               (a.HeroId == 1068 && a.RequiresCrimeTarget) ||
+                               (b.HeroId == 1068 && b.RequiresCrimeTarget);
             bool phoenixHpChanged = hpSensitive &&
                                     (a.HasHp != b.HasHp || a.Hp != b.Hp || a.MaxHp != b.MaxHp);
             string nameA = !string.IsNullOrEmpty(a.DisplayName) ? a.DisplayName : (a.Name ?? string.Empty);
@@ -1824,7 +1826,9 @@ namespace MonsterPathPredictor.Core
                       .Append(m.LiveAttack).Append(':')
                       .Append(m.Has1071HighDiffPassive ? '1' : '0')
                       .Append(m.ActiveSkillDisabledThisRound ? '1' : '0').Append(':');
-                    if (m.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 || m.HeroId == MonsterDiceModel.HeroIdGawuKid_1071)
+                    if (m.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 ||
+                        m.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 ||
+                        (m.HeroId == 1068 && m.RequiresCrimeTarget))
                     {
                         sb.Append(m.HasHp ? '1' : '0').Append(':').Append(m.Hp).Append(':').Append(m.MaxHp).Append(':');
                     }

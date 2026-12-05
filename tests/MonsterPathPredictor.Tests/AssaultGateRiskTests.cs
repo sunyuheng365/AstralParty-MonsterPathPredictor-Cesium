@@ -671,6 +671,74 @@ namespace MonsterPathPredictor.Tests
         }
 
         [Fact]
+        public void Restricted1068_HpChange_InvalidatesCacheSignature_And_DetectsDuplicateConflictRegardlessOfOrder()
+        {
+            var loop = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(1, new[] { 2, 3 }),
+                new LandNodeSnapshot(2, new[] { 1, 3 }),
+                new LandNodeSnapshot(3, new[] { 1, 2 })
+            });
+            var zeroCrime = new[]
+            {
+                new TrackedPlayer
+                {
+                    PlayerId = 1, LandId = 1, IsAlive = true, IsTargetable = true, CanBeAttacked = true,
+                    HasHp = true, Hp = 10, MaxHp = 10, HasCompleteBuffInventory = true, HasCrimeNum = true, CrimeNum = 0
+                }
+            };
+            var m1068 = new MonsterState
+            {
+                MonsterId = 301, HeroId = 1068, CurrentLandId = 2, TurnStartLandId = 2, FromLandId = 1,
+                FrontNodeIds = new[] { 3 }, HasActedThisRound = false, IsNormalAggressive = true,
+                InitiatesMovementCombat = true, RequiresCrimeTarget = true,
+                HasHp = true, Hp = 1, MaxHp = 12, HasCompleteBuffInventory = true, HasLonelyHasteKnown = true
+            };
+            var ctx = new LandingEvaluationContext();
+            AssaultGateRiskPlanner.ConfigureEvaluationContext(ctx, 1, 0, null, null, null);
+            var cache = new LandingThreatCache();
+            var lands = new[] { 2 };
+
+            var s1 = cache.GetOrComputeWithRevision(loop, new[] { m1068 }, zeroCrime, 1, lands, 1, 1L, context: ctx);
+            Assert.Equal(LandingThreatSeverity.Safe,
+                AssaultGateRiskPlanner.AdjustSummaryForSelectedTarget(loop, new[] { m1068 }, zeroCrime, 1, 301, s1[0], ctx, false).Severity);
+
+            // Mutate only HP 1 -> 12 and advance semantic revision: signature MUST change and return a new reference.
+            m1068.Hp = 12;
+            var s2 = cache.GetOrComputeWithRevision(loop, new[] { m1068 }, zeroCrime, 1, lands, 1, 2L, context: ctx);
+            Assert.NotSame(s1, s2);
+            Assert.Equal(LandingThreatSeverity.Uncertain,
+                AssaultGateRiskPlanner.AdjustSummaryForSelectedTarget(loop, new[] { m1068 }, zeroCrime, 1, 301, s2[0], ctx, false).Severity);
+
+            // Duplicate records with 1 HP vs 12 HP MUST yield Uncertain in both orders (R7-H1).
+            var rec1 = new MonsterState
+            {
+                MonsterId = 301, HeroId = 1068, CurrentLandId = 2, TurnStartLandId = 2, FromLandId = 1,
+                FrontNodeIds = new[] { 3 }, HasActedThisRound = false, IsNormalAggressive = true,
+                InitiatesMovementCombat = true, RequiresCrimeTarget = true,
+                HasHp = true, Hp = 1, MaxHp = 12, HasCompleteBuffInventory = true, HasLonelyHasteKnown = true
+            };
+            var rec12 = new MonsterState
+            {
+                MonsterId = 301, HeroId = 1068, CurrentLandId = 2, TurnStartLandId = 2, FromLandId = 1,
+                FrontNodeIds = new[] { 3 }, HasActedThisRound = false, IsNormalAggressive = true,
+                InitiatesMovementCombat = true, RequiresCrimeTarget = true,
+                HasHp = true, Hp = 12, MaxHp = 12, HasCompleteBuffInventory = true, HasLonelyHasteKnown = true
+            };
+            var sibling = new MonsterState
+            {
+                MonsterId = 302, HeroId = 1002, CurrentLandId = 3, HasActedThisRound = true,
+                HasHp = true, Hp = 6, MaxHp = 6, HasCompleteBuffInventory = true, HasLonelyHasteKnown = true
+            };
+            var res12 = AssaultGateRiskPlanner.EvaluateMonsters(loop, new[] { rec1, rec12, sibling }, zeroCrime, 1, new long[] { 301, 302 });
+            var res21 = AssaultGateRiskPlanner.EvaluateMonsters(loop, new[] { rec12, rec1, sibling }, zeroCrime, 1, new long[] { 301, 302 });
+            Assert.False(res12.ContainsKey(301));
+            Assert.False(res21.ContainsKey(301));
+            Assert.Equal(LandingThreatSeverity.Uncertain, res12[302].Severity);
+            Assert.Equal(LandingThreatSeverity.Uncertain, res21[302].Severity);
+        }
+
+        [Fact]
         public void LandingThreatCache_And_EvaluateCandidate_HonorPreserveRosterIncompleteness()
         {
             var board = BuildLineBoard(12);
@@ -1199,6 +1267,283 @@ namespace MonsterPathPredictor.Tests
             Assert.Same(closureA, t3);
 
             Assert.False(Probe(externalHook, externalHook, out _, out _));
+        }
+
+        [Fact]
+        public void RuntimeContract_R7_EventBridgeCallback1AndCapture_RejectNativeConflictAndInvalidateCache()
+        {
+            using var overlay = new AssaultGateRiskOverlay();
+            var selfAction = new party.model.Action { PlayerId = 10001L, Sn = 77L };
+            var pursuitDel = CreateNativeWindowClosureDelegate("ShowMonsterPursuit", selfAction, out _);
+
+            MethodInfo FindEventContextMethod(Type root)
+            {
+                var mFlags = BindingFlags.Instance | BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly;
+                foreach (var m in root.GetMethods(mFlags))
+                {
+                    var ps = m.GetParameters();
+                    if (ps.Length == 1 && ps[0].ParameterType == typeof(FairyGUI.EventContext) && m.ReturnType == typeof(void))
+                        return m;
+                }
+                foreach (var nt in root.GetNestedTypes(BindingFlags.NonPublic | BindingFlags.Public))
+                {
+                    var nested = FindEventContextMethod(nt);
+                    if (nested != null) return nested;
+                }
+                return null;
+            }
+            var nativeCb1Method = FindEventContextMethod(typeof(BattleSelectMonsterWindow))
+                ?? FindEventContextMethod(typeof(BattleMonsterWindow));
+            Assert.NotNull(nativeCb1Method);
+            object nativeTarget = nativeCb1Method.IsStatic
+                ? null
+                : System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(nativeCb1Method.DeclaringType);
+            var nativeCb1 = (FairyGUI.EventCallback1)Delegate.CreateDelegate(typeof(FairyGUI.EventCallback1), nativeTarget, nativeCb1Method);
+            FairyGUI.EventCallback1 externalCb1 = _ => { };
+
+            var pane = (UIBattleSelectMonsterWindow)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(UIBattleSelectMonsterWindow));
+            pane.btn_Sure = CreateStubButton(pursuitDel);
+            pane.btn_Cancel = CreateStubButton(null);
+            var bridge = typeof(FairyGUI.EventListener).GetField("_bridge", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(pane.btn_Sure.onClick);
+            var cb1Field = typeof(FairyGUI.EventBridge).GetField("_callback1", BindingFlags.Instance | BindingFlags.NonPublic);
+            var capField = typeof(FairyGUI.EventBridge).GetField("_captureCallback", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(cb1Field);
+            Assert.NotNull(capField);
+
+            var readMethod = typeof(AssaultGateRiskOverlay).GetMethod("TryReadActivePursuitPrompt", BindingFlags.Instance | BindingFlags.NonPublic);
+            bool Read()
+            {
+                object[] args = { pane, 10001L, 0L, null };
+                return (bool)readMethod.Invoke(overlay, args);
+            }
+
+            // Warm cache with clean pursuit _callback0.
+            Assert.True(Read());
+            // Adding native non-pursuit handler via _callback1 MUST invalidate cache and reject prompt.
+            cb1Field.SetValue(bridge, nativeCb1);
+            Assert.False(Read());
+            // Replacing with external _callback1 restores recognition.
+            cb1Field.SetValue(bridge, externalCb1);
+            Assert.True(Read());
+            // Adding native non-pursuit handler via _captureCallback MUST invalidate cache and reject prompt.
+            capField.SetValue(bridge, nativeCb1);
+            Assert.False(Read());
+            // Clearing capture restores recognition.
+            capField.SetValue(bridge, null);
+            Assert.True(Read());
+        }
+
+        [Fact]
+        public void RuntimeContract_R7_ReparentedSlot_HiddenList_WindowFallback_And_ScratchCleanup()
+        {
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var childrenField = typeof(FairyGUI.GComponent).GetField("_children", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            var parentField = typeof(FairyGUI.GObject).GetField("<parent>k__BackingField", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? typeof(FairyGUI.GObject).GetField("parent", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            var visField = typeof(FairyGUI.GObject).GetField("_visible", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            var dispField = typeof(FairyGUI.GObject).GetField("_disposed", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            Assert.NotNull(childrenField);
+            Assert.NotNull(parentField);
+            Assert.NotNull(visField);
+
+            FairyGUI.GComponent MakeComp(string name)
+            {
+                var c = (FairyGUI.GComponent)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GComponent));
+                c.name = name;
+                childrenField.SetValue(c, new List<FairyGUI.GObject>());
+                visField.SetValue(c, true);
+                return c;
+            }
+
+            T MakeObj<T>(string name) where T : FairyGUI.GObject
+            {
+                var o = (T)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(T));
+                o.name = name;
+                visField.SetValue(o, true);
+                return o;
+            }
+
+            void Attach(FairyGUI.GComponent parent, FairyGUI.GObject child)
+            {
+                ((List<FairyGUI.GObject>)childrenField.GetValue(parent)).Add(child);
+                if (parentField != null) parentField.SetValue(child, parent);
+            }
+
+            // 1. Reparented Bg/Text/Box detected & hidden+disposed on HideItemBadge / ResetMatchState (R7-M2).
+            using (var overlay = new AssaultGateRiskOverlay())
+            {
+                var t = typeof(AssaultGateRiskOverlay);
+                var slotType = t.GetNestedType("BadgeSlot", BindingFlags.NonPublic);
+                var btn = (UIButton_MonsterItem)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(UIButton_MonsterItem));
+                childrenField.SetValue(btn, new List<FairyGUI.GObject>());
+                visField.SetValue(btn, true);
+
+                var otherParent = MakeComp("other");
+                var box = MakeComp(AssaultGateRiskPlanner.BadgeChildName);
+                var bg = MakeObj<FairyGUI.GGraph>("mpp-pursuit-risk-bg");
+                var text = MakeObj<FairyGUI.GTextField>("mpp-pursuit-risk-text");
+                Attach(btn, box);
+                Attach(otherParent, bg);
+                Attach(otherParent, text);
+
+                var slot = Activator.CreateInstance(slotType);
+                slotType.GetField("Item").SetValue(slot, btn);
+                slotType.GetField("Box").SetValue(slot, box);
+                slotType.GetField("Bg").SetValue(slot, bg);
+                slotType.GetField("Text").SetValue(slot, text);
+
+                var slotsDict = (System.Collections.IDictionary)t.GetField("_slots", flags).GetValue(overlay);
+                slotsDict.Add(btn, slot);
+
+                var isAttached = t.GetMethod("IsBadgeSlotAttached", BindingFlags.Static | BindingFlags.NonPublic);
+                Assert.False((bool)isAttached.Invoke(null, new object[] { btn, slot }));
+
+                t.GetMethod("HideItemBadge", flags).Invoke(overlay, new object[] { btn });
+                Assert.Empty(slotsDict);
+                Assert.False((bool)visField.GetValue(box));
+                Assert.False((bool)visField.GetValue(bg));
+                Assert.False((bool)visField.GetValue(text));
+                // In headless .NET 8 without UnityEngine.UIModule, RemoveFromParent/Dispose throws inside catch;
+                // clear btn._children manually to set up the adoption scenario next.
+                ((List<FairyGUI.GObject>)childrenField.GetValue(btn)).Clear();
+
+                // Also verify GetOrCreateSlot releases a reparented old Box when adopting a replacement prior badge (R7-M2).
+                var oldBox = MakeComp(AssaultGateRiskPlanner.BadgeChildName);
+                var oldBg = MakeObj<FairyGUI.GGraph>("mpp-pursuit-risk-bg");
+                var oldText = MakeObj<FairyGUI.GTextField>("mpp-pursuit-risk-text");
+                Attach(otherParent, oldBox);
+                Attach(oldBox, oldBg);
+                Attach(oldBox, oldText);
+                var oldSlot = Activator.CreateInstance(slotType);
+                slotType.GetField("Item").SetValue(oldSlot, btn);
+                slotType.GetField("Box").SetValue(oldSlot, oldBox);
+                slotType.GetField("Bg").SetValue(oldSlot, oldBg);
+                slotType.GetField("Text").SetValue(oldSlot, oldText);
+                slotsDict.Add(btn, oldSlot);
+
+                var replBox = MakeComp(AssaultGateRiskPlanner.BadgeChildName);
+                var replBg = MakeObj<FairyGUI.GGraph>("mpp-pursuit-risk-bg");
+                var replText = MakeObj<FairyGUI.GTextField>("mpp-pursuit-risk-text");
+                Attach(btn, replBox);
+                Attach(replBox, replBg);
+                Attach(replBox, replText);
+
+                var adopted = t.GetMethod("GetOrCreateSlot", flags).Invoke(overlay, new object[] { btn });
+                Assert.Same(replBox, slotType.GetField("Box").GetValue(adopted));
+                Assert.False((bool)visField.GetValue(oldBox));
+                Assert.False((bool)visField.GetValue(oldBg));
+                Assert.False((bool)visField.GetValue(oldText));
+                Assert.True((bool)visField.GetValue(replBox));
+                slotsDict.Clear();
+
+                // 2. Prune buffer and visible items buffer cleared after HideTrackedSlots (R7-L2).
+                var deadBtn = (UIButton_MonsterItem)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(UIButton_MonsterItem));
+                if (dispField != null) dispField.SetValue(deadBtn, true);
+                slotsDict.Add(deadBtn, slot);
+                var visBuf = (System.Collections.IList)t.GetField("_visibleItemsBuf", flags).GetValue(overlay);
+                visBuf.Add(deadBtn);
+                t.GetMethod("HideTrackedSlots", flags).Invoke(overlay, null);
+                Assert.Empty(slotsDict);
+                Assert.Empty(visBuf);
+                Assert.Empty((System.Collections.IList)t.GetField("_pruneBuf", flags).GetValue(overlay));
+            }
+
+            // 3. Hidden/disposed cached window falls through to showing instance in propUpWindows (R7-L1)
+            //    and hidden list hides tracked badges while preserving _hasActivePursuit (R7-M1).
+            FieldInfo uiInstField = null;
+            for (var cur = typeof(UIManager); cur != null && uiInstField == null; cur = cur.BaseType)
+            {
+                uiInstField = cur.GetField("_inst", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly)
+                    ?? cur.GetField("_instance", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly);
+            }
+            var cachedWinField = typeof(UIManager).GetField("_cachedBattleSelectMonsterWindow", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(uiInstField);
+            Assert.NotNull(cachedWinField);
+            var prevUi = uiInstField.GetValue(null);
+            {
+                try
+                {
+                    var ui = (UIManager)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(UIManager));
+                    var hiddenWin = (BattleSelectMonsterWindow)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(BattleSelectMonsterWindow));
+                    var showingWin = (BattleSelectMonsterWindow)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(BattleSelectMonsterWindow));
+                    var rootStub = MakeComp("stage");
+                    Attach(rootStub, showingWin); // FairyGUI.Window.isShowing checks parent != null
+                    visField.SetValue(showingWin, true);
+
+                    cachedWinField.SetValue(ui, hiddenWin);
+                    ui.propUpWindows = new Stack<BaseWindow>();
+                    ui.propUpWindows.Push(showingWin);
+                    uiInstField.SetValue(null, ui);
+
+                    var findWin = typeof(AssaultGateRiskOverlay).GetMethod("TryFindSelectMonsterWindow", BindingFlags.Static | BindingFlags.NonPublic);
+                    Assert.Same(showingWin, findWin.Invoke(null, null));
+
+                    // Hidden list SyncCore hides tracked badge without clearing _hasActivePursuit (R7-M1).
+                    var selfAction = new party.model.Action { PlayerId = 10001L, Sn = 88L };
+                    var pursuitDel = CreateNativeWindowClosureDelegate("ShowMonsterPursuit", selfAction, out _);
+                    var pane = (UIBattleSelectMonsterWindow)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(UIBattleSelectMonsterWindow));
+                    var list = (FairyGUI.GList)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GList));
+                    childrenField.SetValue(list, new List<FairyGUI.GObject>());
+                    visField.SetValue(list, false);
+                    pane.btn_Sure = CreateStubButton(pursuitDel);
+                    pane.btn_Cancel = CreateStubButton(null);
+                    pane.list_Monster = list;
+                    typeof(FairyGUI.Window).GetField("_contentPane", BindingFlags.Instance | BindingFlags.NonPublic).SetValue(showingWin, pane);
+
+                    var row = (UIButton_MonsterItem)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(UIButton_MonsterItem));
+                    childrenField.SetValue(row, new List<FairyGUI.GObject>());
+                    visField.SetValue(row, true);
+                    row.data = 202L;
+                    var box2 = MakeComp(AssaultGateRiskPlanner.BadgeChildName);
+                    var bg2 = MakeObj<FairyGUI.GGraph>("mpp-pursuit-risk-bg");
+                    var text2 = MakeObj<FairyGUI.GTextField>("mpp-pursuit-risk-text");
+                    Attach(row, box2);
+                    Attach(box2, bg2);
+                    Attach(box2, text2);
+                    Attach(list, row);
+
+                    using var overlay2 = new AssaultGateRiskOverlay();
+                    var slotType = typeof(AssaultGateRiskOverlay).GetNestedType("BadgeSlot", BindingFlags.NonPublic);
+                    var slot2 = Activator.CreateInstance(slotType);
+                    slotType.GetField("Item").SetValue(slot2, row);
+                    slotType.GetField("Box").SetValue(slot2, box2);
+                    slotType.GetField("Bg").SetValue(slot2, bg2);
+                    slotType.GetField("Text").SetValue(slot2, text2);
+                    ((System.Collections.IDictionary)typeof(AssaultGateRiskOverlay).GetField("_slots", flags).GetValue(overlay2)).Add(row, slot2);
+
+                    overlay2.Sync(true, BuildLineBoard(4), Array.Empty<MonsterState>(), Array.Empty<TrackedPlayer>(), 10001L, 1, 1L, 1, 0, null, null, null);
+                    Assert.False((bool)visField.GetValue(box2));
+                    Assert.True((bool)typeof(AssaultGateRiskOverlay).GetField("_hasActivePursuit", flags).GetValue(overlay2));
+                }
+                finally
+                {
+                    uiInstField.SetValue(null, prevUi);
+                }
+            }
+
+            // 4. ClearLandingZoomPlacementState clears _preparedCardsScratch (R7-L3).
+            var renderer = (DashedOverlayRenderer)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(DashedOverlayRenderer));
+            var prepField = typeof(DashedOverlayRenderer).GetField("_preparedCardsScratch", flags);
+            var prepList = (System.Collections.IList)Activator.CreateInstance(prepField.FieldType);
+            prepList.Add(Activator.CreateInstance(prepField.FieldType.GetGenericArguments()[0]));
+            prepField.SetValue(renderer, prepList);
+            foreach (var f in typeof(DashedOverlayRenderer).GetFields(flags))
+            {
+                if (f.GetValue(renderer) == null && f.FieldType.GetConstructor(Type.EmptyTypes) != null &&
+                    (f.Name.EndsWith("Scratch", StringComparison.Ordinal) ||
+                     f.Name.EndsWith("Slot", StringComparison.Ordinal) ||
+                     f.Name.EndsWith("Count", StringComparison.Ordinal) ||
+                     f.Name.EndsWith("Keys", StringComparison.Ordinal) ||
+                     f.Name.EndsWith("Ids", StringComparison.Ordinal) ||
+                     f.Name.EndsWith("Rects", StringComparison.Ordinal) ||
+                     f.Name.EndsWith("Anchors", StringComparison.Ordinal) ||
+                     f.Name.EndsWith("Cache", StringComparison.Ordinal)))
+                {
+                    f.SetValue(renderer, Activator.CreateInstance(f.FieldType));
+                }
+            }
+            typeof(DashedOverlayRenderer).GetMethod("ClearLandingZoomPlacementState", flags).Invoke(renderer, null);
+            Assert.Empty(prepList);
         }
 #endif
     }

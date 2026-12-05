@@ -719,6 +719,7 @@ namespace MonsterPathPredictor.Runtime
             _landingTileLastStackPageCount.Clear();
             _sameTilePartitionScratch.Clear();
             _pendingCardSlotsScratch.Clear();
+            _preparedCardsScratch.Clear();
             _lastInputPlacementKeys.Clear();
             _curInputPlacementKeys.Clear();
             _lastVisibleLandingIds.Clear();

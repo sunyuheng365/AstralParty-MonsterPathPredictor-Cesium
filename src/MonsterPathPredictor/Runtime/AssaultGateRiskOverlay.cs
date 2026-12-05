@@ -25,6 +25,10 @@ namespace MonsterPathPredictor.Runtime
             typeof(EventListener).GetField("_bridge", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo EventBridgeCallback0Field =
             typeof(EventBridge).GetField("_callback0", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo EventBridgeCallback1Field =
+            typeof(EventBridge).GetField("_callback1", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo EventBridgeCaptureCallbackField =
+            typeof(EventBridge).GetField("_captureCallback", BindingFlags.Instance | BindingFlags.NonPublic);
 
         private sealed class BadgeSlot
         {
@@ -66,7 +70,12 @@ namespace MonsterPathPredictor.Runtime
 
         private struct DelegateCacheEntry
         {
-            public WeakReference DelegateRef;
+            public WeakReference Callback0Ref;
+            public WeakReference Callback1Ref;
+            public WeakReference CaptureRef;
+            public bool HasCallback0;
+            public bool HasCallback1;
+            public bool HasCapture;
             public ListenerPromptStatus Status;
             public WeakReference ClosureRef;
             public FieldInfo ActionField;
@@ -105,7 +114,7 @@ namespace MonsterPathPredictor.Runtime
 
         public void ClearThreatCache()
         {
-            _threatCache.Clear();
+            ClearThreatCaches();
         }
 
         /// <summary>
@@ -119,7 +128,7 @@ namespace MonsterPathPredictor.Runtime
             if (win == null || win.isDisposed || !win.isShowing)
             {
                 CloseActivePursuitSession();
-                _threatCache.Clear();
+                ClearThreatCaches();
                 return;
             }
             if (win.contentPane is UIBattleSelectMonsterWindow pane && pane.list_Monster != null)
@@ -132,7 +141,7 @@ namespace MonsterPathPredictor.Runtime
         {
             DisposeOwnedBadges();
             ClearTransientReferences();
-            _threatCache.Clear();
+            ClearThreatCaches();
             _hasActivePursuit = false;
             _activePursuitSn = 0;
             _activePursuitClosureRef = null;
@@ -153,26 +162,47 @@ namespace MonsterPathPredictor.Runtime
             {
                 foreach (var kv in _slots)
                 {
-                    DisposeBadgeComponent(kv.Value != null ? kv.Value.Box : null);
+                    DisposeBadgeSlot(kv.Value);
                 }
                 _slots.Clear();
-                var win = TryFindSelectMonsterWindow();
-                if (win != null && !win.isDisposed && win.contentPane is UIBattleSelectMonsterWindow pane &&
-                    pane.list_Monster != null && !pane.list_Monster.isDisposed)
+                if (!UIManager.hasInstance) return;
+                var ui = UIManager.inst;
+                if (ui == null) return;
+                BattleSelectMonsterWindow cached = null;
+                if (CachedSelectMonsterWindowField != null)
                 {
-                    int n = pane.list_Monster.numChildren;
-                    for (int i = 0; i < n; i++)
+                    cached = CachedSelectMonsterWindowField.GetValue(ui) as BattleSelectMonsterWindow;
+                    DisposeWindowListBadges(cached);
+                }
+                if (ui.propUpWindows != null)
+                {
+                    foreach (var w in ui.propUpWindows)
                     {
-                        if (pane.list_Monster.GetChildAt(i) is UIButton_MonsterItem btn && !btn.isDisposed)
-                        {
-                            DisposeBadgeComponent(btn.GetChild(AssaultGateRiskPlanner.BadgeChildName));
-                        }
+                        if (w is BattleSelectMonsterWindow found && !ReferenceEquals(found, cached))
+                            DisposeWindowListBadges(found);
                     }
                 }
             }
             catch
             {
                 _slots.Clear();
+            }
+        }
+
+        private static void DisposeWindowListBadges(BattleSelectMonsterWindow win)
+        {
+            if (win == null || win.isDisposed || !(win.contentPane is UIBattleSelectMonsterWindow pane) ||
+                pane.list_Monster == null || pane.list_Monster.isDisposed)
+            {
+                return;
+            }
+            int n = pane.list_Monster.numChildren;
+            for (int i = 0; i < n; i++)
+            {
+                if (pane.list_Monster.GetChildAt(i) is UIButton_MonsterItem btn && !btn.isDisposed)
+                {
+                    DisposeBadgeComponent(btn.GetChild(AssaultGateRiskPlanner.BadgeChildName));
+                }
             }
         }
 
@@ -319,6 +349,8 @@ namespace MonsterPathPredictor.Runtime
 
             if ((pane.Hide != null && pane.Hide.selectedIndex != 0) || !list.visible)
             {
+                HideTrackedSlots();
+                HideListItemBadges(list);
                 return;
             }
 
@@ -377,10 +409,14 @@ namespace MonsterPathPredictor.Runtime
 
             ApplyBadgesToVisibleItems(_visibleItemsBuf, _summaryByMonster, effectiveIncomplete);
             PruneAndHideStaleSlots(_visibleItemsBuf);
+            _visibleItemsBuf.Clear();
+            _monsterIdsBuf.Clear();
         }
 
         private void CloseActivePursuitSession()
         {
+            _visibleItemsBuf.Clear();
+            _monsterIdsBuf.Clear();
             if (!_hasActivePursuit) return;
             _lastClosedPursuitSn = _activePursuitSn > 0 ? _activePursuitSn : 0;
             bool liveTarget = _activePursuitClosureRef != null && _activePursuitClosureRef.Target != null;
@@ -403,13 +439,13 @@ namespace MonsterPathPredictor.Runtime
                 if (CachedSelectMonsterWindowField != null)
                 {
                     var cached = CachedSelectMonsterWindowField.GetValue(ui) as BattleSelectMonsterWindow;
-                    if (cached != null) return cached;
+                    if (cached != null && !cached.isDisposed && cached.isShowing) return cached;
                 }
                 if (ui.propUpWindows != null)
                 {
                     foreach (var w in ui.propUpWindows)
                     {
-                        if (w is BattleSelectMonsterWindow found)
+                        if (w is BattleSelectMonsterWindow found && !found.isDisposed && found.isShowing)
                             return found;
                     }
                 }
@@ -483,18 +519,30 @@ namespace MonsterPathPredictor.Runtime
         {
             closureTarget = null;
             actionField = null;
-            if (listener == null || EventListenerBridgeField == null || EventBridgeCallback0Field == null)
+            if (listener == null || EventListenerBridgeField == null ||
+                EventBridgeCallback0Field == null ||
+                EventBridgeCallback1Field == null ||
+                EventBridgeCaptureCallbackField == null)
+            {
+                cache = default;
                 return ListenerPromptStatus.None;
+            }
             try
             {
                 var bridge = EventListenerBridgeField.GetValue(listener);
-                if (bridge == null) return ListenerPromptStatus.None;
-                var cb = EventBridgeCallback0Field.GetValue(bridge) as Delegate;
-                if (cb == null) return ListenerPromptStatus.None;
-                return ClassifyDelegateCore(cb, ref cache, out closureTarget, out actionField);
+                if (bridge == null)
+                {
+                    cache = default;
+                    return ListenerPromptStatus.None;
+                }
+                var cb0 = EventBridgeCallback0Field.GetValue(bridge) as Delegate;
+                var cb1 = EventBridgeCallback1Field.GetValue(bridge) as Delegate;
+                var cap = EventBridgeCaptureCallbackField.GetValue(bridge) as Delegate;
+                return ClassifyBridgeDelegatesCore(cb0, cb1, cap, ref cache, out closureTarget, out actionField);
             }
             catch
             {
+                cache = default;
                 return ListenerPromptStatus.NativeConflict;
             }
         }
@@ -507,7 +555,7 @@ namespace MonsterPathPredictor.Runtime
         {
             actionSn = 0;
             closureTarget = null;
-            if (ClassifyDelegateCore(d, ref _directDelegateCache, out var target, out var actionField) != ListenerPromptStatus.NativePursuit)
+            if (ClassifyBridgeDelegatesCore(d, null, null, ref _directDelegateCache, out var target, out var actionField) != ListenerPromptStatus.NativePursuit)
                 return false;
             return TryValidateActionForLocalPlayer(target, actionField, localPlayerId, out actionSn, out closureTarget);
         }
@@ -518,11 +566,35 @@ namespace MonsterPathPredictor.Runtime
             out object closureTarget,
             out FieldInfo actionField)
         {
+            return ClassifyBridgeDelegatesCore(cb, null, null, ref cache, out closureTarget, out actionField);
+        }
+
+        private static bool MatchesCachedDelegate(bool hadValue, WeakReference weakRef, Delegate current)
+        {
+            if (current == null) return !hadValue;
+            return hadValue && weakRef != null && ReferenceEquals(weakRef.Target, current);
+        }
+
+        private ListenerPromptStatus ClassifyBridgeDelegatesCore(
+            Delegate cb0,
+            Delegate cb1,
+            Delegate cap,
+            ref DelegateCacheEntry cache,
+            out object closureTarget,
+            out FieldInfo actionField)
+        {
             closureTarget = null;
             actionField = null;
-            if (cb == null) return ListenerPromptStatus.None;
+            if (cb0 == null && cb1 == null && cap == null)
+            {
+                cache = default;
+                return ListenerPromptStatus.None;
+            }
 
-            if (cache.DelegateRef != null && ReferenceEquals(cache.DelegateRef.Target, cb))
+            if (cache.Status != ListenerPromptStatus.None &&
+                MatchesCachedDelegate(cache.HasCallback0, cache.Callback0Ref, cb0) &&
+                MatchesCachedDelegate(cache.HasCallback1, cache.Callback1Ref, cb1) &&
+                MatchesCachedDelegate(cache.HasCapture, cache.CaptureRef, cap))
             {
                 if (cache.Status != ListenerPromptStatus.NativePursuit)
                     return cache.Status;
@@ -539,33 +611,11 @@ namespace MonsterPathPredictor.Runtime
             FieldInfo matchedActionField = null;
             bool conflicted = false;
 
-            var list = cb.GetInvocationList();
-            if (list != null)
-            {
-                for (int i = 0; i < list.Length; i++)
-                {
-                    var kind = ClassifyLeafDelegate(list[i], out var leafActionField, out var leafTarget);
-                    if (kind == LeafDelegateKind.NativeNonPursuit)
-                    {
-                        conflicted = true;
-                        break;
-                    }
-                    if (kind == LeafDelegateKind.NativePursuit)
-                    {
-                        if (nativePursuitCount == 0)
-                        {
-                            matchedTarget = leafTarget;
-                            matchedActionField = leafActionField;
-                        }
-                        else if (!ReferenceEquals(matchedTarget, leafTarget))
-                        {
-                            conflicted = true;
-                            break;
-                        }
-                        nativePursuitCount++;
-                    }
-                }
-            }
+            AccumulateDelegateChannel(cb0, ref nativePursuitCount, ref matchedTarget, ref matchedActionField, ref conflicted);
+            if (!conflicted)
+                AccumulateDelegateChannel(cb1, ref nativePursuitCount, ref matchedTarget, ref matchedActionField, ref conflicted);
+            if (!conflicted)
+                AccumulateDelegateChannel(cap, ref nativePursuitCount, ref matchedTarget, ref matchedActionField, ref conflicted);
 
             ListenerPromptStatus status = conflicted
                 ? ListenerPromptStatus.NativeConflict
@@ -573,7 +623,12 @@ namespace MonsterPathPredictor.Runtime
                     ? ListenerPromptStatus.NativePursuit
                     : ListenerPromptStatus.ExternalOnly);
 
-            cache.DelegateRef = new WeakReference(cb);
+            cache.HasCallback0 = cb0 != null;
+            cache.HasCallback1 = cb1 != null;
+            cache.HasCapture = cap != null;
+            cache.Callback0Ref = cb0 != null ? new WeakReference(cb0) : null;
+            cache.Callback1Ref = cb1 != null ? new WeakReference(cb1) : null;
+            cache.CaptureRef = cap != null ? new WeakReference(cap) : null;
             cache.Status = status;
             cache.ClosureRef = status == ListenerPromptStatus.NativePursuit ? new WeakReference(matchedTarget) : null;
             cache.ActionField = status == ListenerPromptStatus.NativePursuit ? matchedActionField : null;
@@ -584,6 +639,41 @@ namespace MonsterPathPredictor.Runtime
                 actionField = matchedActionField;
             }
             return status;
+        }
+
+        private void AccumulateDelegateChannel(
+            Delegate cb,
+            ref int nativePursuitCount,
+            ref object matchedTarget,
+            ref FieldInfo matchedActionField,
+            ref bool conflicted)
+        {
+            if (cb == null || conflicted) return;
+            var list = cb.GetInvocationList();
+            if (list == null) return;
+            for (int i = 0; i < list.Length; i++)
+            {
+                var kind = ClassifyLeafDelegate(list[i], out var leafActionField, out var leafTarget);
+                if (kind == LeafDelegateKind.NativeNonPursuit)
+                {
+                    conflicted = true;
+                    return;
+                }
+                if (kind == LeafDelegateKind.NativePursuit)
+                {
+                    if (nativePursuitCount == 0)
+                    {
+                        matchedTarget = leafTarget;
+                        matchedActionField = leafActionField;
+                    }
+                    else if (!ReferenceEquals(matchedTarget, leafTarget))
+                    {
+                        conflicted = true;
+                        return;
+                    }
+                    nativePursuitCount++;
+                }
+            }
         }
 
         private static bool TryValidateActionForLocalPlayer(
@@ -758,13 +848,23 @@ namespace MonsterPathPredictor.Runtime
                 var btn = items[i];
                 if (btn == null || btn.isDisposed) continue;
                 long curMid = (btn.data is long mid && mid > 0) ? mid : 0;
-                if (_slots.TryGetValue(btn, out var slot) && slot != null &&
-                    slot.Box != null && !slot.Box.isDisposed &&
-                    slot.HasApplied && slot.LastMonsterId != curMid)
+                if (_slots.TryGetValue(btn, out var slot))
                 {
-                    if (slot.Box.visible) slot.Box.visible = false;
-                    slot.HasApplied = false;
-                    slot.LastMonsterId = 0;
+                    if (!IsBadgeSlotAttached(btn, slot))
+                    {
+                        _slots.Remove(btn);
+                        DisposeBadgeSlot(slot);
+                        var stray = btn.GetChild(AssaultGateRiskPlanner.BadgeChildName);
+                        if (stray != null && !stray.isDisposed && stray.visible)
+                            stray.visible = false;
+                        continue;
+                    }
+                    if (slot.HasApplied && slot.LastMonsterId != curMid)
+                    {
+                        if (slot.Box.visible) slot.Box.visible = false;
+                        slot.HasApplied = false;
+                        slot.LastMonsterId = 0;
+                    }
                 }
             }
         }
@@ -918,21 +1018,22 @@ namespace MonsterPathPredictor.Runtime
 
         private BadgeSlot GetOrCreateSlot(UIButton_MonsterItem btn)
         {
-            if (_slots.TryGetValue(btn, out var existing) &&
-                existing != null &&
-                existing.Box != null && !existing.Box.isDisposed &&
-                ReferenceEquals(existing.Box.parent, btn) &&
-                existing.Bg != null && !existing.Bg.isDisposed &&
-                existing.Text != null && !existing.Text.isDisposed)
+            if (_slots.TryGetValue(btn, out var existing))
             {
-                return existing;
+                if (IsBadgeSlotAttached(btn, existing))
+                    return existing;
+                _slots.Remove(btn);
+                DisposeBadgeSlot(existing);
             }
 
             // Adopt or replace any pre-existing named badge on a recycled pooled item to prevent duplicates.
             var prior = btn.GetChild(AssaultGateRiskPlanner.BadgeChildName);
             if (prior is GComponent priorBox && !priorBox.isDisposed &&
+                ReferenceEquals(priorBox.parent, btn) &&
                 priorBox.GetChild(BgChildName) is GGraph priorBg && !priorBg.isDisposed &&
-                priorBox.GetChild(TextChildName) is GTextField priorText && !priorText.isDisposed)
+                ReferenceEquals(priorBg.parent, priorBox) &&
+                priorBox.GetChild(TextChildName) is GTextField priorText && !priorText.isDisposed &&
+                ReferenceEquals(priorText.parent, priorBox))
             {
                 var adopted = new BadgeSlot { Item = btn, Box = priorBox, Bg = priorBg, Text = priorText };
                 _slots[btn] = adopted;
@@ -1017,9 +1118,16 @@ namespace MonsterPathPredictor.Runtime
             {
                 var item = kv.Key;
                 var slot = kv.Value;
-                if (item == null || item.isDisposed || slot == null || slot.Box == null || slot.Box.isDisposed)
+                if (!IsBadgeSlotAttached(item, slot))
                 {
+                    DisposeBadgeSlot(slot);
                     _pruneBuf.Add(item);
+                    if (item != null && !item.isDisposed && !activeItems.Contains(item))
+                    {
+                        var stray = item.GetChild(AssaultGateRiskPlanner.BadgeChildName);
+                        if (stray != null && !stray.isDisposed && stray.visible)
+                            stray.visible = false;
+                    }
                     continue;
                 }
                 if (!activeItems.Contains(item) && slot.Box.visible)
@@ -1029,25 +1137,36 @@ namespace MonsterPathPredictor.Runtime
             }
             for (int i = 0; i < _pruneBuf.Count; i++)
                 _slots.Remove(_pruneBuf[i]);
+            _pruneBuf.Clear();
         }
 
         private void HideTrackedSlots()
         {
+            _visibleItemsBuf.Clear();
+            _monsterIdsBuf.Clear();
             if (_slots.Count == 0) return;
             _pruneBuf.Clear();
             foreach (var kv in _slots)
             {
                 var item = kv.Key;
                 var slot = kv.Value;
-                if (item == null || item.isDisposed || slot == null || slot.Box == null || slot.Box.isDisposed)
+                if (!IsBadgeSlotAttached(item, slot))
                 {
+                    DisposeBadgeSlot(slot);
                     _pruneBuf.Add(item);
+                    if (item != null && !item.isDisposed)
+                    {
+                        var stray = item.GetChild(AssaultGateRiskPlanner.BadgeChildName);
+                        if (stray != null && !stray.isDisposed && stray.visible)
+                            stray.visible = false;
+                    }
                     continue;
                 }
                 if (slot.Box.visible) slot.Box.visible = false;
             }
             for (int i = 0; i < _pruneBuf.Count; i++)
                 _slots.Remove(_pruneBuf[i]);
+            _pruneBuf.Clear();
         }
 
         private void HideListItemBadges(GList list)
@@ -1068,19 +1187,45 @@ namespace MonsterPathPredictor.Runtime
         private void HideItemBadge(UIButton_MonsterItem btn)
         {
             if (btn == null || btn.isDisposed) return;
-            if (_slots.TryGetValue(btn, out var slot) && slot != null && slot.Box != null && !slot.Box.isDisposed)
+            if (_slots.TryGetValue(btn, out var slot))
             {
-                if (slot.Box.visible) slot.Box.visible = false;
-                return;
+                if (IsBadgeSlotAttached(btn, slot))
+                {
+                    if (slot.Box.visible) slot.Box.visible = false;
+                    return;
+                }
+                _slots.Remove(btn);
+                DisposeBadgeSlot(slot);
             }
             var child = btn.GetChild(AssaultGateRiskPlanner.BadgeChildName);
             if (child != null && !child.isDisposed && child.visible)
                 child.visible = false;
         }
 
+        private static bool IsBadgeSlotAttached(UIButton_MonsterItem btn, BadgeSlot slot)
+        {
+            return btn != null && !btn.isDisposed &&
+                   slot != null &&
+                   slot.Box != null && !slot.Box.isDisposed &&
+                   ReferenceEquals(slot.Box.parent, btn) &&
+                   slot.Bg != null && !slot.Bg.isDisposed &&
+                   ReferenceEquals(slot.Bg.parent, slot.Box) &&
+                   slot.Text != null && !slot.Text.isDisposed &&
+                   ReferenceEquals(slot.Text.parent, slot.Box);
+        }
+
+        private static void DisposeBadgeSlot(BadgeSlot slot)
+        {
+            if (slot == null) return;
+            DisposeBadgeComponent(slot.Text);
+            DisposeBadgeComponent(slot.Bg);
+            DisposeBadgeComponent(slot.Box);
+        }
+
         private static void DisposeBadgeComponent(GObject obj)
         {
             if (obj == null || obj.isDisposed) return;
+            try { obj.visible = false; } catch { }
             try { obj.RemoveFromParent(); } catch { }
             try { obj.Dispose(); } catch { }
         }

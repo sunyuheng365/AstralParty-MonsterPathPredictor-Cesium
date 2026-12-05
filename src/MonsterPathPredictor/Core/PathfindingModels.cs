@@ -259,6 +259,8 @@ namespace MonsterPathPredictor.Core
         public int Gold { get; set; } = -1;
         /// <summary>Library (82016) 【罪证】 stack count (buff 10013 / Hero.CrimeNum).</summary>
         public int CrimeNum { get; set; }
+        /// <summary>True when raw <see cref="CrimeNum"/> was confirmed from live/cached/snapshot data (Astra R6-3).</summary>
+        public bool HasCrimeNum { get; set; } = true;
         /// <summary>Magic Academy (82012) / Stadium (83001) 【问题学生】 mark (buff 2101001).</summary>
         public bool HasProblemStudentMark { get; set; }
         /// <summary>Garden Courtyard (82015) Bronze Mandarin Duck mark (buff 10470101).</summary>
@@ -328,6 +330,7 @@ namespace MonsterPathPredictor.Core
             CanBeAttacked = src.CanBeAttacked;
             Gold = src.Gold;
             CrimeNum = src.CrimeNum;
+            HasCrimeNum = src.HasCrimeNum;
             HasProblemStudentMark = src.HasProblemStudentMark;
             HasMandarinDuckMark = src.HasMandarinDuckMark;
         }

@@ -145,8 +145,25 @@ namespace MonsterPathPredictor.Core
                         tileLandTypes,
                         overrideBrewHeal: suppressLandingEffects ? 0 : (int?)null,
                         suppressLandTypeEffects: suppressLandingEffects);
-                    if (downgradeSafeToUncertain && summary.Severity == LandingThreatSeverity.Safe)
-                        summary = summary.WithSafeDowngradedToUncertain(maxDisplayEntries);
+                    if (downgradeSafeToUncertain)
+                    {
+                        summary = summary.WithUnresolvedQualification(
+                            maxDisplayEntries,
+                            summary.Severity == LandingThreatSeverity.Safe
+                                ? "待定（怪物快照未完整）"
+                                : "仅含已知状态，实际风险待确认");
+                    }
+                    else if (preserveRosterIncompleteness && !summary.HasUnresolvedThreats)
+                    {
+                        string altReason = DetectPursuitAlternativeUncertainty(
+                            board, eligibleMonsters, players, localPlayerIdx, localPlayerId, spec,
+                            summary, maxDisplayEntries, difficulty, isTeammateActor, actorLabel,
+                            tileStops, mapId, tileBrewHealTotals, tileLandTypes, suppressLandingEffects);
+                        if (!string.IsNullOrEmpty(altReason))
+                        {
+                            summary = summary.WithUnresolvedQualification(maxDisplayEntries, altReason);
+                        }
+                    }
                     results.Add(summary);
                 }
             }
@@ -156,6 +173,318 @@ namespace MonsterPathPredictor.Core
             }
 
             return results;
+        }
+
+        internal static bool IsStrictlyHigherCandidateThreat(LandingTileThreatSummary alt, LandingTileThreatSummary baseline)
+        {
+            if (alt == null) return false;
+            if (baseline == null) return true;
+            if (LandingTileThreatSummary.SeverityRank(alt.Severity) > LandingTileThreatSummary.SeverityRank(baseline.Severity))
+                return true;
+            if (alt.AnyAttackProbability > baseline.AnyAttackProbability + 1e-9)
+                return true;
+            if (alt.HasAnyPositiveSupport && !baseline.HasAnyPositiveSupport)
+                return true;
+            if (alt.HasAnyDirectDamage && !baseline.HasAnyDirectDamage)
+                return true;
+            if (alt.TotalDirectDamageMax > baseline.TotalDirectDamageMax)
+                return true;
+            if (alt.WillBeTeleportedByCrane && !baseline.WillBeTeleportedByCrane)
+                return true;
+            if (alt.CraneTeleportUncertain && !baseline.CraneTeleportUncertain && !baseline.WillBeTeleportedByCrane)
+                return true;
+            return false;
+        }
+
+        private static bool HasValidFrontNeighbor(BoardGraph board, int curLandId, int[] frontNodeIds)
+        {
+            if (frontNodeIds == null || frontNodeIds.Length == 0) return false;
+            for (int i = 0; i < frontNodeIds.Length; i++)
+            {
+                if (board.IsValidNeighbor(curLandId, frontNodeIds[i]))
+                    return true;
+            }
+            return false;
+        }
+
+        private static List<EligibleMonsterEval> CloneEligibleListWithOverride(
+            List<EligibleMonsterEval> src, int index, MonsterState replacement)
+        {
+            var copy = new List<EligibleMonsterEval>(src.Count);
+            for (int i = 0; i < src.Count; i++)
+            {
+                if (i == index)
+                {
+                    var orig = src[i];
+                    copy.Add(new EligibleMonsterEval(replacement, MonsterDiceModel.GetDistribution(replacement), orig.DisplayName, orig.CanInitiateCombat)
+                        .WithSourceIndex(i));
+                }
+                else
+                {
+                    copy.Add(src[i]);
+                }
+            }
+            return copy;
+        }
+
+        private static List<TrackedPlayer> ClonePlayersList(IReadOnlyList<TrackedPlayer> src)
+        {
+            var copy = new List<TrackedPlayer>(src.Count);
+            for (int i = 0; i < src.Count; i++)
+                copy.Add(src[i] != null ? src[i].Clone() : null);
+            return copy;
+        }
+
+        private static string DetectPursuitAlternativeUncertainty(
+            BoardGraph board,
+            List<EligibleMonsterEval> eligibleMonsters,
+            IReadOnlyList<TrackedPlayer> players,
+            int localPlayerIdx,
+            long localPlayerId,
+            LandingCandidateSpec spec,
+            LandingTileThreatSummary baseline,
+            int maxDisplayEntries,
+            int difficulty,
+            bool isTeammateActor,
+            string actorLabel,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            int mapId,
+            IReadOnlyDictionary<int, int> tileBrewHealTotals,
+            IReadOnlyDictionary<int, int> tileLandTypes,
+            bool suppressLandingEffects)
+        {
+            if (eligibleMonsters == null || eligibleMonsters.Count == 0 || players == null || localPlayerIdx < 0 || localPlayerIdx >= players.Count)
+                return null;
+
+            bool hasUnknownCdSkill = false;
+            bool hasUnknownPhoenixHp = false;
+            bool has1018 = false;
+            bool has1047 = false;
+            bool hasCrimeRestricted = false;
+            bool hasUnreadableFacing = false;
+            for (int i = 0; i < eligibleMonsters.Count; i++)
+            {
+                var m = eligibleMonsters[i].EvalState;
+                if (!m.ActiveSkillCooldownKnown && m.ActiveSkillCooldownRemaining <= 0)
+                {
+                    if ((m.HeroId == MonsterDiceModel.HeroIdCrane_1045 && (difficulty < 0 || difficulty >= MonsterDiceModel.CraneTeleportMinDifficulty)) ||
+                        (m.HeroId == MonsterDiceModel.HeroIdSwallow_1043 && difficulty != 0))
+                        hasUnknownCdSkill = true;
+                }
+                if (m.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 && (!m.HasHp || m.Hp <= 0 || m.MaxHp <= 0) && !(m.HasHp && m.Hp == 1))
+                    hasUnknownPhoenixHp = true;
+                if (m.ChasesProblemStudent || m.HeroId == 1018) has1018 = true;
+                if (m.ChasesMandarinDuckMark || m.HeroId == 1047) has1047 = true;
+                if (m.RequiresCrimeTarget) hasCrimeRestricted = true;
+                if (eligibleMonsters[i].CanInitiateCombat &&
+                    !board.IsValidNeighbor(m.CurrentLandId, m.FromLandId) &&
+                    !HasValidFrontNeighbor(board, m.CurrentLandId, m.FrontNodeIds) &&
+                    board.GetValidNeighbors(m.CurrentLandId).Count >= 2)
+                    hasUnreadableFacing = true;
+            }
+
+            var localP = players[localPlayerIdx];
+            bool hasIncompleteTeammateBlocker = false;
+            bool hasUnmarkedIncomplete1018 = has1018 && localP != null && !localP.HasProblemStudentMark && !localP.HasCompleteBuffInventory;
+            bool hasUnmarkedIncomplete1047 = has1047 && localP != null && !localP.HasMandarinDuckMark && !localP.HasCompleteBuffInventory;
+            bool hasUnconfirmedZeroCrime = hasCrimeRestricted && localP != null && localP.CrimeNum <= 0 &&
+                                           (!localP.HasCrimeNum || !localP.HasCompleteBuffInventory);
+            for (int i = 0; i < players.Count; i++)
+            {
+                var p = players[i];
+                if (p == null || i == localPlayerIdx || !p.IsAlive || (p.HasHp && p.Hp <= 0)) continue;
+                if (p.CanBeAttacked && !p.HasCompleteBuffInventory) hasIncompleteTeammateBlocker = true;
+                if (has1018 && !p.HasProblemStudentMark && !p.HasCompleteBuffInventory) hasUnmarkedIncomplete1018 = true;
+                if (has1047 && !p.HasMandarinDuckMark && !p.HasCompleteBuffInventory) hasUnmarkedIncomplete1047 = true;
+            }
+
+            if (!hasUnknownCdSkill && !hasUnknownPhoenixHp && !hasIncompleteTeammateBlocker &&
+                !hasUnmarkedIncomplete1018 && !hasUnmarkedIncomplete1047 && !hasUnconfirmedZeroCrime && !hasUnreadableFacing)
+            {
+                return null;
+            }
+
+            bool RaisesThreat(List<EligibleMonsterEval> altMonsters, IReadOnlyList<TrackedPlayer> altPlayers)
+            {
+                var saved = s_activeEvalSession;
+                s_activeEvalSession = null;
+                try
+                {
+                    var alt = EvaluateSingleCandidateInternal(
+                        board, altMonsters, altPlayers, localPlayerIdx, localPlayerId, spec,
+                        maxDisplayEntries, unresolvedRoster: false, missingMonstersPossible: false,
+                        hasUnplacedPossibleCrane: false, difficulty, isTeammateActor, actorLabel,
+                        tileStops, mapId, tileBrewHealTotals, tileLandTypes,
+                        overrideBrewHeal: suppressLandingEffects ? 0 : (int?)null,
+                        suppressLandTypeEffects: suppressLandingEffects);
+                    return IsStrictlyHigherCandidateThreat(alt, baseline);
+                }
+                finally
+                {
+                    s_activeEvalSession = saved;
+                }
+            }
+
+            int factorCount = 0;
+            // R6-2: Unknown Crane (1045) / Swallow (1043) cooldown — test no-cast branch (CD > 0).
+            if (hasUnknownCdSkill)
+            {
+                factorCount++;
+                List<EligibleMonsterEval> allOff = null;
+                for (int i = 0; i < eligibleMonsters.Count; i++)
+                {
+                    var m = eligibleMonsters[i].EvalState;
+                    bool isCand = !m.ActiveSkillCooldownKnown && m.ActiveSkillCooldownRemaining <= 0 &&
+                        ((m.HeroId == MonsterDiceModel.HeroIdCrane_1045 && (difficulty < 0 || difficulty >= MonsterDiceModel.CraneTeleportMinDifficulty)) ||
+                         (m.HeroId == MonsterDiceModel.HeroIdSwallow_1043 && difficulty != 0));
+                    if (!isCand) continue;
+                    var altM = CloneForUpcomingTurn(m, eligibleMonsters[i].DisplayName, eligibleMonsters[i].CanInitiateCombat);
+                    altM.ActiveSkillCooldownKnown = true;
+                    altM.ActiveSkillCooldownRemaining = 2;
+                    if (RaisesThreat(CloneEligibleListWithOverride(eligibleMonsters, i, altM), players))
+                        return "待定（怪物技能冷却未知，未施法分支可能提高风险）";
+                    allOff ??= new List<EligibleMonsterEval>(eligibleMonsters);
+                    allOff[i] = new EligibleMonsterEval(altM, MonsterDiceModel.GetDistribution(altM), eligibleMonsters[i].DisplayName, eligibleMonsters[i].CanInitiateCombat)
+                        .WithSourceIndex(i);
+                }
+                if (allOff != null && RaisesThreat(allOff, players))
+                    return "待定（怪物技能冷却未知，未施法分支可能提高风险）";
+            }
+
+            // R6-4: Unknown Phoenix (1053) HP — test crossing-half-HP (+2 move) branch.
+            if (hasUnknownPhoenixHp)
+            {
+                factorCount++;
+                var altList = new List<EligibleMonsterEval>(eligibleMonsters);
+                for (int i = 0; i < eligibleMonsters.Count; i++)
+                {
+                    var m = eligibleMonsters[i].EvalState;
+                    if (m.HeroId != MonsterDiceModel.HeroIdPhoenix_1053 ||
+                        (m.HasHp && m.Hp > 0 && m.MaxHp > 0) ||
+                        (m.HasHp && m.Hp == 1)) continue;
+                    var altM = CloneForUpcomingTurn(m, eligibleMonsters[i].DisplayName, eligibleMonsters[i].CanInitiateCombat);
+                    altM.HasHp = true;
+                    altM.MaxHp = 10;
+                    altM.Hp = 6; // 6 - ceil(6/10) = 5 <= 5 -> WillPhoenixCrossHalfHpAtTurnStart == true
+                    altList[i] = new EligibleMonsterEval(altM, MonsterDiceModel.GetDistribution(altM), eligibleMonsters[i].DisplayName, eligibleMonsters[i].CanInitiateCombat)
+                        .WithSourceIndex(i);
+                }
+                if (RaisesThreat(altList, players))
+                    return "待定（失控凤凰血量未知，浴火+2移速分支可能提高风险）";
+            }
+
+            // R6-3a: Incomplete teammate buff inventory cannot certify a combat blocker (could hold stealth 1270202).
+            if (hasIncompleteTeammateBlocker)
+            {
+                factorCount++;
+                var altPlayers = ClonePlayersList(players);
+                for (int i = 0; i < altPlayers.Count; i++)
+                {
+                    var p = altPlayers[i];
+                    if (p != null && i != localPlayerIdx && p.IsAlive && p.CanBeAttacked && !p.HasCompleteBuffInventory)
+                        p.CanBeAttacked = false;
+                }
+                if (RaisesThreat(eligibleMonsters, altPlayers))
+                    return "待定（队友状态未完整，可能无法阻挡怪物追击）";
+            }
+
+            // R6-3b: Incomplete player buff inventory cannot certify absence of 1018/1047 chase marks.
+            if (hasUnmarkedIncomplete1018)
+            {
+                factorCount++;
+                for (int i = 0; i < players.Count; i++)
+                {
+                    var p = players[i];
+                    if (p == null || !p.IsAlive || p.HasProblemStudentMark || p.HasCompleteBuffInventory) continue;
+                    var altPlayers = ClonePlayersList(players);
+                    altPlayers[i].HasProblemStudentMark = true;
+                    if (RaisesThreat(eligibleMonsters, altPlayers))
+                        return "待定（玩家标记状态未完整，怪物可能转向追击）";
+                }
+            }
+            if (hasUnmarkedIncomplete1047)
+            {
+                factorCount++;
+                for (int i = 0; i < players.Count; i++)
+                {
+                    var p = players[i];
+                    if (p == null || !p.IsAlive || p.HasMandarinDuckMark || p.HasCompleteBuffInventory) continue;
+                    var altPlayers = ClonePlayersList(players);
+                    altPlayers[i].HasMandarinDuckMark = true;
+                    if (RaisesThreat(eligibleMonsters, altPlayers))
+                        return "待定（玩家标记状态未完整，怪物可能转向追击）";
+                }
+            }
+
+            // R6-3c: Unconfirmed zero CrimeNum cannot certify immunity against restricted 1067/1068 monsters.
+            if (hasUnconfirmedZeroCrime)
+            {
+                factorCount++;
+                var altPlayers = ClonePlayersList(players);
+                altPlayers[localPlayerIdx].CrimeNum = 1;
+                altPlayers[localPlayerIdx].HasCrimeNum = true;
+                if (RaisesThreat(eligibleMonsters, altPlayers))
+                    return "待定（罪证状态未完整，受限怪物可能触发追击）";
+            }
+
+            // R6-5: Unreadable fork/corridor facing (empty FrontNodeIds and invalid FromLandId).
+            if (hasUnreadableFacing)
+            {
+                for (int i = 0; i < eligibleMonsters.Count; i++)
+                {
+                    var m = eligibleMonsters[i].EvalState;
+                    if (!eligibleMonsters[i].CanInitiateCombat ||
+                        board.IsValidNeighbor(m.CurrentLandId, m.FromLandId) ||
+                        HasValidFrontNeighbor(board, m.CurrentLandId, m.FrontNodeIds)) continue;
+                    var neighbors = board.GetValidNeighbors(m.CurrentLandId);
+                    if (neighbors.Count < 2) continue;
+                    for (int ni = 0; ni < neighbors.Count; ni++)
+                    {
+                        var altM = CloneForUpcomingTurn(m, eligibleMonsters[i].DisplayName, eligibleMonsters[i].CanInitiateCombat);
+                        altM.FrontNodeIds = new[] { neighbors[ni] };
+                        if (RaisesThreat(CloneEligibleListWithOverride(eligibleMonsters, i, altM), players))
+                            return "待定（怪物朝向未读取，其他可行方向可能提高风险）";
+                    }
+                }
+            }
+
+            // Combined worst-case check when multiple epistemic unknowns co-occur.
+            if (factorCount >= 2)
+            {
+                var combMonsters = new List<EligibleMonsterEval>(eligibleMonsters);
+                for (int i = 0; i < eligibleMonsters.Count; i++)
+                {
+                    var m = eligibleMonsters[i].EvalState;
+                    bool modCd = !m.ActiveSkillCooldownKnown && m.ActiveSkillCooldownRemaining <= 0 &&
+                        ((m.HeroId == MonsterDiceModel.HeroIdCrane_1045 && (difficulty < 0 || difficulty >= MonsterDiceModel.CraneTeleportMinDifficulty)) ||
+                         (m.HeroId == MonsterDiceModel.HeroIdSwallow_1043 && difficulty != 0));
+                    bool modPh = m.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 && (!m.HasHp || m.Hp <= 0 || m.MaxHp <= 0) && !(m.HasHp && m.Hp == 1);
+                    if (!modCd && !modPh) continue;
+                    var altM = CloneForUpcomingTurn(m, eligibleMonsters[i].DisplayName, eligibleMonsters[i].CanInitiateCombat);
+                    if (modCd) { altM.ActiveSkillCooldownKnown = true; altM.ActiveSkillCooldownRemaining = 2; }
+                    if (modPh) { altM.HasHp = true; altM.MaxHp = 10; altM.Hp = 6; }
+                    combMonsters[i] = new EligibleMonsterEval(altM, MonsterDiceModel.GetDistribution(altM), eligibleMonsters[i].DisplayName, eligibleMonsters[i].CanInitiateCombat)
+                        .WithSourceIndex(i);
+                }
+                var combPlayers = ClonePlayersList(players);
+                for (int i = 0; i < combPlayers.Count; i++)
+                {
+                    var p = combPlayers[i];
+                    if (p == null || !p.IsAlive) continue;
+                    if (i != localPlayerIdx && p.CanBeAttacked && !p.HasCompleteBuffInventory) p.CanBeAttacked = false;
+                }
+                var clp = combPlayers[localPlayerIdx];
+                if (clp != null)
+                {
+                    if (has1018 && !clp.HasProblemStudentMark && !clp.HasCompleteBuffInventory) clp.HasProblemStudentMark = true;
+                    if (has1047 && !clp.HasMandarinDuckMark && !clp.HasCompleteBuffInventory) clp.HasMandarinDuckMark = true;
+                    if (hasUnconfirmedZeroCrime) { clp.CrimeNum = 1; clp.HasCrimeNum = true; }
+                }
+                if (RaisesThreat(combMonsters, combPlayers))
+                    return "待定（存在多项未完整战斗状态，实际风险可能偏高）";
+            }
+
+            return null;
         }
 
         /// <summary>Binary-compatible v1.1.6 forwarding overload (R1-L5).</summary>
@@ -302,11 +631,15 @@ namespace MonsterPathPredictor.Core
                     if (conflictingIds.Contains(id)) continue;
                     if (uniqueById.TryGetValue(id, out var prev))
                     {
-                        if (!AreSemanticallyEquivalentMonsters(prev, m))
+                        if (!AreSemanticallyEquivalentMonsters(prev, m, compareDisplayName: false))
                         {
                             conflictingIds.Add(id);
                             uniqueById.Remove(id);
                             hasConflictingDuplicates = true;
+                        }
+                        else if (string.IsNullOrEmpty(prev.DisplayName) && !string.IsNullOrEmpty(m.DisplayName))
+                        {
+                            uniqueById[id] = m;
                         }
                         continue;
                     }
@@ -348,15 +681,27 @@ namespace MonsterPathPredictor.Core
             if (m.IsCurrentlyActing || m.HasActedThisRound) return;
 
             // v1.4.0: Off-board unplaced monsters cannot act immediately in standard play; omit them from landing forecasts.
+            // R6-8: Share unresolved off-board accounting with runtime tracker for pursuit evaluation (PreserveRosterIncompleteness).
+            bool hasModeledSkill = MonsterDiceModel.HasUpcomingModeledActiveSkill(m.HeroId) ||
+                                   MonsterDiceModel.HasModeledDirectDamageAbility(m.HeroId);
             if (m.CurrentLandId < 0 || !board.Contains(m.CurrentLandId))
             {
+                bool offBoardSkillCanTrigger = hasModeledSkill &&
+                    !m.IsDormantSleeping &&
+                    !m.ActiveSkillDisabledThisRound &&
+                    (!m.ActiveSkillCooldownKnown || m.ActiveSkillCooldownRemaining <= 0);
+                if (m.HasUnresolvedCombatState || offBoardSkillCanTrigger)
+                {
+                    hasUnresolvedMonsterFields = true;
+                }
                 return;
             }
 
-            // R2-H1a / R3-M1: Propagate unresolved combat/movement/buff/haste state on living, unacted, on-board monsters
-            // BEFORE dormant/combat-capability exits (e.g. unacted 1032 with ImmovableZero & partial buff inventory,
-            // unknown 1004 sleep phase, 1068/1067 unlock, or unreadable AddMove).
-            if (m.HasUnresolvedCombatState || !m.HasCompleteBuffInventory || !m.HasLonelyHasteKnown)
+            // R2-H1a / R3-M1 / R6-7: Propagate unresolved combat/movement/buff/haste state on living, unacted, on-board
+            // monsters BEFORE dormant/combat-capability exits (catching locked 1032 & dormant 1004), while exempting
+            // permanently non-attacking, skill-less monsters (e.g. 1001 thief) from partial-buff inventory downgrades.
+            bool permanentlyHarmless = !hasModeledSkill && (m.IsThief || MonsterDiceModel.IsNonMovementCombatHero(m.HeroId));
+            if (m.HasUnresolvedCombatState || (!permanentlyHarmless && (!m.HasCompleteBuffInventory || !m.HasLonelyHasteKnown)))
             {
                 hasUnresolvedMonsterFields = true;
             }
@@ -364,8 +709,6 @@ namespace MonsterPathPredictor.Core
             if (m.IsDormantSleeping) return;
             bool canCombat = m.InitiatesMovementCombat &&
                              MonsterDiceModel.CanInitiateMovementCombat(m.HeroId, m.IsNormalAggressive, m.IsThief, m.DiceMode);
-            bool hasModeledSkill = MonsterDiceModel.HasUpcomingModeledActiveSkill(m.HeroId) ||
-                                   MonsterDiceModel.HasModeledDirectDamageAbility(m.HeroId);
             if (!canCombat && !hasModeledSkill) return;
 
             var dist = MonsterDiceModel.GetDistribution(m);
@@ -380,7 +723,7 @@ namespace MonsterPathPredictor.Core
             list.Add(new EligibleMonsterEval(evalState, dist, displayName, canCombat));
         }
 
-        internal static bool AreSemanticallyEquivalentMonsters(MonsterState a, MonsterState b)
+        internal static bool AreSemanticallyEquivalentMonsters(MonsterState a, MonsterState b, bool compareDisplayName = true)
         {
             if (ReferenceEquals(a, b)) return true;
             if (a == null || b == null) return false;
@@ -395,7 +738,7 @@ namespace MonsterPathPredictor.Core
             string nameA = !string.IsNullOrEmpty(a.DisplayName) ? a.DisplayName : (a.Name ?? string.Empty);
             string nameB = !string.IsNullOrEmpty(b.DisplayName) ? b.DisplayName : (b.Name ?? string.Empty);
             if (phoenixHpChanged ||
-                !string.Equals(nameA, nameB, StringComparison.Ordinal) ||
+                (compareDisplayName && !string.Equals(nameA, nameB, StringComparison.Ordinal)) ||
                 a.HeroId != b.HeroId ||
                 aAlive != bAlive ||
                 a.IsNormalAggressive != b.IsNormalAggressive ||
@@ -454,6 +797,32 @@ namespace MonsterPathPredictor.Core
             int cmp = rankA.CompareTo(rankB);
             if (cmp != 0) return cmp;
             return MonsterActionOrder.CompareBaseRoundPriority(a.EvalState, b.EvalState);
+        }
+
+        internal static MonsterState CloneMonsterForDuelSurvivalUnlock(MonsterState src)
+        {
+            if (src == null) return null;
+            var clone = CloneForUpcomingTurn(src, src.DisplayName ?? src.Name ?? string.Empty, src.InitiatesMovementCombat);
+            if (src.HeroId == 1068 && src.RequiresCrimeTarget)
+            {
+                clone.RequiresCrimeTarget = false;
+            }
+            else if (src.HeroId == MonsterDiceModel.HeroIdPhoenix_1053)
+            {
+                clone.ExtraAddMovePoint += MonsterDiceModel.PhoenixLowHpMoveBonus;
+                int maxHp = src.MaxHp > 1 ? src.MaxHp : 10;
+                clone.HasHp = true;
+                clone.MaxHp = maxHp;
+                clone.Hp = Math.Max(1, maxHp / 2);
+            }
+            else if (src.HeroId == MonsterDiceModel.HeroIdGawuKid_1071)
+            {
+                int maxHp = src.MaxHp > 1 ? src.MaxHp : 10;
+                clone.HasHp = true;
+                clone.MaxHp = maxHp;
+                clone.Hp = Math.Max(1, maxHp / 2);
+            }
+            return clone;
         }
 
         private static MonsterState CloneForUpcomingTurn(MonsterState src, string displayName, bool canInitiateCombat)
@@ -622,6 +991,7 @@ namespace MonsterPathPredictor.Core
                 CanBeAttacked = p.CanBeAttacked,
                 Gold = p.Gold,
                 CrimeNum = p.CrimeNum,
+                HasCrimeNum = p.HasCrimeNum,
                 HasProblemStudentMark = p.HasProblemStudentMark,
                 HasMandarinDuckMark = p.HasMandarinDuckMark,
                 IsPresenceQuarantined = p.IsPresenceQuarantined
@@ -1027,6 +1397,13 @@ namespace MonsterPathPredictor.Core
                 hasLines = true;
                 hasBodyLines = true;
             }
+            else if (hasBodyLines && summary.HasUnresolvedThreats && summary.HasOtherUnresolvedThreats &&
+                     !string.IsNullOrEmpty(summary.QualificationNote))
+            {
+                if (hasLines) sb.Append('\n');
+                sb.Append('!').Append(summary.QualificationNote);
+                hasLines = true;
+            }
             if (!hasBodyLines && hideDirectDamage)
             {
                 // Preserve tile severity rating even when direct-damage lines are hidden (never mislabel as "安全").
@@ -1400,7 +1777,8 @@ namespace MonsterPathPredictor.Core
                       .Append(p.CanBeAttacked ? '1' : '0')
                       .Append(p.IsPresenceQuarantined ? '1' : '0')
                       .Append(p.HasProblemStudentMark ? '1' : '0')
-                      .Append(p.HasMandarinDuckMark ? '1' : '0').Append(':')
+                      .Append(p.HasMandarinDuckMark ? '1' : '0')
+                      .Append(p.HasCrimeNum ? '1' : '0').Append(':')
                       .Append(p.Gold).Append(':').Append(p.CrimeNum).Append(';');
                 }
             }

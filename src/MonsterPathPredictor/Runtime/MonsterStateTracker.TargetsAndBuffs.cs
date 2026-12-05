@@ -476,6 +476,7 @@ namespace MonsterPathPredictor.Runtime
                     cache.HasCrimeNum = true;
                     cache.CrimeNum = crimeOpt.Value;
                 }
+                bool hasRawCrimeNum = crimeOpt.HasValue || cache.HasCrimeNum;
                 int rawCrimeBaseline = crimeOpt ?? (cache.HasCrimeNum ? cache.CrimeNum : 0);
                 int crimeNum = MonsterProjectionRules.ResolveEffectiveCrimeNum(rawCrimeBaseline, crimeFromBuff);
                 if (!awaitingHeroReplacement && liveNotSelectReadOk && anyBuffSourceRead && crimeOpt.HasValue)
@@ -619,6 +620,7 @@ namespace MonsterPathPredictor.Runtime
                     CanBeAttacked = !rawNotSelect && !hasUnchallengeableStealth && !quarantined && !confirmedAbsent,
                     Gold = gold,
                     CrimeNum = crimeNum,
+                    HasCrimeNum = hasRawCrimeNum || crimeFromBuff > 0,
                     HasProblemStudentMark = hasProblemStudent,
                     HasMandarinDuckMark = hasMandarinDuck,
                     // Preserve quarantine independently of HP so unseen hidden HP=0 heroes remain quarantined

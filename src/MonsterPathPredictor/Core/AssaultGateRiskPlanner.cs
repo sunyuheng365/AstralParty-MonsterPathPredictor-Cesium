@@ -252,14 +252,8 @@ namespace MonsterPathPredictor.Core
 
             if (logicalMonsters == null || logicalMonsters.Count == 0)
             {
-                for (int i = 0; i < displayedMonsterIds.Count; i++)
-                {
-                    if (displayedMonsterIds[i] > 0)
-                    {
-                        hasUnresolvedOrAmbiguous = true;
-                        break;
-                    }
-                }
+                if (displayedMonsterIds.Count > 0)
+                    hasUnresolvedOrAmbiguous = true;
                 return;
             }
 
@@ -272,7 +266,7 @@ namespace MonsterPathPredictor.Core
                 {
                     var mb = logicalMonsters[b];
                     if (mb == null || mb.MonsterId != ma.MonsterId) continue;
-                    if (!LandingThreatPredictor.AreSemanticallyEquivalentMonsters(ma, mb))
+                    if (!LandingThreatPredictor.AreSemanticallyEquivalentMonsters(ma, mb, compareDisplayName: false))
                     {
                         hasUnresolvedOrAmbiguous = true;
                         break;
@@ -283,7 +277,13 @@ namespace MonsterPathPredictor.Core
             for (int i = 0; i < displayedMonsterIds.Count; i++)
             {
                 long mid = displayedMonsterIds[i];
-                if (mid <= 0 || outMonsterLandMap.ContainsKey(mid)) continue;
+                if (mid <= 0)
+                {
+                    // Match AssaultGateRiskOverlay.CollectVisibleMonsterItems: invalid/missing row IDs flag incompleteness (Astra R6-8).
+                    hasUnresolvedOrAmbiguous = true;
+                    continue;
+                }
+                if (outMonsterLandMap.ContainsKey(mid)) continue;
                 MonsterState firstMatch = null;
                 bool conflicted = false;
                 for (int j = 0; j < logicalCount; j++)
@@ -294,7 +294,7 @@ namespace MonsterPathPredictor.Core
                     {
                         firstMatch = m;
                     }
-                    else if (!LandingThreatPredictor.AreSemanticallyEquivalentMonsters(firstMatch, m))
+                    else if (!LandingThreatPredictor.AreSemanticallyEquivalentMonsters(firstMatch, m, compareDisplayName: false))
                     {
                         conflicted = true;
                         break;
@@ -350,6 +350,87 @@ namespace MonsterPathPredictor.Core
                 threatRosterIncomplete: false);
         }
 
+        internal static bool CanSelectedTargetUnlockOnDuelDamage(MonsterState target)
+        {
+            if (target == null || (target.HasHp && target.Hp <= 0) ||
+                target.IsCurrentlyActing || target.HasActedThisRound)
+            {
+                return false;
+            }
+            if (target.HasHp && target.Hp <= 1)
+                return false;
+            if (target.HeroId == 1068 && target.RequiresCrimeTarget)
+                return true;
+            if ((target.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 ||
+                 target.HeroId == MonsterDiceModel.HeroIdGawuKid_1071) &&
+                (!target.HasHp || target.MaxHp <= 0 || (long)target.Hp * 2L > target.MaxHp))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        internal static LandingTileThreatSummary AdjustSummaryForSelectedTarget(
+            BoardGraph board,
+            IReadOnlyList<MonsterState> logicalMonsters,
+            IReadOnlyList<TrackedPlayer> players,
+            long localPlayerId,
+            long targetMonsterId,
+            LandingTileThreatSummary baseSummary,
+            LandingEvaluationContext ctx,
+            bool effectiveIncomplete)
+        {
+            if (baseSummary == null) return null;
+            var summary = baseSummary;
+            if (effectiveIncomplete && !summary.HasUnresolvedThreats)
+            {
+                summary = summary.WithUnresolvedQualification();
+            }
+            if (summary.HasUnresolvedThreats || board == null || logicalMonsters == null || players == null || targetMonsterId <= 0)
+                return summary;
+
+            MonsterState target = null;
+            for (int i = 0; i < logicalMonsters.Count; i++)
+            {
+                var m = logicalMonsters[i];
+                if (m != null && m.MonsterId == targetMonsterId)
+                {
+                    target = m;
+                    break;
+                }
+            }
+            if (!CanSelectedTargetUnlockOnDuelDamage(target) || !board.Contains(target.CurrentLandId))
+                return summary;
+
+            var unlocked = LandingThreatPredictor.CloneMonsterForDuelSurvivalUnlock(target);
+            var altMonsters = new List<MonsterState>(logicalMonsters.Count);
+            for (int i = 0; i < logicalMonsters.Count; i++)
+            {
+                var m = logicalMonsters[i];
+                altMonsters.Add(m != null && m.MonsterId == targetMonsterId ? unlocked : m);
+            }
+            var altCtx = new LandingEvaluationContext
+            {
+                Difficulty = ctx != null ? ctx.Difficulty : -1,
+                MapId = ctx != null ? ctx.MapId : -1,
+                TileStops = ctx != null ? ctx.TileStops : null,
+                TileLandTypes = ctx != null ? ctx.TileLandTypes : null,
+                TileBrewHealTotals = ctx != null ? ctx.TileBrewHealTotals : null,
+                SuppressLandingTileEffects = true,
+                PreserveRosterIncompleteness = false
+            };
+            var altSummary = LandingThreatPredictor.EvaluateCandidate(
+                board, altMonsters, players, localPlayerId, target.CurrentLandId,
+                LandingThreatPredictor.DefaultMaxDisplayEntries, threatRosterIncomplete: false, altCtx);
+            if (LandingThreatPredictor.IsStrictlyHigherCandidateThreat(altSummary, summary))
+            {
+                return summary.WithUnresolvedQualification(
+                    LandingThreatPredictor.DefaultMaxDisplayEntries,
+                    "待定（若迎战且未击杀该目标，战后可能解锁或强化追击）");
+            }
+            return summary;
+        }
+
         public static Dictionary<long, LandingTileThreatSummary> EvaluateMonsters(
             BoardGraph board,
             IReadOnlyList<MonsterState> logicalMonsters,
@@ -380,13 +461,20 @@ namespace MonsterPathPredictor.Core
                 LandingThreatPredictor.DefaultMaxDisplayEntries, effectiveIncomplete, ctx);
             var byLand = new Dictionary<int, LandingTileThreatSummary>(summaries.Count);
             IndexSummariesByLand(summaries, byLand);
+            var usedInstances = new HashSet<LandingTileThreatSummary>();
             foreach (var kv in monsterLandMap)
             {
-                if (byLand.TryGetValue(kv.Value, out var summary) && summary != null)
+                if (byLand.TryGetValue(kv.Value, out var baseSummary) && baseSummary != null)
                 {
-                    if (effectiveIncomplete && summary.Severity == LandingThreatSeverity.Safe)
-                        summary = summary.WithSafeDowngradedToUncertain();
-                    result[kv.Key] = summary;
+                    var perTarget = AdjustSummaryForSelectedTarget(
+                        board, logicalMonsters, players, localPlayerId, kv.Key, baseSummary, ctx, effectiveIncomplete);
+                    // Avoid aliasing one summary instance across distinct stacked monsters on the same tile (Astra R6-1).
+                    if (!usedInstances.Add(perTarget))
+                    {
+                        perTarget = LandingThreatPredictor.WithFormattedCard(perTarget, LandingThreatPredictor.DefaultMaxDisplayEntries);
+                        usedInstances.Add(perTarget);
+                    }
+                    result[kv.Key] = perTarget;
                 }
             }
             return result;

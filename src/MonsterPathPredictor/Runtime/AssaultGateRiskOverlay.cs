@@ -81,6 +81,9 @@ namespace MonsterPathPredictor.Runtime
         private readonly Dictionary<long, int> _monsterLandMap = new Dictionary<long, int>(12);
         private readonly List<int> _uniqueLandIdsBuf = new List<int>(12);
         private readonly Dictionary<int, LandingTileThreatSummary> _summaryByLand = new Dictionary<int, LandingTileThreatSummary>(12);
+        private readonly Dictionary<long, LandingTileThreatSummary> _summaryByMonster = new Dictionary<long, LandingTileThreatSummary>(12);
+        private IReadOnlyList<LandingTileThreatSummary> _lastBaseSummariesRef;
+        private bool _lastSummaryByMonsterIncomplete;
         private readonly List<AssaultGateRect> _obstaclesBuf = new List<AssaultGateRect>(12);
 
         private bool _hasActivePursuit;
@@ -173,6 +176,15 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        private void ClearThreatCaches()
+        {
+            _threatCache.Clear();
+            _summaryByLand.Clear();
+            _summaryByMonster.Clear();
+            _lastBaseSummariesRef = null;
+            _lastSummaryByMonsterIncomplete = false;
+        }
+
         private void ClearTransientReferences()
         {
             _pruneBuf.Clear();
@@ -181,6 +193,9 @@ namespace MonsterPathPredictor.Runtime
             _monsterLandMap.Clear();
             _uniqueLandIdsBuf.Clear();
             _summaryByLand.Clear();
+            _summaryByMonster.Clear();
+            _lastBaseSummariesRef = null;
+            _lastSummaryByMonsterIncomplete = false;
             _obstaclesBuf.Clear();
             _evalContext.CandidateSpecs = null;
             _evalContext.TileStops = null;
@@ -241,7 +256,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 CloseActivePursuitSession();
                 HideTrackedSlots();
-                _threatCache.Clear();
+                ClearThreatCaches();
                 return;
             }
 
@@ -251,7 +266,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 CloseActivePursuitSession();
                 HideTrackedSlots();
-                _threatCache.Clear();
+                ClearThreatCaches();
                 return;
             }
 
@@ -260,7 +275,7 @@ namespace MonsterPathPredictor.Runtime
                 CloseActivePursuitSession();
                 HideTrackedSlots();
                 HideListItemBadges(list);
-                _threatCache.Clear();
+                ClearThreatCaches();
                 return;
             }
 
@@ -298,7 +313,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 HideTrackedSlots();
                 HideListItemBadges(list);
-                if (!showHints) _threatCache.Clear();
+                if (!showHints) ClearThreatCaches();
                 return;
             }
 
@@ -340,9 +355,27 @@ namespace MonsterPathPredictor.Runtime
                 LandingThreatPredictor.DefaultMaxDisplayEntries,
                 threatRosterIncomplete: effectiveIncomplete,
                 _evalContext);
-            AssaultGateRiskPlanner.IndexSummariesByLand(summaries, _summaryByLand);
+            if (!ReferenceEquals(summaries, _lastBaseSummariesRef) || _lastSummaryByMonsterIncomplete != effectiveIncomplete)
+            {
+                _summaryByMonster.Clear();
+                _lastBaseSummariesRef = summaries;
+                _lastSummaryByMonsterIncomplete = effectiveIncomplete;
+                AssaultGateRiskPlanner.IndexSummariesByLand(summaries, _summaryByLand);
+            }
+            for (int i = 0; i < _visibleItemsBuf.Count; i++)
+            {
+                var btn = _visibleItemsBuf[i];
+                if (btn == null || btn.isDisposed || !(btn.data is long mid) || mid <= 0) continue;
+                if (_summaryByMonster.ContainsKey(mid)) continue;
+                if (_monsterLandMap.TryGetValue(mid, out int lid) &&
+                    _summaryByLand.TryGetValue(lid, out var baseSum) && baseSum != null)
+                {
+                    _summaryByMonster[mid] = AssaultGateRiskPlanner.AdjustSummaryForSelectedTarget(
+                        board, logicalMonsters, players, localPlayerId, mid, baseSum, _evalContext, effectiveIncomplete);
+                }
+            }
 
-            ApplyBadgesToVisibleItems(_visibleItemsBuf, _monsterLandMap, _summaryByLand, effectiveIncomplete);
+            ApplyBadgesToVisibleItems(_visibleItemsBuf, _summaryByMonster, effectiveIncomplete);
             PruneAndHideStaleSlots(_visibleItemsBuf);
         }
 
@@ -738,8 +771,7 @@ namespace MonsterPathPredictor.Runtime
 
         private void ApplyBadgesToVisibleItems(
             List<UIButton_MonsterItem> items,
-            Dictionary<long, int> monsterLandMap,
-            Dictionary<int, LandingTileThreatSummary> summaryByLand,
+            Dictionary<long, LandingTileThreatSummary> summaryByMonster,
             bool threatRosterIncomplete)
         {
             for (int i = 0; i < items.Count; i++)
@@ -747,8 +779,8 @@ namespace MonsterPathPredictor.Runtime
                 var btn = items[i];
                 if (btn == null || btn.isDisposed) continue;
                 if (!(btn.data is long mid) || mid <= 0 ||
-                    !monsterLandMap.TryGetValue(mid, out int landId) ||
-                    !summaryByLand.TryGetValue(landId, out var summary) ||
+                    !_monsterLandMap.ContainsKey(mid) ||
+                    !summaryByMonster.TryGetValue(mid, out var summary) ||
                     summary == null)
                 {
                     HideItemBadge(btn);

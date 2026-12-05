@@ -777,16 +777,28 @@ namespace MonsterPathPredictor.Core
         {
             if (HasUnresolvedThreats || Severity != LandingThreatSeverity.Safe)
                 return this;
-            string note = string.IsNullOrEmpty(QualificationNote)
-                ? "待定（怪物快照未完整）"
-                : QualificationNote;
+            return WithUnresolvedQualification(maxDisplayEntries, "待定（怪物快照未完整）");
+        }
+
+        internal LandingTileThreatSummary WithUnresolvedQualification(
+            int maxDisplayEntries = LandingThreatPredictor.DefaultMaxDisplayEntries,
+            string reasonNote = null)
+        {
+            string note = !string.IsNullOrEmpty(QualificationNote)
+                ? QualificationNote
+                : (!string.IsNullOrEmpty(reasonNote)
+                    ? reasonNote
+                    : (Severity == LandingThreatSeverity.Safe ? "待定（怪物快照未完整）" : "仅含已知状态，实际风险待确认"));
+            if (HasUnresolvedThreats && HasOtherUnresolvedThreats && !string.IsNullOrEmpty(QualificationNote))
+                return this;
+            bool exactCertain = IsAnyAttackExactCertain && AnyAttackProbability >= 1.0 - 1e-12;
             var copy = new LandingTileThreatSummary(
                 CandidateLandId,
                 Entries,
                 ConditionalThreats,
                 AnyAttackProbability,
                 HasAnyPositiveSupport,
-                IsAnyAttackExactCertain,
+                exactCertain,
                 HasEarlierStackedDefender,
                 hasUnresolvedThreats: true,
                 IsConditionalOnCurrentStatus,

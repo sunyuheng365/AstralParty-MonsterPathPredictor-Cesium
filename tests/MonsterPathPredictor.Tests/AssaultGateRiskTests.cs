@@ -488,6 +488,189 @@ namespace MonsterPathPredictor.Tests
         }
 
         [Fact]
+        public void EvaluateMonsters_R6SemanticDeepAudit_CoversDuelUnlock_CraneCd_PlayerUnknowns_PhoenixHp_ForkFacing_AndParity()
+        {
+            // R6-1: On a 3-tile loop, selecting unacted crime-restricted 1068 (full HP) vs co-located acted 1002
+            // produces distinct summaries: 1068 -> Uncertain (unlocks on surviving 5 damage), acted 1002 -> Safe.
+            var loop3 = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(1, new[] { 2, 3 }),
+                new LandNodeSnapshot(2, new[] { 3, 1 }),
+                new LandNodeSnapshot(3, new[] { 1, 2 })
+            });
+            var zeroCrimePlayer = new[]
+            {
+                new TrackedPlayer
+                {
+                    PlayerId = 1, LandId = 2, IsAlive = true, IsTargetable = true, CanBeAttacked = true,
+                    HasHp = true, Hp = 10, MaxHp = 10, HasCompleteBuffInventory = true, CrimeNum = 0, HasCrimeNum = true
+                }
+            };
+            var restricted1068 = new MonsterState
+            {
+                MonsterId = 10, HeroId = 1068, CurrentLandId = 1, TurnStartLandId = 1, FromLandId = 3,
+                FrontNodeIds = new[] { 2 }, HasActedThisRound = false, IsNormalAggressive = true,
+                InitiatesMovementCombat = true, RequiresCrimeTarget = true, HasHp = true, Hp = 12, MaxHp = 12
+            };
+            var actedSibling = new MonsterState
+            {
+                MonsterId = 11, HeroId = 1002, CurrentLandId = 1, TurnStartLandId = 1, HasActedThisRound = true,
+                HasHp = true, Hp = 6, MaxHp = 6
+            };
+            var r61 = AssaultGateRiskPlanner.EvaluateMonsters(loop3, new[] { restricted1068, actedSibling }, zeroCrimePlayer, 1, new long[] { 10, 11 });
+            Assert.NotSame(r61[10], r61[11]);
+            Assert.Equal(LandingThreatSeverity.Uncertain, r61[10].Severity);
+            Assert.DoesNotContain("安全", r61[10].FormattedCardText);
+            Assert.Equal(LandingThreatSeverity.Safe, r61[11].Severity);
+
+            // Two identical acted siblings sharing a tile also get distinct summary instances.
+            var actedSibling2 = new MonsterState { MonsterId = 12, HeroId = 1002, CurrentLandId = 1, HasActedThisRound = true, HasHp = true, Hp = 6, MaxHp = 6 };
+            var r61Dup = AssaultGateRiskPlanner.EvaluateMonsters(loop3, new[] { actedSibling, actedSibling2 }, zeroCrimePlayer, 1, new long[] { 11, 12 });
+            Assert.NotSame(r61Dup[11], r61Dup[12]);
+
+            // R6-2: Unknown Crane (1045) cooldown cannot certify a fictitious teammate blocker on tile 2.
+            var line25 = BuildLineBoard(25);
+            var playersWithMate = new[]
+            {
+                new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 25, IsAlive = true, IsTargetable = true, CanBeAttacked = true, HasHp = true, Hp = 10, MaxHp = 10, HasCompleteBuffInventory = true },
+                new TrackedPlayer { PlayerId = 2, Slot = 1, LandId = 20, BornLandId = 2, IsAlive = true, IsTargetable = true, CanBeAttacked = true, HasHp = true, Hp = 10, MaxHp = 10, HasCompleteBuffInventory = true }
+            };
+            var craneUnknownCd = new MonsterState
+            {
+                MonsterId = 20, HeroId = MonsterDiceModel.HeroIdCrane_1045, CurrentLandId = 20, TurnStartLandId = 20,
+                FromLandId = 19, FrontNodeIds = new[] { 21 }, ActionOrderRank = 1,
+                HasActedThisRound = false, IsNormalAggressive = true, InitiatesMovementCombat = true,
+                ActiveSkillCooldownKnown = false, ActiveSkillCooldownRemaining = 0, HasHp = true, Hp = 10, MaxHp = 10
+            };
+            var guard1 = new MonsterState
+            {
+                MonsterId = 21, HeroId = 1002, CurrentLandId = 1, TurnStartLandId = 1, FromLandId = -1,
+                FrontNodeIds = new[] { 2 }, ActionOrderRank = 2,
+                HasActedThisRound = false, IsNormalAggressive = true, InitiatesMovementCombat = true, HasHp = true, Hp = 10, MaxHp = 10
+            };
+            var target4 = new MonsterState { MonsterId = 22, HeroId = 1002, CurrentLandId = 4, HasActedThisRound = true, HasHp = true, Hp = 6, MaxHp = 6 };
+            var r62 = AssaultGateRiskPlanner.EvaluateMonsters(line25, new[] { craneUnknownCd, guard1, target4 }, playersWithMate, 1, new long[] { 22 }, difficulty: 2);
+            Assert.Equal(LandingThreatSeverity.Uncertain, r62[22].Severity);
+
+            // R6-3a: Teammate on tile 2 with incomplete buffs cannot certify blocking guard on tile 1.
+            var incompleteMate = new[]
+            {
+                new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 25, IsAlive = true, IsTargetable = true, CanBeAttacked = true, HasHp = true, Hp = 10, MaxHp = 10, HasCompleteBuffInventory = true },
+                new TrackedPlayer { PlayerId = 2, Slot = 1, LandId = 2, IsAlive = true, IsTargetable = true, CanBeAttacked = true, HasHp = true, Hp = 10, MaxHp = 10, HasCompleteBuffInventory = false }
+            };
+            var r63a = AssaultGateRiskPlanner.EvaluateMonsters(line25, new[] { guard1, target4 }, incompleteMate, 1, new long[] { 22 });
+            Assert.Equal(LandingThreatSeverity.Uncertain, r63a[22].Severity);
+
+            // R6-3b: Incomplete local buff inventory against 1018 (and 1047) cannot certify missing chase mark.
+            var incompleteSelf = new[]
+            {
+                new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 25, IsAlive = true, IsTargetable = true, CanBeAttacked = true, HasHp = true, Hp = 10, MaxHp = 10, HasCompleteBuffInventory = false }
+            };
+            var m1018 = new MonsterState
+            {
+                MonsterId = 30, HeroId = 1018, CurrentLandId = 11, TurnStartLandId = 11, FromLandId = 10,
+                FrontNodeIds = new[] { 12 }, HasActedThisRound = false, IsNormalAggressive = true,
+                InitiatesMovementCombat = true, ChasesProblemStudent = true, HasHp = true, Hp = 10, MaxHp = 10
+            };
+            var target10 = new MonsterState { MonsterId = 31, HeroId = 1002, CurrentLandId = 10, HasActedThisRound = true, HasHp = true, Hp = 6, MaxHp = 6 };
+            Assert.Equal(LandingThreatSeverity.Uncertain,
+                AssaultGateRiskPlanner.EvaluateMonsters(line25, new[] { m1018, target10 }, incompleteSelf, 1, new long[] { 31 })[31].Severity);
+
+            // R6-3c: Unknown raw CrimeNum (HasCrimeNum=false) against adjacent restricted 1068 -> Uncertain.
+            var unknownCrimeSelf = new[]
+            {
+                new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 25, IsAlive = true, IsTargetable = true, CanBeAttacked = true, HasHp = true, Hp = 10, MaxHp = 10, HasCompleteBuffInventory = true, CrimeNum = 0, HasCrimeNum = false }
+            };
+            var adj1068 = new MonsterState
+            {
+                MonsterId = 32, HeroId = 1068, CurrentLandId = 9, TurnStartLandId = 9, FromLandId = 8,
+                FrontNodeIds = new[] { 10 }, HasActedThisRound = false, IsNormalAggressive = true,
+                InitiatesMovementCombat = true, RequiresCrimeTarget = true, HasHp = true, Hp = 10, MaxHp = 10
+            };
+            Assert.Equal(LandingThreatSeverity.Uncertain,
+                AssaultGateRiskPlanner.EvaluateMonsters(line25, new[] { adj1068, target10 }, unknownCrimeSelf, 1, new long[] { 31 })[31].Severity);
+
+            // R6-4: Unknown Phoenix (1053) HP at tile 1 facing 2 with target on tile 12 -> Uncertain (not Safe).
+            var phoenixUnknownHp = new MonsterState
+            {
+                MonsterId = 40, HeroId = MonsterDiceModel.HeroIdPhoenix_1053, CurrentLandId = 1, TurnStartLandId = 1,
+                FromLandId = -1, FrontNodeIds = new[] { 2 }, HasActedThisRound = false,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, HasHp = false, Hp = 0, MaxHp = 10
+            };
+            var target12 = new MonsterState { MonsterId = 41, HeroId = 1002, CurrentLandId = 12, HasActedThisRound = true, HasHp = true, Hp = 6, MaxHp = 6 };
+            var cleanSelf = new[]
+            {
+                new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 25, IsAlive = true, IsTargetable = true, CanBeAttacked = true, HasHp = true, Hp = 10, MaxHp = 10, HasCompleteBuffInventory = true }
+            };
+            Assert.Equal(LandingThreatSeverity.Uncertain,
+                AssaultGateRiskPlanner.EvaluateMonsters(line25, new[] { phoenixUnknownHp, target12 }, cleanSelf, 1, new long[] { 41 })[41].Severity);
+
+            // R6-5: Fork with exits [2,3,4], unreadable facing (empty FrontNodeIds & FromLandId=-1), target on 3 -> Uncertain.
+            var fork = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(1, new[] { 2, 3, 4 }),
+                new LandNodeSnapshot(2, new[] { 1 }),
+                new LandNodeSnapshot(3, new[] { 1 }),
+                new LandNodeSnapshot(4, new[] { 1 })
+            });
+            var forkGuard = new MonsterState
+            {
+                MonsterId = 50, HeroId = 1002, CurrentLandId = 1, TurnStartLandId = 1, FromLandId = -1,
+                FrontNodeIds = Array.Empty<int>(), HasActedThisRound = false,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, HasHp = true, Hp = 10, MaxHp = 10
+            };
+            var forkTarget3 = new MonsterState { MonsterId = 51, HeroId = 1002, CurrentLandId = 3, HasActedThisRound = true, HasHp = true, Hp = 6, MaxHp = 6 };
+            var forkSelf = new[] { new TrackedPlayer { PlayerId = 1, LandId = 4, IsAlive = true, IsTargetable = true, CanBeAttacked = true, HasHp = true, Hp = 10, MaxHp = 10, HasCompleteBuffInventory = true } };
+            Assert.Equal(LandingThreatSeverity.Uncertain,
+                AssaultGateRiskPlanner.EvaluateMonsters(fork, new[] { forkGuard, forkTarget3 }, forkSelf, 1, new long[] { 51 })[51].Severity);
+
+            // R6-6: Low and Medium summaries retain HasUnresolvedThreats, HasOtherUnresolvedThreats, and QualificationNote.
+            var unresolvedGuard = new MonsterState
+            {
+                MonsterId = 60, HeroId = 1002, CurrentLandId = 1, TurnStartLandId = 1, FromLandId = -1,
+                FrontNodeIds = new[] { 2 }, HasActedThisRound = false, IsNormalAggressive = true,
+                InitiatesMovementCombat = true, HasUnresolvedCombatState = true, HasHp = true, Hp = 10, MaxHp = 10
+            };
+            var t5 = new MonsterState { MonsterId = 61, HeroId = 1002, CurrentLandId = 5, HasActedThisRound = true, HasHp = true, Hp = 6, MaxHp = 6 };
+            var t9 = new MonsterState { MonsterId = 62, HeroId = 1002, CurrentLandId = 9, HasActedThisRound = true, HasHp = true, Hp = 6, MaxHp = 6 };
+            var r66 = AssaultGateRiskPlanner.EvaluateMonsters(line25, new[] { unresolvedGuard, t5, t9 }, cleanSelf, 1, new long[] { 61, 62 });
+            Assert.Equal(LandingThreatSeverity.Medium, r66[61].Severity);
+            Assert.Equal(LandingThreatSeverity.Low, r66[62].Severity);
+            Assert.True(r66[61].HasUnresolvedThreats && r66[61].HasOtherUnresolvedThreats && !string.IsNullOrEmpty(r66[61].QualificationNote));
+            Assert.True(r66[62].HasUnresolvedThreats && r66[62].HasOtherUnresolvedThreats && !string.IsNullOrEmpty(r66[62].QualificationNote));
+            Assert.Contains("待确认", r66[61].FormattedCardText);
+            Assert.Contains("待确认", r66[62].FullCardText);
+
+            // R6-7: Unrelated 1001 thief with HasCompleteBuffInventory=false must NOT downgrade Safe -> Uncertain.
+            var thief1001 = new MonsterState
+            {
+                MonsterId = 70, HeroId = 1001, CurrentLandId = 1, TurnStartLandId = 1, FromLandId = -1,
+                FrontNodeIds = new[] { 2 }, IsThief = true, IsNormalAggressive = false, InitiatesMovementCombat = false,
+                HasActedThisRound = false, HasCompleteBuffInventory = false, HasHp = true, Hp = 6, MaxHp = 6
+            };
+            Assert.Equal(LandingThreatSeverity.Safe,
+                AssaultGateRiskPlanner.EvaluateMonsters(line25, new[] { thief1001, target12 }, cleanSelf, 1, new long[] { 41 })[41].Severity);
+
+            // R6-8: Invalid displayed ID 0 and unlisted off-board unresolved guard both flag Uncertain in EvaluateMonsters.
+            Assert.Equal(LandingThreatSeverity.Uncertain,
+                AssaultGateRiskPlanner.EvaluateMonsters(line25, new[] { target12 }, cleanSelf, 1, new long[] { 41, 0 })[41].Severity);
+            var offBoardUnresolved = new MonsterState
+            {
+                MonsterId = 80, HeroId = 1002, CurrentLandId = -1, HasActedThisRound = false,
+                IsNormalAggressive = true, InitiatesMovementCombat = true, HasUnresolvedCombatState = true, HasHp = true, Hp = 6, MaxHp = 6
+            };
+            Assert.Equal(LandingThreatSeverity.Uncertain,
+                AssaultGateRiskPlanner.EvaluateMonsters(line25, new[] { offBoardUnresolved, target12 }, cleanSelf, 1, new long[] { 41 })[41].Severity);
+
+            // R6-9: DisplayName-only difference on duplicate MonsterId is NOT treated as conflicting combat evidence.
+            var dupNameA = new MonsterState { MonsterId = 90, HeroId = 1002, DisplayName = "", CurrentLandId = 12, HasActedThisRound = true, HasHp = true, Hp = 6, MaxHp = 6 };
+            var dupNameB = new MonsterState { MonsterId = 90, HeroId = 1002, DisplayName = "Guard", CurrentLandId = 12, HasActedThisRound = true, HasHp = true, Hp = 6, MaxHp = 6 };
+            var r69 = AssaultGateRiskPlanner.EvaluateMonsters(line25, new[] { dupNameA, dupNameB }, cleanSelf, 1, new long[] { 90 });
+            Assert.True(r69.ContainsKey(90));
+            Assert.Equal(LandingThreatSeverity.Safe, r69[90].Severity);
+        }
+
+        [Fact]
         public void LandingThreatCache_And_EvaluateCandidate_HonorPreserveRosterIncompleteness()
         {
             var board = BuildLineBoard(12);

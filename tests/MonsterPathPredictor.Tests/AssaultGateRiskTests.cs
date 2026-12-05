@@ -1668,6 +1668,26 @@ namespace MonsterPathPredictor.Tests
             var badge = AssaultGateRiskPlanner.ComputeBadgeRect(200f, 240f, 58f, 24f, default, rects);
             Assert.Equal(0f, badge.IntersectionArea(rects[0]));
         }
+
+        [Fact]
+        public void AstraR9_ComputeBadgeRect_RetainsClearPreviousRectAcrossSubPixelObstacleJitter()
+        {
+            // R9-M4 exact repro: 200x280 item, 58x24 badge, counter alternating x=103.95 <-> 104.05.
+            var xs = new[] { 103.95f, 104.05f, 103.95f, 104.05f };
+            AssaultGateRect prev = default;
+            var placedXs = new float[4];
+            for (int i = 0; i < xs.Length; i++)
+            {
+                var obs = new[] { new AssaultGateRect(xs[i], 8f, 30f, 20f) };
+                prev = AssaultGateRiskPlanner.ComputeBadgeRect(200f, 280f, 58f, 24f, default, obs, prev);
+                Assert.Equal(0f, prev.IntersectionArea(obs[0]));
+                placedXs[i] = prev.X;
+            }
+            Assert.Equal(134f, placedXs[0]);
+            Assert.Equal(8f, placedXs[1]);
+            Assert.Equal(8f, placedXs[2]);
+            Assert.Equal(8f, placedXs[3]);
+        }
 #endif
     }
 }

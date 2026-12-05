@@ -291,7 +291,21 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<LandingPlacementKey> _visiblePlacementKeysScratch = new List<LandingPlacementKey>(16);
         private readonly List<(PooledPill Pill, int LandId, Point2 TilePt, Color Accent, bool Quiet, LandingThreatSeverity Severity, float PrefY, LandingCardStyle Style, LocalCardPageCacheEntry PagePlan, int DetailPageIdx)> _preparedCardsScratch =
             new List<(PooledPill, int, Point2, Color, bool, LandingThreatSeverity, float, LandingCardStyle, LocalCardPageCacheEntry, int)>(16);
+        private struct StackRotationState
+        {
+            public long LastBucket;
+            public int CardCount;
+            public ulong ShownMask;
+            public ulong LastPageMask;
+        }
+
+        private const float ControlSplitExitMarginPx = 2f;
         private readonly Dictionary<int, int> _landingTileLastStackPageCount = new Dictionary<int, int>(8);
+        private Dictionary<int, StackRotationState> _landingTileStackRotation = new Dictionary<int, StackRotationState>(8);
+        private Dictionary<int, ulong> _landingTileStrideGeo = new Dictionary<int, ulong>(8);
+        private HashSet<int> _landingTileControlSplitActive = new HashSet<int>();
+        private bool _hasLandingChoiceCycleOrigin;
+        private double _landingChoiceCycleOriginSec;
         private readonly OverlayPlacement.SameTilePartitionScratch _sameTilePartitionScratch = new OverlayPlacement.SameTilePartitionScratch();
         private readonly List<int> _tileGroupIdsScratch = new List<int>(16);
         private readonly List<int> _groupCardIndicesScratch = new List<int>(4);
@@ -710,6 +724,9 @@ namespace MonsterPathPredictor.Runtime
             _cachedLayoutReservedRects.Clear();
             _localCardPageCache.Clear();
             _landingTileLastStackPageCount.Clear();
+            _landingTileStackRotation?.Clear();
+            _landingTileStrideGeo?.Clear();
+            _landingTileControlSplitActive?.Clear();
         }
 
         private void ClearLandingZoomPlacementState()
@@ -717,6 +734,11 @@ namespace MonsterPathPredictor.Runtime
             _landingCardLastSlot.Clear();
             _landingBadgeLastSlot.Clear();
             _landingTileLastStackPageCount.Clear();
+            _landingTileStackRotation?.Clear();
+            _landingTileStrideGeo?.Clear();
+            _landingTileControlSplitActive?.Clear();
+            _hasLandingChoiceCycleOrigin = false;
+            _landingChoiceCycleOriginSec = 0.0;
             _sameTilePartitionScratch.Clear();
             _pendingCardSlotsScratch.Clear();
             _preparedCardsScratch.Clear();
@@ -762,6 +784,8 @@ namespace MonsterPathPredictor.Runtime
                 foreach (var pk in _curInputPlacementKeys) _lastInputPlacementKeys.Add(pk);
                 _lastVisibleLandingIds.Clear();
                 _denseModeHysteresisActive = false;
+                _hasLandingChoiceCycleOrigin = false;
+                _landingChoiceCycleOriginSec = 0.0;
                 InvalidateCachedDenseFallback();
             }
             _landingChoiceSetSyncedThisFrame = true;
@@ -779,6 +803,42 @@ namespace MonsterPathPredictor.Runtime
             }
             for (int i = 0; i < _pruneCardKeysScratch.Count; i++)
                 _landingCardLastSlot.Remove(_pruneCardKeysScratch[i]);
+
+            if (_landingTileStackRotation != null && _landingTileStackRotation.Count > 0)
+            {
+                _pruneCardKeysScratch.Clear();
+                foreach (var kv in _landingTileStackRotation)
+                {
+                    if (!_curVisibleLandingIds.Contains(kv.Key))
+                        _pruneCardKeysScratch.Add(kv.Key);
+                }
+                for (int i = 0; i < _pruneCardKeysScratch.Count; i++)
+                    _landingTileStackRotation.Remove(_pruneCardKeysScratch[i]);
+            }
+
+            if (_landingTileStrideGeo != null && _landingTileStrideGeo.Count > 0)
+            {
+                _pruneCardKeysScratch.Clear();
+                foreach (var kv in _landingTileStrideGeo)
+                {
+                    if (!_curVisibleLandingIds.Contains(kv.Key))
+                        _pruneCardKeysScratch.Add(kv.Key);
+                }
+                for (int i = 0; i < _pruneCardKeysScratch.Count; i++)
+                    _landingTileStrideGeo.Remove(_pruneCardKeysScratch[i]);
+            }
+
+            if (_landingTileControlSplitActive != null && _landingTileControlSplitActive.Count > 0)
+            {
+                _pruneCardKeysScratch.Clear();
+                foreach (int id in _landingTileControlSplitActive)
+                {
+                    if (!_curVisibleLandingIds.Contains(id))
+                        _pruneCardKeysScratch.Add(id);
+                }
+                for (int i = 0; i < _pruneCardKeysScratch.Count; i++)
+                    _landingTileControlSplitActive.Remove(_pruneCardKeysScratch[i]);
+            }
 
             _pruneBadgeKeysScratch.Clear();
             foreach (var kv in _landingBadgeLastSlot)
@@ -1625,7 +1685,7 @@ namespace MonsterPathPredictor.Runtime
             _preparedCardsScratch.Clear();
             _tileGroupIdsScratch.Clear();
             float baseCardTether = OverlayPlacement.MaxLandingCardTetherPx(viewW, viewH);
-            double cycleNowSec = CurrentAutoCycleSeconds();
+            double cycleNowSec = ResolveLandingChoiceElapsedSeconds(CurrentAutoCycleSeconds());
 
             // Step A: Prepare card sizes first so all siblings sharing a tile are placed as ONE rigid vertical stack unit
             // (eliminates sibling side-swapping, 300px bottom-clip jumps, and unbounded stack tether growth).
@@ -1713,6 +1773,40 @@ namespace MonsterPathPredictor.Runtime
                     }
                 }
 
+                bool groupGeoChanged = SyncGroupStrideGeometrySignature(landId, _groupCardIndicesScratch.Count, viewW, viewH, stackGap, cardGap, sideGap, baseCardTether);
+                if (groupGeoChanged)
+                {
+                    bool hadStaleStride = _landingTileLastStackPageCount.Remove(landId);
+                    _landingTileStackRotation?.Remove(landId);
+                    if (hadStaleStride)
+                    {
+                        maxGroupW = 0f;
+                        for (int si = 0; si < _groupCardIndicesScratch.Count; si++)
+                        {
+                            int pi = _groupCardIndicesScratch[si];
+                            var pc = _preparedCardsScratch[pi];
+                            if (pc.PagePlan != null && pc.PagePlan.Pages != null && pc.PagePlan.Pages.Count > 1)
+                            {
+                                int freshDetail = ComputeAutoCycleDetailPageIndex(pc.PagePlan.Pages.Count, 1, cycleNowSec);
+                                if (freshDetail != pc.DetailPageIdx)
+                                {
+                                    RebuildLandingCardContent(
+                                        pc.Pill, pc.PagePlan.Pages[freshDetail], pc.PagePlan.EffectiveFont, pc.Accent, pc.Quiet,
+                                        pc.PagePlan.EffectiveMaxW, pc.PagePlan.EffectiveMaxH, pc.Style, pc.Severity, pc.PagePlan.PagesHaveTitleRow, out _);
+                                    float freshPrefY = (pc.Quiet || !pc.PagePlan.PagesHaveTitleRow)
+                                        ? pc.TilePt.Y - 6f
+                                        : OverlayTokens.CardCenterYForTitleRow(pc.TilePt.Y, pc.Pill.Height, riskPadY, pc.PagePlan.EffectiveFont);
+                                    pc = (pc.Pill, pc.LandId, pc.TilePt, pc.Accent, pc.Quiet, pc.Severity, freshPrefY, pc.Style, pc.PagePlan, freshDetail);
+                                    _preparedCardsScratch[pi] = pc;
+                                    _groupCardSizesScratch[si] = new Point2(pc.Pill.Width, pc.Pill.Height);
+                                    if (si == 0) card0PrefY = freshPrefY;
+                                }
+                            }
+                            if (pc.Pill.Width > maxGroupW) maxGroupW = pc.Pill.Width;
+                        }
+                    }
+                }
+
                 bool hasPrevSlot = _landingCardLastSlot.TryGetValue(landId, out var prevSlot);
                 int prevSide = hasPrevSlot ? prevSlot.Side : 0;
                 int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(
@@ -1740,17 +1834,26 @@ namespace MonsterPathPredictor.Runtime
                     out PlacementSlot chosenSlot,
                     out bool rigidHadOverlap))
                 {
+                    _landingCardLastSlot.Remove(landId);
+                    _landingTileControlSplitActive?.Remove(landId);
                     PlaceOversizedSameTileStackLocally(landId, tilePt, prefSide, stackGap, cardGap, sideGap, riskPadY, baseCardTether, viewW, viewH, cycleNowSec);
                     continue;
                 }
 
-                // When a multi-card rigid stack overlaps an interactive control, try partitioning
-                // and retain the split whenever it strictly improves control clearance (Astra R8 M3).
-                if (rigidHadOverlap && _groupCardIndicesScratch.Count > 1 && _controlReservedLayoutScratch.Count > 0)
+                // When a multi-card rigid stack overlaps an interactive control (or previously split for control clearance
+                // and has not regained a 2px exit margin), try partitioning and retain the split (Astra R8 M3 / R9 M3).
+                bool wasControlSplit = _landingTileControlSplitActive != null && _landingTileControlSplitActive.Contains(landId);
+                if (_groupCardIndicesScratch.Count > 1 && _controlReservedLayoutScratch.Count > 0 && (rigidHadOverlap || wasControlSplit))
                 {
-                    double rigidCtrlOverlap = OverlayPlacement.SumMemberCentersOverlapArea(
-                        _groupCardCentersScratch, 0, _groupCardSizesScratch, 0, _groupCardIndicesScratch.Count, _controlReservedLayoutScratch);
-                    if (rigidCtrlOverlap > 0.0)
+                    double rigidCtrlOverlap = rigidHadOverlap
+                        ? OverlayPlacement.SumMemberCentersOverlapArea(
+                            _groupCardCentersScratch, 0, _groupCardSizesScratch, 0, _groupCardIndicesScratch.Count, _controlReservedLayoutScratch)
+                        : 0.0;
+                    bool withinSplitExitMargin = wasControlSplit && rigidCtrlOverlap <= 0.0 &&
+                        OverlayPlacement.HasAnyPaddedMemberCentersOverlap(
+                            _groupCardCentersScratch, 0, _groupCardSizesScratch, 0, _groupCardIndicesScratch.Count,
+                            ControlSplitExitMarginPx, ControlSplitExitMarginPx, _controlReservedLayoutScratch);
+                    if (rigidCtrlOverlap > 0.0 || withinSplitExitMargin)
                     {
                         _groupCardPrefYsScratch.Clear();
                         for (int si = 0; si < _groupCardIndicesScratch.Count; si++)
@@ -1763,9 +1866,13 @@ namespace MonsterPathPredictor.Runtime
                         OverlayPlacement.EvaluatePartitionControlClearance(
                             _sameTilePartitionScratch, _groupCardSizesScratch, _controlReservedLayoutScratch,
                             out int splitPlacedCount, out double splitMaxPageCtrl, out _);
-                        if (splitPages > 0 && splitPlacedCount == _groupCardIndicesScratch.Count &&
-                            (splitMaxPageCtrl <= 0.0 || splitMaxPageCtrl < rigidCtrlOverlap - 0.5))
+                        bool retainSplit = splitPages > 0 && splitPlacedCount == _groupCardIndicesScratch.Count &&
+                            (rigidCtrlOverlap > 0.0
+                                ? (splitMaxPageCtrl <= 0.0 || splitMaxPageCtrl < rigidCtrlOverlap - 0.5)
+                                : splitMaxPageCtrl <= 0.0);
+                        if (retainSplit)
                         {
+                            (_landingTileControlSplitActive ??= new HashSet<int>()).Add(landId);
                             _landingCardLastSlot.Remove(landId);
                             PlaceOversizedSameTileStackLocally(
                                 landId, tilePt, prefSide, stackGap, cardGap, sideGap, riskPadY, baseCardTether, viewW, viewH, cycleNowSec,
@@ -1774,6 +1881,8 @@ namespace MonsterPathPredictor.Runtime
                         }
                     }
                 }
+                _landingTileControlSplitActive?.Remove(landId);
+                _landingTileStackRotation?.Remove(landId);
 
                 // Only shrink stack-page stride when no member card is detail-paginated (so a shorter
                 // trailing detail page cannot oscillate back to a taller detail page that requires splitting).
@@ -1810,6 +1919,186 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<float> _groupCardPrefYsScratch = new List<float>(8);
         private readonly List<bool> _groupCardPlacedFlagsScratch = new List<bool>(8);
 
+        private static void MixFnv64(ref ulong h, ulong value)
+        {
+            h ^= value;
+            h *= 1099511628211UL;
+        }
+
+        private static void MixStringFnv64(ref ulong h, string s)
+        {
+            if (s == null) { MixFnv64(ref h, 0x9e3779b97f4a7c15UL); return; }
+            MixFnv64(ref h, (ulong)s.Length);
+            for (int i = 0; i < s.Length; i++)
+                MixFnv64(ref h, s[i]);
+        }
+
+        private bool SyncGroupStrideGeometrySignature(
+            int landId,
+            int count,
+            float viewW,
+            float viewH,
+            float stackGap,
+            float cardGap,
+            float sideGap,
+            float baseCardTether)
+        {
+            ulong sig = 14695981039346656037UL;
+            MixFnv64(ref sig, (ulong)count);
+            MixFnv64(ref sig, (ulong)(long)Math.Round(viewW * 2f));
+            MixFnv64(ref sig, (ulong)(long)Math.Round(viewH * 2f));
+            MixFnv64(ref sig, (ulong)(long)Math.Round(stackGap * 10f));
+            MixFnv64(ref sig, (ulong)(long)Math.Round(cardGap * 10f));
+            MixFnv64(ref sig, (ulong)(long)Math.Round(sideGap * 10f));
+            MixFnv64(ref sig, (ulong)(long)Math.Round(baseCardTether * 10f));
+            bool observedDimChanged = false;
+            for (int gi = 0; gi < count; gi++)
+            {
+                var pc = _preparedCardsScratch[_groupCardIndicesScratch[gi]];
+                var pp = pc.PagePlan;
+                float cw = gi < _groupCardSizesScratch.Count ? _groupCardSizesScratch[gi].X : (pc.Pill != null ? pc.Pill.Width : 0f);
+                float ch = gi < _groupCardSizesScratch.Count ? _groupCardSizesScratch[gi].Y : (pc.Pill != null ? pc.Pill.Height : 0f);
+                if (pp != null && pp.Pages != null && pp.Pages.Count > 1)
+                {
+                    int pCount = pp.Pages.Count;
+                    MixFnv64(ref sig, 1UL);
+                    MixFnv64(ref sig, (ulong)pCount);
+                    MixFnv64(ref sig, (ulong)pp.EffectiveFont);
+                    MixFnv64(ref sig, (ulong)(long)Math.Round(pp.EffectiveMaxW * 2f));
+                    MixFnv64(ref sig, (ulong)(long)Math.Round(pp.EffectiveMaxH * 2f));
+                    if (pp.SourceText != null)
+                        MixStringFnv64(ref sig, pp.SourceText);
+                    else
+                    {
+                        for (int pi = 0; pi < pCount; pi++)
+                            MixStringFnv64(ref sig, pp.Pages[pi]);
+                    }
+                    int dIdx = pc.DetailPageIdx;
+                    if (dIdx >= 0 && dIdx < pCount && cw > 0f && ch > 0f)
+                    {
+                        if (pp.ObservedPageWidths == null || pp.ObservedPageWidths.Length != pCount)
+                        {
+                            pp.ObservedPageWidths = new float[pCount];
+                            pp.ObservedPageHeights = new float[pCount];
+                        }
+                        float prevW = pp.ObservedPageWidths[dIdx];
+                        float prevH = pp.ObservedPageHeights[dIdx];
+                        if (prevW > 0f && (Math.Abs(prevW - cw) >= 0.5f || Math.Abs(prevH - ch) >= 0.5f))
+                            observedDimChanged = true;
+                        pp.ObservedPageWidths[dIdx] = cw;
+                        pp.ObservedPageHeights[dIdx] = ch;
+                    }
+                }
+                else
+                {
+                    MixFnv64(ref sig, 0UL);
+                    MixFnv64(ref sig, (ulong)(long)Math.Round(cw * 2f));
+                    MixFnv64(ref sig, (ulong)(long)Math.Round(ch * 2f));
+                }
+            }
+            var map = _landingTileStrideGeo ??= new Dictionary<int, ulong>(8);
+            bool existed = map.TryGetValue(landId, out ulong prevSig);
+            map[landId] = sig;
+            return (existed && prevSig != sig) || observedDimChanged;
+        }
+
+        private static ulong ComputeStackPageMask(List<OverlayPlacement.SameTileSubStackPlacement> page)
+        {
+            ulong mask = 0UL;
+            if (page == null) return 0UL;
+            for (int s = 0; s < page.Count; s++)
+            {
+                var sub = page[s];
+                for (int k = 0; k < sub.Count; k++)
+                {
+                    int idx = sub.StartIndex + k;
+                    if (idx >= 0 && idx < 64) mask |= (1UL << idx);
+                }
+            }
+            return mask;
+        }
+
+        private static int CountBits64(ulong v)
+        {
+            int c = 0;
+            while (v != 0UL) { v &= v - 1UL; c++; }
+            return c;
+        }
+
+        private int SelectFairStackPageIndex(
+            int landId,
+            int cardCount,
+            int pageCount,
+            List<List<OverlayPlacement.SameTileSubStackPlacement>> pages,
+            double cycleNowSec,
+            int modPage,
+            bool commit)
+        {
+            if (pageCount <= 1 || pages == null || pages.Count < pageCount || cardCount <= 0 || cardCount > 64)
+                return modPage >= 0 && modPage < pageCount ? modPage : 0;
+
+            long bucket = ComputeAutoCycleBucket(cycleNowSec);
+            ulong unionMask = 0UL;
+            for (int p = 0; p < pageCount; p++)
+                unionMask |= ComputeStackPageMask(pages[p]);
+            if (unionMask == 0UL)
+                return modPage >= 0 && modPage < pageCount ? modPage : 0;
+
+            var map = _landingTileStackRotation ??= new Dictionary<int, StackRotationState>(8);
+            if (!map.TryGetValue(landId, out var st) || st.CardCount != cardCount || st.LastBucket > bucket)
+            {
+                st = new StackRotationState { LastBucket = -1L, CardCount = cardCount, ShownMask = 0UL, LastPageMask = 0UL };
+            }
+
+            int chosen = (modPage >= 0 && modPage < pageCount) ? modPage : 0;
+            if (st.LastBucket == bucket && st.LastPageMask != 0UL)
+            {
+                int bestOverlap = -1;
+                for (int p = 0; p < pageCount; p++)
+                {
+                    int ov = CountBits64(ComputeStackPageMask(pages[p]) & st.LastPageMask);
+                    if (ov > bestOverlap || (ov == bestOverlap && p == modPage))
+                    {
+                        bestOverlap = ov;
+                        chosen = p;
+                    }
+                }
+            }
+            else
+            {
+                ulong unseen = unionMask & ~st.ShownMask;
+                if (unseen == 0UL)
+                {
+                    st.ShownMask = 0UL;
+                    unseen = unionMask;
+                }
+                if ((ComputeStackPageMask(pages[chosen]) & unseen) == 0UL)
+                {
+                    // Pick the page containing the lowest-index unseen card so dynamic neighbor repartitions never starve a card (Astra R9 H1).
+                    for (int p = 0; p < pageCount; p++)
+                    {
+                        if ((ComputeStackPageMask(pages[p]) & unseen) != 0UL)
+                        {
+                            chosen = p;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (commit)
+            {
+                ulong chosenMask = ComputeStackPageMask(pages[chosen]);
+                st.LastBucket = bucket;
+                st.LastPageMask = chosenMask;
+                st.ShownMask |= chosenMask;
+                if ((unionMask & ~st.ShownMask) == 0UL)
+                    st.ShownMask = 0UL;
+                map[landId] = st;
+            }
+            return chosen;
+        }
+
         private void PlaceOversizedSameTileStackLocally(
             int landId,
             Point2 tilePt,
@@ -1837,6 +2126,12 @@ namespace MonsterPathPredictor.Runtime
 
             if (count > 1)
             {
+                if (SyncGroupStrideGeometrySignature(landId, count, viewW, viewH, stackGap, cardGap, sideGap, baseCardTether))
+                {
+                    _landingTileLastStackPageCount.Remove(landId);
+                    _landingTileStackRotation?.Remove(landId);
+                }
+                bool isControlSplit = _landingTileControlSplitActive != null && _landingTileControlSplitActive.Contains(landId);
                 int pageCount = precomputedPageCount >= 0
                     ? precomputedPageCount
                     : OverlayPlacement.PartitionSameTileStackGroupsInto(
@@ -1861,10 +2156,11 @@ namespace MonsterPathPredictor.Runtime
 
                 if (pageCount > 0)
                 {
-                    int activePage = ComputeAutoCyclePageIndex(pageCount, cycleNowSec);
+                    int modPage = ComputeAutoCyclePageIndex(pageCount, cycleNowSec);
+                    int activePage = SelectFairStackPageIndex(landId, count, pageCount, _sameTilePartitionScratch.Pages, cycleNowSec, modPage, commit: false);
                     var subs = _sameTilePartitionScratch.Pages[activePage];
-                    // De-lockstep card detail paging from stack paging (Astra R2 H2 / R3 L1 / R4 L1):
-                    // reconcile the full group whenever stride grows during cold repartition until stride stabilizes.
+                    // De-lockstep card detail paging from stack paging (Astra R2 H2 / R3 L1 / R4 L1 / R9 M1):
+                    // reconcile the full group whenever stride grows during cold repartition, recomputing preferred side and rigid fit.
                     for (int pass = 0; pass <= count && subs != null; pass++)
                     {
                         bool anyResized = false;
@@ -1890,6 +2186,50 @@ namespace MonsterPathPredictor.Runtime
                         }
                         if (!anyResized) break;
 
+                        float curMaxW = 0f;
+                        for (int gi = 0; gi < count; gi++)
+                            if (_groupCardSizesScratch[gi].X > curMaxW) curMaxW = _groupCardSizesScratch[gi].X;
+                        prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(
+                            tilePt.X, curMaxW, sideGapPx: sideGap, viewW, previousSide: 0, preferLeftDefault: false);
+
+                        // If reconciled dimensions now fit cleanly as a rigid stack (matching subsequent warm frames), display rigid immediately.
+                        if (OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                            tilePt, prefSide, _groupCardSizesScratch, stackGap, cardGap, sideGap,
+                            _groupCardPrefYsScratch[0], baseCardTether, viewW, viewH,
+                            _placedLayoutScratch, _controlReservedLayoutScratch, _markerLayoutScratch, default,
+                            _groupCardCentersScratch, out LayoutRect rigidBounds, out _, out PlacementSlot rigidSlot, out bool rOv))
+                        {
+                            double rCtrl = (rOv && _controlReservedLayoutScratch.Count > 0)
+                                ? OverlayPlacement.SumMemberCentersOverlapArea(_groupCardCentersScratch, 0, _groupCardSizesScratch, 0, count, _controlReservedLayoutScratch)
+                                : 0.0;
+                            bool rTooClose = isControlSplit && _controlReservedLayoutScratch.Count > 0 &&
+                                OverlayPlacement.HasAnyPaddedMemberCentersOverlap(
+                                    _groupCardCentersScratch, 0, _groupCardSizesScratch, 0, count,
+                                    ControlSplitExitMarginPx, ControlSplitExitMarginPx, _controlReservedLayoutScratch);
+                            if (rCtrl <= 0.0 && !rTooClose)
+                            {
+                                _landingTileControlSplitActive?.Remove(landId);
+                                _landingTileStackRotation?.Remove(landId);
+                                _pendingCardSlotsScratch.Add((landId, rigidSlot));
+                                Color rAccent = LandingSafeColor;
+                                bool rQuiet = true;
+                                int rWorst = -1;
+                                for (int k = 0; k < count; k++)
+                                {
+                                    var pc = _preparedCardsScratch[_groupCardIndicesScratch[k]];
+                                    PlacePill(pc.Pill, _groupCardCentersScratch[k]);
+                                    _groupCardPlacedFlagsScratch[k] = true;
+                                    int rk = LandingTileThreatSummary.SeverityRank(pc.Severity);
+                                    if (rk > rWorst) { rWorst = rk; rAccent = pc.Accent; rQuiet = pc.Quiet; }
+                                }
+                                var rEnd = OverlayPlacement.NearestPointOnMemberRects(
+                                    tilePt, _groupCardCentersScratch, 0, _groupCardSizesScratch, 0, count, rigidBounds);
+                                if (rQuiet) DrawLeaderSegment(tilePt, rEnd, OverlayTokens.QuietLeaderWidth, new Color(rAccent.r, rAccent.g, rAccent.b, OverlayTokens.QuietLeaderAlpha));
+                                else DrawLeaderSegment(tilePt, rEnd, OverlayTokens.RiskLeaderWidth, new Color(rAccent.r, rAccent.g, rAccent.b, OverlayTokens.RiskLeaderAlpha));
+                                return;
+                            }
+                        }
+
                         pageCount = OverlayPlacement.PartitionSameTileStackGroupsInto(
                             _sameTilePartitionScratch,
                             tilePt, prefSide, _groupCardSizesScratch, _groupCardPrefYsScratch,
@@ -1900,7 +2240,8 @@ namespace MonsterPathPredictor.Runtime
                             subs = null;
                             break;
                         }
-                        activePage = ComputeAutoCyclePageIndex(pageCount, cycleNowSec);
+                        modPage = ComputeAutoCyclePageIndex(pageCount, cycleNowSec);
+                        activePage = SelectFairStackPageIndex(landId, count, pageCount, _sameTilePartitionScratch.Pages, cycleNowSec, modPage, commit: false);
                         subs = _sameTilePartitionScratch.Pages[activePage];
                         if (pageCount > effectiveStride)
                         {
@@ -1912,6 +2253,15 @@ namespace MonsterPathPredictor.Runtime
                     }
                     if (subs != null)
                     {
+                        if (pageCount > 1)
+                        {
+                            activePage = SelectFairStackPageIndex(landId, count, pageCount, _sameTilePartitionScratch.Pages, cycleNowSec, modPage, commit: true);
+                            subs = _sameTilePartitionScratch.Pages[activePage];
+                        }
+                        else
+                        {
+                            _landingTileStackRotation?.Remove(landId);
+                        }
                         for (int si = 0; si < subs.Count; si++)
                         {
                             var sub = subs[si];
@@ -1943,6 +2293,9 @@ namespace MonsterPathPredictor.Runtime
             else if (_landingTileLastStackPageCount.Count > 0)
             {
                 _landingTileLastStackPageCount.Remove(landId);
+                _landingTileStackRotation?.Remove(landId);
+                _landingTileStrideGeo?.Remove(landId);
+                _landingTileControlSplitActive?.Remove(landId);
             }
 
             for (int i = 0; i < count; i++)
@@ -2737,19 +3090,42 @@ namespace MonsterPathPredictor.Runtime
             public int EffectiveFont;
             public bool PagesHaveTitleRow;
             public IReadOnlyList<string> Pages;
+            public float[] ObservedPageWidths;
+            public float[] ObservedPageHeights;
         }
 
         private readonly List<LocalCardPageCacheEntry> _localCardPageCache = new List<LocalCardPageCacheEntry>(8);
 
-        internal static int ComputeAutoCyclePageIndex(int totalPages, double elapsedSeconds, double secondsPerPage = LocalCardPageSeconds)
+        private static long ComputeAutoCycleBucket(double elapsedSeconds, double secondsPerPage = LocalCardPageSeconds)
         {
-            if (totalPages <= 1) return 0;
             if (double.IsNaN(elapsedSeconds) || double.IsInfinity(elapsedSeconds) || elapsedSeconds <= 0.0 ||
                 double.IsNaN(secondsPerPage) || double.IsInfinity(secondsPerPage) || secondsPerPage <= 0.0)
             {
-                return 0;
+                return 0L;
             }
-            long bucket = (long)Math.Floor(elapsedSeconds / secondsPerPage);
+            double q = Math.Floor(elapsedSeconds / secondsPerPage);
+            if (double.IsNaN(q) || double.IsInfinity(q) || q <= 0.0 || q >= 9223372036854775808.0)
+                return 0L;
+            return (long)q;
+        }
+
+        internal double ResolveLandingChoiceElapsedSeconds(double rawNowSec)
+        {
+            if (double.IsNaN(rawNowSec) || double.IsInfinity(rawNowSec))
+                return 0.0;
+            if (!_hasLandingChoiceCycleOrigin || rawNowSec < _landingChoiceCycleOriginSec)
+            {
+                _landingChoiceCycleOriginSec = rawNowSec;
+                _hasLandingChoiceCycleOrigin = true;
+                return 0.0;
+            }
+            return rawNowSec - _landingChoiceCycleOriginSec;
+        }
+
+        internal static int ComputeAutoCyclePageIndex(int totalPages, double elapsedSeconds, double secondsPerPage = LocalCardPageSeconds)
+        {
+            if (totalPages <= 1) return 0;
+            long bucket = ComputeAutoCycleBucket(elapsedSeconds, secondsPerPage);
             int idx = (int)(bucket % totalPages);
             return idx < 0 ? 0 : idx;
         }
@@ -2766,12 +3142,7 @@ namespace MonsterPathPredictor.Runtime
             double secondsPerPage = LocalCardPageSeconds)
         {
             if (detailPageCount <= 1) return 0;
-            if (double.IsNaN(elapsedSeconds) || double.IsInfinity(elapsedSeconds) || elapsedSeconds <= 0.0 ||
-                double.IsNaN(secondsPerPage) || double.IsInfinity(secondsPerPage) || secondsPerPage <= 0.0)
-            {
-                return 0;
-            }
-            long bucket = (long)Math.Floor(elapsedSeconds / secondsPerPage);
+            long bucket = ComputeAutoCycleBucket(elapsedSeconds, secondsPerPage);
             int stride = stackPageCount > 1 ? stackPageCount : 1;
             long appearance = bucket / stride;
             int idx = (int)(appearance % detailPageCount);

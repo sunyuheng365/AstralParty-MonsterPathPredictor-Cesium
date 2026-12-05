@@ -367,6 +367,41 @@ namespace MonsterPathPredictor.Core
             return total;
         }
 
+        internal static bool HasAnyPaddedMemberCentersOverlap(
+            IReadOnlyList<Point2> centers,
+            int centerOffset,
+            IReadOnlyList<Point2> sizes,
+            int sizeOffset,
+            int count,
+            float padX,
+            float padY,
+            IReadOnlyList<LayoutRect> rects)
+        {
+            if (centers == null || sizes == null || rects == null || count <= 0 || rects.Count == 0)
+                return false;
+            int rectCount = rects.Count;
+            for (int k = 0; k < count; k++)
+            {
+                var c = centers[centerOffset + k];
+                var s = sizes[sizeOffset + k];
+                float l = (float)Math.Round(c.X - s.X * 0.5f);
+                float t = (float)Math.Round(c.Y - s.Y * 0.5f);
+                float r = l + s.X;
+                float b = t + s.Y;
+                for (int i = 0; i < rectCount; i++)
+                {
+                    var o = rects[i];
+                    if (IsValidFiniteRect(o) &&
+                        l < o.XMax + padX && r > o.XMin - padX &&
+                        t < o.YMax + padY && b > o.YMin - padY)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         internal static Point2 NearestPointOnMemberRects(
             Point2 tilePt,
             IReadOnlyList<Point2> centers,

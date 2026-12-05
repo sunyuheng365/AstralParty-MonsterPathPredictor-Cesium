@@ -971,7 +971,10 @@ namespace MonsterPathPredictor.Runtime
 
                 var iconRect = ReadChildRect(btn.loader_Icon, btn);
                 CollectObstacleRects(btn, _obstaclesBuf);
-                var rect = AssaultGateRiskPlanner.ComputeBadgeRect(cardW, cardH, pillW, pillH, iconRect, _obstaclesBuf);
+                var prevBadgeRect = (slot.HasApplied && slot.LastMonsterId == mid)
+                    ? new AssaultGateRect(slot.LastX, slot.LastY, slot.LastW, slot.LastH)
+                    : default;
+                var rect = AssaultGateRiskPlanner.ComputeBadgeRect(cardW, cardH, pillW, pillH, iconRect, _obstaclesBuf, prevBadgeRect);
 
                 bool sizeDirty = labelDirty ||
                                  Math.Abs(slot.LastW - rect.Width) > 0.25f ||

@@ -596,6 +596,16 @@ namespace MonsterPathPredictor.Core
             float badgeHeight,
             AssaultGateRect iconRect,
             IReadOnlyList<AssaultGateRect> obstacles)
+            => ComputeBadgeRect(cardWidth, cardHeight, badgeWidth, badgeHeight, iconRect, obstacles, default);
+
+        public static AssaultGateRect ComputeBadgeRect(
+            float cardWidth,
+            float cardHeight,
+            float badgeWidth,
+            float badgeHeight,
+            AssaultGateRect iconRect,
+            IReadOnlyList<AssaultGateRect> obstacles,
+            AssaultGateRect previousRect)
         {
             if (float.IsNaN(cardWidth) || float.IsInfinity(cardWidth) || cardWidth <= 1f ||
                 float.IsNaN(cardHeight) || float.IsInfinity(cardHeight) || cardHeight <= 1f)
@@ -604,6 +614,17 @@ namespace MonsterPathPredictor.Core
             }
             float bw = Math.Max(1f, Math.Min(badgeWidth, cardWidth));
             float bh = Math.Max(1f, Math.Min(badgeHeight, cardHeight));
+            if (previousRect.IsValid &&
+                previousRect.X >= -0.01f && previousRect.Y >= -0.01f &&
+                previousRect.X + bw <= cardWidth + 0.01f &&
+                previousRect.Y + bh <= cardHeight + 0.01f)
+            {
+                float px = Clamp(previousRect.X, 0f, Math.Max(0f, cardWidth - bw));
+                float py = Clamp(previousRect.Y, 0f, Math.Max(0f, cardHeight - bh));
+                var prevCand = new AssaultGateRect(px, py, bw, bh);
+                if (TotalOverlap(prevCand, obstacles) <= 0f)
+                    return prevCand;
+            }
             float pad = Math.Max(4f, Math.Min(10f, Math.Min(cardWidth, cardHeight) * 0.04f));
             float gap = 4f;
 

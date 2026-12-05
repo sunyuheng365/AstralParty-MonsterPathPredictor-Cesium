@@ -1481,6 +1481,118 @@ namespace MonsterPathPredictor.Tests
 
             var oversizedCalls = CollectCalls(oversizedMethod);
             Assert.Contains("NearestPointOnMemberRects", oversizedCalls);
+            Assert.Contains("ResolvePreferredHorizontalSide", oversizedCalls);
+            Assert.Contains("SelectFairStackPageIndex", oversizedCalls);
+            Assert.Contains("SyncGroupStrideGeometrySignature", oversizedCalls);
+        }
+
+        [Fact]
+        public void RuntimeContract_AstraR9_FairStackRotation_StrideShrink_ControlSplitMargin_And_ChoiceOrigin()
+        {
+            var rt = typeof(MonsterPathPredictor.Runtime.DashedOverlayRenderer);
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+            var renderer = (MonsterPathPredictor.Runtime.DashedOverlayRenderer)
+                System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(rt);
+
+            // R9-L1: Opening a 2-page choice at 7.984375s starts elapsed time at 0s -> page 0 at both 7.984375s and 8.0s, flipping at 11.984375s.
+            double e0 = renderer.ResolveLandingChoiceElapsedSeconds(7.984375);
+            double e1 = renderer.ResolveLandingChoiceElapsedSeconds(8.0);
+            double e2 = renderer.ResolveLandingChoiceElapsedSeconds(11.984375);
+            Assert.Equal(0.0, e0, 6);
+            Assert.Equal(0.015625, e1, 6);
+            Assert.Equal(0, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(2, e0, 4.0));
+            Assert.Equal(0, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(2, e1, 4.0));
+            Assert.Equal(1, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(2, e2, 4.0));
+
+            // Extreme finite timestamps >= 4 * 2^63 clamp safely to 0 without overflow.
+            Assert.Equal(0, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(3, 4.0 * Math.Pow(2.0, 63), 4.0));
+            Assert.Equal(0, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCycleDetailPageIndex(3, 2, double.MaxValue, 4.0));
+
+            // R9-H1: Neighbor detail cycle alternating B's partition [0]|[1,2] (even buckets) and [0,1]|[2] (odd buckets)
+            // MUST display card 1 across 120 consecutive 4-second buckets (never 60/0/60 starvation).
+            var selectFair = rt.GetMethod("SelectFairStackPageIndex", flags);
+            Assert.NotNull(selectFair);
+            var evenPages = new List<List<OverlayPlacement.SameTileSubStackPlacement>>
+            {
+                new List<OverlayPlacement.SameTileSubStackPlacement> { new OverlayPlacement.SameTileSubStackPlacement { StartIndex = 0, Count = 1 } },
+                new List<OverlayPlacement.SameTileSubStackPlacement> { new OverlayPlacement.SameTileSubStackPlacement { StartIndex = 1, Count = 2 } }
+            };
+            var oddPages = new List<List<OverlayPlacement.SameTileSubStackPlacement>>
+            {
+                new List<OverlayPlacement.SameTileSubStackPlacement> { new OverlayPlacement.SameTileSubStackPlacement { StartIndex = 0, Count = 2 } },
+                new List<OverlayPlacement.SameTileSubStackPlacement> { new OverlayPlacement.SameTileSubStackPlacement { StartIndex = 2, Count = 1 } }
+            };
+            var counts = new int[3];
+            for (int b = 0; b < 120; b++)
+            {
+                double t = b * 4.0;
+                var pages = (b % 2 == 0) ? evenPages : oddPages;
+                int mod = MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(2, t, 4.0);
+                int chosen = (int)selectFair.Invoke(renderer, new object[] { 42, 3, 2, pages, t, mod, true });
+                // Repeat frame within same bucket stays locked to identical page.
+                int repeat = (int)selectFair.Invoke(renderer, new object[] { 42, 3, 2, pages, t + 1.5, mod, true });
+                Assert.Equal(chosen, repeat);
+                foreach (var sub in pages[chosen])
+                    for (int k = 0; k < sub.Count; k++)
+                        counts[sub.StartIndex + k]++;
+            }
+            Assert.True(counts[0] >= 40 && counts[1] >= 40 && counts[2] >= 40,
+                $"Expected all 3 cards displayed fairly across 120 buckets, got [{counts[0]}, {counts[1]}, {counts[2]}]");
+
+            // R9-M3: 0.02px HUD oscillation at (269,18) triggers HasAnyPaddedMemberCentersOverlap within 2px exit margin.
+            var tile3 = new Point2(269f, 18f);
+            var sizes3 = new[] { new Point2(115f, 83f), new Point2(101f, 76f) };
+            var mk3 = new[] { new LayoutRect(tile3.X - 8f, tile3.Y - 8f, 16f, 16f) };
+            var ctrlClear = new[] { new LayoutRect(262.01f, 6f, 56f, 26f) };
+            var ctrlTouch = new[] { new LayoutRect(261.99f, 6f, 56f, 26f) };
+            var rcClear = new List<Point2>();
+            var rcTouch = new List<Point2>();
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(tile3, -1, sizes3, 4f, 6f, 20f, 12f, 76f, 320f, 240f, Array.Empty<LayoutRect>(), ctrlClear, mk3, default, rcClear, out _, out _, out _, out _));
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(tile3, -1, sizes3, 4f, 6f, 20f, 12f, 76f, 320f, 240f, Array.Empty<LayoutRect>(), ctrlTouch, mk3, default, rcTouch, out _, out _, out _, out _));
+            Assert.Equal(0.0, OverlayPlacement.SumMemberCentersOverlapArea(rcClear, 0, sizes3, 0, 2, ctrlClear));
+            Assert.True(OverlayPlacement.SumMemberCentersOverlapArea(rcTouch, 0, sizes3, 0, 2, ctrlTouch) > 0.0);
+            Assert.True(OverlayPlacement.HasAnyPaddedMemberCentersOverlap(rcClear, 0, sizes3, 0, 2, 2f, 2f, ctrlClear));
+
+            // R9-M2: SyncGroupStrideGeometrySignature stays constant across detail flips of the same card,
+            // and detects when sibling single-page cards shrink from 252x210 to 200x42.
+            var syncGeo = rt.GetMethod("SyncGroupStrideGeometrySignature", flags);
+            Assert.NotNull(syncGeo);
+            var prepField = rt.GetField("_preparedCardsScratch", flags);
+            var idxField = rt.GetField("_groupCardIndicesScratch", flags);
+            var szField = rt.GetField("_groupCardSizesScratch", flags);
+            var prepList = (System.Collections.IList)Activator.CreateInstance(prepField.FieldType);
+            var idxList = new List<int> { 0, 1 };
+            var szList = new List<Point2> { new Point2(155f, 224f), new Point2(252f, 210f) };
+            prepField.SetValue(renderer, prepList);
+            idxField.SetValue(renderer, idxList);
+            szField.SetValue(renderer, szList);
+            var cacheEntryType = rt.GetNestedType("LocalCardPageCacheEntry", System.Reflection.BindingFlags.NonPublic);
+            object plan = Activator.CreateInstance(cacheEntryType, nonPublic: true);
+            cacheEntryType.GetField("SourceText").SetValue(plan, "detail-card");
+            cacheEntryType.GetField("EffectiveFont").SetValue(plan, 9);
+            cacheEntryType.GetField("EffectiveMaxW").SetValue(plan, 220f);
+            cacheEntryType.GetField("EffectiveMaxH").SetValue(plan, 224f);
+            cacheEntryType.GetField("Pages").SetValue(plan, (IReadOnlyList<string>)new[] { "p1", "p2" });
+            var elemType = prepField.FieldType.GetGenericArguments()[0];
+            var restType = elemType.GetField("Rest").FieldType;
+            var styleType = restType.GetField("Item1").FieldType;
+            object defaultStyle = Activator.CreateInstance(styleType);
+            object MakeEntry(object pp, int detailIdx)
+            {
+                object rest = Activator.CreateInstance(restType, defaultStyle, pp, detailIdx);
+                return Activator.CreateInstance(elemType,
+                    null, 99, new Point2(160f, 120f), default(UnityEngine.Color), false, LandingThreatSeverity.High, 114f, rest);
+            }
+            prepList.Add(MakeEntry(plan, 0));
+            prepList.Add(MakeEntry(null, 0));
+            Assert.False((bool)syncGeo.Invoke(renderer, new object[] { 99, 2, 320f, 240f, 4f, 6f, 20f, 76f }));
+            // Switching Card 0 from detail 0 (155x224) to detail 1 (107x70) keeps signature identical (no stride shrink oscillation).
+            prepList[0] = MakeEntry(plan, 1);
+            szList[0] = new Point2(107f, 70f);
+            Assert.False((bool)syncGeo.Invoke(renderer, new object[] { 99, 2, 320f, 240f, 4f, 6f, 20f, 76f }));
+            // Shrinking sibling Card 1 from 252x210 to 200x42 triggers geometryChanged=true so stale 5-page stride resets immediately.
+            szList[1] = new Point2(200f, 42f);
+            Assert.True((bool)syncGeo.Invoke(renderer, new object[] { 99, 2, 320f, 240f, 4f, 6f, 20f, 76f }));
         }
 #endif
     }

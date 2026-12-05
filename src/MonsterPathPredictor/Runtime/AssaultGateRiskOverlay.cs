@@ -56,10 +56,18 @@ namespace MonsterPathPredictor.Runtime
             NativeNonPursuit = 2
         }
 
+        private enum ListenerPromptStatus : byte
+        {
+            None = 0,
+            ExternalOnly = 1,
+            NativePursuit = 2,
+            NativeConflict = 3
+        }
+
         private struct DelegateCacheEntry
         {
             public WeakReference DelegateRef;
-            public bool IsPursuit;
+            public ListenerPromptStatus Status;
             public WeakReference ClosureRef;
             public FieldInfo ActionField;
         }
@@ -78,6 +86,7 @@ namespace MonsterPathPredictor.Runtime
         private bool _hasActivePursuit;
         private long _activePursuitSn;
         private WeakReference _activePursuitClosureRef;
+        private bool _activePursuitHadClosureIdentity;
         private long _lastClosedPursuitSn;
         private WeakReference _lastClosedClosureRef;
         private bool _hadClosedClosureIdentity;
@@ -124,6 +133,7 @@ namespace MonsterPathPredictor.Runtime
             _hasActivePursuit = false;
             _activePursuitSn = 0;
             _activePursuitClosureRef = null;
+            _activePursuitHadClosureIdentity = false;
             _lastClosedPursuitSn = 0;
             _lastClosedClosureRef = null;
             _hadClosedClosureIdentity = false;
@@ -272,9 +282,16 @@ namespace MonsterPathPredictor.Runtime
 
             _hasActivePursuit = true;
             _activePursuitSn = actionSn;
-            if (_activePursuitClosureRef == null || !ReferenceEquals(_activePursuitClosureRef.Target, closureTarget))
+            if (closureTarget != null)
             {
-                _activePursuitClosureRef = closureTarget != null ? new WeakReference(closureTarget) : null;
+                _activePursuitHadClosureIdentity = true;
+                if (_activePursuitClosureRef == null || !ReferenceEquals(_activePursuitClosureRef.Target, closureTarget))
+                    _activePursuitClosureRef = new WeakReference(closureTarget);
+            }
+            else
+            {
+                _activePursuitHadClosureIdentity = false;
+                _activePursuitClosureRef = null;
             }
 
             if (!showHints || board == null || logicalMonsters == null || players == null || localPlayerId == 0)
@@ -333,19 +350,14 @@ namespace MonsterPathPredictor.Runtime
         {
             if (!_hasActivePursuit) return;
             _lastClosedPursuitSn = _activePursuitSn > 0 ? _activePursuitSn : 0;
-            if (_activePursuitClosureRef != null && _activePursuitClosureRef.Target != null)
-            {
-                _lastClosedClosureRef = _activePursuitClosureRef;
-                _hadClosedClosureIdentity = true;
-            }
-            else
-            {
-                _lastClosedClosureRef = null;
-                _hadClosedClosureIdentity = false;
-            }
+            bool liveTarget = _activePursuitClosureRef != null && _activePursuitClosureRef.Target != null;
+            _lastClosedClosureRef = liveTarget ? _activePursuitClosureRef : null;
+            // Remember that the closed prompt had a closure object identity even if GC collected it before close detection.
+            _hadClosedClosureIdentity = _activePursuitHadClosureIdentity || liveTarget;
             _hasActivePursuit = false;
             _activePursuitSn = 0;
             _activePursuitClosureRef = null;
+            _activePursuitHadClosureIdentity = false;
         }
 
         private static BattleSelectMonsterWindow TryFindSelectMonsterWindow()
@@ -383,12 +395,35 @@ namespace MonsterPathPredictor.Runtime
             closureTarget = null;
             if (pane == null) return false;
             var sureListener = pane.btn_Sure != null ? pane.btn_Sure.onClick : null;
-            if (TryInspectPursuitListener(sureListener, localPlayerId, ref _sureDelegateCache, out bool sureHadCallback, out actionSn, out closureTarget))
-                return true;
-            if (sureHadCallback)
-                return false;
             var cancelListener = pane.btn_Cancel != null ? pane.btn_Cancel.onClick : null;
-            return TryInspectPursuitListener(cancelListener, localPlayerId, ref _cancelDelegateCache, out _, out actionSn, out closureTarget);
+
+            var sureStatus = ClassifyListener(sureListener, ref _sureDelegateCache, out var sureTarget, out var sureField);
+            if (sureStatus == ListenerPromptStatus.NativeConflict)
+                return false;
+            var cancelStatus = ClassifyListener(cancelListener, ref _cancelDelegateCache, out var cancelTarget, out var cancelField);
+            if (cancelStatus == ListenerPromptStatus.NativeConflict)
+                return false;
+
+            object matchedTarget = null;
+            FieldInfo matchedField = null;
+            if (sureStatus == ListenerPromptStatus.NativePursuit)
+            {
+                if (cancelStatus == ListenerPromptStatus.NativePursuit && !ReferenceEquals(sureTarget, cancelTarget))
+                    return false;
+                matchedTarget = sureTarget;
+                matchedField = sureField;
+            }
+            else if (cancelStatus == ListenerPromptStatus.NativePursuit)
+            {
+                matchedTarget = cancelTarget;
+                matchedField = cancelField;
+            }
+            else
+            {
+                return false;
+            }
+
+            return TryValidateActionForLocalPlayer(matchedTarget, matchedField, localPlayerId, out actionSn, out closureTarget);
         }
 
         private bool TryInspectPursuitListener(
@@ -398,33 +433,37 @@ namespace MonsterPathPredictor.Runtime
             out long actionSn,
             out object closureTarget)
         {
-            return TryInspectPursuitListener(listener, localPlayerId, ref _directDelegateCache, out hadCallback, out actionSn, out closureTarget);
-        }
-
-        private bool TryInspectPursuitListener(
-            EventListener listener,
-            long localPlayerId,
-            ref DelegateCacheEntry cache,
-            out bool hadCallback,
-            out long actionSn,
-            out object closureTarget)
-        {
-            hadCallback = false;
             actionSn = 0;
             closureTarget = null;
-            if (listener == null || EventListenerBridgeField == null || EventBridgeCallback0Field == null)
+            var status = ClassifyListener(listener, ref _directDelegateCache, out var target, out var actionField);
+            hadCallback = status != ListenerPromptStatus.None;
+            if (status != ListenerPromptStatus.NativePursuit)
                 return false;
+            return TryValidateActionForLocalPlayer(target, actionField, localPlayerId, out actionSn, out closureTarget);
+        }
+
+        private ListenerPromptStatus ClassifyListener(
+            EventListener listener,
+            ref DelegateCacheEntry cache,
+            out object closureTarget,
+            out FieldInfo actionField)
+        {
+            closureTarget = null;
+            actionField = null;
+            if (listener == null || EventListenerBridgeField == null || EventBridgeCallback0Field == null)
+                return ListenerPromptStatus.None;
             try
             {
                 var bridge = EventListenerBridgeField.GetValue(listener);
-                if (bridge == null) return false;
+                if (bridge == null) return ListenerPromptStatus.None;
                 var cb = EventBridgeCallback0Field.GetValue(bridge) as Delegate;
-                if (cb == null) return false;
-                hadCallback = true;
-                return TryInspectPursuitDelegateCore(cb, localPlayerId, ref cache, out actionSn, out closureTarget);
+                if (cb == null) return ListenerPromptStatus.None;
+                return ClassifyDelegateCore(cb, ref cache, out closureTarget, out actionField);
             }
-            catch { }
-            return false;
+            catch
+            {
+                return ListenerPromptStatus.NativeConflict;
+            }
         }
 
         internal bool TryMatchPursuitDelegate(
@@ -433,26 +472,33 @@ namespace MonsterPathPredictor.Runtime
             out long actionSn,
             out object closureTarget)
         {
-            return TryInspectPursuitDelegateCore(d, localPlayerId, ref _directDelegateCache, out actionSn, out closureTarget);
-        }
-
-        private bool TryInspectPursuitDelegateCore(
-            Delegate cb,
-            long localPlayerId,
-            ref DelegateCacheEntry cache,
-            out long actionSn,
-            out object closureTarget)
-        {
             actionSn = 0;
             closureTarget = null;
-            if (cb == null) return false;
+            if (ClassifyDelegateCore(d, ref _directDelegateCache, out var target, out var actionField) != ListenerPromptStatus.NativePursuit)
+                return false;
+            return TryValidateActionForLocalPlayer(target, actionField, localPlayerId, out actionSn, out closureTarget);
+        }
+
+        private ListenerPromptStatus ClassifyDelegateCore(
+            Delegate cb,
+            ref DelegateCacheEntry cache,
+            out object closureTarget,
+            out FieldInfo actionField)
+        {
+            closureTarget = null;
+            actionField = null;
+            if (cb == null) return ListenerPromptStatus.None;
 
             if (cache.DelegateRef != null && ReferenceEquals(cache.DelegateRef.Target, cb))
             {
-                if (!cache.IsPursuit) return false;
+                if (cache.Status != ListenerPromptStatus.NativePursuit)
+                    return cache.Status;
                 var cachedTarget = cache.ClosureRef != null ? cache.ClosureRef.Target : null;
-                if (cachedTarget == null) return false;
-                return TryValidateActionForLocalPlayer(cachedTarget, cache.ActionField, localPlayerId, out actionSn, out closureTarget);
+                if (cachedTarget == null)
+                    return ListenerPromptStatus.NativeConflict;
+                closureTarget = cachedTarget;
+                actionField = cache.ActionField;
+                return ListenerPromptStatus.NativePursuit;
             }
 
             int nativePursuitCount = 0;
@@ -488,14 +534,23 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
 
-            bool isPursuit = !conflicted && nativePursuitCount >= 1 && matchedTarget != null;
-            cache.DelegateRef = new WeakReference(cb);
-            cache.IsPursuit = isPursuit;
-            cache.ClosureRef = isPursuit ? new WeakReference(matchedTarget) : null;
-            cache.ActionField = isPursuit ? matchedActionField : null;
+            ListenerPromptStatus status = conflicted
+                ? ListenerPromptStatus.NativeConflict
+                : (nativePursuitCount >= 1 && matchedTarget != null
+                    ? ListenerPromptStatus.NativePursuit
+                    : ListenerPromptStatus.ExternalOnly);
 
-            if (!isPursuit) return false;
-            return TryValidateActionForLocalPlayer(matchedTarget, matchedActionField, localPlayerId, out actionSn, out closureTarget);
+            cache.DelegateRef = new WeakReference(cb);
+            cache.Status = status;
+            cache.ClosureRef = status == ListenerPromptStatus.NativePursuit ? new WeakReference(matchedTarget) : null;
+            cache.ActionField = status == ListenerPromptStatus.NativePursuit ? matchedActionField : null;
+
+            if (status == ListenerPromptStatus.NativePursuit)
+            {
+                closureTarget = matchedTarget;
+                actionField = matchedActionField;
+            }
+            return status;
         }
 
         private static bool TryValidateActionForLocalPlayer(
@@ -632,12 +687,15 @@ namespace MonsterPathPredictor.Runtime
             outItems.Clear();
             outMonsterIds.Clear();
             hasMissingItemId = false;
+            int totalMonsterRows = 0;
             int n = list.numChildren;
             for (int i = 0; i < n; i++)
             {
-                if (list.GetChildAt(i) is UIButton_MonsterItem btn && !btn.isDisposed && btn.visible)
+                if (list.GetChildAt(i) is UIButton_MonsterItem btn && !btn.isDisposed)
                 {
-                    outItems.Add(btn);
+                    totalMonsterRows++;
+                    // Validate ALL listed rows (including hidden/off-scroll rows) for roster completeness,
+                    // while only emitting visible rows to receive badge rendering (Astra R2 H1).
                     if (btn.data is long mid && mid > 0)
                     {
                         outMonsterIds.Add(mid);
@@ -646,8 +704,18 @@ namespace MonsterPathPredictor.Runtime
                     {
                         hasMissingItemId = true;
                     }
+                    if (btn.visible)
+                    {
+                        outItems.Add(btn);
+                    }
                 }
             }
+            try
+            {
+                if (list.isVirtual && list.numItems > totalMonsterRows)
+                    hasMissingItemId = true;
+            }
+            catch { }
         }
 
         private void HideReboundVisibleSlots(List<UIButton_MonsterItem> items)

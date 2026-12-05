@@ -841,6 +841,115 @@ namespace MonsterPathPredictor.Tests
             Assert.Contains("100.00%", widePlan.Pages[0]);
         }
 
+        [Fact]
+        public void LandingCardSizer_FitOrPaginate_NarrowWrappedLine_QuietSafePortal_And_FourPinnedSummaries()
+        {
+            CardTextMeasure measure = (string cand, int fs, bool singleLine, out float tw, out float th) =>
+            {
+                string[] ls = (cand ?? string.Empty).Split('\n');
+                float maxW = 0f;
+                for (int i = 0; i < ls.Length; i++)
+                {
+                    float lw = 0f;
+                    foreach (char ch in ls[i])
+                        lw += ch > 127 ? fs * 1.0f : fs * 0.56f;
+                    if (lw > maxW) maxW = lw;
+                }
+                tw = maxW;
+                th = ls.Length * (fs * 1.35f + 2f);
+                return true;
+            };
+
+            // R2-M3a: 138x68 narrow viewport with a single long distance-breakdown logical line (~225px wrapped height).
+            string breakdown = "卫兵队长 追 1~10 格：100.00%（1格10.00%/2格10.00%/3格10.00%/4格10.00%/5格10.00%/6格10.00%/7格10.00%/8格10.00%/9格10.00%/10格10.00%）";
+            string narrowCard = "【落点 3】 ▲高危\n" + breakdown + "\n受击率：100.00%";
+            var narrowPlan = LandingCardSizer.FitOrPaginate(
+                narrowCard, fontSize: 11, compact: false, hasTitleRow: true,
+                padX: 6f, padY: 4f, maxCardW: 138f, maxCardH: 68f, viewportMaxW: 138f, viewportMaxH: 68f,
+                measure: measure);
+            Assert.True(narrowPlan.MeasureOk);
+            Assert.False(narrowPlan.AnyClipped);
+            Assert.True(narrowPlan.Pages.Count >= 4);
+            string joinedNarrow = string.Join("\n", narrowPlan.Pages);
+            Assert.Contains("1格10.00%", joinedNarrow);
+            Assert.Contains("10格10.00%", joinedNarrow);
+            Assert.Contains("受击率：100.00%", joinedNarrow);
+            foreach (string pg in narrowPlan.Pages)
+            {
+                var pf = LandingCardSizer.Fit(pg, narrowPlan.EffectiveFont, false, 6f, 4f, narrowPlan.EffectiveMaxWidth, narrowPlan.EffectiveMaxHeight, measure);
+                Assert.True(pf.MeasureOk && !pf.Clipped, "Narrow page clipped:\n" + pg);
+            }
+
+            // R2-M3a (auto-wrapping measure delegate capping width at availW while wrapping height to >200px).
+            CardTextMeasure autoWrapMeasure = (string cand, int fs, bool singleLine, out float tw, out float th) =>
+            {
+                const float wrapW = 126f;
+                string[] ls = (cand ?? string.Empty).Split('\n');
+                float maxW = 0f;
+                int totalRows = 0;
+                for (int i = 0; i < ls.Length; i++)
+                {
+                    float lw = 0f;
+                    foreach (char ch in ls[i]) lw += ch > 127 ? fs * 1.0f : fs * 0.56f;
+                    int rows = (!singleLine && lw > wrapW) ? (int)Math.Ceiling(lw / wrapW) : 1;
+                    totalRows += Math.Max(1, rows);
+                    float effW = (!singleLine && lw > wrapW) ? wrapW : lw;
+                    if (effW > maxW) maxW = effW;
+                }
+                tw = maxW;
+                th = totalRows * (fs * 1.35f + 2f);
+                return true;
+            };
+            var autoWrapPlan = LandingCardSizer.FitOrPaginate(
+                narrowCard, fontSize: 11, compact: false, hasTitleRow: true,
+                padX: 6f, padY: 4f, maxCardW: 138f, maxCardH: 68f, viewportMaxW: 138f, viewportMaxH: 68f,
+                measure: autoWrapMeasure);
+            Assert.True(autoWrapPlan.MeasureOk);
+            Assert.False(autoWrapPlan.AnyClipped);
+            Assert.True(autoWrapPlan.Pages.Count >= 4);
+            foreach (string pg in autoWrapPlan.Pages)
+            {
+                var pf = LandingCardSizer.Fit(pg, autoWrapPlan.EffectiveFont, false, 6f, 4f, autoWrapPlan.EffectiveMaxWidth, autoWrapPlan.EffectiveMaxHeight, autoWrapMeasure);
+                Assert.True(pf.MeasureOk && !pf.Clipped, "Auto-wrap page clipped:\n" + pg);
+            }
+
+            // R2-M3b: Two-line quiet-safe portal card paginates cleanly when height-clipped (footerless when footer can't fit).
+            string safePortal = "○ 安全\n传送门";
+            var safePortalPlan = LandingCardSizer.FitOrPaginate(
+                safePortal, fontSize: 11, compact: true, hasTitleRow: false,
+                padX: 5f, padY: 2f, maxCardW: 120f, maxCardH: 24f, viewportMaxW: 120f, viewportMaxH: 24f,
+                measure: measure);
+            Assert.True(safePortalPlan.MeasureOk);
+            Assert.False(safePortalPlan.AnyClipped);
+            Assert.Equal(2, safePortalPlan.Pages.Count);
+            Assert.Equal("○ 安全", safePortalPlan.Pages[0]);
+            Assert.Equal("传送门", safePortalPlan.Pages[1]);
+
+            // R2-L3: All four contiguous trailing summary rows stay pinned when space permits.
+            var sb = new System.Text.StringBuilder();
+            sb.Append("【落点 9】 ▲高危");
+            for (int i = 1; i <= 14; i++)
+                sb.Append('\n').Append("测试怪 ").Append(i).Append(" 追 1 格：50.00%");
+            sb.Append("\n直伤合计：6点");
+            sb.Append("\n合计：8点");
+            sb.Append("\n次数期望：7.00");
+            sb.Append("\n受击率：99.99%");
+            var pinPlan = LandingCardSizer.FitOrPaginate(
+                sb.ToString(), fontSize: 10, compact: false, hasTitleRow: true,
+                padX: 6f, padY: 4f, maxCardW: 220f, maxCardH: 135f, viewportMaxW: 220f, viewportMaxH: 135f,
+                measure: measure);
+            Assert.True(pinPlan.MeasureOk);
+            Assert.False(pinPlan.AnyClipped);
+            Assert.True(pinPlan.Pages.Count >= 4);
+            foreach (string pg in pinPlan.Pages)
+            {
+                Assert.Contains("直伤合计：6点", pg);
+                Assert.Contains("合计：8点", pg);
+                Assert.Contains("次数期望：7.00", pg);
+                Assert.Contains("受击率：99.99%", pg);
+            }
+        }
+
 #if HAS_GAME_REFS
         [Fact]
         public void RuntimeContract_PooledPill_UsesTextClipHostAndCyclesPagesDeterministically()
@@ -857,6 +966,59 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(1, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(3, 4.1, 4.0));
             Assert.Equal(2, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(3, 8.2, 4.0));
             Assert.Equal(0, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(3, 12.0, 4.0));
+
+            // R2-H2: stackPages=2 and detailPages=2 must NEVER lockstep; across 8 four-second intervals,
+            // every stack page (and thus all 3 cards) must visit both detail pages 0 and 1.
+            var visited = new HashSet<(int StackPage, int DetailPage)>();
+            for (int bucket = 0; bucket < 8; bucket++)
+            {
+                double t = bucket * 4.0 + 0.1;
+                int sp = MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(2, t, 4.0);
+                int dp = MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCycleDetailPageIndex(2, stackPageCount: 2, t, 4.0);
+                visited.Add((sp, dp));
+            }
+            Assert.Contains((0, 0), visited);
+            Assert.Contains((1, 0), visited);
+            Assert.Contains((0, 1), visited);
+            Assert.Contains((1, 1), visited);
+
+            // R2-M4: HidePooledPill on production Root -> TextClipHost -> Text hierarchy must NOT remove or dispose Text.
+            var root = (FairyGUI.GComponent)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GComponent));
+            var clipHost = (FairyGUI.GComponent)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GComponent));
+            var text = (FairyGUI.GRichTextField)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GRichTextField));
+            var bg = (FairyGUI.GGraph)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GGraph));
+            var parentField = typeof(FairyGUI.GObject).GetField("<parent>k__BackingField", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+                ?? typeof(FairyGUI.GObject).GetField("parent", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+            var disposedField = typeof(FairyGUI.GObject).GetField("_disposed", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Assert.NotNull(parentField);
+            parentField.SetValue(bg, root);
+            parentField.SetValue(clipHost, root);
+            parentField.SetValue(text, clipHost);
+
+            object pill = Activator.CreateInstance(pillType, nonPublic: true);
+            pillType.GetField("Root").SetValue(pill, root);
+            pillType.GetField("Bg").SetValue(pill, bg);
+            pillType.GetField("TextClipHost").SetValue(pill, clipHost);
+            pillType.GetField("Text").SetValue(pill, text);
+
+            var isAttached = typeof(MonsterPathPredictor.Runtime.DashedOverlayRenderer)
+                .GetMethod("IsPillTextAttached", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            var hidePill = typeof(MonsterPathPredictor.Runtime.DashedOverlayRenderer)
+                .GetMethod("HidePooledPill", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            Assert.True((bool)isAttached.Invoke(null, new[] { pill }));
+
+            hidePill.Invoke(null, new[] { pill });
+
+            Assert.Same(clipHost, text.parent);
+            Assert.Same(root, clipHost.parent);
+            Assert.False(text.isDisposed);
+            Assert.False(clipHost.isDisposed);
+            if (disposedField != null) Assert.False((bool)disposedField.GetValue(text));
+
+            // Externally reparented Text IS detected as detached.
+            var foreign = (FairyGUI.GComponent)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GComponent));
+            parentField.SetValue(text, foreign);
+            Assert.False((bool)isAttached.Invoke(null, new[] { pill }));
         }
 #endif
     }

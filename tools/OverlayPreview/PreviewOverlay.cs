@@ -167,7 +167,9 @@ namespace MonsterPathPredictor.OverlayPreview
             var state = g.Save();
             g.SetClip(new RectangleF(left, top, box.W, box.H));
             bool lightSurface = OverlayTokens.IsLightGlassSurface(_visualStyle, _glassTone);
-            _te.Draw(g, box.Lines, box.EffFont, box.LineSpacing, left + tx, top + ty, box.TextW, box.Compact, lightSurface ? 0f : box.Outline);
+            float outlinePx = lightSurface ? (_compactLandingCards ? 0.65f : 0.85f) : box.Outline;
+            Color? outlineColor = lightSurface ? C(1f, 1f, 1f, 0.84f) : (Color?)null;
+            _te.Draw(g, box.Lines, box.EffFont, box.LineSpacing, left + tx, top + ty, box.TextW, box.Compact, outlinePx, outlineColor);
             g.Restore(state);
         }
 

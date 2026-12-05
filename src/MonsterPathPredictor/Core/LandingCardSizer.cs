@@ -193,15 +193,17 @@ namespace MonsterPathPredictor.Core
             }
 
             string[] lines = safeText.Split('\n');
-            if (!compact && lines.Length > 1)
+            bool allowTitle = !compact && hasTitleRow && lines.Length > 1;
+            bool allowPin = !compact && lines.Length > 1;
+            if (lines.Length > 1)
             {
-                if (TryPaginateLines(lines, hasTitleRow, pinSummary: true, fontSize, padX, padY, maxCardW, maxCardH, measure, out var res))
+                if (allowPin && TryPaginateLines(lines, allowTitle, pinSummary: true, fontSize, padX, padY, maxCardW, maxCardH, measure, out var res, compact))
                     return res;
-                if (canWiden && TryPaginateLines(lines, hasTitleRow, pinSummary: true, fontSize, padX, padY, widthCap, maxCardH, measure, out res))
+                if (allowPin && canWiden && TryPaginateLines(lines, allowTitle, pinSummary: true, fontSize, padX, padY, widthCap, maxCardH, measure, out res, compact))
                     return res;
-                if (TryPaginateLines(lines, hasTitleRow, pinSummary: false, fontSize, padX, padY, maxCardW, maxCardH, measure, out res))
+                if (TryPaginateLines(lines, allowTitle, pinSummary: false, fontSize, padX, padY, maxCardW, maxCardH, measure, out res, compact))
                     return res;
-                if (canWiden && TryPaginateLines(lines, hasTitleRow, pinSummary: false, fontSize, padX, padY, widthCap, maxCardH, measure, out res))
+                if (canWiden && TryPaginateLines(lines, allowTitle, pinSummary: false, fontSize, padX, padY, widthCap, maxCardH, measure, out res, compact))
                     return res;
 
                 if (canTall)
@@ -209,23 +211,42 @@ namespace MonsterPathPredictor.Core
                     var expanded = Fit(safeText, fontSize, compact, padX, padY, widthCap, heightCap, measure);
                     if (expanded.MeasureOk && !expanded.Clipped)
                         return SinglePageResult(expanded.RenderedText, widthCap, heightCap, expanded.EffectiveFont, hasTitleRow, clipped: false);
-                    if (TryPaginateLines(lines, hasTitleRow, pinSummary: true, fontSize, padX, padY, widthCap, heightCap, measure, out res))
+                    if (allowPin && TryPaginateLines(lines, allowTitle, pinSummary: true, fontSize, padX, padY, widthCap, heightCap, measure, out res, compact))
                         return res;
-                    if (TryPaginateLines(lines, hasTitleRow, pinSummary: false, fontSize, padX, padY, widthCap, heightCap, measure, out res))
+                    if (TryPaginateLines(lines, allowTitle, pinSummary: false, fontSize, padX, padY, widthCap, heightCap, measure, out res, compact))
                         return res;
                 }
 
-                if (hasTitleRow && TryPaginateLines(lines, includeTitle: false, pinSummary: false, fontSize, padX, padY, widthCap, heightCap, measure, out res))
+                if (allowTitle && TryPaginateLines(lines, includeTitle: false, pinSummary: false, fontSize, padX, padY, widthCap, heightCap, measure, out res, compact))
                     return res;
+            }
+            else if (canTall)
+            {
+                var expandedSingle = Fit(safeText, fontSize, compact, padX, padY, widthCap, heightCap, measure);
+                if (expandedSingle.MeasureOk && !expandedSingle.Clipped)
+                    return SinglePageResult(expandedSingle.RenderedText, widthCap, heightCap, expandedSingle.EffectiveFont, hasTitleRow, clipped: false);
+            }
 
-                // Extreme viewport smaller than a single line + footer: still expose every line across local pages.
-                int total = lines.Length;
-                var fallbackPages = new string[total];
-                int minFont = Math.Min(MinFont, fontSize);
-                for (int i = 0; i < total; i++)
-                {
-                    fallbackPages[i] = lines[i] + "\n[" + (i + 1).ToString(CultureInfo.InvariantCulture) + "/" + total.ToString(CultureInfo.InvariantCulture) + "]";
-                }
+            // Narrow/short viewport fallback: wrap/split logical lines into measured physical rows and paginate
+            // (dropping footer only when an extra footer line cannot fit vertically, Astra R2 M3).
+            int minFont = Math.Min(MinFont, fontSize);
+            string[] wrapped = ExpandWrappedLines(lines, minFont, padX, widthCap, compact, measure);
+            if (wrapped.Length > 1)
+            {
+                bool wrappedHasTitle = allowTitle && string.Equals(wrapped[0], lines[0], StringComparison.Ordinal);
+                if (wrappedHasTitle && TryPaginateLines(wrapped, includeTitle: true, pinSummary: allowPin, minFont, padX, padY, widthCap, maxCardH, measure, out var wres, compact))
+                    return wres;
+                if (wrappedHasTitle && canTall && TryPaginateLines(wrapped, includeTitle: true, pinSummary: allowPin, minFont, padX, padY, widthCap, heightCap, measure, out wres, compact))
+                    return wres;
+                if (TryPaginateLines(wrapped, includeTitle: false, pinSummary: false, minFont, padX, padY, widthCap, maxCardH, measure, out wres, compact))
+                    return wres;
+                if (canTall && TryPaginateLines(wrapped, includeTitle: false, pinSummary: false, minFont, padX, padY, widthCap, heightCap, measure, out wres, compact))
+                    return wres;
+                if (TryPaginateLines(wrapped, includeTitle: false, pinSummary: false, minFont, padX, padY, widthCap, maxCardH, measure, out wres, compact, includeFooter: false))
+                    return wres;
+                if (canTall && TryPaginateLines(wrapped, includeTitle: false, pinSummary: false, minFont, padX, padY, widthCap, heightCap, measure, out wres, compact, includeFooter: false))
+                    return wres;
+
                 return new CardPaginationResult
                 {
                     MeasureOk = true,
@@ -234,20 +255,17 @@ namespace MonsterPathPredictor.Core
                     EffectiveMaxHeight = heightCap,
                     EffectiveFont = minFont,
                     PagesHaveTitleRow = false,
-                    Pages = fallbackPages
+                    Pages = wrapped
                 };
             }
 
-            if (canTall)
+            if (lines.Length > 1)
             {
-                var expandedSingle = Fit(safeText, fontSize, compact, padX, padY, widthCap, heightCap, measure);
-                if (expandedSingle.MeasureOk && !expandedSingle.Clipped)
-                    return SinglePageResult(expandedSingle.RenderedText, widthCap, heightCap, expandedSingle.EffectiveFont, hasTitleRow, clipped: false);
-                if (expandedSingle.MeasureOk)
-                    return SinglePageResult(expandedSingle.RenderedText, widthCap, heightCap, expandedSingle.EffectiveFont, hasTitleRow, clipped: true);
+                if (TryPaginateLines(lines, includeTitle: false, pinSummary: false, minFont, padX, padY, widthCap, heightCap, measure, out var noFootRes, compact, includeFooter: false))
+                    return noFootRes;
             }
 
-            return SinglePageResult(initial.RenderedText, maxCardW, maxCardH, initial.EffectiveFont, hasTitleRow, clipped: true);
+            return SinglePageResult(initial.RenderedText, widthCap, heightCap, initial.EffectiveFont, hasTitleRow, clipped: true);
         }
 
         private static bool IsFinitePositive(float v) => !float.IsNaN(v) && !float.IsInfinity(v) && v > 0f;
@@ -272,7 +290,8 @@ namespace MonsterPathPredictor.Core
             int end = lines.Length;
             int idx = end;
             bool sawSummary = false;
-            while (idx > bodyStart && (end - idx) < 3)
+            // Scan the full contiguous summary tail without a fixed row cap (Astra R2 L3).
+            while (idx > bodyStart)
             {
                 string candidate = lines[idx - 1];
                 if (IsPinnedSummaryLine(candidate))
@@ -289,6 +308,101 @@ namespace MonsterPathPredictor.Core
                 break;
             }
             return (sawSummary && idx > bodyStart) ? idx : end;
+        }
+
+        private static bool IsSoftWrapBreakChar(char ch)
+            => ch == ' ' || ch == '，' || ch == '、' || ch == '/' || ch == '：' || ch == '；' || ch == ',';
+
+        private static string[] ExpandWrappedLines(
+            string[] rawLines,
+            int minFont,
+            float padX,
+            float widthCap,
+            bool compact,
+            CardTextMeasure measure)
+        {
+            var outLines = new List<string>(rawLines.Length * 2);
+            float availTextW = Math.Max(1f, widthCap - padX * 2f);
+            float maxSingleRowH = 0f;
+            if (!compact && measure("中", minFont, singleLine: false, out _, out float probeRowH) &&
+                PopupPagination.IsValidMeasuredWidth(probeRowH) && probeRowH > 0f)
+            {
+                maxSingleRowH = probeRowH * 1.45f;
+            }
+            for (int i = 0; i < rawLines.Length; i++)
+            {
+                string line = rawLines[i] ?? string.Empty;
+                if (line.Length == 0)
+                {
+                    outLines.Add(string.Empty);
+                    continue;
+                }
+                string[] semanticSubs;
+                if (!compact)
+                {
+                    var lf = Fit(line, minFont, compact: false, padX, padY: 0f, widthCap, 1_000_000f, measure);
+                    semanticSubs = (lf.MeasureOk && lf.RenderedText != null ? lf.RenderedText : line).Split('\n');
+                }
+                else
+                {
+                    semanticSubs = new[] { line };
+                }
+
+                for (int si = 0; si < semanticSubs.Length; si++)
+                {
+                    string sub = semanticSubs[si] ?? string.Empty;
+                    if (sub.Length == 0) continue;
+                    if (measure(sub, minFont, singleLine: compact, out float sw, out float sh) &&
+                        PopupPagination.IsValidMeasuredWidth(sw) &&
+                        sw <= availTextW + 0.01f &&
+                        (maxSingleRowH <= 0f || !PopupPagination.IsValidMeasuredWidth(sh) || sh <= maxSingleRowH))
+                    {
+                        outLines.Add(sub);
+                        continue;
+                    }
+                    int[] bounds = UnicodeGraphemeSegmenter.GetGraphemeBoundaries(sub);
+                    int clusterCount = bounds.Length - 1;
+                    int pos = 0;
+                    while (pos < clusterCount)
+                    {
+                        int lo = 1;
+                        int hi = clusterCount - pos;
+                        while (lo < hi)
+                        {
+                            int mid = lo + ((hi - lo + 1) >> 1);
+                            string cand = sub.Substring(bounds[pos], bounds[pos + mid] - bounds[pos]);
+                            if (measure(cand, minFont, singleLine: compact, out float cw, out float ch) &&
+                                PopupPagination.IsValidMeasuredWidth(cw) &&
+                                cw <= availTextW + 0.01f &&
+                                (maxSingleRowH <= 0f || !PopupPagination.IsValidMeasuredWidth(ch) || ch <= maxSingleRowH))
+                            {
+                                lo = mid;
+                            }
+                            else
+                            {
+                                hi = mid - 1;
+                            }
+                        }
+                        int take = lo;
+                        if (pos + take < clusterCount && take >= 4)
+                        {
+                            int half = take >> 1;
+                            for (int back = take; back > half; back--)
+                            {
+                                char tail = sub[bounds[pos + back] - 1];
+                                if (IsSoftWrapBreakChar(tail))
+                                {
+                                    take = back;
+                                    break;
+                                }
+                            }
+                        }
+                        outLines.Add(sub.Substring(bounds[pos], bounds[pos + take] - bounds[pos]));
+                        pos += take;
+                    }
+                }
+            }
+            return outLines.ToArray();
         }
 
         private static string ComposePageText(
@@ -336,7 +450,9 @@ namespace MonsterPathPredictor.Core
             float pageMaxW,
             float pageMaxH,
             CardTextMeasure measure,
-            out CardPaginationResult result)
+            out CardPaginationResult result,
+            bool compact = false,
+            bool includeFooter = true)
         {
             result = null;
             string title = (includeTitle && lines.Length > 1) ? lines[0] : null;
@@ -346,14 +462,16 @@ namespace MonsterPathPredictor.Core
             int bodyCount = bodyEnd - bodyStart;
             if (bodyCount <= 0) return false;
 
-            string probeFooter = bodyCount >= 90 ? "[999/999]" : "[99/99]";
+            string probeFooter = !includeFooter
+                ? null
+                : (bodyCount >= 990 ? "[9999/9999]" : (bodyCount >= 90 ? "[999/999]" : "[99/99]"));
             var slices = new List<(int Start, int Count)>(4);
             int cursor = bodyStart;
             while (cursor < bodyEnd)
             {
                 int remaining = bodyEnd - cursor;
                 string oneCand = ComposePageText(title, lines, cursor, 1, pinnedStart, probeFooter);
-                var oneFit = Fit(oneCand, fontSize, compact: false, padX, padY, pageMaxW, pageMaxH, measure);
+                var oneFit = Fit(oneCand, fontSize, compact: compact, padX, padY, pageMaxW, pageMaxH, measure);
                 if (!oneFit.MeasureOk || oneFit.Clipped)
                     return false;
 
@@ -363,7 +481,7 @@ namespace MonsterPathPredictor.Core
                 {
                     int mid = lo + ((hi - lo + 1) >> 1);
                     string midCand = ComposePageText(title, lines, cursor, mid, pinnedStart, probeFooter);
-                    var midFit = Fit(midCand, fontSize, compact: false, padX, padY, pageMaxW, pageMaxH, measure);
+                    var midFit = Fit(midCand, fontSize, compact: compact, padX, padY, pageMaxW, pageMaxH, measure);
                     if (midFit.MeasureOk && !midFit.Clipped)
                         lo = mid;
                     else
@@ -378,11 +496,11 @@ namespace MonsterPathPredictor.Core
             int uniformFont = fontSize;
             for (int p = 0; p < totalPages; p++)
             {
-                string footer = totalPages > 1
+                string footer = (includeFooter && totalPages > 1)
                     ? ("[" + (p + 1).ToString(CultureInfo.InvariantCulture) + "/" + totalPages.ToString(CultureInfo.InvariantCulture) + "]")
                     : null;
                 rawPages[p] = ComposePageText(title, lines, slices[p].Start, slices[p].Count, pinnedStart, footer);
-                var pf = Fit(rawPages[p], fontSize, compact: false, padX, padY, pageMaxW, pageMaxH, measure);
+                var pf = Fit(rawPages[p], fontSize, compact: compact, padX, padY, pageMaxW, pageMaxH, measure);
                 if (!pf.MeasureOk || pf.Clipped)
                     return false;
                 if (pf.EffectiveFont < uniformFont) uniformFont = pf.EffectiveFont;
@@ -391,7 +509,7 @@ namespace MonsterPathPredictor.Core
             var finalPages = new string[totalPages];
             for (int p = 0; p < totalPages; p++)
             {
-                var pf = Fit(rawPages[p], uniformFont, compact: false, padX, padY, pageMaxW, pageMaxH, measure);
+                var pf = Fit(rawPages[p], uniformFont, compact: compact, padX, padY, pageMaxW, pageMaxH, measure);
                 if (!pf.MeasureOk || pf.Clipped)
                     return false;
                 finalPages[p] = pf.RenderedText;

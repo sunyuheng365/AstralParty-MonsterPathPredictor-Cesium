@@ -394,6 +394,185 @@ namespace MonsterPathPredictor.Tests
             Assert.InRange(pw, 46f, 192f);
             Assert.InRange(ph, 20f, 272f);
         }
+
+        [Fact]
+        public void EvaluateMonsters_UnresolvedCombatStateOrBuffs_DowngradesSafeToUncertain()
+        {
+            var board = BuildLineBoard(12);
+            var players = new List<TrackedPlayer>
+            {
+                new TrackedPlayer { PlayerId = 1, LandId = 6, IsAlive = true, IsTargetable = true, CanBeAttacked = true, HasHp = true, Hp = 10, MaxHp = 10 }
+            };
+            var target = new MonsterState
+            {
+                MonsterId = 201, HeroId = 1002, CurrentLandId = 12, TurnStartLandId = 12, FromLandId = -1,
+                IsNormalAggressive = true, InitiatesMovementCombat = true,
+                HasActedThisRound = true, HasHp = true, Hp = 5
+            };
+            var unresolvedGuard = new MonsterState
+            {
+                MonsterId = 202, HeroId = 1002, CurrentLandId = 1, TurnStartLandId = 1, FromLandId = -1,
+                IsNormalAggressive = true, InitiatesMovementCombat = true,
+                HasActedThisRound = false, HasHp = true, Hp = 5,
+                HasUnresolvedCombatState = true
+            };
+            var ctx = new LandingEvaluationContext();
+            AssaultGateRiskPlanner.ConfigureEvaluationContext(ctx, 1, 0, null, null, null);
+
+            var rUnresolved = LandingThreatPredictor.EvaluateCandidates(
+                board, new[] { unresolvedGuard, target }, players, 1, new[] { 12 }, context: ctx);
+            Assert.Single(rUnresolved);
+            Assert.Equal(LandingThreatSeverity.Uncertain, rUnresolved[0].Severity);
+            Assert.DoesNotContain("安全", rUnresolved[0].FormattedCardText);
+            Assert.Contains("待确认", rUnresolved[0].FormattedCardText);
+
+            var resolvedGuard = new MonsterState
+            {
+                MonsterId = 202, HeroId = 1002, CurrentLandId = 1, TurnStartLandId = 1, FromLandId = -1,
+                IsNormalAggressive = true, InitiatesMovementCombat = true,
+                HasActedThisRound = false, HasHp = true, Hp = 5,
+                ExtraAddMovePoint = 3, HasUnresolvedCombatState = false
+            };
+            var rResolved = LandingThreatPredictor.EvaluateCandidates(
+                board, new[] { resolvedGuard, target }, players, 1, new[] { 12 }, context: ctx);
+            Assert.Equal(LandingThreatSeverity.Low, rResolved[0].Severity);
+            Assert.InRange(rResolved[0].AnyAttackProbability, 0.299, 0.301);
+
+            var incompleteBuffGuard = new MonsterState
+            {
+                MonsterId = 202, HeroId = 1002, CurrentLandId = 1, TurnStartLandId = 1, FromLandId = -1,
+                IsNormalAggressive = true, InitiatesMovementCombat = true,
+                HasActedThisRound = false, HasHp = true, Hp = 5,
+                HasCompleteBuffInventory = false
+            };
+            Assert.Equal(LandingThreatSeverity.Uncertain,
+                LandingThreatPredictor.EvaluateCandidates(board, new[] { incompleteBuffGuard, target }, players, 1, new[] { 12 }, context: ctx)[0].Severity);
+
+            var unknownLonelyGuard = new MonsterState
+            {
+                MonsterId = 202, HeroId = 1002, CurrentLandId = 1, TurnStartLandId = 1, FromLandId = -1,
+                IsNormalAggressive = true, InitiatesMovementCombat = true,
+                HasActedThisRound = false, HasHp = true, Hp = 5,
+                HasLonelyHasteKnown = false
+            };
+            Assert.Equal(LandingThreatSeverity.Uncertain,
+                LandingThreatPredictor.EvaluateCandidates(board, new[] { unknownLonelyGuard, target }, players, 1, new[] { 12 }, context: ctx)[0].Severity);
+        }
+
+        [Fact]
+        public void LandingThreatCache_And_EvaluateCandidate_HonorPreserveRosterIncompleteness()
+        {
+            var board = BuildLineBoard(12);
+            var players = new List<TrackedPlayer>
+            {
+                new TrackedPlayer { PlayerId = 1, LandId = 1, IsAlive = true, IsTargetable = true, CanBeAttacked = true, HasHp = true, Hp = 10, MaxHp = 10 }
+            };
+            var monsters = new List<MonsterState>
+            {
+                new MonsterState { MonsterId = 201, HeroId = 1001, CurrentLandId = 12, HasActedThisRound = true, HasHp = true, Hp = 5 }
+            };
+            var lands = new[] { 12 };
+            var ctx = new LandingEvaluationContext();
+            AssaultGateRiskPlanner.ConfigureEvaluationContext(ctx, 1, 0, null, null, null);
+
+            var cache = new LandingThreatCache();
+            Assert.Equal(LandingThreatSeverity.Safe, cache.GetOrCompute(board, monsters, players, 1, lands, 1, threatRosterIncomplete: false, context: ctx)[0].Severity);
+            Assert.Equal(LandingThreatSeverity.Uncertain, cache.GetOrCompute(board, monsters, players, 1, lands, 1, threatRosterIncomplete: true, context: ctx)[0].Severity);
+
+            var revCache = new LandingThreatCache();
+            Assert.Equal(LandingThreatSeverity.Safe, revCache.GetOrComputeWithRevision(board, monsters, players, 1, lands, 1, 10L, threatRosterIncomplete: false, context: ctx)[0].Severity);
+            Assert.Equal(LandingThreatSeverity.Uncertain, revCache.GetOrComputeWithRevision(board, monsters, players, 1, lands, 1, 10L, threatRosterIncomplete: true, context: ctx)[0].Severity);
+
+            var specCtx = new LandingEvaluationContext
+            {
+                Difficulty = 1,
+                SuppressLandingTileEffects = true,
+                PreserveRosterIncompleteness = true,
+                CandidateSpecs = new[] { new LandingCandidateSpec(12, LandingCandidateKind.Terminal) }
+            };
+            var single = LandingThreatPredictor.EvaluateCandidate(board, monsters, players, 1, 12, threatRosterIncomplete: true, context: specCtx);
+            Assert.NotNull(single);
+            Assert.Equal(LandingThreatSeverity.Uncertain, single.Severity);
+            Assert.DoesNotContain("安全", single.FormattedCardText);
+            Assert.DoesNotContain("安全", single.FullCardText);
+        }
+
+        [Fact]
+        public void WithSafeDowngradedToUncertain_RegeneratesTextAndPreservesExtendedFields()
+        {
+            var board = BuildLineBoard(10);
+            var players = new List<TrackedPlayer>
+            {
+                new TrackedPlayer { PlayerId = 1, LandId = 1, IsAlive = true, IsTargetable = true, CanBeAttacked = true, HasHp = true, Hp = 10, MaxHp = 10 }
+            };
+            var monsters = new List<MonsterState>
+            {
+                new MonsterState { MonsterId = 201, HeroId = 1001, CurrentLandId = 10, HasActedThisRound = true, HasHp = true, Hp = 5 }
+            };
+            var tileLandTypes = new Dictionary<int, int>
+            {
+                [5] = LandingEvaluationContext.LandTypePortal,
+                [8] = LandingEvaluationContext.LandTypePortal,
+                [9] = LandingEvaluationContext.LandTypePortal
+            };
+            var portalCtx = new LandingEvaluationContext
+            {
+                Difficulty = 1,
+                TileLandTypes = tileLandTypes,
+                PreserveRosterIncompleteness = true
+            };
+            var downgraded = LandingThreatPredictor.EvaluateCandidate(board, monsters, players, 1, 5, threatRosterIncomplete: true, context: portalCtx);
+            Assert.NotNull(downgraded);
+            Assert.Equal(LandingThreatSeverity.Uncertain, downgraded.Severity);
+            Assert.True(downgraded.IsPortalLanding);
+            Assert.NotNull(downgraded.PortalExitSummaries);
+            Assert.Equal(2, downgraded.PortalExitSummaries.Count);
+            Assert.DoesNotContain("安全", downgraded.FormattedCardText);
+            Assert.DoesNotContain("安全", downgraded.FullCardText);
+            Assert.Contains("待确认", downgraded.FormattedCardText);
+            Assert.Contains("待确认", downgraded.FullCardText);
+
+            string cardText = LandingCardStyler.BuildRiskCardText(downgraded, out _);
+            Assert.Contains("◇待定", cardText);
+            Assert.DoesNotContain("安全", cardText);
+
+            // Also verify direct WithSafeDowngradedToUncertain preserves overrides and extended damage fields.
+            var enriched = new LandingTileThreatSummary(
+                5, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(),
+                0.0, false, false, false, false, false, null, "安全", false, "安全", 0.0, false, false)
+            {
+                IsPortalLanding = true,
+                PortalExitSummaries = downgraded.PortalExitSummaries,
+                ExpectedAttackCountMinOverride = 0.25,
+                ExpectedAttackCountMaxOverride = 0.75,
+                CraneJointMinDamage = 3,
+                CraneJointMaxDamage = 5,
+                TotalDirectDamageMinLong = 12L,
+                CraneJointMinDamageLong = 3L,
+                CraneJointCasterLabel = "仙鹤",
+                EffectiveActorMaxLandingHeal = 2
+            }.WithSafeDowngradedToUncertain();
+            Assert.Same(downgraded.PortalExitSummaries, enriched.PortalExitSummaries);
+            Assert.Equal(0.25, enriched.ExpectedAttackCountMinOverride);
+            Assert.Equal(0.75, enriched.ExpectedAttackCountMaxOverride);
+            Assert.Equal(3, enriched.CraneJointMinDamage);
+            Assert.Equal(5, enriched.CraneJointMaxDamage);
+            Assert.Equal(12L, enriched.TotalDirectDamageMinLong);
+            Assert.Equal(3L, enriched.CraneJointMinDamageLong);
+            Assert.Equal("仙鹤", enriched.CraneJointCasterLabel);
+            Assert.Equal(2, enriched.EffectiveActorMaxLandingHeal);
+            Assert.DoesNotContain("安全", enriched.FormattedCardText);
+            Assert.DoesNotContain("安全", enriched.FullCardText);
+
+            // Warm cache hits with populated Dictionary<int,int> TileLandTypes must allocate 0 bytes (Astra R2 L4)
+            var cache = new LandingThreatCache();
+            var lands = new[] { 5 };
+            cache.GetOrComputeWithRevision(board, monsters, players, 1, lands, 1, 77L, threatRosterIncomplete: false, context: portalCtx);
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 1000; i++)
+                cache.GetOrComputeWithRevision(board, monsters, players, 1, lands, 1, 77L, threatRosterIncomplete: false, context: portalCtx);
+            Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
 #if HAS_GAME_REFS
         private sealed class FakePursuitClosure
         {
@@ -651,6 +830,154 @@ namespace MonsterPathPredictor.Tests
                     }
                 }
             }
+        }
+
+        private static FairyGUI.EventListener CreateStubListener(Delegate cb0)
+        {
+            var bridge = (FairyGUI.EventBridge)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.EventBridge));
+            var cb0Field = typeof(FairyGUI.EventBridge).GetField("_callback0", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            Assert.NotNull(cb0Field);
+            FairyGUI.EventCallback0 fgCb = null;
+            if (cb0 != null)
+            {
+                foreach (var leaf in cb0.GetInvocationList())
+                {
+                    var converted = (FairyGUI.EventCallback0)Delegate.CreateDelegate(typeof(FairyGUI.EventCallback0), leaf.Target, leaf.Method);
+                    fgCb = (FairyGUI.EventCallback0)Delegate.Combine(fgCb, converted);
+                }
+            }
+            cb0Field.SetValue(bridge, fgCb);
+            var listener = (FairyGUI.EventListener)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.EventListener));
+            var bridgeField = typeof(FairyGUI.EventListener).GetField("_bridge", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            Assert.NotNull(bridgeField);
+            bridgeField.SetValue(listener, bridge);
+            return listener;
+        }
+
+        private static FairyGUI.GButton CreateStubButton(Delegate cb0)
+        {
+            var btn = (FairyGUI.GButton)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GButton));
+            var f = typeof(FairyGUI.GObject).GetField("_onClick", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            Assert.NotNull(f);
+            f.SetValue(btn, cb0 != null ? CreateStubListener(cb0) : null);
+            return btn;
+        }
+
+        [Fact]
+        public void RuntimeContract_CollectVisibleMonsterItems_IncludesHiddenRowsForRosterValidation()
+        {
+            var list = (FairyGUI.GList)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GList));
+            var childrenField = typeof(FairyGUI.GComponent).GetField("_children", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            var visField = typeof(FairyGUI.GObject).GetField("_visible", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+            Assert.NotNull(childrenField);
+            Assert.NotNull(visField);
+
+            var rowVisible = (UIButton_MonsterItem)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(UIButton_MonsterItem));
+            rowVisible.data = 201L;
+            visField.SetValue(rowVisible, true);
+
+            var rowHidden = (UIButton_MonsterItem)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(UIButton_MonsterItem));
+            rowHidden.data = 202L;
+            visField.SetValue(rowHidden, false);
+
+            childrenField.SetValue(list, new List<FairyGUI.GObject> { rowVisible, rowHidden });
+
+            var collect = typeof(AssaultGateRiskOverlay).GetMethod("CollectVisibleMonsterItems", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.NotNull(collect);
+            var outItems = new List<UIButton_MonsterItem>();
+            var outIds = new List<long>();
+            object[] args = { list, outItems, outIds, false };
+            collect.Invoke(null, args);
+
+            Assert.Single(outItems);
+            Assert.Same(rowVisible, outItems[0]);
+            Assert.Equal(new[] { 201L, 202L }, outIds);
+            Assert.False((bool)args[3]);
+
+            // With snapshot containing only 201, passing full outIds marks roster incomplete -> Uncertain.
+            var board = BuildLineBoard(10);
+            var snap = new[] { new MonsterState { MonsterId = 201L, CurrentLandId = 5, HasActedThisRound = true, HasHp = true, Hp = 5 } };
+            AssaultGateRiskPlanner.ResolveMonsterLandIds(board, snap, outIds, new Dictionary<long, int>(), new List<int>(), out bool unresolved);
+            Assert.True(unresolved);
+        }
+
+        [Fact]
+        public void RuntimeContract_CloseActivePursuitSession_PreservesClosureIdentityAfterGc()
+        {
+            using var overlay = new AssaultGateRiskOverlay();
+            var t = typeof(AssaultGateRiskOverlay);
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            t.GetField("_hasActivePursuit", flags).SetValue(overlay, true);
+            t.GetField("_activePursuitSn", flags).SetValue(overlay, 42L);
+            t.GetField("_activePursuitHadClosureIdentity", flags).SetValue(overlay, true);
+            // Simulate GC having already collected the active closure before close detection.
+            t.GetField("_activePursuitClosureRef", flags).SetValue(overlay, new WeakReference(null));
+
+            t.GetMethod("CloseActivePursuitSession", flags).Invoke(overlay, null);
+
+            Assert.True((bool)t.GetField("_hadClosedClosureIdentity", flags).GetValue(overlay));
+            Assert.Equal(42L, (long)t.GetField("_lastClosedPursuitSn", flags).GetValue(overlay));
+            Assert.Null(t.GetField("_lastClosedClosureRef", flags).GetValue(overlay));
+            Assert.False((bool)t.GetField("_activePursuitHadClosureIdentity", flags).GetValue(overlay));
+            // Same SN 42 with a live fresh closure after previous closure GC is NOT suppressed (AssaultGateRiskOverlay:268).
+            bool shouldClearClosedSn = (bool)t.GetField("_hadClosedClosureIdentity", flags).GetValue(overlay) &&
+                                       t.GetField("_lastClosedClosureRef", flags).GetValue(overlay) == null;
+            Assert.True(shouldClearClosedSn);
+        }
+
+        [Fact]
+        public void RuntimeContract_TryReadActivePursuitPrompt_ClassifiesBothButtonsSymmetrically()
+        {
+            using var overlay = new AssaultGateRiskOverlay();
+            var selfAction = new party.model.Action { PlayerId = 10001L, Sn = 55L };
+            var pursuitDelA = CreateNativeWindowClosureDelegate("ShowMonsterPursuit", selfAction, out object closureA);
+            var pursuitDelB = CreateNativeWindowClosureDelegate("ShowMonsterPursuit", selfAction, out _);
+            var skillDel = CreateNativeWindowClosureDelegate("ShowSkill", null, out _);
+            Action externalHook = () => { };
+
+            // Obtain second method on same closure instance if available, otherwise reuse pursuitDelA.
+            var cancelSameClosure = pursuitDelA;
+            foreach (var m in closureA.GetType().GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly))
+            {
+                if (m.GetParameters().Length == 0 && m.ReturnType == typeof(void) && m != pursuitDelA.Method)
+                {
+                    cancelSameClosure = Delegate.CreateDelegate(typeof(Action), closureA, m);
+                    break;
+                }
+            }
+
+            var readMethod = typeof(AssaultGateRiskOverlay).GetMethod("TryReadActivePursuitPrompt", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(readMethod);
+
+            bool Probe(Delegate sure, Delegate cancel, out long sn, out object target)
+            {
+                var pane = (UIBattleSelectMonsterWindow)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(UIBattleSelectMonsterWindow));
+                pane.btn_Sure = CreateStubButton(sure);
+                pane.btn_Cancel = CreateStubButton(cancel);
+                object[] args = { pane, 10001L, 0L, null };
+                bool ok = (bool)readMethod.Invoke(overlay, args);
+                sn = (long)args[2];
+                target = args[3];
+                return ok;
+            }
+
+            Assert.False(Probe(pursuitDelA, skillDel, out _, out _));
+            Assert.False(Probe(skillDel, pursuitDelA, out _, out _));
+            Assert.False(Probe(pursuitDelA, pursuitDelB, out _, out _));
+
+            Assert.True(Probe(pursuitDelA, cancelSameClosure, out long sn1, out object t1));
+            Assert.Equal(55L, sn1);
+            Assert.Same(closureA, t1);
+
+            Assert.True(Probe(externalHook, pursuitDelA, out long sn2, out object t2));
+            Assert.Equal(55L, sn2);
+            Assert.Same(closureA, t2);
+
+            Assert.True(Probe(pursuitDelA, externalHook, out long sn3, out object t3));
+            Assert.Equal(55L, sn3);
+            Assert.Same(closureA, t3);
+
+            Assert.False(Probe(externalHook, externalHook, out _, out _));
         }
 #endif
     }

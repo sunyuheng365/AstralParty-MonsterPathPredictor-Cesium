@@ -57,6 +57,7 @@ namespace MonsterPathPredictor.OverlayPreview
             bool compactLandingCards = false)
         {
             bool quiet = style == Style.QuietSafe || style == Style.QuietBadge;
+            bool lightSurface = OverlayTokens.IsLightGlassSurface(_visualStyle, _glassTone);
             int lineSpacing = compactLandingCards ? OverlayTokens.CompactCardLineSpacing : OverlayTokens.CardLineSpacing;
             var box = new CardBox
             {
@@ -70,7 +71,9 @@ namespace MonsterPathPredictor.OverlayPreview
                     ? (compactLandingCards ? OverlayTokens.CompactQuietPadY : OverlayTokens.QuietPadY)
                     : (compactLandingCards ? OverlayTokens.CompactCardPadY : OverlayTokens.CardPadY),
                 LineSpacing = lineSpacing,
-                Outline = compactLandingCards ? OverlayTokens.CompactCardOutline : OverlayTokens.CardOutline,
+                Outline = lightSurface
+                    ? (compactLandingCards ? 0.65f : 0.85f)
+                    : (compactLandingCards ? OverlayTokens.CompactCardOutline : OverlayTokens.CardOutline),
                 BorderWidth = quiet ? OverlayTokens.QuietBorderWidth : OverlayTokens.CardBorderWidth,
                 Border = WithAlpha(accent, quiet ? OverlayTokens.QuietBorderAlpha : OverlayTokens.CardBorderAlpha),
                 Fill = ToColor(quiet ? OverlayTokens.QuietBg : OverlayTokens.CardBg)
@@ -256,11 +259,24 @@ namespace MonsterPathPredictor.OverlayPreview
                         {
                             foreach (var sub in pages[0])
                             {
+                                Color subAccent = ToColor(OverlayTokens.Safe);
+                                bool subQuiet = true;
+                                int subWorstRank = -1;
                                 for (int k = 0; k < sub.Count; k++)
-                                    PlaceBox(prepared[idxs[sub.StartIndex + k]].Card, sub.Centers[k]);
+                                {
+                                    var sp = prepared[idxs[sub.StartIndex + k]];
+                                    PlaceBox(sp.Card, sub.Centers[k]);
+                                    int r = LandingTileThreatSummary.SeverityRank(sp.Sev);
+                                    if (r > subWorstRank)
+                                    {
+                                        subWorstRank = r;
+                                        subAccent = sp.Accent;
+                                        subQuiet = sp.Quiet;
+                                    }
+                                }
                                 var scCenter = new Point2(sub.Bounds.CenterX, sub.Bounds.CenterY);
-                                if (leaderQuiet) Leader(pt, scCenter, sub.Bounds.Width, sub.Bounds.Height, leaderAccent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
-                                else Leader(pt, scCenter, sub.Bounds.Width, sub.Bounds.Height, leaderAccent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
+                                if (subQuiet) Leader(pt, scCenter, sub.Bounds.Width, sub.Bounds.Height, subAccent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
+                                else Leader(pt, scCenter, sub.Bounds.Width, sub.Bounds.Height, subAccent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
                             }
                         }
                     }

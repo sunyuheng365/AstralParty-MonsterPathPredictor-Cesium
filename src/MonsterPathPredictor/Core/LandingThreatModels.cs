@@ -772,7 +772,8 @@ namespace MonsterPathPredictor.Core
             }
         }
 
-        internal LandingTileThreatSummary WithSafeDowngradedToUncertain()
+        internal LandingTileThreatSummary WithSafeDowngradedToUncertain(
+            int maxDisplayEntries = LandingThreatPredictor.DefaultMaxDisplayEntries)
         {
             if (HasUnresolvedThreats || Severity != LandingThreatSeverity.Safe)
                 return this;
@@ -811,11 +812,24 @@ namespace MonsterPathPredictor.Core
                 HasCertainDirectDamage,
                 HasUncertainDirectDamage,
                 DirectDamageLethalRisk,
-                DirectDamageLethalCertain);
-            copy.HasOtherUnresolvedThreats = true;
-            copy.IsPortalLanding = IsPortalLanding;
-            copy.EffectiveActorMaxLandingHeal = EffectiveActorMaxLandingHeal;
-            return copy;
+                DirectDamageLethalCertain)
+            {
+                CraneJointMinDamage = CraneJointMinDamage,
+                CraneJointMaxDamage = CraneJointMaxDamage,
+                TotalDirectDamageMinLong = TotalDirectDamageMinLong,
+                CraneJointMinDamageLong = CraneJointMinDamageLong,
+                CraneJointCasterLabel = CraneJointCasterLabel,
+                HasReachableUnplacedCombatant = HasReachableUnplacedCombatant,
+                ReachableUnplacedCombatantLabel = ReachableUnplacedCombatantLabel,
+                HasOtherUnresolvedThreats = true,
+                IsPortalLanding = IsPortalLanding,
+                CraneTeleportProbability = CraneTeleportProbability,
+                EffectiveActorMaxLandingHeal = EffectiveActorMaxLandingHeal,
+                PortalExitSummaries = PortalExitSummaries,
+                ExpectedAttackCountMinOverride = ExpectedAttackCountMinOverride,
+                ExpectedAttackCountMaxOverride = ExpectedAttackCountMaxOverride
+            };
+            return LandingThreatPredictor.WithFormattedCard(copy, maxDisplayEntries);
         }
 
         /// <summary>Binary-compatible v1.1.6 constructor forwarding overload (R2-M17).</summary>
@@ -1405,7 +1419,8 @@ namespace MonsterPathPredictor.Core
                         TileStops = context.TileStops,
                         TileLandTypes = context.TileLandTypes,
                         TileBrewHealTotals = context.TileBrewHealTotals,
-                        SuppressLandingTileEffects = context.SuppressLandingTileEffects
+                        SuppressLandingTileEffects = context.SuppressLandingTileEffects,
+                        PreserveRosterIncompleteness = context.PreserveRosterIncompleteness
                     };
                 var newlyComputed = LandingThreatPredictor.EvaluateCandidatesInternal(
                     board, monsters, players, localPlayerId, missingIds,
@@ -1624,11 +1639,23 @@ namespace MonsterPathPredictor.Core
             if (tileLandTypes == null || tileLandTypes.Count == 0)
                 return expectedCount == 0;
             int matchedCount = 0;
-            foreach (var kv in tileLandTypes)
+            if (tileLandTypes is Dictionary<int, int> concreteDict)
             {
-                if (kv.Value != LandingEvaluationContext.LandTypePortal) continue;
-                if (!ContainsSortedInt(cachedSortedPortalIds, kv.Key)) return false;
-                matchedCount++;
+                foreach (var kv in concreteDict)
+                {
+                    if (kv.Value != LandingEvaluationContext.LandTypePortal) continue;
+                    if (!ContainsSortedInt(cachedSortedPortalIds, kv.Key)) return false;
+                    matchedCount++;
+                }
+            }
+            else
+            {
+                foreach (var kv in tileLandTypes)
+                {
+                    if (kv.Value != LandingEvaluationContext.LandTypePortal) continue;
+                    if (!ContainsSortedInt(cachedSortedPortalIds, kv.Key)) return false;
+                    matchedCount++;
+                }
             }
             return matchedCount == expectedCount;
         }
@@ -1637,11 +1664,23 @@ namespace MonsterPathPredictor.Core
         {
             if (tileLandTypes == null || tileLandTypes.Count == 0) return Array.Empty<int>();
             List<int> list = null;
-            foreach (var kv in tileLandTypes)
+            if (tileLandTypes is Dictionary<int, int> concreteDict)
             {
-                if (kv.Value != LandingEvaluationContext.LandTypePortal) continue;
-                if (list == null) list = new List<int>(4);
-                list.Add(kv.Key);
+                foreach (var kv in concreteDict)
+                {
+                    if (kv.Value != LandingEvaluationContext.LandTypePortal) continue;
+                    if (list == null) list = new List<int>(4);
+                    list.Add(kv.Key);
+                }
+            }
+            else
+            {
+                foreach (var kv in tileLandTypes)
+                {
+                    if (kv.Value != LandingEvaluationContext.LandTypePortal) continue;
+                    if (list == null) list = new List<int>(4);
+                    list.Add(kv.Key);
+                }
             }
             if (list == null || list.Count == 0) return Array.Empty<int>();
             list.Sort();

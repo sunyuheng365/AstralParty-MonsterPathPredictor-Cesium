@@ -247,6 +247,32 @@ namespace MonsterPathPredictor.Core
             return true;
         }
 
+        private static double SumMemberOverlapArea(
+            float l,
+            float t,
+            IReadOnlyList<Point2> cardSizes,
+            float stackGap,
+            IReadOnlyList<LayoutRect> rects,
+            int rectCount)
+        {
+            if (rectCount <= 0) return 0.0;
+            double total = 0.0;
+            int memberCount = cardSizes.Count;
+            float cursorY = t;
+            for (int m = 0; m < memberCount; m++)
+            {
+                float cw = cardSizes[m].X;
+                float ch = cardSizes[m].Y;
+                float mt = memberCount > 1 ? (float)Math.Round(cursorY) : t;
+                float mr = l + cw;
+                float mb = mt + ch;
+                for (int i = 0; i < rectCount; i++)
+                    total += RectOverlapArea(l, mt, mr, mb, rects[i]);
+                cursorY += ch + stackGap;
+            }
+            return total;
+        }
+
         internal static bool TryComputeFeasibleStackTopRange(
             float left,
             Point2 tilePt,
@@ -255,6 +281,10 @@ namespace MonsterPathPredictor.Core
             float tetherLimit,
             float minIntTop,
             float maxIntTop,
+            float viewW,
+            float viewH,
+            float stackW,
+            float stackH,
             out float topLo,
             out float topHi)
         {
@@ -267,9 +297,13 @@ namespace MonsterPathPredictor.Core
                 return false;
             }
 
+            // Conservative envelope accounts for per-member Math.Round(cursorY) (+/-0.5px)
+            // and float32 EdgeDistanceToPoint rounding at exact tether boundaries (Astra R2 L1).
             double lo = minIntTop;
             double hi = maxIntTop;
-            double tetherSq = (double)tetherLimit * tetherLimit;
+            double padTether = (double)tetherLimit + 1e-3;
+            double tetherSq = padTether * padTether;
+            double roundSlack = cardSizes.Count > 1 ? 0.55 : 0.05;
             double offsetY = 0.0;
             for (int i = 0; i < cardSizes.Count; i++)
             {
@@ -280,23 +314,32 @@ namespace MonsterPathPredictor.Core
                 double dx = 0.0;
                 if (tilePt.X < left) dx = left - tilePt.X;
                 else if (tilePt.X > left + cw) dx = tilePt.X - (left + cw);
-                if (dx > tetherLimit)
+                if (dx > padTether)
                     return false;
                 double rem = tetherSq - dx * dx;
                 double dyMax = rem > 0.0 ? Math.Sqrt(rem) : 0.0;
-                double cLo = tilePt.Y - dyMax - offsetY - ch;
-                double cHi = tilePt.Y + dyMax - offsetY;
+                double cLo = tilePt.Y - dyMax - offsetY - ch - roundSlack;
+                double cHi = tilePt.Y + dyMax - offsetY + roundSlack;
                 if (cLo > lo) lo = cLo;
                 if (cHi < hi) hi = cHi;
-                if (lo > hi)
+                if (lo > hi + 1.0)
                     return false;
                 offsetY += ch + stackGap;
             }
 
-            float intLo = (float)Math.Ceiling(lo);
-            float intHi = (float)Math.Floor(hi);
+            float intLo = Math.Max(minIntTop, (float)Math.Floor(lo));
+            float intHi = Math.Min(maxIntTop, (float)Math.Ceiling(hi));
             if (intLo > intHi)
                 return false;
+
+            // Tighten endpoints against the exact renderer snapping and float32 tether predicate.
+            while (intLo <= intHi && !AreSnappedMembersValidAndTethered(left, intLo, stackW, stackH, tilePt, cardSizes, stackGap, tetherLimit, viewW, viewH))
+                intLo += 1f;
+            while (intHi >= intLo && !AreSnappedMembersValidAndTethered(left, intHi, stackW, stackH, tilePt, cardSizes, stackGap, tetherLimit, viewW, viewH))
+                intHi -= 1f;
+            if (intLo > intHi)
+                return false;
+
             topLo = intLo;
             topHi = intHi;
             return true;
@@ -540,7 +583,7 @@ namespace MonsterPathPredictor.Core
                 {
                     int sTag = si == 0 ? firstSide : oppSide;
                     float candL = SnapLeft(si == 0 ? prefSideX : oppSideX);
-                    if (!TryComputeFeasibleStackTopRange(candL, tilePt, stackMemberSizes, stackMemberGap, tetherLimit, minIntTop, maxIntTop, out float topLo, out float topHi))
+                    if (!TryComputeFeasibleStackTopRange(candL, tilePt, stackMemberSizes, stackMemberGap, tetherLimit, minIntTop, maxIntTop, viewW, viewH, w, h, out float topLo, out float topHi))
                         continue;
                     float clampedPref = Math.Max(topLo, Math.Min(topHi, prefTop));
                     float midTop = (float)Math.Round((topLo + topHi) * 0.5f);
@@ -932,7 +975,6 @@ namespace MonsterPathPredictor.Core
                 if (!AreSnappedMembersValidAndTethered(l, t, stackW, stackH, tilePt, cardSizes, stackGap, tetherLimit, viewW, viewH))
                     return;
 
-                float r = l + stackW;
                 float b = t + stackH;
                 if (cardSizes.Count > 1)
                 {
@@ -942,17 +984,10 @@ namespace MonsterPathPredictor.Core
                 }
                 float edgeDist = EdgeDistanceToPoint(new Point2(l + halfW, (t + b) * 0.5f), stackW, b - t, tilePt);
 
-                double ctrlOverlap = 0.0;
-                for (int i = 0; i < controlCount; i++)
-                    ctrlOverlap += RectOverlapArea(l, t, r, b, reservedControls[i]);
-
-                double markerOverlap = 0.0;
-                for (int i = 0; i < markerCount; i++)
-                    markerOverlap += RectOverlapArea(l, t, r, b, markerRects[i]);
-
-                double cardOverlap = 0.0;
-                for (int i = 0; i < placedCount; i++)
-                    cardOverlap += RectOverlapArea(l, t, r, b, placed[i]);
+                // Score actual snapped member rectangles rather than the widest enclosing bounding box (Astra R2 M4).
+                double ctrlOverlap = SumMemberOverlapArea(l, t, cardSizes, stackGap, reservedControls, controlCount);
+                double markerOverlap = SumMemberOverlapArea(l, t, cardSizes, stackGap, markerRects, markerCount);
+                double cardOverlap = SumMemberOverlapArea(l, t, cardSizes, stackGap, placed, placedCount);
 
                 if (!hasBest)
                 {
@@ -962,8 +997,20 @@ namespace MonsterPathPredictor.Core
                     return;
                 }
 
+                // Zero interactive control overlap strictly beats ANY positive control overlap (even <0.5 px^2 or previousSlot).
+                bool curCtrlClear = ctrlOverlap <= 0.0;
+                bool bestCtrlClear = bestCtrlOverlap <= 0.0;
+                if (curCtrlClear != bestCtrlClear)
+                {
+                    if (curCtrlClear)
+                    {
+                        bestCtrlOverlap = ctrlOverlap; bestMarkerOverlap = markerOverlap; bestCardOverlap = cardOverlap;
+                        bestEdgeDist = edgeDist; bestLeft = l; bestTop = t; bestSide = sideTag; bestSlot = slot; bestIsPrev = isPrev;
+                    }
+                    return;
+                }
+
                 // Strict priority: reserved interactive UI controls -> tile markers -> placed cards -> tether distance.
-                // Never retain previousSlot over a candidate that reduces overlap with an interactive control.
                 if (ctrlOverlap < bestCtrlOverlap - 0.5)
                 {
                     bestCtrlOverlap = ctrlOverlap; bestMarkerOverlap = markerOverlap; bestCardOverlap = cardOverlap;
@@ -1000,7 +1047,7 @@ namespace MonsterPathPredictor.Core
             void ProbeFeasibleColumn(float candL, int sideTag)
             {
                 float l = Math.Max(minIntLeft, Math.Min(maxIntLeft, (float)Math.Round(candL)));
-                if (!TryComputeFeasibleStackTopRange(l, tilePt, cardSizes, stackGap, tetherLimit, minIntTop, maxIntTop, out float topLo, out float topHi))
+                if (!TryComputeFeasibleStackTopRange(l, tilePt, cardSizes, stackGap, tetherLimit, minIntTop, maxIntTop, viewW, viewH, stackW, stackH, out float topLo, out float topHi))
                     return;
                 var slot = new PlacementSlot(PlacementSlotKind.TightSide, sideTag, 0);
                 float clampedPref = Math.Max(topLo, Math.Min(topHi, prefTop));
@@ -1015,12 +1062,22 @@ namespace MonsterPathPredictor.Core
                 {
                     var rr = reservedControls[ci];
                     if (!IsValidFiniteRect(rr)) continue;
-                    float clearAbove = (float)Math.Floor(rr.YMin - stackH);
-                    if (clearAbove >= topLo && clearAbove <= topHi)
-                        ConsiderSnapped(l, clearAbove, sideTag, slot, isPrev: false);
-                    float clearBelow = (float)Math.Ceiling(rr.YMax);
-                    if (clearBelow >= topLo && clearBelow <= topHi)
-                        ConsiderSnapped(l, clearBelow, sideTag, slot, isPrev: false);
+                    float offsetY = 0f;
+                    for (int m = 0; m < cardSizes.Count; m++)
+                    {
+                        float ch = cardSizes[m].Y;
+                        float clearAbove = (float)Math.Floor(rr.YMin - offsetY - ch);
+                        if (clearAbove >= topLo && clearAbove <= topHi)
+                            ConsiderSnapped(l, clearAbove, sideTag, slot, isPrev: false);
+                        if (cardSizes.Count > 1 && clearAbove - 1f >= topLo && clearAbove - 1f <= topHi)
+                            ConsiderSnapped(l, clearAbove - 1f, sideTag, slot, isPrev: false);
+                        float clearBelow = (float)Math.Ceiling(rr.YMax - offsetY);
+                        if (clearBelow >= topLo && clearBelow <= topHi)
+                            ConsiderSnapped(l, clearBelow, sideTag, slot, isPrev: false);
+                        if (cardSizes.Count > 1 && clearBelow + 1f >= topLo && clearBelow + 1f <= topHi)
+                            ConsiderSnapped(l, clearBelow + 1f, sideTag, slot, isPrev: false);
+                        offsetY += ch + stackGap;
+                    }
                 }
             }
 
@@ -1063,19 +1120,29 @@ namespace MonsterPathPredictor.Core
             for (int i = 0; i < LocalFarYShifts.Length; i++)
                 Consider(oppSideX, groupPrefY + LocalFarYShifts[i] * shiftUnitY, oppSide, new PlacementSlot(PlacementSlotKind.FarSide, oppSide, i), isPrev: false);
 
-            // Probe exact feasible vertical intervals across preferred/opposite/centered columns and control edges.
+            // Probe exact feasible vertical intervals across preferred/opposite/centered columns and per-member control edges.
             ProbeFeasibleColumn(SnapLeft(prefSideX), firstSide);
             ProbeFeasibleColumn(SnapLeft(oppSideX), oppSide);
-            if (!hasBest || bestCtrlOverlap > 0.5)
+            if (!hasBest || bestCtrlOverlap > 0.0)
             {
                 ProbeFeasibleColumn(SnapLeft(tilePt.X), firstSide);
                 for (int ci = 0; ci < controlCount; ci++)
                 {
                     var rr = reservedControls[ci];
                     if (!IsValidFiniteRect(rr)) continue;
-                    float clearLeft = (float)Math.Floor(rr.XMin - stackW);
-                    if (clearLeft >= minIntLeft && clearLeft <= maxIntLeft)
-                        ProbeFeasibleColumn(clearLeft, -1);
+                    for (int m = 0; m < cardSizes.Count; m++)
+                    {
+                        float cw = cardSizes[m].X;
+                        bool dupWidth = false;
+                        for (int prev = 0; prev < m; prev++)
+                        {
+                            if (Math.Abs(cardSizes[prev].X - cw) < 0.001f) { dupWidth = true; break; }
+                        }
+                        if (dupWidth) continue;
+                        float clearLeft = (float)Math.Floor(rr.XMin - cw);
+                        if (clearLeft >= minIntLeft && clearLeft <= maxIntLeft)
+                            ProbeFeasibleColumn(clearLeft, -1);
+                    }
                     float clearRight = (float)Math.Ceiling(rr.XMax);
                     if (clearRight >= minIntLeft && clearRight <= maxIntLeft)
                         ProbeFeasibleColumn(clearRight, 1);
@@ -1085,6 +1152,7 @@ namespace MonsterPathPredictor.Core
             if (!hasBest)
                 return false;
 
+            hadOverlap = bestCtrlOverlap > 0.0 || bestMarkerOverlap > 0.0 || bestCardOverlap > 0.0;
             chosenSide = bestSide;
             chosenSlot = bestSlot;
             float cursorYOut = bestTop;
@@ -1109,6 +1177,160 @@ namespace MonsterPathPredictor.Core
             public LayoutRect Bounds;
             public int ChosenSide;
             public Point2[] Centers = Array.Empty<Point2>();
+            internal int CenterOffset;
+        }
+
+        /// <summary>
+        /// Caller-owned reusable buffers for zero-allocation steady-state same-tile stack partitioning (Astra R2 L4).
+        /// </summary>
+        public sealed class SameTilePartitionScratch
+        {
+            internal readonly List<Point2> SliceSizes = new List<Point2>(8);
+            internal readonly List<Point2> CentersBuf = new List<Point2>(8);
+            internal readonly List<LayoutRect> TempPlaced = new List<LayoutRect>(32);
+            internal readonly List<SameTileSubStackPlacement> SubPool = new List<SameTileSubStackPlacement>(8);
+            internal readonly List<List<SameTileSubStackPlacement>> PagePool = new List<List<SameTileSubStackPlacement>>(4);
+            public readonly List<List<SameTileSubStackPlacement>> Pages = new List<List<SameTileSubStackPlacement>>(4);
+            public readonly List<Point2> AllCenters = new List<Point2>(16);
+
+            public Point2 GetCenter(SameTileSubStackPlacement sub, int memberOffset)
+                => AllCenters[sub.CenterOffset + memberOffset];
+
+            public void Clear()
+            {
+                SliceSizes.Clear();
+                CentersBuf.Clear();
+                TempPlaced.Clear();
+                Pages.Clear();
+                AllCenters.Clear();
+                for (int i = 0; i < PagePool.Count; i++) PagePool[i].Clear();
+            }
+        }
+
+        /// <summary>
+        /// Zero-allocation (once warmed) variant of <see cref="PartitionSameTileStackGroups"/> storing sub-stacks in
+        /// <see cref="SameTilePartitionScratch.Pages"/> and member centers in <see cref="SameTilePartitionScratch.AllCenters"/>.
+        /// </summary>
+        public static int PartitionSameTileStackGroupsInto(
+            SameTilePartitionScratch scratch,
+            Point2 tilePt,
+            int preferredSide,
+            IReadOnlyList<Point2> cardSizes,
+            IReadOnlyList<float> cardPrefYs,
+            float stackGap,
+            float cardGap,
+            float sideGapPx,
+            float maxTetherPx,
+            float viewW,
+            float viewH,
+            IReadOnlyList<LayoutRect> placed,
+            IReadOnlyList<LayoutRect> reservedControls,
+            IReadOnlyList<LayoutRect> markerRects)
+        {
+            if (scratch == null) return 0;
+            scratch.Pages.Clear();
+            scratch.AllCenters.Clear();
+            if (cardSizes == null || cardSizes.Count == 0 ||
+                !IsFinite(tilePt.X) || !IsFinite(tilePt.Y) ||
+                !IsFinite(viewW) || !IsFinite(viewH) || viewW <= 0f || viewH <= 0f)
+            {
+                return 0;
+            }
+
+            int n = cardSizes.Count;
+            int firstSide = preferredSide < 0 ? -1 : 1;
+            int usedSubs = 0;
+            int usedPages = 0;
+            int cursor = 0;
+
+            bool TryFitLargestSlice(int start, int side, IReadOnlyList<LayoutRect> curPlaced, out SameTileSubStackPlacement sub)
+            {
+                sub = null;
+                float prefY = (cardPrefYs != null && start < cardPrefYs.Count && IsFinite(cardPrefYs[start]))
+                    ? cardPrefYs[start]
+                    : tilePt.Y;
+                for (int take = n - start; take >= 1; take--)
+                {
+                    scratch.SliceSizes.Clear();
+                    for (int k = 0; k < take; k++) scratch.SliceSizes.Add(cardSizes[start + k]);
+                    if (PlaceSameTileStackGroupBestEffort(
+                        tilePt, side, scratch.SliceSizes, stackGap, cardGap, sideGapPx, prefY, maxTetherPx,
+                        viewW, viewH, curPlaced, reservedControls, markerRects, default,
+                        scratch.CentersBuf, out LayoutRect bounds, out int chosenSide, out _, out _))
+                    {
+                        if (usedSubs < scratch.SubPool.Count)
+                        {
+                            sub = scratch.SubPool[usedSubs++];
+                        }
+                        else
+                        {
+                            sub = new SameTileSubStackPlacement();
+                            scratch.SubPool.Add(sub);
+                            usedSubs++;
+                        }
+                        int centerOffset = scratch.AllCenters.Count;
+                        for (int k = 0; k < scratch.CentersBuf.Count; k++)
+                            scratch.AllCenters.Add(scratch.CentersBuf[k]);
+                        sub.StartIndex = start;
+                        sub.Count = take;
+                        sub.Bounds = bounds;
+                        sub.ChosenSide = chosenSide;
+                        sub.CenterOffset = centerOffset;
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            while (cursor < n)
+            {
+                if (!TryFitLargestSlice(cursor, firstSide, placed, out var firstSub))
+                {
+                    cursor++;
+                    continue;
+                }
+                List<SameTileSubStackPlacement> page;
+                if (usedPages < scratch.PagePool.Count)
+                {
+                    page = scratch.PagePool[usedPages++];
+                    page.Clear();
+                }
+                else
+                {
+                    page = new List<SameTileSubStackPlacement>(2);
+                    scratch.PagePool.Add(page);
+                    usedPages++;
+                }
+                page.Add(firstSub);
+                cursor += firstSub.Count;
+
+                if (cursor < n)
+                {
+                    scratch.TempPlaced.Clear();
+                    if (placed != null)
+                    {
+                        for (int i = 0; i < placed.Count; i++) scratch.TempPlaced.Add(placed[i]);
+                    }
+                    scratch.TempPlaced.Add(firstSub.Bounds);
+                    int oppSide = -firstSub.ChosenSide;
+                    int savedCenters = scratch.AllCenters.Count;
+                    int savedSubs = usedSubs;
+                    if (TryFitLargestSlice(cursor, oppSide, scratch.TempPlaced, out var secondSub) &&
+                        !secondSub.Bounds.Intersects(firstSub.Bounds))
+                    {
+                        page.Add(secondSub);
+                        cursor += secondSub.Count;
+                    }
+                    else
+                    {
+                        if (scratch.AllCenters.Count > savedCenters)
+                            scratch.AllCenters.RemoveRange(savedCenters, scratch.AllCenters.Count - savedCenters);
+                        usedSubs = savedSubs;
+                    }
+                }
+                scratch.Pages.Add(page);
+            }
+            return scratch.Pages.Count;
         }
 
         /// <summary>
@@ -1131,78 +1353,30 @@ namespace MonsterPathPredictor.Core
             IReadOnlyList<LayoutRect> reservedControls,
             IReadOnlyList<LayoutRect> markerRects)
         {
-            var pages = new List<List<SameTileSubStackPlacement>>(2);
-            if (cardSizes == null || cardSizes.Count == 0 ||
-                !IsFinite(tilePt.X) || !IsFinite(tilePt.Y) ||
-                !IsFinite(viewW) || !IsFinite(viewH) || viewW <= 0f || viewH <= 0f)
+            var scratch = new SameTilePartitionScratch();
+            int count = PartitionSameTileStackGroupsInto(
+                scratch, tilePt, preferredSide, cardSizes, cardPrefYs, stackGap, cardGap, sideGapPx,
+                maxTetherPx, viewW, viewH, placed, reservedControls, markerRects);
+            var pages = new List<List<SameTileSubStackPlacement>>(count);
+            for (int p = 0; p < count; p++)
             {
-                return pages;
-            }
-
-            int n = cardSizes.Count;
-            int firstSide = preferredSide < 0 ? -1 : 1;
-            var sliceSizes = new List<Point2>(n);
-            var centersBuf = new List<Point2>(n);
-            var tempPlaced = new List<LayoutRect>((placed != null ? placed.Count : 0) + 1);
-            int cursor = 0;
-
-            bool TryFitLargestSlice(int start, int side, IReadOnlyList<LayoutRect> curPlaced, out SameTileSubStackPlacement sub)
-            {
-                sub = null;
-                float prefY = (cardPrefYs != null && start < cardPrefYs.Count && IsFinite(cardPrefYs[start]))
-                    ? cardPrefYs[start]
-                    : tilePt.Y;
-                for (int take = n - start; take >= 1; take--)
+                var srcPage = scratch.Pages[p];
+                var dstPage = new List<SameTileSubStackPlacement>(srcPage.Count);
+                for (int s = 0; s < srcPage.Count; s++)
                 {
-                    sliceSizes.Clear();
-                    for (int k = 0; k < take; k++) sliceSizes.Add(cardSizes[start + k]);
-                    if (PlaceSameTileStackGroupBestEffort(
-                        tilePt, side, sliceSizes, stackGap, cardGap, sideGapPx, prefY, maxTetherPx,
-                        viewW, viewH, curPlaced, reservedControls, markerRects, default,
-                        centersBuf, out LayoutRect bounds, out int chosenSide, out _, out _))
+                    var sub = srcPage[s];
+                    var arr = new Point2[sub.Count];
+                    for (int k = 0; k < sub.Count; k++) arr[k] = scratch.GetCenter(sub, k);
+                    dstPage.Add(new SameTileSubStackPlacement
                     {
-                        sub = new SameTileSubStackPlacement
-                        {
-                            StartIndex = start,
-                            Count = take,
-                            Bounds = bounds,
-                            ChosenSide = chosenSide,
-                            Centers = centersBuf.ToArray()
-                        };
-                        return true;
-                    }
+                        StartIndex = sub.StartIndex,
+                        Count = sub.Count,
+                        Bounds = sub.Bounds,
+                        ChosenSide = sub.ChosenSide,
+                        Centers = arr
+                    });
                 }
-                return false;
-            }
-
-            while (cursor < n)
-            {
-                if (!TryFitLargestSlice(cursor, firstSide, placed, out var firstSub))
-                {
-                    // Skip unplaceable individual card (e.g. non-finite or wider/taller than viewport).
-                    cursor++;
-                    continue;
-                }
-                var page = new List<SameTileSubStackPlacement>(2) { firstSub };
-                cursor += firstSub.Count;
-
-                if (cursor < n)
-                {
-                    tempPlaced.Clear();
-                    if (placed != null)
-                    {
-                        for (int i = 0; i < placed.Count; i++) tempPlaced.Add(placed[i]);
-                    }
-                    tempPlaced.Add(firstSub.Bounds);
-                    int oppSide = -firstSub.ChosenSide;
-                    if (TryFitLargestSlice(cursor, oppSide, tempPlaced, out var secondSub) &&
-                        !secondSub.Bounds.Intersects(firstSub.Bounds))
-                    {
-                        page.Add(secondSub);
-                        cursor += secondSub.Count;
-                    }
-                }
-                pages.Add(page);
+                pages.Add(dstPage);
             }
             return pages;
         }

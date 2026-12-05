@@ -1051,6 +1051,110 @@ namespace MonsterPathPredictor.Tests
             Assert.True(secDisp >= 0 && hideDd > secDisp && compactIdx == hideDd + 1 && compactIdx < colorHdr);
         }
 
+        [Fact]
+        public void SameTileStackGroup_ClearsTouchControl_HonorsExactSnappedBounds_ReportsNoOverlap_AndSplitsZeroAlloc()
+        {
+            static double MemberControlOverlap(IReadOnlyList<Point2> centers, IReadOnlyList<Point2> sizes, LayoutRect ctrl)
+            {
+                double sum = 0.0;
+                for (int i = 0; i < sizes.Count; i++)
+                {
+                    float l = centers[i].X - sizes[i].X * 0.5f;
+                    float t = centers[i].Y - sizes[i].Y * 0.5f;
+                    float ox = Math.Min(l + sizes[i].X, ctrl.XMax) - Math.Max(l, ctrl.XMin);
+                    float oy = Math.Min(t + sizes[i].Y, ctrl.YMax) - Math.Max(t, ctrl.YMin);
+                    if (ox > 0f && oy > 0f) sum += (double)ox * oy;
+                }
+                return sum;
+            }
+
+            // R2-M4a: 800x480 touch control (734,10,56,26), tile (796,105), cards 131x45, 158x95, 155x39, tether 76.8px.
+            var ctrl = new LayoutRect(734f, 10f, 56f, 26f);
+            var m4Sizes = new[] { new Point2(131f, 45f), new Point2(158f, 95f), new Point2(155f, 39f) };
+            var m4Tile = new Point2(796f, 105f);
+            var centers = new List<Point2>();
+            bool m4Ok = OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                m4Tile, preferredSide: -1, m4Sizes, stackGap: 3f, cardGap: 6f, sideGapPx: 18f,
+                card0PrefY: 99f, maxTetherPx: 76.8f, viewW: 800f, viewH: 480f,
+                placed: Array.Empty<LayoutRect>(), reservedControls: new[] { ctrl }, markerRects: Array.Empty<LayoutRect>(),
+                previousSlot: default, centers, out _, out _, out _, out bool m4Overlap);
+            Assert.True(m4Ok);
+            Assert.Equal(0.0, MemberControlOverlap(centers, m4Sizes, ctrl));
+            Assert.False(m4Overlap);
+            for (int i = 0; i < m4Sizes.Length; i++)
+                Assert.True(OverlayPlacement.EdgeDistanceToPoint(centers[i], m4Sizes[i].X, m4Sizes[i].Y, m4Tile) <= 76.8f);
+
+            // R2-M4b: A previousSlot with 0.25 px^2 control overlap MUST lose to a 0.0 px^2 opposite slot.
+            var tinySizes = new[] { new Point2(100f, 40f) };
+            var tinyTile = new Point2(400f, 240f);
+            // At preferredSide=+1, sideGap=20, rawCx=470 -> left=420, top=220; control intersects [420,420.5]x[220,220.5] = 0.25 px^2.
+            var tinyCtrl = new LayoutRect(410.5f, 210.5f, 10f, 10f);
+            var prevSlot = new PlacementSlot(PlacementSlotKind.TightSide, 1, 0);
+            bool tinyOk = OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                tinyTile, preferredSide: 1, tinySizes, stackGap: 2f, cardGap: 6f, sideGapPx: 20f,
+                card0PrefY: 240f, maxTetherPx: 120f, viewW: 800f, viewH: 480f,
+                placed: Array.Empty<LayoutRect>(), reservedControls: new[] { tinyCtrl }, markerRects: Array.Empty<LayoutRect>(),
+                previousSlot: prevSlot, centers, out _, out _, out _, out bool tinyOverlap);
+            Assert.True(tinyOk);
+            Assert.Equal(0.0, MemberControlOverlap(centers, tinySizes, tinyCtrl));
+            Assert.False(tinyOverlap);
+
+            // R2-L1a: Fractional viewport & card sizes where snapped top=24 stays within exact 76px tether.
+            var l1Sizes = new[] { new Point2(100f, 60.9f), new Point2(100f, 147.3f), new Point2(100f, 42.7f) };
+            var l1Tile = new Point2(54f, 160.2f);
+            bool l1Ok = OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                l1Tile, preferredSide: 1, l1Sizes, stackGap: 2f, cardGap: 6f, sideGapPx: 14f,
+                card0PrefY: 150f, maxTetherPx: 76f, viewW: 108.6f, viewH: 480f,
+                placed: Array.Empty<LayoutRect>(), reservedControls: Array.Empty<LayoutRect>(), markerRects: Array.Empty<LayoutRect>(),
+                previousSlot: default, centers, out _, out _, out _, out bool l1Overlap);
+            Assert.True(l1Ok);
+            Assert.False(l1Overlap);
+            for (int i = 0; i < l1Sizes.Length; i++)
+                Assert.True(OverlayPlacement.EdgeDistanceToPoint(centers[i], l1Sizes[i].X, l1Sizes[i].Y, l1Tile) <= 76f);
+
+            // R2-L1b: Exact float32 tether boundary with integer dimensions (dx=3, dy=4 -> dist=5f).
+            var intSizes = new[] { new Point2(40f, 20f) };
+            var intTile = new Point2(100f, 100f);
+            Assert.True(OverlayPlacement.TryComputeFeasibleStackTopRange(
+                left: 103f, intTile, intSizes, stackGap: 0f, tetherLimit: 5f,
+                minIntTop: 4f, maxIntTop: 400f, viewW: 500f, viewH: 500f, stackW: 40f, stackH: 20f,
+                out float topLo, out float topHi));
+            Assert.True(topLo <= 76f && topHi >= 104f);
+
+            // R2-L2: hadOverlap must be false when accepted placement has empty obstacle lists.
+            var l2Sizes = new[] { new Point2(248f, 85f), new Point2(207f, 141f), new Point2(128f, 136f) };
+            var l2Tile = new Point2(245f, 259f);
+            bool l2Ok = OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                l2Tile, preferredSide: 1, l2Sizes, stackGap: 2f, cardGap: 6f, sideGapPx: 18f,
+                card0PrefY: 253f, maxTetherPx: 160f, viewW: 800f, viewH: 480f,
+                placed: Array.Empty<LayoutRect>(), reservedControls: Array.Empty<LayoutRect>(), markerRects: Array.Empty<LayoutRect>(),
+                previousSlot: default, centers, out _, out _, out _, out bool l2Overlap);
+            Assert.True(l2Ok);
+            Assert.False(l2Overlap);
+
+            // R2-L4b: PartitionSameTileStackGroupsInto allocates 0 warm bytes on repeated 3-card splits.
+            var splitSizes = new[] { new Point2(166f, 198f), new Point2(166f, 198f), new Point2(166f, 198f) };
+            var splitPrefYs = new[] { 50f, 50f, 50f };
+            var splitTile = new Point2(400f, 50f);
+            var scratch = new OverlayPlacement.SameTilePartitionScratch();
+            int pagesWarm = OverlayPlacement.PartitionSameTileStackGroupsInto(
+                scratch, splitTile, 1, splitSizes, splitPrefYs, 2f, 6f, 18f, 120f, 800f, 480f,
+                Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>());
+            Assert.Equal(2, pagesWarm);
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            int mismatch = 0;
+            for (int i = 0; i < 200; i++)
+            {
+                int p = OverlayPlacement.PartitionSameTileStackGroupsInto(
+                    scratch, splitTile, 1, splitSizes, splitPrefYs, 2f, 6f, 18f, 120f, 800f, 480f,
+                    Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>());
+                if (p != 2) mismatch++;
+            }
+            long alloc = GC.GetAllocatedBytesForCurrentThread() - before;
+            Assert.Equal(0, mismatch);
+            Assert.Equal(0L, alloc);
+        }
+
 #if HAS_GAME_REFS
         [Fact]
         public void RenderLandingThreatHints_NeverAutoConsolidatesIntoSideLegend()

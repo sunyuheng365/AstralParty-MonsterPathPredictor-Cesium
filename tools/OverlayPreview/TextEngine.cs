@@ -80,7 +80,7 @@ namespace MonsterPathPredictor.OverlayPreview
             h = (float)Math.Ceiling(sumH + Gutter * 2f);
         }
 
-        public void Draw(Graphics g, IReadOnlyList<PvLine> lines, int baseSize, float lineSpacing, float x, float y, float boxW, bool center, float outlinePx)
+        public void Draw(Graphics g, IReadOnlyList<PvLine> lines, int baseSize, float lineSpacing, float x, float y, float boxW, bool center, float outlinePx, Color? outlineColor = null)
         {
             float cy = y + Gutter;
             for (int i = 0; i < lines.Count; i++)
@@ -95,14 +95,14 @@ namespace MonsterPathPredictor.OverlayPreview
                     var seg = line.Segs[s];
                     float sw = MeasureSeg(seg);
                     float baselineOffset = (lh - seg.Size * LineHeightFactor) * 0.75f; // bottom-align mixed sizes
-                    DrawOutlinedString(g, seg, cx, cy + baselineOffset, outlinePx);
+                    DrawOutlinedString(g, seg, cx, cy + baselineOffset, outlinePx, outlineColor);
                     cx += sw;
                 }
                 cy += lh + lineSpacing;
             }
         }
 
-        private void DrawOutlinedString(Graphics g, PvSeg seg, float x, float y, float outlinePx)
+        private void DrawOutlinedString(Graphics g, PvSeg seg, float x, float y, float outlinePx, Color? outlineColor)
         {
             if (string.IsNullOrEmpty(seg.Text)) return;
             using (var path = new GraphicsPath())
@@ -111,7 +111,9 @@ namespace MonsterPathPredictor.OverlayPreview
                     new PointF(x, y + seg.Size * 0.06f), _fmt);
                 if (outlinePx > 0f)
                 {
-                    using (var pen = new Pen(Color.FromArgb((int)(242 * seg.Color.A / 255f), 0, 0, 0), outlinePx * 2f) { LineJoin = LineJoin.Round })
+                    var oc = outlineColor ?? Color.FromArgb(242, 0, 0, 0);
+                    int a = Math.Max(0, Math.Min(255, (int)(oc.A * seg.Color.A / 255f)));
+                    using (var pen = new Pen(Color.FromArgb(a, oc.R, oc.G, oc.B), outlinePx * 2f) { LineJoin = LineJoin.Round })
                         g.DrawPath(pen, path);
                 }
                 using (var br = new SolidBrush(seg.Color)) g.FillPath(br, path);

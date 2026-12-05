@@ -146,7 +146,7 @@ namespace MonsterPathPredictor.Core
                         overrideBrewHeal: suppressLandingEffects ? 0 : (int?)null,
                         suppressLandTypeEffects: suppressLandingEffects);
                     if (downgradeSafeToUncertain && summary.Severity == LandingThreatSeverity.Safe)
-                        summary = summary.WithSafeDowngradedToUncertain();
+                        summary = summary.WithSafeDowngradedToUncertain(maxDisplayEntries);
                     results.Add(summary);
                 }
             }
@@ -205,7 +205,8 @@ namespace MonsterPathPredictor.Core
                     TileStops = context.TileStops,
                     TileLandTypes = context.TileLandTypes,
                     TileBrewHealTotals = context.TileBrewHealTotals,
-                    SuppressLandingTileEffects = context.SuppressLandingTileEffects
+                    SuppressLandingTileEffects = context.SuppressLandingTileEffects,
+                    PreserveRosterIncompleteness = context.PreserveRosterIncompleteness
                 };
             }
             var list = EvaluateCandidates(
@@ -352,9 +353,20 @@ namespace MonsterPathPredictor.Core
                 return;
             }
 
+            // R2-H1a: Propagate unresolved combat/movement/buff state on living, unacted, on-board monsters
+            // BEFORE dormant/combat-capability exits (e.g. unknown 1004 sleep phase, 1032/1068 unlock, or unreadable AddMove).
+            if (m.HasUnresolvedCombatState)
+            {
+                hasUnresolvedMonsterFields = true;
+            }
+
             if (m.IsDormantSleeping) return;
             bool canCombat = m.InitiatesMovementCombat &&
                              MonsterDiceModel.CanInitiateMovementCombat(m.HeroId, m.IsNormalAggressive, m.IsThief, m.DiceMode);
+            if (canCombat && (!m.HasCompleteBuffInventory || !m.HasLonelyHasteKnown))
+            {
+                hasUnresolvedMonsterFields = true;
+            }
             bool hasModeledSkill = MonsterDiceModel.HasUpcomingModeledActiveSkill(m.HeroId) ||
                                    MonsterDiceModel.HasModeledDirectDamageAbility(m.HeroId);
             if (!canCombat && !hasModeledSkill) return;
@@ -1153,7 +1165,7 @@ namespace MonsterPathPredictor.Core
             return "受击率：" + hitPct + "，次数期望：" + expectedStr;
         }
 
-        private static LandingTileThreatSummary WithFormattedCard(LandingTileThreatSummary s, int maxDisplayEntries)
+        internal static LandingTileThreatSummary WithFormattedCard(LandingTileThreatSummary s, int maxDisplayEntries)
         {
             string formatted = FormatCardText(s, maxDisplayEntries);
             string full = (maxDisplayEntries <= 0 || GetAllThreatLines(s).Count <= maxDisplayEntries)

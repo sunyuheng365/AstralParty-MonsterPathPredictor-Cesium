@@ -31,9 +31,9 @@ namespace MonsterPathPredictor.OverlayPreview
             {
                 if (string.Equals(which, "glass", StringComparison.OrdinalIgnoreCase))
                 {
-                    RenderGlassComparisonSuite(te, outDir, report);
+                    RenderGlassComparisonSuite(te, outDir, report, compactFlag);
                     File.WriteAllText(Path.Combine(outDir, "report.md"), report.ToString(), new UTF8Encoding(false));
-                    Console.WriteLine("glass preview written to " + outDir);
+                    Console.WriteLine("glass preview written to " + outDir + (compactFlag ? " (compact)" : string.Empty));
                     return 0;
                 }
                 foreach (var sc in Scenarios.BuildAll())
@@ -102,9 +102,9 @@ namespace MonsterPathPredictor.OverlayPreview
             return 0;
         }
 
-        private static void RenderGlassComparisonSuite(TextEngine te, string outDir, StringBuilder report)
+        private static void RenderGlassComparisonSuite(TextEngine te, string outDir, StringBuilder report, bool compactLandingCards = false)
         {
-            report.AppendLine("## v1.4.3 Glass Card Styles (5 presets × 2 base tones) & HideDirectDamage Comparison");
+            report.AppendLine("## v1.4.3 Glass Card Styles (5 presets × 2 base tones) & HideDirectDamage Comparison" + (compactLandingCards ? " [compact]" : string.Empty));
             report.AppendLine();
             var modes = new (LandingCardVisualStyle Style, string Key, string Title, string Sub)[]
             {
@@ -126,7 +126,7 @@ namespace MonsterPathPredictor.OverlayPreview
                     {
                         foreach (var m in modes)
                         {
-                            var bmp = RenderSceneGlass(te, sc, m.Style, simulateLiveBackdrop: m.Style != LandingCardVisualStyle.Default, tone: tone, hideDirectDamage: false);
+                            var bmp = RenderSceneGlass(te, sc, m.Style, simulateLiveBackdrop: m.Style != LandingCardVisualStyle.Default, tone: tone, hideDirectDamage: false, compactLandingCards: compactLandingCards);
                             bmp.Save(Path.Combine(outDir, sc.Id + "." + m.Key + "." + toneKey + ".png"), ImageFormat.Png);
                             items.Add((m.Title + (m.Style == LandingCardVisualStyle.Default ? "" : "（" + toneLbl + "基调）"), m.Sub, bmp));
                         }
@@ -142,8 +142,8 @@ namespace MonsterPathPredictor.OverlayPreview
                 }
 
                 // Also compare normal vs HideDirectDamageHints side-by-side on each scenario.
-                using (var normalDd = RenderSceneGlass(te, sc, LandingCardVisualStyle.FrostedGlass, simulateLiveBackdrop: true, tone: LandingCardGlassTone.White, hideDirectDamage: false))
-                using (var hiddenDd = RenderSceneGlass(te, sc, LandingCardVisualStyle.FrostedGlass, simulateLiveBackdrop: true, tone: LandingCardGlassTone.White, hideDirectDamage: true))
+                using (var normalDd = RenderSceneGlass(te, sc, LandingCardVisualStyle.FrostedGlass, simulateLiveBackdrop: true, tone: LandingCardGlassTone.White, hideDirectDamage: false, compactLandingCards: compactLandingCards))
+                using (var hiddenDd = RenderSceneGlass(te, sc, LandingCardVisualStyle.FrostedGlass, simulateLiveBackdrop: true, tone: LandingCardGlassTone.White, hideDirectDamage: true, compactLandingCards: compactLandingCards))
                 using (var cmpDd = SimpleSideBySide(te, normalDd, hiddenDd, sc.Title + " · 显示直伤（默认）", "展示全部直伤明细与直伤合计", sc.Title + " · 隐藏直伤开启", "隐藏全部直伤与合计，保留仙鹤传送与危险度"))
                 {
                     cmpDd.Save(Path.Combine(outDir, sc.Id + ".hide-dd-compare.png"), ImageFormat.Png);
@@ -156,7 +156,7 @@ namespace MonsterPathPredictor.OverlayPreview
                     for (int mi = 1; mi < modes.Length; mi++)
                     {
                         var m = modes[mi];
-                        var bmp = RenderSceneGlass(te, sc, m.Style, simulateLiveBackdrop: false, tone: LandingCardGlassTone.White, hideDirectDamage: false);
+                        var bmp = RenderSceneGlass(te, sc, m.Style, simulateLiveBackdrop: false, tone: LandingCardGlassTone.White, hideDirectDamage: false, compactLandingCards: compactLandingCards);
                         procItems.Add((m.Title + "（纯程序回退）", "无实时抓屏回退外观 · 白色基调", bmp));
                     }
                     using (var cmpProc = MultiWayCompare(te, sc, procItems))

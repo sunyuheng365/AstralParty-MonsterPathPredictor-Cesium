@@ -1199,6 +1199,9 @@ namespace MonsterPathPredictor.Tests
             int capDimsOffset = -1;
             int physFailFieldOffset = -1;
             int lastCapTimeFieldOffset = -1;
+            int supportFloatCallOffset = -1;
+            int supportFloatCallCount = 0;
+            int reclaimFinalCheckOffset = -1;
             int firstDestroyRtOffset = -1;
             int firstEnsureRtOffset = -1;
             bool callsTextureDimGetterDirectly = false;
@@ -1236,6 +1239,13 @@ namespace MonsterPathPredictor.Tests
                                 callsTextureDimGetterDirectly = true;
                             if (m.Name == "TryComputeCaptureDimensions" && capDimsOffset < 0)
                                 capDimsOffset = opStart;
+                            if (m.DeclaringType == typeof(LandingGlassBackdrop) && m.Name == "SupportsOpaqueFloatRenderTarget")
+                            {
+                                if (supportFloatCallOffset < 0) supportFloatCallOffset = opStart;
+                                supportFloatCallCount++;
+                            }
+                            if (m.DeclaringType == typeof(LandingGlassBackdrop) && m.Name == "ShouldReclaimFinalBeforeAlloc" && reclaimFinalCheckOffset < 0)
+                                reclaimFinalCheckOffset = opStart;
                             if (m.DeclaringType == typeof(LandingGlassBackdrop) && m.Name == "DestroyRenderTexture" && firstDestroyRtOffset < 0)
                                 firstDestroyRtOffset = opStart;
                             if (m.DeclaringType == typeof(LandingGlassBackdrop) && m.Name == "EnsureRenderTarget" && firstEnsureRtOffset < 0)
@@ -1263,7 +1273,28 @@ namespace MonsterPathPredictor.Tests
             Assert.False(callsTextureDimGetterDirectly, "TryUpdateLiveBackdropCore must use managed RT dimension fields rather than calling native Texture.get_width/get_height.");
             Assert.True(capDimsOffset >= 0 && lastCapTimeFieldOffset > capDimsOffset, "TryComputeCaptureDimensions must run BEFORE _lastCaptureTime idle throttle so rounded target-size changes retry immediately.");
             Assert.True(physFailFieldOffset >= 0 && lastCapTimeFieldOffset > physFailFieldOffset, "Failed-attempt physical viewport delta must be evaluated BEFORE _lastCaptureTime idle throttle.");
+            Assert.Equal(1, supportFloatCallCount);
+            Assert.True(supportFloatCallOffset >= 0 && reclaimFinalCheckOffset > supportFloatCallOffset, "Float support must be queried ONCE BEFORE deciding whether to reclaim a compatible final RT.");
             Assert.True(firstDestroyRtOffset >= 0 && firstEnsureRtOffset > firstDestroyRtOffset, "Phase 1 must reclaim incompatible obsolete RTs BEFORE allocating replacements or blur pyramid.");
+
+            // Astra R9: Same-size Liquid -> Enhanced entry preserves working Default final & NTexture when float is
+            // unsupported or capability query threw transiently (willAttemptOpaqueFloat == false), reclaims when float
+            // will actually run (willAttemptOpaqueFloat == true), and preserves Enhanced Default during retries within Enhanced!
+            Assert.False(LandingGlassBackdrop.ShouldReclaimFinalBeforeAlloc(
+                isCrispPrism: true, willAttemptOpaqueFloat: false, LandingCardVisualStyle.LiquidGlass,
+                640, 360, RenderTextureFormat.Default, 640, 360));
+            Assert.True(LandingGlassBackdrop.ShouldReclaimFinalBeforeAlloc(
+                isCrispPrism: true, willAttemptOpaqueFloat: true, LandingCardVisualStyle.LiquidGlass,
+                640, 360, RenderTextureFormat.Default, 640, 360));
+            Assert.False(LandingGlassBackdrop.ShouldReclaimFinalBeforeAlloc(
+                isCrispPrism: true, willAttemptOpaqueFloat: true, LandingCardVisualStyle.LiquidGlassEnhanced,
+                640, 360, RenderTextureFormat.Default, 640, 360));
+            Assert.True(LandingGlassBackdrop.ShouldReclaimFinalBeforeAlloc(
+                isCrispPrism: false, willAttemptOpaqueFloat: false, LandingCardVisualStyle.LiquidGlassEnhanced,
+                640, 360, RenderTextureFormat.RGB111110Float, 640, 360));
+            Assert.True(LandingGlassBackdrop.ShouldReclaimFinalBeforeAlloc(
+                isCrispPrism: false, willAttemptOpaqueFloat: false, LandingCardVisualStyle.LiquidGlassEnhanced,
+                480, 270, RenderTextureFormat.Default, 240, 135));
 
             // 9) Astra R4-4: Dense legend equivalence compares expected attack-count min/max bounds!
             var expLo = new LandingTileThreatSummary(1, new[] { e1 }, Array.Empty<LandingConditionalThreatEntry>(), 0.5, true, false, false, false, false, "", "same", false, "same", 0.5, true, false)

@@ -650,18 +650,21 @@ namespace MonsterPathPredictor.Runtime
                     return false;
                 }
 
+                // Query float support ONCE BEFORE Phase 1 final-target reclamation so an unsupported format or
+                // transient capability-query exception NEVER discards a compatible live Default target & NTexture!
+                bool allowOpaqueFloatAttempt =
+                    isCrispPrism && (now >= _opaqueFloatRetryAfterTime || resourceTransition);
+                bool willAttemptOpaqueFloat = false;
+                bool transientFloatQueryFailure = false;
+                if (allowOpaqueFloatAttempt)
+                {
+                    willAttemptOpaqueFloat = SupportsOpaqueFloatRenderTarget(out transientFloatQueryFailure);
+                }
+
                 // Phase 1: Reclaim ALL obsolete/size-mismatched/unused render targets FIRST (using managed size
                 // tracking with zero native getter calls) before allocating any replacement or blur pyramid so
-                // required style/size transitions (e.g. 960x540 Enhanced <-> 1920x1080 Frosted, or Liquid -> Enhanced)
-                // never spike peak VRAM!
-                // Distinguish entry INTO Enhanced (_lastBlurStyle != Enhanced, reclaim old non-Enhanced Default final
-                // so RGB111110Float fits a steady budget) from retries WITHIN Enhanced (_lastBlurStyle == Enhanced,
-                // keep the working Enhanced Default fallback intact for transactional upgrade).
-                bool enteringEnhancedForFloat =
-                    isCrispPrism &&
-                    _lastBlurStyle != LandingCardVisualStyle.LiquidGlassEnhanced &&
-                    _supportsOpaqueFloatRtState >= 0 &&
-                    _finalRtReqFormat != RenderTextureFormat.RGB111110Float;
+                // required style/size transitions (e.g. 960x540 Enhanced <-> 1920x1080 Frosted, or Liquid -> Enhanced
+                // when float is actually supported) never spike peak VRAM!
                 if (!ReferenceEquals(_captureRt, null) && (_captureRtW != capW || _captureRtH != capH))
                 {
                     DestroyRenderTexture(ref _captureRt);
@@ -684,9 +687,7 @@ namespace MonsterPathPredictor.Runtime
                     _pyr2RtReqFormat = (RenderTextureFormat)(-1);
                 }
                 if (!ReferenceEquals(_finalRt, null) &&
-                    (_finalRtW != finalW || _finalRtH != finalH ||
-                     enteringEnhancedForFloat ||
-                     (!isCrispPrism && _finalRtReqFormat == RenderTextureFormat.RGB111110Float)))
+                    ShouldReclaimFinalBeforeAlloc(isCrispPrism, willAttemptOpaqueFloat, _lastBlurStyle, _finalRtW, _finalRtH, _finalRtReqFormat, finalW, finalH))
                 {
                     if (_backdropNTex != null)
                     {
@@ -718,54 +719,48 @@ namespace MonsterPathPredictor.Runtime
                 {
                     // For LiquidGlassEnhanced 3-pass RGB dispersion (Normal + Add + Add), require an alpha-free
                     // RGB111110Float target verified AFTER Create() so GPU samplers guarantee aR == aG == aB == 1.0!
-                    bool allowOpaqueFloatAttempt =
-                        now >= _opaqueFloatRetryAfterTime || resourceTransition;
-                    if (isCrispPrism && allowOpaqueFloatAttempt)
+                    if (willAttemptOpaqueFloat)
                     {
-                        bool floatSupported = SupportsOpaqueFloatRenderTarget(out bool transientQueryFailure);
-                        if (floatSupported)
+                        try
                         {
-                            try
+                            // Preserve a working same-size Enhanced Default fallback during opportunistic retries
+                            // (zero native dimension getter calls!). On fresh entry into Enhanced when float is
+                            // supported, Phase 1 already reclaimed Liquid's Default final so steady budgets fit.
+                            bool preserveExistingFinal =
+                                !ReferenceEquals(_finalRt, null) &&
+                                _finalRtW == finalW && _finalRtH == finalH;
+                            okFinal = EnsureRenderTarget(
+                                ref _finalRt, ref _finalRtReqFormat, ref _finalRtW, ref _finalRtH, finalW, finalH, depthBits: 0,
+                                RenderTextureFormat.RGB111110Float, requireExactFormat: true,
+                                preserveExistingOnFailure: preserveExistingFinal,
+                                out finalRecreated, out bool formatSubstituted);
+                            if (okFinal)
                             {
-                                // Preserve a working same-size Enhanced Default fallback during opportunistic retries
-                                // (zero native dimension getter calls!). On fresh entry into Enhanced, Phase 1 already
-                                // reclaimed any prior style's Default final so RGB111110Float fits a steady budget.
-                                bool preserveExistingFinal =
-                                    !ReferenceEquals(_finalRt, null) &&
-                                    _finalRtW == finalW && _finalRtH == finalH;
-                                okFinal = EnsureRenderTarget(
-                                    ref _finalRt, ref _finalRtReqFormat, ref _finalRtW, ref _finalRtH, finalW, finalH, depthBits: 0,
-                                    RenderTextureFormat.RGB111110Float, requireExactFormat: true,
-                                    preserveExistingOnFailure: preserveExistingFinal,
-                                    out finalRecreated, out bool formatSubstituted);
-                                if (okFinal)
-                                {
-                                    finalGuaranteedOpaque = true;
-                                    ClearOpaqueFloatTransientFailure();
-                                }
-                                else if (formatSubstituted)
-                                {
-                                    // Driver/Unity created an alpha-bearing substitute (e.g. ARGB32): permanent incapability.
-                                    _supportsOpaqueFloatRtState = -1;
-                                }
-                                else
-                                {
-                                    // Transient Create() failure (e.g. temporary OOM / device reset): retry on transition or cooldown.
-                                    RecordOpaqueFloatTransientFailure(now, finalW, finalH, sw, sh, vpX, vpY, vpW, vpH, physRect);
-                                }
+                                finalGuaranteedOpaque = true;
+                                ClearOpaqueFloatTransientFailure();
                             }
-                            catch (Exception floatEx)
+                            else if (formatSubstituted)
                             {
-                                if (IsPermanentBindingException(floatEx)) throw;
+                                // Driver/Unity created an alpha-bearing substitute (e.g. ARGB32): permanent incapability.
+                                _supportsOpaqueFloatRtState = -1;
+                            }
+                            else
+                            {
+                                // Transient Create() failure (e.g. temporary OOM / device reset): retry on transition or cooldown.
                                 RecordOpaqueFloatTransientFailure(now, finalW, finalH, sw, sh, vpX, vpY, vpW, vpH, physRect);
-                                okFinal = false;
-                                finalGuaranteedOpaque = false;
                             }
                         }
-                        else if (transientQueryFailure)
+                        catch (Exception floatEx)
                         {
+                            if (IsPermanentBindingException(floatEx)) throw;
                             RecordOpaqueFloatTransientFailure(now, finalW, finalH, sw, sh, vpX, vpY, vpW, vpH, physRect);
+                            okFinal = false;
+                            finalGuaranteedOpaque = false;
                         }
+                    }
+                    else if (transientFloatQueryFailure)
+                    {
+                        RecordOpaqueFloatTransientFailure(now, finalW, finalH, sw, sh, vpX, vpY, vpW, vpH, physRect);
                     }
                     if (!okFinal)
                     {
@@ -925,6 +920,28 @@ namespace MonsterPathPredictor.Runtime
                 transientQueryFailure = true;
                 return false;
             }
+        }
+
+        internal static bool ShouldReclaimFinalBeforeAlloc(
+            bool isCrispPrism,
+            bool willAttemptOpaqueFloat,
+            LandingCardVisualStyle lastBlurStyle,
+            int curFinalW,
+            int curFinalH,
+            RenderTextureFormat curFinalReqFormat,
+            int targetFinalW,
+            int targetFinalH)
+        {
+            if (curFinalW != targetFinalW || curFinalH != targetFinalH)
+                return true;
+            if (!isCrispPrism && curFinalReqFormat == RenderTextureFormat.RGB111110Float)
+                return true;
+            // Reclaim a same-size prior style's Default final on entry INTO Enhanced ONLY when
+            // float support was verified and a float allocation will actually run; otherwise preserve
+            // the working Default target & NTexture wrapper for Enhanced's fallback!
+            return willAttemptOpaqueFloat &&
+                   lastBlurStyle != LandingCardVisualStyle.LiquidGlassEnhanced &&
+                   curFinalReqFormat != RenderTextureFormat.RGB111110Float;
         }
 
         private void RecordOpaqueFloatTransientFailure(

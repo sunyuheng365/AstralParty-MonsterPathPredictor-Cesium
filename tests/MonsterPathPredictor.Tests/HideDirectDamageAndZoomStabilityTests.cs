@@ -798,6 +798,16 @@ namespace MonsterPathPredictor.Tests
                 tightPt, 1, new[] { new Point2(100f, 40f) }, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, 200f,
                 maxTetherPx: 10f, 720f, 400f, null, null, default, centers, out _, out _, out _);
             Assert.False(tightStackOk, "PlaceSameTileStackGroup must reject when sideGapPx (20) exceeds caller maxTetherPx (10).");
+
+            // 6) Astra R7 Low #5: FindLocalLandingCenter returns the EXACT snapped center that passed tether validation!
+            var snapAnchor = new Point2(360.25f, 200f);
+            var snapCenter = OverlayPlacement.FindLocalLandingCenter(
+                snapAnchor, 1, 100f, 40f, OverlayTokens.CardGap, 20f, 200f,
+                maxTetherPx: 19.75f, 720f, 400f, null, null, default, out _, out _, out bool snapOv);
+            Assert.False(snapOv);
+            float returnedEdgeDist = OverlayPlacement.EdgeDistanceToPoint(snapCenter, 100f, 40f, snapAnchor);
+            Assert.True(returnedEdgeDist <= 19.75f + 1e-4f,
+                $"FindLocalLandingCenter returned unsnapped center exceeding 19.75px tether: {returnedEdgeDist:F4}px");
         }
     }
 }

@@ -1140,14 +1140,114 @@ namespace MonsterPathPredictor.Tests
             opaqueFailStageW.SetValue(backdrop, 1920);
             opaqueFailStageH.SetValue(backdrop, 1080);
             var opaqueFailVpW = typeof(LandingGlassBackdrop).GetField("_lastOpaqueFloatFailVpW", AnyInstance);
+            var opaqueFailPhys = typeof(LandingGlassBackdrop).GetField("_lastOpaqueFloatFailPhysRect", AnyInstance);
+            var finalRtWField = typeof(LandingGlassBackdrop).GetField("_finalRtW", AnyInstance);
+            var finalRtHField = typeof(LandingGlassBackdrop).GetField("_finalRtH", AnyInstance);
             Assert.NotNull(opaqueFailVpW);
+            Assert.NotNull(opaqueFailPhys);
+            Assert.NotNull(finalRtWField);
+            Assert.NotNull(finalRtHField);
             opaqueFailVpW.SetValue(backdrop, 3840f);
+            opaqueFailPhys.SetValue(backdrop, new Rect(0f, 0f, 3840f, 2160f));
+            finalRtWField.SetValue(backdrop, 960);
+            finalRtHField.SetValue(backdrop, 540);
             backdrop.ReleaseLiveBackdrop();
             Assert.True((float)opaqueRetryField.GetValue(backdrop) < 0f);
             Assert.Equal(0, (int)opaqueFailStageW.GetValue(backdrop));
             Assert.Equal(0, (int)opaqueFailStageH.GetValue(backdrop));
             Assert.True(float.IsNaN((float)opaqueFailVpW.GetValue(backdrop)));
+            Assert.True(float.IsNaN(((Rect)opaqueFailPhys.GetValue(backdrop)).width));
+            Assert.Equal(0, (int)finalRtWField.GetValue(backdrop));
+            Assert.Equal(0, (int)finalRtHField.GetValue(backdrop));
             Assert.Equal(1, (int)opaqueSupportField.GetValue(backdrop));
+
+            // Astra R7 #2: ReadPhysicalViewportRect uses physical camera/screen/UI-scale pixel bounds so 3840->3839 at 3x UI scale crosses >= 0.5px!
+            var readPhysMi = typeof(LandingGlassBackdrop).GetMethod("ReadPhysicalViewportRect", AnyStatic);
+            Assert.NotNull(readPhysMi);
+            var sfField = typeof(FairyGUI.UIContentScaler).GetField("scaleFactor", AnyStatic);
+            float prevSf = sfField != null ? (float)sfField.GetValue(null) : 1f;
+            try
+            {
+                if (sfField != null) sfField.SetValue(null, 3f);
+                var rFull = (Rect)readPhysMi.Invoke(null, new object[] { null, new Rect(0f, 0f, 1f, 1f), 1280f, 720f });
+                var rMinus1 = (Rect)readPhysMi.Invoke(null, new object[] { null, new Rect(0f, 0f, 3839f / 3840f, 1f), 1280f, 720f });
+                Assert.True(Math.Abs(rFull.width - rMinus1.width) >= 0.9f,
+                    $"Expected >=0.9px physical delta for 3840->3839 at 3x scale, got {rFull.width:F3} -> {rMinus1.width:F3}");
+            }
+            finally
+            {
+                if (sfField != null) sfField.SetValue(null, prevSf);
+            }
+
+            // Astra R7 #1/#3/#4: Verify TryUpdateLiveBackdropCore IL checks failed-attempt phys delta BEFORE _lastCaptureTime throttle,
+            // pre-reclaims obsolete RTs BEFORE EnsureRenderTarget, and never calls RenderTexture.get_width directly!
+            var updateCoreMi = typeof(LandingGlassBackdrop).GetMethod("TryUpdateLiveBackdropCore", AnyInstance);
+            Assert.NotNull(updateCoreMi);
+            var ucIl = updateCoreMi.GetMethodBody().GetILAsByteArray();
+            var ucMod = updateCoreMi.Module;
+            int physFailFieldOffset = -1;
+            int lastCapTimeFieldOffset = -1;
+            int firstDestroyRtOffset = -1;
+            int firstEnsureRtOffset = -1;
+            bool callsRtGetWidthDirectly = false;
+            int uip = 0;
+            while (uip < ucIl.Length)
+            {
+                int opStart = uip;
+                int opId = ucIl[uip] == 0xFE ? (0xFE00 + ucIl[++uip]) : ucIl[uip];
+                uip++;
+                var uop = opcodes[opId];
+                if (uop.OperandType == OperandType.InlineField && uip + 4 <= ucIl.Length)
+                {
+                    int ftok = BitConverter.ToInt32(ucIl, uip);
+                    try
+                    {
+                        var fld = ucMod.ResolveField(ftok);
+                        if (fld != null)
+                        {
+                            if (fld.Name == "_lastOpaqueFloatFailPhysRect" && physFailFieldOffset < 0) physFailFieldOffset = opStart;
+                            if (fld.Name == "_lastCaptureTime" && lastCapTimeFieldOffset < 0) lastCapTimeFieldOffset = opStart;
+                        }
+                    }
+                    catch { }
+                }
+                else if (uop.OperandType == OperandType.InlineMethod && uip + 4 <= ucIl.Length)
+                {
+                    int mtok = BitConverter.ToInt32(ucIl, uip);
+                    try
+                    {
+                        var m = ucMod.ResolveMethod(mtok);
+                        if (m != null)
+                        {
+                            if (m.DeclaringType == typeof(RenderTexture) && (m.Name == "get_width" || m.Name == "get_height"))
+                                callsRtGetWidthDirectly = true;
+                            if (m.DeclaringType == typeof(LandingGlassBackdrop) && m.Name == "DestroyRenderTexture" && firstDestroyRtOffset < 0)
+                                firstDestroyRtOffset = opStart;
+                            if (m.DeclaringType == typeof(LandingGlassBackdrop) && m.Name == "EnsureRenderTarget" && firstEnsureRtOffset < 0)
+                                firstEnsureRtOffset = opStart;
+                        }
+                    }
+                    catch { }
+                }
+                switch (uop.OperandType)
+                {
+                    case OperandType.InlineNone: break;
+                    case OperandType.ShortInlineBrTarget:
+                    case OperandType.ShortInlineI:
+                    case OperandType.ShortInlineVar: uip += 1; break;
+                    case OperandType.InlineVar: uip += 2; break;
+                    case OperandType.InlineI8:
+                    case OperandType.InlineR: uip += 8; break;
+                    case OperandType.InlineSwitch:
+                        int n = BitConverter.ToInt32(ucIl, uip);
+                        uip += 4 + n * 4;
+                        break;
+                    default: uip += 4; break;
+                }
+            }
+            Assert.False(callsRtGetWidthDirectly, "TryUpdateLiveBackdropCore must use managed RT dimension fields rather than calling native RenderTexture.get_width/get_height outside recoverable float retry.");
+            Assert.True(physFailFieldOffset >= 0 && lastCapTimeFieldOffset > physFailFieldOffset, "Failed-attempt physical viewport delta must be evaluated BEFORE _lastCaptureTime idle throttle.");
+            Assert.True(firstDestroyRtOffset >= 0 && firstEnsureRtOffset > firstDestroyRtOffset, "Phase 1 must reclaim incompatible obsolete RTs BEFORE allocating replacements or blur pyramid.");
 
             // 9) Astra R4-4: Dense legend equivalence compares expected attack-count min/max bounds!
             var expLo = new LandingTileThreatSummary(1, new[] { e1 }, Array.Empty<LandingConditionalThreatEntry>(), 0.5, true, false, false, false, false, "", "same", false, "same", 0.5, true, false)

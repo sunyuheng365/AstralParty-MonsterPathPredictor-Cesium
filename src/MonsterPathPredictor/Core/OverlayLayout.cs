@@ -296,7 +296,9 @@ namespace MonsterPathPredictor.Core
                     return false;
                 if (OverlapsAny(cand))
                     return false;
-                accepted = cand;
+                float snappedLeft = (float)Math.Round(cand.X - halfW);
+                float snappedTop = (float)Math.Round(cand.Y - halfH);
+                accepted = new Point2(snappedLeft + halfW, snappedTop + halfH);
                 acceptedSide = sideTag;
                 acceptedSlot = slot;
                 return true;

@@ -1139,6 +1139,147 @@ namespace MonsterPathPredictor.Tests
                     if (row.Contains('\u200D')) Assert.Contains(familyEmoji, row);
         }
 
+        [Fact]
+        public void AstraR8_LayoutGeometry_AvoidsOverlapJitterExtraPagesAndMinimizesHudOverlap()
+        {
+            const float stackGap = 4f, cardGap = 6f, sideGap = 20f, tether = 76f;
+
+            // R8-H1: Two-tile 320x240 layout probes placed-card and marker edges (preserving full 2px/6px gaps).
+            var tile1 = new Point2(140f, 72f);
+            var tile2 = new Point2(200f, 32f);
+            var markers12 = new[]
+            {
+                new LayoutRect(tile1.X - 8f, tile1.Y - 8f, 16f, 16f),
+                new LayoutRect(tile2.X - 8f, tile2.Y - 8f, 16f, 16f)
+            };
+            var c1 = new List<Point2>();
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                tile1, 1, new[] { new Point2(120f, 100f) }, stackGap, cardGap, sideGap, tile1.Y - 6f, tether,
+                320f, 240f, Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>(), markers12, default,
+                c1, out LayoutRect b1, out _, out _, out bool ov1));
+            Assert.False(ov1);
+
+            var c2 = new List<Point2>();
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                tile2, 1, new[] { new Point2(140f, 80f) }, stackGap, cardGap, sideGap, tile2.Y - 6f, tether,
+                320f, 240f, new[] { b1 }, Array.Empty<LayoutRect>(), markers12, default,
+                c2, out LayoutRect b2, out _, out _, out bool ov2));
+            Assert.False(ov2);
+            Assert.False(b2.Intersects(b1));
+            Assert.True(b2.XMax <= b1.XMin - 2f || b2.XMin >= b1.XMax + 2f || b2.YMax <= b1.YMin - cardGap || b2.YMin >= b1.YMax + cardGap,
+                $"Expected full configured gap between {b1} and {b2}");
+            Assert.True(OverlayPlacement.EdgeDistanceToPoint(c2[0], 140f, 80f, tile2) <= tether);
+
+            // R8-M3: Rigid stack overlapping mobile button splits into 1 clear page when partitioned.
+            var tile3 = new Point2(300f, 20f);
+            var button = new[] { new LayoutRect(254f, 10f, 56f, 26f) };
+            var marker3 = new[] { new LayoutRect(292f, 12f, 16f, 16f) };
+            var twoCards = new[] { new Point2(100f, 80f), new Point2(100f, 80f) };
+            var rigidCenters = new List<Point2>();
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                tile3, -1, twoCards, stackGap, cardGap, sideGap, tile3.Y - 6f, tether,
+                320f, 240f, Array.Empty<LayoutRect>(), button, marker3, default,
+                rigidCenters, out _, out _, out _, out bool rigidOv));
+            Assert.True(rigidOv);
+            double rigidCtrl = OverlayPlacement.SumMemberCentersOverlapArea(rigidCenters, 0, twoCards, 0, 2, button);
+            Assert.True(rigidCtrl > 0.0);
+
+            var scratch3 = new OverlayPlacement.SameTilePartitionScratch();
+            int splitPages = OverlayPlacement.PartitionSameTileStackGroupsInto(
+                scratch3, tile3, -1, twoCards, new[] { tile3.Y - 6f, tile3.Y - 6f },
+                stackGap, cardGap, sideGap, tether, 320f, 240f,
+                Array.Empty<LayoutRect>(), button, marker3);
+            OverlayPlacement.EvaluatePartitionControlClearance(scratch3, twoCards, button, out int placedCount3, out double maxPageCtrl3, out _);
+            Assert.Equal(1, splitPages);
+            Assert.Equal(2, placedCount3);
+            Assert.Equal(0.0, maxPageCtrl3);
+
+            // R8-M4: 1px pan oscillation (56,42) <-> (57,42) retains snapped clear rect (76,18) across all 4 frames.
+            var neighbor4 = new[] { new LayoutRect(36f, 68f, 115f, 48f) };
+            var card4 = new[] { new Point2(178f, 37f) };
+            PlacementSlot slot4 = default;
+            var xs4 = new[] { 56f, 57f, 56f, 57f };
+            var c4 = new List<Point2>();
+            LayoutRect firstRect4 = default;
+            for (int f = 0; f < xs4.Length; f++)
+            {
+                var anchor = new Point2(xs4[f], 42f);
+                var mk = new[] { new LayoutRect(anchor.X - 8f, anchor.Y - 8f, 16f, 16f) };
+                Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                    anchor, 1, card4, stackGap, cardGap, sideGap, anchor.Y - 6f, tether,
+                    320f, 240f, neighbor4, button, mk, slot4,
+                    c4, out LayoutRect b4, out _, out slot4, out bool ov4));
+                Assert.False(ov4);
+                if (f == 0)
+                {
+                    firstRect4 = b4;
+                    Assert.True(b4.XMax <= 254f && b4.XMin >= 64f, $"Unexpected initial clear rect: {b4}");
+                }
+                else
+                {
+                    Assert.Equal(firstRect4.XMin, b4.XMin);
+                    Assert.Equal(firstRect4.YMin, b4.YMin);
+                }
+            }
+            // Tight 0-slack grazing variant forcing (76,18) flush against button x=254 to exercise HasSnappedOrigin retention directly.
+            var tightNeighbors4 = new[] { new LayoutRect(36f, 68f, 115f, 48f), new LayoutRect(40f, 10f, 36f, 40f) };
+            PlacementSlot tightSlot4 = default;
+            for (int f = 0; f < xs4.Length; f++)
+            {
+                var anchor = new Point2(xs4[f], 42f);
+                var mk = new[] { new LayoutRect(anchor.X - 8f, anchor.Y - 8f, 16f, 16f) };
+                Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                    anchor, 1, card4, stackGap, cardGap, sideGap, anchor.Y - 6f, tether,
+                    320f, 240f, tightNeighbors4, button, mk, tightSlot4,
+                    c4, out LayoutRect b4t, out _, out tightSlot4, out bool ov4t));
+                Assert.False(ov4t);
+                Assert.Equal(76f, b4t.XMin);
+                Assert.Equal(18f, b4t.YMin);
+            }
+
+            // R8-M6: Heterogeneous stack leader connects to nearest displayed member rectangle (1080,408), not empty bounding-box space (1080,360).
+            var hetSizes = new[] { new Point2(160f, 100f), new Point2(240f, 40f) };
+            var hetCenters = new[] { new Point2(920f, 354f), new Point2(960f, 428f) };
+            var hetEnd = OverlayPlacement.NearestPointOnMemberRects(
+                new Point2(1100f, 360f), hetCenters, 0, hetSizes, 0, 2, new LayoutRect(840f, 304f, 240f, 144f));
+            Assert.Equal(1080f, hetEnd.X);
+            Assert.Equal(408f, hetEnd.Y);
+
+            // R8-L7: Five 100px-tall cards at 320x240, tile (210,140), widths [130,100,50,160,180] pack into 2 clear pages ([1,2]+[3], [4,5]).
+            var tile7 = new Point2(210f, 140f);
+            var sizes7 = new[]
+            {
+                new Point2(130f, 100f), new Point2(100f, 100f), new Point2(50f, 100f),
+                new Point2(160f, 100f), new Point2(180f, 100f)
+            };
+            var prefYs7 = new[] { 134f, 134f, 134f, 134f, 134f };
+            var mk7 = new[] { new LayoutRect(202f, 132f, 16f, 16f) };
+            var pages7 = OverlayPlacement.PartitionSameTileStackGroups(
+                tile7, -1, sizes7, prefYs7, stackGap, cardGap, sideGap, tether,
+                320f, 240f, Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>(), mk7);
+            Assert.Equal(2, pages7.Count);
+            Assert.Equal(2, pages7[0].Count);
+            Assert.Equal(2, pages7[0][0].Count);
+            Assert.Equal(1, pages7[0][1].Count);
+            Assert.False(pages7[0][0].Bounds.Intersects(pages7[0][1].Bounds));
+            Assert.Single(pages7[1]);
+            Assert.Equal(2, pages7[1][0].Count);
+
+            // R8-L8: Unavoidable HUD overlap at 320x240, anchor (312,-48), card 112x46 hits exact minimum 78 px^2 at (145,4).
+            var tile8 = new Point2(312f, -48f);
+            var card8 = new[] { new Point2(112f, 46f) };
+            var c8 = new List<Point2>();
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                tile8, -1, card8, stackGap, cardGap, sideGap, tile8.Y - 6f, tether,
+                320f, 240f, Array.Empty<LayoutRect>(), button, Array.Empty<LayoutRect>(), default,
+                c8, out LayoutRect b8, out _, out _, out bool ov8));
+            Assert.True(ov8);
+            double hudOv8 = OverlayPlacement.SumMemberCentersOverlapArea(c8, 0, card8, 0, 1, button);
+            Assert.Equal(78.0, hudOv8, 3);
+            Assert.Equal(145f, b8.XMin);
+            Assert.Equal(4f, b8.YMin);
+        }
+
 #if HAS_GAME_REFS
         [Fact]
         public void RuntimeContract_PooledPill_UsesTextClipHostAndCyclesPagesDeterministically()
@@ -1268,6 +1409,78 @@ namespace MonsterPathPredictor.Tests
             var foreign = (FairyGUI.GComponent)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GComponent));
             parentField.SetValue(text, foreign);
             Assert.False((bool)isAttached.Invoke(null, new[] { pill }));
+        }
+
+        [Fact]
+        public void RuntimeContract_RenderLandingThreatHints_UsesControlSplitAndMemberLeaderEndpoints_WithoutDenseLegend()
+        {
+            var rt = typeof(MonsterPathPredictor.Runtime.DashedOverlayRenderer);
+            var renderMethod = rt.GetMethod("RenderLandingThreatHints", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+            var oversizedMethod = rt.GetMethod("PlaceOversizedSameTileStackLocally", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            Assert.NotNull(renderMethod);
+            Assert.NotNull(oversizedMethod);
+
+            var singleOps = new System.Reflection.Emit.OpCode[256];
+            var multiOps = new System.Reflection.Emit.OpCode[256];
+            foreach (var f in typeof(System.Reflection.Emit.OpCodes).GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static))
+            {
+                var op = (System.Reflection.Emit.OpCode)f.GetValue(null);
+                ushort v = (ushort)op.Value;
+                if (v < 0x100) singleOps[v] = op;
+                else if ((v & 0xFF00) == 0xFE00) multiOps[v & 0xFF] = op;
+            }
+
+            HashSet<string> CollectCalls(System.Reflection.MethodInfo m)
+            {
+                var names = new HashSet<string>(StringComparer.Ordinal);
+                var il = m.GetMethodBody().GetILAsByteArray();
+                var mod = m.Module;
+                int off = 0;
+                while (off < il.Length)
+                {
+                    byte b = il[off++];
+                    var op = b == 0xFE ? multiOps[il[off++]] : singleOps[b];
+                    switch (op.OperandType)
+                    {
+                        case System.Reflection.Emit.OperandType.InlineNone: break;
+                        case System.Reflection.Emit.OperandType.ShortInlineBrTarget:
+                        case System.Reflection.Emit.OperandType.ShortInlineI:
+                        case System.Reflection.Emit.OperandType.ShortInlineVar: off += 1; break;
+                        case System.Reflection.Emit.OperandType.InlineVar: off += 2; break;
+                        case System.Reflection.Emit.OperandType.InlineMethod:
+                            int tok = BitConverter.ToInt32(il, off);
+                            off += 4;
+                            var resolved = mod.ResolveMethod(tok, m.DeclaringType.GetGenericArguments(), m.IsGenericMethod ? m.GetGenericArguments() : Type.EmptyTypes);
+                            if (resolved != null) names.Add(resolved.Name);
+                            break;
+                        case System.Reflection.Emit.OperandType.InlineBrTarget:
+                        case System.Reflection.Emit.OperandType.InlineI:
+                        case System.Reflection.Emit.OperandType.ShortInlineR:
+                        case System.Reflection.Emit.OperandType.InlineString:
+                        case System.Reflection.Emit.OperandType.InlineSig:
+                        case System.Reflection.Emit.OperandType.InlineField:
+                        case System.Reflection.Emit.OperandType.InlineType:
+                        case System.Reflection.Emit.OperandType.InlineTok: off += 4; break;
+                        case System.Reflection.Emit.OperandType.InlineI8:
+                        case System.Reflection.Emit.OperandType.InlineR: off += 8; break;
+                        case System.Reflection.Emit.OperandType.InlineSwitch:
+                            off += 4 + BitConverter.ToInt32(il, off) * 4;
+                            break;
+                    }
+                }
+                return names;
+            }
+
+            var renderCalls = CollectCalls(renderMethod);
+            Assert.Contains("PartitionSameTileStackGroupsInto", renderCalls);
+            Assert.Contains("EvaluatePartitionControlClearance", renderCalls);
+            Assert.Contains("SumMemberCentersOverlapArea", renderCalls);
+            Assert.Contains("NearestPointOnMemberRects", renderCalls);
+            Assert.DoesNotContain("RenderCompactLandingBadgesAndLegend", renderCalls);
+            Assert.DoesNotContain("PreferDenseLayout", renderCalls);
+
+            var oversizedCalls = CollectCalls(oversizedMethod);
+            Assert.Contains("NearestPointOnMemberRects", oversizedCalls);
         }
 #endif
     }

@@ -628,14 +628,17 @@ namespace MonsterPathPredictor.Core
 
             Consider(cardWidth - pad - bw, pad);
             Consider(pad, pad);
+            bool hasIconBand = false;
+            float ix = 0f, iy = 0f, ir = 0f, ib = 0f;
             if (iconRect.IsValid)
             {
-                float ix = Clamp(iconRect.X, 0f, cardWidth);
-                float iy = Clamp(iconRect.Y, 0f, cardHeight);
-                float ir = Clamp(iconRect.Right, ix, cardWidth);
-                float ib = Clamp(iconRect.Bottom, iy, cardHeight);
+                ix = Clamp(iconRect.X, 0f, cardWidth);
+                iy = Clamp(iconRect.Y, 0f, cardHeight);
+                ir = Clamp(iconRect.Right, ix, cardWidth);
+                ib = Clamp(iconRect.Bottom, iy, cardHeight);
                 if (ir - ix >= bw + 2f && ib - iy >= bh + 2f)
                 {
+                    hasIconBand = true;
                     Consider(ir - pad - bw, iy + pad);
                     Consider(ix + pad, iy + pad);
                     Consider(ir - pad - bw, ib - pad - bh);
@@ -657,7 +660,202 @@ namespace MonsterPathPredictor.Core
             Consider(pad, cardHeight - pad - bh);
             Consider((cardWidth - bw) * 0.5f, cardHeight - pad - bh);
 
+            if (bestOverlap > 0f && obstacles != null && obstacles.Count > 0)
+            {
+                bool OverlapsCard(AssaultGateRect ob)
+                    => ob.IsValid && ob.Right > 0f && ob.X < cardWidth && ob.Bottom > 0f && ob.Y < cardHeight;
+
+                void ConsiderPreferredXsAtY(float y)
+                {
+                    if (bestOverlap <= 0f) return;
+                    if (hasIconBand) Consider(ir - pad - bw, y);
+                    Consider(cardWidth - pad - bw, y);
+                    if (hasIconBand) Consider(ix + pad, y);
+                    Consider(pad, y);
+                    Consider((cardWidth - bw) * 0.5f, y);
+                    if (hasIconBand) Consider((ix + ir - bw) * 0.5f, y);
+                }
+
+                void ConsiderPreferredYsAtX(float x)
+                {
+                    if (bestOverlap <= 0f) return;
+                    if (hasIconBand) Consider(x, iy + pad);
+                    Consider(x, pad);
+                    Consider(x, (cardHeight - bh) * 0.5f);
+                    if (hasIconBand) Consider(x, ib - pad - bh);
+                    Consider(x, cardHeight - pad - bh);
+                }
+
+                // Pass 1: search below/above any obstacle along preferred horizontal alignments (pad, then gap).
+                if (pad > gap)
+                {
+                    for (int i = 0; i < obstacles.Count && bestOverlap > 0f; i++)
+                    {
+                        var ob = obstacles[i];
+                        if (!OverlapsCard(ob)) continue;
+                        ConsiderPreferredXsAtY(ob.Bottom + pad);
+                        ConsiderPreferredXsAtY(ob.Y - pad - bh);
+                    }
+                }
+                for (int i = 0; i < obstacles.Count && bestOverlap > 0f; i++)
+                {
+                    var ob = obstacles[i];
+                    if (!OverlapsCard(ob)) continue;
+                    ConsiderPreferredXsAtY(ob.Bottom + gap);
+                    ConsiderPreferredXsAtY(ob.Y - gap - bh);
+                }
+                ConsiderPreferredXsAtY((cardHeight - bh) * 0.5f);
+
+                // Pass 2: beside any obstacle (upper or lower) along its own or preferred vertical alignments.
+                for (int i = 0; i < obstacles.Count && bestOverlap > 0f; i++)
+                {
+                    var ob = obstacles[i];
+                    if (!OverlapsCard(ob)) continue;
+                    float lx = ob.X - gap - bw;
+                    float rx = ob.Right + gap;
+                    Consider(lx, ob.Y);
+                    Consider(rx, ob.Y);
+                    Consider(lx, ob.Bottom - bh);
+                    Consider(rx, ob.Bottom - bh);
+                    ConsiderPreferredYsAtX(lx);
+                    ConsiderPreferredYsAtX(rx);
+                }
+
+                // Pass 3: gapped obstacle-X x obstacle-Y intersections.
+                for (int i = 0; i < obstacles.Count && bestOverlap > 0f; i++)
+                {
+                    var ox = obstacles[i];
+                    if (!OverlapsCard(ox)) continue;
+                    float lx = ox.X - gap - bw;
+                    float rx = ox.Right + gap;
+                    for (int j = 0; j < obstacles.Count && bestOverlap > 0f; j++)
+                    {
+                        var oy = obstacles[j];
+                        if (!OverlapsCard(oy)) continue;
+                        Consider(lx, oy.Bottom + gap);
+                        Consider(rx, oy.Bottom + gap);
+                        Consider(lx, oy.Y - gap - bh);
+                        Consider(rx, oy.Y - gap - bh);
+                    }
+                }
+
+                // Pass 4: complete flush boundary grid {0, W-bw, ob.Right, ob.X-bw} x {0, H-bh, ob.Bottom, ob.Y-bh}.
+                // Any overlap-free rect pushed up-left hits 0 or an obstacle Right/Bottom, guaranteeing zero-overlap discovery.
+                float maxX = Math.Max(0f, cardWidth - bw);
+                float maxY = Math.Max(0f, cardHeight - bh);
+                void ConsiderFlushYsAtX(float x)
+                {
+                    if (bestOverlap <= 0f) return;
+                    Consider(x, 0f);
+                    Consider(x, maxY);
+                    for (int j = 0; j < obstacles.Count && bestOverlap > 0f; j++)
+                    {
+                        var oy = obstacles[j];
+                        if (!OverlapsCard(oy)) continue;
+                        Consider(x, oy.Bottom);
+                        Consider(x, oy.Y - bh);
+                    }
+                }
+                ConsiderFlushYsAtX(0f);
+                ConsiderFlushYsAtX(maxX);
+                for (int i = 0; i < obstacles.Count && bestOverlap > 0f; i++)
+                {
+                    var ox = obstacles[i];
+                    if (!OverlapsCard(ox)) continue;
+                    ConsiderFlushYsAtX(ox.Right);
+                    ConsiderFlushYsAtX(ox.X - bw);
+                }
+            }
+
             return hasBest ? best : new AssaultGateRect(Math.Max(0f, cardWidth - pad - bw), pad, bw, bh);
+        }
+
+        internal static bool TransformQuadToParent(
+            ref float x0, ref float y0,
+            ref float x1, ref float y1,
+            ref float x2, ref float y2,
+            ref float x3, ref float y3,
+            float width,
+            float height,
+            float x,
+            float y,
+            float scaleX,
+            float scaleY,
+            float pivotX,
+            float pivotY,
+            bool pivotAsAnchor,
+            float rotationDeg)
+        {
+            if (float.IsNaN(width) || float.IsInfinity(width) ||
+                float.IsNaN(height) || float.IsInfinity(height) ||
+                float.IsNaN(x) || float.IsInfinity(x) ||
+                float.IsNaN(y) || float.IsInfinity(y) ||
+                float.IsNaN(scaleX) || float.IsInfinity(scaleX) ||
+                float.IsNaN(scaleY) || float.IsInfinity(scaleY) ||
+                float.IsNaN(pivotX) || float.IsInfinity(pivotX) ||
+                float.IsNaN(pivotY) || float.IsInfinity(pivotY) ||
+                float.IsNaN(rotationDeg) || float.IsInfinity(rotationDeg))
+            {
+                return false;
+            }
+
+            double px = (double)width * pivotX;
+            double py = (double)height * pivotY;
+            double ox = pivotAsAnchor ? x : x + px;
+            double oy = pivotAsAnchor ? y : y + py;
+            bool rotated = Math.Abs(rotationDeg) > 1e-4f;
+            double cos = 1.0, sin = 0.0;
+            if (rotated)
+            {
+                double rad = rotationDeg * (Math.PI / 180.0);
+                cos = Math.Cos(rad);
+                sin = Math.Sin(rad);
+            }
+
+            void Map(ref float cx, ref float cy)
+            {
+                double sx = (cx - px) * scaleX;
+                double sy = (cy - py) * scaleY;
+                if (rotated)
+                {
+                    cx = (float)(ox + sx * cos - sy * sin);
+                    cy = (float)(oy + sx * sin + sy * cos);
+                }
+                else
+                {
+                    cx = (float)(ox + sx);
+                    cy = (float)(oy + sy);
+                }
+            }
+
+            Map(ref x0, ref y0);
+            Map(ref x1, ref y1);
+            Map(ref x2, ref y2);
+            Map(ref x3, ref y3);
+            return true;
+        }
+
+        internal static AssaultGateRect BoundsFromQuad(
+            float x0, float y0,
+            float x1, float y1,
+            float x2, float y2,
+            float x3, float y3)
+        {
+            float minX = Math.Min(Math.Min(x0, x1), Math.Min(x2, x3));
+            float maxX = Math.Max(Math.Max(x0, x1), Math.Max(x2, x3));
+            float minY = Math.Min(Math.Min(y0, y1), Math.Min(y2, y3));
+            float maxY = Math.Max(Math.Max(y0, y1), Math.Max(y2, y3));
+            float bw = maxX - minX;
+            float bh = maxY - minY;
+            if (float.IsNaN(minX) || float.IsInfinity(minX) ||
+                float.IsNaN(minY) || float.IsInfinity(minY) ||
+                float.IsNaN(bw) || float.IsInfinity(bw) ||
+                float.IsNaN(bh) || float.IsInfinity(bh) ||
+                bw <= 0.5f || bh <= 0.5f)
+            {
+                return default;
+            }
+            return new AssaultGateRect(minX, minY, bw, bh);
         }
 
         private static float TotalOverlap(AssaultGateRect cand, IReadOnlyList<AssaultGateRect> obstacles)

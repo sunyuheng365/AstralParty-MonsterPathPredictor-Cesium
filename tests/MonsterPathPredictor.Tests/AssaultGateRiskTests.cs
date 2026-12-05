@@ -862,6 +862,91 @@ namespace MonsterPathPredictor.Tests
             }
             Assert.Equal(0L, minAlloc);
         }
+
+        [Fact]
+        public void AstraR8_ComputeBadgeRect_ClearsFullWidthBandsAndAnyFeasibleSlot_AndTransformsQuads()
+        {
+            // R8-H2 exact repro: 200x280 item, 58x24 pill, portrait (20,8,160,260), full-width upper & lower bars.
+            Assert.True(AssaultGateRiskPlanner.TryComputeBadgePillSize(14, 46f, 18f, 200f, 280f, out float pw, out float ph));
+            Assert.Equal(58f, pw);
+            Assert.Equal(24f, ph);
+            var portrait = new AssaultGateRect(20f, 8f, 160f, 260f);
+            var bars = new[]
+            {
+                new AssaultGateRect(0f, 0f, 200f, 32f),
+                new AssaultGateRect(0f, 244f, 200f, 36f)
+            };
+            var placed = AssaultGateRiskPlanner.ComputeBadgeRect(200f, 280f, pw, ph, portrait, bars);
+            Assert.Equal(114f, placed.X);
+            Assert.Equal(40f, placed.Y);
+            Assert.Equal(0f, placed.IntersectionArea(bars[0]));
+            Assert.Equal(0f, placed.IntersectionArea(bars[1]));
+
+            // Deterministic 200-fixture sweep verifying ComputeBadgeRect finds a zero-overlap spot whenever one exists.
+            var rng = new Random(20261206);
+            for (int iter = 0; iter < 200; iter++)
+            {
+                float cw = rng.Next(120, 320);
+                float ch = rng.Next(120, 340);
+                float bw = rng.Next(28, 72);
+                float bh = rng.Next(16, 34);
+                int nObs = rng.Next(2, 9);
+                var obs = new List<AssaultGateRect>(nObs);
+                for (int i = 0; i < nObs; i++)
+                {
+                    float ox = rng.Next(0, (int)cw);
+                    float oy = rng.Next(0, (int)ch);
+                    float ow = rng.Next(20, (int)cw);
+                    float oh = rng.Next(12, Math.Max(14, (int)(ch * 0.4f)));
+                    obs.Add(new AssaultGateRect(ox, oy, ow, oh));
+                }
+                var icon = new AssaultGateRect(8f, 8f, cw - 16f, ch - 16f);
+                var res = AssaultGateRiskPlanner.ComputeBadgeRect(cw, ch, bw, bh, icon, obs);
+                Assert.True(res.X >= 0f && res.Y >= 0f && res.Right <= cw + 0.01f && res.Bottom <= ch + 0.01f);
+                float resOv = 0f;
+                for (int i = 0; i < obs.Count; i++) resOv += res.IntersectionArea(obs[i]);
+                if (resOv > 0f)
+                {
+                    var xs = new List<float> { 0f, cw - bw };
+                    var ys = new List<float> { 0f, ch - bh };
+                    foreach (var o in obs) { xs.Add(o.Right); xs.Add(o.X - bw); ys.Add(o.Bottom); ys.Add(o.Y - bh); }
+                    foreach (float tx in xs)
+                    {
+                        if (tx < 0f || tx > cw - bw) continue;
+                        foreach (float ty in ys)
+                        {
+                            if (ty < 0f || ty > ch - bh) continue;
+                            var probe = new AssaultGateRect(tx, ty, bw, bh);
+                            float ov = 0f;
+                            for (int i = 0; i < obs.Count; i++) ov += probe.IntersectionArea(obs[i]);
+                            Assert.True(ov > 0f, $"Iter {iter}: missed zero-overlap slot ({tx},{ty}) when returning overlap {resOv}");
+                        }
+                    }
+                }
+            }
+
+            // R8-M5 quad transform math: pivotAsAnchor true/false, negative scale, and 90-degree rotation.
+            float x0 = 0f, y0 = 0f, x1 = 60f, y1 = 0f, x2 = 60f, y2 = 20f, x3 = 0f, y3 = 20f;
+            Assert.True(AssaultGateRiskPlanner.TransformQuadToParent(
+                ref x0, ref y0, ref x1, ref y1, ref x2, ref y2, ref x3, ref y3,
+                60f, 20f, 100f, 20f, 2f, 2f, 0.5f, 0.5f, pivotAsAnchor: true, rotationDeg: 0f));
+            var scaled = AssaultGateRiskPlanner.BoundsFromQuad(x0, y0, x1, y1, x2, y2, x3, y3);
+            Assert.Equal(40f, scaled.X, 3);
+            Assert.Equal(0f, scaled.Y, 3);
+            Assert.Equal(120f, scaled.Width, 3);
+            Assert.Equal(40f, scaled.Height, 3);
+
+            // 90-degree clockwise rotation around center (100,50) of 60x20 -> 20x60 centered at (100,50).
+            x0 = 0f; y0 = 0f; x1 = 60f; y1 = 0f; x2 = 60f; y2 = 20f; x3 = 0f; y3 = 20f;
+            Assert.True(AssaultGateRiskPlanner.TransformQuadToParent(
+                ref x0, ref y0, ref x1, ref y1, ref x2, ref y2, ref x3, ref y3,
+                60f, 20f, 100f, 50f, -1f, 1f, 0.5f, 0.5f, pivotAsAnchor: true, rotationDeg: 90f));
+            var rot = AssaultGateRiskPlanner.BoundsFromQuad(x0, y0, x1, y1, x2, y2, x3, y3);
+            Assert.Equal(90f, rot.X, 3);
+            Assert.Equal(20f, rot.Y, 3);
+            Assert.Equal(20f, rot.Width, 3);
+            Assert.Equal(60f, rot.Height, 3);
+        }
 #if HAS_GAME_REFS
         private sealed class FakePursuitClosure
         {
@@ -1544,6 +1629,44 @@ namespace MonsterPathPredictor.Tests
             }
             typeof(DashedOverlayRenderer).GetMethod("ClearLandingZoomPlacementState", flags).Invoke(renderer, null);
             Assert.Empty(prepList);
+        }
+
+        [Fact]
+        public void RuntimeContract_CollectObstacleRects_ReservesScaledChildBoundsInItemSpace()
+        {
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+            var btn = (UIButton_MonsterItem)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(UIButton_MonsterItem));
+            var counterField = typeof(UIButton_MonsterItem).GetField("com_Counter", flags);
+            Assert.NotNull(counterField);
+            var counter = (FairyGUI.GObject)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(counterField.FieldType);
+
+            var go = typeof(FairyGUI.GObject);
+            go.GetField("_visible", flags).SetValue(counter, true);
+            go.GetField("_x", flags).SetValue(counter, 100f);
+            go.GetField("_y", flags).SetValue(counter, 20f);
+            go.GetField("_width", flags).SetValue(counter, 60f);
+            go.GetField("_height", flags).SetValue(counter, 20f);
+            go.GetField("_scaleX", flags).SetValue(counter, 2f);
+            go.GetField("_scaleY", flags).SetValue(counter, 2f);
+            go.GetField("_pivotX", flags).SetValue(counter, 0.5f);
+            go.GetField("_pivotY", flags).SetValue(counter, 0.5f);
+            go.GetField("_pivotAsAnchor", flags).SetValue(counter, true);
+            (go.GetField("<parent>k__BackingField", flags) ?? go.GetField("parent", flags)).SetValue(counter, btn);
+            counterField.SetValue(btn, counter);
+
+            var collect = typeof(AssaultGateRiskOverlay).GetMethod("CollectObstacleRects", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.NotNull(collect);
+            var rects = new List<AssaultGateRect>();
+            collect.Invoke(null, new object[] { btn, rects });
+
+            Assert.Single(rects);
+            Assert.Equal(40f, rects[0].X, 3);
+            Assert.Equal(0f, rects[0].Y, 3);
+            Assert.Equal(120f, rects[0].Width, 3);
+            Assert.Equal(40f, rects[0].Height, 3);
+
+            var badge = AssaultGateRiskPlanner.ComputeBadgeRect(200f, 240f, 58f, 24f, default, rects);
+            Assert.Equal(0f, badge.IntersectionArea(rects[0]));
         }
 #endif
     }

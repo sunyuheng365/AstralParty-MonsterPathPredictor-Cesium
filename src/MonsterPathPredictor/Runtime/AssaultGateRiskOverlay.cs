@@ -969,7 +969,7 @@ namespace MonsterPathPredictor.Runtime
                     slot.Text.text = activeLabel;
                 }
 
-                var iconRect = ReadChildRect(btn.loader_Icon);
+                var iconRect = ReadChildRect(btn.loader_Icon, btn);
                 CollectObstacleRects(btn, _obstaclesBuf);
                 var rect = AssaultGateRiskPlanner.ComputeBadgeRect(cardW, cardH, pillW, pillH, iconRect, _obstaclesBuf);
 
@@ -1069,45 +1069,68 @@ namespace MonsterPathPredictor.Runtime
         private static void CollectObstacleRects(UIButton_MonsterItem btn, List<AssaultGateRect> outRects)
         {
             outRects.Clear();
-            AddObstacleIfVisible(btn.txt_Name, outRects);
-            AddObstacleIfVisible(btn.txt_Ordin, outRects);
-            AddObstacleIfVisible(btn.txt_curLife, outRects);
-            AddObstacleIfVisible(btn.txt_maxLife, outRects);
-            AddObstacleIfVisible(btn.com_Counter, outRects);
+            AddObstacleIfVisible(btn.txt_Name, btn, outRects);
+            AddObstacleIfVisible(btn.txt_Ordin, btn, outRects);
+            AddObstacleIfVisible(btn.txt_curLife, btn, outRects);
+            AddObstacleIfVisible(btn.txt_maxLife, btn, outRects);
+            AddObstacleIfVisible(btn.com_Counter, btn, outRects);
             bool attrVisible = btn.attr == null || (!btn.attr.isDisposed && btn.attr.visible);
             if (attrVisible)
             {
-                AddObstacleIfVisible(btn.com_AtkIcon, outRects);
-                AddObstacleIfVisible(btn.txt_ATK, outRects);
-                AddObstacleIfVisible(btn.com_DefIcon, outRects);
-                AddObstacleIfVisible(btn.txt_DEF, outRects);
+                AddObstacleIfVisible(btn.com_AtkIcon, btn, outRects);
+                AddObstacleIfVisible(btn.txt_ATK, btn, outRects);
+                AddObstacleIfVisible(btn.com_DefIcon, btn, outRects);
+                AddObstacleIfVisible(btn.txt_DEF, btn, outRects);
             }
-            AddObstacleIfVisible(btn.list_buff, outRects);
-            AddObstacleIfVisible(btn.btn_showBuff, outRects);
+            AddObstacleIfVisible(btn.list_buff, btn, outRects);
+            AddObstacleIfVisible(btn.btn_showBuff, btn, outRects);
         }
 
-        private static void AddObstacleIfVisible(GObject obj, List<AssaultGateRect> outRects)
+        private static void AddObstacleIfVisible(GObject obj, GComponent root, List<AssaultGateRect> outRects)
         {
-            var r = ReadChildRect(obj);
+            var r = ReadChildRect(obj, root);
             if (r.IsValid) outRects.Add(r);
         }
 
-        private static AssaultGateRect ReadChildRect(GObject obj)
+        private static AssaultGateRect ReadChildRect(GObject obj, GComponent root = null)
         {
             if (obj == null || obj.isDisposed || !obj.visible) return default;
             if (obj is GTextField tf && string.IsNullOrEmpty(tf.text)) return default;
             if (obj is GList gl && gl.numItems <= 0 && gl.numChildren <= 0) return default;
             float w = obj.width;
             float h = obj.height;
-            if (w <= 0.5f || h <= 0.5f) return default;
-            float x = obj.x;
-            float y = obj.y;
-            if (obj.pivotAsAnchor)
+            if (float.IsNaN(w) || float.IsInfinity(w) || float.IsNaN(h) || float.IsInfinity(h) || w <= 0.5f || h <= 0.5f)
+                return default;
+
+            float x0 = 0f, y0 = 0f;
+            float x1 = w, y1 = 0f;
+            float x2 = w, y2 = h;
+            float x3 = 0f, y3 = h;
+            if (!AssaultGateRiskPlanner.TransformQuadToParent(
+                ref x0, ref y0, ref x1, ref y1, ref x2, ref y2, ref x3, ref y3,
+                w, h, obj.x, obj.y, obj.scaleX, obj.scaleY, obj.pivotX, obj.pivotY, obj.pivotAsAnchor, obj.rotation))
             {
-                x -= w * obj.pivotX;
-                y -= h * obj.pivotY;
+                return default;
             }
-            return new AssaultGateRect(x, y, w, h);
+
+            if (root != null)
+            {
+                GComponent cur = obj.parent;
+                int depth = 0;
+                while (cur != null && !ReferenceEquals(cur, root) && depth++ < 16)
+                {
+                    if (cur.isDisposed || !cur.visible) return default;
+                    if (!AssaultGateRiskPlanner.TransformQuadToParent(
+                        ref x0, ref y0, ref x1, ref y1, ref x2, ref y2, ref x3, ref y3,
+                        cur.width, cur.height, cur.x, cur.y, cur.scaleX, cur.scaleY, cur.pivotX, cur.pivotY, cur.pivotAsAnchor, cur.rotation))
+                    {
+                        return default;
+                    }
+                    cur = cur.parent;
+                }
+            }
+
+            return AssaultGateRiskPlanner.BoundsFromQuad(x0, y0, x1, y1, x2, y2, x3, y3);
         }
 
         private void PruneAndHideStaleSlots(List<UIButton_MonsterItem> activeItems)

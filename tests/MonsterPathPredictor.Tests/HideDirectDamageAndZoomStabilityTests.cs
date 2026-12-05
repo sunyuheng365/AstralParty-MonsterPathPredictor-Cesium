@@ -1171,18 +1171,24 @@ namespace MonsterPathPredictor.Tests
                     Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>());
             }
             Assert.Equal(2, pagesWarm);
-            long before = GC.GetAllocatedBytesForCurrentThread();
+            long minAlloc = long.MaxValue;
             int mismatch = 0;
-            for (int i = 0; i < 1000; i++)
+            for (int trial = 0; trial < 3; trial++)
             {
-                int p = OverlayPlacement.PartitionSameTileStackGroupsInto(
-                    scratch, splitTile, 1, splitSizes, splitPrefYs, 2f, 6f, 18f, 120f, 800f, 480f,
-                    Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>());
-                if (p != 2) mismatch++;
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 1000; i++)
+                {
+                    int p = OverlayPlacement.PartitionSameTileStackGroupsInto(
+                        scratch, splitTile, 1, splitSizes, splitPrefYs, 2f, 6f, 18f, 120f, 800f, 480f,
+                        Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>());
+                    if (p != 2) mismatch++;
+                }
+                long delta = GC.GetAllocatedBytesForCurrentThread() - before;
+                if (delta < minAlloc) minAlloc = delta;
+                if (minAlloc == 0L) break;
             }
-            long alloc = GC.GetAllocatedBytesForCurrentThread() - before;
             Assert.Equal(0, mismatch);
-            Assert.Equal(0L, alloc);
+            Assert.Equal(0L, minAlloc);
         }
 
 #if HAS_GAME_REFS

@@ -556,6 +556,23 @@ namespace MonsterPathPredictor.Runtime
                 bool camOrtho = mainCamera.orthographic;
                 float camOrthoSize = mainCamera.orthographicSize;
 
+                // Per-material HTML capture & blur resolution (pure integer math, zero allocs):
+                // compute BEFORE the idle throttle so rounded target-size transitions (e.g. 479 -> 480)
+                // share the EXACT SAME resourceTransition condition across both throttle and float retry!
+                if (!TryComputeCaptureDimensions(vpW, vpH, norm, out int capW, out int capH))
+                {
+                    ReleaseLiveBackdrop();
+                    return false;
+                }
+                bool isCrispPrism = norm == LandingCardVisualStyle.LiquidGlassEnhanced;
+                bool isStrongBlur = norm == LandingCardVisualStyle.FrostedGlass || norm == LandingCardVisualStyle.GaussianBlur;
+                int pyr1W = Math.Max(16, capW / 2);
+                int pyr1H = Math.Max(16, capH / 2);
+                int pyr2W = Math.Max(8, pyr1W / 2);
+                int pyr2H = Math.Max(8, pyr1H / 2);
+                int finalW = isStrongBlur ? pyr1W : capW;
+                int finalH = isStrongBlur ? pyr1H : capH;
+
                 Rect physRect = ReadPhysicalViewportRect(mainCamera, camRect, stageW, stageH);
                 bool physRectChanged =
                     Math.Abs(physRect.x - _lastCapturePhysRect.x) >= 0.5f ||
@@ -572,9 +589,9 @@ namespace MonsterPathPredictor.Runtime
                     Math.Abs(vpW - BackdropViewportW) >= 0.5f ||
                     Math.Abs(vpH - BackdropViewportH) >= 0.5f ||
                     physRectChanged;
+                bool targetSizeChanged = capW != _captureRtW || capH != _captureRtH || finalW != _finalRtW || finalH != _finalRtH;
                 bool camRefChanged = !ReferenceEquals(mainCamera, _cachedUrpCheckCam);
-                bool sizeOrStyleChanged = sw != _lastStageW || sh != _lastStageH || rectChanged || norm != _lastBlurStyle || camRefChanged || !HasLiveBackdrop;
-                bool isCrispPrism = norm == LandingCardVisualStyle.LiquidGlassEnhanced;
+                bool sizeOrStyleChanged = sw != _lastStageW || sh != _lastStageH || rectChanged || targetSizeChanged || norm != _lastBlurStyle || camRefChanged || !HasLiveBackdrop;
                 bool vpChangedSinceFail =
                     float.IsNaN(_lastOpaqueFloatFailVpW) ||
                     Math.Abs(vpX - _lastOpaqueFloatFailVpX) >= 0.5f ||
@@ -586,17 +603,20 @@ namespace MonsterPathPredictor.Runtime
                     Math.Abs(physRect.y - _lastOpaqueFloatFailPhysRect.y) >= 0.5f ||
                     Math.Abs(physRect.width - _lastOpaqueFloatFailPhysRect.width) >= 0.5f ||
                     Math.Abs(physRect.height - _lastOpaqueFloatFailPhysRect.height) >= 0.5f;
+                bool resourceTransition =
+                    finalW != _lastOpaqueFloatFailW ||
+                    finalH != _lastOpaqueFloatFailH ||
+                    sw != _lastOpaqueFloatFailStageW ||
+                    sh != _lastOpaqueFloatFailStageH ||
+                    vpChangedSinceFail ||
+                    _lastBlurStyle != norm;
                 bool hasPendingOpaqueFloatFailure =
                     isCrispPrism &&
                     _supportsOpaqueFloatRtState >= 0 &&
                     !_finalRtGuaranteedOpaque &&
                     !float.IsNaN(_lastOpaqueFloatFailVpW);
                 bool opaqueFloatRetryDue = hasPendingOpaqueFloatFailure &&
-                    (now >= _opaqueFloatRetryAfterTime ||
-                     sw != _lastOpaqueFloatFailStageW ||
-                     sh != _lastOpaqueFloatFailStageH ||
-                     vpChangedSinceFail ||
-                     _lastBlurStyle != norm);
+                    (now >= _opaqueFloatRetryAfterTime || resourceTransition);
                 bool camMoved = (camPos - _lastCamPos).sqrMagnitude > 0.0002f ||
                                 Quaternion.Angle(camRot, _lastCamRot) > 0.03f ||
                                 camOrtho != _lastCamOrtho ||
@@ -606,8 +626,8 @@ namespace MonsterPathPredictor.Runtime
                 // Track active camera zoom/pan smoothly (~60 Hz during motion), while keeping an economical
                 // 100ms idle recapture cadence when the camera is stationary — check BEFORE URP reflection so
                 // skipped frames perform zero reflection and zero boxing!
-                // Evaluate failed-attempt opaque-float retry delta BEFORE idle throttle so crossing the
-                // 0.5px physical/logical threshold retries immediately without waiting for the 100ms timer!
+                // Evaluate failed-attempt opaque-float retry delta (including rounded target size) BEFORE
+                // idle throttle so any qualifying retry runs immediately without waiting for the 100ms timer!
                 float elapsed = now - _lastCaptureTime;
                 if (!sizeOrStyleChanged && !opaqueFloatRetryDue && (elapsed < 0.016f || (!camMoved && elapsed < 0.10f)))
                 {
@@ -630,27 +650,18 @@ namespace MonsterPathPredictor.Runtime
                     return false;
                 }
 
-                // Per-material HTML capture & blur resolution:
-                // - FrostedGlass & GaussianBlur: strong multi-pass blur pyramid (HTML `blur`)
-                // - LiquidGlass: softer single-pass blur (HTML `soft`)
-                // - LiquidGlassEnhanced: crisp unblurred capture (HTML `home`) for clean prismatic refraction
-                if (!TryComputeCaptureDimensions(vpW, vpH, norm, out int capW, out int capH))
-                {
-                    ReleaseLiveBackdrop();
-                    return false;
-                }
-                bool isStrongBlur = norm == LandingCardVisualStyle.FrostedGlass || norm == LandingCardVisualStyle.GaussianBlur;
-                int pyr1W = Math.Max(16, capW / 2);
-                int pyr1H = Math.Max(16, capH / 2);
-                int pyr2W = Math.Max(8, pyr1W / 2);
-                int pyr2H = Math.Max(8, pyr1H / 2);
-                int finalW = isStrongBlur ? pyr1W : capW;
-                int finalH = isStrongBlur ? pyr1H : capH;
-
                 // Phase 1: Reclaim ALL obsolete/size-mismatched/unused render targets FIRST (using managed size
                 // tracking with zero native getter calls) before allocating any replacement or blur pyramid so
-                // required style/size transitions (e.g. 960x540 Enhanced -> 1920x1080 Frosted) never spike VRAM!
-                // Note: Same-size Enhanced final targets are intentionally kept intact for transactional float upgrade.
+                // required style/size transitions (e.g. 960x540 Enhanced <-> 1920x1080 Frosted, or Liquid -> Enhanced)
+                // never spike peak VRAM!
+                // Distinguish entry INTO Enhanced (_lastBlurStyle != Enhanced, reclaim old non-Enhanced Default final
+                // so RGB111110Float fits a steady budget) from retries WITHIN Enhanced (_lastBlurStyle == Enhanced,
+                // keep the working Enhanced Default fallback intact for transactional upgrade).
+                bool enteringEnhancedForFloat =
+                    isCrispPrism &&
+                    _lastBlurStyle != LandingCardVisualStyle.LiquidGlassEnhanced &&
+                    _supportsOpaqueFloatRtState >= 0 &&
+                    _finalRtReqFormat != RenderTextureFormat.RGB111110Float;
                 if (!ReferenceEquals(_captureRt, null) && (_captureRtW != capW || _captureRtH != capH))
                 {
                     DestroyRenderTexture(ref _captureRt);
@@ -674,6 +685,7 @@ namespace MonsterPathPredictor.Runtime
                 }
                 if (!ReferenceEquals(_finalRt, null) &&
                     (_finalRtW != finalW || _finalRtH != finalH ||
+                     enteringEnhancedForFloat ||
                      (!isCrispPrism && _finalRtReqFormat == RenderTextureFormat.RGB111110Float)))
                 {
                     if (_backdropNTex != null)
@@ -688,18 +700,15 @@ namespace MonsterPathPredictor.Runtime
                     _finalRtGuaranteedOpaque = false;
                 }
 
-                bool okCap = EnsureRenderTarget(ref _captureRt, ref _captureRtReqFormat, capW, capH, depthBits: 16, RenderTextureFormat.Default, requireExactFormat: false, preserveExistingOnFailure: false, out _, out _);
-                if (okCap) { _captureRtW = capW; _captureRtH = capH; } else { _captureRtW = 0; _captureRtH = 0; }
+                bool okCap = EnsureRenderTarget(ref _captureRt, ref _captureRtReqFormat, ref _captureRtW, ref _captureRtH, capW, capH, depthBits: 16, RenderTextureFormat.Default, requireExactFormat: false, preserveExistingOnFailure: false, out _, out _);
                 bool okP1 = true;
                 bool okP2 = true;
                 if (!isCrispPrism)
                 {
-                    okP1 = okCap && EnsureRenderTarget(ref _pyr1Rt, ref _pyr1RtReqFormat, pyr1W, pyr1H, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, preserveExistingOnFailure: false, out _, out _);
-                    if (okP1) { _pyr1RtW = pyr1W; _pyr1RtH = pyr1H; } else { _pyr1RtW = 0; _pyr1RtH = 0; }
+                    okP1 = okCap && EnsureRenderTarget(ref _pyr1Rt, ref _pyr1RtReqFormat, ref _pyr1RtW, ref _pyr1RtH, pyr1W, pyr1H, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, preserveExistingOnFailure: false, out _, out _);
                     if (isStrongBlur)
                     {
-                        okP2 = okP1 && EnsureRenderTarget(ref _pyr2Rt, ref _pyr2RtReqFormat, pyr2W, pyr2H, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, preserveExistingOnFailure: false, out _, out _);
-                        if (okP2) { _pyr2RtW = pyr2W; _pyr2RtH = pyr2H; } else { _pyr2RtW = 0; _pyr2RtH = 0; }
+                        okP2 = okP1 && EnsureRenderTarget(ref _pyr2Rt, ref _pyr2RtReqFormat, ref _pyr2RtW, ref _pyr2RtH, pyr2W, pyr2H, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, preserveExistingOnFailure: false, out _, out _);
                     }
                 }
                 bool finalRecreated = false;
@@ -709,15 +718,6 @@ namespace MonsterPathPredictor.Runtime
                 {
                     // For LiquidGlassEnhanced 3-pass RGB dispersion (Normal + Add + Add), require an alpha-free
                     // RGB111110Float target verified AFTER Create() so GPU samplers guarantee aR == aG == aB == 1.0!
-                    // Keep transient query/allocation failures separate from permanent format incapability/substitution
-                    // and compare physical+logical viewport bounds against the FAILED attempt.
-                    bool resourceTransition =
-                        finalW != _lastOpaqueFloatFailW ||
-                        finalH != _lastOpaqueFloatFailH ||
-                        sw != _lastOpaqueFloatFailStageW ||
-                        sh != _lastOpaqueFloatFailStageH ||
-                        vpChangedSinceFail ||
-                        _lastBlurStyle != norm;
                     bool allowOpaqueFloatAttempt =
                         now >= _opaqueFloatRetryAfterTime || resourceTransition;
                     if (isCrispPrism && allowOpaqueFloatAttempt)
@@ -727,20 +727,19 @@ namespace MonsterPathPredictor.Runtime
                         {
                             try
                             {
-                                // Preserve a working same-size Default target during opportunistic float upgrade retries
-                                // using managed dimension tracking (zero native getter calls outside/before float try)!
+                                // Preserve a working same-size Enhanced Default fallback during opportunistic retries
+                                // (zero native dimension getter calls!). On fresh entry into Enhanced, Phase 1 already
+                                // reclaimed any prior style's Default final so RGB111110Float fits a steady budget.
                                 bool preserveExistingFinal =
                                     !ReferenceEquals(_finalRt, null) &&
                                     _finalRtW == finalW && _finalRtH == finalH;
                                 okFinal = EnsureRenderTarget(
-                                    ref _finalRt, ref _finalRtReqFormat, finalW, finalH, depthBits: 0,
+                                    ref _finalRt, ref _finalRtReqFormat, ref _finalRtW, ref _finalRtH, finalW, finalH, depthBits: 0,
                                     RenderTextureFormat.RGB111110Float, requireExactFormat: true,
                                     preserveExistingOnFailure: preserveExistingFinal,
                                     out finalRecreated, out bool formatSubstituted);
                                 if (okFinal)
                                 {
-                                    _finalRtW = finalW;
-                                    _finalRtH = finalH;
                                     finalGuaranteedOpaque = true;
                                     ClearOpaqueFloatTransientFailure();
                                 }
@@ -770,8 +769,7 @@ namespace MonsterPathPredictor.Runtime
                     }
                     if (!okFinal)
                     {
-                        okFinal = EnsureRenderTarget(ref _finalRt, ref _finalRtReqFormat, finalW, finalH, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, preserveExistingOnFailure: false, out finalRecreated, out _);
-                        if (okFinal) { _finalRtW = finalW; _finalRtH = finalH; } else { _finalRtW = 0; _finalRtH = 0; }
+                        okFinal = EnsureRenderTarget(ref _finalRt, ref _finalRtReqFormat, ref _finalRtW, ref _finalRtH, finalW, finalH, depthBits: 0, RenderTextureFormat.Default, requireExactFormat: false, preserveExistingOnFailure: false, out finalRecreated, out _);
                         finalGuaranteedOpaque = false;
                     }
                 }
@@ -962,6 +960,8 @@ namespace MonsterPathPredictor.Runtime
         internal static bool EnsureRenderTarget(
             ref RenderTexture rt,
             ref RenderTextureFormat storedReqFormat,
+            ref int storedWidth,
+            ref int storedHeight,
             int width,
             int height,
             int depthBits,
@@ -973,10 +973,12 @@ namespace MonsterPathPredictor.Runtime
         {
             recreated = false;
             formatSubstituted = false;
+            // Reuse checks managed dimensions (storedWidth/storedHeight) rather than native Texture.width/height
+            // so a transient native dimension-getter exception never invalidates a working live target!
             if (!ReferenceEquals(rt, null) &&
+                storedWidth == width && storedHeight == height &&
                 storedReqFormat == requestedFormat &&
                 rt != null &&
-                rt.width == width && rt.height == height &&
                 (!requireExactFormat || rt.format == requestedFormat) &&
                 rt.IsCreated())
             {
@@ -989,6 +991,8 @@ namespace MonsterPathPredictor.Runtime
                 // replacement so downsizing under tight VRAM budgets never spikes peak memory!
                 DestroyRenderTexture(ref rt);
                 storedReqFormat = (RenderTextureFormat)(-1);
+                storedWidth = 0;
+                storedHeight = 0;
             }
 
             // For opportunistic same-size upgrades (preserveExistingOnFailure == true), allocate and validate
@@ -1015,6 +1019,8 @@ namespace MonsterPathPredictor.Runtime
                 var previous = rt;
                 rt = created;
                 storedReqFormat = requestedFormat;
+                storedWidth = width;
+                storedHeight = height;
                 recreated = true;
                 published = true;
                 if (!ReferenceEquals(previous, null) && !ReferenceEquals(previous, created))

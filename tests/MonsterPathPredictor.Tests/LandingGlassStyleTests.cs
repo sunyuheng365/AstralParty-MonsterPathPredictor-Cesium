@@ -814,17 +814,19 @@ namespace MonsterPathPredictor.Tests
             Assert.False((bool)denseFlag.GetValue(renderer));
             Assert.Empty(lastVisIds);
 
-            // 2) Astra R3 HIGH & MEDIUM (R1-5) + R4-3 + R6-1: EnsureRenderTarget tracks storedReqFormat, reads back rt.format AFTER Create(),
-            //    supports preserveExistingOnFailure (reclaim-first for required resizes vs transactional swap for opportunistic upgrades),
-            //    and reports formatSubstituted separately from transient allocation failure!
+            // 2) Astra R3 HIGH & MEDIUM (R1-5) + R4-3 + R6-1 + R8-1: EnsureRenderTarget tracks storedReqFormat + storedWidth/Height,
+            //    reads back rt.format AFTER Create(), supports preserveExistingOnFailure, reports formatSubstituted separately,
+            //    and NEVER invokes native Texture.get_width/get_height!
             var ensureRtMi = typeof(LandingGlassBackdrop).GetMethod("EnsureRenderTarget", AnyStatic);
             Assert.NotNull(ensureRtMi);
             var rtParams = ensureRtMi.GetParameters();
-            Assert.Equal(10, rtParams.Length);
+            Assert.Equal(12, rtParams.Length);
             Assert.True(rtParams[1].ParameterType.IsByRef && rtParams[1].ParameterType.GetElementType() == typeof(RenderTextureFormat));
-            Assert.Equal(typeof(bool), rtParams[6].ParameterType);
-            Assert.Equal(typeof(bool), rtParams[7].ParameterType);
-            Assert.True(rtParams[9].IsOut && rtParams[9].ParameterType.GetElementType() == typeof(bool));
+            Assert.True(rtParams[2].ParameterType.IsByRef && rtParams[2].ParameterType.GetElementType() == typeof(int));
+            Assert.True(rtParams[3].ParameterType.IsByRef && rtParams[3].ParameterType.GetElementType() == typeof(int));
+            Assert.Equal(typeof(bool), rtParams[8].ParameterType);
+            Assert.Equal(typeof(bool), rtParams[9].ParameterType);
+            Assert.True(rtParams[11].IsOut && rtParams[11].ParameterType.GetElementType() == typeof(bool));
 
             // Decode IL of EnsureRenderTarget and verify RenderTexture.Create() occurs BEFORE a post-Create get_format call!
             var opcodes = new Dictionary<int, OpCode>();
@@ -842,6 +844,7 @@ namespace MonsterPathPredictor.Tests
             int postCreateGetFormatOffset = -1;
             int preCreateDestroyOffset = -1;
             int postCreateDestroyOffset = -1;
+            bool ensureCallsTextureDimGetter = false;
             int ip = 0;
             while (ip < il.Length)
             {
@@ -855,6 +858,12 @@ namespace MonsterPathPredictor.Tests
                     try
                     {
                         var called = module.ResolveMethod(token);
+                        if (called != null && called.DeclaringType != null &&
+                            typeof(Texture).IsAssignableFrom(called.DeclaringType) &&
+                            (called.Name == "get_width" || called.Name == "get_height"))
+                        {
+                            ensureCallsTextureDimGetter = true;
+                        }
                         if (called != null && called.DeclaringType == typeof(RenderTexture))
                         {
                             if (called.Name == "Create") createOffset = opStart;
@@ -884,6 +893,7 @@ namespace MonsterPathPredictor.Tests
                     default: ip += 4; break;
                 }
             }
+            Assert.False(ensureCallsTextureDimGetter, "EnsureRenderTarget must use managed storedWidth/storedHeight instead of calling native Texture.get_width/get_height.");
             Assert.True(createOffset >= 0, "EnsureRenderTarget must call RenderTexture.Create().");
             Assert.True(preCreateDestroyOffset >= 0 && preCreateDestroyOffset < createOffset, "EnsureRenderTarget must reclaim old RT before Create() when preserveExistingOnFailure is false.");
             Assert.True(postCreateGetFormatOffset > createOffset, "EnsureRenderTarget must read back created.format AFTER Create().");
@@ -1179,17 +1189,19 @@ namespace MonsterPathPredictor.Tests
                 if (sfField != null) sfField.SetValue(null, prevSf);
             }
 
-            // Astra R7 #1/#3/#4: Verify TryUpdateLiveBackdropCore IL checks failed-attempt phys delta BEFORE _lastCaptureTime throttle,
-            // pre-reclaims obsolete RTs BEFORE EnsureRenderTarget, and never calls RenderTexture.get_width directly!
+            // Astra R7/R8 #1/#3/#4: Verify TryUpdateLiveBackdropCore IL computes capture dims and checks failed-attempt
+            // physical+target-size delta BEFORE _lastCaptureTime throttle, pre-reclaims obsolete RTs BEFORE EnsureRenderTarget,
+            // and never calls native Texture.get_width/get_height!
             var updateCoreMi = typeof(LandingGlassBackdrop).GetMethod("TryUpdateLiveBackdropCore", AnyInstance);
             Assert.NotNull(updateCoreMi);
             var ucIl = updateCoreMi.GetMethodBody().GetILAsByteArray();
             var ucMod = updateCoreMi.Module;
+            int capDimsOffset = -1;
             int physFailFieldOffset = -1;
             int lastCapTimeFieldOffset = -1;
             int firstDestroyRtOffset = -1;
             int firstEnsureRtOffset = -1;
-            bool callsRtGetWidthDirectly = false;
+            bool callsTextureDimGetterDirectly = false;
             int uip = 0;
             while (uip < ucIl.Length)
             {
@@ -1219,8 +1231,11 @@ namespace MonsterPathPredictor.Tests
                         var m = ucMod.ResolveMethod(mtok);
                         if (m != null)
                         {
-                            if (m.DeclaringType == typeof(RenderTexture) && (m.Name == "get_width" || m.Name == "get_height"))
-                                callsRtGetWidthDirectly = true;
+                            if (m.DeclaringType != null && typeof(Texture).IsAssignableFrom(m.DeclaringType) &&
+                                (m.Name == "get_width" || m.Name == "get_height"))
+                                callsTextureDimGetterDirectly = true;
+                            if (m.Name == "TryComputeCaptureDimensions" && capDimsOffset < 0)
+                                capDimsOffset = opStart;
                             if (m.DeclaringType == typeof(LandingGlassBackdrop) && m.Name == "DestroyRenderTexture" && firstDestroyRtOffset < 0)
                                 firstDestroyRtOffset = opStart;
                             if (m.DeclaringType == typeof(LandingGlassBackdrop) && m.Name == "EnsureRenderTarget" && firstEnsureRtOffset < 0)
@@ -1245,7 +1260,8 @@ namespace MonsterPathPredictor.Tests
                     default: uip += 4; break;
                 }
             }
-            Assert.False(callsRtGetWidthDirectly, "TryUpdateLiveBackdropCore must use managed RT dimension fields rather than calling native RenderTexture.get_width/get_height outside recoverable float retry.");
+            Assert.False(callsTextureDimGetterDirectly, "TryUpdateLiveBackdropCore must use managed RT dimension fields rather than calling native Texture.get_width/get_height.");
+            Assert.True(capDimsOffset >= 0 && lastCapTimeFieldOffset > capDimsOffset, "TryComputeCaptureDimensions must run BEFORE _lastCaptureTime idle throttle so rounded target-size changes retry immediately.");
             Assert.True(physFailFieldOffset >= 0 && lastCapTimeFieldOffset > physFailFieldOffset, "Failed-attempt physical viewport delta must be evaluated BEFORE _lastCaptureTime idle throttle.");
             Assert.True(firstDestroyRtOffset >= 0 && firstEnsureRtOffset > firstDestroyRtOffset, "Phase 1 must reclaim incompatible obsolete RTs BEFORE allocating replacements or blur pyramid.");
 

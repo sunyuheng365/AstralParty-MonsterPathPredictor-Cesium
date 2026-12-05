@@ -564,12 +564,13 @@ namespace MonsterPathPredictor.Tests
             Assert.DoesNotContain("安全", enriched.FormattedCardText);
             Assert.DoesNotContain("安全", enriched.FullCardText);
 
-            // Warm cache hits with populated Dictionary<int,int> TileLandTypes must allocate 0 bytes (Astra R2 L4)
+            // Warm both cache-miss population AND fast-path hit JIT/PGO before measuring 10,000 hits (Astra R2 L4).
             var cache = new LandingThreatCache();
             var lands = new[] { 5 };
-            cache.GetOrComputeWithRevision(board, monsters, players, 1, lands, 1, 77L, threatRosterIncomplete: false, context: portalCtx);
+            for (int w = 0; w < 64; w++)
+                cache.GetOrComputeWithRevision(board, monsters, players, 1, lands, 1, 77L, threatRosterIncomplete: false, context: portalCtx);
             long before = GC.GetAllocatedBytesForCurrentThread();
-            for (int i = 0; i < 1000; i++)
+            for (int i = 0; i < 10_000; i++)
                 cache.GetOrComputeWithRevision(board, monsters, players, 1, lands, 1, 77L, threatRosterIncomplete: false, context: portalCtx);
             Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - before);
         }

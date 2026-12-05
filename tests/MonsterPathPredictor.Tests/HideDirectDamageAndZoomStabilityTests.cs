@@ -1137,13 +1137,17 @@ namespace MonsterPathPredictor.Tests
             var splitPrefYs = new[] { 50f, 50f, 50f };
             var splitTile = new Point2(400f, 50f);
             var scratch = new OverlayPlacement.SameTilePartitionScratch();
-            int pagesWarm = OverlayPlacement.PartitionSameTileStackGroupsInto(
-                scratch, splitTile, 1, splitSizes, splitPrefYs, 2f, 6f, 18f, 120f, 800f, 480f,
-                Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>());
+            int pagesWarm = 0;
+            for (int w = 0; w < 64; w++)
+            {
+                pagesWarm = OverlayPlacement.PartitionSameTileStackGroupsInto(
+                    scratch, splitTile, 1, splitSizes, splitPrefYs, 2f, 6f, 18f, 120f, 800f, 480f,
+                    Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>());
+            }
             Assert.Equal(2, pagesWarm);
             long before = GC.GetAllocatedBytesForCurrentThread();
             int mismatch = 0;
-            for (int i = 0; i < 200; i++)
+            for (int i = 0; i < 1000; i++)
             {
                 int p = OverlayPlacement.PartitionSameTileStackGroupsInto(
                     scratch, splitTile, 1, splitSizes, splitPrefYs, 2f, 6f, 18f, 120f, 800f, 480f,

@@ -631,6 +631,211 @@ namespace MonsterPathPredictor.Core
         }
 
         /// <summary>
+        /// Places a same-tile card stack strictly beside its own tile, never triggering global side-legend consolidation.
+        /// Prefers a zero-overlap tethered placement via <see cref="PlaceSameTileStackGroup"/>; when crowded boards leave
+        /// no overlap-free local slot, picks the minimum-overlap tethered local candidate (preserving <paramref name="previousSlot"/>
+        /// stickiness against 1px zoom/pan jitter) and clamps inside the viewport.
+        /// </summary>
+        public static bool PlaceSameTileStackGroupBestEffort(
+            Point2 tilePt,
+            int preferredSide,
+            IReadOnlyList<Point2> cardSizes,
+            float stackGap,
+            float cardGap,
+            float sideGapPx,
+            float card0PrefY,
+            float maxTetherPx,
+            float viewW,
+            float viewH,
+            IReadOnlyList<LayoutRect> placed,
+            IReadOnlyList<LayoutRect> reserved,
+            PlacementSlot previousSlot,
+            List<Point2> outCenters,
+            out LayoutRect groupBounds,
+            out int chosenSide,
+            out PlacementSlot chosenSlot,
+            out bool hadOverlap)
+        {
+            if (PlaceSameTileStackGroup(
+                tilePt, preferredSide, cardSizes, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx,
+                viewW, viewH, placed, reserved, previousSlot, outCenters, out groupBounds, out chosenSide, out chosenSlot))
+            {
+                hadOverlap = false;
+                return true;
+            }
+
+            outCenters.Clear();
+            groupBounds = default;
+            int firstSide = preferredSide < 0 ? -1 : 1;
+            chosenSide = firstSide;
+            chosenSlot = default;
+            hadOverlap = true;
+            if (cardSizes == null || cardSizes.Count == 0)
+                return false;
+
+            float stackW = 0f;
+            float stackH = 0f;
+            for (int i = 0; i < cardSizes.Count; i++)
+            {
+                if (cardSizes[i].X > stackW) stackW = cardSizes[i].X;
+                stackH += cardSizes[i].Y;
+                if (i > 0) stackH += stackGap;
+            }
+
+            const float Pad = ViewportPad;
+            float halfW = stackW * 0.5f;
+            float halfH = stackH * 0.5f;
+            float minX = Pad + halfW;
+            float maxX = Math.Max(minX, viewW - Pad - halfW);
+            float minY = Pad + halfH;
+            float maxY = Math.Max(minY, viewH - Pad - halfH);
+            float sideOffset = sideGapPx + halfW;
+            float vertOffset = Math.Max(14f, Math.Min(20f, sideGapPx)) + halfH;
+            float groupPrefY = card0PrefY - cardSizes[0].Y * 0.5f + halfH;
+            float shiftUnitY = stackH + cardGap;
+            float shiftUnitX = stackW + 6f;
+            float aboveY = tilePt.Y - vertOffset;
+            float belowY = tilePt.Y + vertOffset;
+            float tetherLimit = Math.Max(0f, maxTetherPx);
+            int placedCount = placed != null ? placed.Count : 0;
+            int reservedCount = reserved != null ? reserved.Count : 0;
+
+            bool hasBest = false;
+            bool bestTethered = false;
+            double bestPenalty = double.PositiveInfinity;
+            float bestEdgeDist = float.PositiveInfinity;
+            float bestLeft = 0f;
+            float bestTop = 0f;
+            int bestSide = firstSide;
+            PlacementSlot bestSlot = default;
+            bool bestIsPrev = false;
+
+            void Consider(float rawCx, float rawCy, int sideTag, PlacementSlot slot, bool isPrev)
+            {
+                float cx = Math.Max(minX, Math.Min(maxX, rawCx));
+                float cy = Math.Max(minY, Math.Min(maxY, rawCy));
+                float l = (float)Math.Round(cx - halfW);
+                float t = (float)Math.Round(cy - halfH);
+                if (viewW >= stackW + Pad * 2f) l = Math.Max(Pad, Math.Min(viewW - Pad - stackW, l));
+                if (viewH >= stackH + Pad * 2f) t = Math.Max(Pad, Math.Min(viewH - Pad - stackH, t));
+                float r = l + stackW;
+                float b = t + stackH;
+
+                var snappedCenter = new Point2(l + halfW, t + halfH);
+                float edgeDist = EdgeDistanceToPoint(snappedCenter, stackW, stackH, tilePt);
+                bool tethered = edgeDist <= tetherLimit;
+                if (tethered && cardSizes.Count > 1)
+                {
+                    float cyCur = t;
+                    for (int i = 0; i < cardSizes.Count; i++)
+                    {
+                        float cw = cardSizes[i].X;
+                        float ch = cardSizes[i].Y;
+                        if (EdgeDistanceToPoint(new Point2(l + cw * 0.5f, cyCur + ch * 0.5f), cw, ch, tilePt) > tetherLimit)
+                        {
+                            tethered = false;
+                            break;
+                        }
+                        cyCur += ch + stackGap;
+                    }
+                }
+
+                double penalty = 0.0;
+                for (int i = 0; i < reservedCount; i++)
+                {
+                    var rr = reserved[i];
+                    float ox = Math.Min(r, rr.XMax) - Math.Max(l, rr.XMin);
+                    if (ox <= 0f) continue;
+                    float oy = Math.Min(b, rr.YMax) - Math.Max(t, rr.YMin);
+                    if (oy > 0f) penalty += (double)ox * oy * 1000.0;
+                }
+                for (int i = 0; i < placedCount; i++)
+                {
+                    var pr = placed[i];
+                    float ox = Math.Min(r, pr.XMax) - Math.Max(l, pr.XMin);
+                    if (ox <= 0f) continue;
+                    float oy = Math.Min(b, pr.YMax) - Math.Max(t, pr.YMin);
+                    if (oy > 0f) penalty += (double)ox * oy;
+                }
+
+                if (!hasBest)
+                {
+                    hasBest = true; bestTethered = tethered; bestPenalty = penalty; bestEdgeDist = edgeDist;
+                    bestLeft = l; bestTop = t; bestSide = sideTag; bestSlot = slot; bestIsPrev = isPrev;
+                    return;
+                }
+                if (tethered != bestTethered)
+                {
+                    if (tethered)
+                    {
+                        bestTethered = true; bestPenalty = penalty; bestEdgeDist = edgeDist;
+                        bestLeft = l; bestTop = t; bestSide = sideTag; bestSlot = slot; bestIsPrev = isPrev;
+                    }
+                    return;
+                }
+                double improveMargin = bestIsPrev ? 64.0 : 0.5;
+                if (penalty < bestPenalty - improveMargin ||
+                    (!bestIsPrev && Math.Abs(penalty - bestPenalty) <= 0.5 && edgeDist < bestEdgeDist - 0.5f))
+                {
+                    bestPenalty = penalty; bestEdgeDist = edgeDist;
+                    bestLeft = l; bestTop = t; bestSide = sideTag; bestSlot = slot; bestIsPrev = isPrev;
+                }
+            }
+
+            if (previousSlot.IsValid)
+            {
+                switch (previousSlot.Kind)
+                {
+                    case PlacementSlotKind.TightSide:
+                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalTightYShifts.Length)
+                            Consider(tilePt.X + previousSlot.Side * sideOffset, groupPrefY + LocalTightYShifts[previousSlot.ShiftIndex] * shiftUnitY, previousSlot.Side, previousSlot, isPrev: true);
+                        break;
+                    case PlacementSlotKind.Above:
+                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalHorizShifts.Length)
+                            Consider(tilePt.X + (previousSlot.Side * LocalHorizShifts[previousSlot.ShiftIndex]) * shiftUnitX, aboveY, previousSlot.Side, previousSlot, isPrev: true);
+                        break;
+                    case PlacementSlotKind.Below:
+                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalHorizShifts.Length)
+                            Consider(tilePt.X + (previousSlot.Side * LocalHorizShifts[previousSlot.ShiftIndex]) * shiftUnitX, belowY, previousSlot.Side, previousSlot, isPrev: true);
+                        break;
+                    case PlacementSlotKind.FarSide:
+                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalFarYShifts.Length)
+                            Consider(tilePt.X + previousSlot.Side * sideOffset, groupPrefY + LocalFarYShifts[previousSlot.ShiftIndex] * shiftUnitY, previousSlot.Side, previousSlot, isPrev: true);
+                        break;
+                }
+            }
+
+            int oppSide = -firstSide;
+            float prefSideX = tilePt.X + firstSide * sideOffset;
+            float oppSideX = tilePt.X + oppSide * sideOffset;
+            for (int i = 0; i < LocalTightYShifts.Length; i++)
+                Consider(prefSideX, groupPrefY + LocalTightYShifts[i] * shiftUnitY, firstSide, new PlacementSlot(PlacementSlotKind.TightSide, firstSide, i), isPrev: false);
+            for (int i = 0; i < LocalTightYShifts.Length; i++)
+                Consider(oppSideX, groupPrefY + LocalTightYShifts[i] * shiftUnitY, oppSide, new PlacementSlot(PlacementSlotKind.TightSide, oppSide, i), isPrev: false);
+            for (int i = 0; i < LocalHorizShifts.Length; i++)
+                Consider(tilePt.X + (firstSide * LocalHorizShifts[i]) * shiftUnitX, aboveY, firstSide, new PlacementSlot(PlacementSlotKind.Above, firstSide, i), isPrev: false);
+            for (int i = 0; i < LocalHorizShifts.Length; i++)
+                Consider(tilePt.X + (firstSide * LocalHorizShifts[i]) * shiftUnitX, belowY, firstSide, new PlacementSlot(PlacementSlotKind.Below, firstSide, i), isPrev: false);
+            for (int i = 0; i < LocalFarYShifts.Length; i++)
+                Consider(prefSideX, groupPrefY + LocalFarYShifts[i] * shiftUnitY, firstSide, new PlacementSlot(PlacementSlotKind.FarSide, firstSide, i), isPrev: false);
+            for (int i = 0; i < LocalFarYShifts.Length; i++)
+                Consider(oppSideX, groupPrefY + LocalFarYShifts[i] * shiftUnitY, oppSide, new PlacementSlot(PlacementSlotKind.FarSide, oppSide, i), isPrev: false);
+
+            groupBounds = new LayoutRect(bestLeft, bestTop, stackW, stackH);
+            chosenSide = bestSide;
+            chosenSlot = bestSlot;
+            float cursorYOut = bestTop;
+            for (int i = 0; i < cardSizes.Count; i++)
+            {
+                float cw = cardSizes[i].X;
+                float ch = cardSizes[i].Y;
+                outCenters.Add(new Point2(bestLeft + cw * 0.5f, cursorYOut + ch * 0.5f));
+                cursorYOut += ch + stackGap;
+            }
+            return true;
+        }
+
+        /// <summary>
         /// Bounded same-tile sibling stacking that stays strictly within <paramref name="maxTetherPx"/>
         /// and preserves stack direction instead of leaping above <paramref name="topRect"/> when the
         /// viewport bottom clips the lower slot. Prefer <see cref="PlaceSameTileStackGroup"/> when

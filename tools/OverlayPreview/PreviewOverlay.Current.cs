@@ -125,17 +125,10 @@ namespace MonsterPathPredictor.OverlayPreview
             }
             int cardFont = OverlayTokens.CardBodyFont(SettingsFontSize, tier);
             Log.Add("tier=" + tier + " cardFont=" + cardFont + " visible=" + visible.Count + " risk=" + riskCount);
-            if (OverlayTokens.PreferDenseLayout(tier, visible.Count, riskCount))
-            {
-                Log.Add("current: quiet dense layout (many landing options)");
-                CurrentDense(visible, cardFont, markerReserved);
-                return;
-            }
 
-            int lineMark = _lineOps.Count, pillMark = _pillOps.Count, placedMark = _placed.Count;
             var prepared = new List<(CardBox Card, int LandId, PointF Pt, Color Accent, bool Quiet, LandingThreatSeverity Sev, float PrefY)>();
             var groupLandIds = new List<int>();
-            bool fallback = false;
+            int overlappedGroups = 0;
             float maxTether = OverlayPlacement.MaxLandingCardTetherPx(_viewW, _viewH);
             foreach (var item in visible)
             {
@@ -145,52 +138,48 @@ namespace MonsterPathPredictor.OverlayPreview
                 var card = StyledCard(text, quiet ? Math.Max(10, cardFont - 1) : cardFont, item.Accent, quiet, maxCardW, maxCardH,
                     quiet ? Style.QuietSafe : Style.RiskCard, item.S.Severity, hasTitle);
                 if (!card.Ok) continue;
-                if (card.Clipped) { fallback = true; break; }
                 float prefY = quiet ? item.Pt.Y - 6f : OverlayTokens.CardCenterYForTitleRow(item.Pt.Y, card.H, OverlayTokens.CardPadY, cardFont);
                 prepared.Add((card, item.S.CandidateLandId, item.Pt, item.Accent, quiet, item.S.Severity, prefY));
                 if (!groupLandIds.Contains(item.S.CandidateLandId)) groupLandIds.Add(item.S.CandidateLandId);
             }
-            if (!fallback)
+            var centers = new List<Point2>();
+            foreach (int lid in groupLandIds)
             {
-                var centers = new List<Point2>();
-                foreach (int lid in groupLandIds)
+                var idxs = new List<int>();
+                var sizes = new List<Point2>();
+                float maxW = 0f;
+                PointF pt = default;
+                float prefY0 = 0f;
+                Color leaderAccent = Color.White;
+                bool leaderQuiet = true;
+                int worstRank = -1;
+                for (int i = 0; i < prepared.Count; i++)
                 {
-                    var idxs = new List<int>();
-                    var sizes = new List<Point2>();
-                    float maxW = 0f;
-                    PointF pt = default;
-                    float prefY0 = 0f;
-                    Color leaderAccent = Color.White;
-                    bool leaderQuiet = true;
-                    int worstRank = -1;
-                    for (int i = 0; i < prepared.Count; i++)
-                    {
-                        var p = prepared[i];
-                        if (p.LandId != lid) continue;
-                        if (idxs.Count == 0) { pt = p.Pt; prefY0 = p.PrefY; }
-                        idxs.Add(i);
-                        sizes.Add(new Point2(p.Card.W, p.Card.H));
-                        if (p.Card.W > maxW) maxW = p.Card.W;
-                        int rank = LandingTileThreatSummary.SeverityRank(p.Sev);
-                        if (rank > worstRank) { worstRank = rank; leaderAccent = p.Accent; leaderQuiet = p.Quiet; }
-                    }
-                    int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(pt.X, maxW, 20f, _viewW, 0, preferLeftDefault: false);
-                    bool ok = OverlayPlacement.PlaceSameTileStackGroup(
-                        new Point2(pt.X, pt.Y), prefSide, sizes, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, prefY0,
-                        maxTether, _viewW, _viewH, _placed, markerReserved, centers, out LayoutRect bounds, out _);
-                    if (!ok) { fallback = true; break; }
-                    for (int i = 0; i < idxs.Count; i++) PlaceBox(prepared[idxs[i]].Card, centers[i]);
-                    var gc = new Point2(bounds.CenterX, bounds.CenterY);
-                    if (leaderQuiet) Leader(pt, gc, bounds.Width, bounds.Height, leaderAccent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
-                    else Leader(pt, gc, bounds.Width, bounds.Height, leaderAccent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
+                    var p = prepared[i];
+                    if (p.LandId != lid) continue;
+                    if (idxs.Count == 0) { pt = p.Pt; prefY0 = p.PrefY; }
+                    idxs.Add(i);
+                    sizes.Add(new Point2(p.Card.W, p.Card.H));
+                    if (p.Card.W > maxW) maxW = p.Card.W;
+                    int rank = LandingTileThreatSummary.SeverityRank(p.Sev);
+                    if (rank > worstRank) { worstRank = rank; leaderAccent = p.Accent; leaderQuiet = p.Quiet; }
                 }
+                int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(pt.X, maxW, 20f, _viewW, 0, preferLeftDefault: false);
+                if (!OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                    new Point2(pt.X, pt.Y), prefSide, sizes, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, prefY0,
+                    maxTether, _viewW, _viewH, _placed, markerReserved, default, centers, out LayoutRect bounds, out _, out _, out bool hadOverlap))
+                {
+                    continue;
+                }
+                if (hadOverlap) overlappedGroups++;
+                for (int i = 0; i < idxs.Count; i++) PlaceBox(prepared[idxs[i]].Card, centers[i]);
+                var gc = new Point2(bounds.CenterX, bounds.CenterY);
+                if (leaderQuiet) Leader(pt, gc, bounds.Width, bounds.Height, leaderAccent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
+                else Leader(pt, gc, bounds.Width, bounds.Height, leaderAccent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
             }
-            Log.Add("current: " + (fallback ? "dense fallback (overlap/clip)" : "expanded cards"));
-            if (!fallback) return;
-            _lineOps.RemoveRange(lineMark, _lineOps.Count - lineMark);
-            _pillOps.RemoveRange(pillMark, _pillOps.Count - pillMark);
-            _placed.RemoveRange(placedMark, _placed.Count - placedMark);
-            CurrentDense(visible, cardFont, markerReserved);
+            Log.Add(overlappedGroups > 0
+                ? "current: expanded cards (best-effort overlap=" + overlappedGroups + ")"
+                : "current: expanded cards");
         }
 
         private void CurrentDense(List<(LandingTileThreatSummary S, PointF Pt, Color Accent, int Tag)> visible, int cardFont, List<LayoutRect> markerReserved)

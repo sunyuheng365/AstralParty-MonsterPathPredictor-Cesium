@@ -809,5 +809,156 @@ namespace MonsterPathPredictor.Tests
             Assert.True(returnedEdgeDist <= 19.75f + 1e-4f,
                 $"FindLocalLandingCenter returned unsnapped center exceeding 19.75px tether: {returnedEdgeDist:F4}px");
         }
+
+        [Fact]
+        public void PlaceSameTileStackGroupBestEffort_MatchesStrictWhenFree_AndKeepsCrowded11CardsAnchored()
+        {
+            const float viewW = 1280f;
+            const float viewH = 720f;
+            float tether = OverlayPlacement.MaxLandingCardTetherPx(viewW, viewH);
+            var strictCenters = new List<Point2>();
+            var bestCenters = new List<Point2>();
+            var singleSize = new[] { new Point2(210f, 110f) };
+            var freePt = new Point2(400f, 360f);
+
+            bool strictOk = OverlayPlacement.PlaceSameTileStackGroup(
+                freePt, 1, singleSize, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, freePt.Y,
+                tether, viewW, viewH, null, null, default, strictCenters, out LayoutRect strictBounds, out int strictSide, out PlacementSlot strictSlot);
+            bool bestOk = OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                freePt, 1, singleSize, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, freePt.Y,
+                tether, viewW, viewH, null, null, default, bestCenters, out LayoutRect bestBounds, out int bestSide, out PlacementSlot bestSlot, out bool freeOverlap);
+            Assert.True(strictOk && bestOk);
+            Assert.False(freeOverlap);
+            Assert.Equal(strictSide, bestSide);
+            Assert.Equal(strictSlot, bestSlot);
+            Assert.Equal(strictBounds.X, bestBounds.X);
+            Assert.Equal(strictBounds.Y, bestBounds.Y);
+
+            // Simulate 11 tightly clustered landing tiles (matching teammate multi-branch + idle all-player cards).
+            var placed = new List<LayoutRect>();
+            var reserved = new List<LayoutRect> { new LayoutRect(20f, 20f, 80f, 80f) };
+            bool sawOverlap = false;
+            for (int i = 0; i < 11; i++)
+            {
+                var pt = new Point2(280f + (i % 4) * 95f, 210f + (i / 4) * 110f);
+                int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(pt.X, 220f, 20f, viewW, 0, false);
+                bool ok = OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                    pt, prefSide, new[] { new Point2(220f, 118f) }, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, pt.Y,
+                    tether, viewW, viewH, placed, reserved, default, bestCenters, out LayoutRect bounds, out _, out _, out bool hadOverlap);
+                Assert.True(ok);
+                if (hadOverlap) sawOverlap = true;
+                Assert.Single(bestCenters);
+                Assert.True(bounds.X >= OverlayPlacement.ViewportPad && bounds.XMax <= viewW - OverlayPlacement.ViewportPad + 0.01f);
+                Assert.True(bounds.Y >= OverlayPlacement.ViewportPad && bounds.YMax <= viewH - OverlayPlacement.ViewportPad + 0.01f);
+                float edgeDist = OverlayPlacement.EdgeDistanceToPoint(bestCenters[0], 220f, 118f, pt);
+                Assert.True(edgeDist <= tether + 0.01f, $"Card #{i} drifted {edgeDist:F1}px from its own tile (max {tether:F1}px).");
+                placed.Add(bounds);
+            }
+            Assert.True(sawOverlap, "Expected dense 11-card cluster to exercise best-effort overlap fallback.");
+        }
+
+        [Fact]
+        public void PlaceSameTileStackGroupBestEffort_AvoidsReservedUiAndRetainsSlotOnTinyPan()
+        {
+            const float viewW = 800f;
+            const float viewH = 480f;
+            float tether = OverlayPlacement.MaxLandingCardTetherPx(viewW, viewH);
+            var tilePt = new Point2(400f, 240f);
+            var sizes = new[] { new Point2(180f, 90f) };
+            // Blanket board with placed cards so every local slot overlaps slightly, plus a reserved touch button on the right.
+            var placed = new List<LayoutRect>
+            {
+                new LayoutRect(150f, 120f, 500f, 260f)
+            };
+            var reserved = new List<LayoutRect>
+            {
+                new LayoutRect(420f, 195f, 180f, 90f)
+            };
+            var centers = new List<Point2>();
+
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                tilePt, 1, sizes, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, tilePt.Y,
+                tether, viewW, viewH, placed, reserved, default, centers, out LayoutRect b1, out _, out PlacementSlot slot1, out bool ov1));
+            Assert.True(ov1);
+            // Must pick left/above/below rather than overlapping the reserved UI control on the right.
+            float resOx = Math.Min(b1.XMax, reserved[0].XMax) - Math.Max(b1.XMin, reserved[0].XMin);
+            float resOy = Math.Min(b1.YMax, reserved[0].YMax) - Math.Max(b1.YMin, reserved[0].YMin);
+            Assert.True(resOx <= 0f || resOy <= 0f, "Best-effort placement should avoid reserved UI rects before placed cards.");
+
+            // Tiny 1px pan keeps previous slot without jitter.
+            var pannedPt = new Point2(tilePt.X + 1f, tilePt.Y);
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                pannedPt, 1, sizes, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, pannedPt.Y,
+                tether, viewW, viewH, placed, reserved, slot1, centers, out _, out _, out PlacementSlot slot2, out _));
+            Assert.Equal(slot1, slot2);
+        }
+
+#if HAS_GAME_REFS
+        [Fact]
+        public void RenderLandingThreatHints_NeverAutoConsolidatesIntoSideLegend()
+        {
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+            var rendererType = typeof(MonsterPathPredictor.Runtime.DashedOverlayRenderer);
+            var renderMethod = rendererType.GetMethod("RenderLandingThreatHints", flags);
+            var legendMethod = rendererType.GetMethod("RenderCompactLandingBadgesAndLegend", flags);
+            var preferDenseMethod = typeof(OverlayTokens).GetMethod("PreferDenseLayout", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+            Assert.NotNull(renderMethod);
+            Assert.NotNull(legendMethod);
+            Assert.NotNull(preferDenseMethod);
+
+            var single = new System.Reflection.Emit.OpCode[256];
+            var multi = new System.Reflection.Emit.OpCode[256];
+            foreach (var f in typeof(System.Reflection.Emit.OpCodes).GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static))
+            {
+                var op = (System.Reflection.Emit.OpCode)f.GetValue(null);
+                ushort v = (ushort)op.Value;
+                if (v < 0x100) single[v] = op;
+                else if ((v & 0xFF00) == 0xFE00) multi[v & 0xFF] = op;
+            }
+
+            var il = renderMethod.GetMethodBody().GetILAsByteArray();
+            var module = rendererType.Module;
+            bool callsBestEffort = false;
+            int i = 0;
+            while (i < il.Length)
+            {
+                byte b = il[i++];
+                var op = b == 0xFE ? multi[il[i++]] : single[b];
+                switch (op.OperandType)
+                {
+                    case System.Reflection.Emit.OperandType.InlineNone: break;
+                    case System.Reflection.Emit.OperandType.ShortInlineBrTarget:
+                    case System.Reflection.Emit.OperandType.ShortInlineI:
+                    case System.Reflection.Emit.OperandType.ShortInlineVar: i += 1; break;
+                    case System.Reflection.Emit.OperandType.InlineVar: i += 2; break;
+                    case System.Reflection.Emit.OperandType.InlineBrTarget:
+                    case System.Reflection.Emit.OperandType.InlineI:
+                    case System.Reflection.Emit.OperandType.ShortInlineR:
+                    case System.Reflection.Emit.OperandType.InlineString:
+                    case System.Reflection.Emit.OperandType.InlineSig: i += 4; break;
+                    case System.Reflection.Emit.OperandType.InlineI8:
+                    case System.Reflection.Emit.OperandType.InlineR: i += 8; break;
+                    case System.Reflection.Emit.OperandType.InlineSwitch:
+                        i += 4 + BitConverter.ToInt32(il, i) * 4;
+                        break;
+                    case System.Reflection.Emit.OperandType.InlineMethod:
+                        int tok = BitConverter.ToInt32(il, i);
+                        i += 4;
+                        var resolved = module.ResolveMethod(tok);
+                        Assert.NotEqual(legendMethod, resolved);
+                        Assert.NotEqual(preferDenseMethod, resolved);
+                        if (resolved != null && resolved.Name == nameof(OverlayPlacement.PlaceSameTileStackGroupBestEffort))
+                            callsBestEffort = true;
+                        break;
+                    case System.Reflection.Emit.OperandType.InlineField:
+                    case System.Reflection.Emit.OperandType.InlineType:
+                    case System.Reflection.Emit.OperandType.InlineTok:
+                        i += 4;
+                        break;
+                }
+            }
+            Assert.True(callsBestEffort, "RenderLandingThreatHints must place each tile group via PlaceSameTileStackGroupBestEffort.");
+        }
+#endif
     }
 }

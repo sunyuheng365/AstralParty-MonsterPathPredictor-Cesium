@@ -1501,7 +1501,6 @@ namespace MonsterPathPredictor.Runtime
             _curVisibleLandingIds.Clear();
             _visiblePlacementKeysScratch.Clear();
             var visible = _visibleLandingScratch;
-            int riskCount = 0;
             for (int i = 0; i < landingThreats.Count; i++)
             {
                 var summary = landingThreats[i];
@@ -1514,7 +1513,6 @@ namespace MonsterPathPredictor.Runtime
                 Color accent = GetLandingThreatColor(summary.Severity);
                 // A14: Coalesce same-tile markers using the strictly highest severity among occupants so Safe never paints over Low/Med/High.
                 RecordWorstTileMarker(summary.CandidateLandId, tilePt, summary.Severity, accent);
-                if (!summary.IsSafe) riskCount++;
                 int dupOrd = 0;
                 for (int pj = 0; pj < i; pj++)
                 {
@@ -1556,38 +1554,15 @@ namespace MonsterPathPredictor.Runtime
             }
 
             int cardFont = OverlayTokens.CardBodyFont(settings.FontSize, tier);
-            int viewWInt = (int)Math.Floor(viewW);
-            int viewHInt = (int)Math.Floor(viewH);
-            int startUsedPills = _usedPills;
-            int startPlacedRects = _placedPillRects.Count;
-            int startUsedLines = _usedLineGraphs;
-            int occupiedHash = ComputePlacedRectsHash(startPlacedRects);
 
-            // Hot-path Opt #1: Skip speculative full-card layout & rollback when steady-state dense inputs are unchanged!
-            if (MatchesCachedDenseFallback(visible, cardFont, viewWInt, viewHInt, startPlacedRects, occupiedHash))
-            {
-                RenderCompactLandingBadgesAndLegend(visible, cardFont, viewWInt, viewHInt);
-                return;
-            }
+            // Auto-consolidation into the top-right dense side legend is disabled: always keep each
+            // tile's threat card anchored directly beside its own tile (best-effort min-overlap when crowded).
+            _cachedLayoutFellBackToDense = false;
+            if (_denseModeHysteresisActive) _denseModeHysteresisActive = false;
 
-            // Many landing options: go straight to quiet compact badges + side legend instead of carpeting the board.
-            if (OverlayTokens.PreferDenseLayout(tier, visible.Count, riskCount))
-            {
-                _denseModeHysteresisActive = true;
-                RecordCachedDenseFallback(visible, cardFont, viewWInt, viewHInt, startPlacedRects, occupiedHash);
-                RenderCompactLandingBadgesAndLegend(visible, cardFont, viewWInt, viewHInt);
-                return;
-            }
-
-            bool needCompactLegendFallback = false;
             _pendingCardSlotsScratch.Clear();
             _preparedCardsScratch.Clear();
             _tileGroupIdsScratch.Clear();
-            _placedGroupRectsScratch.Clear();
-            _placedGroupAnchorsScratch.Clear();
-            _placedMemberRectsScratch.Clear();
-            _placedMemberAnchorsScratch.Clear();
-            _groupMarkerIndexScratch.Clear();
             float baseCardTether = OverlayPlacement.MaxLandingCardTetherPx(viewW, viewH);
 
             // Step A: Prepare card sizes first so all siblings sharing a tile are placed as ONE rigid vertical stack unit
@@ -1607,7 +1582,7 @@ namespace MonsterPathPredictor.Runtime
                     quiet,
                     maxCardW,
                     maxCardH,
-                    out bool cardClipped,
+                    out _,
                     quiet ? LandingCardStyle.QuietSafe : LandingCardStyle.RiskCard,
                     item.Summary.Severity,
                     hasTitleRow);
@@ -1616,11 +1591,6 @@ namespace MonsterPathPredictor.Runtime
                     _usedPills--;
                     HidePooledPill(card);
                     continue;
-                }
-                if (cardClipped)
-                {
-                    needCompactLegendFallback = true;
-                    break;
                 }
                 float prefY = quiet
                     ? item.TilePt.Y - 6f
@@ -1634,167 +1604,86 @@ namespace MonsterPathPredictor.Runtime
                 if (!seenTile) _tileGroupIdsScratch.Add(item.Summary.CandidateLandId);
             }
 
-            // Step B: Place each tile group retaining its previous semantic PlacementSlot while still valid & tethered!
-            if (!needCompactLegendFallback)
+            // Step B: Place each tile group beside its own tile, preferring zero-overlap tethered slots
+            // and falling back locally to minimum-overlap tethered placement on crowded boards.
+            for (int gi = 0; gi < _tileGroupIdsScratch.Count; gi++)
             {
-                for (int gi = 0; gi < _tileGroupIdsScratch.Count; gi++)
+                int landId = _tileGroupIdsScratch[gi];
+                _groupCardIndicesScratch.Clear();
+                _groupCardSizesScratch.Clear();
+                float maxGroupW = 0f;
+                Point2 tilePt = default;
+                float card0PrefY = 0f;
+                Color leaderAccent = LandingSafeColor;
+                bool leaderQuiet = true;
+                int worstSevRank = -1;
+
+                for (int ci = 0; ci < _preparedCardsScratch.Count; ci++)
                 {
-                    int landId = _tileGroupIdsScratch[gi];
-                    _groupCardIndicesScratch.Clear();
-                    _groupCardSizesScratch.Clear();
-                    float maxGroupW = 0f;
-                    Point2 tilePt = default;
-                    float card0PrefY = 0f;
-                    Color leaderAccent = LandingSafeColor;
-                    bool leaderQuiet = true;
-                    int worstSevRank = -1;
-
-                    for (int ci = 0; ci < _preparedCardsScratch.Count; ci++)
+                    var pc = _preparedCardsScratch[ci];
+                    if (pc.LandId != landId) continue;
+                    if (_groupCardIndicesScratch.Count == 0)
                     {
-                        var pc = _preparedCardsScratch[ci];
-                        if (pc.LandId != landId) continue;
-                        if (_groupCardIndicesScratch.Count == 0)
-                        {
-                            tilePt = pc.TilePt;
-                            card0PrefY = pc.PrefY;
-                        }
-                        _groupCardIndicesScratch.Add(ci);
-                        _groupCardSizesScratch.Add(new Point2(pc.Pill.Width, pc.Pill.Height));
-                        if (pc.Pill.Width > maxGroupW) maxGroupW = pc.Pill.Width;
-                        int sevRank = LandingTileThreatSummary.SeverityRank(pc.Severity);
-                        if (sevRank > worstSevRank)
-                        {
-                            worstSevRank = sevRank;
-                            leaderAccent = pc.Accent;
-                            leaderQuiet = pc.Quiet;
-                        }
+                        tilePt = pc.TilePt;
+                        card0PrefY = pc.PrefY;
                     }
-
-                    bool hasPrevSlot = _landingCardLastSlot.TryGetValue(landId, out var prevSlot);
-                    int prevSide = hasPrevSlot ? prevSlot.Side : 0;
-                    int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(
-                        tilePt.X, maxGroupW, sideGapPx: 20f, viewW, prevSide, preferLeftDefault: false);
-
-                    FillLayoutScratches();
-                    bool groupPlaced = OverlayPlacement.PlaceSameTileStackGroup(
-                        tilePt,
-                        prefSide,
-                        _groupCardSizesScratch,
-                        OverlayTokens.StackGap,
-                        OverlayTokens.CardGap,
-                        sideGapPx: 20f,
-                        card0PrefY,
-                        baseCardTether,
-                        viewW,
-                        viewH,
-                        _placedLayoutScratch,
-                        _reservedLayoutScratch,
-                        hasPrevSlot ? prevSlot : default,
-                        _groupCardCentersScratch,
-                        out LayoutRect groupBounds,
-                        out _,
-                        out PlacementSlot chosenSlot);
-
-                    if (!groupPlaced)
+                    _groupCardIndicesScratch.Add(ci);
+                    _groupCardSizesScratch.Add(new Point2(pc.Pill.Width, pc.Pill.Height));
+                    if (pc.Pill.Width > maxGroupW) maxGroupW = pc.Pill.Width;
+                    int sevRank = LandingTileThreatSummary.SeverityRank(pc.Severity);
+                    if (sevRank > worstSevRank)
                     {
-                        needCompactLegendFallback = true;
-                        break;
+                        worstSevRank = sevRank;
+                        leaderAccent = pc.Accent;
+                        leaderQuiet = pc.Quiet;
                     }
-
-                    _pendingCardSlotsScratch.Add((landId, chosenSlot));
-                    _placedGroupRectsScratch.Add(groupBounds);
-                    _placedGroupAnchorsScratch.Add(tilePt);
-                    int markerIdx = -1;
-                    for (int mi = 0; mi < _tileMarkerScratch.Count; mi++)
-                    {
-                        if (_tileMarkerScratch[mi].LandId == landId) { markerIdx = mi; break; }
-                    }
-                    _groupMarkerIndexScratch.Add(markerIdx);
-
-                    for (int si = 0; si < _groupCardIndicesScratch.Count; si++)
-                    {
-                        var pc = _preparedCardsScratch[_groupCardIndicesScratch[si]];
-                        var mc = _groupCardCentersScratch[si];
-                        PlacePill(pc.Pill, mc);
-                        _placedMemberRectsScratch.Add(new LayoutRect(
-                            (float)Math.Round(mc.X - pc.Pill.Width * 0.5f),
-                            (float)Math.Round(mc.Y - pc.Pill.Height * 0.5f),
-                            pc.Pill.Width,
-                            pc.Pill.Height));
-                        _placedMemberAnchorsScratch.Add(tilePt);
-                    }
-                    var groupCenter = new Point2(groupBounds.CenterX, groupBounds.CenterY);
-                    if (leaderQuiet) DrawCardLeader(tilePt, groupCenter, groupBounds.Width, groupBounds.Height, leaderAccent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
-                    else DrawCardLeader(tilePt, groupCenter, groupBounds.Width, groupBounds.Height, leaderAccent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
                 }
-            }
 
-            // Step C: Monotonic dense-exit hysteresis — evaluate extra clearance & per-member tether strictly on
-            // the ALREADY-ACCEPTED placements AND commit their PlacementSlots on exit so 1px pan NEVER oscillates!
-            if (!needCompactLegendFallback && _denseModeHysteresisActive)
-            {
-                _preExistingPlacedScratch.Clear();
-                for (int pi = 0; pi < startPlacedRects; pi++)
-                {
-                    var r = _placedPillRects[pi];
-                    _preExistingPlacedScratch.Add(new LayoutRect(r.x, r.y, r.width, r.height));
-                }
-                _reservedLayoutScratch.Clear();
-                for (int ri = 0; ri < _reservedUiRects.Count; ri++)
-                {
-                    var r = _reservedUiRects[ri];
-                    _reservedLayoutScratch.Add(new LayoutRect(r.x, r.y, r.width, r.height));
-                }
-                if (!OverlayPlacement.SatisfiesDenseExitMargin(
-                    _placedGroupRectsScratch,
-                    _placedGroupAnchorsScratch,
-                    _preExistingPlacedScratch,
-                    _reservedLayoutScratch,
+                bool hasPrevSlot = _landingCardLastSlot.TryGetValue(landId, out var prevSlot);
+                int prevSide = hasPrevSlot ? prevSlot.Side : 0;
+                int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(
+                    tilePt.X, maxGroupW, sideGapPx: 20f, viewW, prevSide, preferLeftDefault: false);
+
+                FillLayoutScratches();
+                if (!OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                    tilePt,
+                    prefSide,
+                    _groupCardSizesScratch,
+                    OverlayTokens.StackGap,
                     OverlayTokens.CardGap,
-                    OverlayPlacement.DenseExitHysteresisGapPx,
-                    baseCardTether * 0.85f,
-                    _placedMemberRectsScratch,
-                    _placedMemberAnchorsScratch,
-                    _markerReservedRectsScratch,
-                    _groupMarkerIndexScratch))
+                    sideGapPx: 20f,
+                    card0PrefY,
+                    baseCardTether,
+                    viewW,
+                    viewH,
+                    _placedLayoutScratch,
+                    _reservedLayoutScratch,
+                    hasPrevSlot ? prevSlot : default,
+                    _groupCardCentersScratch,
+                    out LayoutRect groupBounds,
+                    out _,
+                    out PlacementSlot chosenSlot,
+                    out _))
                 {
-                    needCompactLegendFallback = true;
+                    continue;
                 }
-            }
 
-            if (!needCompactLegendFallback)
-            {
-                _cachedLayoutFellBackToDense = false;
-                _denseModeHysteresisActive = false;
-                for (int si = 0; si < _pendingCardSlotsScratch.Count; si++)
+                _pendingCardSlotsScratch.Add((landId, chosenSlot));
+                for (int si = 0; si < _groupCardIndicesScratch.Count; si++)
                 {
-                    var ps = _pendingCardSlotsScratch[si];
-                    _landingCardLastSlot[ps.LandId] = ps.Slot;
+                    var pc = _preparedCardsScratch[_groupCardIndicesScratch[si]];
+                    PlacePill(pc.Pill, _groupCardCentersScratch[si]);
                 }
-                return;
+                var groupCenter = new Point2(groupBounds.CenterX, groupBounds.CenterY);
+                if (leaderQuiet) DrawCardLeader(tilePt, groupCenter, groupBounds.Width, groupBounds.Height, leaderAccent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
+                else DrawCardLeader(tilePt, groupCenter, groupBounds.Width, groupBounds.Height, leaderAccent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
             }
 
-            _denseModeHysteresisActive = true;
-            RecordCachedDenseFallback(visible, cardFont, viewWInt, viewHInt, startPlacedRects, occupiedHash);
-
-            // Roll back overlapping/clipped full cards and render non-overlapping compact tile badges
-            // paired with a consolidated side-docked full legend so ZERO cards cover one another (D1-M9/M8).
-            for (int pi = startUsedPills; pi < _usedPills; pi++)
+            for (int si = 0; si < _pendingCardSlotsScratch.Count; si++)
             {
-                HidePooledPill(_pillPool[pi]);
+                var ps = _pendingCardSlotsScratch[si];
+                _landingCardLastSlot[ps.LandId] = ps.Slot;
             }
-            _usedPills = startUsedPills;
-            if (_placedPillRects.Count > startPlacedRects)
-            {
-                _placedPillRects.RemoveRange(startPlacedRects, _placedPillRects.Count - startPlacedRects);
-            }
-            for (int li = startUsedLines; li < _usedLineGraphs; li++)
-            {
-                if (_lineGraphPool[li] != null) _lineGraphPool[li].visible = false;
-            }
-            _usedLineGraphs = startUsedLines;
-
-            RenderCompactLandingBadgesAndLegend(visible, cardFont, viewWInt, viewHInt);
         }
 
         private void DrawCardLeader(Point2 tilePt, Point2 chosen, float cardW, float cardH, Color accent)

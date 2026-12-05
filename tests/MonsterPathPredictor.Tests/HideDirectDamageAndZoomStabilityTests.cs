@@ -1084,6 +1084,20 @@ namespace MonsterPathPredictor.Tests
             for (int i = 0; i < m4Sizes.Length; i++)
                 Assert.True(OverlayPlacement.EdgeDistanceToPoint(centers[i], m4Sizes[i].X, m4Sizes[i].Y, m4Tile) <= 76.8f);
 
+            // R3-M2: Heterogeneous-width stack with narrow trailing card clears touch control via [tilePt.X - minCw, tilePt.X] column.
+            var r3Sizes = new[] { new Point2(160f, 35f), new Point2(160f, 144f), new Point2(42f, 35f) };
+            var r3Tile = new Point2(630f, 146.25f);
+            bool r3Ok = OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                r3Tile, preferredSide: 1, r3Sizes, stackGap: 4f, cardGap: 6f, sideGapPx: 18f,
+                card0PrefY: 140f, maxTetherPx: 76.8f, viewW: 800f, viewH: 480f,
+                placed: Array.Empty<LayoutRect>(), reservedControls: new[] { ctrl }, markerRects: Array.Empty<LayoutRect>(),
+                previousSlot: default, centers, out _, out _, out _, out bool r3Overlap);
+            Assert.True(r3Ok);
+            Assert.Equal(0.0, MemberControlOverlap(centers, r3Sizes, ctrl));
+            Assert.False(r3Overlap);
+            for (int i = 0; i < r3Sizes.Length; i++)
+                Assert.True(OverlayPlacement.EdgeDistanceToPoint(centers[i], r3Sizes[i].X, r3Sizes[i].Y, r3Tile) <= 76.8f);
+
             // R2-M4b: A previousSlot with 0.25 px^2 control overlap MUST lose to a 0.0 px^2 opposite slot.
             var tinySizes = new[] { new Point2(100f, 40f) };
             var tinyTile = new Point2(400f, 240f);

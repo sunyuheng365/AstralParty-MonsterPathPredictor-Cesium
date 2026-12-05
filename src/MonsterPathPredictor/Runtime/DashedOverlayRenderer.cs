@@ -1854,7 +1854,7 @@ namespace MonsterPathPredictor.Runtime
                         {
                             if (pageCount > effectiveStride)
                                 _landingTileLastStackPageCount[landId] = pageCount;
-                            activePage = Math.Min(activePage, pageCount - 1);
+                            activePage = ComputeAutoCyclePageIndex(pageCount, cycleNowSec);
                             subs = _sameTilePartitionScratch.Pages[activePage];
                         }
                     }

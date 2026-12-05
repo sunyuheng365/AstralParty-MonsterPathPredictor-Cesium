@@ -948,6 +948,73 @@ namespace MonsterPathPredictor.Tests
                 Assert.Contains("次数期望：7.00", pg);
                 Assert.Contains("受击率：99.99%", pg);
             }
+
+            // R3-M3: When title + all pinned summaries + row + footer don't fit at 138x68, wrapped continuation
+            // pages MUST still preserve the title row (includeTitle: true, pinSummary: false) before dropping it.
+            string breakdownTwoSummaries = "【落点 3】 ▲高危\n" + breakdown + "\n次数期望：1.00\n受击率：100.00%";
+            var titleKeptPlan = LandingCardSizer.FitOrPaginate(
+                breakdownTwoSummaries, fontSize: 11, compact: false, hasTitleRow: true,
+                padX: 6f, padY: 4f, maxCardW: 138f, maxCardH: 68f, viewportMaxW: 138f, viewportMaxH: 68f,
+                measure: measure);
+            Assert.True(titleKeptPlan.MeasureOk);
+            Assert.False(titleKeptPlan.AnyClipped);
+            Assert.True(titleKeptPlan.Pages.Count >= 2);
+            Assert.True(titleKeptPlan.PagesHaveTitleRow);
+            foreach (string pg in titleKeptPlan.Pages)
+                Assert.StartsWith("【落点 3】 ▲高危", pg, StringComparison.Ordinal);
+            string joinedTitleKept = string.Join("\n", titleKeptPlan.Pages);
+            Assert.Contains("次数期望：1.00", joinedTitleKept);
+            Assert.Contains("受击率：100.00%", joinedTitleKept);
+
+            // R3-L2: Semantic wrapping + pagination + truncation must NEVER split UAX #29 extended grapheme clusters
+            // (ZWJ family emoji, decomposed base + combining acute accent, or keycap sequence).
+            const string familyEmoji = "\U0001F469\u200D\U0001F469\u200D\U0001F467\u200D\U0001F466";
+            const string decomposedA = "a\u0301";
+            const string keycapZero = "0\uFE0F\u20E3";
+            string emojiLine = new string('A', 10) + familyEmoji + new string('B', 55);
+            string accentLine = new string('C', 13) + decomposedA + new string('D', 45) + keycapZero + new string('E', 10);
+            CardTextMeasure graphemeMeasure = (string cand, int fs, bool singleLine, out float tw, out float th) =>
+            {
+                string[] ls = (cand ?? string.Empty).Split('\n');
+                float maxW = 0f;
+                for (int i = 0; i < ls.Length; i++)
+                {
+                    int[] gb = UnicodeGraphemeSegmenter.GetGraphemeBoundaries(ls[i]);
+                    float lw = 0f;
+                    for (int k = 0; k + 1 < gb.Length; k++)
+                    {
+                        int len = gb[k + 1] - gb[k];
+                        lw += (len > 1 || ls[i][gb[k]] > 127) ? fs * 1.0f : fs * 0.56f;
+                    }
+                    if (lw > maxW) maxW = lw;
+                }
+                tw = maxW;
+                th = ls.Length * (fs * 1.35f + 2f);
+                return true;
+            };
+            var emojiPlan = LandingCardSizer.FitOrPaginate(
+                "【落点 1】 ▲高危\n" + emojiLine + "\n" + accentLine, fontSize: 9, compact: false, hasTitleRow: true,
+                padX: 6f, padY: 4f, maxCardW: 138f, maxCardH: 68f, viewportMaxW: 138f, viewportMaxH: 68f,
+                measure: graphemeMeasure);
+            Assert.True(emojiPlan.MeasureOk);
+            Assert.False(emojiPlan.AnyClipped);
+            string joinedEmoji = string.Join("\n", emojiPlan.Pages);
+            Assert.Contains(familyEmoji, joinedEmoji);
+            Assert.Contains(decomposedA, joinedEmoji);
+            Assert.Contains(keycapZero, joinedEmoji);
+            foreach (string pg in emojiPlan.Pages)
+            {
+                foreach (string row in pg.Split('\n'))
+                {
+                    if (row.Contains('\u200D')) Assert.Contains(familyEmoji, row);
+                    if (row.Contains('\u0301')) Assert.Contains(decomposedA, row);
+                    if (row.Contains('\u20E3')) Assert.Contains(keycapZero, row);
+                }
+            }
+            string truncEmoji = LandingCardTextFormatter.TruncateByVisualUnits("AA" + familyEmoji + "BB", 8);
+            Assert.False(truncEmoji.Contains('\u200D') && !truncEmoji.Contains(familyEmoji));
+            string truncAccent = LandingCardTextFormatter.TruncateByVisualUnits("AAA" + decomposedA + "BB", 6);
+            Assert.False(truncAccent.Contains('\u0301') && !truncAccent.Contains(decomposedA));
         }
 
 #if HAS_GAME_REFS
@@ -981,6 +1048,62 @@ namespace MonsterPathPredictor.Tests
             Assert.Contains((1, 0), visited);
             Assert.Contains((0, 1), visited);
             Assert.Contains((1, 1), visited);
+
+            // R3-L1: After cold repartition shrinking 3 -> 2 pages at 16.1s (bucket 4), active page must
+            // recompute via ComputeAutoCyclePageIndex(2, 16.1) == 0 (matching next frame), not Math.Min(1, 1) == 1.
+            Assert.Equal(1, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(3, 16.1, 4.0));
+            Assert.Equal(0, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(2, 16.1, 4.0));
+            var placeOversized = typeof(MonsterPathPredictor.Runtime.DashedOverlayRenderer)
+                .GetMethod("PlaceOversizedSameTileStackLocally", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var cycleMethod = typeof(MonsterPathPredictor.Runtime.DashedOverlayRenderer)
+                .GetMethod("ComputeAutoCyclePageIndex", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            Assert.NotNull(placeOversized);
+            Assert.NotNull(cycleMethod);
+            var ovIl = placeOversized.GetMethodBody().GetILAsByteArray();
+            var ovMod = placeOversized.Module;
+            var singleOps = new System.Reflection.Emit.OpCode[256];
+            var multiOps = new System.Reflection.Emit.OpCode[256];
+            foreach (var f in typeof(System.Reflection.Emit.OpCodes).GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static))
+            {
+                var op = (System.Reflection.Emit.OpCode)f.GetValue(null);
+                ushort v = (ushort)op.Value;
+                if (v < 0x100) singleOps[v] = op;
+                else if ((v & 0xFF00) == 0xFE00) multiOps[v & 0xFF] = op;
+            }
+            int cycleCalls = 0;
+            int off = 0;
+            while (off < ovIl.Length)
+            {
+                byte b = ovIl[off++];
+                var op = b == 0xFE ? multiOps[ovIl[off++]] : singleOps[b];
+                switch (op.OperandType)
+                {
+                    case System.Reflection.Emit.OperandType.InlineNone: break;
+                    case System.Reflection.Emit.OperandType.ShortInlineBrTarget:
+                    case System.Reflection.Emit.OperandType.ShortInlineI:
+                    case System.Reflection.Emit.OperandType.ShortInlineVar: off += 1; break;
+                    case System.Reflection.Emit.OperandType.InlineVar: off += 2; break;
+                    case System.Reflection.Emit.OperandType.InlineMethod:
+                        int tok = BitConverter.ToInt32(ovIl, off);
+                        off += 4;
+                        if (ovMod.ResolveMethod(tok) == cycleMethod) cycleCalls++;
+                        break;
+                    case System.Reflection.Emit.OperandType.InlineBrTarget:
+                    case System.Reflection.Emit.OperandType.InlineI:
+                    case System.Reflection.Emit.OperandType.ShortInlineR:
+                    case System.Reflection.Emit.OperandType.InlineString:
+                    case System.Reflection.Emit.OperandType.InlineSig:
+                    case System.Reflection.Emit.OperandType.InlineField:
+                    case System.Reflection.Emit.OperandType.InlineType:
+                    case System.Reflection.Emit.OperandType.InlineTok: off += 4; break;
+                    case System.Reflection.Emit.OperandType.InlineI8:
+                    case System.Reflection.Emit.OperandType.InlineR: off += 8; break;
+                    case System.Reflection.Emit.OperandType.InlineSwitch:
+                        off += 4 + BitConverter.ToInt32(ovIl, off) * 4;
+                        break;
+                }
+            }
+            Assert.True(cycleCalls >= 2, "PlaceOversizedSameTileStackLocally must recompute activePage via ComputeAutoCyclePageIndex after repartition.");
 
             // R2-M4: HidePooledPill on production Root -> TextClipHost -> Text hierarchy must NOT remove or dispose Text.
             var root = (FairyGUI.GComponent)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GComponent));

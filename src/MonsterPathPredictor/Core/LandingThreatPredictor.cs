@@ -353,9 +353,10 @@ namespace MonsterPathPredictor.Core
                 return;
             }
 
-            // R2-H1a: Propagate unresolved combat/movement/buff state on living, unacted, on-board monsters
-            // BEFORE dormant/combat-capability exits (e.g. unknown 1004 sleep phase, 1032/1068 unlock, or unreadable AddMove).
-            if (m.HasUnresolvedCombatState)
+            // R2-H1a / R3-M1: Propagate unresolved combat/movement/buff/haste state on living, unacted, on-board monsters
+            // BEFORE dormant/combat-capability exits (e.g. unacted 1032 with ImmovableZero & partial buff inventory,
+            // unknown 1004 sleep phase, 1068/1067 unlock, or unreadable AddMove).
+            if (m.HasUnresolvedCombatState || !m.HasCompleteBuffInventory || !m.HasLonelyHasteKnown)
             {
                 hasUnresolvedMonsterFields = true;
             }
@@ -363,10 +364,6 @@ namespace MonsterPathPredictor.Core
             if (m.IsDormantSleeping) return;
             bool canCombat = m.InitiatesMovementCombat &&
                              MonsterDiceModel.CanInitiateMovementCombat(m.HeroId, m.IsNormalAggressive, m.IsThief, m.DiceMode);
-            if (canCombat && (!m.HasCompleteBuffInventory || !m.HasLonelyHasteKnown))
-            {
-                hasUnresolvedMonsterFields = true;
-            }
             bool hasModeledSkill = MonsterDiceModel.HasUpcomingModeledActiveSkill(m.HeroId) ||
                                    MonsterDiceModel.HasModeledDirectDamageAbility(m.HeroId);
             if (!canCombat && !hasModeledSkill) return;

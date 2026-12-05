@@ -457,6 +457,34 @@ namespace MonsterPathPredictor.Tests
             };
             Assert.Equal(LandingThreatSeverity.Uncertain,
                 LandingThreatPredictor.EvaluateCandidates(board, new[] { unknownLonelyGuard, target }, players, 1, new[] { 12 }, context: ctx)[0].Severity);
+
+            // R3-M1: Unacted 1032 with ImmovableZero, HasCompleteBuffInventory=false, HasUnresolvedCombatState=false
+            // must still downgrade Safe -> Uncertain via the public pursuit planner even though canCombat is false.
+            var locked1032PartialBuffs = new MonsterState
+            {
+                MonsterId = 203, HeroId = 1032, CurrentLandId = 10, TurnStartLandId = 10, FromLandId = -1,
+                IsNormalAggressive = true, InitiatesMovementCombat = false, DiceMode = MonsterDiceMode.ImmovableZero,
+                HasActedThisRound = false, HasHp = true, Hp = 5,
+                HasUnresolvedCombatState = false, HasCompleteBuffInventory = false
+            };
+            var evalById = AssaultGateRiskPlanner.EvaluateMonsters(
+                board, new[] { locked1032PartialBuffs, target }, players, 1, new[] { 201L }, difficulty: 1);
+            Assert.True(evalById.TryGetValue(201L, out var targetSummary));
+            Assert.Equal(LandingThreatSeverity.Uncertain, targetSummary.Severity);
+            Assert.DoesNotContain("安全", targetSummary.FormattedCardText);
+
+            // Dormant monster with partial buff inventory also downgrades pursuit evaluation, not normal landing cards.
+            var dormantPartialBuffs = new MonsterState
+            {
+                MonsterId = 204, HeroId = 1004, CurrentLandId = 10, TurnStartLandId = 10, FromLandId = -1,
+                IsDormantSleeping = true, InitiatesMovementCombat = false,
+                HasActedThisRound = false, HasHp = true, Hp = 5,
+                HasUnresolvedCombatState = false, HasCompleteBuffInventory = false
+            };
+            Assert.Equal(LandingThreatSeverity.Uncertain,
+                LandingThreatPredictor.EvaluateCandidates(board, new[] { dormantPartialBuffs, target }, players, 1, new[] { 12 }, context: ctx)[0].Severity);
+            Assert.Equal(LandingThreatSeverity.Safe,
+                LandingThreatPredictor.EvaluateCandidates(board, new[] { locked1032PartialBuffs, target }, players, 1, new[] { 12 })[0].Severity);
         }
 
         [Fact]

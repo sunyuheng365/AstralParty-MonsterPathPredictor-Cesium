@@ -1488,9 +1488,60 @@ namespace MonsterPathPredictor.Core
             used += tokUnits;
         }
 
+        private static int FindNextGraphemeBoundary(int[] bounds, int textLen, int index)
+        {
+            if (bounds == null || bounds.Length == 0) return Math.Min(textLen, index + 1);
+            int lo = 0;
+            int hi = bounds.Length - 1;
+            while (lo < hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                if (bounds[mid] <= index) lo = mid + 1;
+                else hi = mid;
+            }
+            return bounds[lo] > index ? bounds[lo] : textLen;
+        }
+
+        private static bool IsGraphemeBoundary(int[] bounds, int pos)
+        {
+            if (bounds == null || bounds.Length == 0) return true;
+            int lo = 0;
+            int hi = bounds.Length - 1;
+            while (lo <= hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                int v = bounds[mid];
+                if (v == pos) return true;
+                if (v < pos) lo = mid + 1;
+                else hi = mid - 1;
+            }
+            return false;
+        }
+
+        private static bool CurrentLineHasNonSpace(StringBuilder sb)
+        {
+            for (int k = sb.Length - 1; k >= 0; k--)
+            {
+                char c = sb[k];
+                if (c == '\n') return false;
+                if (c != ' ') return true;
+            }
+            return false;
+        }
+
+        private static void TrimCurrentLineSpaces(StringBuilder sb, ref int used)
+        {
+            while (sb.Length > 0 && sb[sb.Length - 1] == ' ')
+            {
+                sb.Length--;
+                if (used > 0) used--;
+            }
+        }
+
         private static string WrapGeneralLine(string line, int maxVisualUnits)
         {
             if (EstimateVisualUnits(line) <= maxVisualUnits || maxVisualUnits < 6) return line;
+            int[] graphemeBounds = UnicodeGraphemeSegmenter.GetGraphemeBoundaries(line);
             var sb = new StringBuilder(line.Length + 8);
             int used = 0;
             int i = 0;
@@ -1531,6 +1582,11 @@ namespace MonsterPathPredictor.Core
                 if (ch == '<' || ch == '>' || (ch >= '0' && ch <= '9'))
                 {
                     int runLen = ScanAtomicNumericToken(line, i, out bool isAtomic);
+                    if (isAtomic && i + runLen < line.Length && !IsGraphemeBoundary(graphemeBounds, i + runLen))
+                    {
+                        int alignedEnd = FindNextGraphemeBoundary(graphemeBounds, line.Length, i + runLen - 1);
+                        runLen = Math.Max(runLen, alignedEnd - i);
+                    }
                     if (isAtomic && runLen <= maxVisualUnits)
                     {
                         int tokUnits = EstimateVisualUnitsSlice(line, i, runLen);
@@ -1553,20 +1609,21 @@ namespace MonsterPathPredictor.Core
                         i += runLen;
                         continue;
                     }
-                    // Fallback for oversized non-fittable non-percent numeric run: emit char-by-char in O(N).
+                    // Fallback for oversized non-fittable non-percent numeric run: emit by grapheme cluster.
                     int end = i + runLen;
                     while (i < end)
                     {
-                        char rc = line[i];
-                        int ru = rc > 0x7F ? 2 : 1;
-                        if (used > 0 && used + ru > maxVisualUnits)
+                        int gEnd = FindNextGraphemeBoundary(graphemeBounds, line.Length, i);
+                        int gLen = Math.Max(1, gEnd - i);
+                        int ru = EstimateVisualUnitsSlice(line, i, gLen);
+                        if (used > 0 && used + ru > maxVisualUnits && CurrentLineHasNonSpace(sb))
                         {
                             sb.Append('\n').Append("  ");
                             used = 2;
                         }
-                        sb.Append(rc);
+                        sb.Append(line, i, gLen);
                         used += ru;
-                        i++;
+                        i = gEnd;
                     }
                     continue;
                 }
@@ -1596,7 +1653,7 @@ namespace MonsterPathPredictor.Core
                 }
                 // Prefer breaking at a space before a short next segment so hazard labels ("!名称 传送 2伤") stay intact,
                 // but never split right after a leading "[n]" entry tag (A09).
-                if (ch == ' ' && used > 2 && !IsLeadingEntryTagSpace(line, i))
+                if (ch == ' ' && used > 2 && !IsLeadingEntryTagSpace(line, i) && IsGraphemeBoundary(graphemeBounds, i + 1))
                 {
                     int nextStart = i + 1;
                     int nextEnd = nextStart;
@@ -1613,24 +1670,35 @@ namespace MonsterPathPredictor.Core
                         }
                     }
                 }
-                // Never split a UTF-16 surrogate pair (e.g. emoji) across wrapped lines (A08/A09 re-review #8).
-                bool isSurrogatePair = char.IsHighSurrogate(ch) && i + 1 < line.Length && char.IsLowSurrogate(line[i + 1]);
-                int u = (isSurrogatePair || ch > 0x7F) ? 2 : 1;
+                // Never split a UAX #29 extended grapheme cluster (ZWJ emoji, combining marks, surrogate pairs) across wrapped lines (Astra R3 L2).
+                int clusterEnd = FindNextGraphemeBoundary(graphemeBounds, line.Length, i);
+                int clusterLen = Math.Max(1, clusterEnd - i);
+                int u = EstimateVisualUnitsSlice(line, i, clusterLen);
                 if (used > 0 && used + u > maxVisualUnits)
                 {
-                    sb.Append('\n').Append("  ");
-                    used = 2;
+                    if (u <= maxVisualUnits - 2)
+                    {
+                        sb.Append('\n').Append("  ");
+                        used = 2;
+                    }
+                    else if (u <= maxVisualUnits)
+                    {
+                        EmitAtomicToken(sb, line, i, clusterLen, u, maxVisualUnits, ref used);
+                        i = clusterEnd;
+                        continue;
+                    }
+                    else if (CurrentLineHasNonSpace(sb))
+                    {
+                        sb.Append('\n');
+                        used = 0;
+                    }
+                    else
+                    {
+                        TrimCurrentLineSpaces(sb, ref used);
+                    }
                 }
-                sb.Append(ch);
-                if (isSurrogatePair)
-                {
-                    sb.Append(line[i + 1]);
-                    i += 2;
-                }
-                else
-                {
-                    i++;
-                }
+                sb.Append(line, i, clusterLen);
+                i = clusterEnd;
                 used += u;
             }
             return sb.ToString();
@@ -1739,24 +1807,26 @@ namespace MonsterPathPredictor.Core
         {
             if (string.IsNullOrEmpty(text) || maxUnits <= 0) return string.Empty;
             if (EstimateVisualUnits(text) <= maxUnits) return text;
+            int[] bounds = UnicodeGraphemeSegmenter.GetGraphemeBoundaries(text);
+            int firstEnd = bounds.Length > 1 ? bounds[1] : text.Length;
             if (maxUnits <= 2)
             {
-                int firstStep = (text.Length >= 2 && char.IsHighSurrogate(text[0]) && char.IsLowSurrogate(text[1])) ? 2 : 1;
-                return text.Substring(0, firstStep);
+                return text.Substring(0, firstEnd);
             }
 
             int budget = maxUnits - 2;
             int used = 0;
             int end = 0;
-            while (end < text.Length)
+            for (int bi = 0; bi + 1 < bounds.Length; bi++)
             {
-                bool pair = char.IsHighSurrogate(text[end]) && end + 1 < text.Length && char.IsLowSurrogate(text[end + 1]);
-                int charUnits = (pair || text[end] > 0x7F) ? 2 : 1;
-                if (used + charUnits > budget) break;
-                used += charUnits;
-                end += pair ? 2 : 1;
+                int cStart = bounds[bi];
+                int cEnd = bounds[bi + 1];
+                int clusterUnits = EstimateVisualUnitsSlice(text, cStart, cEnd - cStart);
+                if (used + clusterUnits > budget) break;
+                used += clusterUnits;
+                end = cEnd;
             }
-            if (end <= 0) end = (text.Length >= 2 && char.IsHighSurrogate(text[0]) && char.IsLowSurrogate(text[1])) ? 2 : 1;
+            if (end <= 0) end = firstEnd;
             return text.Substring(0, end) + "…";
         }
     }

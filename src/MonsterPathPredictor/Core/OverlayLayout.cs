@@ -937,9 +937,9 @@ namespace MonsterPathPredictor.Core
             float halfW = stackW * 0.5f;
             float halfH = stackH * 0.5f;
             float minIntLeft = (float)Math.Ceiling(Pad);
-            float maxIntLeft = (float)Math.Floor(viewW - Pad - stackW);
+            float maxIntLeft = (float)Math.Floor((double)viewW - Pad - stackW + 0.001);
             float minIntTop = (float)Math.Ceiling(Pad);
-            float maxIntTop = (float)Math.Floor(viewH - Pad - stackH);
+            float maxIntTop = (float)Math.Floor((double)viewH - Pad - stackH + 0.001);
             if (maxIntLeft < minIntLeft || maxIntTop < minIntTop)
                 return false;
 
@@ -1126,6 +1126,29 @@ namespace MonsterPathPredictor.Core
             if (!hasBest || bestCtrlOverlap > 0.0)
             {
                 ProbeFeasibleColumn(SnapLeft(tilePt.X), firstSide);
+                // Probe the all-member anchor-spanning interval [tilePt.X - minCw, tilePt.X] (Astra R3 M2):
+                // simultaneously minimizes horizontal distance dx_m = 0 for every left-aligned member card,
+                // maximizing vertical tether slack for narrow trailing cards and vertical control clearance.
+                float minCw = cardSizes[0].X;
+                for (int m = 1; m < cardSizes.Count; m++)
+                {
+                    if (cardSizes[m].X < minCw) minCw = cardSizes[m].X;
+                }
+                float spanLoRaw = (float)Math.Ceiling(tilePt.X - minCw);
+                float spanHiRaw = (float)Math.Floor(tilePt.X);
+                float spanLo = Math.Max(minIntLeft, Math.Min(maxIntLeft, spanLoRaw));
+                float spanHi = Math.Max(minIntLeft, Math.Min(maxIntLeft, spanHiRaw));
+                float spanMid = Math.Max(minIntLeft, Math.Min(maxIntLeft, (float)Math.Round(tilePt.X - minCw * 0.5f)));
+                ProbeFeasibleColumn(spanMid, firstSide);
+                if (spanLo != spanMid) ProbeFeasibleColumn(spanLo, firstSide);
+                if (spanHi != spanMid && spanHi != spanLo) ProbeFeasibleColumn(spanHi, firstSide);
+                if (spanLoRaw > spanHiRaw)
+                {
+                    float bracketL = Math.Max(minIntLeft, Math.Min(maxIntLeft, (float)Math.Floor(tilePt.X - minCw)));
+                    float bracketR = Math.Max(minIntLeft, Math.Min(maxIntLeft, (float)Math.Ceiling(tilePt.X)));
+                    ProbeFeasibleColumn(bracketL, firstSide);
+                    if (bracketR != bracketL) ProbeFeasibleColumn(bracketR, firstSide);
+                }
                 for (int ci = 0; ci < controlCount; ci++)
                 {
                     var rr = reservedControls[ci];

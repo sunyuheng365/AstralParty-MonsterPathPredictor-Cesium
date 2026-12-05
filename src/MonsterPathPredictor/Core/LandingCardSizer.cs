@@ -234,9 +234,13 @@ namespace MonsterPathPredictor.Core
             if (wrapped.Length > 1)
             {
                 bool wrappedHasTitle = allowTitle && string.Equals(wrapped[0], lines[0], StringComparison.Ordinal);
-                if (wrappedHasTitle && TryPaginateLines(wrapped, includeTitle: true, pinSummary: allowPin, minFont, padX, padY, widthCap, maxCardH, measure, out var wres, compact))
+                if (wrappedHasTitle && allowPin && TryPaginateLines(wrapped, includeTitle: true, pinSummary: true, minFont, padX, padY, widthCap, maxCardH, measure, out var wres, compact))
                     return wres;
-                if (wrappedHasTitle && canTall && TryPaginateLines(wrapped, includeTitle: true, pinSummary: allowPin, minFont, padX, padY, widthCap, heightCap, measure, out wres, compact))
+                if (wrappedHasTitle && allowPin && canTall && TryPaginateLines(wrapped, includeTitle: true, pinSummary: true, minFont, padX, padY, widthCap, heightCap, measure, out wres, compact))
+                    return wres;
+                if (wrappedHasTitle && TryPaginateLines(wrapped, includeTitle: true, pinSummary: false, minFont, padX, padY, widthCap, maxCardH, measure, out wres, compact))
+                    return wres;
+                if (wrappedHasTitle && canTall && TryPaginateLines(wrapped, includeTitle: true, pinSummary: false, minFont, padX, padY, widthCap, heightCap, measure, out wres, compact))
                     return wres;
                 if (TryPaginateLines(wrapped, includeTitle: false, pinSummary: false, minFont, padX, padY, widthCap, maxCardH, measure, out wres, compact))
                     return wres;

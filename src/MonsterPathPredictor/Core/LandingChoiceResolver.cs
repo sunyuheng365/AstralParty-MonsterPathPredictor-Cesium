@@ -1488,7 +1488,7 @@ namespace MonsterPathPredictor.Core
             used += tokUnits;
         }
 
-        private static int FindNextGraphemeBoundary(int[] bounds, int textLen, int index)
+        internal static int FindNextGraphemeBoundary(int[] bounds, int textLen, int index)
         {
             if (bounds == null || bounds.Length == 0) return Math.Min(textLen, index + 1);
             int lo = 0;
@@ -1502,7 +1502,7 @@ namespace MonsterPathPredictor.Core
             return bounds[lo] > index ? bounds[lo] : textLen;
         }
 
-        private static bool IsGraphemeBoundary(int[] bounds, int pos)
+        internal static bool IsGraphemeBoundary(int[] bounds, int pos)
         {
             if (bounds == null || bounds.Length == 0) return true;
             int lo = 0;
@@ -1516,6 +1516,13 @@ namespace MonsterPathPredictor.Core
                 else hi = mid - 1;
             }
             return false;
+        }
+
+        internal static int AlignEndToGraphemeBoundary(int[] bounds, int textLen, int endPos)
+        {
+            if (endPos <= 0 || endPos >= textLen || IsGraphemeBoundary(bounds, endPos))
+                return endPos;
+            return FindNextGraphemeBoundary(bounds, textLen, endPos - 1);
         }
 
         private static bool CurrentLineHasNonSpace(StringBuilder sb)
@@ -1556,23 +1563,24 @@ namespace MonsterPathPredictor.Core
                     int closePos = i + 1 + innerLen;
                     if (innerIsAtomic && closePos < line.Length && line[closePos] == ')')
                     {
-                        int tokLen = closePos - i + 1;
+                        int tokEnd = AlignEndToGraphemeBoundary(graphemeBounds, line.Length, closePos + 1);
+                        int tokLen = tokEnd - i;
                         int tokUnits = EstimateVisualUnitsSlice(line, i, tokLen);
                         if (tokUnits <= maxVisualUnits)
                         {
                             EmitAtomicToken(sb, line, i, tokLen, tokUnits, maxVisualUnits, ref used);
-                            i = closePos + 1;
+                            i = tokEnd;
                             continue;
                         }
                         if (TryEmitSplitRangeToken(sb, line, i, tokLen, maxVisualUnits, ref used))
                         {
-                            i = closePos + 1;
+                            i = tokEnd;
                             continue;
                         }
                         if (tokLen <= 24 && line.IndexOf('%', i, tokLen) >= 0)
                         {
                             EmitOversizedIntactToken(sb, line, i, tokLen, tokUnits, ref used);
-                            i = closePos + 1;
+                            i = tokEnd;
                             continue;
                         }
                     }
@@ -1634,20 +1642,23 @@ namespace MonsterPathPredictor.Core
                     int lethalLen = (i + 2 < line.Length && (line[i + 2] == '!' || line[i + 2] == '?')) ? 3 : 2;
                     if (i + lethalLen < line.Length && line[i + lethalLen] == '）')
                     {
-                        int withCloseLen = lethalLen + 1;
+                        int withCloseEnd = AlignEndToGraphemeBoundary(graphemeBounds, line.Length, i + lethalLen + 1);
+                        int withCloseLen = withCloseEnd - i;
                         int withCloseUnits = EstimateVisualUnitsSlice(line, i, withCloseLen);
                         if (withCloseUnits <= maxVisualUnits)
                         {
                             EmitAtomicToken(sb, line, i, withCloseLen, withCloseUnits, maxVisualUnits, ref used);
-                            i += withCloseLen;
+                            i = withCloseEnd;
                             continue;
                         }
                     }
-                    int lethalUnits = EstimateVisualUnitsSlice(line, i, lethalLen);
+                    int lethalEnd = AlignEndToGraphemeBoundary(graphemeBounds, line.Length, i + lethalLen);
+                    int alignedLethalLen = lethalEnd - i;
+                    int lethalUnits = EstimateVisualUnitsSlice(line, i, alignedLethalLen);
                     if (lethalUnits <= maxVisualUnits)
                     {
-                        EmitAtomicToken(sb, line, i, lethalLen, lethalUnits, maxVisualUnits, ref used);
-                        i += lethalLen;
+                        EmitAtomicToken(sb, line, i, alignedLethalLen, lethalUnits, maxVisualUnits, ref used);
+                        i = lethalEnd;
                         continue;
                     }
                 }
@@ -1704,7 +1715,7 @@ namespace MonsterPathPredictor.Core
             return sb.ToString();
         }
 
-        private static int EstimateVisualUnitsSlice(string s, int start, int length)
+        internal static int EstimateVisualUnitsSlice(string s, int start, int length)
         {
             int units = 0;
             int end = start + length;
@@ -1809,12 +1820,14 @@ namespace MonsterPathPredictor.Core
             if (EstimateVisualUnits(text) <= maxUnits) return text;
             int[] bounds = UnicodeGraphemeSegmenter.GetGraphemeBoundaries(text);
             int firstEnd = bounds.Length > 1 ? bounds[1] : text.Length;
+            int firstUnits = EstimateVisualUnitsSlice(text, 0, firstEnd);
             if (maxUnits <= 2)
             {
-                return text.Substring(0, firstEnd);
+                if (firstUnits <= maxUnits) return text.Substring(0, firstEnd);
+                return maxUnits >= 2 ? "…" : string.Empty;
             }
 
-            int budget = maxUnits - 2;
+            int budget = maxUnits - 2; // reserve 2 visual units for trailing "…"
             int used = 0;
             int end = 0;
             for (int bi = 0; bi + 1 < bounds.Length; bi++)
@@ -1826,7 +1839,8 @@ namespace MonsterPathPredictor.Core
                 used += clusterUnits;
                 end = cEnd;
             }
-            if (end <= 0) end = firstEnd;
+            // Never exceed maxUnits when even the first extended grapheme cluster cannot fit beside "…" (Astra R4 L5).
+            if (end <= 0) return "…";
             return text.Substring(0, end) + "…";
         }
     }

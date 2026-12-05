@@ -1013,8 +1013,130 @@ namespace MonsterPathPredictor.Tests
             }
             string truncEmoji = LandingCardTextFormatter.TruncateByVisualUnits("AA" + familyEmoji + "BB", 8);
             Assert.False(truncEmoji.Contains('\u200D') && !truncEmoji.Contains(familyEmoji));
+            Assert.True(LandingCardTextFormatter.EstimateVisualUnits(truncEmoji) <= 8);
             string truncAccent = LandingCardTextFormatter.TruncateByVisualUnits("AAA" + decomposedA + "BB", 6);
             Assert.False(truncAccent.Contains('\u0301') && !truncAccent.Contains(decomposedA));
+            Assert.True(LandingCardTextFormatter.EstimateVisualUnits(truncAccent) <= 6);
+
+            // R4-L5: TruncateByVisualUnits must never exceed its own width budget when first cluster overflows.
+            string truncOversized = LandingCardTextFormatter.TruncateByVisualUnits(familyEmoji + "xyz", 4);
+            Assert.Equal("…", truncOversized);
+            Assert.True(LandingCardTextFormatter.EstimateVisualUnits(truncOversized) <= 4);
+            Assert.Equal("a", LandingCardTextFormatter.TruncateByVisualUnits("abc", 1));
+            Assert.Equal(string.Empty, LandingCardTextFormatter.TruncateByVisualUnits("中bc", 1));
+            Assert.Equal("…", LandingCardTextFormatter.TruncateByVisualUnits(familyEmoji + "xyz", 2));
+
+            // R4-M1: Two-distance 50.00% fixture with both trailing summaries at 138x68 keeps title on EVERY page.
+            string twoDist = "【落点 3】 ▲高危\n卫兵队长 追 1~2 格：100.00%（1格50.00%/2格50.00%）\n次数期望：1.00\n受击率：100.00%";
+            var twoDistPlan = LandingCardSizer.FitOrPaginate(
+                twoDist, fontSize: 11, compact: false, hasTitleRow: true,
+                padX: 6f, padY: 4f, maxCardW: 138f, maxCardH: 68f, viewportMaxW: 138f, viewportMaxH: 68f,
+                measure: measure);
+            Assert.True(twoDistPlan.MeasureOk && !twoDistPlan.AnyClipped);
+            Assert.True(twoDistPlan.PagesHaveTitleRow);
+            foreach (string pg in twoDistPlan.Pages)
+                Assert.StartsWith("【落点 3】 ▲高危", pg, StringComparison.Ordinal);
+
+            // R4-M2: Auto-wrapping measure at 110x68 (98px text width) must NOT split "10.00%" across pages.
+            CardTextMeasure wrap98 = (string cand, int fs, bool singleLine, out float tw, out float th) =>
+            {
+                const float wrapW = 98f;
+                string[] ls = (cand ?? string.Empty).Split('\n');
+                float maxW = 0f;
+                int rows = 0;
+                for (int i = 0; i < ls.Length; i++)
+                {
+                    float lw = 0f;
+                    foreach (char ch in ls[i]) lw += ch > 127 ? fs * 1.0f : fs * 0.56f;
+                    int r = (!singleLine && lw > wrapW) ? (int)Math.Ceiling(lw / wrapW) : 1;
+                    rows += Math.Max(1, r);
+                    float ew = (!singleLine && lw > wrapW) ? wrapW : lw;
+                    if (ew > maxW) maxW = ew;
+                }
+                tw = maxW;
+                th = rows * (fs * 1.35f + 2f);
+                return true;
+            };
+            var narrow110 = LandingCardSizer.FitOrPaginate(
+                narrowCard, fontSize: 11, compact: false, hasTitleRow: true,
+                padX: 6f, padY: 4f, maxCardW: 110f, maxCardH: 68f, viewportMaxW: 110f, viewportMaxH: 68f,
+                measure: wrap98);
+            Assert.True(narrow110.MeasureOk && !narrow110.AnyClipped);
+            foreach (string pg in narrow110.Pages)
+            {
+                Assert.DoesNotContain("10.0\n", pg);
+                Assert.DoesNotContain("\n0%", pg);
+                Assert.False(pg.EndsWith("10.0", StringComparison.Ordinal), "Bisected trailing percentage:\n" + pg);
+                Assert.False(pg.StartsWith("0%", StringComparison.Ordinal), "Bisected leading percentage:\n" + pg);
+            }
+
+            // R4-L3: "(1%)\u0301" and "致死\u0301" semantic tokens must keep trailing combining mark attached.
+            string parenCombining = new string('A', 20) + "(1%)\u0301" + new string('B', 55);
+            string lethalCombining = new string('A', 20) + "致死\u0301" + new string('B', 55);
+            var combPlan = LandingCardSizer.FitOrPaginate(
+                "【落点 2】 ▲高危\n" + parenCombining + "\n" + lethalCombining, fontSize: 9, compact: false, hasTitleRow: true,
+                padX: 6f, padY: 4f, maxCardW: 138f, maxCardH: 68f, viewportMaxW: 138f, viewportMaxH: 68f,
+                measure: graphemeMeasure);
+            Assert.True(combPlan.MeasureOk && !combPlan.AnyClipped);
+            string joinedComb = string.Join("\n", combPlan.Pages);
+            Assert.Contains("(1%)\u0301", joinedComb);
+            Assert.Contains("致死\u0301", joinedComb);
+
+            // R4-L4: DenseLegendPlanner 58x68 fallback keeps family emoji intact (detaching tag [1] when crowded).
+            var emojiSummary = new LandingTileThreatSummary(
+                1, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(),
+                0.5, true, false, false, false, false, null, familyEmoji + " 50.00%", false, familyEmoji + " 50.00%", 0.5, true, false);
+            CardBoxProbe legend58 = (string text, int font, float mw, float mh, out float width) =>
+            {
+                string[] ls = (text ?? string.Empty).Split('\n');
+                float maxW = 0f;
+                for (int i = 0; i < ls.Length; i++)
+                {
+                    float lw = 0f;
+                    for (int k = 0; k < ls[i].Length; k++)
+                    {
+                        char c = ls[i][k];
+                        if (c == '\u200D') continue;
+                        if (char.IsHighSurrogate(c) && k + 1 < ls[i].Length && char.IsLowSurrogate(ls[i][k + 1]))
+                        {
+                            lw += 9f; // 4 family members * 9px = 36px, ZWJs = 0px
+                            k++;
+                        }
+                        else lw += c > 127 ? font * 1.0f : font * 0.50f;
+                    }
+                    if (lw > maxW) maxW = lw;
+                }
+                width = maxW + 12f;
+                return width <= mw && ls.Length * 13f + 8f <= mh;
+            };
+            var legPlan = DenseLegendPlanner.Plan(
+                new[] { new DenseLegendEntry(1, emojiSummary) },
+                new[] { "[1] 50%" },
+                10, 58f, 68f, legend58, groupSafeEntries: false);
+            Assert.True(legPlan.Pages.Count >= 1 || legPlan.IsSingleCard);
+            var legTexts = new List<string>();
+            if (legPlan.IsSingleCard) legTexts.Add(legPlan.SingleText);
+            else foreach (var pg in legPlan.Pages) legTexts.AddRange(pg);
+            Assert.Contains(legTexts, t => t.Contains(familyEmoji));
+            foreach (string lt in legTexts)
+                foreach (string row in lt.Split('\n'))
+                    if (row.Contains('\u200D')) Assert.Contains(familyEmoji, row);
+
+            // Also test unspaced single word starting with family emoji: "[1] 👩‍👩‍👧‍👦xyz"
+            var emojiWordSummary = new LandingTileThreatSummary(
+                1, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(),
+                0.5, true, false, false, false, false, null, familyEmoji + "xyz", false, familyEmoji + "xyz", 0.5, true, false);
+            var legWordPlan = DenseLegendPlanner.Plan(
+                new[] { new DenseLegendEntry(1, emojiWordSummary) },
+                new[] { "[1] 50%" },
+                10, 58f, 68f, legend58, groupSafeEntries: false);
+            var legWordTexts = new List<string>();
+            if (legWordPlan.IsSingleCard) legWordTexts.Add(legWordPlan.SingleText);
+            else foreach (var pg in legWordPlan.Pages) legWordTexts.AddRange(pg);
+            Assert.Contains(legWordTexts, t => t.Contains(familyEmoji));
+            foreach (string lt in legWordTexts)
+                foreach (string row in lt.Split('\n'))
+                    if (row.Contains('\u200D')) Assert.Contains(familyEmoji, row);
         }
 
 #if HAS_GAME_REFS
@@ -1049,10 +1171,14 @@ namespace MonsterPathPredictor.Tests
             Assert.Contains((0, 1), visited);
             Assert.Contains((1, 1), visited);
 
-            // R3-L1: After cold repartition shrinking 3 -> 2 pages at 16.1s (bucket 4), active page must
-            // recompute via ComputeAutoCyclePageIndex(2, 16.1) == 0 (matching next frame), not Math.Min(1, 1) == 1.
+            // R3-L1 + R4-L1: At 16.1s (bucket 4), 3->2 shrink selects page 0. At 36.1s (bucket 9),
+            // growing stride 1->2->3 stabilizes on detail=(9/3)%2=1 (height 90 -> 2 pages) and activePage=9%2=1 (card 3).
             Assert.Equal(1, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(3, 16.1, 4.0));
             Assert.Equal(0, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(2, 16.1, 4.0));
+            Assert.Equal(1, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCycleDetailPageIndex(2, 1, 36.1, 4.0));
+            Assert.Equal(0, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCycleDetailPageIndex(2, 2, 36.1, 4.0));
+            Assert.Equal(1, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCycleDetailPageIndex(2, 3, 36.1, 4.0));
+            Assert.Equal(1, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(2, 36.1, 4.0));
             var placeOversized = typeof(MonsterPathPredictor.Runtime.DashedOverlayRenderer)
                 .GetMethod("PlaceOversizedSameTileStackLocally", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
             var cycleMethod = typeof(MonsterPathPredictor.Runtime.DashedOverlayRenderer)

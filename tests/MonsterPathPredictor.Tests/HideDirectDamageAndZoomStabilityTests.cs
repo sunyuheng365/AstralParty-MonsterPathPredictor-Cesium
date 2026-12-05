@@ -1135,6 +1135,18 @@ namespace MonsterPathPredictor.Tests
                 out float topLo, out float topHi));
             Assert.True(topLo <= 76f && topHi >= 104f);
 
+            // R4-L2: Viewport float32 epsilon boundary (800x479.999f, two 160x234 cards, gap 4 -> stackH=472, bottom=476 <= 476.0f).
+            var epsSizes = new[] { new Point2(160f, 234f), new Point2(160f, 234f) };
+            var epsTile = new Point2(400f, 240f);
+            bool epsOk = OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                epsTile, preferredSide: 1, epsSizes, stackGap: 4f, cardGap: 6f, sideGapPx: 18f,
+                card0PrefY: 121f, maxTetherPx: 76.8f, viewW: 800f, viewH: 479.999f,
+                placed: Array.Empty<LayoutRect>(), reservedControls: Array.Empty<LayoutRect>(), markerRects: Array.Empty<LayoutRect>(),
+                previousSlot: default, centers, out LayoutRect epsBounds, out _, out _, out bool epsOv);
+            Assert.True(epsOk);
+            Assert.Equal(4f, epsBounds.Y);
+            Assert.False(epsOv);
+
             // R2-L2: hadOverlap must be false when accepted placement has empty obstacle lists.
             var l2Sizes = new[] { new Point2(248f, 85f), new Point2(207f, 141f), new Point2(128f, 136f) };
             var l2Tile = new Point2(245f, 259f);

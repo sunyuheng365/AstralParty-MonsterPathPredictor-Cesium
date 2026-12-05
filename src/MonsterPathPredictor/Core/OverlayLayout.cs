@@ -207,6 +207,25 @@ namespace MonsterPathPredictor.Core
             return oy > 0f ? (double)ox * oy : 0.0;
         }
 
+        private static void ComputeExactIntViewportBounds(
+            float w, float h, float viewW, float viewH,
+            out float minIntLeft, out float maxIntLeft, out float minIntTop, out float maxIntTop)
+        {
+            // Derive conservative integer bounds and tighten with the exact float32 predicate from
+            // AreSnappedMembersValidAndTethered so double-vs-float32 rounding never rejects valid boundary slots (Astra R4 L2).
+            float minLimit = ViewportPad - 0.001f;
+            float maxXLimit = viewW - ViewportPad + 0.001f;
+            float maxYLimit = viewH - ViewportPad + 0.001f;
+            minIntLeft = (float)Math.Floor((double)ViewportPad - 1.0);
+            maxIntLeft = (float)Math.Ceiling((double)viewW - ViewportPad - w + 1.0);
+            minIntTop = (float)Math.Floor((double)ViewportPad - 1.0);
+            maxIntTop = (float)Math.Ceiling((double)viewH - ViewportPad - h + 1.0);
+            while (minIntLeft <= maxIntLeft && minIntLeft < minLimit) minIntLeft += 1f;
+            while (maxIntLeft >= minIntLeft && maxIntLeft + w > maxXLimit) maxIntLeft -= 1f;
+            while (minIntTop <= maxIntTop && minIntTop < minLimit) minIntTop += 1f;
+            while (maxIntTop >= minIntTop && maxIntTop + h > maxYLimit) maxIntTop -= 1f;
+        }
+
         private static bool AreSnappedMembersValidAndTethered(
             float l,
             float t,
@@ -366,7 +385,6 @@ namespace MonsterPathPredictor.Core
             out bool hasOverlap,
             IReadOnlyList<LayoutRect> extraReserved = null)
         {
-            const float Pad = ViewportPad;
             int firstSide = preferredSide < 0 ? -1 : 1;
             chosenSide = firstSide;
             chosenSlot = default;
@@ -382,10 +400,7 @@ namespace MonsterPathPredictor.Core
             }
             float halfW = w * 0.5f;
             float halfH = h * 0.5f;
-            float minIntLeft = (float)Math.Ceiling(Pad);
-            float maxIntLeft = (float)Math.Floor(viewW - Pad - w);
-            float minIntTop = (float)Math.Ceiling(Pad);
-            float maxIntTop = (float)Math.Floor(viewH - Pad - h);
+            ComputeExactIntViewportBounds(w, h, viewW, viewH, out float minIntLeft, out float maxIntLeft, out float minIntTop, out float maxIntTop);
             int placedCount = placed != null ? placed.Count : 0;
             int reservedCount = reserved != null ? reserved.Count : 0;
             int extraReservedCount = extraReserved != null ? extraReserved.Count : 0;
@@ -933,13 +948,9 @@ namespace MonsterPathPredictor.Core
                 return true;
             }
 
-            const float Pad = ViewportPad;
             float halfW = stackW * 0.5f;
             float halfH = stackH * 0.5f;
-            float minIntLeft = (float)Math.Ceiling(Pad);
-            float maxIntLeft = (float)Math.Floor((double)viewW - Pad - stackW + 0.001);
-            float minIntTop = (float)Math.Ceiling(Pad);
-            float maxIntTop = (float)Math.Floor((double)viewH - Pad - stackH + 0.001);
+            ComputeExactIntViewportBounds(stackW, stackH, viewW, viewH, out float minIntLeft, out float maxIntLeft, out float minIntTop, out float maxIntTop);
             if (maxIntLeft < minIntLeft || maxIntTop < minIntTop)
                 return false;
 

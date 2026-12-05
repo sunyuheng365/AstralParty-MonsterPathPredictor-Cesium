@@ -1817,46 +1817,52 @@ namespace MonsterPathPredictor.Runtime
                 {
                     int activePage = ComputeAutoCyclePageIndex(pageCount, cycleNowSec);
                     var subs = _sameTilePartitionScratch.Pages[activePage];
-                    // De-lockstep card detail paging from stack paging (Astra R2 H2): if any card's prepared detail
-                    // page used a smaller stack-page stride (e.g. cold first frame), reconcile the group before placing
-                    // so a re-partition cannot expose an unreconciled card on the active page.
-                    bool anyResized = false;
-                    for (int gi = 0; gi < count; gi++)
+                    // De-lockstep card detail paging from stack paging (Astra R2 H2 / R3 L1 / R4 L1):
+                    // reconcile the full group whenever stride grows during cold repartition until stride stabilizes.
+                    for (int pass = 0; pass <= count && subs != null; pass++)
                     {
-                        int pi = _groupCardIndicesScratch[gi];
-                        var pc = _preparedCardsScratch[pi];
-                        if (pc.PagePlan == null || pc.PagePlan.Pages == null || pc.PagePlan.Pages.Count <= 1) continue;
-                        int desiredDetail = ComputeAutoCycleDetailPageIndex(pc.PagePlan.Pages.Count, effectiveStride, cycleNowSec);
-                        if (desiredDetail == pc.DetailPageIdx) continue;
-                        float oldW = pc.Pill.Width, oldH = pc.Pill.Height;
-                        RebuildLandingCardContent(
-                            pc.Pill, pc.PagePlan.Pages[desiredDetail], pc.PagePlan.EffectiveFont, pc.Accent, pc.Quiet,
-                            pc.PagePlan.EffectiveMaxW, pc.PagePlan.EffectiveMaxH, pc.Style, pc.Severity, pc.PagePlan.PagesHaveTitleRow, out _);
-                        float newPrefY = (pc.Quiet || !pc.PagePlan.PagesHaveTitleRow)
-                            ? pc.TilePt.Y - 6f
-                            : OverlayTokens.CardCenterYForTitleRow(pc.TilePt.Y, pc.Pill.Height, riskPadY, pc.PagePlan.EffectiveFont);
-                        _preparedCardsScratch[pi] = (pc.Pill, pc.LandId, pc.TilePt, pc.Accent, pc.Quiet, pc.Severity, newPrefY, pc.Style, pc.PagePlan, desiredDetail);
-                        _groupCardSizesScratch[gi] = new Point2(pc.Pill.Width, pc.Pill.Height);
-                        _groupCardPrefYsScratch[gi] = newPrefY;
-                        if (Math.Abs(pc.Pill.Width - oldW) >= 0.5f || Math.Abs(pc.Pill.Height - oldH) >= 0.5f)
-                            anyResized = true;
-                    }
-                    if (anyResized)
-                    {
+                        bool anyResized = false;
+                        for (int gi = 0; gi < count; gi++)
+                        {
+                            int pi = _groupCardIndicesScratch[gi];
+                            var pc = _preparedCardsScratch[pi];
+                            if (pc.PagePlan == null || pc.PagePlan.Pages == null || pc.PagePlan.Pages.Count <= 1) continue;
+                            int desiredDetail = ComputeAutoCycleDetailPageIndex(pc.PagePlan.Pages.Count, effectiveStride, cycleNowSec);
+                            if (desiredDetail == pc.DetailPageIdx) continue;
+                            float oldW = pc.Pill.Width, oldH = pc.Pill.Height;
+                            RebuildLandingCardContent(
+                                pc.Pill, pc.PagePlan.Pages[desiredDetail], pc.PagePlan.EffectiveFont, pc.Accent, pc.Quiet,
+                                pc.PagePlan.EffectiveMaxW, pc.PagePlan.EffectiveMaxH, pc.Style, pc.Severity, pc.PagePlan.PagesHaveTitleRow, out _);
+                            float newPrefY = (pc.Quiet || !pc.PagePlan.PagesHaveTitleRow)
+                                ? pc.TilePt.Y - 6f
+                                : OverlayTokens.CardCenterYForTitleRow(pc.TilePt.Y, pc.Pill.Height, riskPadY, pc.PagePlan.EffectiveFont);
+                            _preparedCardsScratch[pi] = (pc.Pill, pc.LandId, pc.TilePt, pc.Accent, pc.Quiet, pc.Severity, newPrefY, pc.Style, pc.PagePlan, desiredDetail);
+                            _groupCardSizesScratch[gi] = new Point2(pc.Pill.Width, pc.Pill.Height);
+                            _groupCardPrefYsScratch[gi] = newPrefY;
+                            if (Math.Abs(pc.Pill.Width - oldW) >= 0.5f || Math.Abs(pc.Pill.Height - oldH) >= 0.5f)
+                                anyResized = true;
+                        }
+                        if (!anyResized) break;
+
                         pageCount = OverlayPlacement.PartitionSameTileStackGroupsInto(
                             _sameTilePartitionScratch,
                             tilePt, prefSide, _groupCardSizesScratch, _groupCardPrefYsScratch,
                             stackGap, cardGap, sideGap, baseCardTether, viewW, viewH,
                             _placedLayoutScratch, _controlReservedLayoutScratch, _markerLayoutScratch);
                         if (pageCount <= 0)
-                            subs = null;
-                        else
                         {
-                            if (pageCount > effectiveStride)
-                                _landingTileLastStackPageCount[landId] = pageCount;
-                            activePage = ComputeAutoCyclePageIndex(pageCount, cycleNowSec);
-                            subs = _sameTilePartitionScratch.Pages[activePage];
+                            subs = null;
+                            break;
                         }
+                        activePage = ComputeAutoCyclePageIndex(pageCount, cycleNowSec);
+                        subs = _sameTilePartitionScratch.Pages[activePage];
+                        if (pageCount > effectiveStride)
+                        {
+                            effectiveStride = pageCount;
+                            _landingTileLastStackPageCount[landId] = effectiveStride;
+                            continue;
+                        }
+                        break;
                     }
                     if (subs != null)
                     {

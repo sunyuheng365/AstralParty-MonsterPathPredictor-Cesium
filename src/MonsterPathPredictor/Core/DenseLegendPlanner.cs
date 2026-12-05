@@ -262,11 +262,13 @@ namespace MonsterPathPredictor.Core
                 }
 
                 // If semantic formatter couldn't split within bodyBudget (e.g. single long ASCII/emoji word),
-                // split strictly on grapheme (surrogate-pair) and atomic numeric-token boundaries so percentages
-                // like "100.00%" and emoji surrogate pairs are NEVER corrupted (A09 re-review #8)!
+                // split strictly on UAX #29 extended grapheme cluster and atomic numeric-token boundaries so percentages
+                // like "100.00%" and ZWJ emoji / combining sequences are NEVER corrupted (A09 / Astra R4 L4)!
                 if (LandingCardTextFormatter.EstimateVisualUnits(trimmedBody) <= bodyBudget) return false;
+                int[] gBounds = UnicodeGraphemeSegmenter.GetGraphemeBoundaries(trimmedBody);
                 int cut = 0;
                 int acc = 0;
+                int firstAtomEnd = gBounds.Length > 1 ? gBounds[1] : trimmedBody.Length;
                 while (cut < trimmedBody.Length)
                 {
                     char c = trimmedBody[cut];
@@ -277,11 +279,13 @@ namespace MonsterPathPredictor.Core
                         int closePos = cut + 1 + innerLen;
                         if (innerAtomic && closePos < trimmedBody.Length && trimmedBody[closePos] == ')')
                         {
-                            int tokLen = closePos - cut + 1;
-                            int tokUnits = LandingCardTextFormatter.EstimateVisualUnits(trimmedBody.Substring(cut, tokLen));
+                            int tokEnd = LandingCardTextFormatter.AlignEndToGraphemeBoundary(gBounds, trimmedBody.Length, closePos + 1);
+                            if (cut == 0) firstAtomEnd = tokEnd;
+                            int tokLen = tokEnd - cut;
+                            int tokUnits = LandingCardTextFormatter.EstimateVisualUnitsSlice(trimmedBody, cut, tokLen);
                             if (acc + tokUnits > bodyBudget) break;
                             acc += tokUnits;
-                            cut += tokLen;
+                            cut = tokEnd;
                             continue;
                         }
                     }
@@ -290,21 +294,51 @@ namespace MonsterPathPredictor.Core
                         int runLen = LandingCardTextFormatter.ScanAtomicNumericToken(trimmedBody, cut, out bool isAtomic);
                         if (isAtomic)
                         {
-                            int tokUnits = LandingCardTextFormatter.EstimateVisualUnits(trimmedBody.Substring(cut, runLen));
+                            int tokEnd = LandingCardTextFormatter.AlignEndToGraphemeBoundary(gBounds, trimmedBody.Length, cut + runLen);
+                            if (cut == 0) firstAtomEnd = tokEnd;
+                            int tokLen = tokEnd - cut;
+                            int tokUnits = LandingCardTextFormatter.EstimateVisualUnitsSlice(trimmedBody, cut, tokLen);
                             if (acc + tokUnits > bodyBudget) break;
                             acc += tokUnits;
-                            cut += runLen;
+                            cut = tokEnd;
                             continue;
                         }
                     }
-                    bool pair = char.IsHighSurrogate(c) && cut + 1 < trimmedBody.Length && char.IsLowSurrogate(trimmedBody[cut + 1]);
-                    int step = pair ? 2 : 1;
-                    int u = (pair || c > 0x7F) ? 2 : 1;
+                    int nextCut = LandingCardTextFormatter.FindNextGraphemeBoundary(gBounds, trimmedBody.Length, cut);
+                    if (cut == 0) firstAtomEnd = nextCut;
+                    int step = Math.Max(1, nextCut - cut);
+                    int u = LandingCardTextFormatter.EstimateVisualUnitsSlice(trimmedBody, cut, step);
                     if (acc + u > bodyBudget) break;
                     acc += u;
-                    cut += step;
+                    cut = nextCut;
                 }
-                if (cut <= 0 || cut >= trimmedBody.Length) return false;
+                if (cut <= 0)
+                {
+                    if (firstAtomEnd > 0 && firstAtomEnd < trimmedBody.Length)
+                    {
+                        string firstAtom = trimmedBody.Substring(0, firstAtomEnd);
+                        string tail = trimmedBody.Substring(firstAtomEnd);
+                        string headerOnly = prefix.TrimEnd();
+                        if (!string.IsNullOrEmpty(headerOnly))
+                        {
+                            replacement = new List<LegendLine>(3)
+                            {
+                                new LegendLine(curItem.Tag, hasOwnPrefix: true, prefix, headerOnly, curItem.ReferencedTags),
+                                new LegendLine(curItem.Tag, hasOwnPrefix: false, prefix, firstAtom, curItem.ReferencedTags),
+                                new LegendLine(curItem.Tag, hasOwnPrefix: false, prefix, "  " + tail, curItem.ReferencedTags)
+                            };
+                            return true;
+                        }
+                        replacement = new List<LegendLine>(2)
+                        {
+                            new LegendLine(curItem.Tag, hasOwnPrefix: curItem.HasOwnPrefix, prefix, firstAtom, curItem.ReferencedTags),
+                            new LegendLine(curItem.Tag, hasOwnPrefix: false, prefix, "  " + tail, curItem.ReferencedTags)
+                        };
+                        return true;
+                    }
+                    return false;
+                }
+                if (cut >= trimmedBody.Length) return false;
                 replacement = new List<LegendLine>(2)
                 {
                     new LegendLine(curItem.Tag, hasOwnPrefix: !string.IsNullOrEmpty(prefix) || curItem.HasOwnPrefix, prefix, prefix + trimmedBody.Substring(0, cut), curItem.ReferencedTags),
@@ -684,10 +718,18 @@ namespace MonsterPathPredictor.Core
                         if (hdrOnly.Length > 0 && bodyOnly.Length > 0 && !string.Equals(stuckItem.Text.Trim(), hdrOnly, StringComparison.Ordinal))
                         {
                             string detachedBody = hdrOnly + "\n  " + bodyOnly;
+                            string detachedFlush = hdrOnly + "\n" + bodyOnly;
                             if (probe(pageHeaderProbe + detachedBody + footerProbe, colFont, colMaxW, legendMaxH, out float detW))
                             {
                                 splitAttempts = 0;
                                 slices.Add((detachedBody, detW, CollectSliceTags(wrappedLines, cursor, 1)));
+                                cursor++;
+                                continue;
+                            }
+                            if (probe(pageHeaderProbe + detachedFlush + footerProbe, colFont, colMaxW, legendMaxH, out float detFlushW))
+                            {
+                                splitAttempts = 0;
+                                slices.Add((detachedFlush, detFlushW, CollectSliceTags(wrappedLines, cursor, 1)));
                                 cursor++;
                                 continue;
                             }

@@ -216,9 +216,6 @@ namespace MonsterPathPredictor.Core
                     if (TryPaginateLines(lines, allowTitle, pinSummary: false, fontSize, padX, padY, widthCap, heightCap, measure, out res, compact))
                         return res;
                 }
-
-                if (allowTitle && TryPaginateLines(lines, includeTitle: false, pinSummary: false, fontSize, padX, padY, widthCap, heightCap, measure, out res, compact))
-                    return res;
             }
             else if (canTall)
             {
@@ -228,7 +225,7 @@ namespace MonsterPathPredictor.Core
             }
 
             // Narrow/short viewport fallback: wrap/split logical lines into measured physical rows and paginate
-            // (dropping footer only when an extra footer line cannot fit vertically, Astra R2 M3).
+            // (try title-preserving wrapped layouts BEFORE dropping the title on logical lines, Astra R4 M1).
             int minFont = Math.Min(MinFont, fontSize);
             string[] wrapped = ExpandWrappedLines(lines, minFont, padX, widthCap, compact, measure);
             if (wrapped.Length > 1)
@@ -242,7 +239,17 @@ namespace MonsterPathPredictor.Core
                     return wres;
                 if (wrappedHasTitle && canTall && TryPaginateLines(wrapped, includeTitle: true, pinSummary: false, minFont, padX, padY, widthCap, heightCap, measure, out wres, compact))
                     return wres;
-                if (TryPaginateLines(wrapped, includeTitle: false, pinSummary: false, minFont, padX, padY, widthCap, maxCardH, measure, out wres, compact))
+            }
+
+            if (lines.Length > 1 && allowTitle &&
+                TryPaginateLines(lines, includeTitle: false, pinSummary: false, fontSize, padX, padY, widthCap, heightCap, measure, out var noTitleRes, compact))
+            {
+                return noTitleRes;
+            }
+
+            if (wrapped.Length > 1)
+            {
+                if (TryPaginateLines(wrapped, includeTitle: false, pinSummary: false, minFont, padX, padY, widthCap, maxCardH, measure, out var wres, compact))
                     return wres;
                 if (canTall && TryPaginateLines(wrapped, includeTitle: false, pinSummary: false, minFont, padX, padY, widthCap, heightCap, measure, out wres, compact))
                     return wres;
@@ -388,16 +395,59 @@ namespace MonsterPathPredictor.Core
                             }
                         }
                         int take = lo;
-                        if (pos + take < clusterCount && take >= 4)
+                        if (pos + take < clusterCount)
                         {
-                            int half = take >> 1;
-                            for (int back = take; back > half; back--)
+                            if (take >= 4)
                             {
-                                char tail = sub[bounds[pos + back] - 1];
-                                if (IsSoftWrapBreakChar(tail))
+                                int half = take >> 1;
+                                for (int back = take; back > half; back--)
                                 {
-                                    take = back;
-                                    break;
+                                    int candChar = bounds[pos + back];
+                                    char tail = sub[candChar - 1];
+                                    if (IsSoftWrapBreakChar(tail) && !TryFindBisectedAtomicToken(sub, bounds, bounds[pos], candChar, out _, out _))
+                                    {
+                                        take = back;
+                                        break;
+                                    }
+                                }
+                            }
+                            // Never bisect a percentage/numeric atomic token (e.g. "10.0|0%") when it fits on the next row (Astra R4 M2).
+                            int cutChar = bounds[pos + take];
+                            if (TryFindBisectedAtomicToken(sub, bounds, bounds[pos], cutChar, out int tokStart, out int tokEnd))
+                            {
+                                int adjustedChar = -1;
+                                string fullTok = sub.Substring(tokStart, tokEnd - tokStart);
+                                if (tokStart > bounds[pos] && FitsSingleRow(fullTok, minFont, compact, availTextW, maxSingleRowH, measure))
+                                {
+                                    adjustedChar = tokStart;
+                                }
+                                else
+                                {
+                                    int tildePos = sub.IndexOf('~', tokStart, tokEnd - tokStart);
+                                    if (tildePos > tokStart && tildePos + 1 < tokEnd)
+                                    {
+                                        if (cutChar > tildePos + 1 &&
+                                            FitsSingleRow(sub.Substring(tildePos + 1, tokEnd - (tildePos + 1)), minFont, compact, availTextW, maxSingleRowH, measure))
+                                        {
+                                            adjustedChar = tildePos + 1;
+                                        }
+                                        else if (cutChar <= tildePos + 1 && tokStart > bounds[pos] &&
+                                                 FitsSingleRow(sub.Substring(tokStart, tildePos + 1 - tokStart), minFont, compact, availTextW, maxSingleRowH, measure))
+                                        {
+                                            adjustedChar = tokStart;
+                                        }
+                                    }
+                                }
+                                if (adjustedChar > bounds[pos])
+                                {
+                                    for (int back = take - 1; back >= 1; back--)
+                                    {
+                                        if (bounds[pos + back] <= adjustedChar)
+                                        {
+                                            if (bounds[pos + back] == adjustedChar) take = back;
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -407,6 +457,61 @@ namespace MonsterPathPredictor.Core
                 }
             }
             return outLines.ToArray();
+        }
+
+        private static bool FitsSingleRow(
+            string s, int fontSize, bool compact, float availTextW, float maxSingleRowH, CardTextMeasure measure)
+        {
+            return measure(s, fontSize, singleLine: compact, out float w, out float h) &&
+                   PopupPagination.IsValidMeasuredWidth(w) &&
+                   w <= availTextW + 0.01f &&
+                   (maxSingleRowH <= 0f || !PopupPagination.IsValidMeasuredWidth(h) || h <= maxSingleRowH);
+        }
+
+        private static bool TryFindBisectedAtomicToken(
+            string s, int[] graphemeBounds, int rowStart, int cutChar, out int tokStart, out int tokEnd)
+        {
+            tokStart = 0;
+            tokEnd = 0;
+            int scan = rowStart;
+            while (scan < cutChar)
+            {
+                char c = s[scan];
+                int end = -1;
+                if (c == '(' && scan + 2 < s.Length &&
+                    (s[scan + 1] == '<' || s[scan + 1] == '>' || (s[scan + 1] >= '0' && s[scan + 1] <= '9')))
+                {
+                    int innerLen = LandingCardTextFormatter.ScanAtomicNumericToken(s, scan + 1, out bool innerAtomic);
+                    int closePos = scan + 1 + innerLen;
+                    if (innerAtomic && closePos < s.Length && s[closePos] == ')')
+                        end = LandingCardTextFormatter.AlignEndToGraphemeBoundary(graphemeBounds, s.Length, closePos + 1);
+                }
+                else if (c == '<' || c == '>' || (c >= '0' && c <= '9'))
+                {
+                    int runLen = LandingCardTextFormatter.ScanAtomicNumericToken(s, scan, out bool isAtomic);
+                    if (isAtomic && runLen > 1)
+                        end = LandingCardTextFormatter.AlignEndToGraphemeBoundary(graphemeBounds, s.Length, scan + runLen);
+                }
+                else if (c == '致' && scan + 1 < s.Length && s[scan + 1] == '死')
+                {
+                    int lLen = (scan + 2 < s.Length && (s[scan + 2] == '!' || s[scan + 2] == '?')) ? 3 : 2;
+                    if (scan + lLen < s.Length && s[scan + lLen] == '）') lLen++;
+                    end = LandingCardTextFormatter.AlignEndToGraphemeBoundary(graphemeBounds, s.Length, scan + lLen);
+                }
+                if (end > scan)
+                {
+                    if (end > cutChar)
+                    {
+                        tokStart = scan;
+                        tokEnd = end;
+                        return true;
+                    }
+                    scan = end;
+                    continue;
+                }
+                scan++;
+            }
+            return false;
         }
 
         private static string ComposePageText(

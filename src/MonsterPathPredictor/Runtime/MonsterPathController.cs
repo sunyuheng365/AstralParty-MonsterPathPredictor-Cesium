@@ -1606,9 +1606,13 @@ namespace MonsterPathPredictor.Runtime
                     _tracker.CurrentMapId,
                     _tracker.TileStopMap,
                     _tracker.TileLandTypeMap,
-                    _tracker.TileBrewHealMap);
+                    _tracker.TileBrewHealMap,
+                    _tracker.LatestThreatRosterIncomplete);
             }
-            catch { }
+            catch
+            {
+                try { _pursuitRiskOverlay.HideAll(); } catch { }
+            }
 
             _renderer.SetReservedUiRect(_popup.TryGetVisibleTouchEntryRect(out var touchEntryRect) ? touchEntryRect : (Rect?)null);
             _virtualSandbox.BuildGhostsInto(_players, _board, _tracker.LocalPlayerId, _ghostBuf);

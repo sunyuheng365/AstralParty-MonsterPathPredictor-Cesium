@@ -1082,7 +1082,7 @@ namespace MonsterPathPredictor.Config
             // right before "_comments". Add any future dashed-line/style keys to TrailingStyleKeys below.
             internal static readonly string[] TrailingStyleKeys =
             {
-                "landingCardStyle", "landingCardGlassTone",
+                "landingCardStyle", "landingCardGlassTone", "compactLandingCards",
                 "dashLength", "gapLength", "dashSpeed", "lineWidth", "heightOffset", "fontSize",
                 "deterministicColor", "majorBranchColor", "minorBranchColor",
                 "postCombatColor", "guideRedColor", "guideBlueColor"
@@ -1543,11 +1543,6 @@ namespace MonsterPathPredictor.Config
                 "在怪物攻擊機率框與簡標中隱藏所有直傷明細與直傷合計（保留銅盞仙鶴傳送提示及直傷對格子安全/低/中/高危等級的影響）",
                 "Hide all direct-damage lines and totals in landing threat cards/badges while keeping Crane teleport hints and tile severity tiers"));
 
-            RegisterDefault(cfg, "compactLandingCards", false, ConfigDoc.Of(
-                "使用更小的紧凑样式显示落点怪物攻击概率框（缩小字号、内边距、行距与最大宽高，保留完整信息）",
-                "使用更小的緊湊樣式顯示落點怪物攻擊機率框（縮小字號、內邊距、行距與最大寬高，保留完整資訊）",
-                "Use a smaller compact style for landing threat cards (tighter font, padding, line spacing, and max bounds)"));
-
             RegisterDefault(cfg, "showIdleAllPlayerThreats", false, ConfigDoc.Of(
                 "在玩家非移动时也显示怪物对所有玩家当前位置的攻击概率（默认 false）",
                 "在玩家非移動時也顯示怪物對所有玩家目前位置的攻擊機率（預設 false）",
@@ -1604,6 +1599,11 @@ namespace MonsterPathPredictor.Config
                 "玻璃样式框的背景基色：white（白色基调，配深色文字）/ gray（灰色基调，配浅色文字）",
                 "玻璃樣式框的背景基色：white（白色基調，配深色文字）/ gray（灰色基調，配淺色文字）",
                 "Glass card background base tone: white (light glass) | gray (smoky dark glass)"));
+
+            RegisterDefault(cfg, "compactLandingCards", false, ConfigDoc.Of(
+                "使用更小的紧凑样式显示落点怪物攻击概率框（缩小字号、内边距、行距与最大宽高，保留完整信息）",
+                "使用更小的緊湊樣式顯示落點怪物攻擊機率框（縮小字號、內邊距、行距與最大寬高，保留完整資訊）",
+                "Use a smaller compact style for landing threat cards (tighter font, padding, line spacing, and max bounds)"));
 
             RegisterDefault(cfg, "dashLength", 12.0f, ConfigDoc.Of(
                 "虚线单段长度（像素，范围 4-40）",

@@ -83,6 +83,7 @@ namespace MonsterPathPredictor.Runtime
             public GlassLensMeshFactory LensChromaRFactory;
             public GlassLensMeshFactory LensChromaBFactory;
             public GImage GlassBg;
+            public GComponent TextClipHost;
             public GTextField Text;
             public string LastText;
             public int LastFontSize;
@@ -689,6 +690,7 @@ namespace MonsterPathPredictor.Runtime
             _cachedLayoutAnchors.Clear();
             _cachedLayoutOccupiedRects.Clear();
             _cachedLayoutReservedRects.Clear();
+            _localCardPageCache.Clear();
         }
 
         private void ClearLandingZoomPlacementState()
@@ -868,11 +870,26 @@ namespace MonsterPathPredictor.Runtime
             catch { }
             try
             {
-                if (p.Text != null && !p.Text.isDisposed && (p.Root == null || p.Root.isDisposed || p.Text.parent != p.Root))
+                bool textAttached = p.Root != null && !p.Root.isDisposed &&
+                    (p.TextClipHost != null
+                        ? (!p.TextClipHost.isDisposed && p.TextClipHost.parent == p.Root && p.Text.parent == p.TextClipHost)
+                        : p.Text.parent == p.Root);
+                if (p.Text != null && !p.Text.isDisposed && !textAttached)
                 {
                     p.Text.visible = false;
                     p.Text.RemoveFromParent();
                     p.Text.Dispose();
+                }
+            }
+            catch { }
+            try
+            {
+                if (p.TextClipHost != null && !p.TextClipHost.isDisposed && (p.Root == null || p.Root.isDisposed || p.TextClipHost.parent != p.Root))
+                {
+                    if (p.TextClipHost.container != null) p.TextClipHost.container.clipRect = null;
+                    p.TextClipHost.visible = false;
+                    p.TextClipHost.RemoveFromParent();
+                    p.TextClipHost.Dispose();
                 }
             }
             catch { }
@@ -1584,26 +1601,31 @@ namespace MonsterPathPredictor.Runtime
                 string cardText = quiet
                     ? LandingCardStyler.BuildQuietSafeText(item.Summary)
                     : LandingCardStyler.BuildRiskCardText(item.Summary, out hasTitleRow, _activeHideDirectDamageHints);
-                var card = PrepareLandingCard(
+                int baseFont = quiet ? quietFont : cardFont;
+                var cardStyle = quiet ? LandingCardStyle.QuietSafe : LandingCardStyle.RiskCard;
+                var card = PrepareLandingCardWithLocalOverflow(
                     cardText,
-                    quiet ? quietFont : cardFont,
+                    baseFont,
                     item.Accent,
                     quiet,
                     maxCardW,
                     maxCardH,
-                    out _,
-                    quiet ? LandingCardStyle.QuietSafe : LandingCardStyle.RiskCard,
+                    viewW,
+                    viewH,
+                    cardStyle,
                     item.Summary.Severity,
-                    hasTitleRow);
+                    hasTitleRow,
+                    out int effectiveFont,
+                    out bool effectiveHasTitleRow);
                 if (!card.HasContent)
                 {
                     _usedPills--;
                     HidePooledPill(card);
                     continue;
                 }
-                float prefY = quiet
+                float prefY = (quiet || !effectiveHasTitleRow)
                     ? item.TilePt.Y - 6f
-                    : OverlayTokens.CardCenterYForTitleRow(item.TilePt.Y, card.Height, riskPadY, cardFont);
+                    : OverlayTokens.CardCenterYForTitleRow(item.TilePt.Y, card.Height, riskPadY, effectiveFont);
                 _preparedCardsScratch.Add((card, item.Summary.CandidateLandId, item.TilePt, item.Accent, quiet, item.Summary.Severity, prefY));
                 bool seenTile = false;
                 for (int gi = 0; gi < _tileGroupIdsScratch.Count; gi++)
@@ -1666,7 +1688,8 @@ namespace MonsterPathPredictor.Runtime
                     viewW,
                     viewH,
                     _placedLayoutScratch,
-                    _reservedLayoutScratch,
+                    _controlReservedLayoutScratch,
+                    _markerLayoutScratch,
                     hasPrevSlot ? prevSlot : default,
                     _groupCardCentersScratch,
                     out LayoutRect groupBounds,
@@ -1674,6 +1697,7 @@ namespace MonsterPathPredictor.Runtime
                     out PlacementSlot chosenSlot,
                     out _))
                 {
+                    PlaceOversizedSameTileStackLocally(tilePt, prefSide, stackGap, cardGap, sideGap, baseCardTether, viewW, viewH);
                     continue;
                 }
 
@@ -1692,6 +1716,76 @@ namespace MonsterPathPredictor.Runtime
             {
                 var ps = _pendingCardSlotsScratch[si];
                 _landingCardLastSlot[ps.LandId] = ps.Slot;
+            }
+        }
+
+        private readonly List<float> _groupCardPrefYsScratch = new List<float>(8);
+        private readonly List<bool> _groupCardPlacedFlagsScratch = new List<bool>(8);
+
+        private void PlaceOversizedSameTileStackLocally(
+            Point2 tilePt,
+            int prefSide,
+            float stackGap,
+            float cardGap,
+            float sideGap,
+            float baseCardTether,
+            float viewW,
+            float viewH)
+        {
+            int count = _groupCardIndicesScratch.Count;
+            if (count <= 0) return;
+
+            _groupCardPrefYsScratch.Clear();
+            _groupCardPlacedFlagsScratch.Clear();
+            for (int i = 0; i < count; i++)
+            {
+                _groupCardPrefYsScratch.Add(_preparedCardsScratch[_groupCardIndicesScratch[i]].PrefY);
+                _groupCardPlacedFlagsScratch.Add(false);
+            }
+
+            if (count > 1)
+            {
+                var pages = OverlayPlacement.PartitionSameTileStackGroups(
+                    tilePt, prefSide, _groupCardSizesScratch, _groupCardPrefYsScratch,
+                    stackGap, cardGap, sideGap, baseCardTether, viewW, viewH,
+                    _placedLayoutScratch, _controlReservedLayoutScratch, _markerLayoutScratch);
+                if (pages.Count > 0)
+                {
+                    int activePage = ComputeAutoCyclePageIndex(pages.Count, CurrentAutoCycleSeconds());
+                    var subs = pages[activePage];
+                    for (int si = 0; si < subs.Count; si++)
+                    {
+                        var sub = subs[si];
+                        Color subAccent = LandingSafeColor;
+                        bool subQuiet = true;
+                        int worstRank = -1;
+                        for (int k = 0; k < sub.Count; k++)
+                        {
+                            int gi = sub.StartIndex + k;
+                            var pc = _preparedCardsScratch[_groupCardIndicesScratch[gi]];
+                            PlacePill(pc.Pill, sub.Centers[k]);
+                            _groupCardPlacedFlagsScratch[gi] = true;
+                            int r = LandingTileThreatSummary.SeverityRank(pc.Severity);
+                            if (r > worstRank)
+                            {
+                                worstRank = r;
+                                subAccent = pc.Accent;
+                                subQuiet = pc.Quiet;
+                            }
+                        }
+                        var subCenter = new Point2(sub.Bounds.CenterX, sub.Bounds.CenterY);
+                        if (subQuiet) DrawCardLeader(tilePt, subCenter, sub.Bounds.Width, sub.Bounds.Height, subAccent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
+                        else DrawCardLeader(tilePt, subCenter, sub.Bounds.Width, sub.Bounds.Height, subAccent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
+                    }
+                }
+            }
+
+            for (int i = 0; i < count; i++)
+            {
+                if (!_groupCardPlacedFlagsScratch[i])
+                {
+                    HidePooledPill(_preparedCardsScratch[_groupCardIndicesScratch[i]].Pill);
+                }
             }
         }
 
@@ -1892,6 +1986,7 @@ namespace MonsterPathPredictor.Runtime
             _cachedLayoutAnchors.Clear();
             _cachedLayoutOccupiedRects.Clear();
             _cachedLayoutReservedRects.Clear();
+            _localCardPageCache.Clear();
         }
 
         internal static float ComputeDenseLegendMaxWidth(float viewW)
@@ -2454,6 +2549,241 @@ namespace MonsterPathPredictor.Runtime
                 : LandingCardStyler.EscapeHtml(cand);
         }
 
+        internal const double LocalCardPageSeconds = 4.0;
+        private const int MaxLocalCardPageCacheEntries = 32;
+
+        private sealed class LocalCardPageCacheEntry
+        {
+            public string SourceText;
+            public int BaseFont;
+            public bool IsSafe;
+            public bool CompactCards;
+            public int Style;
+            public LandingThreatSeverity Severity;
+            public bool HasTitleRow;
+            public bool LightSurface;
+            public float MaxW;
+            public float MaxH;
+            public float ViewW;
+            public float ViewH;
+            public float EffectiveMaxW;
+            public float EffectiveMaxH;
+            public int EffectiveFont;
+            public bool PagesHaveTitleRow;
+            public IReadOnlyList<string> Pages;
+        }
+
+        private readonly List<LocalCardPageCacheEntry> _localCardPageCache = new List<LocalCardPageCacheEntry>(8);
+
+        internal static int ComputeAutoCyclePageIndex(int totalPages, double elapsedSeconds, double secondsPerPage = LocalCardPageSeconds)
+        {
+            if (totalPages <= 1) return 0;
+            if (double.IsNaN(elapsedSeconds) || double.IsInfinity(elapsedSeconds) || elapsedSeconds <= 0.0 ||
+                double.IsNaN(secondsPerPage) || double.IsInfinity(secondsPerPage) || secondsPerPage <= 0.0)
+            {
+                return 0;
+            }
+            long bucket = (long)Math.Floor(elapsedSeconds / secondsPerPage);
+            int idx = (int)(bucket % totalPages);
+            return idx < 0 ? 0 : idx;
+        }
+
+        private static double CurrentAutoCycleSeconds()
+            => System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
+
+        private static void GetLandingCardPadding(bool styled, bool isSafe, bool compactCards, out float padX, out float padY)
+        {
+            padX = styled
+                ? (isSafe
+                    ? (compactCards ? OverlayTokens.CompactQuietPadX : OverlayTokens.QuietPadX)
+                    : (compactCards ? OverlayTokens.CompactCardPadX : OverlayTokens.CardPadX))
+                : (isSafe ? (compactCards ? 5f : 8f) : (compactCards ? 6f : 10f));
+            padY = styled
+                ? (isSafe
+                    ? (compactCards ? OverlayTokens.CompactQuietPadY : OverlayTokens.QuietPadY)
+                    : (compactCards ? OverlayTokens.CompactCardPadY : OverlayTokens.CardPadY))
+                : (isSafe ? (compactCards ? 1f : 3f) : (compactCards ? 4f : 6f));
+        }
+
+        private LocalCardPageCacheEntry FindCachedLocalCardPlan(
+            string text, int baseFont, bool isSafe, bool compactCards,
+            float maxCardW, float maxCardH, float viewW, float viewH,
+            LandingCardStyle style, LandingThreatSeverity severity, bool hasTitleRow, bool lightSurface)
+        {
+            int styleInt = (int)style;
+            for (int i = 0; i < _localCardPageCache.Count; i++)
+            {
+                var e = _localCardPageCache[i];
+                if (e.BaseFont == baseFont &&
+                    e.IsSafe == isSafe &&
+                    e.CompactCards == compactCards &&
+                    e.Style == styleInt &&
+                    e.Severity == severity &&
+                    e.HasTitleRow == hasTitleRow &&
+                    e.LightSurface == lightSurface &&
+                    Math.Abs(e.MaxW - maxCardW) < 1f &&
+                    Math.Abs(e.MaxH - maxCardH) < 1f &&
+                    Math.Abs(e.ViewW - viewW) < 1f &&
+                    Math.Abs(e.ViewH - viewH) < 1f &&
+                    string.Equals(e.SourceText, text, StringComparison.Ordinal))
+                {
+                    return e;
+                }
+            }
+            return null;
+        }
+
+        private PooledPill PrepareLandingCardWithLocalOverflow(
+            string text,
+            int fontSize,
+            Color accentColor,
+            bool isSafe,
+            float maxCardW,
+            float maxCardH,
+            float viewW,
+            float viewH,
+            LandingCardStyle style,
+            LandingThreatSeverity severity,
+            bool hasTitleRow,
+            out int effectiveFont,
+            out bool effectiveHasTitleRow)
+        {
+            effectiveFont = fontSize;
+            effectiveHasTitleRow = hasTitleRow;
+            string safeText = text ?? string.Empty;
+            bool styled = style != LandingCardStyle.Plain;
+            bool wantLight = styled && OverlayTokens.IsLightGlassSurface(_activeLandingCardVisualStyle, _activeLandingCardGlassTone);
+
+            if (_localCardPageCache.Count > 0)
+            {
+                var cached = FindCachedLocalCardPlan(
+                    safeText, fontSize, isSafe, _activeCompactLandingCards,
+                    maxCardW, maxCardH, viewW, viewH, style, severity, hasTitleRow, wantLight);
+                if (cached != null && cached.Pages != null && cached.Pages.Count > 0)
+                {
+                    int pageIdx = ComputeAutoCyclePageIndex(cached.Pages.Count, CurrentAutoCycleSeconds());
+                    effectiveFont = cached.EffectiveFont;
+                    effectiveHasTitleRow = cached.PagesHaveTitleRow;
+                    return PrepareLandingCard(
+                        cached.Pages[pageIdx], cached.EffectiveFont, accentColor, isSafe,
+                        cached.EffectiveMaxW, cached.EffectiveMaxH, out _,
+                        style, severity, cached.PagesHaveTitleRow);
+                }
+            }
+
+            var pill = PrepareLandingCard(
+                safeText, fontSize, accentColor, isSafe,
+                maxCardW, maxCardH, out bool cardClipped,
+                style, severity, hasTitleRow);
+            if (!pill.HasContent || !cardClipped)
+                return pill;
+
+            ResolveAndCacheLocalCardOverflow(
+                pill, safeText, fontSize, accentColor, isSafe,
+                maxCardW, maxCardH, viewW, viewH, style, severity, hasTitleRow, wantLight,
+                out effectiveFont, out effectiveHasTitleRow);
+            return pill;
+        }
+
+        private void ResolveAndCacheLocalCardOverflow(
+            PooledPill pill,
+            string text,
+            int fontSize,
+            Color accentColor,
+            bool isSafe,
+            float maxCardW,
+            float maxCardH,
+            float viewW,
+            float viewH,
+            LandingCardStyle style,
+            LandingThreatSeverity severity,
+            bool hasTitleRow,
+            bool wantLightGlassInk,
+            out int effectiveFont,
+            out bool effectiveHasTitleRow)
+        {
+            effectiveFont = fontSize;
+            effectiveHasTitleRow = hasTitleRow;
+            bool styled = style != LandingCardStyle.Plain;
+            bool compactCards = _activeCompactLandingCards;
+            GetLandingCardPadding(styled, isSafe, compactCards, out float padX, out float padY);
+            float vpMaxW = (!float.IsNaN(viewW) && !float.IsInfinity(viewW) && viewW > 12f) ? Math.Max(maxCardW, viewW - 12f) : maxCardW;
+            float vpMaxH = (!float.IsNaN(viewH) && !float.IsInfinity(viewH) && viewH > 12f) ? Math.Max(maxCardH, viewH - 12f) : maxCardH;
+
+            string titleLine = null;
+            if (hasTitleRow)
+            {
+                int nl = text.IndexOf('\n');
+                titleLine = nl >= 0 ? text.Substring(0, nl) : text;
+            }
+            CardPaginationResult plan;
+            try
+            {
+                plan = LandingCardSizer.FitOrPaginate(
+                    text, fontSize, isSafe, hasTitleRow, padX, padY,
+                    maxCardW, maxCardH, vpMaxW, vpMaxH,
+                    (string cand, int effFont, bool singleLine, out float mw, out float mh) =>
+                    {
+                        mw = 0f;
+                        mh = 0f;
+                        try
+                        {
+                            bool candHasTitle = hasTitleRow && (titleLine == null || cand.StartsWith(titleLine, StringComparison.Ordinal));
+                            ApplyLandingCardTextFormat(pill, cand, effFont, singleLine, accentColor, isSafe, styled, style, severity, candHasTitle, wantLightGlassInk);
+                            mw = pill.Text.width;
+                            mh = pill.Text.height;
+                            return true;
+                        }
+                        catch
+                        {
+                            return false;
+                        }
+                    });
+            }
+            catch
+            {
+                RebuildLandingCardContent(pill, text, fontSize, accentColor, isSafe, maxCardW, maxCardH, style, severity, hasTitleRow, out _);
+                return;
+            }
+
+            if (plan == null || !plan.MeasureOk || plan.Pages == null || plan.Pages.Count == 0)
+            {
+                RebuildLandingCardContent(pill, text, fontSize, accentColor, isSafe, maxCardW, maxCardH, style, severity, hasTitleRow, out _);
+                return;
+            }
+
+            if (_localCardPageCache.Count >= MaxLocalCardPageCacheEntries)
+                _localCardPageCache.RemoveAt(0);
+            _localCardPageCache.Add(new LocalCardPageCacheEntry
+            {
+                SourceText = text,
+                BaseFont = fontSize,
+                IsSafe = isSafe,
+                CompactCards = compactCards,
+                Style = (int)style,
+                Severity = severity,
+                HasTitleRow = hasTitleRow,
+                LightSurface = wantLightGlassInk,
+                MaxW = maxCardW,
+                MaxH = maxCardH,
+                ViewW = viewW,
+                ViewH = viewH,
+                EffectiveMaxW = plan.EffectiveMaxWidth,
+                EffectiveMaxH = plan.EffectiveMaxHeight,
+                EffectiveFont = plan.EffectiveFont,
+                PagesHaveTitleRow = plan.PagesHaveTitleRow,
+                Pages = plan.Pages
+            });
+
+            int pageIdx = ComputeAutoCyclePageIndex(plan.Pages.Count, CurrentAutoCycleSeconds());
+            effectiveFont = plan.EffectiveFont;
+            effectiveHasTitleRow = plan.PagesHaveTitleRow;
+            RebuildLandingCardContent(
+                pill, plan.Pages[pageIdx], plan.EffectiveFont, accentColor, isSafe,
+                plan.EffectiveMaxWidth, plan.EffectiveMaxHeight,
+                style, severity, plan.PagesHaveTitleRow, out _);
+        }
+
         private PooledPill PrepareLandingCard(
             string text,
             int fontSize,
@@ -2529,16 +2859,7 @@ namespace MonsterPathPredictor.Runtime
             bool styled = style != LandingCardStyle.Plain;
             bool quietStyle = style == LandingCardStyle.QuietSafe || style == LandingCardStyle.QuietBadge;
             bool compactCards = _activeCompactLandingCards;
-            float padX = styled
-                ? (isSafe
-                    ? (compactCards ? OverlayTokens.CompactQuietPadX : OverlayTokens.QuietPadX)
-                    : (compactCards ? OverlayTokens.CompactCardPadX : OverlayTokens.CardPadX))
-                : (isSafe ? (compactCards ? 5f : 8f) : (compactCards ? 6f : 10f));
-            float padY = styled
-                ? (isSafe
-                    ? (compactCards ? OverlayTokens.CompactQuietPadY : OverlayTokens.QuietPadY)
-                    : (compactCards ? OverlayTokens.CompactCardPadY : OverlayTokens.CardPadY))
-                : (isSafe ? (compactCards ? 1f : 3f) : (compactCards ? 4f : 6f));
+            GetLandingCardPadding(styled, isSafe, compactCards, out float padX, out float padY);
             bool measureOk = false;
             float w = 0f;
             float h = 0f;
@@ -2553,7 +2874,7 @@ namespace MonsterPathPredictor.Runtime
 
             try
             {
-                if (pill.Root.container != null) pill.Root.container.clipRect = null;
+                SetPillTextClip(pill, clipped: false, w: 0f, h: 0f);
                 // Shared engine-neutral sizing loop (Core.LandingCardSizer) so the offline preview reproduces it.
                 var fit = LandingCardSizer.Fit(
                     renderedText, fontSize, isSafe, padX, padY, maxCardW, maxCardH,
@@ -2582,10 +2903,7 @@ namespace MonsterPathPredictor.Runtime
                 th = fit.TextHeight;
                 clipped = fit.Clipped;
                 renderedText = fit.RenderedText;
-                if (clipped && pill.Root.container != null)
-                {
-                    pill.Root.container.clipRect = new Rect(0f, 0f, w, h);
-                }
+                SetPillTextClip(pill, clipped, w, h);
             }
             catch
             {
@@ -2723,7 +3041,10 @@ namespace MonsterPathPredictor.Runtime
                         if (pill.GlassBg == null || pill.GlassBg.isDisposed || pill.GlassBg.parent != pill.Root)
                         {
                             createdGlassBg = new GImage { touchable = false };
-                            int textIdx = pill.Root.GetChildIndex(pill.Text);
+                            var topTextChild = (pill.TextClipHost != null && !pill.TextClipHost.isDisposed && pill.TextClipHost.parent == pill.Root)
+                                ? (GObject)pill.TextClipHost
+                                : pill.Text;
+                            int textIdx = pill.Root.GetChildIndex(topTextChild);
                             pill.Root.AddChildAt(createdGlassBg, Math.Max(0, textIdx));
                             pill.GlassBg = createdGlassBg;
                             committedGlassBg = true;
@@ -3310,7 +3631,8 @@ namespace MonsterPathPredictor.Runtime
                 PopupPagination.ComputePillHorizontalBudget(maxAllowedW, padX, out float effPadX, out float maxInnerW);
                 float measuredW = (float)Math.Ceiling(Math.Max(minW, rawTextW + effPadX * 2f));
                 float w = Math.Min(measuredW, maxAllowedW);
-                if (pill.Root.container != null) pill.Root.container.clipRect = null;
+                bool needsPillClip = false;
+                SetPillTextClip(pill, clipped: false, w: 0f, h: 0f);
                 if (measureOk && (measuredW > maxAllowedW || measuredH > maxAllowedH))
                 {
                     try
@@ -3364,14 +3686,14 @@ namespace MonsterPathPredictor.Runtime
                                 pill.Text.singleLine = true;
                                 pill.Text.verticalAlign = VertAlignType.Middle;
                                 pill.Text.SetSize(innerW, innerH);
-                                if (pill.Root.container != null) pill.Root.container.clipRect = new Rect(0f, 0f, w, h);
+                                needsPillClip = true;
                             }
                         }
                         else if (measureOk)
                         {
                             pill.Text.autoSize = AutoSizeType.Both;
                             pill.Text.singleLine = true;
-                            if (pill.Root.container != null) pill.Root.container.clipRect = null;
+                            needsPillClip = false;
                         }
                         pill.Text.text = measureOk ? LandingCardStyler.EscapeHtml(finalText) : string.Empty;
                     }
@@ -3394,8 +3716,7 @@ namespace MonsterPathPredictor.Runtime
                     else
                     {
                         pill.Root.SetSize(w, h);
-                        if (pill.Root.container != null && pill.Root.container.clipRect.HasValue)
-                            pill.Root.container.clipRect = new Rect(0f, 0f, w, h);
+                        SetPillTextClip(pill, needsPillClip, w, h);
                         HidePillGlassLayers(pill);
                         pill.Bg.visible = true;
                         pill.Bg.SetSize(w, h);
@@ -3643,6 +3964,8 @@ namespace MonsterPathPredictor.Runtime
 
         private readonly List<LayoutRect> _placedLayoutScratch = new List<LayoutRect>(32);
         private readonly List<LayoutRect> _reservedLayoutScratch = new List<LayoutRect>(2);
+        private readonly List<LayoutRect> _controlReservedLayoutScratch = new List<LayoutRect>(2);
+        private readonly List<LayoutRect> _markerLayoutScratch = new List<LayoutRect>(16);
 
         private void FillLayoutScratches()
         {
@@ -3653,14 +3976,20 @@ namespace MonsterPathPredictor.Runtime
                 _placedLayoutScratch.Add(new LayoutRect(r.x, r.y, r.width, r.height));
             }
             _reservedLayoutScratch.Clear();
+            _controlReservedLayoutScratch.Clear();
+            _markerLayoutScratch.Clear();
             for (int i = 0; i < _reservedUiRects.Count; i++)
             {
                 var r = _reservedUiRects[i];
-                _reservedLayoutScratch.Add(new LayoutRect(r.x, r.y, r.width, r.height));
+                var lr = new LayoutRect(r.x, r.y, r.width, r.height);
+                _controlReservedLayoutScratch.Add(lr);
+                _reservedLayoutScratch.Add(lr);
             }
             for (int i = 0; i < _markerReservedRectsScratch.Count; i++)
             {
-                _reservedLayoutScratch.Add(_markerReservedRectsScratch[i]);
+                var mr = _markerReservedRectsScratch[i];
+                _markerLayoutScratch.Add(mr);
+                _reservedLayoutScratch.Add(mr);
             }
         }
 
@@ -3735,10 +4064,15 @@ namespace MonsterPathPredictor.Runtime
                          (existing.BackdropChromaB == null || (!existing.BackdropChromaB.isDisposed && existing.BackdropChromaB.parent == existing.BackdropHost)) &&
                          existing.BackdropMask != null && !existing.BackdropMask.isDisposed && existing.BackdropMask.parent == existing.BackdropHost)) &&
                     (existing.BackdropClipHost != null || (existing.BackdropHost == null && existing.BackdropImg == null && existing.BackdropChromaR == null && existing.BackdropChromaB == null && existing.BackdropMask == null));
+                bool textOk = existing != null &&
+                    existing.Text != null && !existing.Text.isDisposed &&
+                    (existing.TextClipHost != null
+                        ? (!existing.TextClipHost.isDisposed && existing.TextClipHost.parent == existing.Root && existing.Text.parent == existing.TextClipHost)
+                        : existing.Text.parent == existing.Root);
                 if (glassOk &&
                     existing.Root != null && !existing.Root.isDisposed && existing.Root.parent == _pillLayer &&
                     existing.Bg != null && !existing.Bg.isDisposed && existing.Bg.parent == existing.Root &&
-                    existing.Text != null && !existing.Text.isDisposed && existing.Text.parent == existing.Root)
+                    textOk)
                 {
                     _usedPills++;
                     return existing;
@@ -3768,6 +4102,7 @@ namespace MonsterPathPredictor.Runtime
         {
             var root = new GComponent { touchable = false };
             var bg = new GGraph { touchable = false };
+            var textClipHost = new GComponent { touchable = false, opaque = false };
             var tf = new GRichTextField
             {
                 touchable = false,
@@ -3775,9 +4110,11 @@ namespace MonsterPathPredictor.Runtime
                 UBBEnabled = false
             };
 
-            // Fixed child order inside each pill container: bg (0) always beneath text (1); never mutates.
+            // Fixed child order inside each pill container: bg (0) beneath textClipHost (1) wrapping text.
+            // Scoping clipRect strictly to textClipHost keeps GlassBg outer shadows (-outset) unclipped.
+            textClipHost.AddChild(tf);
             root.AddChild(bg);
-            root.AddChild(tf);
+            root.AddChild(textClipHost);
             if (insertAtIndex >= 0)
             {
                 _pillLayer.AddChildAt(root, Math.Max(0, Math.Min(insertAtIndex, _pillLayer.numChildren)));
@@ -3791,8 +4128,29 @@ namespace MonsterPathPredictor.Runtime
             {
                 Root = root,
                 Bg = bg,
+                TextClipHost = textClipHost,
                 Text = tf
             };
+        }
+
+        private static void SetPillTextClip(PooledPill pill, bool clipped, float w, float h)
+        {
+            if (pill == null) return;
+            if (pill.Root != null && !pill.Root.isDisposed && pill.Root.container != null && pill.Root.container.clipRect.HasValue)
+            {
+                pill.Root.container.clipRect = null;
+            }
+            var host = pill.TextClipHost;
+            if (host == null || host.isDisposed) return;
+            if (w > 0f && h > 0f)
+            {
+                host.SetXY(0f, 0f);
+                host.SetSize(w, h);
+            }
+            if (host.container != null)
+            {
+                host.container.clipRect = (clipped && w > 0f && h > 0f) ? new Rect(0f, 0f, w, h) : (Rect?)null;
+            }
         }
 
         public void ClearStableHeaderCache()

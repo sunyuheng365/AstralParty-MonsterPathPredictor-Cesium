@@ -48,6 +48,7 @@ namespace MonsterPathPredictor.OverlayPreview
         private readonly LandingCardVisualStyle _visualStyle;
         private readonly LandingCardGlassTone _glassTone;
         private readonly bool _hideDirectDamage;
+        private readonly bool _compactLandingCards;
         private readonly Bitmap _blurredBackdrop;
         private readonly List<LayoutRect> _placed = new List<LayoutRect>(32);
         private readonly List<Action<Graphics>> _lineOps = new List<Action<Graphics>>();
@@ -62,7 +63,8 @@ namespace MonsterPathPredictor.OverlayPreview
             LandingCardVisualStyle visualStyle = LandingCardVisualStyle.Default,
             Bitmap blurredBackdrop = null,
             LandingCardGlassTone glassTone = LandingCardGlassTone.White,
-            bool hideDirectDamage = false)
+            bool hideDirectDamage = false,
+            bool compactLandingCards = false)
         {
             _te = te;
             _profile = profile;
@@ -71,6 +73,7 @@ namespace MonsterPathPredictor.OverlayPreview
             _visualStyle = PredictorSettings.NormalizeLandingCardStyle(visualStyle);
             _glassTone = PredictorSettings.NormalizeLandingCardGlassTone(glassTone);
             _hideDirectDamage = hideDirectDamage;
+            _compactLandingCards = compactLandingCards;
             _blurredBackdrop = blurredBackdrop;
         }
 

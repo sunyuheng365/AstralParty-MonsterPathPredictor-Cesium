@@ -33,15 +33,35 @@ namespace MonsterPathPredictor.Runtime
             public GGraph Bg;
             public GTextField Text;
             public bool HasApplied;
+            public bool HasMeasuredStyle;
+            public long LastMonsterId;
             public LandingThreatSeverity LastSeverity;
             public int LastFontSize;
-            public string LastFont;
+            public bool LastUsedCompactLabel;
+            public bool HasMeasuredCompact;
             public float LastMeasuredTextW;
             public float LastMeasuredTextH;
+            public float LastCompactTextW;
+            public float LastCompactTextH;
             public float LastW;
             public float LastH;
             public float LastX;
             public float LastY;
+        }
+
+        private enum LeafDelegateKind
+        {
+            External = 0,
+            NativePursuit = 1,
+            NativeNonPursuit = 2
+        }
+
+        private struct DelegateCacheEntry
+        {
+            public WeakReference DelegateRef;
+            public bool IsPursuit;
+            public WeakReference ClosureRef;
+            public FieldInfo ActionField;
         }
 
         private readonly LandingThreatCache _threatCache = new LandingThreatCache();
@@ -60,6 +80,11 @@ namespace MonsterPathPredictor.Runtime
         private WeakReference _activePursuitClosureRef;
         private long _lastClosedPursuitSn;
         private WeakReference _lastClosedClosureRef;
+        private bool _hadClosedClosureIdentity;
+
+        private DelegateCacheEntry _sureDelegateCache;
+        private DelegateCacheEntry _cancelDelegateCache;
+        private DelegateCacheEntry _directDelegateCache;
 
         private Type _cachedClosureType;
         private bool _cachedClosureIsPursuit;
@@ -93,16 +118,23 @@ namespace MonsterPathPredictor.Runtime
 
         public void ResetMatchState()
         {
-            HideAll();
+            DisposeOwnedBadges();
+            ClearTransientReferences();
             _threatCache.Clear();
             _hasActivePursuit = false;
             _activePursuitSn = 0;
             _activePursuitClosureRef = null;
             _lastClosedPursuitSn = 0;
             _lastClosedClosureRef = null;
+            _hadClosedClosureIdentity = false;
         }
 
         public void Dispose()
+        {
+            ResetMatchState();
+        }
+
+        private void DisposeOwnedBadges()
         {
             try
             {
@@ -125,13 +157,29 @@ namespace MonsterPathPredictor.Runtime
                     }
                 }
             }
-            catch { }
-            _threatCache.Clear();
-            _hasActivePursuit = false;
-            _activePursuitSn = 0;
-            _activePursuitClosureRef = null;
-            _lastClosedPursuitSn = 0;
-            _lastClosedClosureRef = null;
+            catch
+            {
+                _slots.Clear();
+            }
+        }
+
+        private void ClearTransientReferences()
+        {
+            _pruneBuf.Clear();
+            _visibleItemsBuf.Clear();
+            _monsterIdsBuf.Clear();
+            _monsterLandMap.Clear();
+            _uniqueLandIdsBuf.Clear();
+            _summaryByLand.Clear();
+            _obstaclesBuf.Clear();
+            _evalContext.CandidateSpecs = null;
+            _evalContext.TileStops = null;
+            _evalContext.TileLandTypes = null;
+            _evalContext.TileBrewHealTotals = null;
+            _evalContext.ActorDisplayLabel = string.Empty;
+            _sureDelegateCache = default;
+            _cancelDelegateCache = default;
+            _directDelegateCache = default;
         }
 
         public void Sync(
@@ -146,7 +194,37 @@ namespace MonsterPathPredictor.Runtime
             int mapId,
             IReadOnlyDictionary<int, TileStopFlags> tileStops,
             IReadOnlyDictionary<int, int> tileLandTypes,
-            IReadOnlyDictionary<int, int> tileBrewHealTotals)
+            IReadOnlyDictionary<int, int> tileBrewHealTotals,
+            bool threatRosterIncomplete = false)
+        {
+            try
+            {
+                SyncCore(
+                    showHints, board, logicalMonsters, players, localPlayerId,
+                    layoutGen, semanticRevision, difficulty, mapId,
+                    tileStops, tileLandTypes, tileBrewHealTotals, threatRosterIncomplete);
+            }
+            catch
+            {
+                try { HideAll(); } catch { }
+                throw;
+            }
+        }
+
+        private void SyncCore(
+            bool showHints,
+            BoardGraph board,
+            IReadOnlyList<MonsterState> logicalMonsters,
+            IReadOnlyList<TrackedPlayer> players,
+            long localPlayerId,
+            int layoutGen,
+            long semanticRevision,
+            int difficulty,
+            int mapId,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            IReadOnlyDictionary<int, int> tileLandTypes,
+            IReadOnlyDictionary<int, int> tileBrewHealTotals,
+            bool threatRosterIncomplete)
         {
             var win = TryFindSelectMonsterWindow();
             if (win == null || win.isDisposed || !win.isShowing)
@@ -177,6 +255,14 @@ namespace MonsterPathPredictor.Runtime
             }
 
             object lastClosedClosure = _lastClosedClosureRef != null ? _lastClosedClosureRef.Target : null;
+            if (_hadClosedClosureIdentity && lastClosedClosure == null && closureTarget != null)
+            {
+                // The previously closed closure was garbage-collected while this prompt holds a live closure,
+                // proving this is a distinct new presentation even if the server reused the action SN.
+                _lastClosedPursuitSn = 0;
+                _lastClosedClosureRef = null;
+                _hadClosedClosureIdentity = false;
+            }
             if (AssaultGateRiskPlanner.ShouldSuppressPursuitPrompt(actionSn, _lastClosedPursuitSn, closureTarget, lastClosedClosure))
             {
                 HideTrackedSlots();
@@ -204,15 +290,18 @@ namespace MonsterPathPredictor.Runtime
                 return;
             }
 
-            CollectVisibleMonsterItems(list, _visibleItemsBuf, _monsterIdsBuf);
+            CollectVisibleMonsterItems(list, _visibleItemsBuf, _monsterIdsBuf, out bool hasMissingItemId);
             if (_visibleItemsBuf.Count == 0)
             {
                 HideTrackedSlots();
                 return;
             }
 
+            HideReboundVisibleSlots(_visibleItemsBuf);
+
             AssaultGateRiskPlanner.ResolveMonsterLandIds(
-                board, logicalMonsters, _monsterIdsBuf, _monsterLandMap, _uniqueLandIdsBuf);
+                board, logicalMonsters, _monsterIdsBuf, _monsterLandMap, _uniqueLandIdsBuf,
+                out bool hasUnresolvedOrAmbiguous);
             if (_uniqueLandIdsBuf.Count == 0)
             {
                 HideTrackedSlots();
@@ -220,6 +309,7 @@ namespace MonsterPathPredictor.Runtime
                 return;
             }
 
+            bool effectiveIncomplete = threatRosterIncomplete || hasUnresolvedOrAmbiguous || hasMissingItemId;
             AssaultGateRiskPlanner.ConfigureEvaluationContext(
                 _evalContext, difficulty, mapId, tileStops, tileLandTypes, tileBrewHealTotals);
             var summaries = _threatCache.GetOrComputeWithRevision(
@@ -231,20 +321,28 @@ namespace MonsterPathPredictor.Runtime
                 layoutGen,
                 semanticRevision,
                 LandingThreatPredictor.DefaultMaxDisplayEntries,
-                threatRosterIncomplete: false,
+                threatRosterIncomplete: effectiveIncomplete,
                 _evalContext);
             AssaultGateRiskPlanner.IndexSummariesByLand(summaries, _summaryByLand);
 
-            ApplyBadgesToVisibleItems(_visibleItemsBuf, _monsterLandMap, _summaryByLand);
+            ApplyBadgesToVisibleItems(_visibleItemsBuf, _monsterLandMap, _summaryByLand, effectiveIncomplete);
             PruneAndHideStaleSlots(_visibleItemsBuf);
         }
 
         private void CloseActivePursuitSession()
         {
             if (!_hasActivePursuit) return;
-            if (_activePursuitSn > 0) _lastClosedPursuitSn = _activePursuitSn;
+            _lastClosedPursuitSn = _activePursuitSn > 0 ? _activePursuitSn : 0;
             if (_activePursuitClosureRef != null && _activePursuitClosureRef.Target != null)
+            {
                 _lastClosedClosureRef = _activePursuitClosureRef;
+                _hadClosedClosureIdentity = true;
+            }
+            else
+            {
+                _lastClosedClosureRef = null;
+                _hadClosedClosureIdentity = false;
+            }
             _hasActivePursuit = false;
             _activePursuitSn = 0;
             _activePursuitClosureRef = null;
@@ -285,17 +383,28 @@ namespace MonsterPathPredictor.Runtime
             closureTarget = null;
             if (pane == null) return false;
             var sureListener = pane.btn_Sure != null ? pane.btn_Sure.onClick : null;
-            if (TryInspectPursuitListener(sureListener, localPlayerId, out bool sureHadCallback, out actionSn, out closureTarget))
+            if (TryInspectPursuitListener(sureListener, localPlayerId, ref _sureDelegateCache, out bool sureHadCallback, out actionSn, out closureTarget))
                 return true;
             if (sureHadCallback)
                 return false;
             var cancelListener = pane.btn_Cancel != null ? pane.btn_Cancel.onClick : null;
-            return TryInspectPursuitListener(cancelListener, localPlayerId, out _, out actionSn, out closureTarget);
+            return TryInspectPursuitListener(cancelListener, localPlayerId, ref _cancelDelegateCache, out _, out actionSn, out closureTarget);
         }
 
         private bool TryInspectPursuitListener(
             EventListener listener,
             long localPlayerId,
+            out bool hadCallback,
+            out long actionSn,
+            out object closureTarget)
+        {
+            return TryInspectPursuitListener(listener, localPlayerId, ref _directDelegateCache, out hadCallback, out actionSn, out closureTarget);
+        }
+
+        private bool TryInspectPursuitListener(
+            EventListener listener,
+            long localPlayerId,
+            ref DelegateCacheEntry cache,
             out bool hadCallback,
             out long actionSn,
             out object closureTarget)
@@ -312,17 +421,7 @@ namespace MonsterPathPredictor.Runtime
                 var cb = EventBridgeCallback0Field.GetValue(bridge) as Delegate;
                 if (cb == null) return false;
                 hadCallback = true;
-                if (TryMatchPursuitDelegate(cb, localPlayerId, out actionSn, out closureTarget))
-                    return true;
-                var list = cb.GetInvocationList();
-                if (list != null && list.Length > 1)
-                {
-                    for (int i = 0; i < list.Length; i++)
-                    {
-                        if (TryMatchPursuitDelegate(list[i], localPlayerId, out actionSn, out closureTarget))
-                            return true;
-                    }
-                }
+                return TryInspectPursuitDelegateCore(cb, localPlayerId, ref cache, out actionSn, out closureTarget);
             }
             catch { }
             return false;
@@ -334,36 +433,84 @@ namespace MonsterPathPredictor.Runtime
             out long actionSn,
             out object closureTarget)
         {
+            return TryInspectPursuitDelegateCore(d, localPlayerId, ref _directDelegateCache, out actionSn, out closureTarget);
+        }
+
+        private bool TryInspectPursuitDelegateCore(
+            Delegate cb,
+            long localPlayerId,
+            ref DelegateCacheEntry cache,
+            out long actionSn,
+            out object closureTarget)
+        {
             actionSn = 0;
             closureTarget = null;
-            if (d == null) return false;
-            var method = d.Method;
-            string methodName = method != null ? (method.Name ?? string.Empty) : string.Empty;
-            if (methodName.IndexOf("ShowSkill", StringComparison.Ordinal) >= 0 ||
-                methodName.IndexOf("ShowCard", StringComparison.Ordinal) >= 0)
+            if (cb == null) return false;
+
+            if (cache.DelegateRef != null && ReferenceEquals(cache.DelegateRef.Target, cb))
             {
-                return false;
+                if (!cache.IsPursuit) return false;
+                var cachedTarget = cache.ClosureRef != null ? cache.ClosureRef.Target : null;
+                if (cachedTarget == null) return false;
+                return TryValidateActionForLocalPlayer(cachedTarget, cache.ActionField, localPlayerId, out actionSn, out closureTarget);
             }
-            bool nameMatched = methodName.IndexOf("ShowMonsterPursuit", StringComparison.Ordinal) >= 0;
-            var target = d.Target;
+
+            int nativePursuitCount = 0;
+            object matchedTarget = null;
+            FieldInfo matchedActionField = null;
+            bool conflicted = false;
+
+            var list = cb.GetInvocationList();
+            if (list != null)
+            {
+                for (int i = 0; i < list.Length; i++)
+                {
+                    var kind = ClassifyLeafDelegate(list[i], out var leafActionField, out var leafTarget);
+                    if (kind == LeafDelegateKind.NativeNonPursuit)
+                    {
+                        conflicted = true;
+                        break;
+                    }
+                    if (kind == LeafDelegateKind.NativePursuit)
+                    {
+                        if (nativePursuitCount == 0)
+                        {
+                            matchedTarget = leafTarget;
+                            matchedActionField = leafActionField;
+                        }
+                        else if (!ReferenceEquals(matchedTarget, leafTarget))
+                        {
+                            conflicted = true;
+                            break;
+                        }
+                        nativePursuitCount++;
+                    }
+                }
+            }
+
+            bool isPursuit = !conflicted && nativePursuitCount >= 1 && matchedTarget != null;
+            cache.DelegateRef = new WeakReference(cb);
+            cache.IsPursuit = isPursuit;
+            cache.ClosureRef = isPursuit ? new WeakReference(matchedTarget) : null;
+            cache.ActionField = isPursuit ? matchedActionField : null;
+
+            if (!isPursuit) return false;
+            return TryValidateActionForLocalPlayer(matchedTarget, matchedActionField, localPlayerId, out actionSn, out closureTarget);
+        }
+
+        private static bool TryValidateActionForLocalPlayer(
+            object target,
+            FieldInfo actionField,
+            long localPlayerId,
+            out long actionSn,
+            out object closureTarget)
+        {
+            actionSn = 0;
+            closureTarget = null;
             if (target == null) return false;
-
-            var targetType = target.GetType();
-            if (!ReferenceEquals(targetType, _cachedClosureType))
+            if (actionField != null)
             {
-                _cachedClosureType = targetType;
-                _cachedClosureIsPursuit = ClassifyPursuitClosureType(
-                    targetType, out _cachedClosureActionField, out _cachedClosureHasNonPursuitMarker);
-            }
-
-            if (_cachedClosureHasNonPursuitMarker)
-                return false;
-            if (!nameMatched && !_cachedClosureIsPursuit)
-                return false;
-
-            if (_cachedClosureActionField != null)
-            {
-                var action = _cachedClosureActionField.GetValue(target) as party.model.Action;
+                var action = actionField.GetValue(target) as party.model.Action;
                 if (action != null)
                 {
                     if (action.PlayerId > 0 && localPlayerId > 0 && action.PlayerId != localPlayerId)
@@ -371,9 +518,66 @@ namespace MonsterPathPredictor.Runtime
                     actionSn = action.Sn;
                 }
             }
-
             closureTarget = target;
             return true;
+        }
+
+        private LeafDelegateKind ClassifyLeafDelegate(
+            Delegate d,
+            out FieldInfo actionField,
+            out object closureTarget)
+        {
+            actionField = null;
+            closureTarget = null;
+            if (d == null) return LeafDelegateKind.External;
+            var method = d.Method;
+            var target = d.Target;
+            var targetType = target != null ? target.GetType() : null;
+            var declaringType = method != null ? method.DeclaringType : null;
+
+            bool isNativeWindow = IsNativeMonsterWindowType(declaringType) || IsNativeMonsterWindowType(targetType);
+            if (!isNativeWindow)
+                return LeafDelegateKind.External;
+
+            string methodName = method != null ? (method.Name ?? string.Empty) : string.Empty;
+            if (methodName.IndexOf("ShowSkill", StringComparison.Ordinal) >= 0 ||
+                methodName.IndexOf("ShowCard", StringComparison.Ordinal) >= 0 ||
+                methodName.IndexOf("PreviewMonster", StringComparison.Ordinal) >= 0)
+            {
+                return LeafDelegateKind.NativeNonPursuit;
+            }
+
+            if (target == null ||
+                !IsDeclaredInside(targetType, typeof(BattleSelectMonsterWindow)) ||
+                !IsDeclaredInside(declaringType, typeof(BattleSelectMonsterWindow)))
+            {
+                return LeafDelegateKind.NativeNonPursuit;
+            }
+
+            if (!ReferenceEquals(targetType, _cachedClosureType))
+            {
+                _cachedClosureType = targetType;
+                _cachedClosureIsPursuit = ClassifyPursuitClosureType(
+                    targetType, out _cachedClosureActionField, out _cachedClosureHasNonPursuitMarker);
+            }
+
+            if (_cachedClosureHasNonPursuitMarker || !_cachedClosureIsPursuit)
+                return LeafDelegateKind.NativeNonPursuit;
+
+            actionField = _cachedClosureActionField;
+            closureTarget = target;
+            return LeafDelegateKind.NativePursuit;
+        }
+
+        private static bool IsNativeMonsterWindowType(Type t)
+        {
+            if (t == null) return false;
+            return t == typeof(BattleSelectMonsterWindow) ||
+                   IsDeclaredInside(t, typeof(BattleSelectMonsterWindow)) ||
+                   t == typeof(BattleMonsterWindow) ||
+                   IsDeclaredInside(t, typeof(BattleMonsterWindow)) ||
+                   t == typeof(BattlePreMonsterWindow) ||
+                   IsDeclaredInside(t, typeof(BattlePreMonsterWindow));
         }
 
         internal static bool ClassifyPursuitClosureType(Type closureType, out FieldInfo actionField)
@@ -422,10 +626,12 @@ namespace MonsterPathPredictor.Runtime
         private static void CollectVisibleMonsterItems(
             GList list,
             List<UIButton_MonsterItem> outItems,
-            List<long> outMonsterIds)
+            List<long> outMonsterIds,
+            out bool hasMissingItemId)
         {
             outItems.Clear();
             outMonsterIds.Clear();
+            hasMissingItemId = false;
             int n = list.numChildren;
             for (int i = 0; i < n; i++)
             {
@@ -436,6 +642,28 @@ namespace MonsterPathPredictor.Runtime
                     {
                         outMonsterIds.Add(mid);
                     }
+                    else
+                    {
+                        hasMissingItemId = true;
+                    }
+                }
+            }
+        }
+
+        private void HideReboundVisibleSlots(List<UIButton_MonsterItem> items)
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                var btn = items[i];
+                if (btn == null || btn.isDisposed) continue;
+                long curMid = (btn.data is long mid && mid > 0) ? mid : 0;
+                if (_slots.TryGetValue(btn, out var slot) && slot != null &&
+                    slot.Box != null && !slot.Box.isDisposed &&
+                    slot.HasApplied && slot.LastMonsterId != curMid)
+                {
+                    if (slot.Box.visible) slot.Box.visible = false;
+                    slot.HasApplied = false;
+                    slot.LastMonsterId = 0;
                 }
             }
         }
@@ -443,7 +671,8 @@ namespace MonsterPathPredictor.Runtime
         private void ApplyBadgesToVisibleItems(
             List<UIButton_MonsterItem> items,
             Dictionary<long, int> monsterLandMap,
-            Dictionary<int, LandingTileThreatSummary> summaryByLand)
+            Dictionary<int, LandingTileThreatSummary> summaryByLand,
+            bool threatRosterIncomplete)
         {
             for (int i = 0; i < items.Count; i++)
             {
@@ -469,50 +698,82 @@ namespace MonsterPathPredictor.Runtime
 
                 var slot = GetOrCreateSlot(btn);
                 if (slot == null || slot.Box == null || slot.Box.isDisposed) continue;
+                if (slot.HasApplied && slot.LastMonsterId != mid)
+                {
+                    if (slot.Box.visible) slot.Box.visible = false;
+                    slot.HasApplied = false;
+                }
 
-                var severity = summary.Severity;
+                var severity = AssaultGateRiskPlanner.ResolveDisplayedSeverity(summary, threatRosterIncomplete);
                 var visual = AssaultGateRiskPlanner.BuildBadgeVisual(severity);
                 float nameFontSize = 0f;
-                string fontName = string.Empty;
                 if (btn.txt_Name != null && !btn.txt_Name.isDisposed && btn.txt_Name.textFormat != null)
                 {
                     nameFontSize = btn.txt_Name.textFormat.size;
-                    fontName = btn.txt_Name.textFormat.font ?? string.Empty;
                 }
                 int fontSize = AssaultGateRiskPlanner.ComputeBadgeFontSize(cardW, cardH, nameFontSize);
 
-                bool textDirty = !slot.HasApplied ||
-                                 slot.LastSeverity != severity ||
-                                 slot.LastFontSize != fontSize ||
-                                 !string.Equals(slot.LastFont, fontName, StringComparison.Ordinal);
-                if (textDirty)
+                bool styleDirty = !slot.HasMeasuredStyle ||
+                                  slot.LastSeverity != severity ||
+                                  slot.LastFontSize != fontSize;
+                if (styleDirty)
                 {
-                    var tf = new TextFormat
-                    {
-                        font = string.IsNullOrEmpty(fontName) ? null : fontName,
-                        size = fontSize,
-                        bold = true,
-                        color = ToUnityColor(visual.TextColor),
-                        align = AlignType.Center,
-                        outline = 1.25f,
-                        outlineColor = ToUnityColor(visual.OutlineColor)
-                    };
+                    // Always use FairyGUI's default font (font == null) with no outline, matching MonsterPickerPopup
+                    // chips: copying btn.txt_Name's custom TMP/SDF font loses geometric glyphs (▲◆●◇○) and causes
+                    // SDF black outline dilation to swallow the small pill text face completely.
+                    var tf = CreateBadgeTextFormat(fontSize, visual);
                     slot.Text.autoSize = AutoSizeType.Both;
                     slot.Text.singleLine = true;
                     slot.Text.textFormat = tf;
+                    slot.Text.color = tf.color;
+                    slot.Text.stroke = 0f;
                     slot.Text.text = visual.Label;
                     slot.LastMeasuredTextW = slot.Text.textWidth;
                     slot.LastMeasuredTextH = slot.Text.height;
+                    slot.HasMeasuredStyle = true;
+                    slot.HasMeasuredCompact = false;
+                    slot.LastSeverity = severity;
+                    slot.LastFontSize = fontSize;
                 }
 
-                AssaultGateRiskPlanner.ComputeBadgePillSize(
-                    fontSize, slot.LastMeasuredTextW, slot.LastMeasuredTextH, cardW, cardH, out float pillW, out float pillH);
+                bool useCompact = false;
+                string activeLabel = visual.Label;
+                if (!AssaultGateRiskPlanner.TryComputeBadgePillSize(
+                    fontSize, slot.LastMeasuredTextW, slot.LastMeasuredTextH, cardW, cardH, out float pillW, out float pillH))
+                {
+                    string compactLabel = AssaultGateRiskPlanner.FormatCompactBadgeLabel(severity);
+                    if (!slot.HasMeasuredCompact)
+                    {
+                        slot.Text.autoSize = AutoSizeType.Both;
+                        slot.Text.singleLine = true;
+                        slot.Text.text = compactLabel;
+                        slot.LastCompactTextW = slot.Text.textWidth;
+                        slot.LastCompactTextH = slot.Text.height;
+                        slot.HasMeasuredCompact = true;
+                    }
+                    if (!AssaultGateRiskPlanner.TryComputeBadgePillSize(
+                        fontSize, slot.LastCompactTextW, slot.LastCompactTextH, cardW, cardH, out pillW, out pillH))
+                    {
+                        if (slot.Box.visible) slot.Box.visible = false;
+                        slot.HasApplied = false;
+                        slot.LastMonsterId = mid;
+                        continue;
+                    }
+                    useCompact = true;
+                    activeLabel = compactLabel;
+                }
+
+                bool labelDirty = !slot.HasApplied || styleDirty || slot.LastUsedCompactLabel != useCompact;
+                if (labelDirty && !string.Equals(slot.Text.text, activeLabel, StringComparison.Ordinal))
+                {
+                    slot.Text.text = activeLabel;
+                }
 
                 var iconRect = ReadChildRect(btn.loader_Icon);
                 CollectObstacleRects(btn, _obstaclesBuf);
                 var rect = AssaultGateRiskPlanner.ComputeBadgeRect(cardW, cardH, pillW, pillH, iconRect, _obstaclesBuf);
 
-                bool sizeDirty = textDirty ||
+                bool sizeDirty = labelDirty ||
                                  Math.Abs(slot.LastW - rect.Width) > 0.25f ||
                                  Math.Abs(slot.LastH - rect.Height) > 0.25f;
                 if (sizeDirty)
@@ -522,7 +783,7 @@ namespace MonsterPathPredictor.Runtime
                     slot.Bg.SetSize(rect.Width, rect.Height);
                     float radius = Math.Max(4f, Math.Min(rect.Height * 0.45f, 8f));
                     slot.Bg.shape.DrawRoundRect(
-                        1.25f,
+                        1.5f,
                         ToUnityColor(visual.BorderColor),
                         ToUnityColor(visual.FillColor),
                         radius, radius, radius, radius);
@@ -550,9 +811,8 @@ namespace MonsterPathPredictor.Runtime
                 if (!slot.Box.visible) slot.Box.visible = true;
 
                 slot.HasApplied = true;
-                slot.LastSeverity = severity;
-                slot.LastFontSize = fontSize;
-                slot.LastFont = fontName;
+                slot.LastMonsterId = mid;
+                slot.LastUsedCompactLabel = useCompact;
             }
         }
 
@@ -723,6 +983,19 @@ namespace MonsterPathPredictor.Runtime
             if (obj == null || obj.isDisposed) return;
             try { obj.RemoveFromParent(); } catch { }
             try { obj.Dispose(); } catch { }
+        }
+
+        internal static TextFormat CreateBadgeTextFormat(int fontSize, AssaultGateBadgeVisual visual)
+        {
+            return new TextFormat
+            {
+                size = fontSize,
+                bold = true,
+                color = ToUnityColor(visual.TextColor),
+                align = AlignType.Center,
+                outline = 0f,
+                outlineColor = ToUnityColor(visual.OutlineColor)
+            };
         }
 
         private static Color ToUnityColor(OverlayRgba c)

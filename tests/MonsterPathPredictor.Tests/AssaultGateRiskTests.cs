@@ -43,8 +43,10 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(expectedColor.R, visual.TextColor.R);
             Assert.Equal(expectedColor.G, visual.TextColor.G);
             Assert.Equal(expectedColor.B, visual.TextColor.B);
-            Assert.True(visual.FillColor.A >= 0.80f);
-            Assert.True(visual.BorderColor.A >= 0.70f);
+            Assert.Equal(1.0f, visual.TextColor.A);
+            Assert.True(visual.FillColor.A >= 0.94f);
+            Assert.True(visual.BorderColor.A >= 0.85f);
+            Assert.Equal(0.0f, visual.OutlineColor.A);
         }
 
         [Fact]
@@ -229,15 +231,128 @@ namespace MonsterPathPredictor.Tests
         }
 
         [Fact]
-        public void ShouldSuppressPursuitPrompt_GuardsServerSnAndTutorialClosureIdentity()
+        public void ShouldSuppressPursuitPrompt_UsesClosureIdentityWhenAvailable_AndFallsBackToSn()
         {
             var closureA = new object();
             var closureB = new object();
-            Assert.True(AssaultGateRiskPlanner.ShouldSuppressPursuitPrompt(42, 42, closureB, closureA));
-            Assert.False(AssaultGateRiskPlanner.ShouldSuppressPursuitPrompt(43, 42, closureB, closureA));
+            // Same SN with a fresh closure (genuine reopen) MUST NOT be suppressed (Astra R1 M1)
+            Assert.False(AssaultGateRiskPlanner.ShouldSuppressPursuitPrompt(42, 42, closureB, closureA));
+            // Same closure instance (stale lingering callback) IS suppressed regardless of SN
+            Assert.True(AssaultGateRiskPlanner.ShouldSuppressPursuitPrompt(42, 42, closureA, closureA));
             Assert.True(AssaultGateRiskPlanner.ShouldSuppressPursuitPrompt(0, 0, closureA, closureA));
+            Assert.False(AssaultGateRiskPlanner.ShouldSuppressPursuitPrompt(43, 42, closureB, closureA));
             Assert.False(AssaultGateRiskPlanner.ShouldSuppressPursuitPrompt(0, 0, closureB, closureA));
             Assert.False(AssaultGateRiskPlanner.ShouldSuppressPursuitPrompt(0, 42, closureB, closureA));
+            // When closure identity is unavailable, fall back to positive action SN
+            Assert.True(AssaultGateRiskPlanner.ShouldSuppressPursuitPrompt(42, 42, null, closureA));
+            Assert.True(AssaultGateRiskPlanner.ShouldSuppressPursuitPrompt(42, 42, closureB, null));
+            Assert.True(AssaultGateRiskPlanner.ShouldSuppressPursuitPrompt(42, 42, null, null));
+            Assert.False(AssaultGateRiskPlanner.ShouldSuppressPursuitPrompt(43, 42, null, null));
+            Assert.False(AssaultGateRiskPlanner.ShouldSuppressPursuitPrompt(0, 0, null, null));
+        }
+
+        [Fact]
+        public void EvaluateMonsters_IncompleteRoster_DowngradesSafeToUncertain_PreservesHigh()
+        {
+            var board = BuildLineBoard(25);
+            var players = new List<TrackedPlayer>
+            {
+                new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 25, IsAlive = true, IsTargetable = true, CanBeAttacked = true, HasHp = true, Hp = 10, MaxHp = 10 }
+            };
+            var actedTarget = new MonsterState { MonsterId = 201, HeroId = 1002, CurrentLandId = 2, HasActedThisRound = true, HasHp = true, Hp = 6, MaxHp = 6 };
+            var adjacentAttacker = new MonsterState { MonsterId = 200, HeroId = 1002, CurrentLandId = 1, TurnStartLandId = 1, FromLandId = -1, FrontNodeIds = new[] { 2 }, HasActedThisRound = false, IsNormalAggressive = true, InitiatesMovementCombat = true, HasHp = true, Hp = 10, MaxHp = 10 };
+
+            // Listed attacker (200) missing from snapshot -> acted target (201) MUST downgrade from Safe to Uncertain (Astra R1 H1)
+            var missingRes = AssaultGateRiskPlanner.EvaluateMonsters(
+                board, new[] { actedTarget }, players, localPlayerId: 1,
+                displayedMonsterIds: new long[] { 201, 200 });
+            Assert.True(missingRes.TryGetValue(201, out var uncertainSummary));
+            Assert.Equal(LandingThreatSeverity.Uncertain, uncertainSummary.Severity);
+            Assert.True(uncertainSummary.HasUnresolvedThreats);
+            Assert.False(uncertainSummary.IsSafe);
+            Assert.False(missingRes.ContainsKey(200));
+
+            // Tracker-flagged threatRosterIncomplete=true also downgrades Safe -> Uncertain
+            var flaggedRes = AssaultGateRiskPlanner.EvaluateMonsters(
+                board, new[] { actedTarget }, players, localPlayerId: 1,
+                displayedMonsterIds: new long[] { 201 },
+                difficulty: -1, mapId: -1, tileStops: null, tileLandTypes: null, tileBrewHealTotals: null,
+                threatRosterIncomplete: true);
+            Assert.Equal(LandingThreatSeverity.Uncertain, flaggedRes[201].Severity);
+
+            // Restoring the attacker yields High (even when threatRosterIncomplete=true)
+            var restoredRes = AssaultGateRiskPlanner.EvaluateMonsters(
+                board, new[] { adjacentAttacker, actedTarget }, players, localPlayerId: 1,
+                displayedMonsterIds: new long[] { 201, 200 },
+                difficulty: -1, mapId: -1, tileStops: null, tileLandTypes: null, tileBrewHealTotals: null,
+                threatRosterIncomplete: true);
+            Assert.Equal(LandingThreatSeverity.High, restoredRes[201].Severity);
+            Assert.Equal(LandingThreatSeverity.High, AssaultGateRiskPlanner.ResolveDisplayedSeverity(restoredRes[201], threatRosterIncomplete: true));
+        }
+
+        [Fact]
+        public void ResolveAndEvaluate_ConflictingDuplicateMonsterIds_RejectedAndFlaggedAmbiguous()
+        {
+            var board = BuildLineBoard(12);
+            var players = new[]
+            {
+                new TrackedPlayer { PlayerId = 1, Slot = 0, LandId = 12, IsAlive = true, IsTargetable = true, CanBeAttacked = true, HasHp = true, Hp = 10, MaxHp = 10 }
+            };
+            var conflictA = new MonsterState { MonsterId = 202, HeroId = 1002, CurrentLandId = 1, HasActedThisRound = true, HasHp = true, Hp = 6, MaxHp = 6 };
+            var conflictB = new MonsterState { MonsterId = 202, HeroId = 1002, CurrentLandId = 3, HasActedThisRound = true, HasHp = true, Hp = 6, MaxHp = 6 };
+            var clean = new MonsterState { MonsterId = 203, HeroId = 1002, CurrentLandId = 8, HasActedThisRound = true, HasHp = true, Hp = 6, MaxHp = 6 };
+
+            var map = new Dictionary<long, int>();
+            var unique = new List<int>();
+            AssaultGateRiskPlanner.ResolveMonsterLandIds(
+                board, new[] { conflictA, conflictB, clean }, new long[] { 202, 203 }, map, unique, out bool ambiguous);
+            Assert.True(ambiguous);
+            Assert.False(map.ContainsKey(202));
+            Assert.Equal(8, map[203]);
+
+            // Public planner must NOT return false Safe for 202, and must downgrade 203 to Uncertain (Astra R1 L1)
+            var eval = AssaultGateRiskPlanner.EvaluateMonsters(
+                board, new[] { conflictA, conflictB, clean }, players, 1, new long[] { 202, 203 });
+            Assert.False(eval.ContainsKey(202));
+            Assert.Equal(LandingThreatSeverity.Uncertain, eval[203].Severity);
+
+            // Identical duplicate records are allowed cleanly without ambiguity
+            var dupOk = new MonsterState { MonsterId = 203, HeroId = 1002, CurrentLandId = 8, HasActedThisRound = true, HasHp = true, Hp = 6, MaxHp = 6 };
+            AssaultGateRiskPlanner.ResolveMonsterLandIds(
+                board, new[] { clean, dupOk }, new long[] { 203 }, map, unique, out bool dupAmbiguous);
+            Assert.False(dupAmbiguous);
+            Assert.Equal(8, map[203]);
+        }
+
+        [Fact]
+        public void BuildBadgeVisual_ReturnsCachedInstancesWithZeroHeapAllocations()
+        {
+            _ = AssaultGateRiskPlanner.BuildBadgeVisual(LandingThreatSeverity.High);
+            var a = AssaultGateRiskPlanner.BuildBadgeVisual(LandingThreatSeverity.High);
+            var b = AssaultGateRiskPlanner.BuildBadgeVisual(LandingThreatSeverity.High);
+            Assert.Same(a.Label, b.Label);
+            Assert.Same(AssaultGateRiskPlanner.FormatBadgeLabel(LandingThreatSeverity.Safe),
+                        AssaultGateRiskPlanner.FormatBadgeLabel(LandingThreatSeverity.Safe));
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 100; i++)
+            {
+                var v = AssaultGateRiskPlanner.BuildBadgeVisual((LandingThreatSeverity)(i % 5));
+                if (v.Label.Length == 0) throw new InvalidOperationException();
+            }
+            long after = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Equal(0L, after - before);
+        }
+
+        [Fact]
+        public void TryComputeBadgePillSize_RejectsCardsTooNarrowForMeasuredText()
+        {
+            // Astra R1 L5: 32x24 card with 33x14 measured text MUST return false rather than clipping inside 24x16
+            Assert.False(AssaultGateRiskPlanner.TryComputeBadgePillSize(11, 33f, 14f, 32f, 24f, out _, out _));
+            Assert.False(AssaultGateRiskPlanner.TryComputeBadgePillSize(11, 20f, 22f, 60f, 24f, out _, out _));
+            // Compact 2-char text fitting inside a small card succeeds with pill >= measured + minimal padding
+            Assert.True(AssaultGateRiskPlanner.TryComputeBadgePillSize(11, 22f, 14f, 40f, 24f, out float pw, out float ph));
+            Assert.True(pw >= 26f && pw <= 40f);
+            Assert.True(ph >= 16f && ph <= 24f);
         }
 
         [Fact]
@@ -340,28 +455,127 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(4, rejectedSkillOrCardClosures);
         }
 
+        private static Delegate CreateNativeWindowClosureDelegate(string methodSubstring, party.model.Action actionValue, out object closureInstance)
+        {
+            foreach (var t in typeof(BattleSelectMonsterWindow).GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic))
+            {
+                if (!t.Name.StartsWith("<>c__DisplayClass", StringComparison.Ordinal)) continue;
+                foreach (var m in t.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                {
+                    if (m.Name.IndexOf(methodSubstring, StringComparison.Ordinal) < 0) continue;
+                    if (m.GetParameters().Length != 0 || m.ReturnType != typeof(void)) continue;
+                    closureInstance = Activator.CreateInstance(t, nonPublic: true);
+                    if (actionValue != null)
+                    {
+                        foreach (var f in t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                        {
+                            if (f.FieldType == typeof(party.model.Action))
+                            {
+                                f.SetValue(closureInstance, actionValue);
+                                break;
+                            }
+                        }
+                    }
+                    return Delegate.CreateDelegate(typeof(Action), closureInstance, m);
+                }
+            }
+            throw new InvalidOperationException("No native closure method matching " + methodSubstring);
+        }
+
         [Fact]
-        public void RuntimeContract_TryMatchPursuitDelegate_FiltersByPlayerAndClosureMarkers()
+        public void RuntimeContract_TryMatchPursuitDelegate_RejectsForeignAndMixedNativeMulticast_AndCachesZeroAlloc()
         {
             using var overlay = new AssaultGateRiskOverlay();
             var selfAction = new party.model.Action { PlayerId = 10001L, Sn = 987L };
-            var okClosure = new FakePursuitClosure { action = selfAction };
-            Action okDel = okClosure.ShowMonsterPursuitHandler;
+            var pursuitDel = CreateNativeWindowClosureDelegate("ShowMonsterPursuit", selfAction, out object realPursuitClosure);
+            var skillDel = CreateNativeWindowClosureDelegate("ShowSkill", null, out _);
 
-            Assert.True(overlay.TryMatchPursuitDelegate(okDel, localPlayerId: 10001L, out long sn, out object target));
+            Assert.True(overlay.TryMatchPursuitDelegate(pursuitDel, localPlayerId: 10001L, out long sn, out object target));
             Assert.Equal(987L, sn);
-            Assert.Same(okClosure, target);
+            Assert.Same(realPursuitClosure, target);
 
             // Another player's action must be rejected
-            Assert.False(overlay.TryMatchPursuitDelegate(okDel, localPlayerId: 20002L, out _, out _));
+            Assert.False(overlay.TryMatchPursuitDelegate(pursuitDel, localPlayerId: 20002L, out _, out _));
 
-            // Skill and card delegates (even with misleading method name when cardId exists) must be rejected
+            // Foreign type with misleading "ShowMonsterPursuit" method name MUST be rejected (Astra R1 M2)
+            var foreignClosure = new FakePursuitClosure { action = selfAction };
+            Action foreignDel = foreignClosure.ShowMonsterPursuitHandler;
+            Assert.False(overlay.TryMatchPursuitDelegate(foreignDel, localPlayerId: 10001L, out _, out _));
+
+            // Mixed native pursuit + skill multicast MUST be rejected in BOTH invocation orders (Astra R1 M2)
+            var pursuitThenSkill = Delegate.Combine(pursuitDel, skillDel);
+            var skillThenPursuit = Delegate.Combine(skillDel, pursuitDel);
+            Assert.False(overlay.TryMatchPursuitDelegate(pursuitThenSkill, localPlayerId: 10001L, out _, out _));
+            Assert.False(overlay.TryMatchPursuitDelegate(skillThenPursuit, localPlayerId: 10001L, out _, out _));
+
+            // External mod hook combined with genuine native pursuit stays allowed
+            Action externalHook = () => { };
+            var pursuitWithHook = Delegate.Combine(pursuitDel, externalHook);
+            Assert.True(overlay.TryMatchPursuitDelegate(pursuitWithHook, localPlayerId: 10001L, out long hookSn, out object hookTarget));
+            Assert.Equal(987L, hookSn);
+            Assert.Same(realPursuitClosure, hookTarget);
+
+            // Two distinct native pursuit closures combined conflict -> rejected
+            var pursuitDel2 = CreateNativeWindowClosureDelegate("ShowMonsterPursuit", selfAction, out _);
+            Assert.False(overlay.TryMatchPursuitDelegate(Delegate.Combine(pursuitDel, pursuitDel2), 10001L, out _, out _));
+
+            // Non-pursuit delegate cache avoids GetInvocationList allocations on repeated warm calls (Astra R1 L3)
             var cardClosure = new FakeCardClosure { action = selfAction };
-            Assert.False(overlay.TryMatchPursuitDelegate((Action)cardClosure.ShowCardVailMonsterTargetHandler, 10001L, out _, out _));
-            Assert.False(overlay.TryMatchPursuitDelegate((Action)cardClosure.ShowMonsterPursuitMisleadingName, 10001L, out _, out _));
+            Action cardDel = cardClosure.ShowCardVailMonsterTargetHandler;
+            Assert.False(overlay.TryMatchPursuitDelegate(cardDel, 10001L, out _, out _));
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 50; i++)
+                Assert.False(overlay.TryMatchPursuitDelegate(cardDel, 10001L, out _, out _));
+            Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - before);
 
+            // Native skill closure rejected directly
             var skillClosure = new FakeSkillClosure();
             Assert.False(overlay.TryMatchPursuitDelegate((Action)skillClosure.ShowSkillVailMonsterTargetHandler, 10001L, out _, out _));
+            Assert.False(overlay.TryMatchPursuitDelegate(skillDel, 10001L, out _, out _));
+        }
+
+        [Fact]
+        public void RuntimeContract_ResetMatchState_ClearsBuffersAndEvalContextReferences()
+        {
+            using var overlay = new AssaultGateRiskOverlay();
+            var t = typeof(AssaultGateRiskOverlay);
+            var evalCtx = (LandingEvaluationContext)t.GetField("_evalContext", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(overlay);
+            var stops = new Dictionary<int, TileStopFlags> { [1] = TileStopFlags.BornTile };
+            var lands = new Dictionary<int, int> { [1] = 3 };
+            var brews = new Dictionary<int, int> { [1] = 2 };
+            AssaultGateRiskPlanner.ConfigureEvaluationContext(evalCtx, 2, 82010, stops, lands, brews);
+            var monsterIds = (List<long>)t.GetField("_monsterIdsBuf", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(overlay);
+            monsterIds.Add(123L);
+            var summaryByLand = (Dictionary<int, LandingTileThreatSummary>)t.GetField("_summaryByLand", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(overlay);
+            summaryByLand[1] = null;
+
+            overlay.ResetMatchState();
+
+            Assert.Null(evalCtx.TileStops);
+            Assert.Null(evalCtx.TileLandTypes);
+            Assert.Null(evalCtx.TileBrewHealTotals);
+            Assert.Null(evalCtx.CandidateSpecs);
+            Assert.Empty(monsterIds);
+            Assert.Empty(summaryByLand);
+        }
+
+        [Fact]
+        public void RuntimeContract_CreateBadgeTextFormat_UsesDefaultFontWithZeroOutlineAndFullAlphaColor()
+        {
+            foreach (LandingThreatSeverity sev in Enum.GetValues(typeof(LandingThreatSeverity)))
+            {
+                var visual = AssaultGateRiskPlanner.BuildBadgeVisual(sev);
+                var tf = AssaultGateRiskOverlay.CreateBadgeTextFormat(16, visual);
+                Assert.Null(tf.font);
+                Assert.Equal(16, tf.size);
+                Assert.True(tf.bold);
+                Assert.Equal(0f, tf.outline);
+                Assert.Equal(0f, tf.faceDilate);
+                Assert.Equal(1f, tf.color.a, precision: 3);
+                Assert.Equal(visual.TextColor.R, tf.color.r, precision: 3);
+                Assert.Equal(visual.TextColor.G, tf.color.g, precision: 3);
+                Assert.Equal(visual.TextColor.B, tf.color.b, precision: 3);
+            }
         }
 
         [Fact]

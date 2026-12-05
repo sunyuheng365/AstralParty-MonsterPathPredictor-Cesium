@@ -119,6 +119,8 @@ namespace MonsterPathPredictor.Core
             public readonly BoardGraph Board;
             internal readonly List<EligibleMonsterEval> EligibleMonsters;
             public readonly long LocalPlayerId;
+            internal readonly bool HasConflictingDuplicates;
+            internal readonly bool HasUnresolvedMonsterFields;
             private readonly long[] _basePlayerIds;
             private readonly bool _canCacheRouting;
 
@@ -133,11 +135,15 @@ namespace MonsterPathPredictor.Core
                 BoardGraph board,
                 List<EligibleMonsterEval> eligibleMonsters,
                 IReadOnlyList<TrackedPlayer> basePlayers,
-                long localPlayerId)
+                long localPlayerId,
+                bool hasConflictingDuplicates = false,
+                bool hasUnresolvedMonsterFields = false)
             {
                 Board = board;
                 EligibleMonsters = eligibleMonsters;
                 LocalPlayerId = localPlayerId;
+                HasConflictingDuplicates = hasConflictingDuplicates;
+                HasUnresolvedMonsterFields = hasUnresolvedMonsterFields;
                 if (basePlayers != null && basePlayers.Count > 0 && basePlayers.Count <= 8)
                 {
                     var ids = new long[basePlayers.Count];

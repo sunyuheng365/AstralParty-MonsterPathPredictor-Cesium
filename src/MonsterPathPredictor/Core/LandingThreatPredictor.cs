@@ -55,8 +55,8 @@ namespace MonsterPathPredictor.Core
             if (board == null || players == null || localPlayerId == 0) return null;
             int difficulty = context != null ? context.Difficulty : -1;
             var eligibleMonsters = CollectEligibleUpcomingMonsters(
-                board, monsters, difficulty, out _, out _, out _);
-            return new EvalSessionCache(board, eligibleMonsters, players, localPlayerId);
+                board, monsters, difficulty, out bool hasConflictingDups, out bool hasUnresolvedFields, out _);
+            return new EvalSessionCache(board, eligibleMonsters, players, localPlayerId, hasConflictingDups, hasUnresolvedFields);
         }
 
         internal static List<LandingTileThreatSummary> EvaluateCandidatesInternal(
@@ -93,19 +93,26 @@ namespace MonsterPathPredictor.Core
             bool isTeammateActor = context != null && context.IsTeammateActor;
             string actorLabel = context != null ? (context.ActorDisplayLabel ?? string.Empty) : string.Empty;
             bool suppressLandingEffects = context != null && context.SuppressLandingTileEffects;
+            bool preserveRosterIncompleteness = context != null && context.PreserveRosterIncompleteness;
 
-            var session = (existingSession != null && ReferenceEquals(existingSession.Board, board) && existingSession.LocalPlayerId == localPlayerId)
-                ? existingSession
-                : new EvalSessionCache(
-                    board,
-                    CollectEligibleUpcomingMonsters(board, monsters, difficulty, out _, out _, out _),
-                    players,
-                    localPlayerId);
+            EvalSessionCache session;
+            if (existingSession != null && ReferenceEquals(existingSession.Board, board) && existingSession.LocalPlayerId == localPlayerId)
+            {
+                session = existingSession;
+            }
+            else
+            {
+                var collected = CollectEligibleUpcomingMonsters(
+                    board, monsters, difficulty, out bool hasConflictingDups, out bool hasUnresolvedFields, out _);
+                session = new EvalSessionCache(board, collected, players, localPlayerId, hasConflictingDups, hasUnresolvedFields);
+            }
             var eligibleMonsters = session.EligibleMonsters;
-            // v1.4.0: Ignore off-board unplaced monsters and roster-incompleteness warning noise.
+            // v1.4.0: Ignore off-board unplaced monsters and roster-incompleteness warning noise on landing cards.
             bool missingMonstersPossible = false;
             bool unresolvedRoster = false;
             bool hasUnplacedPossibleCrane = false;
+            bool downgradeSafeToUncertain = preserveRosterIncompleteness &&
+                (threatRosterIncomplete || session.HasConflictingDuplicates || session.HasUnresolvedMonsterFields);
             var tileStops = context != null ? context.TileStops : null;
             var tileLandTypes = context != null ? context.TileLandTypes : null;
             var tileBrewHealTotals = context != null ? context.TileBrewHealTotals : null;
@@ -138,6 +145,8 @@ namespace MonsterPathPredictor.Core
                         tileLandTypes,
                         overrideBrewHeal: suppressLandingEffects ? 0 : (int?)null,
                         suppressLandTypeEffects: suppressLandingEffects);
+                    if (downgradeSafeToUncertain && summary.Severity == LandingThreatSeverity.Safe)
+                        summary = summary.WithSafeDowngradedToUncertain();
                     results.Add(summary);
                 }
             }
@@ -362,7 +371,7 @@ namespace MonsterPathPredictor.Core
             list.Add(new EligibleMonsterEval(evalState, dist, displayName, canCombat));
         }
 
-        private static bool AreSemanticallyEquivalentMonsters(MonsterState a, MonsterState b)
+        internal static bool AreSemanticallyEquivalentMonsters(MonsterState a, MonsterState b)
         {
             if (ReferenceEquals(a, b)) return true;
             if (a == null || b == null) return false;
@@ -1268,6 +1277,7 @@ namespace MonsterPathPredictor.Core
             bool isTeammate = context != null && context.IsTeammateActor;
             string actorLabel = context != null ? (context.ActorDisplayLabel ?? string.Empty) : string.Empty;
             bool suppressLandingEffects = context != null && context.SuppressLandingTileEffects;
+            bool preserveRosterIncompleteness = context != null && context.PreserveRosterIncompleteness;
 
             sb.Append(layoutGen).Append('|')
               .Append(localPlayerId).Append('|')
@@ -1277,6 +1287,7 @@ namespace MonsterPathPredictor.Core
               .Append(mapId).Append('|')
               .Append(isTeammate ? '1' : '0').Append('|')
               .Append(suppressLandingEffects ? '1' : '0').Append('|')
+              .Append(preserveRosterIncompleteness ? '1' : '0').Append('|')
               .Append(actorLabel.Length).Append(':').Append(actorLabel).Append('|');
 
             var sigTileStops = context != null ? context.TileStops : null;

@@ -5310,13 +5310,13 @@ namespace MonsterPathPredictor.Tests
         {
             string[] expectedTrailing =
             {
-                "landingCardStyle", "landingCardGlassTone",
+                "landingCardStyle", "landingCardGlassTone", "compactLandingCards",
                 "dashLength", "gapLength", "dashSpeed", "lineWidth", "heightOffset", "fontSize",
                 "deterministicColor", "majorBranchColor", "minorBranchColor",
                 "postCombatColor", "guideRedColor", "guideBlueColor"
             };
 
-            // 1) Repo default config.json has new toggles default false AND all 14 trailing style keys right before _comments!
+            // 1) Repo default config.json has new toggles default false AND all 15 trailing style keys right before _comments!
             string repoRoot = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
             string cfgPath = System.IO.Path.Combine(repoRoot, "src", "MonsterPathPredictor", "config.json");
             Assert.True(System.IO.File.Exists(cfgPath), $"Missing {cfgPath}");
@@ -5349,12 +5349,14 @@ namespace MonsterPathPredictor.Tests
                 ["dashLength"] = 12.0,
                 ["guideBlueColor"] = "#42ADFFFA",
                 ["enabled"] = true,
+                ["compactLandingCards"] = true,
                 ["landingCardStyle"] = "liquid",
                 ["showIdleAllPlayerThreats"] = false,
                 ["hideIdleThreatsOnTeammateMove"] = false,
                 ["_comments"] = new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     ["guideRedColor"] = "r",
+                    ["compactLandingCards"] = "c",
                     ["enabled"] = "e",
                     ["dashLength"] = "d",
                     ["landingCardStyle"] = "s"
@@ -5362,9 +5364,9 @@ namespace MonsterPathPredictor.Tests
             };
             var ordered = MonsterPathPredictor.Config.PredictorConfig.OrderConfigEntriesForSave(scrambled);
             var orderedKeys = new List<string>(ordered.Keys);
-            Assert.Equal(new[] { "enabled", "showIdleAllPlayerThreats", "hideIdleThreatsOnTeammateMove", "landingCardStyle", "dashLength", "guideBlueColor", "_comments" }, orderedKeys);
+            Assert.Equal(new[] { "enabled", "showIdleAllPlayerThreats", "hideIdleThreatsOnTeammateMove", "landingCardStyle", "compactLandingCards", "dashLength", "guideBlueColor", "_comments" }, orderedKeys);
             var orderedCommentKeys = new List<string>(((IDictionary<string, object>)ordered["_comments"]).Keys);
-            Assert.Equal(new[] { "enabled", "landingCardStyle", "dashLength", "guideRedColor" }, orderedCommentKeys);
+            Assert.Equal(new[] { "enabled", "landingCardStyle", "compactLandingCards", "dashLength", "guideRedColor" }, orderedCommentKeys);
 
             // 3) StylePendingPatch + PredictorSettings round-trip both new toggles (default false)
             var baseSet = new PredictorSettings();

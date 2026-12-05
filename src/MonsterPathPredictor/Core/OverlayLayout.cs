@@ -193,6 +193,115 @@ namespace MonsterPathPredictor.Core
                 out chosenSide, out chosenSlot, out hasOverlap);
         }
 
+        private static bool IsFinite(float v) => !float.IsNaN(v) && !float.IsInfinity(v);
+
+        private static bool IsValidFiniteRect(LayoutRect r) =>
+            IsFinite(r.X) && IsFinite(r.Y) && IsFinite(r.Width) && IsFinite(r.Height) && r.Width > 0f && r.Height > 0f;
+
+        private static double RectOverlapArea(float l, float t, float r, float b, LayoutRect o)
+        {
+            if (!IsValidFiniteRect(o)) return 0.0;
+            float ox = Math.Min(r, o.XMax) - Math.Max(l, o.XMin);
+            if (ox <= 0f) return 0.0;
+            float oy = Math.Min(b, o.YMax) - Math.Max(t, o.YMin);
+            return oy > 0f ? (double)ox * oy : 0.0;
+        }
+
+        private static bool AreSnappedMembersValidAndTethered(
+            float l,
+            float t,
+            float stackW,
+            float stackH,
+            Point2 tilePt,
+            IReadOnlyList<Point2> cardSizes,
+            float stackGap,
+            float tetherLimit,
+            float viewW,
+            float viewH)
+        {
+            if (!IsFinite(l) || !IsFinite(t)) return false;
+            if (l < ViewportPad - 0.001f || l + stackW > viewW - ViewportPad + 0.001f ||
+                t < ViewportPad - 0.001f || t + stackH > viewH - ViewportPad + 0.001f)
+            {
+                return false;
+            }
+            float groupDist = EdgeDistanceToPoint(new Point2(l + stackW * 0.5f, t + stackH * 0.5f), stackW, stackH, tilePt);
+            if (!IsFinite(groupDist) || groupDist > tetherLimit)
+                return false;
+            if (cardSizes != null && cardSizes.Count > 1)
+            {
+                float cursorY = t;
+                for (int i = 0; i < cardSizes.Count; i++)
+                {
+                    float cw = cardSizes[i].X;
+                    float ch = cardSizes[i].Y;
+                    float cardTop = (float)Math.Round(cursorY);
+                    if (cardTop < ViewportPad - 0.001f || cardTop + ch > viewH - ViewportPad + 0.001f)
+                        return false;
+                    float d = EdgeDistanceToPoint(new Point2(l + cw * 0.5f, cardTop + ch * 0.5f), cw, ch, tilePt);
+                    if (!IsFinite(d) || d > tetherLimit)
+                        return false;
+                    cursorY += ch + stackGap;
+                }
+            }
+            return true;
+        }
+
+        internal static bool TryComputeFeasibleStackTopRange(
+            float left,
+            Point2 tilePt,
+            IReadOnlyList<Point2> cardSizes,
+            float stackGap,
+            float tetherLimit,
+            float minIntTop,
+            float maxIntTop,
+            out float topLo,
+            out float topHi)
+        {
+            topLo = minIntTop;
+            topHi = maxIntTop;
+            if (!IsFinite(left) || !IsFinite(tilePt.X) || !IsFinite(tilePt.Y) ||
+                !IsFinite(stackGap) || stackGap < 0f || !IsFinite(tetherLimit) || tetherLimit < 0f ||
+                cardSizes == null || cardSizes.Count == 0 || minIntTop > maxIntTop)
+            {
+                return false;
+            }
+
+            double lo = minIntTop;
+            double hi = maxIntTop;
+            double tetherSq = (double)tetherLimit * tetherLimit;
+            double offsetY = 0.0;
+            for (int i = 0; i < cardSizes.Count; i++)
+            {
+                float cw = cardSizes[i].X;
+                float ch = cardSizes[i].Y;
+                if (!IsFinite(cw) || !IsFinite(ch) || cw <= 0f || ch <= 0f)
+                    return false;
+                double dx = 0.0;
+                if (tilePt.X < left) dx = left - tilePt.X;
+                else if (tilePt.X > left + cw) dx = tilePt.X - (left + cw);
+                if (dx > tetherLimit)
+                    return false;
+                double rem = tetherSq - dx * dx;
+                double dyMax = rem > 0.0 ? Math.Sqrt(rem) : 0.0;
+                double cLo = tilePt.Y - dyMax - offsetY - ch;
+                double cHi = tilePt.Y + dyMax - offsetY;
+                if (cLo > lo) lo = cLo;
+                if (cHi < hi) hi = cHi;
+                if (lo > hi)
+                    return false;
+                offsetY += ch + stackGap;
+            }
+
+            float intLo = (float)Math.Ceiling(lo);
+            float intHi = (float)Math.Floor(hi);
+            if (intLo > intHi)
+                return false;
+            topLo = intLo;
+            topHi = intHi;
+            return true;
+        }
+
         private static Point2 FindLocalLandingCenterCore(
             Point2 tilePt,
             int preferredSide,
@@ -211,97 +320,90 @@ namespace MonsterPathPredictor.Core
             float stackMemberGap,
             out int chosenSide,
             out PlacementSlot chosenSlot,
-            out bool hasOverlap)
+            out bool hasOverlap,
+            IReadOnlyList<LayoutRect> extraReserved = null)
         {
             const float Pad = ViewportPad;
-            float halfW = w * 0.5f;
-            float halfH = h * 0.5f;
-            float minX = Pad + halfW;
-            float maxX = Math.Max(minX, viewW - Pad - halfW);
-            float minY = Pad + halfH;
-            float maxY = Math.Max(minY, viewH - Pad - halfH);
-            int placedCount = placed != null ? placed.Count : 0;
-            int reservedCount = reserved != null ? reserved.Count : 0;
             int firstSide = preferredSide < 0 ? -1 : 1;
-            float sideOffset = sideGapPx + halfW;
-            float vertOffset = Math.Max(14f, Math.Min(20f, sideGapPx)) + halfH;
-            float tetherLimit = Math.Max(0f, maxTetherPx);
-
-            Point2 ClampCenter(float cx, float cy) => new Point2(
-                Math.Max(minX, Math.Min(maxX, cx)),
-                Math.Max(minY, Math.Min(maxY, cy)));
-
             chosenSide = firstSide;
             chosenSlot = default;
-            Point2 fallbackCenter = ClampCenter(tilePt.X + firstSide * sideOffset, preferredY);
-            if (w > viewW - Pad * 2f + 0.01f || h > viewH - Pad * 2f + 0.01f)
+            if (!IsFinite(tilePt.X) || !IsFinite(tilePt.Y) ||
+                !IsFinite(w) || !IsFinite(h) || w <= 0f || h <= 0f ||
+                !IsFinite(gapPx) || gapPx < 0f || !IsFinite(sideGapPx) || sideGapPx < 0f ||
+                !IsFinite(preferredY) || !IsFinite(maxTetherPx) || maxTetherPx < 0f ||
+                !IsFinite(viewW) || !IsFinite(viewH) || viewW <= 0f || viewH <= 0f ||
+                !IsFinite(stackMemberGap) || stackMemberGap < 0f)
             {
                 hasOverlap = true;
-                return fallbackCenter;
+                return default;
+            }
+            float halfW = w * 0.5f;
+            float halfH = h * 0.5f;
+            float minIntLeft = (float)Math.Ceiling(Pad);
+            float maxIntLeft = (float)Math.Floor(viewW - Pad - w);
+            float minIntTop = (float)Math.Ceiling(Pad);
+            float maxIntTop = (float)Math.Floor(viewH - Pad - h);
+            int placedCount = placed != null ? placed.Count : 0;
+            int reservedCount = reserved != null ? reserved.Count : 0;
+            int extraReservedCount = extraReserved != null ? extraReserved.Count : 0;
+            float sideOffset = sideGapPx + halfW;
+            float vertOffset = Math.Max(14f, Math.Min(20f, sideGapPx)) + halfH;
+            float tetherLimit = maxTetherPx;
+
+            if (maxIntLeft < minIntLeft || maxIntTop < minIntTop)
+            {
+                hasOverlap = true;
+                return new Point2(minIntLeft + halfW, minIntTop + halfH);
             }
 
-            bool OverlapsAny(Point2 c)
+            float SnapLeft(float cx) => Math.Max(minIntLeft, Math.Min(maxIntLeft, (float)Math.Round(cx - halfW)));
+            float SnapTop(float cy) => Math.Max(minIntTop, Math.Min(maxIntTop, (float)Math.Round(cy - halfH)));
+
+            Point2 fallbackCenter = new Point2(SnapLeft(tilePt.X + firstSide * sideOffset) + halfW, SnapTop(preferredY) + halfH);
+
+            bool OverlapsAnySnapped(float l, float t)
             {
-                float l = (float)Math.Round(c.X - halfW);
-                float t = (float)Math.Round(c.Y - halfH);
                 float r = l + w;
                 float b = t + h;
                 for (int i = 0; i < placedCount; i++)
                 {
                     var pr = placed[i];
-                    if (l < pr.XMax + 2f && r > pr.XMin - 2f && t < pr.YMax + gapPx && b > pr.YMin - gapPx)
+                    if (IsValidFiniteRect(pr) && l < pr.XMax + 2f && r > pr.XMin - 2f && t < pr.YMax + gapPx && b > pr.YMin - gapPx)
                         return true;
                 }
                 for (int i = 0; i < reservedCount; i++)
                 {
                     var rr = reserved[i];
-                    if (l < rr.XMax + 2f && r > rr.XMin - 2f && t < rr.YMax + gapPx && b > rr.YMin - gapPx)
+                    if (IsValidFiniteRect(rr) && l < rr.XMax + 2f && r > rr.XMin - 2f && t < rr.YMax + gapPx && b > rr.YMin - gapPx)
+                        return true;
+                }
+                for (int i = 0; i < extraReservedCount; i++)
+                {
+                    var er = extraReserved[i];
+                    if (IsValidFiniteRect(er) && l < er.XMax + 2f && r > er.XMin - 2f && t < er.YMax + gapPx && b > er.YMin - gapPx)
                         return true;
                 }
                 return false;
             }
 
-            bool MembersWithinTether(Point2 groupCenter)
-            {
-                // Validate the FINAL pixel-snapped rectangle for both singletons and multi-card stacks
-                // so rounding never pushes an accepted card past tetherLimit!
-                float groupLeft = (float)Math.Round(groupCenter.X - halfW);
-                float groupTop = (float)Math.Round(groupCenter.Y - halfH);
-                var snappedGroupCenter = new Point2(groupLeft + halfW, groupTop + halfH);
-                if (EdgeDistanceToPoint(snappedGroupCenter, w, h, tilePt) > tetherLimit)
-                    return false;
-                if (stackMemberSizes != null && stackMemberSizes.Count > 1)
-                {
-                    float cursorY = groupTop;
-                    for (int i = 0; i < stackMemberSizes.Count; i++)
-                    {
-                        float cw = stackMemberSizes[i].X;
-                        float ch = stackMemberSizes[i].Y;
-                        var mc = new Point2(groupLeft + cw * 0.5f, cursorY + ch * 0.5f);
-                        if (EdgeDistanceToPoint(mc, cw, ch, tilePt) > tetherLimit)
-                            return false;
-                        cursorY += ch + stackMemberGap;
-                    }
-                }
-                return true;
-            }
-
             Point2 accepted = fallbackCenter;
             int acceptedSide = firstSide;
             PlacementSlot acceptedSlot = default;
-            bool TryLocal(float cx, float cy, int sideTag, PlacementSlot slot)
+            bool TryLocalSnapped(float l, float t, int sideTag, PlacementSlot slot)
             {
-                var cand = ClampCenter(cx, cy);
-                if (!MembersWithinTether(cand))
+                if (!AreSnappedMembersValidAndTethered(l, t, w, h, tilePt, stackMemberSizes, stackMemberGap, tetherLimit, viewW, viewH))
                     return false;
-                if (OverlapsAny(cand))
+                if (OverlapsAnySnapped(l, t))
                     return false;
-                float snappedLeft = (float)Math.Round(cand.X - halfW);
-                float snappedTop = (float)Math.Round(cand.Y - halfH);
-                accepted = new Point2(snappedLeft + halfW, snappedTop + halfH);
+                accepted = new Point2(l + halfW, t + halfH);
                 acceptedSide = sideTag;
                 acceptedSlot = slot;
                 return true;
+            }
+
+            bool TryLocal(float cx, float cy, int sideTag, PlacementSlot slot)
+            {
+                return TryLocalSnapped(SnapLeft(cx), SnapTop(cy), sideTag, slot);
             }
 
             float shiftUnitY = h + gapPx;
@@ -427,6 +529,34 @@ namespace MonsterPathPredictor.Core
                     chosenSlot = acceptedSlot;
                     hasOverlap = false;
                     return accepted;
+                }
+            }
+
+            // 5) Exact feasible vertical interval probes for multi-card stacks when discrete shifts step over it
+            if (stackMemberSizes != null && stackMemberSizes.Count > 1)
+            {
+                float prefTop = (float)Math.Round(preferredY - halfH);
+                for (int si = 0; si < 2; si++)
+                {
+                    int sTag = si == 0 ? firstSide : oppSide;
+                    float candL = SnapLeft(si == 0 ? prefSideX : oppSideX);
+                    if (!TryComputeFeasibleStackTopRange(candL, tilePt, stackMemberSizes, stackMemberGap, tetherLimit, minIntTop, maxIntTop, out float topLo, out float topHi))
+                        continue;
+                    float clampedPref = Math.Max(topLo, Math.Min(topHi, prefTop));
+                    float midTop = (float)Math.Round((topLo + topHi) * 0.5f);
+                    var slot = new PlacementSlot(PlacementSlotKind.TightSide, sTag, 0);
+                    if (TryLocalSnapped(candL, clampedPref, sTag, slot) ||
+                        TryLocalSnapped(candL, midTop, sTag, slot) ||
+                        TryLocalSnapped(candL, topLo, sTag, slot) ||
+                        TryLocalSnapped(candL, topHi, sTag, slot) ||
+                        (topLo + 1f <= topHi && TryLocalSnapped(candL, topLo + 1f, sTag, slot)) ||
+                        (topHi - 1f >= topLo && TryLocalSnapped(candL, topHi - 1f, sTag, slot)))
+                    {
+                        chosenSide = acceptedSide;
+                        chosenSlot = acceptedSlot;
+                        hasOverlap = false;
+                        return accepted;
+                    }
                 }
             }
 
@@ -557,6 +687,104 @@ namespace MonsterPathPredictor.Core
                 viewW, viewH, placed, reserved, previousSlot: default, outCenters, out groupBounds, out chosenSide, out _);
         }
 
+        private static bool ValidateStackInputs(
+            Point2 tilePt,
+            IReadOnlyList<Point2> cardSizes,
+            float stackGap,
+            float cardGap,
+            float sideGapPx,
+            float card0PrefY,
+            float maxTetherPx,
+            float viewW,
+            float viewH,
+            out float stackW,
+            out float stackH)
+        {
+            stackW = 0f;
+            stackH = 0f;
+            if (cardSizes == null || cardSizes.Count == 0 ||
+                !IsFinite(tilePt.X) || !IsFinite(tilePt.Y) ||
+                !IsFinite(stackGap) || stackGap < 0f ||
+                !IsFinite(cardGap) || cardGap < 0f ||
+                !IsFinite(sideGapPx) || sideGapPx < 0f ||
+                !IsFinite(card0PrefY) ||
+                !IsFinite(maxTetherPx) || maxTetherPx < 0f ||
+                !IsFinite(viewW) || !IsFinite(viewH) || viewW <= 0f || viewH <= 0f)
+            {
+                return false;
+            }
+            for (int i = 0; i < cardSizes.Count; i++)
+            {
+                float cw = cardSizes[i].X;
+                float ch = cardSizes[i].Y;
+                if (!IsFinite(cw) || !IsFinite(ch) || cw <= 0f || ch <= 0f)
+                    return false;
+                if (cw > stackW) stackW = cw;
+                stackH += ch;
+                if (i > 0) stackH += stackGap;
+            }
+            return IsFinite(stackW) && IsFinite(stackH) && stackW > 0f && stackH > 0f;
+        }
+
+        private static bool PlaceSameTileStackGroupInternal(
+            Point2 tilePt,
+            int preferredSide,
+            IReadOnlyList<Point2> cardSizes,
+            float stackGap,
+            float cardGap,
+            float sideGapPx,
+            float card0PrefY,
+            float maxTetherPx,
+            float viewW,
+            float viewH,
+            IReadOnlyList<LayoutRect> placed,
+            IReadOnlyList<LayoutRect> reserved,
+            IReadOnlyList<LayoutRect> extraReserved,
+            PlacementSlot previousSlot,
+            List<Point2> outCenters,
+            out LayoutRect groupBounds,
+            out int chosenSide,
+            out PlacementSlot chosenSlot)
+        {
+            outCenters?.Clear();
+            groupBounds = default;
+            chosenSide = preferredSide < 0 ? -1 : 1;
+            chosenSlot = default;
+            if (outCenters == null || !ValidateStackInputs(
+                tilePt, cardSizes, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx, viewW, viewH,
+                out float stackW, out float stackH))
+            {
+                return false;
+            }
+
+            float groupPrefY = card0PrefY - cardSizes[0].Y * 0.5f + stackH * 0.5f;
+            var groupCenter = FindLocalLandingCenterCore(
+                tilePt, preferredSide, stackW, stackH, cardGap, sideGapPx, groupPrefY, maxTetherPx,
+                viewW, viewH, placed, reserved, previousSlot, cardSizes, stackGap,
+                out chosenSide, out chosenSlot, out bool hasOverlap, extraReserved);
+            if (hasOverlap)
+                return false;
+
+            float groupLeft = (float)Math.Round(groupCenter.X - stackW * 0.5f);
+            float groupTop = (float)Math.Round(groupCenter.Y - stackH * 0.5f);
+            if (!AreSnappedMembersValidAndTethered(groupLeft, groupTop, stackW, stackH, tilePt, cardSizes, stackGap, maxTetherPx, viewW, viewH))
+                return false;
+
+            float cursorY = groupTop;
+            float maxBottom = groupTop + stackH;
+            for (int i = 0; i < cardSizes.Count; i++)
+            {
+                float cw = cardSizes[i].X;
+                float ch = cardSizes[i].Y;
+                float cardTop = (float)Math.Round(cursorY);
+                if (cardTop + ch > maxBottom) maxBottom = cardTop + ch;
+                outCenters.Add(new Point2(groupLeft + cw * 0.5f, cardTop + ch * 0.5f));
+                cursorY += ch + stackGap;
+            }
+            groupBounds = new LayoutRect(groupLeft, groupTop, stackW, maxBottom - groupTop);
+            return true;
+        }
+
         public static bool PlaceSameTileStackGroup(
             Point2 tilePt,
             int preferredSide,
@@ -576,58 +804,9 @@ namespace MonsterPathPredictor.Core
             out int chosenSide,
             out PlacementSlot chosenSlot)
         {
-            outCenters.Clear();
-            groupBounds = default;
-            chosenSide = preferredSide < 0 ? -1 : 1;
-            chosenSlot = default;
-            if (cardSizes == null || cardSizes.Count == 0)
-                return false;
-
-            float stackW = 0f;
-            float stackH = 0f;
-            for (int i = 0; i < cardSizes.Count; i++)
-            {
-                if (cardSizes[i].X > stackW) stackW = cardSizes[i].X;
-                stackH += cardSizes[i].Y;
-                if (i > 0) stackH += stackGap;
-            }
-
-            float groupPrefY = card0PrefY - cardSizes[0].Y * 0.5f + stackH * 0.5f;
-            var groupCenter = FindLocalLandingCenterCore(
-                tilePt,
-                preferredSide,
-                stackW,
-                stackH,
-                cardGap,
-                sideGapPx,
-                groupPrefY,
-                maxTetherPx,
-                viewW,
-                viewH,
-                placed,
-                reserved,
-                previousSlot,
-                cardSizes,
-                stackGap,
-                out chosenSide,
-                out chosenSlot,
-                out bool hasOverlap);
-            if (hasOverlap)
-                return false;
-
-            float groupLeft = (float)Math.Round(groupCenter.X - stackW * 0.5f);
-            float groupTop = (float)Math.Round(groupCenter.Y - stackH * 0.5f);
-            groupBounds = new LayoutRect(groupLeft, groupTop, stackW, stackH);
-
-            float cursorY = groupTop;
-            for (int i = 0; i < cardSizes.Count; i++)
-            {
-                float cw = cardSizes[i].X;
-                float ch = cardSizes[i].Y;
-                outCenters.Add(new Point2(groupLeft + cw * 0.5f, cursorY + ch * 0.5f));
-                cursorY += ch + stackGap;
-            }
-            return true;
+            return PlaceSameTileStackGroupInternal(
+                tilePt, preferredSide, cardSizes, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx,
+                viewW, viewH, placed, reserved, extraReserved: null, previousSlot, outCenters, out groupBounds, out chosenSide, out chosenSlot);
         }
 
         /// <summary>
@@ -656,53 +835,91 @@ namespace MonsterPathPredictor.Core
             out PlacementSlot chosenSlot,
             out bool hadOverlap)
         {
-            if (PlaceSameTileStackGroup(
+            return PlaceSameTileStackGroupBestEffort(
                 tilePt, preferredSide, cardSizes, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx,
-                viewW, viewH, placed, reserved, previousSlot, outCenters, out groupBounds, out chosenSide, out chosenSlot))
-            {
-                hadOverlap = false;
-                return true;
-            }
+                viewW, viewH, placed, reservedControls: reserved, markerRects: null, previousSlot,
+                outCenters, out groupBounds, out chosenSide, out chosenSlot, out hadOverlap);
+        }
 
-            outCenters.Clear();
+        /// <summary>
+        /// Places a same-tile card stack strictly within viewport bounds and <paramref name="maxTetherPx"/>,
+        /// scoring exact integer-snapped coordinates and ranking <paramref name="reservedControls"/> overlap
+        /// strictly ahead of <paramref name="markerRects"/> overlap, ahead of <paramref name="placed"/> card overlap.
+        /// Returns <c>false</c> if inputs are non-finite or no tethered in-bounds integer slot exists for the full stack.
+        /// </summary>
+        public static bool PlaceSameTileStackGroupBestEffort(
+            Point2 tilePt,
+            int preferredSide,
+            IReadOnlyList<Point2> cardSizes,
+            float stackGap,
+            float cardGap,
+            float sideGapPx,
+            float card0PrefY,
+            float maxTetherPx,
+            float viewW,
+            float viewH,
+            IReadOnlyList<LayoutRect> placed,
+            IReadOnlyList<LayoutRect> reservedControls,
+            IReadOnlyList<LayoutRect> markerRects,
+            PlacementSlot previousSlot,
+            List<Point2> outCenters,
+            out LayoutRect groupBounds,
+            out int chosenSide,
+            out PlacementSlot chosenSlot,
+            out bool hadOverlap)
+        {
+            outCenters?.Clear();
             groupBounds = default;
             int firstSide = preferredSide < 0 ? -1 : 1;
             chosenSide = firstSide;
             chosenSlot = default;
             hadOverlap = true;
-            if (cardSizes == null || cardSizes.Count == 0)
-                return false;
-
-            float stackW = 0f;
-            float stackH = 0f;
-            for (int i = 0; i < cardSizes.Count; i++)
+            if (outCenters == null || !ValidateStackInputs(
+                tilePt, cardSizes, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx, viewW, viewH,
+                out float stackW, out float stackH))
             {
-                if (cardSizes[i].X > stackW) stackW = cardSizes[i].X;
-                stackH += cardSizes[i].Y;
-                if (i > 0) stackH += stackGap;
+                return false;
+            }
+
+            if (PlaceSameTileStackGroupInternal(
+                tilePt, preferredSide, cardSizes, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx,
+                viewW, viewH, placed, reservedControls, markerRects, previousSlot,
+                outCenters, out groupBounds, out chosenSide, out chosenSlot))
+            {
+                hadOverlap = false;
+                return true;
             }
 
             const float Pad = ViewportPad;
             float halfW = stackW * 0.5f;
             float halfH = stackH * 0.5f;
-            float minX = Pad + halfW;
-            float maxX = Math.Max(minX, viewW - Pad - halfW);
-            float minY = Pad + halfH;
-            float maxY = Math.Max(minY, viewH - Pad - halfH);
+            float minIntLeft = (float)Math.Ceiling(Pad);
+            float maxIntLeft = (float)Math.Floor(viewW - Pad - stackW);
+            float minIntTop = (float)Math.Ceiling(Pad);
+            float maxIntTop = (float)Math.Floor(viewH - Pad - stackH);
+            if (maxIntLeft < minIntLeft || maxIntTop < minIntTop)
+                return false;
+
             float sideOffset = sideGapPx + halfW;
             float vertOffset = Math.Max(14f, Math.Min(20f, sideGapPx)) + halfH;
             float groupPrefY = card0PrefY - cardSizes[0].Y * 0.5f + halfH;
+            float prefTop = (float)Math.Round(groupPrefY - halfH);
             float shiftUnitY = stackH + cardGap;
             float shiftUnitX = stackW + 6f;
             float aboveY = tilePt.Y - vertOffset;
             float belowY = tilePt.Y + vertOffset;
-            float tetherLimit = Math.Max(0f, maxTetherPx);
+            float tetherLimit = maxTetherPx;
             int placedCount = placed != null ? placed.Count : 0;
-            int reservedCount = reserved != null ? reserved.Count : 0;
+            int controlCount = reservedControls != null ? reservedControls.Count : 0;
+            int markerCount = markerRects != null ? markerRects.Count : 0;
+
+            float SnapLeft(float cx) => Math.Max(minIntLeft, Math.Min(maxIntLeft, (float)Math.Round(cx - halfW)));
+            float SnapTop(float cy) => Math.Max(minIntTop, Math.Min(maxIntTop, (float)Math.Round(cy - halfH)));
 
             bool hasBest = false;
-            bool bestTethered = false;
-            double bestPenalty = double.PositiveInfinity;
+            double bestCtrlOverlap = double.PositiveInfinity;
+            double bestMarkerOverlap = double.PositiveInfinity;
+            double bestCardOverlap = double.PositiveInfinity;
             float bestEdgeDist = float.PositiveInfinity;
             float bestLeft = 0f;
             float bestTop = 0f;
@@ -710,75 +927,100 @@ namespace MonsterPathPredictor.Core
             PlacementSlot bestSlot = default;
             bool bestIsPrev = false;
 
-            void Consider(float rawCx, float rawCy, int sideTag, PlacementSlot slot, bool isPrev)
+            void ConsiderSnapped(float l, float t, int sideTag, PlacementSlot slot, bool isPrev)
             {
-                float cx = Math.Max(minX, Math.Min(maxX, rawCx));
-                float cy = Math.Max(minY, Math.Min(maxY, rawCy));
-                float l = (float)Math.Round(cx - halfW);
-                float t = (float)Math.Round(cy - halfH);
-                if (viewW >= stackW + Pad * 2f) l = Math.Max(Pad, Math.Min(viewW - Pad - stackW, l));
-                if (viewH >= stackH + Pad * 2f) t = Math.Max(Pad, Math.Min(viewH - Pad - stackH, t));
+                if (!AreSnappedMembersValidAndTethered(l, t, stackW, stackH, tilePt, cardSizes, stackGap, tetherLimit, viewW, viewH))
+                    return;
+
                 float r = l + stackW;
                 float b = t + stackH;
-
-                var snappedCenter = new Point2(l + halfW, t + halfH);
-                float edgeDist = EdgeDistanceToPoint(snappedCenter, stackW, stackH, tilePt);
-                bool tethered = edgeDist <= tetherLimit;
-                if (tethered && cardSizes.Count > 1)
+                if (cardSizes.Count > 1)
                 {
-                    float cyCur = t;
-                    for (int i = 0; i < cardSizes.Count; i++)
-                    {
-                        float cw = cardSizes[i].X;
-                        float ch = cardSizes[i].Y;
-                        if (EdgeDistanceToPoint(new Point2(l + cw * 0.5f, cyCur + ch * 0.5f), cw, ch, tilePt) > tetherLimit)
-                        {
-                            tethered = false;
-                            break;
-                        }
-                        cyCur += ch + stackGap;
-                    }
+                    float lastTop = (float)Math.Round(t + (stackH - cardSizes[cardSizes.Count - 1].Y));
+                    float lastBot = lastTop + cardSizes[cardSizes.Count - 1].Y;
+                    if (lastBot > b) b = lastBot;
                 }
+                float edgeDist = EdgeDistanceToPoint(new Point2(l + halfW, (t + b) * 0.5f), stackW, b - t, tilePt);
 
-                double penalty = 0.0;
-                for (int i = 0; i < reservedCount; i++)
-                {
-                    var rr = reserved[i];
-                    float ox = Math.Min(r, rr.XMax) - Math.Max(l, rr.XMin);
-                    if (ox <= 0f) continue;
-                    float oy = Math.Min(b, rr.YMax) - Math.Max(t, rr.YMin);
-                    if (oy > 0f) penalty += (double)ox * oy * 1000.0;
-                }
+                double ctrlOverlap = 0.0;
+                for (int i = 0; i < controlCount; i++)
+                    ctrlOverlap += RectOverlapArea(l, t, r, b, reservedControls[i]);
+
+                double markerOverlap = 0.0;
+                for (int i = 0; i < markerCount; i++)
+                    markerOverlap += RectOverlapArea(l, t, r, b, markerRects[i]);
+
+                double cardOverlap = 0.0;
                 for (int i = 0; i < placedCount; i++)
-                {
-                    var pr = placed[i];
-                    float ox = Math.Min(r, pr.XMax) - Math.Max(l, pr.XMin);
-                    if (ox <= 0f) continue;
-                    float oy = Math.Min(b, pr.YMax) - Math.Max(t, pr.YMin);
-                    if (oy > 0f) penalty += (double)ox * oy;
-                }
+                    cardOverlap += RectOverlapArea(l, t, r, b, placed[i]);
 
                 if (!hasBest)
                 {
-                    hasBest = true; bestTethered = tethered; bestPenalty = penalty; bestEdgeDist = edgeDist;
-                    bestLeft = l; bestTop = t; bestSide = sideTag; bestSlot = slot; bestIsPrev = isPrev;
+                    hasBest = true;
+                    bestCtrlOverlap = ctrlOverlap; bestMarkerOverlap = markerOverlap; bestCardOverlap = cardOverlap;
+                    bestEdgeDist = edgeDist; bestLeft = l; bestTop = t; bestSide = sideTag; bestSlot = slot; bestIsPrev = isPrev;
                     return;
                 }
-                if (tethered != bestTethered)
+
+                // Strict priority: reserved interactive UI controls -> tile markers -> placed cards -> tether distance.
+                // Never retain previousSlot over a candidate that reduces overlap with an interactive control.
+                if (ctrlOverlap < bestCtrlOverlap - 0.5)
                 {
-                    if (tethered)
-                    {
-                        bestTethered = true; bestPenalty = penalty; bestEdgeDist = edgeDist;
-                        bestLeft = l; bestTop = t; bestSide = sideTag; bestSlot = slot; bestIsPrev = isPrev;
-                    }
+                    bestCtrlOverlap = ctrlOverlap; bestMarkerOverlap = markerOverlap; bestCardOverlap = cardOverlap;
+                    bestEdgeDist = edgeDist; bestLeft = l; bestTop = t; bestSide = sideTag; bestSlot = slot; bestIsPrev = isPrev;
                     return;
                 }
-                double improveMargin = bestIsPrev ? 64.0 : 0.5;
-                if (penalty < bestPenalty - improveMargin ||
-                    (!bestIsPrev && Math.Abs(penalty - bestPenalty) <= 0.5 && edgeDist < bestEdgeDist - 0.5f))
+                if (ctrlOverlap > bestCtrlOverlap + 0.5)
+                    return;
+
+                double markerMargin = bestIsPrev ? 16.0 : 0.5;
+                if (markerOverlap < bestMarkerOverlap - markerMargin)
                 {
-                    bestPenalty = penalty; bestEdgeDist = edgeDist;
-                    bestLeft = l; bestTop = t; bestSide = sideTag; bestSlot = slot; bestIsPrev = isPrev;
+                    bestCtrlOverlap = ctrlOverlap; bestMarkerOverlap = markerOverlap; bestCardOverlap = cardOverlap;
+                    bestEdgeDist = edgeDist; bestLeft = l; bestTop = t; bestSide = sideTag; bestSlot = slot; bestIsPrev = isPrev;
+                    return;
+                }
+                if (markerOverlap > bestMarkerOverlap + 0.5)
+                    return;
+
+                double cardMargin = bestIsPrev ? 64.0 : 0.5;
+                if (cardOverlap < bestCardOverlap - cardMargin ||
+                    (!bestIsPrev && Math.Abs(cardOverlap - bestCardOverlap) <= 0.5 && edgeDist < bestEdgeDist - 0.5f))
+                {
+                    bestCtrlOverlap = ctrlOverlap; bestMarkerOverlap = markerOverlap; bestCardOverlap = cardOverlap;
+                    bestEdgeDist = edgeDist; bestLeft = l; bestTop = t; bestSide = sideTag; bestSlot = slot; bestIsPrev = isPrev;
+                }
+            }
+
+            void Consider(float rawCx, float rawCy, int sideTag, PlacementSlot slot, bool isPrev)
+            {
+                ConsiderSnapped(SnapLeft(rawCx), SnapTop(rawCy), sideTag, slot, isPrev);
+            }
+
+            void ProbeFeasibleColumn(float candL, int sideTag)
+            {
+                float l = Math.Max(minIntLeft, Math.Min(maxIntLeft, (float)Math.Round(candL)));
+                if (!TryComputeFeasibleStackTopRange(l, tilePt, cardSizes, stackGap, tetherLimit, minIntTop, maxIntTop, out float topLo, out float topHi))
+                    return;
+                var slot = new PlacementSlot(PlacementSlotKind.TightSide, sideTag, 0);
+                float clampedPref = Math.Max(topLo, Math.Min(topHi, prefTop));
+                float midTop = (float)Math.Round((topLo + topHi) * 0.5f);
+                ConsiderSnapped(l, clampedPref, sideTag, slot, isPrev: false);
+                ConsiderSnapped(l, midTop, sideTag, slot, isPrev: false);
+                ConsiderSnapped(l, topLo, sideTag, slot, isPrev: false);
+                ConsiderSnapped(l, topHi, sideTag, slot, isPrev: false);
+                if (topLo + 1f <= topHi) ConsiderSnapped(l, topLo + 1f, sideTag, slot, isPrev: false);
+                if (topHi - 1f >= topLo) ConsiderSnapped(l, topHi - 1f, sideTag, slot, isPrev: false);
+                for (int ci = 0; ci < controlCount; ci++)
+                {
+                    var rr = reservedControls[ci];
+                    if (!IsValidFiniteRect(rr)) continue;
+                    float clearAbove = (float)Math.Floor(rr.YMin - stackH);
+                    if (clearAbove >= topLo && clearAbove <= topHi)
+                        ConsiderSnapped(l, clearAbove, sideTag, slot, isPrev: false);
+                    float clearBelow = (float)Math.Ceiling(rr.YMax);
+                    if (clearBelow >= topLo && clearBelow <= topHi)
+                        ConsiderSnapped(l, clearBelow, sideTag, slot, isPrev: false);
                 }
             }
 
@@ -821,18 +1063,148 @@ namespace MonsterPathPredictor.Core
             for (int i = 0; i < LocalFarYShifts.Length; i++)
                 Consider(oppSideX, groupPrefY + LocalFarYShifts[i] * shiftUnitY, oppSide, new PlacementSlot(PlacementSlotKind.FarSide, oppSide, i), isPrev: false);
 
-            groupBounds = new LayoutRect(bestLeft, bestTop, stackW, stackH);
+            // Probe exact feasible vertical intervals across preferred/opposite/centered columns and control edges.
+            ProbeFeasibleColumn(SnapLeft(prefSideX), firstSide);
+            ProbeFeasibleColumn(SnapLeft(oppSideX), oppSide);
+            if (!hasBest || bestCtrlOverlap > 0.5)
+            {
+                ProbeFeasibleColumn(SnapLeft(tilePt.X), firstSide);
+                for (int ci = 0; ci < controlCount; ci++)
+                {
+                    var rr = reservedControls[ci];
+                    if (!IsValidFiniteRect(rr)) continue;
+                    float clearLeft = (float)Math.Floor(rr.XMin - stackW);
+                    if (clearLeft >= minIntLeft && clearLeft <= maxIntLeft)
+                        ProbeFeasibleColumn(clearLeft, -1);
+                    float clearRight = (float)Math.Ceiling(rr.XMax);
+                    if (clearRight >= minIntLeft && clearRight <= maxIntLeft)
+                        ProbeFeasibleColumn(clearRight, 1);
+                }
+            }
+
+            if (!hasBest)
+                return false;
+
             chosenSide = bestSide;
             chosenSlot = bestSlot;
             float cursorYOut = bestTop;
+            float outBottom = bestTop + stackH;
             for (int i = 0; i < cardSizes.Count; i++)
             {
                 float cw = cardSizes[i].X;
                 float ch = cardSizes[i].Y;
-                outCenters.Add(new Point2(bestLeft + cw * 0.5f, cursorYOut + ch * 0.5f));
+                float cardTop = (float)Math.Round(cursorYOut);
+                if (cardTop + ch > outBottom) outBottom = cardTop + ch;
+                outCenters.Add(new Point2(bestLeft + cw * 0.5f, cardTop + ch * 0.5f));
                 cursorYOut += ch + stackGap;
             }
+            groupBounds = new LayoutRect(bestLeft, bestTop, stackW, outBottom - bestTop);
             return true;
+        }
+
+        public sealed class SameTileSubStackPlacement
+        {
+            public int StartIndex;
+            public int Count;
+            public LayoutRect Bounds;
+            public int ChosenSide;
+            public Point2[] Centers = Array.Empty<Point2>();
+        }
+
+        /// <summary>
+        /// Splits an oversized or untetherable same-tile card group into viewport-bounded, tether-valid local
+        /// sub-stacks grouped into display pages (pairing opposite-side non-overlapping sub-stacks onto one page
+        /// whenever possible so siblings stay beside their tile without breaking viewport or tether bounds).
+        /// </summary>
+        public static List<List<SameTileSubStackPlacement>> PartitionSameTileStackGroups(
+            Point2 tilePt,
+            int preferredSide,
+            IReadOnlyList<Point2> cardSizes,
+            IReadOnlyList<float> cardPrefYs,
+            float stackGap,
+            float cardGap,
+            float sideGapPx,
+            float maxTetherPx,
+            float viewW,
+            float viewH,
+            IReadOnlyList<LayoutRect> placed,
+            IReadOnlyList<LayoutRect> reservedControls,
+            IReadOnlyList<LayoutRect> markerRects)
+        {
+            var pages = new List<List<SameTileSubStackPlacement>>(2);
+            if (cardSizes == null || cardSizes.Count == 0 ||
+                !IsFinite(tilePt.X) || !IsFinite(tilePt.Y) ||
+                !IsFinite(viewW) || !IsFinite(viewH) || viewW <= 0f || viewH <= 0f)
+            {
+                return pages;
+            }
+
+            int n = cardSizes.Count;
+            int firstSide = preferredSide < 0 ? -1 : 1;
+            var sliceSizes = new List<Point2>(n);
+            var centersBuf = new List<Point2>(n);
+            var tempPlaced = new List<LayoutRect>((placed != null ? placed.Count : 0) + 1);
+            int cursor = 0;
+
+            bool TryFitLargestSlice(int start, int side, IReadOnlyList<LayoutRect> curPlaced, out SameTileSubStackPlacement sub)
+            {
+                sub = null;
+                float prefY = (cardPrefYs != null && start < cardPrefYs.Count && IsFinite(cardPrefYs[start]))
+                    ? cardPrefYs[start]
+                    : tilePt.Y;
+                for (int take = n - start; take >= 1; take--)
+                {
+                    sliceSizes.Clear();
+                    for (int k = 0; k < take; k++) sliceSizes.Add(cardSizes[start + k]);
+                    if (PlaceSameTileStackGroupBestEffort(
+                        tilePt, side, sliceSizes, stackGap, cardGap, sideGapPx, prefY, maxTetherPx,
+                        viewW, viewH, curPlaced, reservedControls, markerRects, default,
+                        centersBuf, out LayoutRect bounds, out int chosenSide, out _, out _))
+                    {
+                        sub = new SameTileSubStackPlacement
+                        {
+                            StartIndex = start,
+                            Count = take,
+                            Bounds = bounds,
+                            ChosenSide = chosenSide,
+                            Centers = centersBuf.ToArray()
+                        };
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            while (cursor < n)
+            {
+                if (!TryFitLargestSlice(cursor, firstSide, placed, out var firstSub))
+                {
+                    // Skip unplaceable individual card (e.g. non-finite or wider/taller than viewport).
+                    cursor++;
+                    continue;
+                }
+                var page = new List<SameTileSubStackPlacement>(2) { firstSub };
+                cursor += firstSub.Count;
+
+                if (cursor < n)
+                {
+                    tempPlaced.Clear();
+                    if (placed != null)
+                    {
+                        for (int i = 0; i < placed.Count; i++) tempPlaced.Add(placed[i]);
+                    }
+                    tempPlaced.Add(firstSub.Bounds);
+                    int oppSide = -firstSub.ChosenSide;
+                    if (TryFitLargestSlice(cursor, oppSide, tempPlaced, out var secondSub) &&
+                        !secondSub.Bounds.Intersects(firstSub.Bounds))
+                    {
+                        page.Add(secondSub);
+                        cursor += secondSub.Count;
+                    }
+                }
+                pages.Add(page);
+            }
+            return pages;
         }
 
         /// <summary>

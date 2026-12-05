@@ -44,26 +44,41 @@ namespace MonsterPathPredictor.OverlayPreview
             }
         }
 
-        private CardBox StyledCard(string text, int fontSize, Color accent, bool compact, float maxW, float maxH, Style style, LandingThreatSeverity sev, bool hasTitle)
+        private CardBox StyledCard(
+            string text,
+            int fontSize,
+            Color accent,
+            bool quietSafe,
+            float maxW,
+            float maxH,
+            Style style,
+            LandingThreatSeverity sev,
+            bool hasTitle,
+            bool compactLandingCards = false)
         {
             bool quiet = style == Style.QuietSafe || style == Style.QuietBadge;
+            int lineSpacing = compactLandingCards ? OverlayTokens.CompactCardLineSpacing : OverlayTokens.CardLineSpacing;
             var box = new CardBox
             {
-                Compact = compact,
+                Compact = quietSafe,
                 Quiet = quiet,
                 Severity = sev,
-                PadX = compact ? OverlayTokens.QuietPadX : OverlayTokens.CardPadX,
-                PadY = compact ? OverlayTokens.QuietPadY : OverlayTokens.CardPadY,
-                LineSpacing = OverlayTokens.CardLineSpacing,
-                Outline = OverlayTokens.CardOutline,
+                PadX = quietSafe
+                    ? (compactLandingCards ? OverlayTokens.CompactQuietPadX : OverlayTokens.QuietPadX)
+                    : (compactLandingCards ? OverlayTokens.CompactCardPadX : OverlayTokens.CardPadX),
+                PadY = quietSafe
+                    ? (compactLandingCards ? OverlayTokens.CompactQuietPadY : OverlayTokens.QuietPadY)
+                    : (compactLandingCards ? OverlayTokens.CompactCardPadY : OverlayTokens.CardPadY),
+                LineSpacing = lineSpacing,
+                Outline = compactLandingCards ? OverlayTokens.CompactCardOutline : OverlayTokens.CardOutline,
                 BorderWidth = quiet ? OverlayTokens.QuietBorderWidth : OverlayTokens.CardBorderWidth,
                 Border = WithAlpha(accent, quiet ? OverlayTokens.QuietBorderAlpha : OverlayTokens.CardBorderAlpha),
                 Fill = ToColor(quiet ? OverlayTokens.QuietBg : OverlayTokens.CardBg)
             };
-            var fit = LandingCardSizer.Fit(text, fontSize, compact, box.PadX, box.PadY, maxW, maxH,
+            var fit = LandingCardSizer.Fit(text, fontSize, quietSafe, box.PadX, box.PadY, maxW, maxH,
                 (string cand, int eff, bool single, out float w, out float h) =>
                 {
-                    _te.Measure(ToPv(StyleFor(cand, style, sev, hasTitle), eff), eff, OverlayTokens.CardLineSpacing, out w, out h);
+                    _te.Measure(ToPv(StyleFor(cand, style, sev, hasTitle), eff), eff, lineSpacing, out w, out h);
                     return true;
                 });
             box.Ok = fit.MeasureOk;
@@ -75,6 +90,52 @@ namespace MonsterPathPredictor.OverlayPreview
             box.EffFont = fit.EffectiveFont;
             box.Lines = ToPv(StyleFor(fit.RenderedText, style, sev, hasTitle), fit.EffectiveFont);
             return box;
+        }
+
+        private CardBox StyledCardWithLocalOverflow(
+            string text,
+            int fontSize,
+            Color accent,
+            bool quietSafe,
+            float maxW,
+            float maxH,
+            Style style,
+            LandingThreatSeverity sev,
+            bool hasTitle,
+            bool compactLandingCards,
+            out bool rawClipped,
+            out int pageCount,
+            out bool effHasTitle)
+        {
+            effHasTitle = hasTitle;
+            pageCount = 1;
+            var box = StyledCard(text, fontSize, accent, quietSafe, maxW, maxH, style, sev, hasTitle, compactLandingCards);
+            rawClipped = box.Ok && box.Clipped;
+            if (!rawClipped) return box;
+
+            int lineSpacing = compactLandingCards ? OverlayTokens.CompactCardLineSpacing : OverlayTokens.CardLineSpacing;
+            float vpMaxW = Math.Max(maxW, _viewW - 12f);
+            float vpMaxH = Math.Max(maxH, _viewH - 12f);
+            string titleLine = null;
+            if (hasTitle && text != null)
+            {
+                int nl = text.IndexOf('\n');
+                titleLine = nl >= 0 ? text.Substring(0, nl) : text;
+            }
+            var plan = LandingCardSizer.FitOrPaginate(
+                text, fontSize, quietSafe, hasTitle, box.PadX, box.PadY, maxW, maxH, vpMaxW, vpMaxH,
+                (string cand, int eff, bool single, out float w, out float h) =>
+                {
+                    bool candHasTitle = hasTitle && (titleLine == null || cand.StartsWith(titleLine, StringComparison.Ordinal));
+                    _te.Measure(ToPv(StyleFor(cand, style, sev, candHasTitle), eff), eff, lineSpacing, out w, out h);
+                    return true;
+                });
+            if (!plan.MeasureOk || plan.Pages == null || plan.Pages.Count == 0)
+                return box;
+
+            pageCount = plan.Pages.Count;
+            effHasTitle = plan.PagesHaveTitleRow;
+            return StyledCard(plan.Pages[0], plan.EffectiveFont, accent, quietSafe, plan.EffectiveMaxWidth, plan.EffectiveMaxHeight, style, sev, plan.PagesHaveTitleRow, compactLandingCards);
         }
 
         /// <summary>Mirror of DashedOverlayRenderer.DrawLandingSeverityMarker.</summary>
@@ -94,8 +155,9 @@ namespace MonsterPathPredictor.OverlayPreview
         public void RenderCurrent(Scenario sc)
         {
             var tier = OverlayTokens.ResolveTier(_viewW, _viewH);
-            float maxCardW = OverlayTokens.MaxCardWidth(_viewW, tier);
-            float maxCardH = OverlayTokens.MaxCardHeight(_viewH);
+            bool compactCards = _compactLandingCards;
+            float maxCardW = OverlayTokens.MaxCardWidth(_viewW, tier, compactCards);
+            float maxCardH = OverlayTokens.MaxCardHeight(_viewH, compactCards);
             var visible = new List<(LandingTileThreatSummary S, PointF Pt, Color Accent, int Tag)>();
             var markers = new List<(int LandId, PointF Pt, LandingThreatSeverity Sev, Color Accent)>();
             int riskCount = 0;
@@ -123,22 +185,35 @@ namespace MonsterPathPredictor.OverlayPreview
                 Marker(m.Pt, m.Sev, m.Accent);
                 markerReserved.Add(new LayoutRect(m.Pt.X - 8f, m.Pt.Y - 8f, 16f, 16f));
             }
-            int cardFont = OverlayTokens.CardBodyFont(SettingsFontSize, tier);
-            Log.Add("tier=" + tier + " cardFont=" + cardFont + " visible=" + visible.Count + " risk=" + riskCount);
+            int cardFont = OverlayTokens.CardBodyFont(SettingsFontSize, tier, compactCards);
+            int quietFont = OverlayTokens.QuietSafeFont(cardFont, compactCards);
+            float riskPadY = compactCards ? OverlayTokens.CompactCardPadY : OverlayTokens.CardPadY;
+            float stackGap = compactCards ? OverlayTokens.CompactStackGap : OverlayTokens.StackGap;
+            float cardGap = compactCards ? OverlayTokens.CompactCardGap : OverlayTokens.CardGap;
+            float sideGap = compactCards ? OverlayTokens.CompactSideGap : OverlayTokens.SideGap;
+            Log.Add("tier=" + tier + " compactCards=" + compactCards + " cardFont=" + cardFont + " maxW=" + maxCardW + " maxH=" + maxCardH + " visible=" + visible.Count + " risk=" + riskCount);
 
             var prepared = new List<(CardBox Card, int LandId, PointF Pt, Color Accent, bool Quiet, LandingThreatSeverity Sev, float PrefY)>();
             var groupLandIds = new List<int>();
             int overlappedGroups = 0;
+            int rawClippedCards = 0;
+            int paginatedCards = 0;
+            int stillClippedCards = 0;
             float maxTether = OverlayPlacement.MaxLandingCardTetherPx(_viewW, _viewH);
             foreach (var item in visible)
             {
                 bool quiet = item.S.IsSafe && !item.S.IsConditionalOnCurrentStatus;
                 bool hasTitle = false;
                 string text = quiet ? LandingCardStyler.BuildQuietSafeText(item.S) : LandingCardStyler.BuildRiskCardText(item.S, out hasTitle, _hideDirectDamage);
-                var card = StyledCard(text, quiet ? Math.Max(10, cardFont - 1) : cardFont, item.Accent, quiet, maxCardW, maxCardH,
-                    quiet ? Style.QuietSafe : Style.RiskCard, item.S.Severity, hasTitle);
+                var card = StyledCardWithLocalOverflow(
+                    text, quiet ? quietFont : cardFont, item.Accent, quiet, maxCardW, maxCardH,
+                    quiet ? Style.QuietSafe : Style.RiskCard, item.S.Severity, hasTitle, compactCards,
+                    out bool rawClipped, out int pageCount, out bool effHasTitle);
                 if (!card.Ok) continue;
-                float prefY = quiet ? item.Pt.Y - 6f : OverlayTokens.CardCenterYForTitleRow(item.Pt.Y, card.H, OverlayTokens.CardPadY, cardFont);
+                if (rawClipped) rawClippedCards++;
+                if (pageCount > 1) paginatedCards++;
+                if (card.Clipped) stillClippedCards++;
+                float prefY = (quiet || !effHasTitle) ? item.Pt.Y - 6f : OverlayTokens.CardCenterYForTitleRow(item.Pt.Y, card.H, riskPadY, card.EffFont);
                 prepared.Add((card, item.S.CandidateLandId, item.Pt, item.Accent, quiet, item.S.Severity, prefY));
                 if (!groupLandIds.Contains(item.S.CandidateLandId)) groupLandIds.Add(item.S.CandidateLandId);
             }
@@ -147,6 +222,7 @@ namespace MonsterPathPredictor.OverlayPreview
             {
                 var idxs = new List<int>();
                 var sizes = new List<Point2>();
+                var prefYs = new List<float>();
                 float maxW = 0f;
                 PointF pt = default;
                 float prefY0 = 0f;
@@ -160,15 +236,34 @@ namespace MonsterPathPredictor.OverlayPreview
                     if (idxs.Count == 0) { pt = p.Pt; prefY0 = p.PrefY; }
                     idxs.Add(i);
                     sizes.Add(new Point2(p.Card.W, p.Card.H));
+                    prefYs.Add(p.PrefY);
                     if (p.Card.W > maxW) maxW = p.Card.W;
                     int rank = LandingTileThreatSummary.SeverityRank(p.Sev);
                     if (rank > worstRank) { worstRank = rank; leaderAccent = p.Accent; leaderQuiet = p.Quiet; }
                 }
-                int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(pt.X, maxW, 20f, _viewW, 0, preferLeftDefault: false);
+                int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(pt.X, maxW, sideGap, _viewW, 0, preferLeftDefault: false);
                 if (!OverlayPlacement.PlaceSameTileStackGroupBestEffort(
-                    new Point2(pt.X, pt.Y), prefSide, sizes, OverlayTokens.StackGap, OverlayTokens.CardGap, 20f, prefY0,
-                    maxTether, _viewW, _viewH, _placed, markerReserved, default, centers, out LayoutRect bounds, out _, out _, out bool hadOverlap))
+                    new Point2(pt.X, pt.Y), prefSide, sizes, stackGap, cardGap, sideGap, prefY0,
+                    maxTether, _viewW, _viewH, _placed, reservedControls: null, markerRects: markerReserved, default,
+                    centers, out LayoutRect bounds, out _, out _, out bool hadOverlap))
                 {
+                    if (idxs.Count > 1)
+                    {
+                        var pages = OverlayPlacement.PartitionSameTileStackGroups(
+                            new Point2(pt.X, pt.Y), prefSide, sizes, prefYs, stackGap, cardGap, sideGap,
+                            maxTether, _viewW, _viewH, _placed, reservedControls: null, markerRects: markerReserved);
+                        if (pages.Count > 0)
+                        {
+                            foreach (var sub in pages[0])
+                            {
+                                for (int k = 0; k < sub.Count; k++)
+                                    PlaceBox(prepared[idxs[sub.StartIndex + k]].Card, sub.Centers[k]);
+                                var scCenter = new Point2(sub.Bounds.CenterX, sub.Bounds.CenterY);
+                                if (leaderQuiet) Leader(pt, scCenter, sub.Bounds.Width, sub.Bounds.Height, leaderAccent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
+                                else Leader(pt, scCenter, sub.Bounds.Width, sub.Bounds.Height, leaderAccent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
+                            }
+                        }
+                    }
                     continue;
                 }
                 if (hadOverlap) overlappedGroups++;
@@ -177,9 +272,9 @@ namespace MonsterPathPredictor.OverlayPreview
                 if (leaderQuiet) Leader(pt, gc, bounds.Width, bounds.Height, leaderAccent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
                 else Leader(pt, gc, bounds.Width, bounds.Height, leaderAccent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
             }
-            Log.Add(overlappedGroups > 0
-                ? "current: expanded cards (best-effort overlap=" + overlappedGroups + ")"
-                : "current: expanded cards");
+            Log.Add("current: expanded cards" +
+                    (overlappedGroups > 0 ? " (best-effort overlap=" + overlappedGroups + ")" : string.Empty) +
+                    (rawClippedCards > 0 ? " rawClipped=" + rawClippedCards + " paginated=" + paginatedCards + " stillClipped=" + stillClippedCards : string.Empty));
         }
 
         private void CurrentDense(List<(LandingTileThreatSummary S, PointF Pt, Color Accent, int Tag)> visible, int cardFont, List<LayoutRect> markerReserved)

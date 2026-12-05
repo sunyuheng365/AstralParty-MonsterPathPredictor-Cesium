@@ -18,7 +18,9 @@ namespace MonsterPathPredictor.OverlayPreview
         private static int Main(string[] args)
         {
             string outDir = Path.GetFullPath(args.Length > 0 ? args[0] : "preview-out");
-            string which = args.Length > 1 ? args[1] : "both"; // before | after | both
+            string which = args.Length > 1 ? args[1] : "both"; // before | after | both | glass | compact
+            bool compactFlag = args.Any(a => string.Equals(a, "--compact", StringComparison.OrdinalIgnoreCase)) ||
+                               string.Equals(which, "compact", StringComparison.OrdinalIgnoreCase);
             Directory.CreateDirectory(outDir);
             var report = new StringBuilder();
             report.AppendLine("# Overlay offline preview report");
@@ -51,7 +53,18 @@ namespace MonsterPathPredictor.OverlayPreview
                     if (which == "before" || which == "both")
                         images.Add(("改动前 b34b1eb", RenderScene(te, sc, PreviewProfile.Baseline, report)));
                     if (which == "after" || which == "both")
-                        images.Add(("改动后 工作区", RenderScene(te, sc, PreviewProfile.Current, report)));
+                        images.Add((compactFlag ? "改动后 紧凑样式" : "改动后 工作区", RenderScene(te, sc, PreviewProfile.Current, report, compactFlag)));
+                    if (string.Equals(which, "compact", StringComparison.OrdinalIgnoreCase))
+                    {
+                        using (var normalBmp = RenderScene(te, sc, PreviewProfile.Current, report, compactLandingCards: false))
+                        using (var compactBmp = RenderScene(te, sc, PreviewProfile.Current, report, compactLandingCards: true))
+                        using (var cmp = SimpleSideBySide(te, normalBmp, compactBmp, sc.Title + " · 标准样式", "compactLandingCards=false", sc.Title + " · 紧凑样式", "compactLandingCards=true（更小字号/边距/宽高 + 本地分页）"))
+                        {
+                            normalBmp.Save(Path.Combine(outDir, sc.Id + ".normal.png"), ImageFormat.Png);
+                            compactBmp.Save(Path.Combine(outDir, sc.Id + ".compact.png"), ImageFormat.Png);
+                            cmp.Save(Path.Combine(outDir, sc.Id + ".compact-compare.png"), ImageFormat.Png);
+                        }
+                    }
                     foreach (var img in images)
                     {
                         string suffix = img.Label.StartsWith("改动前") ? "before" : "after";
@@ -166,7 +179,8 @@ namespace MonsterPathPredictor.OverlayPreview
             LandingCardVisualStyle style,
             bool simulateLiveBackdrop,
             LandingCardGlassTone tone = LandingCardGlassTone.White,
-            bool hideDirectDamage = false)
+            bool hideDirectDamage = false,
+            bool compactLandingCards = false)
         {
             var bmp = new Bitmap(sc.ViewW, sc.ViewH, PixelFormat.Format32bppArgb);
             Bitmap blurred = null;
@@ -186,7 +200,7 @@ namespace MonsterPathPredictor.OverlayPreview
                 {
                     g.SmoothingMode = SmoothingMode.AntiAlias;
                     g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-                    var ov = new PreviewOverlay(te, PreviewProfile.Current, sc.ViewW, sc.ViewH, style, blurred, tone, hideDirectDamage);
+                    var ov = new PreviewOverlay(te, PreviewProfile.Current, sc.ViewW, sc.ViewH, style, blurred, tone, hideDirectDamage, compactLandingCards);
                     ov.RenderCurrent(sc);
                     ov.Flush(g);
                 }
@@ -281,7 +295,7 @@ namespace MonsterPathPredictor.OverlayPreview
             return bmp;
         }
 
-        private static Bitmap RenderScene(TextEngine te, Scenario sc, PreviewProfile profile, StringBuilder report)
+        private static Bitmap RenderScene(TextEngine te, Scenario sc, PreviewProfile profile, StringBuilder report, bool compactLandingCards = false)
         {
             var bmp = new Bitmap(sc.ViewW, sc.ViewH, PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(bmp))
@@ -289,11 +303,11 @@ namespace MonsterPathPredictor.OverlayPreview
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
                 DrawBoard(te, g, sc);
-                var ov = new PreviewOverlay(te, profile, sc.ViewW, sc.ViewH);
+                var ov = new PreviewOverlay(te, profile, sc.ViewW, sc.ViewH, compactLandingCards: compactLandingCards);
                 if (profile == PreviewProfile.Baseline) ov.RenderBaseline(sc);
                 else ov.RenderCurrent(sc);
                 ov.Flush(g);
-                report.AppendLine("- " + profile + ": " + string.Join("; ", ov.Log));
+                report.AppendLine("- " + profile + (compactLandingCards ? " (compact)" : string.Empty) + ": " + string.Join("; ", ov.Log));
             }
             return bmp;
         }

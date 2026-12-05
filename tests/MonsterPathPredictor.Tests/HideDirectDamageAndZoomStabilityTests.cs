@@ -894,6 +894,122 @@ namespace MonsterPathPredictor.Tests
         }
 
         [Fact]
+        public void PlaceSameTileStackGroupBestEffort_FitsFeasibleInterval_RejectsOverflow_AndPartitionsLocally()
+        {
+            const float viewW = 800f;
+            const float viewH = 480f;
+            float tether = OverlayPlacement.MaxLandingCardTetherPx(viewW, viewH); // 76.8px
+            var tilePt = new Point2(400f, 166f);
+            var mixed = new[] { new Point2(200f, 28f), new Point2(200f, 77f), new Point2(200f, 163f) };
+            var centers = new List<Point2>();
+
+            // Astra R1 M3: mixed stack (28, 77, 163) at (400, 166) fits inside tether via feasible vertical interval!
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                tilePt, 1, mixed, 4f, 6f, 20f, tilePt.Y, tether, viewW, viewH,
+                null, null, null, default, centers, out LayoutRect bStrict, out _, out _, out bool ovStrict));
+            Assert.False(ovStrict);
+            Assert.Equal(3, centers.Count);
+            Assert.True(bStrict.Y >= OverlayPlacement.ViewportPad && bStrict.YMax <= viewH - OverlayPlacement.ViewportPad);
+            for (int i = 0; i < 3; i++)
+                Assert.True(OverlayPlacement.EdgeDistanceToPoint(centers[i], mixed[i].X, mixed[i].Y, tilePt) <= tether + 0.001f);
+
+            // Crowded fallback also finds tethered feasible interval!
+            var blanket = new[] { new LayoutRect(0f, 0f, viewW, viewH) };
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                tilePt, 1, mixed, 4f, 6f, 20f, tilePt.Y, tether, viewW, viewH,
+                blanket, null, null, default, centers, out LayoutRect bCrowd, out _, out _, out bool ovCrowd));
+            Assert.True(ovCrowd);
+            Assert.True(bCrowd.Y >= OverlayPlacement.ViewportPad && bCrowd.YMax <= viewH - OverlayPlacement.ViewportPad);
+            for (int i = 0; i < 3; i++)
+                Assert.True(OverlayPlacement.EdgeDistanceToPoint(centers[i], mixed[i].X, mixed[i].Y, tilePt) <= tether + 0.001f);
+
+            // Astra R1 M3: three 190px cards (578px > 472px viewport) MUST fail rigid stack placement and partition locally.
+            var tallThree = new[] { new Point2(200f, 190f), new Point2(200f, 190f), new Point2(200f, 190f) };
+            Assert.False(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                new Point2(400f, 240f), 1, tallThree, 4f, 6f, 20f, 240f, tether, viewW, viewH,
+                null, null, null, default, centers, out _, out _, out _, out _));
+
+            var centerPages = OverlayPlacement.PartitionSameTileStackGroups(
+                new Point2(400f, 240f), 1, tallThree, new[] { 240f, 240f, 240f },
+                4f, 6f, 20f, tether, viewW, viewH, null, null, null);
+            Assert.Single(centerPages);
+            Assert.Equal(2, centerPages[0].Count);
+            Assert.False(centerPages[0][0].Bounds.Intersects(centerPages[0][1].Bounds));
+
+            var edgePages = OverlayPlacement.PartitionSameTileStackGroups(
+                new Point2(400f, 50f), 1, tallThree, new[] { 50f, 50f, 50f },
+                4f, 6f, 20f, tether, viewW, viewH, null, null, null);
+            Assert.True(edgePages.Count >= 2);
+            var seen = new HashSet<int>();
+            foreach (var pg in edgePages)
+            {
+                foreach (var sub in pg)
+                {
+                    Assert.True(sub.Bounds.X >= OverlayPlacement.ViewportPad && sub.Bounds.XMax <= viewW - OverlayPlacement.ViewportPad);
+                    Assert.True(sub.Bounds.Y >= OverlayPlacement.ViewportPad && sub.Bounds.YMax <= viewH - OverlayPlacement.ViewportPad);
+                    for (int k = 0; k < sub.Count; k++)
+                    {
+                        seen.Add(sub.StartIndex + k);
+                        Assert.True(OverlayPlacement.EdgeDistanceToPoint(sub.Centers[k], 200f, 190f, new Point2(400f, 50f)) <= tether + 0.001f);
+                    }
+                }
+            }
+            Assert.Equal(3, seen.Count);
+        }
+
+        [Fact]
+        public void PlaceSameTileStackGroupBestEffort_PrioritizesControlsOverMarkers_AndRejectsNonFiniteOrUnaligned()
+        {
+            // Astra R1 M4: reserved touch control strictly beats tile markers regardless of marker overlap area.
+            const float viewW = 800f;
+            const float viewH = 480f;
+            float tether = OverlayPlacement.MaxLandingCardTetherPx(viewW, viewH);
+            var cornerTile = new Point2(786f, 6f);
+            var card = new[] { new Point2(211f, 91f) };
+            var controls = new[] { new LayoutRect(720f, 4f, 76f, 36f) };
+            var markers = new[] { new LayoutRect(500f, 4f, 215f, 91f), new LayoutRect(570f, 40f, 220f, 91f) };
+            var centers = new List<Point2>();
+
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                cornerTile, -1, card, 4f, 6f, 20f, cornerTile.Y, tether, viewW, viewH,
+                null, controls, markers, default, centers, out LayoutRect chosen, out _, out _, out bool hadOv));
+            Assert.True(hadOv);
+            Assert.False(chosen.Intersects(controls[0]), $"Expected zero control overlap, got bounds=({chosen.X},{chosen.Y},{chosen.Width},{chosen.Height}).");
+            Assert.True(OverlayPlacement.EdgeDistanceToPoint(centers[0], 211f, 91f, cornerTile) <= tether + 0.001f);
+
+            // Astra R1 L2: non-finite inputs fail cleanly; fractional viewport width uses exact integer rect matching PlacePill.
+            Assert.False(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                new Point2(float.NaN, 100f), 1, card, 4f, 6f, 20f, 100f, tether, viewW, viewH,
+                null, null, null, default, centers, out _, out _, out _, out _));
+            Assert.Empty(centers);
+            Assert.False(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                new Point2(100f, 100f), 1, new[] { new Point2(float.PositiveInfinity, 40f) }, 4f, 6f, 20f, 100f, tether, viewW, viewH,
+                null, null, null, default, centers, out _, out _, out _, out _));
+
+            const float fracViewW = 300.6f;
+            var smallCard = new[] { new Point2(100f, 40f) };
+            var blanket = new[] { new LayoutRect(0f, 0f, fracViewW, 240f) };
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                new Point2(290f, 120f), 1, smallCard, 4f, 6f, 20f, 120f, 80f, fracViewW, 240.4f,
+                blanket, null, null, default, centers, out LayoutRect snapped, out _, out _, out _));
+            Assert.Equal((float)Math.Round(snapped.X), snapped.X);
+            Assert.Equal((float)Math.Round(snapped.Y), snapped.Y);
+            Assert.Equal(snapped.X, (float)Math.Round(centers[0].X - smallCard[0].X * 0.5f));
+            Assert.Equal(snapped.Y, (float)Math.Round(centers[0].Y - smallCard[0].Y * 0.5f));
+            Assert.True(snapped.XMax <= fracViewW - OverlayPlacement.ViewportPad);
+
+            // Zero warm heap allocation check on crowded best-effort placement
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 50; i++)
+            {
+                OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                    cornerTile, -1, card, 4f, 6f, 20f, cornerTile.Y, tether, viewW, viewH,
+                    blanket, controls, markers, default, centers, out _, out _, out _, out _);
+            }
+            Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - before);
+        }
+
+        [Fact]
         public void CompactLandingCards_ShrinksTokens_PersistsViaPatch_AndAppearsInStyleDisplaySection()
         {
             Assert.True(OverlayTokens.CardBodyFont(18, OverlayDensityTier.Wide, compact: true) <

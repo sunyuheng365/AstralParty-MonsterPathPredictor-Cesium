@@ -83,33 +83,91 @@ namespace MonsterPathPredictor.Core
     {
         public const string BadgeChildName = "mpp-pursuit-risk-badge";
 
-        private static readonly OverlayRgba DefaultPillFill = new OverlayRgba(0.05f, 0.07f, 0.12f, 0.90f);
-        private static readonly OverlayRgba SafePillFill = new OverlayRgba(0.04f, 0.09f, 0.07f, 0.86f);
-        private static readonly OverlayRgba TextOutline = new OverlayRgba(0.00f, 0.00f, 0.00f, 0.95f);
+        private static readonly OverlayRgba DefaultPillFill = new OverlayRgba(0.05f, 0.07f, 0.12f, 0.96f);
+        private static readonly OverlayRgba SafePillFill = new OverlayRgba(0.04f, 0.10f, 0.07f, 0.95f);
+        private static readonly OverlayRgba TextOutline = new OverlayRgba(0.00f, 0.00f, 0.00f, 0.00f);
 
-        public static string FormatBadgeLabel(LandingThreatSeverity severity)
+        private static readonly string[] CachedFullLabels =
         {
-            return OverlayTokens.SeverityGlyph(severity) + OverlayTokens.SeverityLabel(severity);
-        }
+            OverlayTokens.SeverityGlyph(LandingThreatSeverity.Safe) + OverlayTokens.SeverityLabel(LandingThreatSeverity.Safe),
+            OverlayTokens.SeverityGlyph(LandingThreatSeverity.Low) + OverlayTokens.SeverityLabel(LandingThreatSeverity.Low),
+            OverlayTokens.SeverityGlyph(LandingThreatSeverity.Medium) + OverlayTokens.SeverityLabel(LandingThreatSeverity.Medium),
+            OverlayTokens.SeverityGlyph(LandingThreatSeverity.High) + OverlayTokens.SeverityLabel(LandingThreatSeverity.High),
+            OverlayTokens.SeverityGlyph(LandingThreatSeverity.Uncertain) + OverlayTokens.SeverityLabel(LandingThreatSeverity.Uncertain)
+        };
 
-        public static AssaultGateBadgeVisual BuildBadgeVisual(LandingThreatSeverity severity)
+        private static readonly AssaultGateBadgeVisual[] CachedVisuals =
+        {
+            CreateVisual(LandingThreatSeverity.Safe, CachedFullLabels[0]),
+            CreateVisual(LandingThreatSeverity.Low, CachedFullLabels[1]),
+            CreateVisual(LandingThreatSeverity.Medium, CachedFullLabels[2]),
+            CreateVisual(LandingThreatSeverity.High, CachedFullLabels[3]),
+            CreateVisual(LandingThreatSeverity.Uncertain, CachedFullLabels[4])
+        };
+
+        private static AssaultGateBadgeVisual CreateVisual(LandingThreatSeverity severity, string label)
         {
             var accent = OverlayTokens.SeverityColor(severity, lightSurface: false);
             var fill = severity == LandingThreatSeverity.Safe ? SafePillFill : DefaultPillFill;
-            float borderAlpha = severity == LandingThreatSeverity.Safe ? 0.72f : 0.88f;
+            float borderAlpha = severity == LandingThreatSeverity.Safe ? 0.88f : 0.96f;
             return new AssaultGateBadgeVisual(
                 severity,
-                FormatBadgeLabel(severity),
-                accent,
+                label,
+                accent.WithAlpha(1.00f),
                 accent.WithAlpha(borderAlpha),
                 fill,
                 TextOutline);
         }
 
+        private static int SeveritySlotIndex(LandingThreatSeverity severity)
+        {
+            switch (severity)
+            {
+                case LandingThreatSeverity.Safe: return 0;
+                case LandingThreatSeverity.Low: return 1;
+                case LandingThreatSeverity.Medium: return 2;
+                case LandingThreatSeverity.High: return 3;
+                default: return 4;
+            }
+        }
+
+        public static string FormatBadgeLabel(LandingThreatSeverity severity)
+        {
+            return CachedFullLabels[SeveritySlotIndex(severity)];
+        }
+
+        public static string FormatCompactBadgeLabel(LandingThreatSeverity severity)
+        {
+            return OverlayTokens.SeverityLabel(severity);
+        }
+
+        public static AssaultGateBadgeVisual BuildBadgeVisual(LandingThreatSeverity severity)
+        {
+            return CachedVisuals[SeveritySlotIndex(severity)];
+        }
+
+        /// <summary>
+        /// Downgrades an otherwise-<see cref="LandingThreatSeverity.Safe"/> tile severity to
+        /// <see cref="LandingThreatSeverity.Uncertain"/> when the threat roster is incomplete or ambiguous,
+        /// while preserving already-established <c>Low</c>/<c>Medium</c>/<c>High</c> risk levels.
+        /// </summary>
+        public static LandingThreatSeverity ResolveDisplayedSeverity(
+            LandingTileThreatSummary summary,
+            bool threatRosterIncomplete)
+        {
+            if (summary == null) return LandingThreatSeverity.Uncertain;
+            var sev = summary.Severity;
+            return (threatRosterIncomplete && sev == LandingThreatSeverity.Safe)
+                ? LandingThreatSeverity.Uncertain
+                : sev;
+        }
+
         /// <summary>
         /// Suppresses a stale <c>ShowMonsterPursuit</c> button closure lingering during the
         /// single-frame <c>await TryShow()</c> window of a subsequent non-pursuit target prompt.
-        /// Checks both positive server action SN and closure object identity (covers tutorial SN == 0).
+        /// When both closure object identities are available, relies strictly on reference equality so a
+        /// genuine reopen allocating a fresh closure with the same server action SN is NOT suppressed.
+        /// Falls back to positive server action SN matching only when closure identity is unavailable.
         /// </summary>
         public static bool ShouldSuppressPursuitPrompt(
             long actionSn,
@@ -117,9 +175,9 @@ namespace MonsterPathPredictor.Core
             object closureTarget,
             object lastClosedClosure)
         {
+            if (closureTarget != null && lastClosedClosure != null)
+                return ReferenceEquals(closureTarget, lastClosedClosure);
             if (actionSn > 0 && actionSn == lastClosedSn)
-                return true;
-            if (closureTarget != null && lastClosedClosure != null && ReferenceEquals(closureTarget, lastClosedClosure))
                 return true;
             return false;
         }
@@ -148,12 +206,13 @@ namespace MonsterPathPredictor.Core
             target.TileLandTypes = tileLandTypes;
             target.TileBrewHealTotals = tileBrewHealTotals;
             target.SuppressLandingTileEffects = true;
+            target.PreserveRosterIncompleteness = true;
         }
 
         /// <summary>
         /// Maps each listed monster ID to its authoritative living board tile from <paramref name="logicalMonsters"/>
-        /// and emits sorted unique candidate tile IDs. Unknown, dead, or off-board monsters are omitted so callers
-        /// never fabricate a false "安全" badge.
+        /// and emits sorted unique candidate tile IDs. Unknown, dead, off-board, or duplicate conflicting monster
+        /// records are omitted so callers never fabricate a false "安全" badge.
         /// </summary>
         public static void ResolveMonsterLandIds(
             BoardGraph board,
@@ -162,35 +221,98 @@ namespace MonsterPathPredictor.Core
             Dictionary<long, int> outMonsterLandMap,
             List<int> outUniqueSortedLandIds)
         {
+            ResolveMonsterLandIds(
+                board, logicalMonsters, displayedMonsterIds,
+                outMonsterLandMap, outUniqueSortedLandIds, out _);
+        }
+
+        /// <summary>
+        /// Maps each listed monster ID to its authoritative living board tile and reports
+        /// <paramref name="hasUnresolvedOrAmbiguous"/> when any listed positive monster ID is missing, dead,
+        /// off-board, or backed by conflicting duplicate records, or when any non-zero monster ID in
+        /// <paramref name="logicalMonsters"/> has conflicting duplicate entries.
+        /// </summary>
+        public static void ResolveMonsterLandIds(
+            BoardGraph board,
+            IReadOnlyList<MonsterState> logicalMonsters,
+            IReadOnlyList<long> displayedMonsterIds,
+            Dictionary<long, int> outMonsterLandMap,
+            List<int> outUniqueSortedLandIds,
+            out bool hasUnresolvedOrAmbiguous)
+        {
             outMonsterLandMap?.Clear();
             outUniqueSortedLandIds?.Clear();
-            if (board == null || logicalMonsters == null || displayedMonsterIds == null ||
+            hasUnresolvedOrAmbiguous = false;
+            if (board == null || displayedMonsterIds == null ||
                 outMonsterLandMap == null || outUniqueSortedLandIds == null ||
-                logicalMonsters.Count == 0 || displayedMonsterIds.Count == 0)
+                displayedMonsterIds.Count == 0)
             {
                 return;
+            }
+
+            if (logicalMonsters == null || logicalMonsters.Count == 0)
+            {
+                for (int i = 0; i < displayedMonsterIds.Count; i++)
+                {
+                    if (displayedMonsterIds[i] > 0)
+                    {
+                        hasUnresolvedOrAmbiguous = true;
+                        break;
+                    }
+                }
+                return;
+            }
+
+            int logicalCount = logicalMonsters.Count;
+            for (int a = 0; a < logicalCount && !hasUnresolvedOrAmbiguous; a++)
+            {
+                var ma = logicalMonsters[a];
+                if (ma == null || ma.MonsterId == 0) continue;
+                for (int b = a + 1; b < logicalCount; b++)
+                {
+                    var mb = logicalMonsters[b];
+                    if (mb == null || mb.MonsterId != ma.MonsterId) continue;
+                    if (!LandingThreatPredictor.AreSemanticallyEquivalentMonsters(ma, mb))
+                    {
+                        hasUnresolvedOrAmbiguous = true;
+                        break;
+                    }
+                }
             }
 
             for (int i = 0; i < displayedMonsterIds.Count; i++)
             {
                 long mid = displayedMonsterIds[i];
                 if (mid <= 0 || outMonsterLandMap.ContainsKey(mid)) continue;
-                int foundLand = -1;
-                for (int j = 0; j < logicalMonsters.Count; j++)
+                MonsterState firstMatch = null;
+                bool conflicted = false;
+                for (int j = 0; j < logicalCount; j++)
                 {
                     var m = logicalMonsters[j];
                     if (m == null || m.MonsterId != mid) continue;
-                    if (m.HasHp && m.Hp <= 0) continue;
-                    if (!board.Contains(m.CurrentLandId)) continue;
-                    foundLand = m.CurrentLandId;
-                    break;
+                    if (firstMatch == null)
+                    {
+                        firstMatch = m;
+                    }
+                    else if (!LandingThreatPredictor.AreSemanticallyEquivalentMonsters(firstMatch, m))
+                    {
+                        conflicted = true;
+                        break;
+                    }
                 }
-                if (foundLand >= 0)
+
+                if (conflicted || firstMatch == null ||
+                    (firstMatch.HasHp && firstMatch.Hp <= 0) ||
+                    !board.Contains(firstMatch.CurrentLandId))
                 {
-                    outMonsterLandMap[mid] = foundLand;
-                    if (!outUniqueSortedLandIds.Contains(foundLand))
-                        outUniqueSortedLandIds.Add(foundLand);
+                    hasUnresolvedOrAmbiguous = true;
+                    continue;
                 }
+
+                int foundLand = firstMatch.CurrentLandId;
+                outMonsterLandMap[mid] = foundLand;
+                if (!outUniqueSortedLandIds.Contains(foundLand))
+                    outUniqueSortedLandIds.Add(foundLand);
             }
             if (outUniqueSortedLandIds.Count > 1)
                 outUniqueSortedLandIds.Sort();
@@ -222,24 +344,50 @@ namespace MonsterPathPredictor.Core
             IReadOnlyDictionary<int, int> tileLandTypes = null,
             IReadOnlyDictionary<int, int> tileBrewHealTotals = null)
         {
+            return EvaluateMonsters(
+                board, logicalMonsters, players, localPlayerId, displayedMonsterIds,
+                difficulty, mapId, tileStops, tileLandTypes, tileBrewHealTotals,
+                threatRosterIncomplete: false);
+        }
+
+        public static Dictionary<long, LandingTileThreatSummary> EvaluateMonsters(
+            BoardGraph board,
+            IReadOnlyList<MonsterState> logicalMonsters,
+            IReadOnlyList<TrackedPlayer> players,
+            long localPlayerId,
+            IReadOnlyList<long> displayedMonsterIds,
+            int difficulty,
+            int mapId,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            IReadOnlyDictionary<int, int> tileLandTypes,
+            IReadOnlyDictionary<int, int> tileBrewHealTotals,
+            bool threatRosterIncomplete)
+        {
             var result = new Dictionary<long, LandingTileThreatSummary>();
             var monsterLandMap = new Dictionary<long, int>();
             var uniqueLands = new List<int>();
-            ResolveMonsterLandIds(board, logicalMonsters, displayedMonsterIds, monsterLandMap, uniqueLands);
+            ResolveMonsterLandIds(
+                board, logicalMonsters, displayedMonsterIds,
+                monsterLandMap, uniqueLands, out bool hasUnresolvedOrAmbiguous);
             if (uniqueLands.Count == 0 || players == null || localPlayerId == 0)
                 return result;
 
+            bool effectiveIncomplete = threatRosterIncomplete || hasUnresolvedOrAmbiguous;
             var ctx = new LandingEvaluationContext();
             ConfigureEvaluationContext(ctx, difficulty, mapId, tileStops, tileLandTypes, tileBrewHealTotals);
             var summaries = LandingThreatPredictor.EvaluateCandidates(
                 board, logicalMonsters, players, localPlayerId, uniqueLands,
-                LandingThreatPredictor.DefaultMaxDisplayEntries, threatRosterIncomplete: false, ctx);
+                LandingThreatPredictor.DefaultMaxDisplayEntries, effectiveIncomplete, ctx);
             var byLand = new Dictionary<int, LandingTileThreatSummary>(summaries.Count);
             IndexSummariesByLand(summaries, byLand);
             foreach (var kv in monsterLandMap)
             {
                 if (byLand.TryGetValue(kv.Value, out var summary) && summary != null)
+                {
+                    if (effectiveIncomplete && summary.Severity == LandingThreatSeverity.Safe)
+                        summary = summary.WithSafeDowngradedToUncertain();
                     result[kv.Key] = summary;
+                }
             }
             return result;
         }
@@ -296,6 +444,61 @@ namespace MonsterPathPredictor.Core
                 pillWidth = Math.Min(pillWidth, Math.Max(24f, cardWidth - 8f));
             if (!float.IsNaN(cardHeight) && !float.IsInfinity(cardHeight) && cardHeight > 8f)
                 pillHeight = Math.Min(pillHeight, Math.Max(16f, cardHeight - 8f));
+        }
+
+        /// <summary>
+        /// Computes a badge pill size that fits <paramref name="measuredTextWidth"/> × <paramref name="measuredTextHeight"/>
+        /// without clipping inside <paramref name="cardWidth"/> × <paramref name="cardHeight"/>.
+        /// Returns <c>false</c> when the card is too narrow or short to hold the label plus minimal padding.
+        /// </summary>
+        public static bool TryComputeBadgePillSize(
+            int fontSize,
+            float measuredTextWidth,
+            float measuredTextHeight,
+            float cardWidth,
+            float cardHeight,
+            out float pillWidth,
+            out float pillHeight)
+        {
+            pillWidth = 0f;
+            pillHeight = 0f;
+            if (float.IsNaN(cardWidth) || float.IsInfinity(cardWidth) || cardWidth <= 4f ||
+                float.IsNaN(cardHeight) || float.IsInfinity(cardHeight) || cardHeight <= 4f)
+            {
+                return false;
+            }
+
+            float fs = Math.Max(11, fontSize);
+            const float minPadX = 2f;
+            const float minPadY = 1f;
+            float prefPadX = Math.Max(5f, (float)Math.Round(fs * 0.45f));
+            float prefPadY = Math.Max(2f, (float)Math.Round(fs * 0.22f));
+            float textW = (!float.IsNaN(measuredTextWidth) && !float.IsInfinity(measuredTextWidth) && measuredTextWidth > 1f)
+                ? measuredTextWidth
+                : fs * 3.15f;
+            float textH = (!float.IsNaN(measuredTextHeight) && !float.IsInfinity(measuredTextHeight) && measuredTextHeight > 1f)
+                ? measuredTextHeight
+                : fs * 1.25f;
+
+            float minW = (float)Math.Ceiling(textW + minPadX * 2f);
+            float minH = (float)Math.Ceiling(textH + minPadY * 2f);
+            float maxAvailW = cardWidth - 4f;
+            float maxAvailH = cardHeight - 4f;
+            if (minW > maxAvailW + 0.01f || minH > maxAvailH + 0.01f)
+            {
+                return false;
+            }
+
+            float prefMaxW = cardWidth > 8f ? cardWidth - 8f : maxAvailW;
+            float prefMaxH = cardHeight > 8f ? cardHeight - 8f : maxAvailH;
+            float prefW = (float)Math.Ceiling(textW + prefPadX * 2f);
+            float prefH = (float)Math.Ceiling(textH + prefPadY * 2f);
+            pillWidth = prefW <= prefMaxW ? prefW : Math.Max(minW, (float)Math.Floor(Math.Min(prefW, maxAvailW)));
+            pillHeight = prefH <= prefMaxH ? prefH : Math.Max(minH, (float)Math.Floor(Math.Min(prefH, maxAvailH)));
+            return pillWidth >= textW + minPadX * 2f - 0.01f &&
+                   pillHeight >= textH + minPadY * 2f - 0.01f &&
+                   pillWidth <= cardWidth &&
+                   pillHeight <= cardHeight;
         }
 
         public static AssaultGateRect ComputeBadgeRect(

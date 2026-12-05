@@ -204,6 +204,8 @@ namespace MonsterPathPredictor.Core
         internal IReadOnlyDictionary<int, int> TileBrewHealTotals { get; set; }
         /// <summary>v1.4.0: Suppresses landing-only tile effects (heal/portal/BloodLoss/brew) when evaluating a player's idle standing position.</summary>
         internal bool SuppressLandingTileEffects { get; set; }
+        /// <summary>v1.4.4: Preserves roster-incompleteness signals to downgrade otherwise-Safe results to Uncertain (used by Assault Gate risk badges).</summary>
+        internal bool PreserveRosterIncompleteness { get; set; }
     }
 
     /// <summary>
@@ -770,6 +772,52 @@ namespace MonsterPathPredictor.Core
             }
         }
 
+        internal LandingTileThreatSummary WithSafeDowngradedToUncertain()
+        {
+            if (HasUnresolvedThreats || Severity != LandingThreatSeverity.Safe)
+                return this;
+            string note = string.IsNullOrEmpty(QualificationNote)
+                ? "待定（怪物快照未完整）"
+                : QualificationNote;
+            var copy = new LandingTileThreatSummary(
+                CandidateLandId,
+                Entries,
+                ConditionalThreats,
+                AnyAttackProbability,
+                HasAnyPositiveSupport,
+                IsAnyAttackExactCertain,
+                HasEarlierStackedDefender,
+                hasUnresolvedThreats: true,
+                IsConditionalOnCurrentStatus,
+                note,
+                FormattedCardText,
+                HasEarlierCombatReduction,
+                FullCardText,
+                MinAnyAttackProbability,
+                MinAnyAttackHasPositiveSupport,
+                BaselineAnyAttackIsExactCertain,
+                CandidateKind,
+                IsTeammateActor,
+                ActorDisplayLabel,
+                WillBeTeleportedByCrane,
+                CraneTeleportUncertain,
+                CraneTeleportLethalRisk,
+                CraneTeleportNote,
+                CraneTeleportLethalCertain,
+                DirectDamageEntries,
+                TotalDirectDamageMin,
+                TotalDirectDamageMax,
+                HasAnyDirectDamage,
+                HasCertainDirectDamage,
+                HasUncertainDirectDamage,
+                DirectDamageLethalRisk,
+                DirectDamageLethalCertain);
+            copy.HasOtherUnresolvedThreats = true;
+            copy.IsPortalLanding = IsPortalLanding;
+            copy.EffectiveActorMaxLandingHeal = EffectiveActorMaxLandingHeal;
+            return copy;
+        }
+
         /// <summary>Binary-compatible v1.1.6 constructor forwarding overload (R2-M17).</summary>
         public LandingTileThreatSummary(
             int candidateLandId,
@@ -979,6 +1027,7 @@ namespace MonsterPathPredictor.Core
         private bool _lastIsTeammateActor;
         private string _lastActorDisplayLabel = string.Empty;
         private bool _lastSuppressLandingEffects;
+        private bool _lastPreserveRosterIncompleteness;
         private readonly struct CandidateLandingEffectKey : IEquatable<CandidateLandingEffectKey>
         {
             public readonly int LandId;
@@ -1064,6 +1113,7 @@ namespace MonsterPathPredictor.Core
             _lastIsTeammateActor = false;
             _lastActorDisplayLabel = string.Empty;
             _lastSuppressLandingEffects = false;
+            _lastPreserveRosterIncompleteness = false;
             _lastCandidateSpecs = Array.Empty<LandingCandidateSpec>();
             _lastCandidateEffects = Array.Empty<CandidateLandingEffectKey>();
             _lastBornTileIds = Array.Empty<int>();
@@ -1190,6 +1240,7 @@ namespace MonsterPathPredictor.Core
             bool isTeammate = context != null && context.IsTeammateActor;
             string actorLabel = context != null ? (context.ActorDisplayLabel ?? string.Empty) : string.Empty;
             bool suppressLandingEffects = context != null && context.SuppressLandingTileEffects;
+            bool preserveRosterIncompleteness = context != null && context.PreserveRosterIncompleteness;
             var tileStops = context != null ? context.TileStops : null;
             var tileLandTypes = context != null ? context.TileLandTypes : null;
             var tileBrewHeals = context != null ? context.TileBrewHealTotals : null;
@@ -1206,6 +1257,7 @@ namespace MonsterPathPredictor.Core
                 _lastMapId == mapId &&
                 _lastIsTeammateActor == isTeammate &&
                 _lastSuppressLandingEffects == suppressLandingEffects &&
+                _lastPreserveRosterIncompleteness == preserveRosterIncompleteness &&
                 string.Equals(_lastActorDisplayLabel, actorLabel, StringComparison.Ordinal) &&
                 SameBornTileSet(_lastBornTileIds, tileStops) &&
                 SamePortalTileSet(_lastPortalTileIds, tileLandTypes);
@@ -1243,6 +1295,7 @@ namespace MonsterPathPredictor.Core
                     _lastMapId = mapId;
                     _lastIsTeammateActor = isTeammate;
                     _lastSuppressLandingEffects = suppressLandingEffects;
+                    _lastPreserveRosterIncompleteness = preserveRosterIncompleteness;
                     _lastActorDisplayLabel = actorLabel;
                     _lastCandidateSpecs = adoptedSpecs;
                     _lastCandidateEffects = adoptedEffects;
@@ -1282,6 +1335,7 @@ namespace MonsterPathPredictor.Core
             _lastMapId = mapId;
             _lastIsTeammateActor = isTeammate;
             _lastSuppressLandingEffects = suppressLandingEffects;
+            _lastPreserveRosterIncompleteness = preserveRosterIncompleteness;
             _lastActorDisplayLabel = actorLabel;
             _lastCandidateSpecs = specCopy;
             _lastCandidateEffects = effectCopy;

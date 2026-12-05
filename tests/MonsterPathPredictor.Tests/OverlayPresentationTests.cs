@@ -759,5 +759,105 @@ namespace MonsterPathPredictor.Tests
             }
             Assert.True(sawTag10Summary, "Expected tag [10] width-12 summary pages to be verified through StyleLegend.");
         }
+
+        [Fact]
+        public void LandingCardSizer_FitOrPaginate_TwentyAttackerCompactCard_PreservesCombinedProbabilityUnclipped()
+        {
+            // Reproduce Astra R1 H2: 20-attacker fixture (22 lines ending with 受击率：100.00%，次数期望：20.00)
+            // under compact 200px height cap where raw Fit returns Clipped=true (~272.5px text).
+            var sb = new System.Text.StringBuilder();
+            sb.Append("【落点 5】 ▲高危");
+            for (int i = 1; i <= 20; i++)
+                sb.Append('\n').Append("测试怪 ").Append(i).Append(" 追 1 格：100.00%");
+            sb.Append("\n受击率：100.00%，次数期望：20.00");
+            string fullText = sb.ToString();
+
+            CardTextMeasure measure = (string cand, int fs, bool singleLine, out float tw, out float th) =>
+            {
+                string[] ls = (cand ?? string.Empty).Split('\n');
+                float maxW = 0f;
+                for (int i = 0; i < ls.Length; i++)
+                {
+                    float lw = 0f;
+                    foreach (char ch in ls[i])
+                        lw += ch > 127 ? fs * 1.0f : fs * 0.56f;
+                    if (lw > maxW) maxW = lw;
+                }
+                float lineH = fs * 1.25f + 1.136f; // ~12.386px at 9px -> 22 lines ~= 272.5px
+                tw = maxW;
+                th = ls.Length * lineH;
+                return true;
+            };
+
+            var rawFit = LandingCardSizer.Fit(
+                fullText, fontSize: 11, compact: false,
+                padX: OverlayTokens.CompactCardPadX, padY: OverlayTokens.CompactCardPadY,
+                maxCardW: 210f, maxCardH: 200f, measure: measure);
+            Assert.True(rawFit.MeasureOk);
+            Assert.True(rawFit.Clipped);
+
+            var plan = LandingCardSizer.FitOrPaginate(
+                fullText, fontSize: 11, compact: false, hasTitleRow: true,
+                padX: OverlayTokens.CompactCardPadX, padY: OverlayTokens.CompactCardPadY,
+                maxCardW: 210f, maxCardH: 200f, viewportMaxW: 788f, viewportMaxH: 468f,
+                measure: measure);
+            Assert.True(plan.MeasureOk);
+            Assert.False(plan.AnyClipped);
+            Assert.True(plan.Pages.Count >= 2);
+            Assert.True(plan.PagesHaveTitleRow);
+
+            var coveredAttackers = new HashSet<int>();
+            for (int p = 0; p < plan.Pages.Count; p++)
+            {
+                string page = plan.Pages[p];
+                Assert.Contains("【落点 5】 ▲高危", page);
+                Assert.Contains("受击率：100.00%，次数期望：20.00", page);
+                Assert.Contains("[" + (p + 1) + "/" + plan.Pages.Count + "]", page);
+
+                var pf = LandingCardSizer.Fit(
+                    page, plan.EffectiveFont, compact: false,
+                    padX: OverlayTokens.CompactCardPadX, padY: OverlayTokens.CompactCardPadY,
+                    maxCardW: plan.EffectiveMaxWidth, maxCardH: plan.EffectiveMaxHeight,
+                    measure: measure);
+                Assert.True(pf.MeasureOk);
+                Assert.False(pf.Clipped);
+
+                for (int i = 1; i <= 20; i++)
+                {
+                    if (page.Contains("测试怪 " + i + " ")) coveredAttackers.Add(i);
+                }
+            }
+            Assert.Equal(20, coveredAttackers.Count);
+
+            // Width-only overflow on a short card expands locally within viewport without clipping
+            string wideLine = "【落点 7】 ▲高危\nABCDEFGHIJKLMNOPQRSTUVWX 追 1 格：100.00%";
+            var widePlan = LandingCardSizer.FitOrPaginate(
+                wideLine, fontSize: 10, compact: false, hasTitleRow: true,
+                padX: 6f, padY: 4f, maxCardW: 120f, maxCardH: 200f, viewportMaxW: 500f, viewportMaxH: 400f,
+                measure: measure);
+            Assert.True(widePlan.MeasureOk);
+            Assert.False(widePlan.AnyClipped);
+            Assert.Single(widePlan.Pages);
+            Assert.Contains("100.00%", widePlan.Pages[0]);
+        }
+
+#if HAS_GAME_REFS
+        [Fact]
+        public void RuntimeContract_PooledPill_UsesTextClipHostAndCyclesPagesDeterministically()
+        {
+            var pillType = typeof(MonsterPathPredictor.Runtime.DashedOverlayRenderer)
+                .GetNestedType("PooledPill", System.Reflection.BindingFlags.NonPublic);
+            Assert.NotNull(pillType);
+            Assert.NotNull(pillType.GetField("TextClipHost"));
+
+            Assert.Equal(0, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(1, 10.0));
+            Assert.Equal(0, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(3, double.NaN));
+            Assert.Equal(0, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(3, -1.0));
+            Assert.Equal(0, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(3, 0.0, 4.0));
+            Assert.Equal(1, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(3, 4.1, 4.0));
+            Assert.Equal(2, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(3, 8.2, 4.0));
+            Assert.Equal(0, MonsterPathPredictor.Runtime.DashedOverlayRenderer.ComputeAutoCyclePageIndex(3, 12.0, 4.0));
+        }
+#endif
     }
 }

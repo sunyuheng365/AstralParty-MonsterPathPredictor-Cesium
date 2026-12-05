@@ -1,0 +1,390 @@
+using System;
+using System.Collections.Generic;
+
+namespace MonsterPathPredictor.Core
+{
+    /// <summary>
+    /// Engine-neutral 2D rectangle in local FairyGUI coordinates used to place danger badges
+    /// on <c>UIButton_MonsterItem</c> cards without overlapping native text, stats, or buffs.
+    /// </summary>
+    public readonly struct AssaultGateRect
+    {
+        public readonly float X;
+        public readonly float Y;
+        public readonly float Width;
+        public readonly float Height;
+
+        public AssaultGateRect(float x, float y, float width, float height)
+        {
+            X = x;
+            Y = y;
+            Width = width;
+            Height = height;
+        }
+
+        public bool IsValid =>
+            !float.IsNaN(X) && !float.IsInfinity(X) &&
+            !float.IsNaN(Y) && !float.IsInfinity(Y) &&
+            !float.IsNaN(Width) && !float.IsInfinity(Width) && Width > 0.5f &&
+            !float.IsNaN(Height) && !float.IsInfinity(Height) && Height > 0.5f;
+
+        public float Right => X + Width;
+        public float Bottom => Y + Height;
+
+        public float IntersectionArea(AssaultGateRect other)
+        {
+            if (!IsValid || !other.IsValid) return 0f;
+            float left = Math.Max(X, other.X);
+            float right = Math.Min(Right, other.Right);
+            if (right <= left) return 0f;
+            float top = Math.Max(Y, other.Y);
+            float bottom = Math.Min(Bottom, other.Bottom);
+            if (bottom <= top) return 0f;
+            return (right - left) * (bottom - top);
+        }
+    }
+
+    /// <summary>
+    /// Pure visual presentation descriptor for a single Assault Gate monster risk badge.
+    /// </summary>
+    public readonly struct AssaultGateBadgeVisual
+    {
+        public readonly LandingThreatSeverity Severity;
+        public readonly string Label;
+        public readonly OverlayRgba TextColor;
+        public readonly OverlayRgba BorderColor;
+        public readonly OverlayRgba FillColor;
+        public readonly OverlayRgba OutlineColor;
+
+        public AssaultGateBadgeVisual(
+            LandingThreatSeverity severity,
+            string label,
+            OverlayRgba textColor,
+            OverlayRgba borderColor,
+            OverlayRgba fillColor,
+            OverlayRgba outlineColor)
+        {
+            Severity = severity;
+            Label = label;
+            TextColor = textColor;
+            BorderColor = borderColor;
+            FillColor = fillColor;
+            OutlineColor = outlineColor;
+        }
+    }
+
+    /// <summary>
+    /// Engine-neutral logic for the PVE Assault Gate (<c>LandType.MonsterPursuit = 21</c>)
+    /// monster-selection danger badges: tile resolution, replay-verified evaluation setup
+    /// (<c>SuppressLandingTileEffects = true</c>), stale-closure suppression, triple-coded
+    /// severity styling, and obstacle-aware local card placement.
+    /// </summary>
+    public static class AssaultGateRiskPlanner
+    {
+        public const string BadgeChildName = "mpp-pursuit-risk-badge";
+
+        private static readonly OverlayRgba DefaultPillFill = new OverlayRgba(0.05f, 0.07f, 0.12f, 0.90f);
+        private static readonly OverlayRgba SafePillFill = new OverlayRgba(0.04f, 0.09f, 0.07f, 0.86f);
+        private static readonly OverlayRgba TextOutline = new OverlayRgba(0.00f, 0.00f, 0.00f, 0.95f);
+
+        public static string FormatBadgeLabel(LandingThreatSeverity severity)
+        {
+            return OverlayTokens.SeverityGlyph(severity) + OverlayTokens.SeverityLabel(severity);
+        }
+
+        public static AssaultGateBadgeVisual BuildBadgeVisual(LandingThreatSeverity severity)
+        {
+            var accent = OverlayTokens.SeverityColor(severity, lightSurface: false);
+            var fill = severity == LandingThreatSeverity.Safe ? SafePillFill : DefaultPillFill;
+            float borderAlpha = severity == LandingThreatSeverity.Safe ? 0.72f : 0.88f;
+            return new AssaultGateBadgeVisual(
+                severity,
+                FormatBadgeLabel(severity),
+                accent,
+                accent.WithAlpha(borderAlpha),
+                fill,
+                TextOutline);
+        }
+
+        /// <summary>
+        /// Suppresses a stale <c>ShowMonsterPursuit</c> button closure lingering during the
+        /// single-frame <c>await TryShow()</c> window of a subsequent non-pursuit target prompt.
+        /// Checks both positive server action SN and closure object identity (covers tutorial SN == 0).
+        /// </summary>
+        public static bool ShouldSuppressPursuitPrompt(
+            long actionSn,
+            long lastClosedSn,
+            object closureTarget,
+            object lastClosedClosure)
+        {
+            if (actionSn > 0 && actionSn == lastClosedSn)
+                return true;
+            if (closureTarget != null && lastClosedClosure != null && ReferenceEquals(closureTarget, lastClosedClosure))
+                return true;
+            return false;
+        }
+
+        /// <summary>
+        /// Configures <see cref="LandingEvaluationContext"/> for PVE Assault Gate teleportation.
+        /// Verified against 1,600 real PVE replays (145 portal landings, 465 Assault Gate landings, 0 extra moves):
+        /// <c>MonsterPursuitS2C</c> (5214) relocates the player onto the selected monster's tile for
+        /// <c>AskBattle</c> without triggering target-tile landing effects (Portal / Heal / BloodLoss / Brew).
+        /// </summary>
+        public static void ConfigureEvaluationContext(
+            LandingEvaluationContext target,
+            int difficulty,
+            int mapId,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            IReadOnlyDictionary<int, int> tileLandTypes,
+            IReadOnlyDictionary<int, int> tileBrewHealTotals)
+        {
+            if (target == null) return;
+            target.Difficulty = difficulty;
+            target.MapId = mapId;
+            target.IsTeammateActor = false;
+            target.ActorDisplayLabel = string.Empty;
+            target.CandidateSpecs = null;
+            target.TileStops = tileStops;
+            target.TileLandTypes = tileLandTypes;
+            target.TileBrewHealTotals = tileBrewHealTotals;
+            target.SuppressLandingTileEffects = true;
+        }
+
+        /// <summary>
+        /// Maps each listed monster ID to its authoritative living board tile from <paramref name="logicalMonsters"/>
+        /// and emits sorted unique candidate tile IDs. Unknown, dead, or off-board monsters are omitted so callers
+        /// never fabricate a false "安全" badge.
+        /// </summary>
+        public static void ResolveMonsterLandIds(
+            BoardGraph board,
+            IReadOnlyList<MonsterState> logicalMonsters,
+            IReadOnlyList<long> displayedMonsterIds,
+            Dictionary<long, int> outMonsterLandMap,
+            List<int> outUniqueSortedLandIds)
+        {
+            outMonsterLandMap?.Clear();
+            outUniqueSortedLandIds?.Clear();
+            if (board == null || logicalMonsters == null || displayedMonsterIds == null ||
+                outMonsterLandMap == null || outUniqueSortedLandIds == null ||
+                logicalMonsters.Count == 0 || displayedMonsterIds.Count == 0)
+            {
+                return;
+            }
+
+            for (int i = 0; i < displayedMonsterIds.Count; i++)
+            {
+                long mid = displayedMonsterIds[i];
+                if (mid <= 0 || outMonsterLandMap.ContainsKey(mid)) continue;
+                int foundLand = -1;
+                for (int j = 0; j < logicalMonsters.Count; j++)
+                {
+                    var m = logicalMonsters[j];
+                    if (m == null || m.MonsterId != mid) continue;
+                    if (m.HasHp && m.Hp <= 0) continue;
+                    if (!board.Contains(m.CurrentLandId)) continue;
+                    foundLand = m.CurrentLandId;
+                    break;
+                }
+                if (foundLand >= 0)
+                {
+                    outMonsterLandMap[mid] = foundLand;
+                    if (!outUniqueSortedLandIds.Contains(foundLand))
+                        outUniqueSortedLandIds.Add(foundLand);
+                }
+            }
+            if (outUniqueSortedLandIds.Count > 1)
+                outUniqueSortedLandIds.Sort();
+        }
+
+        public static void IndexSummariesByLand(
+            IReadOnlyList<LandingTileThreatSummary> summaries,
+            Dictionary<int, LandingTileThreatSummary> outByLand)
+        {
+            if (outByLand == null) return;
+            outByLand.Clear();
+            if (summaries == null) return;
+            for (int i = 0; i < summaries.Count; i++)
+            {
+                var s = summaries[i];
+                if (s != null) outByLand[s.CandidateLandId] = s;
+            }
+        }
+
+        public static Dictionary<long, LandingTileThreatSummary> EvaluateMonsters(
+            BoardGraph board,
+            IReadOnlyList<MonsterState> logicalMonsters,
+            IReadOnlyList<TrackedPlayer> players,
+            long localPlayerId,
+            IReadOnlyList<long> displayedMonsterIds,
+            int difficulty = -1,
+            int mapId = -1,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops = null,
+            IReadOnlyDictionary<int, int> tileLandTypes = null,
+            IReadOnlyDictionary<int, int> tileBrewHealTotals = null)
+        {
+            var result = new Dictionary<long, LandingTileThreatSummary>();
+            var monsterLandMap = new Dictionary<long, int>();
+            var uniqueLands = new List<int>();
+            ResolveMonsterLandIds(board, logicalMonsters, displayedMonsterIds, monsterLandMap, uniqueLands);
+            if (uniqueLands.Count == 0 || players == null || localPlayerId == 0)
+                return result;
+
+            var ctx = new LandingEvaluationContext();
+            ConfigureEvaluationContext(ctx, difficulty, mapId, tileStops, tileLandTypes, tileBrewHealTotals);
+            var summaries = LandingThreatPredictor.EvaluateCandidates(
+                board, logicalMonsters, players, localPlayerId, uniqueLands,
+                LandingThreatPredictor.DefaultMaxDisplayEntries, threatRosterIncomplete: false, ctx);
+            var byLand = new Dictionary<int, LandingTileThreatSummary>(summaries.Count);
+            IndexSummariesByLand(summaries, byLand);
+            foreach (var kv in monsterLandMap)
+            {
+                if (byLand.TryGetValue(kv.Value, out var summary) && summary != null)
+                    result[kv.Key] = summary;
+            }
+            return result;
+        }
+
+        public static int ComputeBadgeFontSize(float cardWidth, float cardHeight, float referenceNameFontSize)
+        {
+            float baseSize = 14f;
+            if (!float.IsNaN(referenceNameFontSize) && !float.IsInfinity(referenceNameFontSize) && referenceNameFontSize >= 8f)
+            {
+                baseSize = referenceNameFontSize * 0.72f;
+            }
+            else if (!float.IsNaN(cardWidth) && !float.IsInfinity(cardWidth) && cardWidth > 1f)
+            {
+                baseSize = cardWidth * 0.075f;
+            }
+            if (!float.IsNaN(cardWidth) && !float.IsInfinity(cardWidth) && cardWidth > 1f)
+            {
+                baseSize = Math.Min(baseSize, cardWidth * 0.14f);
+            }
+            if (!float.IsNaN(cardHeight) && !float.IsInfinity(cardHeight) && cardHeight > 1f)
+            {
+                baseSize = Math.Min(baseSize, cardHeight * 0.22f);
+            }
+            int rounded = (int)Math.Round(baseSize);
+            if (rounded < 11) return 11;
+            if (rounded > 18) return 18;
+            return rounded;
+        }
+
+        public static void ComputeBadgePillSize(
+            int fontSize,
+            float measuredTextWidth,
+            float measuredTextHeight,
+            float cardWidth,
+            float cardHeight,
+            out float pillWidth,
+            out float pillHeight)
+        {
+            float fs = Math.Max(11, fontSize);
+            float padX = Math.Max(5f, (float)Math.Round(fs * 0.45f));
+            float padY = Math.Max(2f, (float)Math.Round(fs * 0.22f));
+            // 1 geometric glyph + 2 CJK chars ("▲高危") ~ 3.1em minimum fallback width
+            float minTextW = fs * 3.15f;
+            float textW = (!float.IsNaN(measuredTextWidth) && !float.IsInfinity(measuredTextWidth) && measuredTextWidth > 1f)
+                ? Math.Max(measuredTextWidth, minTextW * 0.85f)
+                : minTextW;
+            float textH = (!float.IsNaN(measuredTextHeight) && !float.IsInfinity(measuredTextHeight) && measuredTextHeight > 1f)
+                ? measuredTextHeight
+                : fs * 1.25f;
+
+            pillWidth = (float)Math.Ceiling(textW + padX * 2f);
+            pillHeight = (float)Math.Ceiling(textH + padY * 2f);
+            if (!float.IsNaN(cardWidth) && !float.IsInfinity(cardWidth) && cardWidth > 8f)
+                pillWidth = Math.Min(pillWidth, Math.Max(24f, cardWidth - 8f));
+            if (!float.IsNaN(cardHeight) && !float.IsInfinity(cardHeight) && cardHeight > 8f)
+                pillHeight = Math.Min(pillHeight, Math.Max(16f, cardHeight - 8f));
+        }
+
+        public static AssaultGateRect ComputeBadgeRect(
+            float cardWidth,
+            float cardHeight,
+            float badgeWidth,
+            float badgeHeight,
+            AssaultGateRect iconRect,
+            IReadOnlyList<AssaultGateRect> obstacles)
+        {
+            if (float.IsNaN(cardWidth) || float.IsInfinity(cardWidth) || cardWidth <= 1f ||
+                float.IsNaN(cardHeight) || float.IsInfinity(cardHeight) || cardHeight <= 1f)
+            {
+                return new AssaultGateRect(0f, 0f, Math.Max(0f, badgeWidth), Math.Max(0f, badgeHeight));
+            }
+            float bw = Math.Max(1f, Math.Min(badgeWidth, cardWidth));
+            float bh = Math.Max(1f, Math.Min(badgeHeight, cardHeight));
+            float pad = Math.Max(4f, Math.Min(10f, Math.Min(cardWidth, cardHeight) * 0.04f));
+            float gap = 4f;
+
+            bool hasBest = false;
+            AssaultGateRect best = default;
+            float bestOverlap = float.PositiveInfinity;
+
+            void Consider(float rawX, float rawY)
+            {
+                if (bestOverlap <= 0f) return;
+                float cx = Clamp(rawX, 0f, Math.Max(0f, cardWidth - bw));
+                float cy = Clamp(rawY, 0f, Math.Max(0f, cardHeight - bh));
+                var cand = new AssaultGateRect(cx, cy, bw, bh);
+                float overlap = TotalOverlap(cand, obstacles);
+                if (!hasBest || overlap < bestOverlap - 0.01f)
+                {
+                    hasBest = true;
+                    best = cand;
+                    bestOverlap = overlap;
+                }
+            }
+
+            Consider(cardWidth - pad - bw, pad);
+            Consider(pad, pad);
+            if (iconRect.IsValid)
+            {
+                float ix = Clamp(iconRect.X, 0f, cardWidth);
+                float iy = Clamp(iconRect.Y, 0f, cardHeight);
+                float ir = Clamp(iconRect.Right, ix, cardWidth);
+                float ib = Clamp(iconRect.Bottom, iy, cardHeight);
+                if (ir - ix >= bw + 2f && ib - iy >= bh + 2f)
+                {
+                    Consider(ir - pad - bw, iy + pad);
+                    Consider(ix + pad, iy + pad);
+                    Consider(ir - pad - bw, ib - pad - bh);
+                    Consider(ix + pad, ib - pad - bh);
+                }
+            }
+            if (obstacles != null)
+            {
+                for (int i = 0; i < obstacles.Count && bestOverlap > 0f; i++)
+                {
+                    var ob = obstacles[i];
+                    if (!ob.IsValid || ob.Y > cardHeight * 0.45f) continue;
+                    Consider(ob.X - gap - bw, ob.Y);
+                    Consider(ob.Right + gap, ob.Y);
+                }
+            }
+            Consider((cardWidth - bw) * 0.5f, pad);
+            Consider(cardWidth - pad - bw, cardHeight - pad - bh);
+            Consider(pad, cardHeight - pad - bh);
+            Consider((cardWidth - bw) * 0.5f, cardHeight - pad - bh);
+
+            return hasBest ? best : new AssaultGateRect(Math.Max(0f, cardWidth - pad - bw), pad, bw, bh);
+        }
+
+        private static float TotalOverlap(AssaultGateRect cand, IReadOnlyList<AssaultGateRect> obstacles)
+        {
+            if (obstacles == null || obstacles.Count == 0) return 0f;
+            float sum = 0f;
+            for (int i = 0; i < obstacles.Count; i++)
+            {
+                sum += cand.IntersectionArea(obstacles[i]);
+            }
+            return sum;
+        }
+
+        private static float Clamp(float v, float min, float max)
+        {
+            if (float.IsNaN(v) || v < min) return min;
+            if (v > max) return max;
+            return v;
+        }
+    }
+}

@@ -28,6 +28,7 @@ namespace MonsterPathPredictor.Runtime
         private readonly MonsterPicker _picker = new MonsterPicker();
         private readonly MonsterPickerPopup _popup = new MonsterPickerPopup();
         private readonly DashedOverlayRenderer _renderer = new DashedOverlayRenderer();
+        private readonly AssaultGateRiskOverlay _pursuitRiskOverlay = new AssaultGateRiskOverlay();
         private readonly VirtualPlayerSandbox _virtualSandbox = new VirtualPlayerSandbox();
         private readonly StylePendingPatch _pendingStylePatch = new StylePendingPatch();
         private readonly PlanSignatureCache _planCache = new PlanSignatureCache();
@@ -244,6 +245,7 @@ namespace MonsterPathPredictor.Runtime
             _tracker.Stop();
             ResetBattleState(resetTracker: false);
             _popup.Dispose();
+            _pursuitRiskOverlay.Dispose();
             _renderer.Dispose();
         }
 
@@ -267,6 +269,7 @@ namespace MonsterPathPredictor.Runtime
                 {
                     _landingThreatCache.Clear();
                     ClearIdlePlayerThreatCaches();
+                    _pursuitRiskOverlay.ClearThreatCache();
                 }
             }
             else
@@ -316,6 +319,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 _tracker.MarkMapLayoutCaptured(landManager, scanTransVer, boardReplaced: managerOrTopologyChanged);
                 try { _renderer.HideAll(force: true); } catch { }
+                try { _pursuitRiskOverlay.HideAll(); } catch { }
                 HandleBoardTopologyReplaced(freshBoard, scanSeq, scanTransVer);
                 return false;
             }
@@ -654,6 +658,7 @@ namespace MonsterPathPredictor.Runtime
             _popup.CancelPendingPress();
             _popup.SetTemporarilyHidden(true);
             _renderer.HideAll();
+            _pursuitRiskOverlay.HideAll();
         }
 
         private void HandleMatchSyncResult(MatchSyncResult ms)
@@ -848,6 +853,7 @@ namespace MonsterPathPredictor.Runtime
                 _picker.CancelPendingPointer();
                 _popup.CancelPendingPress();
                 _renderer.HideAll();
+                _pursuitRiskOverlay.HideAll();
                 _popup.SetTemporarilyHidden(true);
                 _needsUnitSync = true;
                 return false;
@@ -941,6 +947,7 @@ namespace MonsterPathPredictor.Runtime
                     _picker.CancelPendingPointer();
                     _popup.CancelPendingPress();
                     _renderer.HideAll();
+                    _pursuitRiskOverlay.HideAll();
                     _popup.SetTemporarilyHidden(true);
                     _popup.SyncTouchEntryButton(false);
                     _needsUnitSync = true;
@@ -967,6 +974,7 @@ namespace MonsterPathPredictor.Runtime
                     _picker.CancelPendingPointer();
                     _popup.CancelPendingPress();
                     _renderer.HideAll();
+                    _pursuitRiskOverlay.HideAll();
                     _popup.SetTemporarilyHidden(true);
                     _needsUnitSync = true;
                     return;
@@ -979,6 +987,7 @@ namespace MonsterPathPredictor.Runtime
                     _picker.CancelPendingPointer();
                     _popup.CancelPendingPress();
                     _renderer.HideAll();
+                    _pursuitRiskOverlay.HideAll();
                     _popup.SetTemporarilyHidden(true);
                     _needsUnitSync = true;
                     MarkPlanInputsChanged();
@@ -999,6 +1008,7 @@ namespace MonsterPathPredictor.Runtime
                     _picker.CancelPendingPointer();
                     _popup.CancelPendingPress();
                     _renderer.HideAll();
+                    _pursuitRiskOverlay.HideAll();
                     _popup.SetTemporarilyHidden(true);
                     _needsUnitSync = true;
                     return;
@@ -1109,6 +1119,7 @@ namespace MonsterPathPredictor.Runtime
                     _popup.CancelPendingPress();
                     _popup.SetTemporarilyHidden(true);
                     _renderer.HideAll();
+                    _pursuitRiskOverlay.HideAll();
                     return;
                 }
 
@@ -1120,6 +1131,7 @@ namespace MonsterPathPredictor.Runtime
                 {
                     _picker.CancelPendingPointer();
                     _popup.CancelPendingPress();
+                    _pursuitRiskOverlay.HideAll();
                     return;
                 }
 
@@ -1210,6 +1222,7 @@ namespace MonsterPathPredictor.Runtime
                 try { _popup.CancelPendingPress(); } catch { }
                 try { _popup.SetTemporarilyHidden(true); } catch { }
                 try { _renderer.HideAll(force: true); } catch { }
+                try { _pursuitRiskOverlay.HideAll(); } catch { }
                 double warnNow = MonotonicSeconds();
                 if (warnNow >= _nextWarnSec)
                 {
@@ -1241,6 +1254,7 @@ namespace MonsterPathPredictor.Runtime
                 {
                     _planCache.Clear();
                     try { _renderer.HideAll(force: true); } catch { }
+                    try { _pursuitRiskOverlay.HideAll(); } catch { }
                 }
                 return false;
             }
@@ -1261,6 +1275,7 @@ namespace MonsterPathPredictor.Runtime
                         _popup.CancelPendingPress();
                         _popup.SetTemporarilyHidden(true);
                         _renderer.HideAll(force: true);
+                        _pursuitRiskOverlay.HideAll();
                         return false;
                     }
                 }
@@ -1268,7 +1283,11 @@ namespace MonsterPathPredictor.Runtime
                 // Verify overlay layer render gate BEFORE committing selection, deselection, or auto-closing popup!
                 if (_renderer.EnsureLayer() == null)
                 {
-                    if (hideOnGateClosed) _renderer.HideAll(force: true);
+                    if (hideOnGateClosed)
+                    {
+                        _renderer.HideAll(force: true);
+                        _pursuitRiskOverlay.HideAll();
+                    }
                     return false;
                 }
 
@@ -1345,6 +1364,7 @@ namespace MonsterPathPredictor.Runtime
                 _needsUnitSync = true;
                 MarkPlanInputsChanged(forceReplan: true);
                 try { _renderer.HideAll(force: true); } catch { }
+                try { _pursuitRiskOverlay.HideAll(); } catch { }
                 try { _renderer.ClearStableHeaderCache(); } catch { }
                 return false;
             }
@@ -1572,6 +1592,24 @@ namespace MonsterPathPredictor.Runtime
 
         private void RenderActiveOverlay(Camera camera, BattleLogic battle, double nowSec)
         {
+            try
+            {
+                _pursuitRiskOverlay.Sync(
+                    _settings.ShowLandingThreatHints,
+                    _board,
+                    _tracker.LatestLogicalThreatMonsters,
+                    _players,
+                    _tracker.LocalPlayerId,
+                    _tracker.CurrentLayoutGeneration,
+                    _landingThreatSemanticRevision,
+                    _tracker.CurrentDifficulty,
+                    _tracker.CurrentMapId,
+                    _tracker.TileStopMap,
+                    _tracker.TileLandTypeMap,
+                    _tracker.TileBrewHealMap);
+            }
+            catch { }
+
             _renderer.SetReservedUiRect(_popup.TryGetVisibleTouchEntryRect(out var touchEntryRect) ? touchEntryRect : (Rect?)null);
             _virtualSandbox.BuildGhostsInto(_players, _board, _tracker.LocalPlayerId, _ghostBuf);
             var landingThreats = ComputeActiveLandingThreats(battle);
@@ -1779,6 +1817,7 @@ namespace MonsterPathPredictor.Runtime
             _landingCandidateBuf.Clear();
             _landingThreatCache.Clear();
             ClearIdlePlayerThreatCaches();
+            try { _pursuitRiskOverlay.ResetMatchState(); } catch { }
             LandingChoiceReader.ClearCache();
             _landingThreatSemanticRevision++;
             _cachedEffectivePlayers = null;
@@ -1813,6 +1852,7 @@ namespace MonsterPathPredictor.Runtime
             _landingCandidateBuf.Clear();
             _landingThreatCache.Clear();
             ClearIdlePlayerThreatCaches();
+            try { _pursuitRiskOverlay.ResetMatchState(); } catch { }
             LandingChoiceReader.ClearCache();
             _landingThreatSemanticRevision++;
             _cachedEffectivePlayers = null;

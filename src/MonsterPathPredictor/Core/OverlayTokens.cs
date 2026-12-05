@@ -69,10 +69,16 @@ namespace MonsterPathPredictor.Core
 
         public const float CardPadX = 10f;
         public const float CardPadY = 7f;
+        public const float CompactCardPadX = 6f;
+        public const float CompactCardPadY = 4f;
         public const float QuietPadX = 7f;
         public const float QuietPadY = 2f;
+        public const float CompactQuietPadX = 4f;
+        public const float CompactQuietPadY = 1f;
         public const int CardLineSpacing = 4;
+        public const int CompactCardLineSpacing = 1;
         public const float CardOutline = 1.5f;
+        public const float CompactCardOutline = 1.0f;
         public const float CardBorderWidth = 1.5f;
         public const float CardBorderAlpha = 0.75f;
         public const float QuietBorderWidth = 1f;
@@ -80,7 +86,11 @@ namespace MonsterPathPredictor.Core
         public const int TitleSizeDelta = 1;
         public const int MetaSizeDelta = -1;
         public const float CardGap = 6f;
+        public const float CompactCardGap = 4f;
         public const float StackGap = 4f;
+        public const float CompactStackGap = 2f;
+        public const float SideGap = 20f;
+        public const float CompactSideGap = 14f;
         public const float BadgeGap = 4f;
         public const float RiskLeaderWidth = 1.6f;
         public const float RiskLeaderAlpha = 0.70f;
@@ -160,15 +170,36 @@ namespace MonsterPathPredictor.Core
             return Math.Max(10, Math.Min(15, settingsFontSize - 4 - (int)tier));
         }
 
+        /// <summary>Body font with optional compact landing-card sizing (3pt smaller, clamped 9..12).</summary>
+        public static int CardBodyFont(int settingsFontSize, OverlayDensityTier tier, bool compact)
+        {
+            int normal = CardBodyFont(settingsFontSize, tier);
+            return compact ? Math.Max(9, Math.Min(12, normal - 3)) : normal;
+        }
+
+        public static int QuietSafeFont(int cardBodyFont, bool compact)
+        {
+            return Math.Max(compact ? 8 : 10, cardBodyFont - 1);
+        }
+
         public static int BadgeFont(int cardBodyFont) => Math.Max(10, Math.Min(13, cardBodyFont - 1));
 
         public static float MaxCardWidth(float viewW, OverlayDensityTier tier)
         {
-            float cap = tier == OverlayDensityTier.Wide ? 360f : (tier == OverlayDensityTier.Medium ? 300f : 260f);
+            return MaxCardWidth(viewW, tier, compact: false);
+        }
+
+        public static float MaxCardWidth(float viewW, OverlayDensityTier tier, bool compact)
+        {
+            float cap = compact
+                ? (tier == OverlayDensityTier.Wide ? 240f : (tier == OverlayDensityTier.Medium ? 210f : 185f))
+                : (tier == OverlayDensityTier.Wide ? 360f : (tier == OverlayDensityTier.Medium ? 300f : 260f));
             return Math.Min(cap, viewW - 12f);
         }
 
-        public static float MaxCardHeight(float viewH) => Math.Min(300f, viewH - 12f);
+        public static float MaxCardHeight(float viewH) => MaxCardHeight(viewH, compact: false);
+
+        public static float MaxCardHeight(float viewH, bool compact) => Math.Min(compact ? 200f : 300f, viewH - 12f);
 
         /// <summary>
         /// Many landing options: switch straight to the quiet compact-badge + side-legend layout instead of

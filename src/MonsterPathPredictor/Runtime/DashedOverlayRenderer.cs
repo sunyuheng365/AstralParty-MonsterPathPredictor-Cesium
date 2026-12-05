@@ -88,6 +88,7 @@ namespace MonsterPathPredictor.Runtime
             public int LastFontSize;
             public Color LastColor;
             public bool LastCompact;
+            public bool LastCompactCardSize;
             public bool LastMultilineCard;
             public int LastStyle;
             public LandingThreatSeverity LastSeverity;
@@ -128,6 +129,7 @@ namespace MonsterPathPredictor.Runtime
         private LandingCardVisualStyle _activeLandingCardVisualStyle = LandingCardVisualStyle.Default;
         private LandingCardGlassTone _activeLandingCardGlassTone = LandingCardGlassTone.White;
         private bool _activeHideDirectDamageHints;
+        private bool _activeCompactLandingCards;
         private bool _activeGlassLiveBackdrop;
         private int _activeGlassBackdropVersion;
         private int _activeGlassPixelScale = 1;
@@ -1211,6 +1213,7 @@ namespace MonsterPathPredictor.Runtime
             _activeLandingCardVisualStyle = PredictorSettings.NormalizeLandingCardStyle(settings.LandingCardStyle);
             _activeLandingCardGlassTone = PredictorSettings.NormalizeLandingCardGlassTone(settings.LandingCardGlassTone);
             _activeHideDirectDamageHints = settings.HideDirectDamageHints;
+            _activeCompactLandingCards = settings.CompactLandingCards;
             _activeStageW = layer.width;
             _activeStageH = layer.height;
             _activeGlassPixelScale = ResolveActiveGlassPixelScale();
@@ -1480,9 +1483,10 @@ namespace MonsterPathPredictor.Runtime
         {
             float viewW = layer.width;
             float viewH = layer.height;
+            bool compactCards = _activeCompactLandingCards;
             var tier = OverlayTokens.ResolveTier(viewW, viewH);
-            float maxCardW = OverlayTokens.MaxCardWidth(viewW, tier);
-            float maxCardH = OverlayTokens.MaxCardHeight(viewH);
+            float maxCardW = OverlayTokens.MaxCardWidth(viewW, tier, compactCards);
+            float maxCardH = OverlayTokens.MaxCardHeight(viewH, compactCards);
             if (maxCardW < 36f || maxCardH < 18f)
             {
                 ReleaseAllGlassResources();
@@ -1553,7 +1557,12 @@ namespace MonsterPathPredictor.Runtime
                 _markerReservedRectsScratch.Add(new LayoutRect(m.TilePt.X - 8f, m.TilePt.Y - 8f, 16f, 16f));
             }
 
-            int cardFont = OverlayTokens.CardBodyFont(settings.FontSize, tier);
+            int cardFont = OverlayTokens.CardBodyFont(settings.FontSize, tier, compactCards);
+            int quietFont = OverlayTokens.QuietSafeFont(cardFont, compactCards);
+            float riskPadY = compactCards ? OverlayTokens.CompactCardPadY : OverlayTokens.CardPadY;
+            float stackGap = compactCards ? OverlayTokens.CompactStackGap : OverlayTokens.StackGap;
+            float cardGap = compactCards ? OverlayTokens.CompactCardGap : OverlayTokens.CardGap;
+            float sideGap = compactCards ? OverlayTokens.CompactSideGap : OverlayTokens.SideGap;
 
             // Auto-consolidation into the top-right dense side legend is disabled: always keep each
             // tile's threat card anchored directly beside its own tile (best-effort min-overlap when crowded).
@@ -1577,7 +1586,7 @@ namespace MonsterPathPredictor.Runtime
                     : LandingCardStyler.BuildRiskCardText(item.Summary, out hasTitleRow, _activeHideDirectDamageHints);
                 var card = PrepareLandingCard(
                     cardText,
-                    quiet ? Math.Max(10, cardFont - 1) : cardFont,
+                    quiet ? quietFont : cardFont,
                     item.Accent,
                     quiet,
                     maxCardW,
@@ -1594,7 +1603,7 @@ namespace MonsterPathPredictor.Runtime
                 }
                 float prefY = quiet
                     ? item.TilePt.Y - 6f
-                    : OverlayTokens.CardCenterYForTitleRow(item.TilePt.Y, card.Height, OverlayTokens.CardPadY, cardFont);
+                    : OverlayTokens.CardCenterYForTitleRow(item.TilePt.Y, card.Height, riskPadY, cardFont);
                 _preparedCardsScratch.Add((card, item.Summary.CandidateLandId, item.TilePt, item.Accent, quiet, item.Summary.Severity, prefY));
                 bool seenTile = false;
                 for (int gi = 0; gi < _tileGroupIdsScratch.Count; gi++)
@@ -1642,16 +1651,16 @@ namespace MonsterPathPredictor.Runtime
                 bool hasPrevSlot = _landingCardLastSlot.TryGetValue(landId, out var prevSlot);
                 int prevSide = hasPrevSlot ? prevSlot.Side : 0;
                 int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(
-                    tilePt.X, maxGroupW, sideGapPx: 20f, viewW, prevSide, preferLeftDefault: false);
+                    tilePt.X, maxGroupW, sideGapPx: sideGap, viewW, prevSide, preferLeftDefault: false);
 
                 FillLayoutScratches();
                 if (!OverlayPlacement.PlaceSameTileStackGroupBestEffort(
                     tilePt,
                     prefSide,
                     _groupCardSizesScratch,
-                    OverlayTokens.StackGap,
-                    OverlayTokens.CardGap,
-                    sideGapPx: 20f,
+                    stackGap,
+                    cardGap,
+                    sideGapPx: sideGap,
                     card0PrefY,
                     baseCardTether,
                     viewW,
@@ -2420,14 +2429,20 @@ namespace MonsterPathPredictor.Runtime
             bool hasTitleRow,
             bool lightSurface)
         {
+            int lineSpacing = styled
+                ? (_activeCompactLandingCards ? OverlayTokens.CompactCardLineSpacing : OverlayTokens.CardLineSpacing)
+                : (_activeCompactLandingCards ? 1 : 3);
+            float outlineWidth = lightSurface
+                ? (_activeCompactLandingCards ? 0.65f : 0.85f)
+                : (_activeCompactLandingCards ? OverlayTokens.CompactCardOutline : OverlayTokens.CardOutline);
             pill.Text.textFormat = new TextFormat
             {
                 size = effFont,
                 bold = !styled,
                 color = styled ? (lightSurface ? LandingLightTextBody : LandingTextBody) : accentColor,
                 align = isSafe ? AlignType.Center : AlignType.Left,
-                lineSpacing = styled ? OverlayTokens.CardLineSpacing : 3,
-                outline = lightSurface ? 0.85f : 1.5f,
+                lineSpacing = lineSpacing,
+                outline = outlineWidth,
                 outlineColor = lightSurface ? LandingLightOutline : new Color(0f, 0f, 0f, 0.95f)
             };
             pill.Text.autoSize = AutoSizeType.Both;
@@ -2472,6 +2487,7 @@ namespace MonsterPathPredictor.Runtime
                 !pill.LastMultilineCard ||
                 needGlassRetry ||
                 pill.LastCompact != isSafe ||
+                pill.LastCompactCardSize != _activeCompactLandingCards ||
                 pill.LastFontSize != fontSize ||
                 pill.LastStyle != (int)style ||
                 pill.LastSeverity != severity ||
@@ -2512,12 +2528,17 @@ namespace MonsterPathPredictor.Runtime
         {
             bool styled = style != LandingCardStyle.Plain;
             bool quietStyle = style == LandingCardStyle.QuietSafe || style == LandingCardStyle.QuietBadge;
+            bool compactCards = _activeCompactLandingCards;
             float padX = styled
-                ? (isSafe ? OverlayTokens.QuietPadX : OverlayTokens.CardPadX)
-                : (isSafe ? 8f : 10f);
+                ? (isSafe
+                    ? (compactCards ? OverlayTokens.CompactQuietPadX : OverlayTokens.QuietPadX)
+                    : (compactCards ? OverlayTokens.CompactCardPadX : OverlayTokens.CardPadX))
+                : (isSafe ? (compactCards ? 5f : 8f) : (compactCards ? 6f : 10f));
             float padY = styled
-                ? (isSafe ? OverlayTokens.QuietPadY : OverlayTokens.CardPadY)
-                : (isSafe ? 3f : 6f);
+                ? (isSafe
+                    ? (compactCards ? OverlayTokens.CompactQuietPadY : OverlayTokens.QuietPadY)
+                    : (compactCards ? OverlayTokens.CompactCardPadY : OverlayTokens.CardPadY))
+                : (isSafe ? (compactCards ? 1f : 3f) : (compactCards ? 4f : 6f));
             bool measureOk = false;
             float w = 0f;
             float h = 0f;
@@ -2608,6 +2629,7 @@ namespace MonsterPathPredictor.Runtime
             pill.LastFontSize = fontSize;
             pill.LastColor = accentColor;
             pill.LastCompact = isSafe;
+            pill.LastCompactCardSize = compactCards;
             pill.LastMultilineCard = true;
             pill.LastStyle = (int)style;
             pill.LastSeverity = severity;
@@ -3807,6 +3829,7 @@ namespace MonsterPathPredictor.Runtime
             _activeLandingCardVisualStyle = LandingCardVisualStyle.Default;
             _activeLandingCardGlassTone = LandingCardGlassTone.White;
             _activeHideDirectDamageHints = false;
+            _activeCompactLandingCards = false;
             _activeGlassLiveBackdrop = false;
             _activeGlassBackdropVersion = 0;
             ClearStableHeaderCache();

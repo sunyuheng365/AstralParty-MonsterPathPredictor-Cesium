@@ -187,6 +187,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(PopupPagination.StyleRowKind.LandingCardGlassToneRow, rowsNoWarn[2].Kind);
             Assert.Equal(PopupPagination.StyleRowKind.SectionLine, rowsNoWarn[3].Kind);
             Assert.Contains(rowsNoWarn, r => r.Kind == PopupPagination.StyleRowKind.HideDirectDamageToggle);
+            Assert.Contains(rowsNoWarn, r => r.Kind == PopupPagination.StyleRowKind.CompactLandingCardsToggle);
 
             var rowsWithWarn = PopupPagination.BuildStyleRows(maxContentH: 420f, contentW: 320f, hasSaveWarn: true, out _);
             Assert.Equal(PopupPagination.StyleRowKind.ExperimentalCardStyleHeader, rowsWithWarn[0].Kind);
@@ -704,6 +705,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(25, (int)PopupPagination.StyleRowKind.SectionDisplay);
             Assert.Equal(26, (int)PopupPagination.StyleRowKind.LandingCardGlassToneRow);
             Assert.Equal(27, (int)PopupPagination.StyleRowKind.HideDirectDamageToggle);
+            Assert.Equal(28, (int)PopupPagination.StyleRowKind.CompactLandingCardsToggle);
 
             // 2) Idle HideAll (force: false) also releases any lingering glass cache.
             cacheDict[2] = dummyEntry;

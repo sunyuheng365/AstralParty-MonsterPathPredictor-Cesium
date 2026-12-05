@@ -45,6 +45,7 @@ namespace MonsterPathPredictor.Core
         public bool ShowDeterministicPercent { get; set; } = false;
         public bool ShowLandingThreatHints { get; set; } = true;
         public bool HideDirectDamageHints { get; set; } = false;
+        public bool CompactLandingCards { get; set; } = false;
         public LandingCardVisualStyle LandingCardStyle { get; set; } = LandingCardVisualStyle.Default;
         public LandingCardGlassTone LandingCardGlassTone { get; set; } = LandingCardGlassTone.White;
         public bool ShowIdleAllPlayerThreats { get; set; } = false;
@@ -101,6 +102,7 @@ namespace MonsterPathPredictor.Core
             ShowDeterministicPercent = false;
             ShowLandingThreatHints = true;
             HideDirectDamageHints = false;
+            CompactLandingCards = false;
             LandingCardStyle = LandingCardVisualStyle.Default;
             LandingCardGlassTone = LandingCardGlassTone.White;
             PostCombatMode = PostCombatMode.ContinueByGuide;
@@ -127,6 +129,7 @@ namespace MonsterPathPredictor.Core
                    ShowDeterministicPercent == other.ShowDeterministicPercent &&
                    ShowLandingThreatHints == other.ShowLandingThreatHints &&
                    HideDirectDamageHints == other.HideDirectDamageHints &&
+                   CompactLandingCards == other.CompactLandingCards &&
                    LandingCardStyle == other.LandingCardStyle &&
                    LandingCardGlassTone == other.LandingCardGlassTone &&
                    ShowIdleAllPlayerThreats == other.ShowIdleAllPlayerThreats &&
@@ -177,6 +180,7 @@ namespace MonsterPathPredictor.Core
                 ShowDeterministicPercent = ShowDeterministicPercent,
                 ShowLandingThreatHints = ShowLandingThreatHints,
                 HideDirectDamageHints = HideDirectDamageHints,
+                CompactLandingCards = CompactLandingCards,
                 LandingCardStyle = LandingCardStyle,
                 LandingCardGlassTone = LandingCardGlassTone,
                 ShowIdleAllPlayerThreats = ShowIdleAllPlayerThreats,

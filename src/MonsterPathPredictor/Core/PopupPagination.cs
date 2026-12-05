@@ -386,7 +386,8 @@ namespace MonsterPathPredictor.Core
             SectionLine = 24,
             SectionDisplay = 25,
             LandingCardGlassToneRow = 26,
-            HideDirectDamageToggle = 27
+            HideDirectDamageToggle = 27,
+            CompactLandingCardsToggle = 28
         }
 
         public readonly struct StyleRowItem
@@ -448,6 +449,7 @@ namespace MonsterPathPredictor.Core
             }
             items.Add(new StyleRowItem(StyleRowKind.LandingThreatToggle, rowH));
             items.Add(new StyleRowItem(StyleRowKind.HideDirectDamageToggle, rowH));
+            items.Add(new StyleRowItem(StyleRowKind.CompactLandingCardsToggle, rowH));
 
             items.Add(new StyleRowItem(StyleRowKind.ColorHeader, headerH));
 

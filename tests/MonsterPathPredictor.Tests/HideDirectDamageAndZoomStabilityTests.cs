@@ -893,6 +893,48 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(slot1, slot2);
         }
 
+        [Fact]
+        public void CompactLandingCards_ShrinksTokens_PersistsViaPatch_AndAppearsInStyleDisplaySection()
+        {
+            Assert.True(OverlayTokens.CardBodyFont(18, OverlayDensityTier.Wide, compact: true) <
+                        OverlayTokens.CardBodyFont(18, OverlayDensityTier.Wide, compact: false));
+            Assert.Equal(11, OverlayTokens.CardBodyFont(18, OverlayDensityTier.Wide, compact: true));
+            Assert.Equal(9, OverlayTokens.CardBodyFont(12, OverlayDensityTier.Narrow, compact: true));
+            Assert.True(OverlayTokens.QuietSafeFont(11, compact: true) < OverlayTokens.QuietSafeFont(14, compact: false));
+            Assert.True(OverlayTokens.MaxCardWidth(1920f, OverlayDensityTier.Wide, compact: true) <
+                        OverlayTokens.MaxCardWidth(1920f, OverlayDensityTier.Wide, compact: false));
+            Assert.True(OverlayTokens.MaxCardHeight(1080f, compact: true) <
+                        OverlayTokens.MaxCardHeight(1080f, compact: false));
+            Assert.True(OverlayTokens.CompactCardPadX < OverlayTokens.CardPadX);
+            Assert.True(OverlayTokens.CompactCardPadY < OverlayTokens.CardPadY);
+            Assert.True(OverlayTokens.CompactCardLineSpacing < OverlayTokens.CardLineSpacing);
+            Assert.True(OverlayTokens.CompactSideGap < OverlayTokens.SideGap);
+
+            var a = new PredictorSettings();
+            Assert.False(a.CompactLandingCards);
+            var b = a.Clone();
+            b.CompactLandingCards = true;
+            Assert.False(a.StyleSettingsEqual(b));
+            Assert.True(b.Clone().CompactLandingCards);
+
+            var patch = new StylePendingPatch();
+            patch.RecordDiff(a, b);
+            Assert.Equal(true, patch.Entries["compactLandingCards"]);
+            var target = new PredictorSettings();
+            patch.ApplyTo(target);
+            Assert.True(target.CompactLandingCards);
+
+            target.ResetStyleToDefaults();
+            Assert.False(target.CompactLandingCards);
+
+            var rows = PopupPagination.BuildStyleRows(600f, 320f, hasSaveWarn: false, out _);
+            int secDisp = rows.FindIndex(r => r.Kind == PopupPagination.StyleRowKind.SectionDisplay);
+            int hideDd = rows.FindIndex(r => r.Kind == PopupPagination.StyleRowKind.HideDirectDamageToggle);
+            int compactIdx = rows.FindIndex(r => r.Kind == PopupPagination.StyleRowKind.CompactLandingCardsToggle);
+            int colorHdr = rows.FindIndex(r => r.Kind == PopupPagination.StyleRowKind.ColorHeader);
+            Assert.True(secDisp >= 0 && hideDd > secDisp && compactIdx == hideDd + 1 && compactIdx < colorHdr);
+        }
+
 #if HAS_GAME_REFS
         [Fact]
         public void RenderLandingThreatHints_NeverAutoConsolidatesIntoSideLegend()

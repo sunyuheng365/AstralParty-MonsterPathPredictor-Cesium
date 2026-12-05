@@ -9,6 +9,7 @@
   "showDeterministicPercent": false,
   "showLandingThreatHints": true,
   "hideDirectDamageHints": false,
+  "compactLandingCards": false,
   "showIdleAllPlayerThreats": false,
   "hideIdleThreatsOnTeammateMove": false,
   "simulateCombatOnFork": true,
@@ -68,6 +69,10 @@
     "hideDirectDamageHints": {
       "zh-Hans": "在怪物攻击概率框与简标中隐藏所有直伤明细与直伤合计（保留铜盏仙鹤传送提示及直伤对格子安全/低/中/高危等级的影响）",
       "en": "Hide all direct-damage lines and totals in landing threat cards/badges while keeping Crane teleport hints and tile severity tiers"
+    },
+    "compactLandingCards": {
+      "zh-Hans": "使用更小的紧凑样式显示落点怪物攻击概率框（缩小字号、内边距、行距与最大宽高，保留完整信息）",
+      "en": "Use a smaller compact style for landing threat cards (tighter font, padding, line spacing, and max bounds)"
     },
     "showIdleAllPlayerThreats": {
       "zh-Hans": "在玩家非移动时也显示怪物对所有玩家当前位置的攻击概率（默认 false）",

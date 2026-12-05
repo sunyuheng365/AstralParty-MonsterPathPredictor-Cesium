@@ -131,7 +131,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(40f, patch.Entries["dashSpeed"]);
             Assert.False(patch.Entries.ContainsKey("fontSize")); // External edit NOT overwritten!
 
-            // Explicit full reset queues exact 20 route-style keys (deliberately EXCLUDING previewSteps so a
+            // Explicit full reset queues exact 21 route-style keys (deliberately EXCLUDING previewSteps so a
             // failed style reset never overwrites an external previewSteps edit!).
             patch.Clear();
             Assert.False(patch.HasPending);
@@ -139,9 +139,10 @@ namespace MonsterPathPredictor.Tests
             resetWithCustomDepth.ResetStyleToDefaults();
             patch.RecordAllStyleKeys(resetWithCustomDepth);
             Assert.True(patch.HasPending);
-            Assert.Equal(20, patch.Entries.Count);
+            Assert.Equal(21, patch.Entries.Count);
             Assert.True(patch.Entries.ContainsKey("showLandingThreatHints"));
             Assert.Equal(false, patch.Entries["hideDirectDamageHints"]);
+            Assert.Equal(false, patch.Entries["compactLandingCards"]);
             Assert.Equal("default", patch.Entries["landingCardStyle"]);
             Assert.Equal("white", patch.Entries["landingCardGlassTone"]);
             Assert.False(patch.Entries.ContainsKey("previewSteps"));

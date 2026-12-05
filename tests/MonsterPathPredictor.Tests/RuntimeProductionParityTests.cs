@@ -5331,6 +5331,7 @@ namespace MonsterPathPredictor.Tests
                 Assert.Equal("default", doc.RootElement.GetProperty("landingCardStyle").GetString());
                 Assert.Equal("white", doc.RootElement.GetProperty("landingCardGlassTone").GetString());
                 Assert.False(doc.RootElement.GetProperty("hideDirectDamageHints").GetBoolean());
+                Assert.False(doc.RootElement.GetProperty("compactLandingCards").GetBoolean());
                 Assert.False(doc.RootElement.GetProperty("showIdleAllPlayerThreats").GetBoolean());
                 Assert.False(doc.RootElement.GetProperty("hideIdleThreatsOnTeammateMove").GetBoolean());
 

@@ -456,6 +456,7 @@ namespace MonsterPathPredictor.Core
             if (before.ShowDeterministicPercent != after.ShowDeterministicPercent) _values["showDeterministicPercent"] = after.ShowDeterministicPercent;
             if (before.ShowLandingThreatHints != after.ShowLandingThreatHints) _values["showLandingThreatHints"] = after.ShowLandingThreatHints;
             if (before.HideDirectDamageHints != after.HideDirectDamageHints) _values["hideDirectDamageHints"] = after.HideDirectDamageHints;
+            if (before.CompactLandingCards != after.CompactLandingCards) _values["compactLandingCards"] = after.CompactLandingCards;
             if (before.LandingCardStyle != after.LandingCardStyle) _values["landingCardStyle"] = PredictorSettings.FormatLandingCardStyle(after.LandingCardStyle);
             if (before.LandingCardGlassTone != after.LandingCardGlassTone) _values["landingCardGlassTone"] = PredictorSettings.FormatLandingCardGlassTone(after.LandingCardGlassTone);
             if (before.ShowIdleAllPlayerThreats != after.ShowIdleAllPlayerThreats) _values["showIdleAllPlayerThreats"] = after.ShowIdleAllPlayerThreats;
@@ -470,7 +471,7 @@ namespace MonsterPathPredictor.Core
         }
 
         /// <summary>
-        /// Records the exact 20 style keys reset by <see cref="PredictorSettings.ResetStyleToDefaults"/>
+        /// Records the exact 21 style keys reset by <see cref="PredictorSettings.ResetStyleToDefaults"/>
         /// (deliberately excluding <c>previewSteps</c> so a failed style reset never overwrites an external depth edit).
         /// </summary>
         public void RecordAllStyleKeys(PredictorSettings settings)
@@ -488,6 +489,7 @@ namespace MonsterPathPredictor.Core
             _values["showDeterministicPercent"] = settings.ShowDeterministicPercent;
             _values["showLandingThreatHints"] = settings.ShowLandingThreatHints;
             _values["hideDirectDamageHints"] = settings.HideDirectDamageHints;
+            _values["compactLandingCards"] = settings.CompactLandingCards;
             _values["landingCardStyle"] = PredictorSettings.FormatLandingCardStyle(settings.LandingCardStyle);
             _values["landingCardGlassTone"] = PredictorSettings.FormatLandingCardGlassTone(settings.LandingCardGlassTone);
             _values["postCombatMode"] = PredictorSettings.FormatPostCombatMode(settings.PostCombatMode);
@@ -518,6 +520,7 @@ namespace MonsterPathPredictor.Core
                     case "showDeterministicPercent": target.ShowDeterministicPercent = (bool)kv.Value; break;
                     case "showLandingThreatHints": target.ShowLandingThreatHints = (bool)kv.Value; break;
                     case "hideDirectDamageHints": target.HideDirectDamageHints = (bool)kv.Value; break;
+                    case "compactLandingCards": target.CompactLandingCards = (bool)kv.Value; break;
                     case "landingCardStyle": target.LandingCardStyle = PredictorSettings.ParseLandingCardStyle((string)kv.Value); break;
                     case "landingCardGlassTone": target.LandingCardGlassTone = PredictorSettings.ParseLandingCardGlassTone((string)kv.Value); break;
                     case "showIdleAllPlayerThreats": target.ShowIdleAllPlayerThreats = (bool)kv.Value; break;
@@ -953,6 +956,7 @@ namespace MonsterPathPredictor.Core
                 ShowDeterministicPercent = store.GetBool("showDeterministicPercent", false),
                 ShowLandingThreatHints = store.GetBool("showLandingThreatHints", true),
                 HideDirectDamageHints = store.GetBool("hideDirectDamageHints", false),
+                CompactLandingCards = store.GetBool("compactLandingCards", false),
                 LandingCardStyle = PredictorSettings.ParseLandingCardStyle(store.GetString("landingCardStyle", "default")),
                 LandingCardGlassTone = PredictorSettings.ParseLandingCardGlassTone(store.GetString("landingCardGlassTone", "white")),
                 ShowIdleAllPlayerThreats = store.GetBool("showIdleAllPlayerThreats", false),

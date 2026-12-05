@@ -525,6 +525,14 @@ namespace MonsterPathPredictor.Runtime
                         AddToggleChip(ddLabel, settings.HideDirectDamageHints, 0f, y, contentW, item.Height, ddFont, () => StyleMutationRequested?.Invoke(s => s.HideDirectDamageHints = desired));
                         break;
                     }
+                    case PopupPagination.StyleRowKind.CompactLandingCardsToggle:
+                    {
+                        bool desired = !settings.CompactLandingCards;
+                        int ccFont = (contentW < 96f || item.Height < 14f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, item.Height - 2f))) : 11;
+                        string ccLabel = contentW < 96f ? "小框" : (contentW < 190f ? "紧凑落点框" : "紧凑落点框（小尺寸样式）");
+                        AddToggleChip(ccLabel, settings.CompactLandingCards, 0f, y, contentW, item.Height, ccFont, () => StyleMutationRequested?.Invoke(s => s.CompactLandingCards = desired));
+                        break;
+                    }
                     case PopupPagination.StyleRowKind.ColorHeader:
                     {
                         bool showSwatch = contentW >= 68f;

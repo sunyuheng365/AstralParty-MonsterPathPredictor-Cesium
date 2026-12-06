@@ -582,9 +582,10 @@ public static class MppE2E10Gate5JsonScanner
         $skMis = Get-E2E10ScalarNonNegInt64 -Owner $skObj -PropName 'mismatches' -Label "10B directDamageAudit.$skKey.mismatches"
         $skUnr = Get-E2E10ScalarNonNegInt64 -Owner $skObj -PropName 'unresolved' -Label "10B directDamageAudit.$skKey.unresolved"
         Assert-Equal 0L $skMis "10B directDamageAudit.$skKey.mismatches == 0"
-        Assert-Equal $skObs ($skMat + $skMis) "10B directDamageAudit.$skKey observations == matches + mismatches"
-        Assert-Equal $skOpp ($skObs + $skUnr) "10B directDamageAudit.$skKey opportunities == observations + unresolved"
-        $sumDdSkillMismatches += $skMis
+        Assert-True ($skMat -le $skObs -and (($skObs - $skMat) -eq $skMis)) "10B directDamageAudit.$skKey observations == matches + mismatches"
+        Assert-True ($skObs -le $skOpp -and (($skOpp - $skObs) -eq $skUnr)) "10B directDamageAudit.$skKey opportunities == observations + unresolved"
+        Assert-True ($skMis -le ([long]::MaxValue - $sumDdSkillMismatches)) "10B directDamageAudit skill mismatches sum overflow"
+        $sumDdSkillMismatches = [long]($sumDdSkillMismatches + $skMis)
         $subProp = $skObj.PSObject.Properties['subMatches']
         Assert-True ($null -ne $subProp -and ($subProp.Value -is [System.Management.Automation.PSCustomObject])) "10B directDamageAudit.$skKey missing subMatches object"
         foreach ($smp in $subProp.Value.PSObject.Properties) {
@@ -597,7 +598,7 @@ public static class MppE2E10Gate5JsonScanner
             Assert-True ($null -ne $sampRaw -and (($sampRaw -is [System.Array]) -or ($sampRaw -is [System.Collections.IList])) -and $sampRaw.Count -eq 0) "10B directDamageAudit.$skKey.samples must be empty when mismatches == 0"
         }
     }
-    Assert-Equal $ddMismatches $sumDdSkillMismatches "10B directDamageAudit.totalMismatches must equal sum of skill mismatches"
+    Assert-True ($ddMismatches -eq $sumDdSkillMismatches) "10B directDamageAudit.totalMismatches must equal sum of skill mismatches"
 
     # Match ReplayCertifier ReportWriter.HasRequiredDirectDamageCoverage (all 12 skills & 23 conditional branches).
     $requiredDdSubChecks = [ordered]@{

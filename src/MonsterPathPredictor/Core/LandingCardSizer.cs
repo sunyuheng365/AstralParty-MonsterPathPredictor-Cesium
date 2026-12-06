@@ -53,7 +53,7 @@ namespace MonsterPathPredictor.Core
             float maxCardH,
             CardTextMeasure measure)
         {
-            var res = new CardFitResult { RenderedText = text ?? string.Empty, EffectiveFont = fontSize };
+            var res = new CardFitResult { RenderedText = LandingCardStyler.NormalizeLineEndings(text), EffectiveFont = fontSize };
             if (measure == null) return res;
             string renderedText = res.RenderedText;
             bool measureOk = false;
@@ -170,12 +170,13 @@ namespace MonsterPathPredictor.Core
                 PagesHaveTitleRow = hasTitleRow
             };
             if (measure == null) return empty;
-            string safeText = text ?? string.Empty;
+            string safeText = LandingCardStyler.NormalizeLineEndings(text);
             var initial = Fit(safeText, fontSize, compact, padX, padY, maxCardW, maxCardH, measure);
             if (!initial.MeasureOk) return empty;
-            if (!initial.Clipped)
+            if (!initial.Clipped &&
+                TryAcceptSinglePageWithoutHiddenWrap(initial.RenderedText, initial.EffectiveFont, compact, hasTitleRow, padX, padY, maxCardW, maxCardH, measure, out var initRes))
             {
-                return SinglePageResult(initial.RenderedText, maxCardW, maxCardH, initial.EffectiveFont, hasTitleRow, clipped: false);
+                return initRes;
             }
 
             float widthCap = IsFinitePositive(viewportMaxW) ? Math.Max(maxCardW, viewportMaxW) : maxCardW;
@@ -186,9 +187,10 @@ namespace MonsterPathPredictor.Core
             if (canWiden)
             {
                 var wider = Fit(safeText, fontSize, compact, padX, padY, widthCap, maxCardH, measure);
-                if (wider.MeasureOk && !wider.Clipped)
+                if (wider.MeasureOk && !wider.Clipped &&
+                    TryAcceptSinglePageWithoutHiddenWrap(wider.RenderedText, wider.EffectiveFont, compact, hasTitleRow, padX, padY, widthCap, maxCardH, measure, out var wideRes))
                 {
-                    return SinglePageResult(wider.RenderedText, widthCap, maxCardH, wider.EffectiveFont, hasTitleRow, clipped: false);
+                    return wideRes;
                 }
             }
 
@@ -197,31 +199,33 @@ namespace MonsterPathPredictor.Core
             bool allowPin = !compact && lines.Length > 1;
             if (lines.Length > 1)
             {
-                if (allowPin && TryPaginateLines(lines, allowTitle, pinSummary: true, fontSize, padX, padY, maxCardW, maxCardH, measure, out var res, compact))
+                if (allowPin && TryPaginateLines(lines, allowTitle, pinSummary: true, fontSize, padX, padY, maxCardW, maxCardH, measure, out var res, compact, rejectAutoWrappedAtomic: true))
                     return res;
-                if (allowPin && canWiden && TryPaginateLines(lines, allowTitle, pinSummary: true, fontSize, padX, padY, widthCap, maxCardH, measure, out res, compact))
+                if (allowPin && canWiden && TryPaginateLines(lines, allowTitle, pinSummary: true, fontSize, padX, padY, widthCap, maxCardH, measure, out res, compact, rejectAutoWrappedAtomic: true))
                     return res;
-                if (TryPaginateLines(lines, allowTitle, pinSummary: false, fontSize, padX, padY, maxCardW, maxCardH, measure, out res, compact))
+                if (TryPaginateLines(lines, allowTitle, pinSummary: false, fontSize, padX, padY, maxCardW, maxCardH, measure, out res, compact, rejectAutoWrappedAtomic: true))
                     return res;
-                if (canWiden && TryPaginateLines(lines, allowTitle, pinSummary: false, fontSize, padX, padY, widthCap, maxCardH, measure, out res, compact))
+                if (canWiden && TryPaginateLines(lines, allowTitle, pinSummary: false, fontSize, padX, padY, widthCap, maxCardH, measure, out res, compact, rejectAutoWrappedAtomic: true))
                     return res;
 
                 if (canTall)
                 {
                     var expanded = Fit(safeText, fontSize, compact, padX, padY, widthCap, heightCap, measure);
-                    if (expanded.MeasureOk && !expanded.Clipped)
-                        return SinglePageResult(expanded.RenderedText, widthCap, heightCap, expanded.EffectiveFont, hasTitleRow, clipped: false);
-                    if (allowPin && TryPaginateLines(lines, allowTitle, pinSummary: true, fontSize, padX, padY, widthCap, heightCap, measure, out res, compact))
+                    if (expanded.MeasureOk && !expanded.Clipped &&
+                        TryAcceptSinglePageWithoutHiddenWrap(expanded.RenderedText, expanded.EffectiveFont, compact, hasTitleRow, padX, padY, widthCap, heightCap, measure, out var expRes))
+                        return expRes;
+                    if (allowPin && TryPaginateLines(lines, allowTitle, pinSummary: true, fontSize, padX, padY, widthCap, heightCap, measure, out res, compact, rejectAutoWrappedAtomic: true))
                         return res;
-                    if (TryPaginateLines(lines, allowTitle, pinSummary: false, fontSize, padX, padY, widthCap, heightCap, measure, out res, compact))
+                    if (TryPaginateLines(lines, allowTitle, pinSummary: false, fontSize, padX, padY, widthCap, heightCap, measure, out res, compact, rejectAutoWrappedAtomic: true))
                         return res;
                 }
             }
             else if (canTall)
             {
                 var expandedSingle = Fit(safeText, fontSize, compact, padX, padY, widthCap, heightCap, measure);
-                if (expandedSingle.MeasureOk && !expandedSingle.Clipped)
-                    return SinglePageResult(expandedSingle.RenderedText, widthCap, heightCap, expandedSingle.EffectiveFont, hasTitleRow, clipped: false);
+                if (expandedSingle.MeasureOk && !expandedSingle.Clipped &&
+                    TryAcceptSinglePageWithoutHiddenWrap(expandedSingle.RenderedText, expandedSingle.EffectiveFont, compact, hasTitleRow, padX, padY, widthCap, heightCap, measure, out var expSingleRes))
+                    return expSingleRes;
             }
 
             // Narrow/short viewport fallback: wrap/split logical lines into measured physical rows and paginate
@@ -359,10 +363,11 @@ namespace MonsterPathPredictor.Core
                     semanticSubs = new[] { line };
                 }
 
+                bool lineHasContent = !IsAllWhitespace(line, 0, line.Length);
                 for (int si = 0; si < semanticSubs.Length; si++)
                 {
                     string sub = semanticSubs[si] ?? string.Empty;
-                    if (sub.Length == 0) continue;
+                    if (sub.Length == 0 || (lineHasContent && IsAllWhitespace(sub, 0, sub.Length))) continue;
                     if (measure(sub, minFont, singleLine: compact, out float sw, out float sh) &&
                         PopupPagination.IsValidMeasuredWidth(sw) &&
                         sw <= availTextW + 0.01f &&
@@ -370,6 +375,19 @@ namespace MonsterPathPredictor.Core
                     {
                         outLines.Add(sub);
                         continue;
+                    }
+                    // Strip synthetic continuation indentation ("  ") when wrapping a narrow sub-line so it cannot
+                    // force an indentation-only row onto its own page (Astra R10 L2).
+                    if (si > 0 && sub.StartsWith("  ", StringComparison.Ordinal))
+                    {
+                        string trimmedSub = sub.TrimStart(' ');
+                        if (trimmedSub.Length == 0) continue;
+                        if (FitsSingleRow(trimmedSub, minFont, compact, availTextW, maxSingleRowH, measure))
+                        {
+                            outLines.Add(trimmedSub);
+                            continue;
+                        }
+                        sub = trimmedSub;
                     }
                     int[] bounds = UnicodeGraphemeSegmenter.GetGraphemeBoundaries(sub);
                     int clusterCount = bounds.Length - 1;
@@ -411,13 +429,15 @@ namespace MonsterPathPredictor.Core
                                     }
                                 }
                             }
-                            // Never bisect a percentage/numeric atomic token (e.g. "10.0|0%") when it fits on the next row (Astra R4 M2).
+                            // Never bisect a percentage/numeric/signed/parenthesized atomic token when it fits on the next row (Astra R4 M2 / R10 M3).
                             int cutChar = bounds[pos + take];
                             if (TryFindBisectedAtomicToken(sub, bounds, bounds[pos], cutChar, out int tokStart, out int tokEnd))
                             {
                                 int adjustedChar = -1;
                                 string fullTok = sub.Substring(tokStart, tokEnd - tokStart);
-                                if (tokStart > bounds[pos] && FitsSingleRow(fullTok, minFont, compact, availTextW, maxSingleRowH, measure))
+                                bool prefixOnlySpaces = IsAllWhitespace(sub, bounds[pos], tokStart);
+                                if (tokStart > bounds[pos] && !prefixOnlySpaces &&
+                                    FitsSingleRow(fullTok, minFont, compact, availTextW, maxSingleRowH, measure))
                                 {
                                     adjustedChar = tokStart;
                                 }
@@ -431,7 +451,7 @@ namespace MonsterPathPredictor.Core
                                         {
                                             adjustedChar = tildePos + 1;
                                         }
-                                        else if (cutChar <= tildePos + 1 && tokStart > bounds[pos] &&
+                                        else if (cutChar <= tildePos + 1 && tokStart > bounds[pos] && !prefixOnlySpaces &&
                                                  FitsSingleRow(sub.Substring(tokStart, tildePos + 1 - tokStart), minFont, compact, availTextW, maxSingleRowH, measure))
                                         {
                                             adjustedChar = tokStart;
@@ -451,7 +471,9 @@ namespace MonsterPathPredictor.Core
                                 }
                             }
                         }
-                        outLines.Add(sub.Substring(bounds[pos], bounds[pos + take] - bounds[pos]));
+                        string piece = sub.Substring(bounds[pos], bounds[pos + take] - bounds[pos]);
+                        if (!lineHasContent || !IsAllWhitespace(piece, 0, piece.Length))
+                            outLines.Add(piece);
                         pos += take;
                     }
                 }
@@ -468,6 +490,96 @@ namespace MonsterPathPredictor.Core
                    (maxSingleRowH <= 0f || !PopupPagination.IsValidMeasuredWidth(h) || h <= maxSingleRowH);
         }
 
+        private static bool IsAllWhitespace(string s, int start, int end)
+        {
+            for (int i = start; i < end; i++)
+            {
+                if (!char.IsWhiteSpace(s[i])) return false;
+            }
+            return true;
+        }
+
+        private static bool HasAtomicNumericCandidate(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if ((c >= '0' && c <= '9') || c == '致') return true;
+            }
+            return false;
+        }
+
+        private static bool HasHiddenAutoWrappedAtomicLine(
+            string renderedText, int effFont, float availTextW, CardTextMeasure measure)
+        {
+            if (string.IsNullOrEmpty(renderedText) || !HasAtomicNumericCandidate(renderedText))
+                return false;
+            if (!measure("中", effFont, singleLine: false, out _, out float rowH) ||
+                !PopupPagination.IsValidMeasuredWidth(rowH) || rowH <= 0f)
+            {
+                return false;
+            }
+            float maxSingleRowH = rowH * 1.45f;
+            int nlCount = 0;
+            for (int i = 0; i < renderedText.Length; i++)
+                if (renderedText[i] == '\n') nlCount++;
+            if (measure(renderedText, effFont, singleLine: false, out _, out float totH) &&
+                PopupPagination.IsValidMeasuredWidth(totH) &&
+                totH <= (nlCount + 1) * rowH * 1.15f)
+            {
+                return false;
+            }
+            string[] lines = renderedText.Split('\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string ln = lines[i];
+                if (!HasAtomicNumericCandidate(ln)) continue;
+                if (measure(ln, effFont, singleLine: false, out _, out float lh) &&
+                    PopupPagination.IsValidMeasuredWidth(lh) && lh > maxSingleRowH)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool TryAcceptSinglePageWithoutHiddenWrap(
+            string renderedText,
+            int effFont,
+            bool compact,
+            bool hasTitleRow,
+            float padX,
+            float padY,
+            float boxW,
+            float boxH,
+            CardTextMeasure measure,
+            out CardPaginationResult result)
+        {
+            result = null;
+            if (compact || !HasHiddenAutoWrappedAtomicLine(renderedText, effFont, Math.Max(1f, boxW - padX * 2f), measure))
+            {
+                result = SinglePageResult(renderedText, boxW, boxH, effFont, hasTitleRow, clipped: false);
+                return true;
+            }
+            string[] rawLines = renderedText.Split('\n');
+            string[] explicitRows = ExpandWrappedLines(rawLines, effFont, padX, boxW, compact: false, measure);
+            if (explicitRows.Length == 0)
+                return false;
+            string joined = string.Join("\n", explicitRows);
+            bool keepTitle = hasTitleRow && string.Equals(explicitRows[0], rawLines[0], StringComparison.Ordinal);
+            if (measure(joined, effFont, singleLine: false, out float jw, out float jh) &&
+                PopupPagination.IsValidMeasuredWidth(jw) && PopupPagination.IsValidMeasuredWidth(jh) &&
+                (float)Math.Ceiling(Math.Max(32f, jw + padX * 2f)) <= boxW &&
+                (float)Math.Ceiling(Math.Max(20f, jh + padY * 2f)) <= boxH &&
+                !HasHiddenAutoWrappedAtomicLine(joined, effFont, Math.Max(1f, boxW - padX * 2f), measure))
+            {
+                result = SinglePageResult(joined, boxW, boxH, effFont, keepTitle, clipped: false);
+                return true;
+            }
+            return false;
+        }
+
         private static bool TryFindBisectedAtomicToken(
             string s, int[] graphemeBounds, int rowStart, int cutChar, out int tokStart, out int tokEnd)
         {
@@ -478,19 +590,28 @@ namespace MonsterPathPredictor.Core
             {
                 char c = s[scan];
                 int end = -1;
-                if (c == '(' && scan + 2 < s.Length &&
-                    (s[scan + 1] == '<' || s[scan + 1] == '>' || (s[scan + 1] >= '0' && s[scan + 1] <= '9')))
+                if ((c == '(' || c == '（') && scan + 2 < s.Length)
                 {
-                    int innerLen = LandingCardTextFormatter.ScanAtomicNumericToken(s, scan + 1, out bool innerAtomic);
-                    int closePos = scan + 1 + innerLen;
-                    if (innerAtomic && closePos < s.Length && s[closePos] == ')')
-                        end = LandingCardTextFormatter.AlignEndToGraphemeBoundary(graphemeBounds, s.Length, closePos + 1);
+                    char n1 = s[scan + 1];
+                    char expectedClose = c == '(' ? ')' : '）';
+                    if (n1 == '<' || n1 == '>' || n1 == '+' || n1 == '-' || (n1 >= '0' && n1 <= '9'))
+                    {
+                        int innerLen = LandingCardTextFormatter.ScanAtomicNumericToken(s, scan + 1, out bool innerAtomic);
+                        int closePos = scan + 1 + innerLen;
+                        if (innerAtomic && closePos < s.Length && s[closePos] == expectedClose)
+                            end = LandingCardTextFormatter.AlignEndToGraphemeBoundary(graphemeBounds, s.Length, closePos + 1);
+                    }
                 }
-                else if (c == '<' || c == '>' || (c >= '0' && c <= '9'))
+                else if (c == '<' || c == '>' || c == '+' || c == '-' || (c >= '0' && c <= '9'))
                 {
                     int runLen = LandingCardTextFormatter.ScanAtomicNumericToken(s, scan, out bool isAtomic);
                     if (isAtomic && runLen > 1)
-                        end = LandingCardTextFormatter.AlignEndToGraphemeBoundary(graphemeBounds, s.Length, scan + runLen);
+                    {
+                        int rawEnd = scan + runLen;
+                        if (rawEnd < s.Length && (s[rawEnd] == '）' || s[rawEnd] == ')'))
+                            rawEnd++;
+                        end = LandingCardTextFormatter.AlignEndToGraphemeBoundary(graphemeBounds, s.Length, rawEnd);
+                    }
                 }
                 else if (c == '致' && scan + 1 < s.Length && s[scan + 1] == '死')
                 {
@@ -561,7 +682,8 @@ namespace MonsterPathPredictor.Core
             CardTextMeasure measure,
             out CardPaginationResult result,
             bool compact = false,
-            bool includeFooter = true)
+            bool includeFooter = true,
+            bool rejectAutoWrappedAtomic = false)
         {
             result = null;
             string title = (includeTitle && lines.Length > 1) ? lines[0] : null;
@@ -616,11 +738,17 @@ namespace MonsterPathPredictor.Core
             }
 
             var finalPages = new string[totalPages];
+            float availPageTextW = Math.Max(1f, pageMaxW - padX * 2f);
             for (int p = 0; p < totalPages; p++)
             {
                 var pf = Fit(rawPages[p], uniformFont, compact: compact, padX, padY, pageMaxW, pageMaxH, measure);
                 if (!pf.MeasureOk || pf.Clipped)
                     return false;
+                if (rejectAutoWrappedAtomic && !compact &&
+                    HasHiddenAutoWrappedAtomicLine(pf.RenderedText, uniformFont, availPageTextW, measure))
+                {
+                    return false;
+                }
                 finalPages[p] = pf.RenderedText;
             }
 

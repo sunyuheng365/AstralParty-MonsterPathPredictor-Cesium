@@ -1280,6 +1280,160 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(4f, b8.YMin);
         }
 
+        [Fact]
+        public void AstraR10_UnicodeWrappingStylingAndWhiteGlassContrast()
+        {
+            // R10-H1: EscapeHtml/ToHtml keeps supplementary names distinct in BMP-only FairyGUI and replaces lone surrogates with U+FFFD without swallowing following chars.
+            string h1 = LandingCardStyler.EscapeHtml("A\U0001F600B");
+            string h2 = LandingCardStyler.EscapeHtml("A\U0001F63AB");
+            string h3 = LandingCardStyler.EscapeHtml("A\U00020000B");
+            Assert.NotEqual(h1, h2);
+            Assert.NotEqual(h1, h3);
+            Assert.NotEqual(h2, h3);
+            Assert.DoesNotContain(h1, c => char.IsSurrogate(c));
+            Assert.Equal("A[U+1F600]B", h1);
+            Assert.Equal("A\uFFFDB", LandingCardStyler.EscapeHtml("A\uD800B"));
+            Assert.Equal("A\uFFFDB", LandingCardStyler.EscapeHtml("A\uDC00B"));
+            Assert.Equal("A\uFFFD", LandingCardStyler.EscapeHtml("A\uD800"));
+
+            // R10-L3: CRLF normalizes to a single LF across StyleCard/StyleQuiet/StyleBadge/StyleLegend/EscapeHtml.
+            var crlfLines = LandingCardStyler.StyleCard("A\r\nB", LandingThreatSeverity.High, hasTitleRow: false);
+            var lfLines = LandingCardStyler.StyleCard("A\nB", LandingThreatSeverity.High, hasTitleRow: false);
+            Assert.Equal(LandingCardStyler.ToHtml(lfLines, 9), LandingCardStyler.ToHtml(crlfLines, 9));
+            Assert.DoesNotContain("\r", LandingCardStyler.ToHtml(crlfLines, 9));
+            Assert.Equal("A\nB", LandingCardStyler.EscapeHtml("A\r\nB"));
+
+            // R10-M3: No-wrap 68x50 keeps （10.00%） and -3HP intact; auto-wrap 89x50 breaks before 10.00%.
+            CardTextMeasure noWrap = (string cand, int fs, bool singleLine, out float tw, out float th) =>
+            {
+                string[] ls = (cand ?? string.Empty).Split('\n');
+                float maxW = 0f;
+                for (int i = 0; i < ls.Length; i++)
+                {
+                    float lw = 0f;
+                    foreach (char ch in ls[i]) lw += ch > 127 ? fs * 1.0f : fs * 0.56f;
+                    if (lw > maxW) maxW = lw;
+                }
+                tw = maxW;
+                th = ls.Length * (fs * 1.25f + 1f);
+                return true;
+            };
+            var parenPlan = LandingCardSizer.FitOrPaginate("甲乙丙（10.00%）", 9, false, false, 6f, 4f, 68f, 50f, 68f, 50f, noWrap);
+            Assert.True(parenPlan.MeasureOk && !parenPlan.AnyClipped);
+            Assert.Contains(parenPlan.Pages, p => p.Contains("（10.00%）"));
+            Assert.DoesNotContain(parenPlan.Pages, p => p.StartsWith("）", StringComparison.Ordinal));
+
+            var hpPlan = LandingCardSizer.FitOrPaginate("甲乙丙丁-3HP", 9, false, false, 6f, 4f, 68f, 50f, 68f, 50f, noWrap);
+            Assert.True(hpPlan.MeasureOk && !hpPlan.AnyClipped);
+            Assert.Contains(hpPlan.Pages, p => p.Contains("-3HP"));
+
+            CardTextMeasure autoWrap77 = (string cand, int fs, bool singleLine, out float tw, out float th) =>
+            {
+                const float wrapW = 77f;
+                string[] ls = (cand ?? string.Empty).Split('\n');
+                float maxW = 0f;
+                int rows = 0;
+                for (int i = 0; i < ls.Length; i++)
+                {
+                    float lw = 0f;
+                    foreach (char ch in ls[i]) lw += ch > 127 ? fs * 1.0f : fs * 0.56f;
+                    int r = (!singleLine && lw > wrapW) ? (int)Math.Ceiling(lw / wrapW) : 1;
+                    rows += Math.Max(1, r);
+                    float ew = (!singleLine && lw > wrapW) ? wrapW : lw;
+                    if (ew > maxW) maxW = ew;
+                }
+                tw = maxW;
+                th = rows * (fs * 1.25f + 1f);
+                return true;
+            };
+            var awPlan = LandingCardSizer.FitOrPaginate("怪 追 2 格：10.00%", 9, false, false, 6f, 4f, 89f, 50f, 89f, 50f, autoWrap77);
+            Assert.True(awPlan.MeasureOk && !awPlan.AnyClipped);
+            Assert.Contains(awPlan.Pages, p => p.Contains("10.00%"));
+            foreach (string pg in awPlan.Pages)
+                foreach (string row in pg.Split('\n'))
+                {
+                    float rw = 0f;
+                    foreach (char ch in row) rw += ch > 127 ? 9f : 9f * 0.56f;
+                    Assert.True(rw <= 77.01f, $"Row still auto-wraps silently: '{row}' ({rw:F2}px)");
+                }
+
+            // R10-L2: Generated continuation indentation never produces a whitespace-only page.
+            var indentPlan = LandingCardSizer.FitOrPaginate("直伤合计：12~15点（可能致死）", 9, false, false, 6f, 4f, 68f, 40f, 68f, 40f, noWrap);
+            Assert.True(indentPlan.MeasureOk);
+            foreach (string pg in indentPlan.Pages)
+            {
+                string[] rows = pg.Split('\n');
+                foreach (string r in rows)
+                    Assert.False(string.IsNullOrWhiteSpace(r), $"Blank/indent-only row found in page: '{pg}'");
+            }
+
+            // R10-L1: Wrapped damage total "12~15点" on a continuation page preserves Summary bold styling.
+            var sumPlan = LandingCardSizer.FitOrPaginate("▲高危\n怪 追 1 格：10.00%\n直伤合计：12~15点", 9, false, true, 6f, 4f, 90f, 50f, 90f, 50f, noWrap);
+            Assert.True(sumPlan.MeasureOk && !sumPlan.AnyClipped);
+            bool sawTotalToken = false;
+            foreach (string pg in sumPlan.Pages)
+            {
+                var styled = LandingCardStyler.StyleCard(pg, LandingThreatSeverity.High, sumPlan.PagesHaveTitleRow);
+                foreach (var sl in styled)
+                    foreach (var seg in sl.Segments)
+                        if (seg.Text.Contains("12~15点"))
+                        {
+                            sawTotalToken = true;
+                            Assert.Equal(CardTextRole.Summary, seg.Role);
+                            Assert.True(seg.Bold);
+                            Assert.Equal(OverlayTokens.TextSummary.ToHexRgb(), seg.Color.ToHexRgb());
+                        }
+            }
+            Assert.True(sawTotalToken);
+
+            // R10-L4: BuildCompactBadgeFallbacks cuts teammate names on grapheme boundaries (never lone surrogates).
+            var tmSummary = new LandingTileThreatSummary(
+                1, Array.Empty<LandingMonsterThreatEntry>(), Array.Empty<LandingConditionalThreatEntry>(),
+                0.5, true, false, false, false, false, null, "x", false, "x", 0.5, true, false,
+                isTeammateActor: true, actorDisplayLabel: "A\U0001F600B");
+            var fallbacks = LandingBadgeFormatter.BuildCompactBadgeFallbacks(1, tmSummary, hasVisibleLegend: false, hideDirectDamage: false);
+            foreach (string fb in fallbacks)
+            {
+                for (int i = 0; i < fb.Length; i++)
+                {
+                    if (char.IsHighSurrogate(fb[i]))
+                        Assert.True(i + 1 < fb.Length && char.IsLowSurrogate(fb[i + 1]), $"Malformed high surrogate in '{fb}'");
+                    else if (char.IsLowSurrogate(fb[i]))
+                        Assert.True(i > 0 && char.IsHighSurrogate(fb[i - 1]), $"Malformed low surrogate in '{fb}'");
+                }
+            }
+
+            // R10-M4: All 4 White glass styles x 5 severities x quiet/risk x live/fallback achieve >= 4.5:1 WCAG contrast over pure black & pure white.
+            static double Lin(double c) => c <= 0.03928 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+            static double Lum(double r, double g, double b) => 0.2126 * Lin(r) + 0.7152 * Lin(g) + 0.0722 * Lin(b);
+            static double Cr(double l1, double l2) => (Math.Max(l1, l2) + 0.05) / (Math.Min(l1, l2) + 0.05);
+            var glassStyles = new[]
+            {
+                LandingCardVisualStyle.FrostedGlass,
+                LandingCardVisualStyle.GaussianBlur,
+                LandingCardVisualStyle.LiquidGlass,
+                LandingCardVisualStyle.LiquidGlassEnhanced
+            };
+            int centerIdx = (64 * 128 + 64) * 4;
+            foreach (var gs in glassStyles)
+                foreach (LandingThreatSeverity sev in Enum.GetValues(typeof(LandingThreatSeverity)))
+                    foreach (bool quiet in new[] { false, true })
+                        foreach (bool live in new[] { false, true })
+                        {
+                            var bmp = LandingGlassSurface.GenerateNineSlice(gs, sev, quiet, live, LandingCardGlassTone.White);
+                            double fr = bmp.Rgba[centerIdx] / 255.0;
+                            double fg = bmp.Rgba[centerIdx + 1] / 255.0;
+                            double fb = bmp.Rgba[centerIdx + 2] / 255.0;
+                            double fa = bmp.Rgba[centerIdx + 3] / 255.0;
+                            double lOverBlack = Lum(fr * fa, fg * fa, fb * fa);
+                            double lOverWhite = Lum(fr * fa + (1.0 - fa), fg * fa + (1.0 - fa), fb * fa + (1.0 - fa));
+                            var ink = OverlayTokens.SeverityColor(sev, lightSurface: true);
+                            double lInk = Lum(ink.R, ink.G, ink.B);
+                            Assert.True(Cr(lOverBlack, lInk) >= 4.5, $"{gs}/{sev}/q={quiet}/live={live} over black CR={Cr(lOverBlack, lInk):F2}");
+                            Assert.True(Cr(lOverWhite, lInk) >= 4.5, $"{gs}/{sev}/q={quiet}/live={live} over white CR={Cr(lOverWhite, lInk):F2}");
+                        }
+        }
+
 #if HAS_GAME_REFS
         [Fact]
         public void RuntimeContract_PooledPill_UsesTextClipHostAndCyclesPagesDeterministically()
@@ -1593,6 +1747,57 @@ namespace MonsterPathPredictor.Tests
             // Shrinking sibling Card 1 from 252x210 to 200x42 triggers geometryChanged=true so stale 5-page stride resets immediately.
             szList[1] = new Point2(200f, 42f);
             Assert.True((bool)syncGeo.Invoke(renderer, new object[] { 99, 2, 320f, 240f, 4f, 6f, 20f, 76f }));
+
+            // R10-M2: ShouldMeasureCandidateWithTitleRow detects wrapped titles so they are measured with title bold/+1px size delta.
+            const string origTitle = "【甲甲甲甲甲甲】 ▲高危";
+            Assert.True(MonsterPathPredictor.Runtime.DashedOverlayRenderer.ShouldMeasureCandidateWithTitleRow(true, origTitle, "【甲甲甲甲甲甲】\n  ▲高危\n怪 追 1 格：10.00%"));
+            Assert.False(MonsterPathPredictor.Runtime.DashedOverlayRenderer.ShouldMeasureCandidateWithTitleRow(true, origTitle, "怪 追 1 格：10.00%\n[2/2]"));
+            Assert.False(MonsterPathPredictor.Runtime.DashedOverlayRenderer.ShouldMeasureCandidateWithTitleRow(true, origTitle, "中"));
+            CardTextMeasure styledTitleMeasure = (string cand, int fs, bool singleLine, out float tw, out float th) =>
+            {
+                bool ct = MonsterPathPredictor.Runtime.DashedOverlayRenderer.ShouldMeasureCandidateWithTitleRow(true, origTitle, cand);
+                var styled = LandingCardStyler.StyleCard(cand, LandingThreatSeverity.High, ct);
+                float maxW = 0f, sumH = 0f;
+                foreach (var sl in styled)
+                {
+                    float lw = 0f;
+                    int lineFs = fs;
+                    foreach (var seg in sl.Segments)
+                    {
+                        int sfs = Math.Max(8, fs + seg.SizeDelta);
+                        if (sfs > lineFs) lineFs = sfs;
+                        float mul = seg.Bold ? 1.05f : 1.0f;
+                        foreach (char ch in seg.Text) lw += (ch > 127 ? sfs * 1.0f : sfs * 0.56f) * mul;
+                    }
+                    if (lw > maxW) maxW = lw;
+                    sumH += lineFs * 1.25f + 1f;
+                }
+                tw = maxW;
+                th = sumH;
+                return true;
+            };
+            var titlePlan = LandingCardSizer.FitOrPaginate(origTitle + "\n怪 追 1 格：10.00%", 9, false, true, 6f, 4f, 77f, 70f, 77f, 70f, styledTitleMeasure);
+            Assert.True(titlePlan.MeasureOk && !titlePlan.AnyClipped);
+            foreach (string pg in titlePlan.Pages)
+            {
+                var styled = LandingCardStyler.StyleCard(pg, LandingThreatSeverity.High, titlePlan.PagesHaveTitleRow);
+                float maxW = 0f, sumH = 0f;
+                foreach (var sl in styled)
+                {
+                    float lw = 0f; int lfs = titlePlan.EffectiveFont;
+                    foreach (var seg in sl.Segments)
+                    {
+                        int sfs = Math.Max(8, titlePlan.EffectiveFont + seg.SizeDelta);
+                        if (sfs > lfs) lfs = sfs;
+                        float mul = seg.Bold ? 1.05f : 1.0f;
+                        foreach (char ch in seg.Text) lw += (ch > 127 ? sfs * 1.0f : sfs * 0.56f) * mul;
+                    }
+                    if (lw > maxW) maxW = lw;
+                    sumH += lfs * 1.25f + 1f;
+                }
+                Assert.True(Math.Ceiling(Math.Max(32f, maxW + 12f)) <= titlePlan.EffectiveMaxWidth, $"Page clipped width ({maxW}):\n{pg}");
+                Assert.True(Math.Ceiling(Math.Max(20f, sumH + 8f)) <= titlePlan.EffectiveMaxHeight, $"Page clipped height ({sumH}):\n{pg}");
+            }
         }
 #endif
     }

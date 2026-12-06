@@ -43,10 +43,14 @@ namespace MonsterPathPredictor.Runtime
             public int LastFontSize;
             public bool LastUsedCompactLabel;
             public bool HasMeasuredCompact;
+            public bool HasMeasuredUltraCompact;
+            public int LastLabelTier;
             public float LastMeasuredTextW;
             public float LastMeasuredTextH;
             public float LastCompactTextW;
             public float LastCompactTextH;
+            public float LastUltraCompactTextW;
+            public float LastUltraCompactTextH;
             public float LastW;
             public float LastH;
             public float LastX;
@@ -932,11 +936,12 @@ namespace MonsterPathPredictor.Runtime
                     slot.LastMeasuredTextH = slot.Text.height;
                     slot.HasMeasuredStyle = true;
                     slot.HasMeasuredCompact = false;
+                    slot.HasMeasuredUltraCompact = false;
                     slot.LastSeverity = severity;
                     slot.LastFontSize = fontSize;
                 }
 
-                bool useCompact = false;
+                int labelTier = 0;
                 string activeLabel = visual.Label;
                 if (!AssaultGateRiskPlanner.TryComputeBadgePillSize(
                     fontSize, slot.LastMeasuredTextW, slot.LastMeasuredTextH, cardW, cardH, out float pillW, out float pillH))
@@ -951,19 +956,39 @@ namespace MonsterPathPredictor.Runtime
                         slot.LastCompactTextH = slot.Text.height;
                         slot.HasMeasuredCompact = true;
                     }
-                    if (!AssaultGateRiskPlanner.TryComputeBadgePillSize(
+                    if (AssaultGateRiskPlanner.TryComputeBadgePillSize(
                         fontSize, slot.LastCompactTextW, slot.LastCompactTextH, cardW, cardH, out pillW, out pillH))
                     {
-                        if (slot.Box.visible) slot.Box.visible = false;
-                        slot.HasApplied = false;
-                        slot.LastMonsterId = mid;
-                        continue;
+                        labelTier = 1;
+                        activeLabel = compactLabel;
                     }
-                    useCompact = true;
-                    activeLabel = compactLabel;
+                    else
+                    {
+                        string ultraLabel = AssaultGateRiskPlanner.FormatUltraCompactBadgeLabel(severity);
+                        if (!slot.HasMeasuredUltraCompact)
+                        {
+                            slot.Text.autoSize = AutoSizeType.Both;
+                            slot.Text.singleLine = true;
+                            slot.Text.text = ultraLabel;
+                            slot.LastUltraCompactTextW = slot.Text.textWidth;
+                            slot.LastUltraCompactTextH = slot.Text.height;
+                            slot.HasMeasuredUltraCompact = true;
+                        }
+                        if (!AssaultGateRiskPlanner.TryComputeBadgePillSize(
+                            fontSize, slot.LastUltraCompactTextW, slot.LastUltraCompactTextH, cardW, cardH, out pillW, out pillH))
+                        {
+                            if (slot.Box.visible) slot.Box.visible = false;
+                            slot.HasApplied = false;
+                            slot.LastMonsterId = mid;
+                            continue;
+                        }
+                        labelTier = 2;
+                        activeLabel = ultraLabel;
+                    }
                 }
 
-                bool labelDirty = !slot.HasApplied || styleDirty || slot.LastUsedCompactLabel != useCompact;
+                bool useCompact = labelTier > 0;
+                bool labelDirty = !slot.HasApplied || styleDirty || slot.LastLabelTier != labelTier || slot.LastUsedCompactLabel != useCompact;
                 if (labelDirty && !string.Equals(slot.Text.text, activeLabel, StringComparison.Ordinal))
                 {
                     slot.Text.text = activeLabel;
@@ -1016,6 +1041,7 @@ namespace MonsterPathPredictor.Runtime
                 slot.HasApplied = true;
                 slot.LastMonsterId = mid;
                 slot.LastUsedCompactLabel = useCompact;
+                slot.LastLabelTier = labelTier;
             }
         }
 

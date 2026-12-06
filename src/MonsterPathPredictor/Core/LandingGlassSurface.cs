@@ -362,8 +362,8 @@ namespace MonsterPathPredictor.Core
                 g = Lerp(g, accent.G, tintStrength);
                 b = Lerp(b, accent.B, tintStrength);
                 a = isQuiet
-                    ? (hasLiveBackdrop ? 0.50f : 0.78f)
-                    : (hasLiveBackdrop ? 0.60f : 0.88f);
+                    ? (hasLiveBackdrop ? 0.76f : 0.88f)
+                    : (hasLiveBackdrop ? 0.78f : 0.90f);
             }
             else
             {
@@ -440,8 +440,8 @@ namespace MonsterPathPredictor.Core
                 g = Lerp(g, accent.G, tintStrength);
                 b = Lerp(b, accent.B, tintStrength);
                 a = isQuiet
-                    ? (hasLiveBackdrop ? 0.40f : 0.72f)
-                    : (hasLiveBackdrop ? 0.48f : 0.80f);
+                    ? (hasLiveBackdrop ? 0.74f : 0.84f)
+                    : (hasLiveBackdrop ? 0.76f : 0.86f);
             }
             else
             {
@@ -493,8 +493,8 @@ namespace MonsterPathPredictor.Core
                 g = Lerp(g, accent.G, tintStrength);
                 b = Lerp(b, accent.B, tintStrength);
                 a = isQuiet
-                    ? (hasLiveBackdrop ? 0.34f : 0.68f)
-                    : (hasLiveBackdrop ? 0.42f : 0.78f);
+                    ? (hasLiveBackdrop ? 0.74f : 0.82f)
+                    : (hasLiveBackdrop ? 0.74f : 0.84f);
             }
             else
             {
@@ -598,8 +598,8 @@ namespace MonsterPathPredictor.Core
                 g = Lerp(g, accent.G, tintStrength);
                 b = Lerp(b, accent.B, tintStrength);
                 a = isQuiet
-                    ? (hasLiveBackdrop ? 0.34f : 0.68f)
-                    : (hasLiveBackdrop ? 0.42f : 0.76f);
+                    ? (hasLiveBackdrop ? 0.74f : 0.82f)
+                    : (hasLiveBackdrop ? 0.74f : 0.84f);
             }
             else
             {

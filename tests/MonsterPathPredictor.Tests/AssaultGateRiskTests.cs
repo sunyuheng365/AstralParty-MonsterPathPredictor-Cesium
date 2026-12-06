@@ -1688,6 +1688,22 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(8f, placedXs[2]);
             Assert.Equal(8f, placedXs[3]);
         }
+
+        [Fact]
+        public void AstraR10_UltraCompactOneCharBadgeLabels_Fit32x32Row()
+        {
+            Assert.Equal("高", AssaultGateRiskPlanner.FormatUltraCompactBadgeLabel(LandingThreatSeverity.High));
+            Assert.Equal("中", AssaultGateRiskPlanner.FormatUltraCompactBadgeLabel(LandingThreatSeverity.Medium));
+            Assert.Equal("低", AssaultGateRiskPlanner.FormatUltraCompactBadgeLabel(LandingThreatSeverity.Low));
+            Assert.Equal("安", AssaultGateRiskPlanner.FormatUltraCompactBadgeLabel(LandingThreatSeverity.Safe));
+            Assert.Equal("待", AssaultGateRiskPlanner.FormatUltraCompactBadgeLabel(LandingThreatSeverity.Uncertain));
+
+            Assert.False(AssaultGateRiskPlanner.TryComputeBadgePillSize(11, 37f, 15f, 32f, 32f, out _, out _));
+            Assert.False(AssaultGateRiskPlanner.TryComputeBadgePillSize(11, 26f, 15f, 32f, 32f, out _, out _));
+            Assert.True(AssaultGateRiskPlanner.TryComputeBadgePillSize(11, 15f, 15f, 32f, 32f, out float pw, out float ph));
+            Assert.Equal(25f, pw);
+            Assert.Equal(19f, ph);
+        }
 #endif
     }
 }

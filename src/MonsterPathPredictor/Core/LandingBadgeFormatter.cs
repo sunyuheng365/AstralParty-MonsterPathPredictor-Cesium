@@ -173,7 +173,10 @@ namespace MonsterPathPredictor.Core
             {
                 return "P" + trimmed[1];
             }
-            return trimmed.Length <= 2 ? trimmed : trimmed.Substring(0, 2);
+            int[] bounds = UnicodeGraphemeSegmenter.GetGraphemeBoundaries(trimmed);
+            int clusterCount = bounds.Length - 1;
+            if (clusterCount <= 2) return trimmed;
+            return trimmed.Substring(0, bounds[2]);
         }
 
         public static List<string> BuildCompactBadgeFallbacks(int tag, LandingTileThreatSummary summary)

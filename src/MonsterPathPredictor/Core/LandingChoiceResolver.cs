@@ -1738,7 +1738,7 @@ namespace MonsterPathPredictor.Core
         {
             isAtomic = false;
             int p = start;
-            if (s[p] == '<' || s[p] == '>') p++;
+            if (s[p] == '<' || s[p] == '>' || s[p] == '+' || s[p] == '-') p++;
             int digitStart = p;
             while (p < s.Length && s[p] >= '0' && s[p] <= '9') p++;
             if (p == digitStart) return 1;
@@ -1791,9 +1791,21 @@ namespace MonsterPathPredictor.Core
                     }
                 }
             }
-            if (p < s.Length && (s[p] == '%' || s[p] == '伤' || s[p] == '点'))
+            if (p < s.Length)
             {
-                p++;
+                char u = s[p];
+                if (u == '%' || u == '伤' || u == '点' || u == '血' || u == '盾' || u == '层')
+                {
+                    p++;
+                }
+                else if (p + 1 < s.Length &&
+                         ((u == '治' && s[p + 1] == '疗') ||
+                          (u == '护' && s[p + 1] == '盾') ||
+                          ((u == 'H' || u == 'h') && (s[p + 1] == 'P' || s[p + 1] == 'p') &&
+                           (p + 2 >= s.Length || !((s[p + 2] >= 'A' && s[p + 2] <= 'Z') || (s[p + 2] >= 'a' && s[p + 2] <= 'z'))))))
+                {
+                    p += 2;
+                }
             }
             return p - start;
         }

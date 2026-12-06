@@ -3030,6 +3030,24 @@ namespace MonsterPathPredictor.Runtime
             return LandingCardStyler.ToHtml(lines, effFont);
         }
 
+        internal static bool ShouldMeasureCandidateWithTitleRow(bool hasTitleRow, string titleLine, string cand)
+        {
+            if (!hasTitleRow) return false;
+            if (titleLine == null) return true;
+            if (string.IsNullOrEmpty(cand)) return false;
+            if (cand.StartsWith(titleLine, StringComparison.Ordinal)) return true;
+            int nl = cand.IndexOf('\n');
+            if (nl <= 0) return false;
+            string firstLine = cand.Substring(0, nl);
+            if (titleLine.StartsWith(firstLine, StringComparison.Ordinal)) return true;
+            if (firstLine.Length >= 2 && firstLine[firstLine.Length - 1] == '…')
+            {
+                string stem = firstLine.Substring(0, firstLine.Length - 1);
+                if (stem.Length > 0 && titleLine.StartsWith(stem, StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
         private void ApplyLandingCardTextFormat(
             PooledPill pill,
             string cand,
@@ -3286,35 +3304,65 @@ namespace MonsterPathPredictor.Runtime
             float vpMaxW = (!float.IsNaN(viewW) && !float.IsInfinity(viewW) && viewW > 12f) ? Math.Max(maxCardW, viewW - 12f) : maxCardW;
             float vpMaxH = (!float.IsNaN(viewH) && !float.IsInfinity(viewH) && viewH > 12f) ? Math.Max(maxCardH, viewH - 12f) : maxCardH;
 
+            string normalizedText = LandingCardStyler.NormalizeLineEndings(text);
             string titleLine = null;
             if (hasTitleRow)
             {
-                int nl = text.IndexOf('\n');
-                titleLine = nl >= 0 ? text.Substring(0, nl) : text;
+                int nl = normalizedText.IndexOf('\n');
+                titleLine = nl >= 0 ? normalizedText.Substring(0, nl) : normalizedText;
+            }
+            bool MeasureCandidate(string cand, int effFont, bool singleLine, bool candHasTitle, out float mw, out float mh)
+            {
+                mw = 0f;
+                mh = 0f;
+                try
+                {
+                    ApplyLandingCardTextFormat(pill, cand, effFont, singleLine, accentColor, isSafe, styled, style, severity, candHasTitle, wantLightGlassInk);
+                    mw = pill.Text.width;
+                    mh = pill.Text.height;
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
             }
             CardPaginationResult plan;
             try
             {
                 plan = LandingCardSizer.FitOrPaginate(
-                    text, fontSize, isSafe, hasTitleRow, padX, padY,
+                    normalizedText, fontSize, isSafe, hasTitleRow, padX, padY,
                     maxCardW, maxCardH, vpMaxW, vpMaxH,
                     (string cand, int effFont, bool singleLine, out float mw, out float mh) =>
                     {
-                        mw = 0f;
-                        mh = 0f;
-                        try
-                        {
-                            bool candHasTitle = hasTitleRow && (titleLine == null || cand.StartsWith(titleLine, StringComparison.Ordinal));
-                            ApplyLandingCardTextFormat(pill, cand, effFont, singleLine, accentColor, isSafe, styled, style, severity, candHasTitle, wantLightGlassInk);
-                            mw = pill.Text.width;
-                            mh = pill.Text.height;
-                            return true;
-                        }
-                        catch
-                        {
-                            return false;
-                        }
+                        bool candHasTitle = ShouldMeasureCandidateWithTitleRow(hasTitleRow, titleLine, cand);
+                        return MeasureCandidate(cand, effFont, singleLine, candHasTitle, out mw, out mh);
                     });
+                // Verify each emitted page under its exact display title-row style so a wrapped title never clips on rebuild (Astra R10 M2).
+                if (plan != null && plan.MeasureOk && !plan.AnyClipped && plan.PagesHaveTitleRow && plan.Pages != null)
+                {
+                    bool anyTitleClip = false;
+                    for (int pi = 0; pi < plan.Pages.Count; pi++)
+                    {
+                        string pg = plan.Pages[pi];
+                        bool sLine = isSafe && pg.IndexOf('\n') < 0;
+                        if (!MeasureCandidate(pg, plan.EffectiveFont, sLine, candHasTitle: true, out float pw, out float ph) ||
+                            (float)Math.Ceiling(Math.Max(32f, pw + padX * 2f)) > plan.EffectiveMaxWidth ||
+                            (float)Math.Ceiling(Math.Max(20f, ph + padY * 2f)) > plan.EffectiveMaxHeight)
+                        {
+                            anyTitleClip = true;
+                            break;
+                        }
+                    }
+                    if (anyTitleClip)
+                    {
+                        plan = LandingCardSizer.FitOrPaginate(
+                            normalizedText, fontSize, isSafe, hasTitleRow: false, padX, padY,
+                            maxCardW, maxCardH, vpMaxW, vpMaxH,
+                            (string cand, int effFont, bool singleLine, out float mw, out float mh) =>
+                                MeasureCandidate(cand, effFont, singleLine, candHasTitle: false, out mw, out mh));
+                    }
+                }
             }
             catch
             {

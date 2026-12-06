@@ -296,7 +296,8 @@ namespace MonsterPathPredictor.Core
                      t.StartsWith("望：", StringComparison.Ordinal) ||
                      t.StartsWith("期望：", StringComparison.Ordinal) ||
                      string.Equals(t, "：", StringComparison.Ordinal) ||
-                     (t.StartsWith("：", StringComparison.Ordinal) && t.EndsWith("点", StringComparison.Ordinal)))
+                     (t.StartsWith("：", StringComparison.Ordinal) && t.EndsWith("点", StringComparison.Ordinal)) ||
+                     IsStandaloneDamagePointSummaryToken(t))
             {
                 activeRole = CardTextRole.Summary;
                 activeLethal = false;
@@ -360,6 +361,45 @@ namespace MonsterPathPredictor.Core
             }
         }
 
+        internal static string NormalizeLineEndings(string text)
+        {
+            if (string.IsNullOrEmpty(text) || text.IndexOf('\r') < 0) return text ?? string.Empty;
+            var sb = new StringBuilder(text.Length);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == '\r')
+                {
+                    if (i + 1 < text.Length && text[i + 1] == '\n') i++;
+                    sb.Append('\n');
+                }
+                else
+                {
+                    sb.Append(c);
+                }
+            }
+            return sb.ToString();
+        }
+
+        private static bool IsStandaloneDamagePointSummaryToken(string t)
+        {
+            if (string.IsNullOrEmpty(t) || t.Length < 2 || t[t.Length - 1] != '点')
+                return false;
+            int start = t[0] == '：' ? 1 : 0;
+            int end = t.Length - 1;
+            if (start >= end) return false;
+            bool hasDigit = false;
+            for (int i = start; i < end; i++)
+            {
+                char c = t[i];
+                if (c >= '0' && c <= '9') { hasDigit = true; continue; }
+                if (c == '~' || c == '/' || c == '.' || c == '+' || c == '-' || c == '<' || c == '>' || c == '?')
+                    continue;
+                return false;
+            }
+            return hasDigit;
+        }
+
         /// <summary>Expanded risk card: first line is the title row when <paramref name="hasTitleRow"/>.</summary>
         public static List<StyledLine> StyleCard(string plainText, LandingThreatSeverity severity, bool hasTitleRow)
         {
@@ -370,7 +410,7 @@ namespace MonsterPathPredictor.Core
         {
             var sevColor = OverlayTokens.SeverityColor(severity, lightSurface);
             var textBright = lightSurface ? OverlayTokens.LightTextBright : OverlayTokens.TextBright;
-            var lines = (plainText ?? string.Empty).Split('\n');
+            var lines = NormalizeLineEndings(plainText).Split('\n');
             var result = new List<StyledLine>(lines.Length);
             CardTextRole activeRole = CardTextRole.Plain;
             bool activeLethal = false;
@@ -411,7 +451,7 @@ namespace MonsterPathPredictor.Core
         public static List<StyledLine> StyleQuiet(string plainText, OverlayRgba color, bool lightSurface)
         {
             var textMeta = lightSurface ? OverlayTokens.LightTextMeta : OverlayTokens.TextMeta;
-            var lines = (plainText ?? string.Empty).Split('\n');
+            var lines = NormalizeLineEndings(plainText).Split('\n');
             var result = new List<StyledLine>(lines.Length);
             for (int i = 0; i < lines.Length; i++)
             {
@@ -434,7 +474,7 @@ namespace MonsterPathPredictor.Core
             var sevColor = OverlayTokens.SeverityColor(severity, lightSurface);
             var textBright = lightSurface ? OverlayTokens.LightTextBright : OverlayTokens.TextBright;
             var result = new List<StyledLine>(1);
-            foreach (var line in (plainText ?? string.Empty).Split('\n'))
+            foreach (var line in NormalizeLineEndings(plainText).Split('\n'))
             {
                 var l = new StyledLine();
                 int glyphLen = 0;
@@ -468,7 +508,7 @@ namespace MonsterPathPredictor.Core
         {
             var textBody = lightSurface ? OverlayTokens.LightTextBody : OverlayTokens.TextBody;
             var textBright = lightSurface ? OverlayTokens.LightTextBright : OverlayTokens.TextBright;
-            var lines = (plainText ?? string.Empty).Split('\n');
+            var lines = NormalizeLineEndings(plainText).Split('\n');
             var result = new List<StyledLine>(lines.Length);
             var current = textBody;
             CardTextRole activeRole = CardTextRole.Plain;
@@ -545,6 +585,31 @@ namespace MonsterPathPredictor.Core
                 if (c == '&') sb.Append("&amp;");
                 else if (c == '<') sb.Append("&lt;");
                 else if (c == '>') sb.Append("&gt;");
+                else if (c == '\r')
+                {
+                    if (i + 1 < text.Length && text[i + 1] == '\n') i++;
+                    sb.Append('\n');
+                }
+                else if (char.IsHighSurrogate(c))
+                {
+                    // FairyGUI TextField.ParseText unconditionally collapses any high surrogate + following char to ' '
+                    // when emojies is unset (and BaseFont.GetGlyph takes 16-bit BMP char only). Emit distinct BMP code-point
+                    // tags for valid supplementary scalars and U+FFFD for lone surrogates without consuming the next char (Astra R10 H1).
+                    if (i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                    {
+                        int cp = char.ConvertToUtf32(c, text[i + 1]);
+                        sb.Append("[U+").Append(cp.ToString("X", System.Globalization.CultureInfo.InvariantCulture)).Append(']');
+                        i++;
+                    }
+                    else
+                    {
+                        sb.Append('\uFFFD');
+                    }
+                }
+                else if (char.IsLowSurrogate(c))
+                {
+                    sb.Append('\uFFFD');
+                }
                 else sb.Append(c);
             }
             return sb.ToString();

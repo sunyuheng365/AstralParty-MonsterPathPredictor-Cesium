@@ -141,6 +141,18 @@ namespace MonsterPathPredictor.Core
             return OverlayTokens.SeverityLabel(severity);
         }
 
+        public static string FormatUltraCompactBadgeLabel(LandingThreatSeverity severity)
+        {
+            switch (severity)
+            {
+                case LandingThreatSeverity.Safe: return "安";
+                case LandingThreatSeverity.Low: return "低";
+                case LandingThreatSeverity.Medium: return "中";
+                case LandingThreatSeverity.High: return "高";
+                default: return "待";
+            }
+        }
+
         public static AssaultGateBadgeVisual BuildBadgeVisual(LandingThreatSeverity severity)
         {
             return CachedVisuals[SeveritySlotIndex(severity)];

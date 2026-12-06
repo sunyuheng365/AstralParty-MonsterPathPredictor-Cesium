@@ -51,17 +51,17 @@ namespace MonsterPathPredictor.Core
         public static readonly OverlayRgba TextSummary = new OverlayRgba(0.80f, 0.87f, 0.96f, 0.98f);
         public static readonly OverlayRgba TextMeta = new OverlayRgba(0.62f, 0.68f, 0.77f, 0.96f);
 
-        // High-contrast dark-ink palette for White-base glass cards so text stays crisp on bright frosted/liquid surfaces.
-        public static readonly OverlayRgba LightSafe = new OverlayRgba(0.06f, 0.46f, 0.24f, 1.00f);
-        public static readonly OverlayRgba LightLow = new OverlayRgba(0.60f, 0.39f, 0.00f, 1.00f);
-        public static readonly OverlayRgba LightMedium = new OverlayRgba(0.76f, 0.30f, 0.00f, 1.00f);
-        public static readonly OverlayRgba LightHigh = new OverlayRgba(0.77f, 0.11f, 0.15f, 1.00f);
-        public static readonly OverlayRgba LightUncertain = new OverlayRgba(0.42f, 0.18f, 0.70f, 1.00f);
+        // High-contrast dark-ink palette for White-base glass cards (>= 4.5:1 WCAG AA even over pure black backdrop, Astra R10 M4).
+        public static readonly OverlayRgba LightSafe = new OverlayRgba(0.04f, 0.27f, 0.14f, 1.00f);
+        public static readonly OverlayRgba LightLow = new OverlayRgba(0.32f, 0.21f, 0.00f, 1.00f);
+        public static readonly OverlayRgba LightMedium = new OverlayRgba(0.42f, 0.13f, 0.00f, 1.00f);
+        public static readonly OverlayRgba LightHigh = new OverlayRgba(0.46f, 0.05f, 0.08f, 1.00f);
+        public static readonly OverlayRgba LightUncertain = new OverlayRgba(0.26f, 0.08f, 0.44f, 1.00f);
 
         public static readonly OverlayRgba LightTextBright = new OverlayRgba(0.05f, 0.09f, 0.13f, 1.00f);
-        public static readonly OverlayRgba LightTextBody = new OverlayRgba(0.11f, 0.17f, 0.22f, 1.00f);
-        public static readonly OverlayRgba LightTextSummary = new OverlayRgba(0.08f, 0.22f, 0.35f, 1.00f);
-        public static readonly OverlayRgba LightTextMeta = new OverlayRgba(0.28f, 0.35f, 0.42f, 0.96f);
+        public static readonly OverlayRgba LightTextBody = new OverlayRgba(0.10f, 0.15f, 0.20f, 1.00f);
+        public static readonly OverlayRgba LightTextSummary = new OverlayRgba(0.07f, 0.19f, 0.31f, 1.00f);
+        public static readonly OverlayRgba LightTextMeta = new OverlayRgba(0.16f, 0.21f, 0.26f, 0.98f);
 
         public static readonly OverlayRgba CardBg = new OverlayRgba(0.04f, 0.06f, 0.10f, 0.90f);
         public static readonly OverlayRgba QuietBg = new OverlayRgba(0.04f, 0.06f, 0.10f, 0.62f);

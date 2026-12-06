@@ -133,6 +133,24 @@ namespace MonsterPathPredictor.Core
             return res;
         }
 
+        public static bool ShouldMeasureCandidateWithTitleRow(bool hasTitleRow, string titleLine, string cand)
+        {
+            if (!hasTitleRow) return false;
+            if (titleLine == null) return true;
+            if (string.IsNullOrEmpty(cand)) return false;
+            if (cand.StartsWith(titleLine, StringComparison.Ordinal)) return true;
+            int nl = cand.IndexOf('\n');
+            if (nl <= 0) return false;
+            string firstLine = cand.Substring(0, nl);
+            if (titleLine.StartsWith(firstLine, StringComparison.Ordinal)) return true;
+            if (firstLine.Length >= 2 && firstLine[firstLine.Length - 1] == '…')
+            {
+                string stem = firstLine.Substring(0, firstLine.Length - 1);
+                if (stem.Length > 0 && titleLine.StartsWith(stem, StringComparison.Ordinal)) return true;
+            }
+            return false;
+        }
+
         public static bool IsPinnedSummaryLine(string line)
         {
             if (string.IsNullOrEmpty(line)) return false;

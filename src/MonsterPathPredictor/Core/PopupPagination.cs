@@ -405,6 +405,68 @@ namespace MonsterPathPredictor.Core
             }
         }
 
+        internal static string[] FormatStylePagerLabelCandidates(int activePageOneBased, int totalPages, bool hasSaveWarn)
+        {
+            if (hasSaveWarn)
+            {
+                return new[]
+                {
+                    "⚠ 未保存(仅本局) · 第 " + activePageOneBased + "/" + totalPages + " 页",
+                    "⚠ 未保存 · " + activePageOneBased + "/" + totalPages,
+                    "⚠ " + activePageOneBased + "/" + totalPages,
+                    "⚠" + activePageOneBased
+                };
+            }
+            return new[]
+            {
+                "第 " + activePageOneBased + " / " + totalPages + " 页",
+                activePageOneBased + " / " + totalPages,
+                activePageOneBased + "/" + totalPages,
+                activePageOneBased.ToString()
+            };
+        }
+
+        internal static int ResolveStylePageIndexPreservingAnchor(
+            IReadOnlyList<StyleRowItem> rows,
+            IReadOnlyList<PageSlice> pages,
+            StyleRowKind anchorKind,
+            int fallbackPage)
+        {
+            if (pages == null || pages.Count == 0) return 0;
+            if (rows != null)
+            {
+                for (int p = 0; p < pages.Count; p++)
+                {
+                    var sl = pages[p];
+                    int end = Math.Min(rows.Count, sl.StartIndex + sl.Count);
+                    for (int i = sl.StartIndex; i < end; i++)
+                    {
+                        if (rows[i].Kind == anchorKind) return p;
+                    }
+                }
+            }
+            if (fallbackPage < 0) return 0;
+            return fallbackPage >= pages.Count ? pages.Count - 1 : fallbackPage;
+        }
+
+        internal static bool TryComputeTouchEntryButtonRect(float stageW, float stageH, out LayoutRect rect)
+        {
+            if (float.IsNaN(stageW) || float.IsInfinity(stageW) ||
+                float.IsNaN(stageH) || float.IsInfinity(stageH) ||
+                stageW < 64f || stageH < 64f)
+            {
+                rect = default;
+                return false;
+            }
+            float btnW = Math.Min(56f, Math.Max(44f, stageW - 12f));
+            const float btnH = 26f;
+            float rightMargin = stageW >= 76f ? 10f : 6f;
+            float bx = Math.Max(6f, stageW - btnW - rightMargin);
+            float by = Math.Max(6f, Math.Min(stageH - btnH - 6f, 10f));
+            rect = new LayoutRect(bx, by, btnW, btnH);
+            return true;
+        }
+
         public static List<StyleRowItem> BuildStyleRows(float maxContentH, float contentW, bool hasSaveWarn, out float rowGap)
         {
             float capH = Math.Max(1f, maxContentH);

@@ -119,21 +119,48 @@ namespace MonsterPathPredictor.OverlayPreview
             int lineSpacing = compactLandingCards ? OverlayTokens.CompactCardLineSpacing : OverlayTokens.CardLineSpacing;
             float vpMaxW = Math.Max(maxW, _viewW - 12f);
             float vpMaxH = Math.Max(maxH, _viewH - 12f);
+            string normalizedText = LandingCardStyler.NormalizeLineEndings(text);
             string titleLine = null;
-            if (hasTitle && text != null)
+            if (hasTitle)
             {
-                int nl = text.IndexOf('\n');
-                titleLine = nl >= 0 ? text.Substring(0, nl) : text;
+                int nl = normalizedText.IndexOf('\n');
+                titleLine = nl >= 0 ? normalizedText.Substring(0, nl) : normalizedText;
+            }
+            bool MeasureCand(string cand, int eff, bool candHasTitle, out float w, out float h)
+            {
+                _te.Measure(ToPv(StyleFor(cand, style, sev, candHasTitle), eff), eff, lineSpacing, out w, out h);
+                return true;
             }
             var plan = LandingCardSizer.FitOrPaginate(
-                text, fontSize, quietSafe, hasTitle, box.PadX, box.PadY, maxW, maxH, vpMaxW, vpMaxH,
+                normalizedText, fontSize, quietSafe, hasTitle, box.PadX, box.PadY, maxW, maxH, vpMaxW, vpMaxH,
                 (string cand, int eff, bool single, out float w, out float h) =>
                 {
-                    bool candHasTitle = hasTitle && (titleLine == null || cand.StartsWith(titleLine, StringComparison.Ordinal));
-                    _te.Measure(ToPv(StyleFor(cand, style, sev, candHasTitle), eff), eff, lineSpacing, out w, out h);
-                    return true;
+                    bool candHasTitle = LandingCardSizer.ShouldMeasureCandidateWithTitleRow(hasTitle, titleLine, cand);
+                    return MeasureCand(cand, eff, candHasTitle, out w, out h);
                 });
-            if (!plan.MeasureOk || plan.Pages == null || plan.Pages.Count == 0)
+            // Match DashedOverlayRenderer final display-style page-fit verification (Astra R11 L3).
+            if (plan != null && plan.MeasureOk && !plan.AnyClipped && plan.PagesHaveTitleRow && plan.Pages != null)
+            {
+                bool anyTitleClip = false;
+                for (int pi = 0; pi < plan.Pages.Count; pi++)
+                {
+                    if (!MeasureCand(plan.Pages[pi], plan.EffectiveFont, candHasTitle: true, out float pw, out float ph) ||
+                        (float)Math.Ceiling(Math.Max(32f, pw + box.PadX * 2f)) > plan.EffectiveMaxWidth ||
+                        (float)Math.Ceiling(Math.Max(20f, ph + box.PadY * 2f)) > plan.EffectiveMaxHeight)
+                    {
+                        anyTitleClip = true;
+                        break;
+                    }
+                }
+                if (anyTitleClip)
+                {
+                    plan = LandingCardSizer.FitOrPaginate(
+                        normalizedText, fontSize, quietSafe, hasTitleRow: false, box.PadX, box.PadY, maxW, maxH, vpMaxW, vpMaxH,
+                        (string cand, int eff, bool single, out float w, out float h) =>
+                            MeasureCand(cand, eff, candHasTitle: false, out w, out h));
+                }
+            }
+            if (plan == null || !plan.MeasureOk || plan.Pages == null || plan.Pages.Count == 0)
                 return box;
 
             pageCount = plan.Pages.Count;
@@ -164,9 +191,16 @@ namespace MonsterPathPredictor.OverlayPreview
             var visible = new List<(LandingTileThreatSummary S, PointF Pt, Color Accent, int Tag)>();
             var markers = new List<(int LandId, PointF Pt, LandingThreatSeverity Sev, Color Accent)>();
             int riskCount = 0;
+            const float AnchorEntryMargin = 48f;
             foreach (var s in sc.Summaries)
             {
                 var pt = sc.TileScreen[s.CandidateLandId];
+                // Match DashedOverlayRenderer.IsAnchorNearViewport (48px entry margin, Astra R11 L4).
+                if (pt.X < -AnchorEntryMargin || pt.X > _viewW + AnchorEntryMargin ||
+                    pt.Y < -AnchorEntryMargin || pt.Y > _viewH + AnchorEntryMargin)
+                {
+                    continue;
+                }
                 var accent = ToColor(OverlayTokens.SeverityColor(s.Severity));
                 // A14: Single tile marker per tile keyed strictly by CandidateLandId using worst occupant severity.
                 int mi = markers.FindIndex(m => m.LandId == s.CandidateLandId);
@@ -220,6 +254,23 @@ namespace MonsterPathPredictor.OverlayPreview
                 prepared.Add((card, item.S.CandidateLandId, item.Pt, item.Accent, quiet, item.S.Severity, prefY));
                 if (!groupLandIds.Contains(item.S.CandidateLandId)) groupLandIds.Add(item.S.CandidateLandId);
             }
+            var reservedControls = new List<LayoutRect>();
+            if (_reservedControls != null)
+            {
+                for (int ri = 0; ri < _reservedControls.Count; ri++) reservedControls.Add(_reservedControls[ri]);
+            }
+            if (sc.ReservedControls != null)
+            {
+                for (int ri = 0; ri < sc.ReservedControls.Count; ri++) reservedControls.Add(sc.ReservedControls[ri]);
+            }
+            if ((_includeTouchEntryButton || sc.IncludeTouchEntryButton) &&
+                PopupPagination.TryComputeTouchEntryButtonRect(_viewW, _viewH, out LayoutRect touchRect))
+            {
+                reservedControls.Add(touchRect);
+            }
+            IReadOnlyList<LayoutRect> activeControls = reservedControls.Count > 0 ? reservedControls : null;
+            var partScratch = new OverlayPlacement.SameTilePartitionScratch();
+
             var centers = new List<Point2>();
             foreach (int lid in groupLandIds)
             {
@@ -244,20 +295,38 @@ namespace MonsterPathPredictor.OverlayPreview
                     int rank = LandingTileThreatSummary.SeverityRank(p.Sev);
                     if (rank > worstRank) { worstRank = rank; leaderAccent = p.Accent; leaderQuiet = p.Quiet; }
                 }
+                var tilePt = new Point2(pt.X, pt.Y);
                 int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(pt.X, maxW, sideGap, _viewW, 0, preferLeftDefault: false);
-                if (!OverlayPlacement.PlaceSameTileStackGroupBestEffort(
-                    new Point2(pt.X, pt.Y), prefSide, sizes, stackGap, cardGap, sideGap, prefY0,
-                    maxTether, _viewW, _viewH, _placed, reservedControls: null, markerRects: markerReserved, default,
-                    centers, out LayoutRect bounds, out _, out _, out bool hadOverlap))
+                bool rigidOk = OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                    tilePt, prefSide, sizes, stackGap, cardGap, sideGap, prefY0,
+                    maxTether, _viewW, _viewH, _placed, reservedControls: activeControls, markerRects: markerReserved, default,
+                    centers, out LayoutRect bounds, out _, out _, out bool hadOverlap);
+
+                bool usePartition = !rigidOk;
+                if (rigidOk && hadOverlap && idxs.Count > 1 && activeControls != null)
+                {
+                    double rigidCtrl = OverlayPlacement.SumMemberCentersOverlapArea(centers, 0, sizes, 0, idxs.Count, activeControls);
+                    if (rigidCtrl > 0.0)
+                    {
+                        int sp = OverlayPlacement.PartitionSameTileStackGroupsInto(
+                            partScratch, tilePt, prefSide, sizes, prefYs, stackGap, cardGap, sideGap,
+                            maxTether, _viewW, _viewH, _placed, reservedControls: activeControls, markerRects: markerReserved);
+                        OverlayPlacement.EvaluatePartitionControlClearance(partScratch, sizes, activeControls, out int spPlaced, out double spMaxCtrl, out _);
+                        if (sp > 0 && spPlaced == idxs.Count && (spMaxCtrl <= 0.0 || spMaxCtrl < rigidCtrl - 0.5))
+                            usePartition = true;
+                    }
+                }
+
+                if (usePartition)
                 {
                     if (idxs.Count > 1)
                     {
-                        var pages = OverlayPlacement.PartitionSameTileStackGroups(
-                            new Point2(pt.X, pt.Y), prefSide, sizes, prefYs, stackGap, cardGap, sideGap,
-                            maxTether, _viewW, _viewH, _placed, reservedControls: null, markerRects: markerReserved);
-                        if (pages.Count > 0)
+                        int pc = OverlayPlacement.PartitionSameTileStackGroupsInto(
+                            partScratch, tilePt, prefSide, sizes, prefYs, stackGap, cardGap, sideGap,
+                            maxTether, _viewW, _viewH, _placed, reservedControls: activeControls, markerRects: markerReserved);
+                        if (pc > 0)
                         {
-                            foreach (var sub in pages[0])
+                            foreach (var sub in partScratch.Pages[0])
                             {
                                 Color subAccent = ToColor(OverlayTokens.Safe);
                                 bool subQuiet = true;
@@ -265,7 +334,7 @@ namespace MonsterPathPredictor.OverlayPreview
                                 for (int k = 0; k < sub.Count; k++)
                                 {
                                     var sp = prepared[idxs[sub.StartIndex + k]];
-                                    PlaceBox(sp.Card, sub.Centers[k]);
+                                    PlaceBox(sp.Card, partScratch.GetCenter(sub, k));
                                     int r = LandingTileThreatSummary.SeverityRank(sp.Sev);
                                     if (r > subWorstRank)
                                     {
@@ -274,9 +343,10 @@ namespace MonsterPathPredictor.OverlayPreview
                                         subQuiet = sp.Quiet;
                                     }
                                 }
-                                var scCenter = new Point2(sub.Bounds.CenterX, sub.Bounds.CenterY);
-                                if (subQuiet) Leader(pt, scCenter, sub.Bounds.Width, sub.Bounds.Height, subAccent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
-                                else Leader(pt, scCenter, sub.Bounds.Width, sub.Bounds.Height, subAccent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
+                                var subEnd = OverlayPlacement.NearestPointOnMemberRects(
+                                    tilePt, partScratch.AllCenters, sub.CenterOffset, sizes, sub.StartIndex, sub.Count, sub.Bounds);
+                                if (subQuiet) LeaderToPoint(pt, subEnd, subAccent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
+                                else LeaderToPoint(pt, subEnd, subAccent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
                             }
                         }
                     }
@@ -284,9 +354,9 @@ namespace MonsterPathPredictor.OverlayPreview
                 }
                 if (hadOverlap) overlappedGroups++;
                 for (int i = 0; i < idxs.Count; i++) PlaceBox(prepared[idxs[i]].Card, centers[i]);
-                var gc = new Point2(bounds.CenterX, bounds.CenterY);
-                if (leaderQuiet) Leader(pt, gc, bounds.Width, bounds.Height, leaderAccent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
-                else Leader(pt, gc, bounds.Width, bounds.Height, leaderAccent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
+                var leaderEnd = OverlayPlacement.NearestPointOnMemberRects(tilePt, centers, 0, sizes, 0, idxs.Count, bounds);
+                if (leaderQuiet) LeaderToPoint(pt, leaderEnd, leaderAccent, OverlayTokens.QuietLeaderWidth, OverlayTokens.QuietLeaderAlpha);
+                else LeaderToPoint(pt, leaderEnd, leaderAccent, OverlayTokens.RiskLeaderWidth, OverlayTokens.RiskLeaderAlpha);
             }
             Log.Add("current: expanded cards" +
                     (overlappedGroups > 0 ? " (best-effort overlap=" + overlappedGroups + ")" : string.Empty) +

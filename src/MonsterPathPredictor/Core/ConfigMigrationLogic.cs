@@ -275,6 +275,117 @@ namespace MonsterPathPredictor.Core
                 System.Globalization.CultureInfo.InvariantCulture, out value);
         }
 
+        /// <summary>
+        /// Extracts verbatim JSON number literals for top-level object members so saving an unrelated key
+        /// never truncates untouched high-precision numeric tokens such as <c>configVersion=1.00000000000000001</c>
+        /// or 64-bit unsigned values like <c>18446744073709551615</c> (Astra R11 M1).
+        /// </summary>
+        internal static Dictionary<string, string> ExtractTopLevelRawNumberTokens(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            int pos = 0;
+            if (json.Length > 0 && json[0] == '\uFEFF') pos = 1;
+            SkipWs(json, ref pos);
+            if (pos >= json.Length || json[pos] != '{') return null;
+            pos++;
+            SkipWs(json, ref pos);
+            if (pos < json.Length && json[pos] == '}') return null;
+
+            Dictionary<string, string> tokens = null;
+            while (pos < json.Length)
+            {
+                if (!ParseString(json, ref pos, out string key)) return null;
+                SkipWs(json, ref pos);
+                if (pos >= json.Length || json[pos] != ':') return null;
+                pos++;
+                SkipWs(json, ref pos);
+                if (pos >= json.Length) return null;
+                char vc = json[pos];
+                if (vc == '-' || (vc >= '0' && vc <= '9'))
+                {
+                    int numStart = pos;
+                    if (!ParseNumber(json, ref pos)) return null;
+                    (tokens ??= new Dictionary<string, string>(StringComparer.Ordinal))[key] =
+                        json.Substring(numStart, pos - numStart);
+                }
+                else if (!ParseValue(json, ref pos, depth: 1, out _, out _))
+                {
+                    return null;
+                }
+                SkipWs(json, ref pos);
+                if (pos >= json.Length) return null;
+                if (json[pos] == '}') return tokens;
+                if (json[pos] != ',') return null;
+                pos++;
+                SkipWs(json, ref pos);
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Replaces re-serialized top-level JSON number literals in <paramref name="serializedJson"/> with their
+        /// original verbatim tokens from <paramref name="rawNumberTokens"/> whenever <paramref name="shouldPreserveKey"/>
+        /// returns true for that key (Astra R11 M1).
+        /// </summary>
+        internal static string SplicePreservedTopLevelNumberTokens(
+            string serializedJson,
+            IReadOnlyDictionary<string, string> rawNumberTokens,
+            Func<string, bool> shouldPreserveKey)
+        {
+            if (string.IsNullOrEmpty(serializedJson) || rawNumberTokens == null || rawNumberTokens.Count == 0 || shouldPreserveKey == null)
+                return serializedJson;
+            int pos = 0;
+            SkipWs(serializedJson, ref pos);
+            if (pos >= serializedJson.Length || serializedJson[pos] != '{') return serializedJson;
+            pos++;
+            SkipWs(serializedJson, ref pos);
+            if (pos < serializedJson.Length && serializedJson[pos] == '}') return serializedJson;
+
+            System.Text.StringBuilder sb = null;
+            int lastEmit = 0;
+            while (pos < serializedJson.Length)
+            {
+                if (!ParseString(serializedJson, ref pos, out string key)) return serializedJson;
+                SkipWs(serializedJson, ref pos);
+                if (pos >= serializedJson.Length || serializedJson[pos] != ':') return serializedJson;
+                pos++;
+                SkipWs(serializedJson, ref pos);
+                if (pos >= serializedJson.Length) return serializedJson;
+                char vc = serializedJson[pos];
+                if (vc == '-' || (vc >= '0' && vc <= '9'))
+                {
+                    int numStart = pos;
+                    if (!ParseNumber(serializedJson, ref pos)) return serializedJson;
+                    if (rawNumberTokens.TryGetValue(key, out string rawTok) &&
+                        !string.IsNullOrEmpty(rawTok) &&
+                        shouldPreserveKey(key))
+                    {
+                        int curLen = pos - numStart;
+                        if (curLen != rawTok.Length || string.CompareOrdinal(serializedJson, numStart, rawTok, 0, curLen) != 0)
+                        {
+                            sb ??= new System.Text.StringBuilder(serializedJson.Length + 32);
+                            sb.Append(serializedJson, lastEmit, numStart - lastEmit);
+                            sb.Append(rawTok);
+                            lastEmit = pos;
+                        }
+                    }
+                }
+                else if (!ParseValue(serializedJson, ref pos, depth: 1, out _, out _))
+                {
+                    return serializedJson;
+                }
+                SkipWs(serializedJson, ref pos);
+                if (pos >= serializedJson.Length) return serializedJson;
+                if (serializedJson[pos] == '}') break;
+                if (serializedJson[pos] != ',') return serializedJson;
+                pos++;
+                SkipWs(serializedJson, ref pos);
+            }
+            if (sb == null) return serializedJson;
+            sb.Append(serializedJson, lastEmit, serializedJson.Length - lastEmit);
+            return sb.ToString();
+        }
+
         private static bool ParseValue(string s, ref int pos, int depth, out bool wasString, out string strVal)
         {
             wasString = false;

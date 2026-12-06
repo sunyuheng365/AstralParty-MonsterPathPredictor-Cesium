@@ -17,10 +17,43 @@ namespace MonsterPathPredictor.OverlayPreview
 
         private static int Main(string[] args)
         {
-            string outDir = Path.GetFullPath(args.Length > 0 ? args[0] : "preview-out");
-            string which = args.Length > 1 ? args[1] : "both"; // before | after | both | glass | compact
-            bool compactFlag = args.Any(a => string.Equals(a, "--compact", StringComparison.OrdinalIgnoreCase)) ||
-                               string.Equals(which, "compact", StringComparison.OrdinalIgnoreCase);
+            var positionals = new List<string>(2);
+            bool compactFlag = false;
+            bool handheldFlag = false;
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = args[i] ?? string.Empty;
+                if (a.StartsWith("--", StringComparison.Ordinal))
+                {
+                    if (string.Equals(a, "--compact", StringComparison.OrdinalIgnoreCase))
+                        compactFlag = true;
+                    else if (string.Equals(a, "--handheld", StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(a, "--touch-entry", StringComparison.OrdinalIgnoreCase))
+                        handheldFlag = true;
+                    else
+                    {
+                        Console.Error.WriteLine("Unknown option: " + a + ". Valid flags: --compact, --handheld, --touch-entry");
+                        return 2;
+                    }
+                }
+                else
+                {
+                    positionals.Add(a);
+                }
+            }
+            if (positionals.Count > 2)
+            {
+                Console.Error.WriteLine("Usage: OverlayPreview [outDir] [before|after|both|glass|compact] [--compact] [--handheld]");
+                return 2;
+            }
+            string outDir = Path.GetFullPath(positionals.Count > 0 ? positionals[0] : "preview-out");
+            string which = (positionals.Count > 1 ? positionals[1] : "both").ToLowerInvariant();
+            if (which != "before" && which != "after" && which != "both" && which != "glass" && which != "compact")
+            {
+                Console.Error.WriteLine("Unknown preview mode: '" + which + "'. Valid modes: before, after, both, glass, compact");
+                return 2;
+            }
+            if (which == "compact") compactFlag = true;
             Directory.CreateDirectory(outDir);
             var report = new StringBuilder();
             report.AppendLine("# Overlay offline preview report");
@@ -31,13 +64,14 @@ namespace MonsterPathPredictor.OverlayPreview
             {
                 if (string.Equals(which, "glass", StringComparison.OrdinalIgnoreCase))
                 {
-                    RenderGlassComparisonSuite(te, outDir, report, compactFlag);
+                    RenderGlassComparisonSuite(te, outDir, report, compactFlag, handheldFlag);
                     File.WriteAllText(Path.Combine(outDir, "report.md"), report.ToString(), new UTF8Encoding(false));
                     Console.WriteLine("glass preview written to " + outDir + (compactFlag ? " (compact)" : string.Empty));
                     return 0;
                 }
                 foreach (var sc in Scenarios.BuildAll())
                 {
+                    if (handheldFlag) sc.IncludeTouchEntryButton = true;
                     report.AppendLine("## " + sc.Id + " — " + sc.Title);
                     report.AppendLine();
                     report.AppendLine(sc.Note);
@@ -102,7 +136,7 @@ namespace MonsterPathPredictor.OverlayPreview
             return 0;
         }
 
-        private static void RenderGlassComparisonSuite(TextEngine te, string outDir, StringBuilder report, bool compactLandingCards = false)
+        private static void RenderGlassComparisonSuite(TextEngine te, string outDir, StringBuilder report, bool compactLandingCards = false, bool handheldTouchEntry = false)
         {
             report.AppendLine("## v1.4.3 Glass Card Styles (5 presets × 2 base tones) & HideDirectDamage Comparison" + (compactLandingCards ? " [compact]" : string.Empty));
             report.AppendLine();
@@ -117,6 +151,7 @@ namespace MonsterPathPredictor.OverlayPreview
 
             foreach (var sc in Scenarios.BuildAll())
             {
+                if (handheldTouchEntry) sc.IncludeTouchEntryButton = true;
                 foreach (var tone in new[] { LandingCardGlassTone.White, LandingCardGlassTone.Gray })
                 {
                     string toneKey = PredictorSettings.FormatLandingCardGlassTone(tone);

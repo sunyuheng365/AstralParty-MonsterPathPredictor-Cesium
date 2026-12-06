@@ -17,6 +17,8 @@ namespace MonsterPathPredictor.OverlayPreview
         public readonly List<LandingTileThreatSummary> Summaries = new List<LandingTileThreatSummary>();
         public readonly List<(int LandId, string Label, Color Color)> Tokens = new List<(int, string, Color)>();
         public IReadOnlyDictionary<int, int> LandTypes;
+        public readonly List<LayoutRect> ReservedControls = new List<LayoutRect>();
+        public bool IncludeTouchEntryButton;
     }
 
     /// <summary>Builds the four reference scenes from REAL Core evaluations (no hand-written card strings).</summary>

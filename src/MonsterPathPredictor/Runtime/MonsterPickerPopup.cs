@@ -67,6 +67,9 @@ namespace MonsterPathPredictor.Runtime
         private bool _temporarilyHidden;
         private bool _positioned;
         private bool _styleSaveFailed;
+        private bool _lastLayoutStyleSaveFailed;
+        private bool _hasLastStyleAnchor;
+        private PopupPagination.StyleRowKind _lastStyleAnchorKind;
         private bool _anyMeasureFailed;
         private readonly HashSet<int> _activePopupTouchIds = new HashSet<int>();
         private readonly HashSet<int> _mouseOriginatedTouchIds = new HashSet<int>();
@@ -643,8 +646,23 @@ namespace MonsterPathPredictor.Runtime
                     stageHeight, contentW, _styleSaveFailed,
                     out layout, out styleRows, out stylePages, out styleRowGap);
                 totalPages = Math.Max(1, stylePages.Count);
+                if (_hasLastStyleAnchor && _styleSaveFailed != _lastLayoutStyleSaveFailed && _stylePageIndex > 0)
+                {
+                    _stylePageIndex = PopupPagination.ResolveStylePageIndexPreservingAnchor(
+                        styleRows, stylePages, _lastStyleAnchorKind, _stylePageIndex);
+                }
                 _stylePageIndex = ClampPage(_stylePageIndex, totalPages);
                 activePageIndex = _stylePageIndex;
+                _lastLayoutStyleSaveFailed = _styleSaveFailed;
+                if (stylePages.Count > 0 && stylePages[activePageIndex].Count > 0)
+                {
+                    var curSlice = stylePages[activePageIndex];
+                    int anchorIdx = curSlice.StartIndex;
+                    if (styleRows[anchorIdx].Kind == PopupPagination.StyleRowKind.SaveWarning && curSlice.Count > 1)
+                        anchorIdx++;
+                    _lastStyleAnchorKind = styleRows[anchorIdx].Kind;
+                    _hasLastStyleAnchor = true;
+                }
             }
 
             if (_positioned) ClampToStage();
@@ -707,6 +725,7 @@ namespace MonsterPathPredictor.Runtime
                 _pagerHost.visible = showPager && layout.PagerH > 0f;
                 if (_pagerHost.visible)
                 {
+                    bool showStylePagerWarn = _activeTab == PickerPopupTab.RouteStyle && _styleSaveFailed;
                     string[] pageCands = _activeTab == PickerPopupTab.Monsters
                         ? new[]
                         {
@@ -715,13 +734,15 @@ namespace MonsterPathPredictor.Runtime
                             (activePageIndex + 1) + "/" + totalPages,
                             (activePageIndex + 1).ToString()
                         }
-                        : new[]
-                        {
-                            "第 " + (activePageIndex + 1) + " / " + totalPages + " 页",
-                            (activePageIndex + 1) + " / " + totalPages,
-                            (activePageIndex + 1) + "/" + totalPages,
-                            (activePageIndex + 1).ToString()
-                        };
+                        : PopupPagination.FormatStylePagerLabelCandidates(activePageIndex + 1, totalPages, showStylePagerWarn);
+                    var pFmt = _pageLabel.textFormat;
+                    Color wantPageCol = showStylePagerWarn ? Danger : TextSecondary;
+                    if (pFmt.color != wantPageCol || pFmt.bold != showStylePagerWarn)
+                    {
+                        pFmt.color = wantPageCol;
+                        pFmt.bold = showStylePagerWarn;
+                        _pageLabel.textFormat = pFmt;
+                    }
                     float pageW = Math.Max(4f, _pageLabel.width);
                     string chosenPage = pageCands[pageCands.Length - 1];
                     for (int pi = 0; pi < pageCands.Length; pi++)

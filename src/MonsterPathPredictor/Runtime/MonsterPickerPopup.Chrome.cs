@@ -462,7 +462,9 @@ namespace MonsterPathPredictor.Runtime
             string[] virtualCands = virtualOverrideCount > 0
                 ? new[] { "虚拟(" + virtualOverrideCount + ")", "虚(" + virtualOverrideCount + ")", "虚" + virtualOverrideCount, "虚" }
                 : new[] { "虚拟走位", "虚拟", "虚" };
-            string[] styleCands = { "样式", "样" };
+            string[] styleCands = _styleSaveFailed
+                ? new[] { "样式 ⚠", "样⚠", "⚠" }
+                : new[] { "样式", "样" };
 
             StyleTabButton(_tabMonstersBtn, monstersCands, tabW, tabBtnH, _activeTab == PickerPopupTab.Monsters, accentViolet: false);
             StyleTabButton(_tabVirtualBtn, virtualCands, tabW, tabBtnH, _activeTab == PickerPopupTab.VirtualMove, accentViolet: virtualOverrideCount > 0);

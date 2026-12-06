@@ -46,6 +46,7 @@ namespace MonsterPathPredictor.Config
             private int _rawConfigVersionValue;
             private bool _hasObservedFileOnDisk;
             private bool _mergeDefaultDocsOnNextSave;
+            private readonly HashSet<string> _locallyModifiedKeys = new HashSet<string>(StringComparer.Ordinal);
 
             public ModConfigStoreAdapter(ModConfig cfg)
             {
@@ -90,13 +91,18 @@ namespace MonsterPathPredictor.Config
             public int GetInt(string key, int defaultValue) => _cfg.GetInt(key, defaultValue);
             public float GetFloat(string key, float defaultValue) => _cfg.GetFloat(key, defaultValue);
             public string GetString(string key, string defaultValue) => _cfg.GetString(key, defaultValue);
-            public void Set(string key, bool value) => _cfg.Set(key, value);
+            public void Set(string key, bool value)
+            {
+                _cfg.Set(key, value);
+                if (!string.IsNullOrEmpty(key)) lock (_sync) { _locallyModifiedKeys.Add(key); }
+            }
             public void Set(string key, int value)
             {
                 _cfg.Set(key, value);
-                if (string.Equals(key, "configVersion", StringComparison.Ordinal))
+                lock (_sync)
                 {
-                    lock (_sync)
+                    if (!string.IsNullOrEmpty(key)) _locallyModifiedKeys.Add(key);
+                    if (string.Equals(key, "configVersion", StringComparison.Ordinal))
                     {
                         _hasRawConfigVersionInfo = true;
                         _rawHasConfigVersionKey = true;
@@ -105,8 +111,16 @@ namespace MonsterPathPredictor.Config
                     }
                 }
             }
-            public void Set(string key, float value) => _cfg.Set(key, value);
-            public void Set(string key, string value) => _cfg.Set(key, value);
+            public void Set(string key, float value)
+            {
+                _cfg.Set(key, value);
+                if (!string.IsNullOrEmpty(key)) lock (_sync) { _locallyModifiedKeys.Add(key); }
+            }
+            public void Set(string key, string value)
+            {
+                _cfg.Set(key, value);
+                if (!string.IsNullOrEmpty(key)) lock (_sync) { _locallyModifiedKeys.Add(key); }
+            }
 
             public ConfigReloadStatus ReloadIfChanged()
             {
@@ -129,6 +143,7 @@ namespace MonsterPathPredictor.Config
                 _rawHasConfigVersionKey = hasVerKey;
                 _rawConfigVersionValidInt = verValidInt;
                 _rawConfigVersionValue = verValue;
+                _locallyModifiedKeys.Clear();
             }
 
             private void ClearValidatedSnapshotLocked()
@@ -136,6 +151,7 @@ namespace MonsterPathPredictor.Config
                 _lastValidatedText = null;
                 _lastValidatedMap = null;
                 _hasRawConfigVersionInfo = false;
+                _locallyModifiedKeys.Clear();
             }
 
             private ConfigReloadStatus ReloadIfChangedLocked()
@@ -1075,7 +1091,22 @@ namespace MonsterPathPredictor.Config
                 }
 
                 var ordered = OrderConfigEntriesForSave(merged);
-                return CesiumJson.SerializePretty(ordered);
+                string serialized = CesiumJson.SerializePretty(ordered);
+                if (!string.IsNullOrEmpty(_lastValidatedText) && diskMap != null)
+                {
+                    var rawNumbers = ConfigMigrationLogic.ExtractTopLevelRawNumberTokens(_lastValidatedText);
+                    if (rawNumbers != null && rawNumbers.Count > 0)
+                    {
+                        serialized = ConfigMigrationLogic.SplicePreservedTopLevelNumberTokens(
+                            serialized,
+                            rawNumbers,
+                            k => !_locallyModifiedKeys.Contains(k) &&
+                                 diskMap.TryGetValue(k, out object diskVal) &&
+                                 merged.TryGetValue(k, out object curVal) &&
+                                 JsonValuesEqual(diskVal, curVal));
+                    }
+                }
+                return serialized;
             }
 
             // NOTE FOR MAINTAINERS: All dashed-line & visual style keys MUST stay grouped at the end of config.json

@@ -49,6 +49,8 @@ namespace MonsterPathPredictor.OverlayPreview
         private readonly LandingCardGlassTone _glassTone;
         private readonly bool _hideDirectDamage;
         private readonly bool _compactLandingCards;
+        private readonly bool _includeTouchEntryButton;
+        private readonly IReadOnlyList<LayoutRect> _reservedControls;
         private readonly Bitmap _blurredBackdrop;
         private readonly List<LayoutRect> _placed = new List<LayoutRect>(32);
         private readonly List<Action<Graphics>> _lineOps = new List<Action<Graphics>>();
@@ -64,7 +66,9 @@ namespace MonsterPathPredictor.OverlayPreview
             Bitmap blurredBackdrop = null,
             LandingCardGlassTone glassTone = LandingCardGlassTone.White,
             bool hideDirectDamage = false,
-            bool compactLandingCards = false)
+            bool compactLandingCards = false,
+            IReadOnlyList<LayoutRect> reservedControls = null,
+            bool includeTouchEntryButton = false)
         {
             _te = te;
             _profile = profile;
@@ -74,6 +78,8 @@ namespace MonsterPathPredictor.OverlayPreview
             _glassTone = PredictorSettings.NormalizeLandingCardGlassTone(glassTone);
             _hideDirectDamage = hideDirectDamage;
             _compactLandingCards = compactLandingCards;
+            _reservedControls = reservedControls;
+            _includeTouchEntryButton = includeTouchEntryButton;
             _blurredBackdrop = blurredBackdrop;
         }
 
@@ -309,10 +315,15 @@ namespace MonsterPathPredictor.OverlayPreview
             float left = chosen.X - w * 0.5f, right = chosen.X + w * 0.5f, top = chosen.Y - h * 0.5f, bottom = chosen.Y + h * 0.5f;
             float nx = Math.Max(left, Math.Min(right, tile.X));
             float ny = Math.Max(top, Math.Min(bottom, tile.Y));
-            float dx = nx - tile.X, dy = ny - tile.Y;
+            LeaderToPoint(tile, new Point2(nx, ny), accent, width, alpha);
+        }
+
+        private void LeaderToPoint(PointF tile, Point2 endPt, Color accent, float width, float alpha)
+        {
+            float dx = endPt.X - tile.X, dy = endPt.Y - tile.Y;
             if (Math.Sqrt(dx * dx + dy * dy) < 2.0) return;
             var col = WithAlpha(accent, alpha);
-            _lineOps.Add(g => { using (var pen = new Pen(col, width)) g.DrawLine(pen, tile.X, tile.Y, nx, ny); });
+            _lineOps.Add(g => { using (var pen = new Pen(col, width)) g.DrawLine(pen, tile.X, tile.Y, endPt.X, endPt.Y); });
         }
 
         // ---------------- Baseline (b34b1eb) emulation ----------------

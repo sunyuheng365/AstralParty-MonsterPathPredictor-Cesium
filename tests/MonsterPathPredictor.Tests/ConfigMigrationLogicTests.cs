@@ -544,6 +544,51 @@ namespace MonsterPathPredictor.Tests
             Assert.False(fracPlan.NeedsMigration);
         }
 
+        [Fact]
+        public void AstraR11_RawNumberTokenPreservation_StylePagerSaveWarning_And_TouchEntryRect()
+        {
+            // R11-M1 Core token extractor & splicer.
+            string orig = "{\"configVersion\": 1.00000000000000001, \"future\": 18446744073709551615, \"fontSize\": 18}";
+            var raw = ConfigMigrationLogic.ExtractTopLevelRawNumberTokens(orig);
+            Assert.NotNull(raw);
+            Assert.Equal("1.00000000000000001", raw["configVersion"]);
+            Assert.Equal("18446744073709551615", raw["future"]);
+            Assert.Equal("18", raw["fontSize"]);
+
+            string reserialized = "{\n  \"configVersion\": 1,\n  \"future\": 1.8446744073709552E+19,\n  \"fontSize\": 22,\n  \"compactLandingCards\": true\n}";
+            string spliced = ConfigMigrationLogic.SplicePreservedTopLevelNumberTokens(reserialized, raw, k => k != "fontSize");
+            Assert.Contains("\"configVersion\": 1.00000000000000001", spliced);
+            Assert.Contains("\"future\": 18446744073709551615", spliced);
+            Assert.Contains("\"fontSize\": 22", spliced);
+            Assert.Contains("\"compactLandingCards\": true", spliced);
+
+            // R11-M2 persistent save-warning pager label & anchor-page retention across warning insertion.
+            var warnLabels = PopupPagination.FormatStylePagerLabelCandidates(2, 2, hasSaveWarn: true);
+            Assert.All(warnLabels, lbl => Assert.Contains("⚠", lbl));
+            Assert.Contains("未保存", warnLabels[0]);
+            var normalLabels = PopupPagination.FormatStylePagerLabelCandidates(2, 2, hasSaveWarn: false);
+            Assert.All(normalLabels, lbl => Assert.DoesNotContain("⚠", lbl));
+
+            var rowsNoWarn = PopupPagination.BuildStyleRows(24f, 180f, hasSaveWarn: false, out float gapNoWarn);
+            var pagesNoWarn = PopupPagination.PaginateStyleRows(rowsNoWarn, gapNoWarn, 24f);
+            var rowsWarn = PopupPagination.BuildStyleRows(24f, 180f, hasSaveWarn: true, out float gapWarn);
+            var pagesWarn = PopupPagination.PaginateStyleRows(rowsWarn, gapWarn, 24f);
+            int compactBefore = PopupPagination.ResolveStylePageIndexPreservingAnchor(rowsNoWarn, pagesNoWarn, PopupPagination.StyleRowKind.CompactLandingCardsToggle, 0);
+            int compactAfter = PopupPagination.ResolveStylePageIndexPreservingAnchor(rowsWarn, pagesWarn, PopupPagination.StyleRowKind.CompactLandingCardsToggle, compactBefore);
+            var sliceAfter = pagesWarn[compactAfter];
+            bool foundOnAfterPage = false;
+            for (int i = sliceAfter.StartIndex; i < sliceAfter.StartIndex + sliceAfter.Count; i++)
+                if (rowsWarn[i].Kind == PopupPagination.StyleRowKind.CompactLandingCardsToggle) foundOnAfterPage = true;
+            Assert.True(foundOnAfterPage);
+
+            // R11-L4 shared touch-entry rect matches production (1214,10,56,26) at 1280x720.
+            Assert.True(PopupPagination.TryComputeTouchEntryButtonRect(1280f, 720f, out LayoutRect tr));
+            Assert.Equal(1214f, tr.XMin);
+            Assert.Equal(10f, tr.YMin);
+            Assert.Equal(56f, tr.Width);
+            Assert.Equal(26f, tr.Height);
+        }
+
 #if HAS_GAME_REFS
         [Fact]
         public void RealModConfigAdapterProtectsTruncatedDiskFilePreservesExternalEditsAndSkipsMalformedVersion()
@@ -636,6 +681,43 @@ namespace MonsterPathPredictor.Tests
                     Assert.Equal("F8", badSettings.PickerHotkey);
                     Assert.Equal(badJson, System.IO.File.ReadAllText(cfgPathBad));
                 }
+
+                // 5. Astra R11-M1: Saving compactLandingCards=true preserves raw configVersion=1.00000000000000001
+                // and future=18446744073709551615 verbatim so subsequent load does NOT trigger unintended v1->v3 migration!
+                string tempDirPrec = System.IO.Path.Combine(tempDir, "r11_precision");
+                System.IO.Directory.CreateDirectory(tempDirPrec);
+                string cfgPathPrec = System.IO.Path.Combine(tempDirPrec, "config.json");
+                string modIdPrec = "TestMppR11Prec_" + System.Guid.NewGuid().ToString("N");
+                string precJson = "{\"configVersion\":1.00000000000000001,\"clearOnEmptyClick\":true,\"pickerHotkey\":\"F8\",\"clearHotkey\":\"Escape\",\"future\":18446744073709551615}";
+                System.IO.File.WriteAllText(cfgPathPrec, precJson);
+                MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
+                var cfgPrec = CesiumLoader.SDK.Configuration.ModConfig.ForModId(modIdPrec, tempDirPrec);
+                var precLoaded1 = MonsterPathPredictor.Config.PredictorConfig.Load(cfgPrec, isInitial: true, out bool precOk1);
+                Assert.True(precOk1);
+                Assert.True(precLoaded1.ClearOnEmptyClick);
+                Assert.Equal("F8", precLoaded1.PickerHotkey);
+                Assert.False(precLoaded1.CompactLandingCards);
+
+                var precPatch = new StylePendingPatch();
+                var precSave = MonsterPathPredictor.Config.PredictorConfig.ApplyStyleMutationAndPersist(
+                    cfgPrec, precLoaded1, precPatch, s => s.CompactLandingCards = true, isFullReset: false);
+                Assert.True(precSave.SaveOk);
+                string savedPrecJson = System.IO.File.ReadAllText(cfgPathPrec);
+                Assert.Contains("1.00000000000000001", savedPrecJson);
+                Assert.Contains("18446744073709551615", savedPrecJson);
+                Assert.Contains("\"compactLandingCards\": true", savedPrecJson);
+
+                CesiumLoader.SDK.Configuration.ModConfig.ClearCache();
+                MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
+                var cfgPrec2 = CesiumLoader.SDK.Configuration.ModConfig.ForModId(modIdPrec + "_r2", tempDirPrec);
+                var precLoaded2 = MonsterPathPredictor.Config.PredictorConfig.Load(cfgPrec2, isInitial: true, out bool precOk2);
+                Assert.True(precOk2);
+                Assert.True(precLoaded2.ClearOnEmptyClick);
+                Assert.Equal("F8", precLoaded2.PickerHotkey);
+                Assert.True(precLoaded2.CompactLandingCards);
+                string reloadedPrecJson = System.IO.File.ReadAllText(cfgPathPrec);
+                Assert.Contains("1.00000000000000001", reloadedPrecJson);
+                Assert.Contains("18446744073709551615", reloadedPrecJson);
             }
             finally
             {

@@ -2162,6 +2162,65 @@ namespace MonsterPathPredictor.Tests
             int spec14 = (int)selectFair.Invoke(renderer, new object[] { 775, 3, 2, pScratch.Pages, 13 * 8.0, 0, false });
             int real14 = (int)selectFair.Invoke(renderer, new object[] { 775, 3, 2, pScratch.Pages, 13 * 8.0, 0, true });
             Assert.Equal(spec14, real14);
+
+            // R15-H1 recheck #2: Large coprime LCM > 256 ([13,15,2] LCM=390 and [7,9,8] LCM=504) must NEVER starve any (card, detailPage).
+            void AssertCoprimeGroupFair(int lid, int[] dcs, int totalBuckets)
+            {
+                prepList.Clear();
+                idxList.Clear();
+                for (int i = 0; i < dcs.Length; i++)
+                {
+                    object pl = MakePlan(dcs[i]);
+                    object rest = Activator.CreateInstance(restType, defaultStyle, pl, 0);
+                    prepList.Add(Activator.CreateInstance(elemType, null, lid, tile, default(UnityEngine.Color), false, LandingThreatSeverity.High, 102f, rest));
+                    idxList.Add(i);
+                }
+                int maxDc = 1;
+                for (int i = 0; i < dcs.Length; i++) if (dcs[i] > maxDc) maxDc = dcs[i];
+                var seen = new int[dcs.Length, maxDc];
+                for (int b = 0; b < totalBuckets; b++)
+                {
+                    double tSec = b * 4.0;
+                    bool hasNeighbor = (b % 2) == 0;
+                    int pc = OverlayPlacement.PartitionSameTileStackGroupsInto(
+                        pScratch, tile, -1, szList, prefYs, 4f, 6f, 20f, 76f, 320f, 240f,
+                        hasNeighbor ? neighborPlaced : Array.Empty<LayoutRect>(),
+                        Array.Empty<LayoutRect>(),
+                        hasNeighbor ? neighborMarkers : soloMarkers);
+                    int pageIdx = 0;
+                    if (pc > 1)
+                    {
+                        int modP = (int)computePage.Invoke(null, new object[] { pc, tSec, 4.0 });
+                        int spec = (int)selectFair.Invoke(renderer, new object[] { lid, 3, pc, pScratch.Pages, tSec, modP, false });
+                        pageIdx = (int)selectFair.Invoke(renderer, new object[] { lid, 3, pc, pScratch.Pages, tSec, modP, true });
+                        Assert.Equal(spec, pageIdx);
+                    }
+                    foreach (var sub in pScratch.Pages[pageIdx])
+                        for (int k = 0; k < sub.Count; k++)
+                        {
+                            int ci = sub.StartIndex + k;
+                            int det = (int)computeDetail.Invoke(null, new object[] { dcs[ci], pc, tSec, 4.0 });
+                            seen[ci, det]++;
+                        }
+                }
+                for (int ci = 0; ci < dcs.Length; ci++)
+                    for (int d = 0; d < dcs[ci]; d++)
+                        Assert.True(seen[ci, d] > 0, $"Group [{string.Join(",", dcs)}] card {ci} starved of detail {d}");
+            }
+            AssertCoprimeGroupFair(776, new[] { 13, 15, 2 }, 3120);
+            AssertCoprimeGroupFair(777, new[] { 7, 9, 8 }, 2016);
+
+            // R15-H1 recheck #2: commit=false on an uninitialized renderer leaves _landingTileStackRotation strictly null.
+            object uninitRenderer = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(rt);
+            var rotField = rt.GetField("_landingTileStackRotation", flags);
+            Assert.Null(rotField.GetValue(uninitRenderer));
+            int uninitPc = OverlayPlacement.PartitionSameTileStackGroupsInto(
+                pScratch, tile, -1, szList, prefYs, 4f, 6f, 20f, 76f, 320f, 240f,
+                neighborPlaced, Array.Empty<LayoutRect>(), neighborMarkers);
+            Assert.Equal(2, uninitPc);
+            int uninitPage = (int)selectFair.Invoke(uninitRenderer, new object[] { 778, 3, 2, pScratch.Pages, 0.0, 0, false });
+            Assert.Equal(0, uninitPage);
+            Assert.Null(rotField.GetValue(uninitRenderer));
             prepList.Clear();
             idxList.Clear();
 

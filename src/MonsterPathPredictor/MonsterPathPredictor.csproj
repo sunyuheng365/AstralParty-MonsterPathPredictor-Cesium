@@ -6,7 +6,7 @@
     <AssemblyName>MonsterPathPredictor</AssemblyName>
     <RootNamespace>MonsterPathPredictor</RootNamespace>
     <Version>1.4.4</Version>
-    <ModSdkVersion>3.8.3</ModSdkVersion>
+    <ModSdkVersion>4.1.14</ModSdkVersion>
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild Condition="'$(Configuration)' == 'Release'">true</ContinuousIntegrationBuild>
     <PathMap Condition="'$(Configuration)' == 'Release'">$(MSBuildProjectDirectory)=/src/MonsterPathPredictor</PathMap>

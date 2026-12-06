@@ -7,7 +7,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$RefsDir,
     [string]$ExpectedModId = "MonsterPathPredictor",
-    [string]$ExpectedSdkVersion = "3.8.3",
+    [string]$ExpectedSdkVersion = "4.1.14",
     [string]$CsprojPath,
     [string]$SourceManifestPath,
     [string[]]$ForbiddenPathSubstrings = @(),

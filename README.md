@@ -89,7 +89,7 @@ powershell -ExecutionPolicy Bypass -File scripts/certify-replays.ps1 `
 
 ## 安装方式（AstralParty.Toys）
 
-1. 在 `AstralParty.Toys` 中确保已安装 **CesiumLoader**（SDK `>= 3.8.3`）。
+1. 在 `AstralParty.Toys` 中确保已安装 **CesiumLoader**（SDK `>= 4.1.14`）。
 2. 将打包好的 `MonsterPathPredictor-<version>.zip` 直接拖入 Toys 模组页导入，或手动解压至：
    ```text
    <游戏目录>/AstralParty_ModLoader/mods/MonsterPathPredictor/

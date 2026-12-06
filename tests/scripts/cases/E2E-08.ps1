@@ -96,7 +96,7 @@ try {
     Assert-True ($null -ne $configObj) "config.json parses as valid JSON"
 
     # 8A-extra: Run actual-ZIP release gate script (checks packaged JSON, SDK [ModManifest], in-game MonsterPathController.Version,
-    #           ProductVersion, strict 3-part X.Y.Z, sdkVersion=3.8.3, and 0 builder path leaks).
+    #           ProductVersion, strict 3-part X.Y.Z, sdkVersion=4.1.14, and 0 builder path leaks).
     $verifyScript = Join-Path $Ctx.RepoRoot 'scripts\verify-release-zip.ps1'
     Assert-True (Test-Path -LiteralPath $verifyScript -PathType Leaf) "Missing scripts/verify-release-zip.ps1"
     $gateOk = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
@@ -104,14 +104,14 @@ try {
         '-ExpectedVersion', $Ctx.ExpectedVersion,
         '-RefsDir', $Ctx.ProtocolDir,
         '-ExpectedModId', $Ctx.ModId,
-        '-ExpectedSdkVersion', '3.8.3',
+        '-ExpectedSdkVersion', '4.1.14',
         '-CsprojPath', (Join-Path $Ctx.RepoRoot 'src\MonsterPathPredictor\MonsterPathPredictor.csproj'),
         '-SourceManifestPath', (Join-Path $Ctx.RepoRoot 'src\MonsterPathPredictor\MonsterPathPredictor.json')
     )
     Assert-Equal 0 $gateOk.ExitCode "verify-release-zip.ps1 must pass on packaged ZIP. Output:`n$($gateOk.Combined)"
     Assert-Contains $gateOk.StdOut "controllerVersion=$($Ctx.ExpectedVersion)" "Release gate verified live in-game MonsterPathController.Version"
     Assert-Contains $gateOk.StdOut "modManifest=$($Ctx.ExpectedVersion)" "Release gate verified SDK-serialized ModManifest version"
-    Assert-Contains $gateOk.StdOut 'sdkVersion=3.8.3' "Release gate verified SDK compatibility version 3.8.3"
+    Assert-Contains $gateOk.StdOut 'sdkVersion=4.1.14' "Release gate verified SDK compatibility version 4.1.14"
 
     # 8B-1: Deliberate mismatch interception #1 — replay historical 1.1.6 JSON vs compiled DLL mismatch in a temp ZIP copy!
     $tamperedZip = Join-Path $tmp 'MonsterPathPredictor-1.1.6-tampered.zip'
@@ -197,7 +197,7 @@ try {
 
     # 8C-0: Positional compatibility — 6th positional argument MUST still bind to -CsprojPath (NOT -ExpectedCommitSha)!
     $gatePosOk = Invoke-PsScriptFile -ScriptPath $verifyScript -WorkingDirectory $Ctx.RepoRoot -ScriptArgs @(
-        $distZip, $Ctx.ExpectedVersion, $Ctx.ProtocolDir, $Ctx.ModId, '3.8.3', $csprojFullPath, $srcManifestFullPath
+        $distZip, $Ctx.ExpectedVersion, $Ctx.ProtocolDir, $Ctx.ModId, '4.1.14', $csprojFullPath, $srcManifestFullPath
     )
     Assert-Equal 0 $gatePosOk.ExitCode "8C-0 positional invocation (6th arg = CsprojPath) must remain backward compatible. Output:`n$($gatePosOk.Combined)"
 
@@ -357,7 +357,7 @@ try {
     )
     Assert-Equal 0 $rPkgOmitSha.ExitCode "8C-4d package.ps1 must pass when -ExpectedCommitSha is omitted. Output:`n$($rPkgOmitSha.Combined)"
 
-    return "ZIP verified (v$($Ctx.ExpectedVersion)): 3 forward-slash entries, exact Assembly/File/Product+SHA/ModManifest/Controller.Version/PackageJson/Csproj (sdk 3.8.3), MZ DLL (0 path leaks), + 3 version gates & K1 plain/SHA/positional gates verified"
+    return "ZIP verified (v$($Ctx.ExpectedVersion)): 3 forward-slash entries, exact Assembly/File/Product+SHA/ModManifest/Controller.Version/PackageJson/Csproj (sdk 4.1.14), MZ DLL (0 path leaks), + 3 version gates & K1 plain/SHA/positional gates verified"
 } finally {
     Remove-E2ETempDir -Path $tmp
 }

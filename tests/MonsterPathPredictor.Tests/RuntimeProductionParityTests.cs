@@ -5388,7 +5388,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Contains(vRows, r => r.Kind == PopupPagination.VirtualRowKind.HideIdleOnTeammateMoveToggle);
 
             // 5) Single-source version sync across csproj <Version>, ModReleaseVersion, [ModManifest], in-game MonsterPathController.Version,
-            //    AssemblyInformationalVersion, SdkManifest.Serialize, and source sidecar JSON (strict 3-part X.Y.Z; SDK stays 3.8.3)!
+            //    AssemblyInformationalVersion, SdkManifest.Serialize, and source sidecar JSON (strict 3-part X.Y.Z; SDK is 4.1.14)!
             var modAsm = typeof(ModEntry).Assembly;
             var modAttr = (CesiumLoader.SDK.Manifests.ModManifestAttribute)System.Attribute.GetCustomAttribute(modAsm, typeof(CesiumLoader.SDK.Manifests.ModManifestAttribute));
             Assert.NotNull(modAttr);
@@ -5399,7 +5399,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Matches(@"^\d+\.\d+\.\d+$", canonicalVersion);
             Assert.Equal(ModReleaseVersion.Value, canonicalVersion);
             Assert.Equal(ModReleaseVersion.Value, modAttr.Version);
-            Assert.Equal("3.8.3", modAttr.SdkVersion);
+            Assert.Equal("4.1.14", modAttr.SdkVersion);
             Assert.Equal(ModReleaseVersion.SdkVersion, modAttr.SdkVersion);
             var ctrlInst = (MonsterPathController)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MonsterPathController));
             Assert.Matches(@"^\d+\.\d+\.\d+$", ctrlInst.Version);
@@ -5409,10 +5409,10 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(canonicalVersion, infoVerAttr.InformationalVersion.Split('+')[0]);
             string serialized = CesiumLoader.SDK.Manifests.SdkManifest.Serialize(modAttr, "MonsterPathPredictor");
             Assert.Contains($"\"version\":\"{canonicalVersion}\"", serialized, StringComparison.Ordinal);
-            Assert.Contains("\"sdkVersion\":\"3.8.3\"", serialized, StringComparison.Ordinal);
+            Assert.Contains("\"sdkVersion\":\"4.1.14\"", serialized, StringComparison.Ordinal);
             string sidecarJson = System.IO.File.ReadAllText(System.IO.Path.Combine(repoRoot, "src", "MonsterPathPredictor", "MonsterPathPredictor.json"));
             Assert.Contains($"\"version\": \"{canonicalVersion}\"", sidecarJson, StringComparison.Ordinal);
-            Assert.Contains("\"sdkVersion\": \"3.8.3\"", sidecarJson, StringComparison.Ordinal);
+            Assert.Contains("\"sdkVersion\": \"4.1.14\"", sidecarJson, StringComparison.Ordinal);
 
             // 6) Batch 1 CD contract: unknown CD defaults to ready (WillCast), known CD > 0 strictly WillNotCast!
             var craneReady = new MonsterState { MonsterId = 901, HeroId = 1045, ActiveSkillCooldownKnown = false, ActiveSkillCooldownRemaining = -1 };

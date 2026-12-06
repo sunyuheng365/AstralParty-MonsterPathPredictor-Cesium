@@ -280,8 +280,9 @@ namespace MonsterPathPredictor.Runtime
         // Zoom-stability placement continuity: semantic anchor-relative PlacementSlot retention for both
         // expanded tile groups and compact badges + monotonic dense-exit hysteresis eliminate 1px oscillation and 300px jumps.
         private readonly Dictionary<int, PlacementSlot> _landingCardLastSlot = new Dictionary<int, PlacementSlot>(16);
+        private Dictionary<int, SnappedPlacementOrigin> _landingCardLastOrigin = new Dictionary<int, SnappedPlacementOrigin>(16);
         private readonly Dictionary<LandingPlacementKey, PlacementSlot> _landingBadgeLastSlot = new Dictionary<LandingPlacementKey, PlacementSlot>(16);
-        private readonly List<(int LandId, PlacementSlot Slot)> _pendingCardSlotsScratch = new List<(int, PlacementSlot)>(16);
+        private readonly List<(int LandId, PlacementSlot Slot, SnappedPlacementOrigin Origin)> _pendingCardSlotsScratch = new List<(int, PlacementSlot, SnappedPlacementOrigin)>(16);
         private readonly HashSet<LandingPlacementKey> _lastInputPlacementKeys = new HashSet<LandingPlacementKey>();
         private readonly HashSet<LandingPlacementKey> _curInputPlacementKeys = new HashSet<LandingPlacementKey>();
         private readonly HashSet<int> _lastVisibleLandingIds = new HashSet<int>();
@@ -739,6 +740,7 @@ namespace MonsterPathPredictor.Runtime
         private void ClearLandingZoomPlacementState()
         {
             _landingCardLastSlot.Clear();
+            _landingCardLastOrigin?.Clear();
             _landingBadgeLastSlot.Clear();
             _landingTileLastStackPageCount.Clear();
             _landingTileStackRotation?.Clear();
@@ -810,7 +812,22 @@ namespace MonsterPathPredictor.Runtime
                     _pruneCardKeysScratch.Add(kv.Key);
             }
             for (int i = 0; i < _pruneCardKeysScratch.Count; i++)
-                _landingCardLastSlot.Remove(_pruneCardKeysScratch[i]);
+            {
+                int staleId = _pruneCardKeysScratch[i];
+                _landingCardLastSlot.Remove(staleId);
+                _landingCardLastOrigin?.Remove(staleId);
+            }
+            if (_landingCardLastOrigin != null && _landingCardLastOrigin.Count > 0)
+            {
+                _pruneCardKeysScratch.Clear();
+                foreach (var kv in _landingCardLastOrigin)
+                {
+                    if (!_curVisibleLandingIds.Contains(kv.Key))
+                        _pruneCardKeysScratch.Add(kv.Key);
+                }
+                for (int i = 0; i < _pruneCardKeysScratch.Count; i++)
+                    _landingCardLastOrigin.Remove(_pruneCardKeysScratch[i]);
+            }
 
             if (_landingTileStackRotation != null && _landingTileStackRotation.Count > 0)
             {
@@ -1840,6 +1857,9 @@ namespace MonsterPathPredictor.Runtime
                 }
 
                 bool hasPrevSlot = _landingCardLastSlot.TryGetValue(landId, out var prevSlot);
+                SnappedPlacementOrigin prevOrigin = default;
+                if (hasPrevSlot && _landingCardLastOrigin != null)
+                    _landingCardLastOrigin.TryGetValue(landId, out prevOrigin);
                 int prevSide = hasPrevSlot ? prevSlot.Side : 0;
                 int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(
                     tilePt.X, maxGroupW, sideGapPx: sideGap, viewW, prevSide, preferLeftDefault: false);
@@ -1859,13 +1879,16 @@ namespace MonsterPathPredictor.Runtime
                     _controlReservedLayoutScratch,
                     _markerLayoutScratch,
                     hasPrevSlot ? prevSlot : default,
+                    prevOrigin,
                     _groupCardCentersScratch,
                     out LayoutRect groupBounds,
                     out _,
                     out PlacementSlot chosenSlot,
+                    out SnappedPlacementOrigin chosenOrigin,
                     out bool rigidHadOverlap))
                 {
                     _landingCardLastSlot.Remove(landId);
+                    _landingCardLastOrigin?.Remove(landId);
                     _landingTileControlSplitActive?.Remove(landId);
                     PlaceOversizedSameTileStackLocally(landId, tilePt, prefSide, stackGap, cardGap, sideGap, riskPadY, baseCardTether, viewW, viewH, cycleNowSec);
                     continue;
@@ -1905,6 +1928,7 @@ namespace MonsterPathPredictor.Runtime
                         {
                             (_landingTileControlSplitActive ??= new HashSet<int>()).Add(landId);
                             _landingCardLastSlot.Remove(landId);
+                            _landingCardLastOrigin?.Remove(landId);
                             PlaceOversizedSameTileStackLocally(
                                 landId, tilePt, prefSide, stackGap, cardGap, sideGap, riskPadY, baseCardTether, viewW, viewH, cycleNowSec,
                                 precomputedPageCount: splitPages);
@@ -1929,7 +1953,7 @@ namespace MonsterPathPredictor.Runtime
                     if (!anyMultiDetail) _landingTileLastStackPageCount.Remove(landId);
                 }
 
-                _pendingCardSlotsScratch.Add((landId, chosenSlot));
+                _pendingCardSlotsScratch.Add((landId, chosenSlot, chosenOrigin));
                 for (int si = 0; si < _groupCardIndicesScratch.Count; si++)
                 {
                     var pc = _preparedCardsScratch[_groupCardIndicesScratch[si]];
@@ -1941,10 +1965,15 @@ namespace MonsterPathPredictor.Runtime
                 else DrawLeaderSegment(tilePt, leaderEnd, OverlayTokens.RiskLeaderWidth, new Color(leaderAccent.r, leaderAccent.g, leaderAccent.b, OverlayTokens.RiskLeaderAlpha));
             }
 
-            for (int si = 0; si < _pendingCardSlotsScratch.Count; si++)
+            if (_pendingCardSlotsScratch.Count > 0)
             {
-                var ps = _pendingCardSlotsScratch[si];
-                _landingCardLastSlot[ps.LandId] = ps.Slot;
+                var originMap = _landingCardLastOrigin ??= new Dictionary<int, SnappedPlacementOrigin>(16);
+                for (int si = 0; si < _pendingCardSlotsScratch.Count; si++)
+                {
+                    var ps = _pendingCardSlotsScratch[si];
+                    _landingCardLastSlot[ps.LandId] = ps.Slot;
+                    originMap[ps.LandId] = ps.Origin;
+                }
             }
         }
 
@@ -2347,8 +2376,8 @@ namespace MonsterPathPredictor.Runtime
                         if (OverlayPlacement.PlaceSameTileStackGroupBestEffort(
                             tilePt, prefSide, _groupCardSizesScratch, stackGap, cardGap, sideGap,
                             _groupCardPrefYsScratch[0], baseCardTether, viewW, viewH,
-                            _placedLayoutScratch, _controlReservedLayoutScratch, _markerLayoutScratch, default,
-                            _groupCardCentersScratch, out LayoutRect rigidBounds, out _, out PlacementSlot rigidSlot, out bool rOv))
+                            _placedLayoutScratch, _controlReservedLayoutScratch, _markerLayoutScratch, default, default,
+                            _groupCardCentersScratch, out LayoutRect rigidBounds, out _, out PlacementSlot rigidSlot, out SnappedPlacementOrigin rigidOrigin, out bool rOv))
                         {
                             double rCtrl = (rOv && _controlReservedLayoutScratch.Count > 0)
                                 ? OverlayPlacement.SumMemberCentersOverlapArea(_groupCardCentersScratch, 0, _groupCardSizesScratch, 0, count, _controlReservedLayoutScratch)
@@ -2360,7 +2389,7 @@ namespace MonsterPathPredictor.Runtime
                             if (rCtrl <= 0.0 && !rTooClose)
                             {
                                 _landingTileControlSplitActive?.Remove(landId);
-                                _pendingCardSlotsScratch.Add((landId, rigidSlot));
+                                _pendingCardSlotsScratch.Add((landId, rigidSlot, rigidOrigin));
                                 Color rAccent = LandingSafeColor;
                                 bool rQuiet = true;
                                 int rWorst = -1;

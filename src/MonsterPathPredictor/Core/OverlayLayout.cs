@@ -54,33 +54,38 @@ namespace MonsterPathPredictor.Core
         public readonly PlacementSlotKind Kind;
         public readonly int Side;
         public readonly int ShiftIndex;
-        internal readonly bool HasSnappedOrigin;
-        internal readonly float SnappedLeft;
-        internal readonly float SnappedTop;
 
         public bool IsValid => Kind != PlacementSlotKind.None;
 
         public PlacementSlot(PlacementSlotKind kind, int side, int shiftIndex)
-            : this(kind, side, shiftIndex, false, 0f, 0f)
-        {
-        }
-
-        internal PlacementSlot(PlacementSlotKind kind, int side, int shiftIndex, bool hasSnappedOrigin, float snappedLeft, float snappedTop)
         {
             Kind = kind;
             Side = side < 0 ? -1 : 1;
             ShiftIndex = shiftIndex;
-            HasSnappedOrigin = hasSnappedOrigin;
-            SnappedLeft = snappedLeft;
-            SnappedTop = snappedTop;
         }
-
-        internal PlacementSlot WithSnappedOrigin(float left, float top)
-            => new PlacementSlot(Kind, Side, ShiftIndex, true, left, top);
 
         public bool Equals(PlacementSlot other) => Kind == other.Kind && Side == other.Side && ShiftIndex == other.ShiftIndex;
         public override bool Equals(object obj) => obj is PlacementSlot other && Equals(other);
         public override int GetHashCode() => unchecked((((int)Kind * 397) ^ Side) * 397 ^ ShiftIndex);
+    }
+
+    /// <summary>
+    /// Internal frame-to-frame snapped top-left origin paired alongside the ABI-stable 12-byte
+    /// <see cref="PlacementSlot"/> so edge-grazing local slots remain anchored across 1 px pans
+    /// without altering <see cref="PlacementSlot"/>'s published sequential layout (Astra R8 M4 / R14 M1).
+    /// </summary>
+    internal readonly struct SnappedPlacementOrigin
+    {
+        public readonly bool HasValue;
+        public readonly float Left;
+        public readonly float Top;
+
+        public SnappedPlacementOrigin(float left, float top)
+        {
+            HasValue = !float.IsNaN(left) && !float.IsInfinity(left) && !float.IsNaN(top) && !float.IsInfinity(top);
+            Left = HasValue ? left : 0f;
+            Top = HasValue ? top : 0f;
+        }
     }
 
     /// <summary>
@@ -610,7 +615,8 @@ namespace MonsterPathPredictor.Core
             out int chosenSide,
             out PlacementSlot chosenSlot,
             out bool hasOverlap,
-            IReadOnlyList<LayoutRect> extraReserved = null)
+            IReadOnlyList<LayoutRect> extraReserved = null,
+            SnappedPlacementOrigin previousOrigin = default)
         {
             int firstSide = preferredSide < 0 ? -1 : 1;
             chosenSide = firstSide;
@@ -736,16 +742,17 @@ namespace MonsterPathPredictor.Core
                         }
                         break;
                 }
-                bool preferSnappedPrev = previousSlot.HasSnappedOrigin &&
+                bool hasSnappedPrev = previousOrigin.HasValue && IsFinite(previousOrigin.Left) && IsFinite(previousOrigin.Top);
+                bool preferSnappedPrev = hasSnappedPrev &&
                     (!validPrevIdx ||
-                     Math.Abs(SnapLeft(prevX) - previousSlot.SnappedLeft) > 2f ||
-                     Math.Abs(SnapTop(prevY) - previousSlot.SnappedTop) > 2f);
+                     Math.Abs(SnapLeft(prevX) - previousOrigin.Left) > 2f ||
+                     Math.Abs(SnapTop(prevY) - previousOrigin.Top) > 2f);
                 bool retainedPrev = preferSnappedPrev
-                    ? (TryLocalSnapped(previousSlot.SnappedLeft, previousSlot.SnappedTop, previousSlot.Side, previousSlot) ||
+                    ? (TryLocalSnapped(previousOrigin.Left, previousOrigin.Top, previousSlot.Side, previousSlot) ||
                        (validPrevIdx && TryLocal(prevX, prevY, previousSlot.Side, previousSlot)))
                     : ((validPrevIdx && TryLocal(prevX, prevY, previousSlot.Side, previousSlot)) ||
-                       (previousSlot.HasSnappedOrigin &&
-                        TryLocalSnapped(previousSlot.SnappedLeft, previousSlot.SnappedTop, previousSlot.Side, previousSlot)));
+                       (hasSnappedPrev &&
+                        TryLocalSnapped(previousOrigin.Left, previousOrigin.Top, previousSlot.Side, previousSlot)));
                 if (retainedPrev)
                 {
                     chosenSide = acceptedSide;
@@ -1039,7 +1046,8 @@ namespace MonsterPathPredictor.Core
             List<Point2> outCenters,
             out LayoutRect groupBounds,
             out int chosenSide,
-            out PlacementSlot chosenSlot)
+            out PlacementSlot chosenSlot,
+            SnappedPlacementOrigin previousOrigin = default)
         {
             outCenters?.Clear();
             groupBounds = default;
@@ -1056,7 +1064,7 @@ namespace MonsterPathPredictor.Core
             var groupCenter = FindLocalLandingCenterCore(
                 tilePt, preferredSide, stackW, stackH, cardGap, sideGapPx, groupPrefY, maxTetherPx,
                 viewW, viewH, placed, reserved, previousSlot, cardSizes, stackGap,
-                out chosenSide, out chosenSlot, out bool hasOverlap, extraReserved);
+                out chosenSide, out chosenSlot, out bool hasOverlap, extraReserved, previousOrigin);
             if (hasOverlap)
                 return false;
 
@@ -1077,7 +1085,6 @@ namespace MonsterPathPredictor.Core
                 cursorY += ch + stackGap;
             }
             groupBounds = new LayoutRect(groupLeft, groupTop, stackW, maxBottom - groupTop);
-            chosenSlot = chosenSlot.WithSnappedOrigin(groupLeft, groupTop);
             return true;
         }
 
@@ -1250,12 +1257,14 @@ namespace MonsterPathPredictor.Core
             public bool Result, HadOverlap;
             public int ChosenSide;
             public PlacementSlot ChosenSlot;
+            public SnappedPlacementOrigin ChosenOrigin;
             public LayoutRect GroupBounds;
             public Point2[] OutCenters = Array.Empty<Point2>();
 
             public bool Matches(
                 ulong hash, Point2 tilePt, int firstSide, float stackGap, float cardGap, float sideGapPx,
                 float card0PrefY, float maxTetherPx, float viewW, float viewH, PlacementSlot prev,
+                SnappedPlacementOrigin prevOrigin,
                 BestEffortSearchScratch s)
             {
                 if (!Occupied || Hash != hash ||
@@ -1272,9 +1281,9 @@ namespace MonsterPathPredictor.Core
                 if (PrevValid)
                 {
                     if (PrevKind != prev.Kind || PrevSide != prev.Side || PrevShiftIndex != prev.ShiftIndex ||
-                        PrevHasSnapped != prev.HasSnappedOrigin)
+                        PrevHasSnapped != prevOrigin.HasValue)
                         return false;
-                    if (PrevHasSnapped && (PrevSnappedLeft != prev.SnappedLeft || PrevSnappedTop != prev.SnappedTop))
+                    if (PrevHasSnapped && (PrevSnappedLeft != prevOrigin.Left || PrevSnappedTop != prevOrigin.Top))
                         return false;
                 }
                 for (int i = 0; i < CardCount; i++)
@@ -1290,8 +1299,9 @@ namespace MonsterPathPredictor.Core
             public void Store(
                 ulong hash, long stamp, Point2 tilePt, int firstSide, float stackGap, float cardGap, float sideGapPx,
                 float card0PrefY, float maxTetherPx, float viewW, float viewH, PlacementSlot prev,
+                SnappedPlacementOrigin prevOrigin,
                 BestEffortSearchScratch s, bool result, bool hadOverlap, int chosenSide,
-                PlacementSlot chosenSlot, LayoutRect groupBounds, List<Point2> outCenters)
+                PlacementSlot chosenSlot, SnappedPlacementOrigin chosenOrigin, LayoutRect groupBounds, List<Point2> outCenters)
             {
                 Occupied = true;
                 Hash = hash;
@@ -1303,9 +1313,9 @@ namespace MonsterPathPredictor.Core
                 ViewW = viewW; ViewH = viewH;
                 PrevValid = prev.IsValid;
                 PrevKind = prev.Kind; PrevSide = prev.Side; PrevShiftIndex = prev.ShiftIndex;
-                PrevHasSnapped = prev.HasSnappedOrigin;
-                PrevSnappedLeft = prev.HasSnappedOrigin ? prev.SnappedLeft : 0f;
-                PrevSnappedTop = prev.HasSnappedOrigin ? prev.SnappedTop : 0f;
+                PrevHasSnapped = prev.IsValid && prevOrigin.HasValue;
+                PrevSnappedLeft = PrevHasSnapped ? prevOrigin.Left : 0f;
+                PrevSnappedTop = PrevHasSnapped ? prevOrigin.Top : 0f;
                 CardCount = s.CardCount;
                 EnsurePointCapacity(ref CardSizes, CardCount);
                 Array.Copy(s.CardSizesBuf, 0, CardSizes, 0, CardCount);
@@ -1322,6 +1332,7 @@ namespace MonsterPathPredictor.Core
                 HadOverlap = hadOverlap;
                 ChosenSide = chosenSide;
                 ChosenSlot = chosenSlot;
+                ChosenOrigin = chosenOrigin;
                 GroupBounds = groupBounds;
                 if (result && outCenters != null)
                 {
@@ -1503,7 +1514,7 @@ namespace MonsterPathPredictor.Core
         private static ulong ComputeBestEffortCacheHash(
             Point2 tilePt, int firstSide, float stackGap, float cardGap, float sideGapPx,
             float card0PrefY, float maxTetherPx, float viewW, float viewH,
-            PlacementSlot prev, BestEffortSearchScratch s)
+            PlacementSlot prev, SnappedPlacementOrigin prevOrigin, BestEffortSearchScratch s)
         {
             ulong h = 14695981039346656037UL;
             MixHash64(ref h, FloatHashBits(tilePt.X));
@@ -1522,11 +1533,11 @@ namespace MonsterPathPredictor.Core
                 MixHash64(ref h, (ulong)prev.Kind);
                 MixHash64(ref h, unchecked((ulong)prev.Side));
                 MixHash64(ref h, unchecked((ulong)prev.ShiftIndex));
-                MixHash64(ref h, prev.HasSnappedOrigin ? 1UL : 0UL);
-                if (prev.HasSnappedOrigin)
+                MixHash64(ref h, prevOrigin.HasValue ? 1UL : 0UL);
+                if (prevOrigin.HasValue)
                 {
-                    MixHash64(ref h, FloatHashBits(prev.SnappedLeft));
-                    MixHash64(ref h, FloatHashBits(prev.SnappedTop));
+                    MixHash64(ref h, FloatHashBits(prevOrigin.Left));
+                    MixHash64(ref h, FloatHashBits(prevOrigin.Top));
                 }
             }
             MixHash64(ref h, (ulong)s.CardCount);
@@ -1606,12 +1617,46 @@ namespace MonsterPathPredictor.Core
             out PlacementSlot chosenSlot,
             out bool hadOverlap)
         {
+            return PlaceSameTileStackGroupBestEffort(
+                tilePt, preferredSide, cardSizes, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx,
+                viewW, viewH, placed, reservedControls, markerRects, previousSlot, previousOrigin: default,
+                outCenters, out groupBounds, out chosenSide, out chosenSlot, out _, out hadOverlap);
+        }
+
+        internal static bool PlaceSameTileStackGroupBestEffort(
+            Point2 tilePt,
+            int preferredSide,
+            IReadOnlyList<Point2> cardSizes,
+            float stackGap,
+            float cardGap,
+            float sideGapPx,
+            float card0PrefY,
+            float maxTetherPx,
+            float viewW,
+            float viewH,
+            IReadOnlyList<LayoutRect> placed,
+            IReadOnlyList<LayoutRect> reservedControls,
+            IReadOnlyList<LayoutRect> markerRects,
+            PlacementSlot previousSlot,
+            SnappedPlacementOrigin previousOrigin,
+            List<Point2> outCenters,
+            out LayoutRect groupBounds,
+            out int chosenSide,
+            out PlacementSlot chosenSlot,
+            out SnappedPlacementOrigin chosenOrigin,
+            out bool hadOverlap)
+        {
             outCenters?.Clear();
             groupBounds = default;
             int firstSide = preferredSide < 0 ? -1 : 1;
             chosenSide = firstSide;
             chosenSlot = default;
+            chosenOrigin = default;
             hadOverlap = true;
+            if (previousSlot.IsValid && previousOrigin.HasValue && (!IsFinite(previousOrigin.Left) || !IsFinite(previousOrigin.Top)))
+                previousOrigin = default;
+            else if (!previousSlot.IsValid)
+                previousOrigin = default;
             if (outCenters == null || !ValidateStackInputs(
                 tilePt, cardSizes, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx, viewW, viewH,
                 out float stackW, out float stackH))
@@ -1689,13 +1734,13 @@ namespace MonsterPathPredictor.Core
             if (canCache)
             {
                 cacheHash = ComputeBestEffortCacheHash(
-                    tilePt, firstSide, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx, viewW, viewH, previousSlot, scratch);
+                    tilePt, firstSide, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx, viewW, viewH, previousSlot, previousOrigin, scratch);
                 cacheSetBase = (int)(cacheHash & BestEffortSearchScratch.CacheSetMask) * 2;
                 for (int w = 0; w < 2; w++)
                 {
                     var ce = scratch.Cache[cacheSetBase + w];
                     if (ce != null && ce.Matches(
-                        cacheHash, tilePt, firstSide, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx, viewW, viewH, previousSlot, scratch))
+                        cacheHash, tilePt, firstSide, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx, viewW, viewH, previousSlot, previousOrigin, scratch))
                     {
                         ce.Stamp = ++scratch.CacheClock;
                         if (!ce.Result) return false;
@@ -1703,13 +1748,14 @@ namespace MonsterPathPredictor.Core
                         groupBounds = ce.GroupBounds;
                         chosenSide = ce.ChosenSide;
                         chosenSlot = ce.ChosenSlot;
+                        chosenOrigin = ce.ChosenOrigin;
                         hadOverlap = ce.HadOverlap;
                         return true;
                     }
                 }
             }
 
-            void StoreInCache(bool res, bool ov, int cSide, PlacementSlot cSlot, LayoutRect gBounds)
+            void StoreInCache(bool res, bool ov, int cSide, PlacementSlot cSlot, SnappedPlacementOrigin cOrigin, LayoutRect gBounds)
             {
                 if (!canCache) return;
                 var e0 = scratch.Cache[cacheSetBase];
@@ -1733,8 +1779,8 @@ namespace MonsterPathPredictor.Core
                 }
                 scratch.Cache[idx].Store(
                     cacheHash, ++scratch.CacheClock, tilePt, firstSide, stackGap, cardGap, sideGapPx,
-                    card0PrefY, maxTetherPx, viewW, viewH, previousSlot, scratch,
-                    res, ov, cSide, cSlot, gBounds, outCenters);
+                    card0PrefY, maxTetherPx, viewW, viewH, previousSlot, previousOrigin, scratch,
+                    res, ov, cSide, cSlot, cOrigin, gBounds, outCenters);
             }
 
             var nearControls = scratch.NearControls;
@@ -1749,21 +1795,22 @@ namespace MonsterPathPredictor.Core
             if (PlaceSameTileStackGroupInternal(
                 tilePt, preferredSide, cardSizes, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx,
                 viewW, viewH, placed, reservedControls, markerRects, previousSlot,
-                outCenters, out groupBounds, out chosenSide, out chosenSlot))
+                outCenters, out groupBounds, out chosenSide, out chosenSlot, previousOrigin))
             {
-                if (previousSlot.IsValid && previousSlot.HasSnappedOrigin &&
-                    (Math.Abs(groupBounds.XMin - previousSlot.SnappedLeft) > 4f ||
-                     Math.Abs(groupBounds.YMin - previousSlot.SnappedTop) > 4f) &&
-                    AreSnappedMembersValidAndTethered(previousSlot.SnappedLeft, previousSlot.SnappedTop, stackW, stackH, tilePt, cardSizes, stackGap, maxTetherPx, viewW, viewH))
+                chosenOrigin = new SnappedPlacementOrigin(groupBounds.XMin, groupBounds.YMin);
+                if (previousSlot.IsValid && previousOrigin.HasValue &&
+                    (Math.Abs(groupBounds.XMin - previousOrigin.Left) > 4f ||
+                     Math.Abs(groupBounds.YMin - previousOrigin.Top) > 4f) &&
+                    AreSnappedMembersValidAndTethered(previousOrigin.Left, previousOrigin.Top, stackW, stackH, tilePt, cardSizes, stackGap, maxTetherPx, viewW, viewH))
                 {
-                    bool prevIntOff = intOffsets && previousSlot.SnappedTop == (float)Math.Floor(previousSlot.SnappedTop);
-                    if (SumMemberOverlapArrayBounded(previousSlot.SnappedLeft, previousSlot.SnappedTop, sizesBuf, offsetsY, cardCount, prevIntOff, nearControls, nearCtrlCnt, 0.0) <= 0.0 &&
-                        SumMemberOverlapArrayBounded(previousSlot.SnappedLeft, previousSlot.SnappedTop, sizesBuf, offsetsY, cardCount, prevIntOff, nearMarkers, nearMrkCnt, 0.0) <= 0.0 &&
-                        SumMemberOverlapArrayBounded(previousSlot.SnappedLeft, previousSlot.SnappedTop, sizesBuf, offsetsY, cardCount, prevIntOff, nearPlaced, nearPlcCnt, 0.0) <= 0.0)
+                    bool prevIntOff = intOffsets && previousOrigin.Top == (float)Math.Floor(previousOrigin.Top);
+                    if (SumMemberOverlapArrayBounded(previousOrigin.Left, previousOrigin.Top, sizesBuf, offsetsY, cardCount, prevIntOff, nearControls, nearCtrlCnt, 0.0) <= 0.0 &&
+                        SumMemberOverlapArrayBounded(previousOrigin.Left, previousOrigin.Top, sizesBuf, offsetsY, cardCount, prevIntOff, nearMarkers, nearMrkCnt, 0.0) <= 0.0 &&
+                        SumMemberOverlapArrayBounded(previousOrigin.Left, previousOrigin.Top, sizesBuf, offsetsY, cardCount, prevIntOff, nearPlaced, nearPlcCnt, 0.0) <= 0.0)
                     {
                         outCenters.Clear();
-                        float pl = previousSlot.SnappedLeft;
-                        float pt = previousSlot.SnappedTop;
+                        float pl = previousOrigin.Left;
+                        float pt = previousOrigin.Top;
                         float pyCursor = pt;
                         float pBottom = pt + stackH;
                         for (int i = 0; i < cardCount; i++)
@@ -1777,11 +1824,12 @@ namespace MonsterPathPredictor.Core
                         }
                         groupBounds = new LayoutRect(pl, pt, stackW, pBottom - pt);
                         chosenSide = previousSlot.Side;
-                        chosenSlot = previousSlot.WithSnappedOrigin(pl, pt);
+                        chosenSlot = previousSlot;
+                        chosenOrigin = new SnappedPlacementOrigin(pl, pt);
                     }
                 }
                 hadOverlap = false;
-                StoreInCache(true, false, chosenSide, chosenSlot, groupBounds);
+                StoreInCache(true, false, chosenSide, chosenSlot, chosenOrigin, groupBounds);
                 return true;
             }
 
@@ -2187,20 +2235,20 @@ namespace MonsterPathPredictor.Core
                         }
                         break;
                 }
-                bool preferSnappedPrev = previousSlot.HasSnappedOrigin &&
+                bool preferSnappedPrev = previousOrigin.HasValue &&
                     (!validPrevIdx ||
-                     Math.Abs(SnapLeft(prevX) - previousSlot.SnappedLeft) > 2f ||
-                     Math.Abs(SnapTop(prevY) - previousSlot.SnappedTop) > 2f);
+                     Math.Abs(SnapLeft(prevX) - previousOrigin.Left) > 2f ||
+                     Math.Abs(SnapTop(prevY) - previousOrigin.Top) > 2f);
                 if (preferSnappedPrev)
                 {
-                    ConsiderSnapped(previousSlot.SnappedLeft, previousSlot.SnappedTop, previousSlot.Side, previousSlot, isPrev: true);
+                    ConsiderSnapped(previousOrigin.Left, previousOrigin.Top, previousSlot.Side, previousSlot, isPrev: true);
                     if (validPrevIdx) Consider(prevX, prevY, previousSlot.Side, previousSlot, isPrev: true);
                 }
                 else
                 {
                     if (validPrevIdx) Consider(prevX, prevY, previousSlot.Side, previousSlot, isPrev: true);
-                    if (previousSlot.HasSnappedOrigin)
-                        ConsiderSnapped(previousSlot.SnappedLeft, previousSlot.SnappedTop, previousSlot.Side, previousSlot, isPrev: true);
+                    if (previousOrigin.HasValue)
+                        ConsiderSnapped(previousOrigin.Left, previousOrigin.Top, previousSlot.Side, previousSlot, isPrev: true);
                 }
             }
 
@@ -2294,13 +2342,14 @@ namespace MonsterPathPredictor.Core
 
             if (!hasBest)
             {
-                StoreInCache(false, true, firstSide, default, default);
+                StoreInCache(false, true, firstSide, default, default, default);
                 return false;
             }
 
             hadOverlap = bestCtrlOverlap > 0.0 || bestMarkerOverlap > 0.0 || bestCardOverlap > 0.0;
             chosenSide = bestSide;
-            chosenSlot = bestSlot.WithSnappedOrigin(bestLeft, bestTop);
+            chosenSlot = bestSlot;
+            chosenOrigin = new SnappedPlacementOrigin(bestLeft, bestTop);
             float cursorYOut = bestTop;
             float outBottom = bestTop + stackH;
             for (int i = 0; i < cardCount; i++)
@@ -2313,7 +2362,7 @@ namespace MonsterPathPredictor.Core
                 cursorYOut += ch + stackGap;
             }
             groupBounds = new LayoutRect(bestLeft, bestTop, stackW, outBottom - bestTop);
-            StoreInCache(true, hadOverlap, chosenSide, chosenSlot, groupBounds);
+            StoreInCache(true, hadOverlap, chosenSide, chosenSlot, chosenOrigin, groupBounds);
             return true;
         }
 

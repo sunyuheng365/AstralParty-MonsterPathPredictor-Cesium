@@ -1194,10 +1194,11 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(2, placedCount3);
             Assert.Equal(0.0, maxPageCtrl3);
 
-            // R8-M4: 1px pan oscillation (56,42) <-> (57,42) retains snapped clear rect (76,18) across all 4 frames.
+            // R8-M4: 1px pan oscillation (56,42) <-> (57,42) retains snapped clear rect across all 4 frames via internal SnappedPlacementOrigin.
             var neighbor4 = new[] { new LayoutRect(36f, 68f, 115f, 48f) };
             var card4 = new[] { new Point2(178f, 37f) };
             PlacementSlot slot4 = default;
+            SnappedPlacementOrigin origin4 = default;
             var xs4 = new[] { 56f, 57f, 56f, 57f };
             var c4 = new List<Point2>();
             LayoutRect firstRect4 = default;
@@ -1207,9 +1208,10 @@ namespace MonsterPathPredictor.Tests
                 var mk = new[] { new LayoutRect(anchor.X - 8f, anchor.Y - 8f, 16f, 16f) };
                 Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
                     anchor, 1, card4, stackGap, cardGap, sideGap, anchor.Y - 6f, tether,
-                    320f, 240f, neighbor4, button, mk, slot4,
-                    c4, out LayoutRect b4, out _, out slot4, out bool ov4));
+                    320f, 240f, neighbor4, button, mk, slot4, origin4,
+                    c4, out LayoutRect b4, out _, out slot4, out origin4, out bool ov4));
                 Assert.False(ov4);
+                Assert.True(origin4.HasValue);
                 if (f == 0)
                 {
                     firstRect4 = b4;
@@ -1221,20 +1223,23 @@ namespace MonsterPathPredictor.Tests
                     Assert.Equal(firstRect4.YMin, b4.YMin);
                 }
             }
-            // Tight 0-slack grazing variant forcing (76,18) flush against button x=254 to exercise HasSnappedOrigin retention directly.
+            // Tight 0-slack grazing variant forcing (76,18) flush against button x=254 to exercise SnappedPlacementOrigin retention directly.
             var tightNeighbors4 = new[] { new LayoutRect(36f, 68f, 115f, 48f), new LayoutRect(40f, 10f, 36f, 40f) };
             PlacementSlot tightSlot4 = default;
+            SnappedPlacementOrigin tightOrigin4 = default;
             for (int f = 0; f < xs4.Length; f++)
             {
                 var anchor = new Point2(xs4[f], 42f);
                 var mk = new[] { new LayoutRect(anchor.X - 8f, anchor.Y - 8f, 16f, 16f) };
                 Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
                     anchor, 1, card4, stackGap, cardGap, sideGap, anchor.Y - 6f, tether,
-                    320f, 240f, tightNeighbors4, button, mk, tightSlot4,
-                    c4, out LayoutRect b4t, out _, out tightSlot4, out bool ov4t));
+                    320f, 240f, tightNeighbors4, button, mk, tightSlot4, tightOrigin4,
+                    c4, out LayoutRect b4t, out _, out tightSlot4, out tightOrigin4, out bool ov4t));
                 Assert.False(ov4t);
                 Assert.Equal(76f, b4t.XMin);
                 Assert.Equal(18f, b4t.YMin);
+                Assert.Equal(76f, tightOrigin4.Left);
+                Assert.Equal(18f, tightOrigin4.Top);
             }
 
             // R8-M6: Heterogeneous stack leader connects to nearest displayed member rectangle (1080,408), not empty bounding-box space (1080,360).
@@ -2019,6 +2024,26 @@ namespace MonsterPathPredictor.Tests
                 Assert.True(counts[c, 0] > 0, $"Card {c} starved of detail page 0 (counts={counts[c, 0]},{counts[c, 1]})");
                 Assert.True(counts[c, 1] > 0, $"Card {c} starved of detail page 1 (counts={counts[c, 0]},{counts[c, 1]})");
             }
+
+            // R14-M1 companion check: DashedOverlayRenderer carries SnappedPlacementOrigin in _landingCardLastOrigin and prunes it with _landingCardLastSlot.
+            var slotMapField = rt.GetField("_landingCardLastSlot", flags);
+            var origMapField = rt.GetField("_landingCardLastOrigin", flags);
+            Assert.NotNull(slotMapField);
+            Assert.NotNull(origMapField);
+            var slotMap = new Dictionary<int, PlacementSlot> { [10] = new PlacementSlot(PlacementSlotKind.TightSide, 1, 0), [20] = new PlacementSlot(PlacementSlotKind.TightSide, -1, 0) };
+            var origMap = new Dictionary<int, SnappedPlacementOrigin> { [10] = new SnappedPlacementOrigin(76f, 18f), [20] = new SnappedPlacementOrigin(12f, 34f), [30] = new SnappedPlacementOrigin(50f, 60f) };
+            slotMapField.SetValue(renderer, slotMap);
+            origMapField.SetValue(renderer, origMap);
+            rt.GetField("_curVisibleLandingIds", flags).SetValue(renderer, new HashSet<int> { 10 });
+            rt.GetField("_pruneCardKeysScratch", flags).SetValue(renderer, new List<int>());
+            rt.GetField("_pruneBadgeKeysScratch", flags).SetValue(renderer, Activator.CreateInstance(rt.GetField("_pruneBadgeKeysScratch", flags).FieldType));
+            rt.GetField("_landingBadgeLastSlot", flags).SetValue(renderer, Activator.CreateInstance(rt.GetField("_landingBadgeLastSlot", flags).FieldType));
+            rt.GetField("_visiblePlacementKeysScratch", flags).SetValue(renderer, Activator.CreateInstance(rt.GetField("_visiblePlacementKeysScratch", flags).FieldType));
+            rt.GetMethod("PruneStaleZoomSideHistory", flags).Invoke(renderer, null);
+            Assert.True(slotMap.ContainsKey(10) && !slotMap.ContainsKey(20));
+            Assert.True(origMap.ContainsKey(10) && !origMap.ContainsKey(20) && !origMap.ContainsKey(30));
+            Assert.Equal(76f, origMap[10].Left);
+            Assert.Equal(18f, origMap[10].Top);
         }
 #endif
 
@@ -2134,6 +2159,83 @@ namespace MonsterPathPredictor.Tests
             swGrid.Stop();
             Assert.Equal(0L, gridMinAlloc);
             Assert.True(swGrid.Elapsed.TotalMilliseconds < 80.0, $"4,800 warmed 6x4 grid placements took {swGrid.Elapsed.TotalMilliseconds:F2} ms (cache thrashing regression)");
+        }
+
+        [Fact]
+        public void PlacementSlot_RestoresV143TwelveByteSequentialLayout_AndPreservesMultiFrameContinuity()
+        {
+            // R14-M1 binary ABI layout contract: exact match with v1.4.3 (12 bytes, sequential, offsets 0/4/8, 3 fields only).
+            var t = typeof(PlacementSlot);
+            Assert.True(t.IsValueType && t.IsLayoutSequential);
+            Assert.Equal(12, System.Runtime.CompilerServices.Unsafe.SizeOf<PlacementSlot>());
+            Assert.Equal(12, System.Runtime.InteropServices.Marshal.SizeOf(t));
+            Assert.Equal(0, (int)System.Runtime.InteropServices.Marshal.OffsetOf(t, nameof(PlacementSlot.Kind)));
+            Assert.Equal(4, (int)System.Runtime.InteropServices.Marshal.OffsetOf(t, nameof(PlacementSlot.Side)));
+            Assert.Equal(8, (int)System.Runtime.InteropServices.Marshal.OffsetOf(t, nameof(PlacementSlot.ShiftIndex)));
+            var instFields = t.GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+            Assert.Equal(3, instFields.Length);
+
+            // Multi-frame 1px pan continuity (6 alternating frames) using independent internal SnappedPlacementOrigin:
+            // retains the exact flush-clear origin (76,18) with zero jump and 0 B warmed allocation.
+            var button = new[] { new LayoutRect(254f, 6f, 60f, 36f) };
+            var tightNeighbors = new[] { new LayoutRect(36f, 68f, 115f, 48f), new LayoutRect(40f, 10f, 36f, 40f) };
+            var card = new[] { new Point2(178f, 37f) };
+            var centers = new List<Point2>(1);
+            var mkA = new[] { new LayoutRect(48f, 34f, 16f, 16f) };
+            var mkB = new[] { new LayoutRect(49f, 34f, 16f, 16f) };
+            PlacementSlot slot = default;
+            SnappedPlacementOrigin origin = default;
+            for (int f = 0; f < 6; f++)
+            {
+                bool isB = (f & 1) == 1;
+                var anchor = new Point2(isB ? 57f : 56f, 42f);
+                Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                    anchor, 1, card, 4f, 6f, 20f, anchor.Y - 6f, 76f,
+                    320f, 240f, tightNeighbors, button, isB ? mkB : mkA, slot, origin,
+                    centers, out LayoutRect bounds, out _, out slot, out origin, out bool ov));
+                Assert.False(ov);
+                Assert.Equal(76f, bounds.XMin);
+                Assert.Equal(18f, bounds.YMin);
+                Assert.True(origin.HasValue && origin.Left == 76f && origin.Top == 18f);
+            }
+
+            // Cache key distinguishes distinct SnappedPlacementOrigin values for the same 12-byte PlacementSlot.
+            var altNeighbors = new[] { new LayoutRect(36f, 68f, 115f, 48f) };
+            var seedSlot = new PlacementSlot(PlacementSlotKind.TightSide, 1, 0);
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                new Point2(56f, 42f), 1, card, 4f, 6f, 20f, 36f, 76f,
+                320f, 240f, altNeighbors, button, mkA, seedSlot, new SnappedPlacementOrigin(66f, 18f),
+                centers, out LayoutRect bA, out _, out _, out _, out _));
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                new Point2(56f, 42f), 1, card, 4f, 6f, 20f, 36f, 76f,
+                320f, 240f, altNeighbors, button, mkA, seedSlot, new SnappedPlacementOrigin(76f, 18f),
+                centers, out LayoutRect bB, out _, out _, out _, out _));
+            Assert.Equal(66f, bA.XMin);
+            Assert.Equal(76f, bB.XMin);
+
+            // Warmed 0 B allocation across repeated continuity queries.
+            long minAlloc = long.MaxValue;
+            for (int w = 0; w < 3; w++)
+            {
+                long b0 = GC.GetAllocatedBytesForCurrentThread();
+                OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                    new Point2(57f, 42f), 1, card, 4f, 6f, 20f, 36f, 76f,
+                    320f, 240f, tightNeighbors, button, mkB, slot, origin,
+                    centers, out _, out _, out _, out _, out _);
+                long d = GC.GetAllocatedBytesForCurrentThread() - b0;
+                if (d < minAlloc) minAlloc = d;
+            }
+            Assert.Equal(0L, minAlloc);
+
+            // Published 19-param public overload remains intact with 12-byte PlacementSlot.
+            PlacementSlot pubSlot = default;
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                new Point2(56f, 42f), 1, card, 4f, 6f, 20f, 36f, 76f,
+                320f, 240f, tightNeighbors, button, mkA, pubSlot,
+                centers, out LayoutRect pubBounds, out _, out pubSlot, out bool pubOv));
+            Assert.False(pubOv);
+            Assert.Equal(76f, pubBounds.XMin);
+            Assert.Equal(18f, pubBounds.YMin);
         }
     }
 }

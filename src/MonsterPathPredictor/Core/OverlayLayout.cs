@@ -1538,6 +1538,12 @@ namespace MonsterPathPredictor.Core
             MixRectArrayHash64(ref h, s.NearControls, s.NearControlCount);
             MixRectArrayHash64(ref h, s.NearMarkers, s.NearMarkerCount);
             MixRectArrayHash64(ref h, s.NearPlaced, s.NearPlacedCount);
+            // SplitMix64 avalanche finalizer so integer-valued IEEE-754 floats spread uniformly across low set-index bits (Astra R15 M1).
+            h ^= h >> 33;
+            h *= 0xff51afd7ed558ccdUL;
+            h ^= h >> 33;
+            h *= 0xc4ceb9fe1a85ec53UL;
+            h ^= h >> 33;
             return h;
         }
 

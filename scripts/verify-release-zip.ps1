@@ -127,39 +127,83 @@ public static class MppZipCrcVerifier
             }
         }
         if (eocd < 0) return "Missing ZIP End-of-Central-Directory record";
-        int cdCount = BitConverter.ToUInt16(zipBytes, eocd + 10);
-        uint cdSize = BitConverter.ToUInt32(zipBytes, eocd + 12);
-        uint cdOff = BitConverter.ToUInt32(zipBytes, eocd + 16);
-        if ((long)cdOff + cdSize > eocd) return "Invalid ZIP central directory bounds";
+        long cdCount = BitConverter.ToUInt16(zipBytes, eocd + 10);
+        long cdSize = BitConverter.ToUInt32(zipBytes, eocd + 12);
+        long cdOff = BitConverter.ToUInt32(zipBytes, eocd + 16);
+        // Support valid ZIP64 end-of-central-directory records when classic EOCD holds sentinel values (Astra R15 L3).
+        if (cdCount == 0xFFFF || cdSize == 0xFFFFFFFFL || cdOff == 0xFFFFFFFFL)
+        {
+            int locOff = eocd - 20;
+            if (locOff < 0 || BitConverter.ToUInt32(zipBytes, locOff) != 0x07064B50u)
+                return "Missing ZIP64 End-of-Central-Directory locator";
+            ulong z64OffU = BitConverter.ToUInt64(zipBytes, locOff + 8);
+            if (z64OffU > (ulong)(zipBytes.Length - 56))
+                return "Invalid ZIP64 End-of-Central-Directory offset";
+            int z64Off = (int)z64OffU;
+            if (BitConverter.ToUInt32(zipBytes, z64Off) != 0x06064B50u)
+                return "Malformed ZIP64 End-of-Central-Directory record";
+            ulong z64CountU = BitConverter.ToUInt64(zipBytes, z64Off + 32);
+            ulong z64SizeU = BitConverter.ToUInt64(zipBytes, z64Off + 40);
+            ulong z64CdOffU = BitConverter.ToUInt64(zipBytes, z64Off + 48);
+            if (z64CountU > (ulong)int.MaxValue || z64SizeU > (ulong)zipBytes.Length || z64CdOffU > (ulong)zipBytes.Length)
+                return "Invalid ZIP64 central directory bounds";
+            if (cdCount == 0xFFFF) cdCount = (long)z64CountU;
+            if (cdSize == 0xFFFFFFFFL) cdSize = (long)z64SizeU;
+            if (cdOff == 0xFFFFFFFFL) cdOff = (long)z64CdOffU;
+        }
+        if (cdOff < 0 || cdSize < 0 || cdOff + cdSize > eocd) return "Invalid ZIP central directory bounds";
         int pos = (int)cdOff;
         int end = (int)(cdOff + cdSize);
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        for (int idx = 0; idx < cdCount; idx++)
+        for (long idx = 0; idx < cdCount; idx++)
         {
             if (pos + 46 > end || BitConverter.ToUInt32(zipBytes, pos) != 0x02014B50u)
                 return "Malformed ZIP central directory header at index " + idx;
             ushort flags = BitConverter.ToUInt16(zipBytes, pos + 8);
             uint cdCrc = BitConverter.ToUInt32(zipBytes, pos + 16);
-            uint cdCompSize = BitConverter.ToUInt32(zipBytes, pos + 20);
-            uint cdUncompSize = BitConverter.ToUInt32(zipBytes, pos + 24);
+            long cdCompSize = BitConverter.ToUInt32(zipBytes, pos + 20);
+            long cdUncompSize = BitConverter.ToUInt32(zipBytes, pos + 24);
             int nameLen = BitConverter.ToUInt16(zipBytes, pos + 28);
             int extraLen = BitConverter.ToUInt16(zipBytes, pos + 30);
             int cmtLen = BitConverter.ToUInt16(zipBytes, pos + 32);
-            uint lfhOff = BitConverter.ToUInt32(zipBytes, pos + 42);
+            long lfhOff = BitConverter.ToUInt32(zipBytes, pos + 42);
             if (pos + 46 + nameLen + extraLen + cmtLen > end)
                 return "Truncated ZIP central directory entry at index " + idx;
+            bool isZip64Entry = false;
+            if (cdUncompSize == 0xFFFFFFFFL || cdCompSize == 0xFFFFFFFFL || lfhOff == 0xFFFFFFFFL)
+            {
+                int exPos = pos + 46 + nameLen;
+                int exEnd = exPos + extraLen;
+                while (exPos + 4 <= exEnd)
+                {
+                    ushort hdrId = BitConverter.ToUInt16(zipBytes, exPos);
+                    ushort dataSz = BitConverter.ToUInt16(zipBytes, exPos + 2);
+                    int fPos = exPos + 4;
+                    int fEnd = fPos + dataSz;
+                    if (fEnd > exEnd) break;
+                    if (hdrId == 0x0001)
+                    {
+                        isZip64Entry = true;
+                        if (cdUncompSize == 0xFFFFFFFFL && fPos + 8 <= fEnd) { cdUncompSize = (long)BitConverter.ToUInt64(zipBytes, fPos); fPos += 8; }
+                        if (cdCompSize == 0xFFFFFFFFL && fPos + 8 <= fEnd) { cdCompSize = (long)BitConverter.ToUInt64(zipBytes, fPos); fPos += 8; }
+                        if (lfhOff == 0xFFFFFFFFL && fPos + 8 <= fEnd) { lfhOff = (long)BitConverter.ToUInt64(zipBytes, fPos); fPos += 8; }
+                        break;
+                    }
+                    exPos = fEnd;
+                }
+            }
             var enc = (flags & 0x0800) != 0 ? Encoding.UTF8 : Encoding.ASCII;
             string name = enc.GetString(zipBytes, pos + 46, nameLen);
             if (!seen.Add(name)) return "Duplicate ZIP central directory entry: " + name;
             byte[] payload;
             if (!extractedByName.TryGetValue(name, out payload))
                 return "Unexpected ZIP central directory entry: " + name;
-            if ((uint)payload.Length != cdUncompSize)
+            if (payload.LongLength != cdUncompSize)
                 return "Uncompressed size mismatch for " + name;
             uint actualCrc = ComputeCrc32(payload);
             if (actualCrc != cdCrc)
                 return string.Format("Central directory CRC-32 mismatch for {0} (header=0x{1:X8}, actual=0x{2:X8})", name, cdCrc, actualCrc);
-            if ((long)lfhOff + 30 > zipBytes.Length || BitConverter.ToUInt32(zipBytes, (int)lfhOff) != 0x04034B50u)
+            if (lfhOff < 0 || lfhOff + 30 > zipBytes.Length || BitConverter.ToUInt32(zipBytes, (int)lfhOff) != 0x04034B50u)
                 return "Malformed local file header for " + name;
             ushort lfhFlags = BitConverter.ToUInt16(zipBytes, (int)lfhOff + 6);
             int lfhNameLen = BitConverter.ToUInt16(zipBytes, (int)lfhOff + 26);
@@ -172,10 +216,11 @@ public static class MppZipCrcVerifier
             }
             else
             {
-                long ddPos = (long)lfhOff + 30 + lfhNameLen + lfhExtraLen + cdCompSize;
-                if (ddPos + 12 > zipBytes.Length) return "Truncated data descriptor for " + name;
+                long ddPos = lfhOff + 30 + lfhNameLen + lfhExtraLen + cdCompSize;
+                int ddMinLen = isZip64Entry ? 20 : 12;
+                if (ddPos < 0 || ddPos + ddMinLen > zipBytes.Length) return "Truncated data descriptor for " + name;
                 int sigOff = BitConverter.ToUInt32(zipBytes, (int)ddPos) == 0x08074B50u ? 4 : 0;
-                if (ddPos + sigOff + 12 > zipBytes.Length) return "Truncated data descriptor for " + name;
+                if (ddPos + sigOff + ddMinLen > zipBytes.Length) return "Truncated data descriptor for " + name;
                 uint ddCrc = BitConverter.ToUInt32(zipBytes, (int)ddPos + sigOff);
                 if (actualCrc != ddCrc)
                     return string.Format("Data descriptor CRC-32 mismatch for {0} (header=0x{1:X8}, actual=0x{2:X8})", name, ddCrc, actualCrc);
@@ -284,10 +329,23 @@ public static class MppZipCrcVerifier
     Assert-GateEqual ([string]$manifestObj.author) ([string]$sdkManifestObj.author) "SDK-serialized ModManifest author vs packaged JSON"
     Assert-GateEqual ([string]$manifestObj.description) ([string]$sdkManifestObj.description) "SDK-serialized ModManifest description vs packaged JSON"
     Assert-GateEqual ([string]$manifestObj.permissions) ([string]$sdkManifestObj.permissions) "SDK-serialized ModManifest permissions vs packaged JSON"
-    $pkgPlatforms = @($manifestObj.platforms | ForEach-Object { [string]$_ })
-    $sdkPlatforms = @($sdkManifestObj.platforms | ForEach-Object { [string]$_ })
-    Assert-GateTrue ($pkgPlatforms.Count -gt 0) "Packaged JSON platforms must be a non-empty array"
-    Assert-GateEqual ($pkgPlatforms -join ',') ($sdkPlatforms -join ',') "SDK-serialized ModManifest platforms vs packaged JSON"
+    $pkgPlatformsProp = $manifestObj.PSObject.Properties['platforms']
+    $sdkPlatformsProp = $sdkManifestObj.PSObject.Properties['platforms']
+    $pkgPlatformsRaw = $null
+    if ($null -ne $pkgPlatformsProp) { $pkgPlatformsRaw = $pkgPlatformsProp.Value }
+    $sdkPlatformsRaw = $null
+    if ($null -ne $sdkPlatformsProp) { $sdkPlatformsRaw = $sdkPlatformsProp.Value }
+    Assert-GateTrue ($pkgPlatformsRaw -is [System.Array]) "Packaged JSON platforms must be a JSON array (not a scalar or null)"
+    Assert-GateTrue ($sdkPlatformsRaw -is [System.Array]) "SDK-serialized ModManifest platforms must be a JSON array"
+    Assert-GateTrue ($pkgPlatformsRaw.Length -gt 0) "Packaged JSON platforms must be a non-empty array"
+    Assert-GateEqual ([string]$sdkPlatformsRaw.Length) ([string]$pkgPlatformsRaw.Length) "SDK-serialized ModManifest platforms length vs packaged JSON"
+    for ($pi = 0; $pi -lt $sdkPlatformsRaw.Length; $pi++) {
+        $pElem = $pkgPlatformsRaw[$pi]
+        $sElem = $sdkPlatformsRaw[$pi]
+        Assert-GateTrue (($pElem -is [string]) -and -not [string]::IsNullOrWhiteSpace($pElem)) "Packaged JSON platforms[$pi] must be a non-empty string"
+        Assert-GateTrue (($sElem -is [string]) -and -not [string]::IsNullOrWhiteSpace($sElem)) "SDK-serialized ModManifest platforms[$pi] must be a non-empty string"
+        Assert-GateEqual $sElem $pElem "SDK-serialized ModManifest platforms[$pi] vs packaged JSON"
+    }
 
     # Invoke actual compiled MonsterPathController.Version getter from the packaged DLL
     $ctrlType = $extModAsm.GetType("MonsterPathPredictor.Runtime.MonsterPathController", $true)

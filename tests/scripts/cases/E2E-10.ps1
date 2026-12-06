@@ -177,12 +177,16 @@ try {
         }
     }
 
-    $ddGate = if ($null -ne $doc.gates.PSObject.Properties['directDamageGate']) { [string]$doc.gates.directDamageGate } else { 'N/A' }
-    $ddMismatches = 0L
-    if ($null -ne $doc.PSObject.Properties['directDamageAudit'] -and $null -ne $doc.directDamageAudit) {
-        $ddMismatches = [long]$doc.directDamageAudit.totalMismatches
-        Assert-Equal 0 $ddMismatches "10B Gate 5 directDamageAudit mismatches == 0"
-    }
+    # R15-M3: Require explicit Gate 5 directDamageGate and non-null numeric directDamageAudit.totalMismatches.
+    $ddGateProp = $doc.gates.PSObject.Properties['directDamageGate']
+    Assert-True ($null -ne $ddGateProp -and -not [string]::IsNullOrWhiteSpace([string]$ddGateProp.Value)) "10B report missing gates.directDamageGate"
+    $ddGate = [string]$ddGateProp.Value
+    $ddAuditProp = $doc.PSObject.Properties['directDamageAudit']
+    Assert-True ($null -ne $ddAuditProp -and $null -ne $ddAuditProp.Value) "10B report missing directDamageAudit evidence"
+    $ddMismatchProp = $ddAuditProp.Value.PSObject.Properties['totalMismatches']
+    Assert-True ($null -ne $ddMismatchProp -and $null -ne $ddMismatchProp.Value -and ($ddMismatchProp.Value -is [ValueType]) -and -not ($ddMismatchProp.Value -is [bool])) "10B report directDamageAudit.totalMismatches must be a non-null number"
+    $ddMismatches = [long]$ddMismatchProp.Value
+    Assert-Equal 0 $ddMismatches "10B Gate 5 directDamageAudit mismatches == 0"
     $gateVerdicts = "coverage=$($doc.gates.coverageGate), aggro=$($doc.gates.aggroGate), thief=$($doc.gates.thiefGate), calib=$($doc.gates.calibGate), mechanic=$($doc.gates.mechanicGate), directDamage=$ddGate"
     return "SelfTests PASS + full offline stratified certification $expectedCount/$expectedCount replays across $($doc.byMap.Count) maps / $($doc.byMapDifficulty.Count) map-diff cells / $($doc.byMapVariantDifficulty.Count) variant triples (gates=[$gateVerdicts], mechanicMismatches=$($doc.mechanicAudit.totalMismatches), ddMismatches=$ddMismatches, aggro=$($doc.aggressiveDeterministic.hits)/$($doc.aggressiveDeterministic.total), thief=$($doc.thiefDeterministic.hits)/$($doc.thiefDeterministic.total), |z|<=$($doc.gates.worstAbsZ), networkAttempts=0)"
 } finally {

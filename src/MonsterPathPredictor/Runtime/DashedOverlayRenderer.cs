@@ -296,8 +296,11 @@ namespace MonsterPathPredictor.Runtime
         {
             public long LastBucket;
             public int CardCount;
+            public int LastPageCount;
             public ulong ShownMask;
             public ulong LastPageMask;
+            public ulong CycleCount;
+            public bool HadDynamicPartition;
         }
 
         private const float ControlSplitExitMarginPx = 2f;
@@ -1673,6 +1676,10 @@ namespace MonsterPathPredictor.Runtime
             }
             if (visible.Count == 0)
             {
+                // Still advance cache generation and trim inactive plans down to the 32-entry history cap
+                // when all candidate tiles pan behind the camera (Astra R15 L2).
+                BeginLocalCardPageCacheFrame(0);
+                TrimInactiveLocalCardPageCache();
                 ReleaseLiveBackdropIfActive();
                 return;
             }
@@ -1906,7 +1913,8 @@ namespace MonsterPathPredictor.Runtime
                     }
                 }
                 _landingTileControlSplitActive?.Remove(landId);
-                _landingTileStackRotation?.Remove(landId);
+                // Keep _landingTileStackRotation across temporary 1-page / rigid transitions so alternating
+                // neighbor obstacles cannot lockstep a card out of its detail pages (Astra R15 H1).
 
                 // Only shrink stack-page stride when no member card is detail-paginated (so a shorter
                 // trailing detail page cannot oscillate back to a taller detail page that requires splitting).
@@ -2173,7 +2181,7 @@ namespace MonsterPathPredictor.Runtime
             var map = _landingTileStackRotation ??= new Dictionary<int, StackRotationState>(8);
             if (!map.TryGetValue(landId, out var st) || st.CardCount != cardCount || st.LastBucket > bucket)
             {
-                st = new StackRotationState { LastBucket = -1L, CardCount = cardCount, ShownMask = 0UL, LastPageMask = 0UL };
+                st = new StackRotationState { LastBucket = -1L, CardCount = cardCount };
             }
 
             int chosen = (modPage >= 0 && modPage < pageCount) ? modPage : 0;
@@ -2192,17 +2200,26 @@ namespace MonsterPathPredictor.Runtime
             }
             else
             {
+                if (st.LastBucket >= 0L && (bucket - st.LastBucket > 1L || (st.LastPageCount > 1 && st.LastPageCount != pageCount)))
+                {
+                    st.HadDynamicPartition = true;
+                }
                 ulong unseen = unionMask & ~st.ShownMask;
                 if (unseen == 0UL)
                 {
                     st.ShownMask = 0UL;
                     unseen = unionMask;
                 }
+                int startIdx = st.HadDynamicPartition
+                    ? (chosen + (int)(st.CycleCount % (ulong)pageCount)) % pageCount
+                    : chosen;
+                chosen = startIdx;
                 if ((ComputeStackPageMask(pages[chosen]) & unseen) == 0UL)
                 {
-                    // Pick the page containing the lowest-index unseen card so dynamic neighbor repartitions never starve a card (Astra R9 H1).
-                    for (int p = 0; p < pageCount; p++)
+                    // Rotate starting offset on dynamic/interrupted splits so neither cards nor detail pages starve (Astra R9 H1 / R15 H1).
+                    for (int off = 1; off < pageCount; off++)
                     {
+                        int p = (startIdx + off) % pageCount;
                         if ((ComputeStackPageMask(pages[p]) & unseen) != 0UL)
                         {
                             chosen = p;
@@ -2216,10 +2233,14 @@ namespace MonsterPathPredictor.Runtime
             {
                 ulong chosenMask = ComputeStackPageMask(pages[chosen]);
                 st.LastBucket = bucket;
+                st.LastPageCount = pageCount;
                 st.LastPageMask = chosenMask;
                 st.ShownMask |= chosenMask;
                 if ((unionMask & ~st.ShownMask) == 0UL)
+                {
                     st.ShownMask = 0UL;
+                    st.CycleCount++;
+                }
                 map[landId] = st;
             }
             return chosen;
@@ -2339,7 +2360,6 @@ namespace MonsterPathPredictor.Runtime
                             if (rCtrl <= 0.0 && !rTooClose)
                             {
                                 _landingTileControlSplitActive?.Remove(landId);
-                                _landingTileStackRotation?.Remove(landId);
                                 _pendingCardSlotsScratch.Add((landId, rigidSlot));
                                 Color rAccent = LandingSafeColor;
                                 bool rQuiet = true;
@@ -2387,10 +2407,6 @@ namespace MonsterPathPredictor.Runtime
                         {
                             activePage = SelectFairStackPageIndex(landId, count, pageCount, _sameTilePartitionScratch.Pages, cycleNowSec, modPage, commit: true);
                             subs = _sameTilePartitionScratch.Pages[activePage];
-                        }
-                        else
-                        {
-                            _landingTileStackRotation?.Remove(landId);
                         }
                         for (int si = 0; si < subs.Count; si++)
                         {
@@ -3358,10 +3374,10 @@ namespace MonsterPathPredictor.Runtime
                     e.Severity == severity &&
                     e.HasTitleRow == hasTitleRow &&
                     e.LightSurface == lightSurface &&
-                    Math.Abs(e.MaxW - maxCardW) < 1f &&
-                    Math.Abs(e.MaxH - maxCardH) < 1f &&
-                    Math.Abs(e.ViewW - viewW) < 1f &&
-                    Math.Abs(e.ViewH - viewH) < 1f &&
+                    Math.Abs(e.MaxW - maxCardW) <= 1e-3f &&
+                    Math.Abs(e.MaxH - maxCardH) <= 1e-3f &&
+                    Math.Abs(e.ViewW - viewW) <= 1e-3f &&
+                    Math.Abs(e.ViewH - viewH) <= 1e-3f &&
                     string.Equals(e.SourceText, text, StringComparison.Ordinal))
                 {
                     e.LastUsedFrame = _localCardPageCacheFrameId;

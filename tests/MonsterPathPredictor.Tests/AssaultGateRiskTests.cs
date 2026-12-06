@@ -1847,13 +1847,10 @@ namespace MonsterPathPredictor.Tests
                 if (il[i] == 0x7B && i + 4 < il.Length) // ldfld
                 {
                     int tok = BitConverter.ToInt32(il, i + 1);
-                    try
-                    {
-                        var f = mi.Module.ResolveField(tok);
-                        if (f != null && f.DeclaringType == typeof(UIButton_MonsterItem))
-                            Assert.DoesNotContain(f.Name, optional);
-                    }
-                    catch { }
+                    FieldInfo f = null;
+                    try { f = mi.Module.ResolveField(tok); } catch { }
+                    if (f != null && f.DeclaringType == typeof(UIButton_MonsterItem))
+                        Assert.DoesNotContain(f.Name, optional);
                     i += 4;
                 }
             }

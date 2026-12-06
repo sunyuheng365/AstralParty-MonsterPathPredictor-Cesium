@@ -1817,13 +1817,10 @@ namespace MonsterPathPredictor.Tests
                 if (il[i] == 0x73 && i + 4 < il.Length) // newobj
                 {
                     int tok = BitConverter.ToInt32(il, i + 1);
-                    try
-                    {
-                        var ctor = mod.ResolveMember(tok);
-                        string dt = ctor?.DeclaringType?.Name ?? string.Empty;
-                        Assert.DoesNotContain("DisplayClass", dt, StringComparison.Ordinal);
-                    }
-                    catch { }
+                    System.Reflection.MemberInfo ctor = null;
+                    try { ctor = mod.ResolveMember(tok); } catch { }
+                    string dt = ctor?.DeclaringType?.Name ?? string.Empty;
+                    Assert.DoesNotContain("DisplayClass", dt, StringComparison.Ordinal);
                     i += 4;
                 }
             }
@@ -1958,6 +1955,70 @@ namespace MonsterPathPredictor.Tests
             for (int ti = 0; ti < 4; ti++)
                 detailSeq[ti] = (int)computeDetail.Invoke(null, new object[] { 2, 1, (ti + 1) * 4.0, 4.0 });
             Assert.Equal(new[] { 1, 0, 1, 0 }, detailSeq);
+
+            // R15-L1: Sub-pixel viewport shrink (242 -> 241.25) must miss the pagination plan cache.
+            object fracEntry = Activator.CreateInstance(entryType, nonPublic: true);
+            entryType.GetField("SourceText").SetValue(fracEntry, "FracCard");
+            entryType.GetField("BaseFont").SetValue(fracEntry, 9);
+            entryType.GetField("Style").SetValue(fracEntry, 2);
+            entryType.GetField("Severity").SetValue(fracEntry, LandingThreatSeverity.High);
+            entryType.GetField("HasTitleRow").SetValue(fracEntry, true);
+            entryType.GetField("MaxW").SetValue(fracEntry, 260f);
+            entryType.GetField("MaxH").SetValue(fracEntry, 230f);
+            entryType.GetField("ViewW").SetValue(fracEntry, 320f);
+            entryType.GetField("ViewH").SetValue(fracEntry, 242f);
+            entryType.GetField("Pages").SetValue(fracEntry, (IReadOnlyList<string>)new[] { "a", "b" });
+            cacheList.Add(fracEntry);
+            Assert.NotNull(findPlan.Invoke(renderer, new object[] { "FracCard", 9, false, false, 260f, 230f, 320f, 242f, riskStyle, LandingThreatSeverity.High, true, false }));
+            Assert.Null(findPlan.Invoke(renderer, new object[] { "FracCard", 9, false, false, 260f, 230f, 320f, 241.25f, riskStyle, LandingThreatSeverity.High, true, false }));
+
+            // R15-L2: Zero-visible frame ages and trims 48 cached plans down to 32 inactive entries.
+            cacheList.Clear();
+            beginFrame.Invoke(renderer, new object[] { 48 });
+            for (int i = 0; i < 48; i++)
+            {
+                object e = Activator.CreateInstance(entryType, nonPublic: true);
+                entryType.GetField("SourceText").SetValue(e, $"ZeroVis {i}");
+                entryType.GetField("LastUsedFrame").SetValue(e, 5L);
+                entryType.GetField("LastUsedSeq").SetValue(e, (long)(i + 1));
+                cacheList.Add(e);
+            }
+            beginFrame.Invoke(renderer, new object[] { 0 });
+            trimCache.Invoke(renderer, null);
+            Assert.Equal(32, cacheList.Count);
+
+            // R15-H1: Alternating 2-page / 1-page neighbor every 4s across 120 buckets shows BOTH detail pages for all 3 cards.
+            var selectFair = rt.GetMethod("SelectFairStackPageIndex", flags);
+            var computePage = rt.GetMethod("ComputeAutoCyclePageIndex", sflags);
+            var neighborPlaced = new List<LayoutRect> { new LayoutRect(149f, 7f, 124f, 146f) };
+            var neighborMarkers = new List<LayoutRect> { new LayoutRect(121f, 64f, 16f, 16f), ownMarker };
+            var soloMarkers = new List<LayoutRect> { ownMarker };
+            var counts = new int[3, 2];
+            for (int b = 0; b < 120; b++)
+            {
+                double tSec = b * 4.0;
+                bool hasNeighbor = (b % 2) == 0;
+                int pc = OverlayPlacement.PartitionSameTileStackGroupsInto(
+                    pScratch, tile, -1, szList, prefYs, 4f, 6f, 20f, 76f, 320f, 240f,
+                    hasNeighbor ? neighborPlaced : Array.Empty<LayoutRect>(),
+                    Array.Empty<LayoutRect>(),
+                    hasNeighbor ? neighborMarkers : soloMarkers);
+                int detail = (int)computeDetail.Invoke(null, new object[] { 2, pc, tSec, 4.0 });
+                int pageIdx = 0;
+                if (pc > 1)
+                {
+                    int modP = (int)computePage.Invoke(null, new object[] { pc, tSec, 4.0 });
+                    pageIdx = (int)selectFair.Invoke(renderer, new object[] { 770, 3, pc, pScratch.Pages, tSec, modP, true });
+                }
+                foreach (var sub in pScratch.Pages[pageIdx])
+                    for (int k = 0; k < sub.Count; k++)
+                        counts[sub.StartIndex + k, detail]++;
+            }
+            for (int c = 0; c < 3; c++)
+            {
+                Assert.True(counts[c, 0] > 0, $"Card {c} starved of detail page 0 (counts={counts[c, 0]},{counts[c, 1]})");
+                Assert.True(counts[c, 1] > 0, $"Card {c} starved of detail page 1 (counts={counts[c, 0]},{counts[c, 1]})");
+            }
         }
 #endif
 
@@ -2023,6 +2084,56 @@ namespace MonsterPathPredictor.Tests
                 Array.Empty<LayoutRect>(), blockingControls, markers, slots[0], centers,
                 out var moved0, out _, out _, out _));
             Assert.NotEqual(origRect0, moved0);
+
+            // R15-M1: Exact 6x4 3840x2160 integer-valued float grid must hash uniformly (no low-bit collapse -> fast warm hits & 0 B).
+            var gridAnchors = new Point2[24];
+            var gridMarkers = new LayoutRect[24][];
+            var gridPlaced = new LayoutRect[24][];
+            var gridSlots = new PlacementSlot[24];
+            for (int r = 0; r < 4; r++)
+            {
+                for (int c = 0; c < 6; c++)
+                {
+                    int idx = r * 6 + c;
+                    float x = 330f + 600f * c;
+                    float y = 270f + 500f * r;
+                    gridAnchors[idx] = new Point2(x, y);
+                    gridMarkers[idx] = new[] { new LayoutRect(x - 8f, y - 8f, 16f, 16f) };
+                    gridPlaced[idx] = new[] { new LayoutRect(x - 250f, y - 160f, 250f, 320f), new LayoutRect(x, y - 160f, 250f, 320f) };
+                }
+            }
+            for (int f = 0; f < 6; f++)
+            {
+                for (int i = 0; i < 24; i++)
+                {
+                    var a = gridAnchors[i];
+                    Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                        a, 1, sz, 4f, 6f, 20f, a.Y - 6f, 100f, 3840f, 2160f,
+                        gridPlaced[i], Array.Empty<LayoutRect>(), gridMarkers[i], gridSlots[i], centers,
+                        out _, out _, out var cs, out _));
+                    gridSlots[i] = cs;
+                }
+            }
+            long gridMinAlloc = long.MaxValue;
+            var swGrid = System.Diagnostics.Stopwatch.StartNew();
+            for (int f = 0; f < 200; f++)
+            {
+                long b0 = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < 24; i++)
+                {
+                    var a = gridAnchors[i];
+                    OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                        a, 1, sz, 4f, 6f, 20f, a.Y - 6f, 100f, 3840f, 2160f,
+                        gridPlaced[i], Array.Empty<LayoutRect>(), gridMarkers[i], gridSlots[i], centers,
+                        out _, out _, out var cs, out _);
+                    gridSlots[i] = cs;
+                }
+                long d = GC.GetAllocatedBytesForCurrentThread() - b0;
+                if (d < gridMinAlloc) gridMinAlloc = d;
+            }
+            swGrid.Stop();
+            Assert.Equal(0L, gridMinAlloc);
+            Assert.True(swGrid.Elapsed.TotalMilliseconds < 80.0, $"4,800 warmed 6x4 grid placements took {swGrid.Elapsed.TotalMilliseconds:F2} ms (cache thrashing regression)");
         }
     }
 }

@@ -1762,7 +1762,7 @@ namespace MonsterPathPredictor.Runtime
             var sceneCtrl = BattleSceneController.inst;
             if (sceneCtrl == null) return false;
             camera = sceneCtrl.mainCamera;
-            return UnityObject.IsAlive(camera);
+            return UnityObject.IsAlive(camera) && LandingGlassBackdrop.IsCameraActiveAndEnabled(camera);
         }
 
         private static bool IsBattleSettled()

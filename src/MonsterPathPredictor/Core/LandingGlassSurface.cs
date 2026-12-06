@@ -55,7 +55,9 @@ namespace MonsterPathPredictor.Core
     public static class LandingGlassSurface
     {
         public const int NineSliceTextureSize = 128;
-        public const float CompactCardHeightThreshold = 36f;
+        // Keeps non-compact nine-slice vertical center >= 2 px (1x) / 4 px (2x) across all styles including
+        // LiquidGlassEnhanced risk cards (outset=10, margin=32 -> 2*margin - 2*outset = 44 px) (Astra R13 L2).
+        public const float CompactCardHeightThreshold = 46f;
 
         public static bool IsCompactCard(float cardH) => cardH < CompactCardHeightThreshold;
 

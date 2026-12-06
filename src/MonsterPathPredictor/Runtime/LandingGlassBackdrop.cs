@@ -60,6 +60,7 @@ namespace MonsterPathPredictor.Runtime
         private Quaternion _lastCamRot;
         private float _lastCamFov;
         private float _lastCamOrthoSize;
+        private float _lastCamAspect;
         private bool _lastCamOrtho;
         private float _lastCaptureTime = -999f;
         private float _disabledUntilTime = -999f;
@@ -94,12 +95,24 @@ namespace MonsterPathPredictor.Runtime
         public bool HasProceduralTextures => _proceduralCache.Count > 0;
         public bool HasGuaranteedOpaqueBackdrop => HasLiveBackdrop && _finalRtGuaranteedOpaque;
 
-        private static bool IsCachedNineSliceValid(CachedGlassTexture entry)
+        internal static bool IsCachedNineSliceValid(CachedGlassTexture entry)
         {
             return entry != null &&
                    IsAliveUnityObject(entry.Texture) &&
                    entry.NTex != null &&
                    !entry.NTex.disposed;
+        }
+
+        private static void DisposeCachedNineSlice(CachedGlassTexture entry)
+        {
+            if (entry == null) return;
+            try { entry.NTex?.Dispose(); } catch { }
+            if (!ReferenceEquals(entry.Texture, null))
+            {
+                try { DestroyUnityObjectCore(entry.Texture); } catch { }
+            }
+            entry.NTex = null;
+            entry.Texture = null;
         }
 
         public bool HasCachedNineSlice(
@@ -157,6 +170,20 @@ namespace MonsterPathPredictor.Runtime
         {
             if (ReferenceEquals(obj, null)) return false;
             try { return IsAliveUnityObjectCore(obj); } catch { return false; }
+        }
+
+        internal static bool IsCameraActiveAndEnabled(Camera cam)
+        {
+            if (ReferenceEquals(cam, null)) return false;
+            try { return IsCameraActiveAndEnabledCore(cam); } catch { return false; }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool IsCameraActiveAndEnabledCore(Camera cam)
+        {
+            if (cam == null || !cam.enabled) return false;
+            var go = cam.gameObject;
+            return go != null && go.activeInHierarchy;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -217,9 +244,13 @@ namespace MonsterPathPredictor.Runtime
 
             int scale = pixelScale >= 2 ? 2 : 1;
             int key = MakeKey(norm, normTone, severity, isQuiet, hasLiveBackdrop, isCompact, scale);
-            if (_proceduralCache.TryGetValue(key, out var cached) && IsCachedNineSliceValid(cached))
+            if (_proceduralCache.TryGetValue(key, out var cached))
             {
-                return cached;
+                if (IsCachedNineSliceValid(cached))
+                    return cached;
+                // Dispose stale wrapper and owned Texture2D immediately before replacement or cooldown return (Astra R13 M4).
+                _proceduralCache.Remove(key);
+                DisposeCachedNineSlice(cached);
             }
 
             float now = float.IsNaN(currentTime) ? ReadUnscaledTimeSafe() : currentTime;
@@ -357,7 +388,7 @@ namespace MonsterPathPredictor.Runtime
         public bool TryUpdateLiveBackdrop(Camera mainCamera, LandingCardVisualStyle style, float stageW, float stageH)
         {
             var norm = PredictorSettings.NormalizeLandingCardStyle(style);
-            if (_bindingFailedPermanently || norm == LandingCardVisualStyle.Default || !IsAliveUnityObject(mainCamera) || stageW < 64f || stageH < 64f)
+            if (_bindingFailedPermanently || norm == LandingCardVisualStyle.Default || !IsCameraActiveAndEnabled(mainCamera) || stageW < 64f || stageH < 64f)
             {
                 if (_hasValidBackdrop || !ReferenceEquals(_captureRt, null) || !ReferenceEquals(_finalRt, null))
                     ReleaseLiveBackdrop();
@@ -555,6 +586,10 @@ namespace MonsterPathPredictor.Runtime
                 float camFov = mainCamera.fieldOfView;
                 bool camOrtho = mainCamera.orthographic;
                 float camOrthoSize = mainCamera.orthographicSize;
+                float rawCamAspect = mainCamera.aspect;
+                float camAspect = (!float.IsNaN(rawCamAspect) && !float.IsInfinity(rawCamAspect) && rawCamAspect > 0.01f)
+                    ? rawCamAspect
+                    : (vpW / Math.Max(1f, vpH));
 
                 // Per-material HTML capture & blur resolution (pure integer math, zero allocs):
                 // compute BEFORE the idle throttle so rounded target-size transitions (e.g. 479 -> 480)
@@ -621,7 +656,8 @@ namespace MonsterPathPredictor.Runtime
                                 Quaternion.Angle(camRot, _lastCamRot) > 0.03f ||
                                 camOrtho != _lastCamOrtho ||
                                 Math.Abs(camFov - _lastCamFov) > 0.01f ||
-                                Math.Abs(camOrthoSize - _lastCamOrthoSize) > 0.005f;
+                                Math.Abs(camOrthoSize - _lastCamOrthoSize) > 0.005f ||
+                                Math.Abs(camAspect - _lastCamAspect) > 0.0005f;
 
                 // Track active camera zoom/pan smoothly (~60 Hz during motion), while keeping an economical
                 // 100ms idle recapture cadence when the camera is stationary — check BEFORE URP reflection so
@@ -804,7 +840,8 @@ namespace MonsterPathPredictor.Runtime
                 _captureCam.allowMSAA = false;
                 _captureCam.allowHDR = false;
                 _captureCam.rect = new Rect(0f, 0f, 1f, 1f);
-                _captureCam.aspect = vpW / Math.Max(1f, vpH);
+                // Preserve the source camera's actual projection aspect (including fixed-aspect cameras) (Astra R13 M3).
+                _captureCam.aspect = camAspect;
                 if (uiLayer >= 0) _captureCam.cullingMask &= ~(1 << uiLayer);
 
                 // Save/restore RenderTexture.active across BOTH Camera.Render() and Graphics.Blit().
@@ -875,6 +912,7 @@ namespace MonsterPathPredictor.Runtime
                 _lastCamFov = camFov;
                 _lastCamOrtho = camOrtho;
                 _lastCamOrthoSize = camOrthoSize;
+                _lastCamAspect = camAspect;
                 _lastCaptureTime = now;
                 _hasValidBackdrop = true;
                 return true;
@@ -1108,6 +1146,7 @@ namespace MonsterPathPredictor.Runtime
             _lastStageH = 0;
             _lastCamRect = default;
             _lastCapturePhysRect = default;
+            _lastCamAspect = 0f;
             _lastBlurStyle = LandingCardVisualStyle.Default;
             ClearOpaqueFloatTransientFailure();
         }
@@ -1118,13 +1157,7 @@ namespace MonsterPathPredictor.Runtime
 
             foreach (var kv in _proceduralCache)
             {
-                var entry = kv.Value;
-                if (entry == null) continue;
-                try { entry.NTex?.Dispose(); } catch { }
-                if (!ReferenceEquals(entry.Texture, null))
-                {
-                    try { DestroyUnityObjectCore(entry.Texture); } catch { }
-                }
+                DisposeCachedNineSlice(kv.Value);
             }
             _proceduralCache.Clear();
             _nineSliceUploadCooldownUntil.Clear();

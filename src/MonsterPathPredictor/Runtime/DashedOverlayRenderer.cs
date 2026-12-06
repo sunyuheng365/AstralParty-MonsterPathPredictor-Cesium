@@ -98,6 +98,7 @@ namespace MonsterPathPredictor.Runtime
             public int LastCardVisualStyle;
             public int LastCardGlassTone;
             public bool LastGlassSurfaceApplied;
+            public LandingGlassBackdrop.CachedGlassTexture LastGlassEntry;
             public bool LastGlassFailedWithCachedKey;
             public float LastGlassRetryTime;
             public bool LastGlassLiveBackdrop;
@@ -529,6 +530,7 @@ namespace MonsterPathPredictor.Runtime
                         }
                     }
                     catch { }
+                    p.LastGlassEntry = null;
                     p.LastCardVisualStyle = 0;
                     p.LastCardGlassTone = -1;
                     p.LastGlassPixelScale = 0;
@@ -892,6 +894,7 @@ namespace MonsterPathPredictor.Runtime
                     p.GlassBg.RemoveFromParent();
                     p.GlassBg.Dispose();
                     p.GlassBg = null;
+                    p.LastGlassEntry = null;
                 }
             }
             catch { }
@@ -951,6 +954,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 if (p.GlassBg != null && !p.GlassBg.isDisposed)
                     p.GlassBg.texture = null;
+                p.LastGlassEntry = null;
             }
             catch { }
             try
@@ -3638,16 +3642,30 @@ namespace MonsterPathPredictor.Runtime
             clipped = pill.LastClipped;
 
             bool needGlassRetry = false;
-            if (_activeLandingCardVisualStyle != LandingCardVisualStyle.Default && !pill.LastGlassSurfaceApplied)
+            if (_activeLandingCardVisualStyle != LandingCardVisualStyle.Default)
             {
-                bool quietForRetry = style == LandingCardStyle.QuietSafe || style == LandingCardStyle.QuietBadge;
-                bool compactForRetry = LandingGlassSurface.IsCompactCard(pill.Height);
                 bool liveForRetry = _activeGlassLiveBackdrop && _glassBackdrop.LiveBackdropTexture != null;
-                bool exactKeyNowCached = _glassBackdrop.HasCachedNineSlice(
-                    _activeLandingCardVisualStyle, _activeLandingCardGlassTone, severity, quietForRetry,
-                    liveForRetry, compactForRetry, _activeGlassPixelScale);
-                needGlassRetry = (!pill.LastGlassFailedWithCachedKey && exactKeyNowCached) ||
-                                 (_activeRenderTime - pill.LastGlassRetryTime) >= 1.0f;
+                if (!pill.LastGlassSurfaceApplied)
+                {
+                    bool quietForRetry = style == LandingCardStyle.QuietSafe || style == LandingCardStyle.QuietBadge;
+                    bool compactForRetry = LandingGlassSurface.IsCompactCard(pill.Height);
+                    bool exactKeyNowCached = _glassBackdrop.HasCachedNineSlice(
+                        _activeLandingCardVisualStyle, _activeLandingCardGlassTone, severity, quietForRetry,
+                        liveForRetry, compactForRetry, _activeGlassPixelScale);
+                    needGlassRetry = (!pill.LastGlassFailedWithCachedKey && exactKeyNowCached) ||
+                                     (_activeRenderTime - pill.LastGlassRetryTime) >= 1.0f;
+                }
+                else if (!IsPillGlassBindingValid(pill))
+                {
+                    // Bound Texture2D was destroyed or NTexture disposed externally — rebuild immediately (Astra R13 M1).
+                    needGlassRetry = true;
+                }
+                else if (liveForRetry && !pill.ActiveGlassBackdrop &&
+                         (_activeRenderTime - pill.LastGlassRetryTime) >= 1.0f)
+                {
+                    // Transient per-card mask/backdrop failure fell back to procedural glass — retry after cooldown (Astra R13 M2).
+                    needGlassRetry = true;
+                }
             }
 
             bool contentChanged = !pill.HasContent ||
@@ -3792,6 +3810,7 @@ namespace MonsterPathPredictor.Runtime
             pill.LastCardVisualStyle = (int)_activeLandingCardVisualStyle;
             pill.LastCardGlassTone = (int)_activeLandingCardGlassTone;
             pill.LastGlassSurfaceApplied = appliedGlass;
+            if (!appliedGlass) pill.LastGlassEntry = null;
             pill.LastGlassFailedWithCachedKey = !appliedGlass &&
                 _activeLandingCardVisualStyle != LandingCardVisualStyle.Default &&
                 _glassBackdrop.HasCachedNineSlice(
@@ -3809,9 +3828,23 @@ namespace MonsterPathPredictor.Runtime
             pill.HasContent = measureOk;
         }
 
+        private static bool IsPillGlassBindingValid(PooledPill pill)
+        {
+            if (pill == null || pill.GlassBg == null || pill.GlassBg.isDisposed)
+                return false;
+            var boundTex = pill.GlassBg.texture;
+            if (boundTex == null || boundTex.disposed)
+                return false;
+            var entry = pill.LastGlassEntry;
+            return entry != null &&
+                   ReferenceEquals(boundTex, entry.NTex) &&
+                   LandingGlassBackdrop.IsCachedNineSliceValid(entry);
+        }
+
         private static void HidePillGlassLayers(PooledPill pill)
         {
             if (pill == null) return;
+            pill.LastGlassEntry = null;
             try
             {
                 if (pill.GlassBg != null && !pill.GlassBg.isDisposed)
@@ -3898,10 +3931,12 @@ namespace MonsterPathPredictor.Runtime
                         pill.GlassBg.SetSize(w + outset * 2f, h + outset * 2f);
                         pill.GlassBg.visible = true;
                         pill.Bg.visible = false;
+                        pill.LastGlassEntry = entry;
                         glassApplied = true;
                     }
                     catch
                     {
+                        pill.LastGlassEntry = null;
                         glassApplied = false;
                     }
                     finally
@@ -4075,6 +4110,7 @@ namespace MonsterPathPredictor.Runtime
                                 // opaque procedural-only tint; if that lookup/rebind also fails, fall through to solid Bg!
                                 DisposeBackdropWidgets(pill);
                                 pill.ActiveGlassBackdrop = false;
+                                pill.LastGlassEntry = null;
                                 keepGlassSurface = false;
                                 try
                                 {
@@ -4089,11 +4125,13 @@ namespace MonsterPathPredictor.Runtime
                                             fbImg.scale9Grid = procOnly.Scale9Grid;
                                             fbImg.textureScale = procOnly.TextureScale;
                                         }
+                                        pill.LastGlassEntry = procOnly;
                                         keepGlassSurface = true;
                                     }
                                 }
                                 catch
                                 {
+                                    pill.LastGlassEntry = null;
                                     keepGlassSurface = false;
                                 }
                             }

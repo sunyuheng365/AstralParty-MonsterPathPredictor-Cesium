@@ -1317,6 +1317,138 @@ namespace MonsterPathPredictor.Tests
             Assert.False((bool)eqMi.Invoke(null, new object[] { expLo, expHi }));
             Assert.False((bool)eqMi.Invoke(null, new object[] { expLo, expHiMax }));
         }
+
+        [Fact]
+        public void AstraR13_GlassLifecycle_Contracts_BindingValidity_Retry_Aspect_Disposal_And_CameraActive()
+        {
+            const BindingFlags AnyInstance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+            static bool MethodCalls(MethodInfo mi, string targetName, string declaringTypeContains = null)
+            {
+                var il = mi.GetMethodBody().GetILAsByteArray();
+                for (int i = 0; i < il.Length; i++)
+                {
+                    if ((il[i] == 0x28 || il[i] == 0x6F) && i + 4 < il.Length)
+                    {
+                        int tok = BitConverter.ToInt32(il, i + 1);
+                        try
+                        {
+                            var m = mi.Module.ResolveMember(tok);
+                            if (m != null && m.Name == targetName &&
+                                (declaringTypeContains == null || (m.DeclaringType?.Name?.Contains(declaringTypeContains) ?? false)))
+                                return true;
+                        }
+                        catch { }
+                        i += 4;
+                    }
+                }
+                return false;
+            }
+
+            // R13-M1: PrepareLandingCard checks IsPillGlassBindingValid so destroyed Texture2D / disposed NTexture triggers re-upload.
+            var rendererType = typeof(MonsterPathPredictor.Runtime.DashedOverlayRenderer);
+            var prepCard = rendererType.GetMethod("PrepareLandingCard", AnyInstance);
+            Assert.NotNull(prepCard);
+            Assert.True(MethodCalls(prepCard, "IsPillGlassBindingValid"));
+
+            // R13-M1 direct check on IsPillGlassBindingValid with null/disposed NTexture.
+            var validFn = rendererType.GetMethod("IsPillGlassBindingValid", BindingFlags.Static | BindingFlags.NonPublic);
+            var pillType = rendererType.GetNestedType("PooledPill", BindingFlags.NonPublic);
+            var pill = Activator.CreateInstance(pillType);
+            Assert.False((bool)validFn.Invoke(null, new object[] { pill }));
+
+            // R13-M2: PrepareLandingCard reads ActiveGlassBackdrop so a per-card mask failure retries after cooldown.
+            bool readsActiveBackdrop = false;
+            var prepIl = prepCard.GetMethodBody().GetILAsByteArray();
+            for (int i = 0; i < prepIl.Length; i++)
+            {
+                if (prepIl[i] == 0x7B && i + 4 < prepIl.Length) // ldfld
+                {
+                    int tok = BitConverter.ToInt32(prepIl, i + 1);
+                    try
+                    {
+                        var f = prepCard.Module.ResolveField(tok);
+                        if (f != null && f.Name == "ActiveGlassBackdrop") readsActiveBackdrop = true;
+                    }
+                    catch { }
+                    i += 4;
+                }
+            }
+            Assert.True(readsActiveBackdrop);
+
+            // R13-M3: TryUpdateLiveBackdropCore reads source Camera.aspect instead of overwriting fixed-aspect cameras with vpW/vpH.
+            var backdropType = typeof(LandingGlassBackdrop);
+            var updateCore = backdropType.GetMethod("TryUpdateLiveBackdropCore", AnyInstance);
+            Assert.NotNull(updateCore);
+            Assert.True(MethodCalls(updateCore, "get_aspect", "Camera"));
+            Assert.True(MethodCalls(updateCore, "set_aspect", "Camera"));
+
+            // R13-M4: GetOrCreateNineSlice removes and disposes stale/disposed cached nine-slice wrappers before replacing.
+            var getOrCreate = backdropType.GetMethod("GetOrCreateNineSlice",
+                new[] { typeof(LandingCardVisualStyle), typeof(LandingCardGlassTone), typeof(LandingThreatSeverity), typeof(bool), typeof(bool), typeof(bool), typeof(int), typeof(float) });
+            Assert.NotNull(getOrCreate);
+            Assert.True(MethodCalls(getOrCreate, "DisposeCachedNineSlice"));
+
+            var backdrop = new LandingGlassBackdrop();
+            var cacheField = backdropType.GetField("_proceduralCache", AnyInstance);
+            var cacheDict = (System.Collections.IDictionary)cacheField.GetValue(backdrop);
+            var makeKey = backdropType.GetMethod("MakeKey", BindingFlags.Static | BindingFlags.NonPublic);
+            int key = (int)makeKey.Invoke(null, new object[] { LandingCardVisualStyle.LiquidGlassEnhanced, LandingCardGlassTone.Gray, LandingThreatSeverity.Medium, false, false, true, 2 });
+            var staleEntry = new LandingGlassBackdrop.CachedGlassTexture();
+            var fakeNtex = (FairyGUI.NTexture)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.NTexture));
+            typeof(FairyGUI.NTexture).GetField("disposed", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.SetValue(fakeNtex, true);
+            staleEntry.NTex = fakeNtex;
+            cacheDict.Add(key, staleEntry);
+            // Requesting the same key must prune & clear the stale entry even when headless Texture2D upload fails.
+            var result = backdrop.GetOrCreateNineSlice(LandingCardVisualStyle.LiquidGlassEnhanced, LandingCardGlassTone.Gray, LandingThreatSeverity.Medium, false, false, true, 2, 10f);
+            Assert.Null(result);
+            Assert.Empty(cacheDict);
+            Assert.Null(staleEntry.NTex);
+            Assert.Null(staleEntry.Texture);
+
+            // R13-L1: Both TryUpdateLiveBackdrop and MonsterPathController.TryGetCamera reject disabled/inactive cameras.
+            var tryUpdate = backdropType.GetMethod("TryUpdateLiveBackdrop", BindingFlags.Instance | BindingFlags.Public);
+            var tryGetCam = typeof(MonsterPathPredictor.Runtime.MonsterPathController).GetMethod("TryGetCamera", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.True(MethodCalls(tryUpdate, "IsCameraActiveAndEnabled"));
+            Assert.True(MethodCalls(tryGetCam, "IsCameraActiveAndEnabled"));
+            Assert.False(LandingGlassBackdrop.IsCameraActiveAndEnabled(null));
+        }
 #endif
+
+        [Fact]
+        public void AstraR13_AllGlassStyles_MaintainPositiveNineSliceCenter_AcrossHeights20To120()
+        {
+            var styles = new[]
+            {
+                LandingCardVisualStyle.FrostedGlass,
+                LandingCardVisualStyle.GaussianBlur,
+                LandingCardVisualStyle.LiquidGlass,
+                LandingCardVisualStyle.LiquidGlassEnhanced
+            };
+            foreach (var st in styles)
+            {
+                foreach (bool isQuiet in new[] { false, true })
+                {
+                    foreach (int scale in new[] { 1, 2 })
+                    {
+                        var compactBmp = LandingGlassSurface.GenerateNineSlice(st, LandingThreatSeverity.Medium, isQuiet, hasLiveBackdrop: false, LandingCardGlassTone.Gray, isCompact: true, pixelScale: scale);
+                        var normalBmp = LandingGlassSurface.GenerateNineSlice(st, LandingThreatSeverity.Medium, isQuiet, hasLiveBackdrop: false, LandingCardGlassTone.Gray, isCompact: false, pixelScale: scale);
+                        for (int h = 20; h <= 120; h++)
+                        {
+                            bool isCompact = LandingGlassSurface.IsCompactCard(h);
+                            var bmp = isCompact ? compactBmp : normalBmp;
+                            int logicalMargin = bmp.Scale9Y / bmp.PixelScale;
+                            int imageH = h + bmp.OutsetPx * 2;
+                            int centerH = imageH - logicalMargin * 2;
+                            Assert.True(centerH >= 2, $"Nine-slice center collapsed ({centerH}px) for {st} quiet={isQuiet} scale={scale} h={h} compact={isCompact}");
+                        }
+                    }
+                }
+            }
+            // Specifically confirm 35 -> 36 px transition remains compact without collapsing center (R13-L2).
+            Assert.True(LandingGlassSurface.IsCompactCard(35f));
+            Assert.True(LandingGlassSurface.IsCompactCard(36f));
+            Assert.True(LandingGlassSurface.IsCompactCard(44f));
+            Assert.False(LandingGlassSurface.IsCompactCard(46f));
+        }
     }
 }

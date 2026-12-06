@@ -805,6 +805,29 @@ namespace MonsterPathPredictor.Runtime
             return false;
         }
 
+        private static bool IsListChildInView(GList list, GObject child)
+        {
+            if (list == null || child == null) return false;
+            try
+            {
+                return list.IsChildInView(child);
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static bool ContainsItemReference(List<UIButton_MonsterItem> items, UIButton_MonsterItem target)
+        {
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (ReferenceEquals(items[i], target))
+                    return true;
+            }
+            return false;
+        }
+
         private static void CollectVisibleMonsterItems(
             GList list,
             List<UIButton_MonsterItem> outItems,
@@ -822,7 +845,7 @@ namespace MonsterPathPredictor.Runtime
                 {
                     totalMonsterRows++;
                     // Validate ALL listed rows (including hidden/off-scroll rows) for roster completeness,
-                    // while only emitting visible rows to receive badge rendering (Astra R2 H1).
+                    // while only emitting visible in-view rows to receive badge layout (Astra R2 H1 / R12 M3).
                     if (btn.data is long mid && mid > 0)
                     {
                         outMonsterIds.Add(mid);
@@ -831,7 +854,7 @@ namespace MonsterPathPredictor.Runtime
                     {
                         hasMissingItemId = true;
                     }
-                    if (btn.visible)
+                    if (btn.visible && IsListChildInView(list, btn))
                     {
                         outItems.Add(btn);
                     }
@@ -1170,11 +1193,12 @@ namespace MonsterPathPredictor.Runtime
             {
                 var item = kv.Key;
                 var slot = kv.Value;
+                bool isActive = activeItems != null && ContainsItemReference(activeItems, item);
                 if (!IsBadgeSlotAttached(item, slot))
                 {
                     DisposeBadgeSlot(slot);
                     _pruneBuf.Add(item);
-                    if (item != null && !item.isDisposed && !activeItems.Contains(item))
+                    if (item != null && !item.isDisposed && !isActive)
                     {
                         var stray = item.GetChild(AssaultGateRiskPlanner.BadgeChildName);
                         if (stray != null && !stray.isDisposed && stray.visible)
@@ -1182,9 +1206,13 @@ namespace MonsterPathPredictor.Runtime
                     }
                     continue;
                 }
-                if (!activeItems.Contains(item) && slot.Box.visible)
+                if (!isActive)
                 {
-                    slot.Box.visible = false;
+                    if (slot.Box.visible)
+                        slot.Box.visible = false;
+                    // Release strong reference to inactive/off-view/removed rows so discarded undisposed rows can be GC'd;
+                    // pooled or scrolled-back rows seamlessly re-adopt their existing named badge child (Astra R12 L5).
+                    _pruneBuf.Add(item);
                 }
             }
             for (int i = 0; i < _pruneBuf.Count; i++)
@@ -1197,7 +1225,6 @@ namespace MonsterPathPredictor.Runtime
             _visibleItemsBuf.Clear();
             _monsterIdsBuf.Clear();
             if (_slots.Count == 0) return;
-            _pruneBuf.Clear();
             foreach (var kv in _slots)
             {
                 var item = kv.Key;
@@ -1205,7 +1232,6 @@ namespace MonsterPathPredictor.Runtime
                 if (!IsBadgeSlotAttached(item, slot))
                 {
                     DisposeBadgeSlot(slot);
-                    _pruneBuf.Add(item);
                     if (item != null && !item.isDisposed)
                     {
                         var stray = item.GetChild(AssaultGateRiskPlanner.BadgeChildName);
@@ -1216,8 +1242,7 @@ namespace MonsterPathPredictor.Runtime
                 }
                 if (slot.Box.visible) slot.Box.visible = false;
             }
-            for (int i = 0; i < _pruneBuf.Count; i++)
-                _slots.Remove(_pruneBuf[i]);
+            _slots.Clear();
             _pruneBuf.Clear();
         }
 

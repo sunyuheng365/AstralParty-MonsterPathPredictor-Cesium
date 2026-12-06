@@ -1704,6 +1704,132 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(25f, pw);
             Assert.Equal(19f, ph);
         }
+
+        [Fact]
+        public void AstraR12_OverlayViewportFilter_And_DiscardedUndisposedRowRelease()
+        {
+            var t = typeof(AssaultGateRiskOverlay);
+            var flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var sflags = BindingFlags.Static | BindingFlags.NonPublic;
+
+            // R12-M3: CollectVisibleMonsterItems delegates row viewport filtering to IsListChildInView -> GComponent.IsChildInView.
+            var isInView = t.GetMethod("IsListChildInView", sflags);
+            Assert.NotNull(isInView);
+            bool callsFairyIsChildInView = false;
+            var ivIl = isInView.GetMethodBody().GetILAsByteArray();
+            for (int i = 0; i < ivIl.Length; i++)
+            {
+                if ((ivIl[i] == 0x28 || ivIl[i] == 0x6F) && i + 4 < ivIl.Length)
+                {
+                    int tok = BitConverter.ToInt32(ivIl, i + 1);
+                    try
+                    {
+                        var m = isInView.Module.ResolveMember(tok);
+                        if (m != null && m.Name == "IsChildInView") callsFairyIsChildInView = true;
+                    }
+                    catch { }
+                    i += 4;
+                }
+            }
+            Assert.True(callsFairyIsChildInView);
+
+            // R12-L5: Replacing 1 undisposed row per turn across 1,000 turns keeps _slots at 1, hides old badges,
+            // lets GC reclaim discarded rows, and still re-adopts the named badge if a pooled row returns.
+            var overlay = (AssaultGateRiskOverlay)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(t);
+            var slotType = t.GetNestedType("BadgeSlot", BindingFlags.NonPublic);
+            var slotsDict = (System.Collections.IDictionary)Activator.CreateInstance(t.GetField("_slots", flags).FieldType);
+            t.GetField("_slots", flags).SetValue(overlay, slotsDict);
+            t.GetField("_pruneBuf", flags).SetValue(overlay, new List<UIButton_MonsterItem>());
+            t.GetField("_visibleItemsBuf", flags).SetValue(overlay, new List<UIButton_MonsterItem>());
+            t.GetField("_monsterIdsBuf", flags).SetValue(overlay, new List<long>());
+
+            var gObjType = typeof(FairyGUI.GObject);
+            var gCompType = typeof(FairyGUI.GComponent);
+            var childrenField = gCompType.GetField("_children", flags);
+            var parentField = gObjType.GetField("<parent>k__BackingField", flags) ?? gObjType.GetField("_parent", flags);
+            var nameField = gObjType.GetField("name", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            var visField = gObjType.GetField("_visible", flags);
+            Assert.NotNull(childrenField);
+            Assert.NotNull(parentField);
+            Assert.NotNull(visField);
+
+            (UIButton_MonsterItem Row, FairyGUI.GComponent Box, object Slot) MakeRow()
+            {
+                var row = (UIButton_MonsterItem)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(UIButton_MonsterItem));
+                childrenField.SetValue(row, new List<FairyGUI.GObject>());
+                visField.SetValue(row, true);
+                var box = (FairyGUI.GComponent)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GComponent));
+                childrenField.SetValue(box, new List<FairyGUI.GObject>());
+                nameField.SetValue(box, AssaultGateRiskPlanner.BadgeChildName);
+                visField.SetValue(box, true);
+                var bg = (FairyGUI.GGraph)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GGraph));
+                nameField.SetValue(bg, "mpp-pursuit-risk-bg");
+                visField.SetValue(bg, true);
+                var text = (FairyGUI.GTextField)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(FairyGUI.GTextField));
+                nameField.SetValue(text, "mpp-pursuit-risk-text");
+                visField.SetValue(text, true);
+                ((List<FairyGUI.GObject>)childrenField.GetValue(row)).Add(box);
+                parentField.SetValue(box, row);
+                ((List<FairyGUI.GObject>)childrenField.GetValue(box)).Add(bg);
+                parentField.SetValue(bg, box);
+                ((List<FairyGUI.GObject>)childrenField.GetValue(box)).Add(text);
+                parentField.SetValue(text, box);
+                var slot = Activator.CreateInstance(slotType);
+                slotType.GetField("Item").SetValue(slot, row);
+                slotType.GetField("Box").SetValue(slot, box);
+                slotType.GetField("Bg").SetValue(slot, bg);
+                slotType.GetField("Text").SetValue(slot, text);
+                return (row, box, slot);
+            }
+
+            var prune = t.GetMethod("PruneAndHideStaleSlots", flags);
+            var hideTracked = t.GetMethod("HideTrackedSlots", flags);
+            var getOrCreate = t.GetMethod("GetOrCreateSlot", flags);
+
+            List<WeakReference> RunChurn(out UIButton_MonsterItem finalRow, out FairyGUI.GComponent finalBox)
+            {
+                var refs = new List<WeakReference>(200);
+                var active = new List<UIButton_MonsterItem>(1);
+                UIButton_MonsterItem curRow = null;
+                FairyGUI.GComponent curBox = null;
+                for (int turn = 0; turn < 1000; turn++)
+                {
+                    var created = MakeRow();
+                    slotsDict.Add(created.Row, created.Slot);
+                    active.Clear();
+                    active.Add(created.Row);
+                    prune.Invoke(overlay, new object[] { active });
+                    Assert.Single(slotsDict);
+                    if (curRow != null && turn <= 200)
+                        refs.Add(new WeakReference(curRow));
+                    if (curBox != null)
+                        Assert.False((bool)visField.GetValue(curBox));
+                    curRow = created.Row;
+                    curBox = created.Box;
+                }
+                finalRow = curRow;
+                finalBox = curBox;
+                return refs;
+            }
+
+            var weakDiscarded = RunChurn(out var pooledRow, out var pooledBox);
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            int alive = 0;
+            for (int i = 0; i < weakDiscarded.Count; i++)
+                if (weakDiscarded[i].IsAlive) alive++;
+            Assert.Equal(0, alive);
+            Assert.Single(slotsDict);
+
+            // HideTrackedSlots hides the active badge and releases _slots; returning the pooled row re-adopts pooledBox.
+            hideTracked.Invoke(overlay, null);
+            Assert.Empty(slotsDict);
+            Assert.False((bool)visField.GetValue(pooledBox));
+            var adopted = getOrCreate.Invoke(overlay, new object[] { pooledRow });
+            Assert.Same(pooledBox, slotType.GetField("Box").GetValue(adopted));
+            Assert.Single(slotsDict);
+        }
 #endif
     }
 }

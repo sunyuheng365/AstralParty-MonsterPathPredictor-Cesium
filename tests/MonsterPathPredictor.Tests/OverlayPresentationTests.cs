@@ -1799,6 +1799,230 @@ namespace MonsterPathPredictor.Tests
                 Assert.True(Math.Ceiling(Math.Max(20f, sumH + 8f)) <= titlePlan.EffectiveMaxHeight, $"Page clipped height ({sumH}):\n{pg}");
             }
         }
+
+        [Fact]
+        public void AstraR12_RuntimePerf_PageCache_ExternalStrideReset_And_PreparePillZeroClosure()
+        {
+            var rt = typeof(MonsterPathPredictor.Runtime.DashedOverlayRenderer);
+            var flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var sflags = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic;
+
+            // R12-L6: PreparePill IL must not instantiate any <>c__DisplayClass closure object on entry/cache hit.
+            var prepPill = rt.GetMethod("PreparePill", flags);
+            Assert.NotNull(prepPill);
+            var il = prepPill.GetMethodBody().GetILAsByteArray();
+            var mod = prepPill.Module;
+            for (int i = 0; i < il.Length; i++)
+            {
+                if (il[i] == 0x73 && i + 4 < il.Length) // newobj
+                {
+                    int tok = BitConverter.ToInt32(il, i + 1);
+                    try
+                    {
+                        var ctor = mod.ResolveMember(tok);
+                        string dt = ctor?.DeclaringType?.Name ?? string.Empty;
+                        Assert.DoesNotContain("DisplayClass", dt, StringComparison.Ordinal);
+                    }
+                    catch { }
+                    i += 4;
+                }
+            }
+
+            // R12-H2: 33 distinct overflow cards stay cached across frames while inactive history trims to 32.
+            var renderer = (MonsterPathPredictor.Runtime.DashedOverlayRenderer)
+                System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(rt);
+            var cacheField = rt.GetField("_localCardPageCache", flags);
+            var cacheList = (System.Collections.IList)Activator.CreateInstance(cacheField.FieldType);
+            cacheField.SetValue(renderer, cacheList);
+            var entryType = rt.GetNestedType("LocalCardPageCacheEntry", System.Reflection.BindingFlags.NonPublic);
+            var beginFrame = rt.GetMethod("BeginLocalCardPageCacheFrame", flags);
+            var trimCache = rt.GetMethod("TrimInactiveLocalCardPageCache", flags);
+            var findPlan = rt.GetMethod("FindCachedLocalCardPlan", flags);
+            var styleType = rt.GetNestedType("LandingCardStyle", System.Reflection.BindingFlags.NonPublic);
+            object riskStyle = Enum.ToObject(styleType, 2);
+
+            beginFrame.Invoke(renderer, new object[] { 33 });
+            for (int i = 0; i < 33; i++)
+            {
+                object e = Activator.CreateInstance(entryType, nonPublic: true);
+                entryType.GetField("SourceText").SetValue(e, $"Card {i}");
+                entryType.GetField("BaseFont").SetValue(e, 18);
+                entryType.GetField("Style").SetValue(e, 2);
+                entryType.GetField("Severity").SetValue(e, LandingThreatSeverity.High);
+                entryType.GetField("HasTitleRow").SetValue(e, true);
+                entryType.GetField("MaxW").SetValue(e, 260f);
+                entryType.GetField("MaxH").SetValue(e, 168f);
+                entryType.GetField("ViewW").SetValue(e, 320f);
+                entryType.GetField("ViewH").SetValue(e, 180f);
+                entryType.GetField("Pages").SetValue(e, (IReadOnlyList<string>)new[] { $"p{i}-0", $"p{i}-1" });
+                entryType.GetField("LastUsedFrame").SetValue(e, 1L);
+                entryType.GetField("LastUsedSeq").SetValue(e, (long)(i + 1));
+                cacheList.Add(e);
+            }
+            trimCache.Invoke(renderer, null);
+            Assert.Equal(33, cacheList.Count);
+            beginFrame.Invoke(renderer, new object[] { 33 });
+            for (int i = 0; i < 33; i++)
+            {
+                object hit = findPlan.Invoke(renderer, new object[] { $"Card {i}", 18, false, false, 260f, 168f, 320f, 180f, riskStyle, LandingThreatSeverity.High, true, false });
+                Assert.NotNull(hit);
+            }
+            trimCache.Invoke(renderer, null);
+            Assert.Equal(33, cacheList.Count);
+            // Shrink active set to 1 card (Card 0) + add 1 brand-new card -> 2 active + 32 inactive capped from 32+2.
+            beginFrame.Invoke(renderer, new object[] { 1 });
+            Assert.NotNull(findPlan.Invoke(renderer, new object[] { "Card 0", 18, false, false, 260f, 168f, 320f, 180f, riskStyle, LandingThreatSeverity.High, true, false }));
+            trimCache.Invoke(renderer, null);
+            Assert.Equal(33, cacheList.Count); // 1 active + 32 inactive
+            beginFrame.Invoke(renderer, new object[] { 1 });
+            object extra = Activator.CreateInstance(entryType, nonPublic: true);
+            entryType.GetField("SourceText").SetValue(extra, "Card 99");
+            entryType.GetField("BaseFont").SetValue(extra, 18);
+            entryType.GetField("Style").SetValue(extra, 2);
+            entryType.GetField("Severity").SetValue(extra, LandingThreatSeverity.High);
+            entryType.GetField("HasTitleRow").SetValue(extra, true);
+            entryType.GetField("MaxW").SetValue(extra, 260f);
+            entryType.GetField("MaxH").SetValue(extra, 168f);
+            entryType.GetField("ViewW").SetValue(extra, 320f);
+            entryType.GetField("ViewH").SetValue(extra, 180f);
+            entryType.GetField("Pages").SetValue(extra, (IReadOnlyList<string>)new[] { "p99-0" });
+            entryType.GetField("LastUsedFrame").SetValue(extra, 4L);
+            entryType.GetField("LastUsedSeq").SetValue(extra, 999L);
+            cacheList.Add(extra);
+            trimCache.Invoke(renderer, null);
+            Assert.Equal(33, cacheList.Count); // 1 active (Card 99) + 32 most recent inactive (Card 1 evicted)
+            Assert.Null(findPlan.Invoke(renderer, new object[] { "Card 1", 18, false, false, 260f, 168f, 320f, 180f, riskStyle, LandingThreatSeverity.High, true, false }));
+            Assert.NotNull(findPlan.Invoke(renderer, new object[] { "Card 0", 18, false, false, 260f, 168f, 320f, 180f, riskStyle, LandingThreatSeverity.High, true, false }));
+
+            // R12-M4: Removing neighbor rect & marker invalidates external obstacle signature so stride drops 2 -> 1
+            // while remaining invariant to the tile's own multi-page detail size flips.
+            var syncExt = rt.GetMethod("SyncGroupExternalObstacleSignature", flags);
+            var syncOwn = rt.GetMethod("SyncGroupStrideGeometrySignature", flags);
+            var computeDetail = rt.GetMethod("ComputeAutoCycleDetailPageIndex", sflags);
+            var prepField = rt.GetField("_preparedCardsScratch", flags);
+            var idxField = rt.GetField("_groupCardIndicesScratch", flags);
+            var szField = rt.GetField("_groupCardSizesScratch", flags);
+            var placedField = rt.GetField("_placedLayoutScratch", flags);
+            var ctrlField = rt.GetField("_controlReservedLayoutScratch", flags);
+            var mrkField = rt.GetField("_markerLayoutScratch", flags);
+            var prepList = (System.Collections.IList)Activator.CreateInstance(prepField.FieldType);
+            var idxList = new List<int> { 0, 1, 2 };
+            var szList = new List<Point2> { new Point2(124f, 78f), new Point2(124f, 78f), new Point2(124f, 78f) };
+            var placedList = new List<LayoutRect> { new LayoutRect(149f, 7f, 124f, 146f) };
+            var ctrlList = new List<LayoutRect>();
+            var ownMarker = new LayoutRect(254f, 100f, 16f, 16f);
+            var mrkList = new List<LayoutRect> { new LayoutRect(121f, 64f, 16f, 16f), ownMarker };
+            prepField.SetValue(renderer, prepList);
+            idxField.SetValue(renderer, idxList);
+            szField.SetValue(renderer, szList);
+            placedField.SetValue(renderer, placedList);
+            ctrlField.SetValue(renderer, ctrlList);
+            mrkField.SetValue(renderer, mrkList);
+
+            var elemType = prepField.FieldType.GetGenericArguments()[0];
+            var restType = elemType.GetField("Rest").FieldType;
+            object defaultStyle = Activator.CreateInstance(restType.GetField("Item1").FieldType);
+            var pp = Activator.CreateInstance(entryType, nonPublic: true);
+            entryType.GetField("SourceText").SetValue(pp, "equal-detail");
+            entryType.GetField("EffectiveFont").SetValue(pp, 10);
+            entryType.GetField("EffectiveMaxW").SetValue(pp, 124f);
+            entryType.GetField("EffectiveMaxH").SetValue(pp, 78f);
+            entryType.GetField("Pages").SetValue(pp, (IReadOnlyList<string>)new[] { "d0", "d1" });
+            for (int k = 0; k < 3; k++)
+            {
+                object rest = Activator.CreateInstance(restType, defaultStyle, pp, 0);
+                prepList.Add(Activator.CreateInstance(elemType, null, 77, new Point2(262f, 108f), default(UnityEngine.Color), false, LandingThreatSeverity.High, 102f, rest));
+            }
+            var tile = new Point2(262f, 108f);
+            var pScratch = new OverlayPlacement.SameTilePartitionScratch();
+            var prefYs = new[] { 102f, 102f, 102f };
+            Assert.Equal(2, OverlayPlacement.PartitionSameTileStackGroupsInto(pScratch, tile, -1, szList, prefYs, 4f, 6f, 20f, 76f, 320f, 240f, placedList, ctrlList, mrkList));
+            Assert.False((bool)syncOwn.Invoke(renderer, new object[] { 77, 3, 320f, 240f, 4f, 6f, 20f, 76f }));
+            Assert.False((bool)syncExt.Invoke(renderer, new object[] { 77, tile, 3, 4f, 6f, 76f }));
+
+            // Own detail-page flip (even with unequal pill height) must NOT trip external obstacle signature.
+            szList[0] = new Point2(100f, 40f);
+            object restFlip = Activator.CreateInstance(restType, defaultStyle, pp, 1);
+            prepList[0] = Activator.CreateInstance(elemType, null, 77, tile, default(UnityEngine.Color), false, LandingThreatSeverity.High, 102f, restFlip);
+            Assert.False((bool)syncExt.Invoke(renderer, new object[] { 77, tile, 3, 4f, 6f, 76f }));
+            szList[0] = new Point2(124f, 78f);
+
+            // Removing neighbor rect & marker at t=4 (keeping tile's own marker) shrinks partition 2 -> 1 and invalidates external signature.
+            placedList.Clear();
+            mrkList.Clear();
+            mrkList.Add(ownMarker);
+            Assert.Equal(1, OverlayPlacement.PartitionSameTileStackGroupsInto(pScratch, tile, -1, szList, prefYs, 4f, 6f, 20f, 76f, 320f, 240f, placedList, ctrlList, mrkList));
+            Assert.True((bool)syncExt.Invoke(renderer, new object[] { 77, tile, 3, 4f, 6f, 76f }));
+            Assert.False((bool)syncExt.Invoke(renderer, new object[] { 77, tile, 3, 4f, 6f, 76f }));
+            var detailSeq = new int[4];
+            for (int ti = 0; ti < 4; ti++)
+                detailSeq[ti] = (int)computeDetail.Invoke(null, new object[] { 2, 1, (ti + 1) * 4.0, 4.0 });
+            Assert.Equal(new[] { 1, 0, 1, 0 }, detailSeq);
+        }
 #endif
+
+        [Fact]
+        public void AstraR12_BestEffortPlacementCache_IsExact_ZeroAlloc_AndFastOnCrowdedBoard()
+        {
+            // R12-H1 exact repro: 24 cards of 220x110 on 3840x2160 at (1700 + 32*(i%8), 1000 + 32*(i/8)).
+            var anchors = new Point2[24];
+            var markers = new List<LayoutRect>(24);
+            for (int i = 0; i < 24; i++)
+            {
+                anchors[i] = new Point2(1700f + 32f * (i % 8), 1000f + 32f * (i / 8));
+                markers.Add(new LayoutRect(anchors[i].X - 8f, anchors[i].Y - 8f, 16f, 16f));
+            }
+            var controls = new List<LayoutRect> { new LayoutRect(40f, 20f, 80f, 40f) };
+            var placed = new List<LayoutRect>(24);
+            var centers = new List<Point2>(4);
+            var sz = new[] { new Point2(220f, 110f) };
+            var slots = new PlacementSlot[24];
+            var frameA = new LayoutRect[24];
+            var frameB = new LayoutRect[24];
+
+            void RunBoard(LayoutRect[] target)
+            {
+                placed.Clear();
+                for (int i = 0; i < 24; i++)
+                {
+                    var a = anchors[i];
+                    Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                        a, 1, sz, 4f, 6f, 20f, a.Y - 6f, 136f, 3840f, 2160f,
+                        placed, controls, markers, slots[i], centers,
+                        out var gb, out _, out var cs, out _));
+                    slots[i] = cs;
+                    placed.Add(gb);
+                    if (target != null) target[i] = gb;
+                }
+            }
+
+            RunBoard(null);
+            RunBoard(frameA);
+            RunBoard(frameB);
+            Assert.Equal(frameA, frameB);
+
+            // Warmed 3-window minimum allocation must be 0 B and warm cached frame must stay fast.
+            long minAlloc = long.MaxValue;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            for (int w = 0; w < 3; w++)
+            {
+                long b0 = GC.GetAllocatedBytesForCurrentThread();
+                RunBoard(null);
+                long delta = GC.GetAllocatedBytesForCurrentThread() - b0;
+                if (delta < minAlloc) minAlloc = delta;
+            }
+            sw.Stop();
+            Assert.Equal(0L, minAlloc);
+            Assert.True(sw.Elapsed.TotalMilliseconds < 25.0, $"3 warmed 24-card 4K frames took {sw.Elapsed.TotalMilliseconds:F2} ms");
+
+            // Exact cache invalidation: shifting a blocking control right onto card 0's cached slot must move card 0.
+            var origRect0 = frameA[0];
+            var blockingControls = new List<LayoutRect> { origRect0 };
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                anchors[0], 1, sz, 4f, 6f, 20f, anchors[0].Y - 6f, 136f, 3840f, 2160f,
+                Array.Empty<LayoutRect>(), blockingControls, markers, slots[0], centers,
+                out var moved0, out _, out _, out _));
+            Assert.NotEqual(origRect0, moved0);
+        }
     }
 }

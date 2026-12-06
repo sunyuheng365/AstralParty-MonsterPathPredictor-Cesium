@@ -303,6 +303,7 @@ namespace MonsterPathPredictor.Runtime
         private readonly Dictionary<int, int> _landingTileLastStackPageCount = new Dictionary<int, int>(8);
         private Dictionary<int, StackRotationState> _landingTileStackRotation = new Dictionary<int, StackRotationState>(8);
         private Dictionary<int, ulong> _landingTileStrideGeo = new Dictionary<int, ulong>(8);
+        private Dictionary<int, ulong> _landingTileStrideObstacleGeo = new Dictionary<int, ulong>(8);
         private HashSet<int> _landingTileControlSplitActive = new HashSet<int>();
         private bool _hasLandingChoiceCycleOrigin;
         private double _landingChoiceCycleOriginSec;
@@ -726,6 +727,7 @@ namespace MonsterPathPredictor.Runtime
             _landingTileLastStackPageCount.Clear();
             _landingTileStackRotation?.Clear();
             _landingTileStrideGeo?.Clear();
+            _landingTileStrideObstacleGeo?.Clear();
             _landingTileControlSplitActive?.Clear();
         }
 
@@ -736,6 +738,7 @@ namespace MonsterPathPredictor.Runtime
             _landingTileLastStackPageCount.Clear();
             _landingTileStackRotation?.Clear();
             _landingTileStrideGeo?.Clear();
+            _landingTileStrideObstacleGeo?.Clear();
             _landingTileControlSplitActive?.Clear();
             _hasLandingChoiceCycleOrigin = false;
             _landingChoiceCycleOriginSec = 0.0;
@@ -826,6 +829,18 @@ namespace MonsterPathPredictor.Runtime
                 }
                 for (int i = 0; i < _pruneCardKeysScratch.Count; i++)
                     _landingTileStrideGeo.Remove(_pruneCardKeysScratch[i]);
+            }
+
+            if (_landingTileStrideObstacleGeo != null && _landingTileStrideObstacleGeo.Count > 0)
+            {
+                _pruneCardKeysScratch.Clear();
+                foreach (var kv in _landingTileStrideObstacleGeo)
+                {
+                    if (!_curVisibleLandingIds.Contains(kv.Key))
+                        _pruneCardKeysScratch.Add(kv.Key);
+                }
+                for (int i = 0; i < _pruneCardKeysScratch.Count; i++)
+                    _landingTileStrideObstacleGeo.Remove(_pruneCardKeysScratch[i]);
             }
 
             if (_landingTileControlSplitActive != null && _landingTileControlSplitActive.Count > 0)
@@ -1689,6 +1704,7 @@ namespace MonsterPathPredictor.Runtime
 
             // Step A: Prepare card sizes first so all siblings sharing a tile are placed as ONE rigid vertical stack unit
             // (eliminates sibling side-swapping, 300px bottom-clip jumps, and unbounded stack tether growth).
+            BeginLocalCardPageCacheFrame(visible.Count);
             for (int i = 0; i < visible.Count; i++)
             {
                 var item = visible[i];
@@ -1737,6 +1753,7 @@ namespace MonsterPathPredictor.Runtime
                 }
                 if (!seenTile) _tileGroupIdsScratch.Add(item.Summary.CandidateLandId);
             }
+            TrimInactiveLocalCardPageCache();
 
             // Step B: Place each tile group beside its own tile, preferring zero-overlap tethered slots
             // and falling back locally to minimum-overlap tethered placement on crowded boards.
@@ -1773,11 +1790,15 @@ namespace MonsterPathPredictor.Runtime
                     }
                 }
 
+                FillLayoutScratches();
                 bool groupGeoChanged = SyncGroupStrideGeometrySignature(landId, _groupCardIndicesScratch.Count, viewW, viewH, stackGap, cardGap, sideGap, baseCardTether);
-                if (groupGeoChanged)
+                bool extObsChanged = SyncGroupExternalObstacleSignature(landId, tilePt, _groupCardIndicesScratch.Count, stackGap, cardGap, baseCardTether);
+                if (groupGeoChanged || extObsChanged)
                 {
                     bool hadStaleStride = _landingTileLastStackPageCount.Remove(landId);
-                    _landingTileStackRotation?.Remove(landId);
+                    // Preserve fair card-rotation history when only external obstacles changed (protects Astra R9 H1).
+                    if (groupGeoChanged)
+                        _landingTileStackRotation?.Remove(landId);
                     if (hadStaleStride)
                     {
                         maxGroupW = 0f;
@@ -1812,7 +1833,6 @@ namespace MonsterPathPredictor.Runtime
                 int prefSide = OverlayPlacement.ResolvePreferredHorizontalSide(
                     tilePt.X, maxGroupW, sideGapPx: sideGap, viewW, prevSide, preferLeftDefault: false);
 
-                FillLayoutScratches();
                 if (!OverlayPlacement.PlaceSameTileStackGroupBestEffort(
                     tilePt,
                     prefSide,
@@ -2002,6 +2022,108 @@ namespace MonsterPathPredictor.Runtime
             return (existed && prevSig != sig) || observedDimChanged;
         }
 
+        private static void MixNearbyRectsFnv64(
+            ref ulong sig,
+            ulong tag,
+            List<LayoutRect> rects,
+            bool useEnvelope,
+            float minX,
+            float maxX,
+            float minY,
+            float maxY)
+        {
+            MixFnv64(ref sig, tag);
+            if (rects == null || rects.Count == 0)
+            {
+                MixFnv64(ref sig, 0UL);
+                return;
+            }
+            int matched = 0;
+            for (int i = 0; i < rects.Count; i++)
+            {
+                var r = rects[i];
+                if (float.IsNaN(r.XMin) || float.IsInfinity(r.XMin) ||
+                    float.IsNaN(r.YMin) || float.IsInfinity(r.YMin) ||
+                    float.IsNaN(r.Width) || float.IsInfinity(r.Width) ||
+                    float.IsNaN(r.Height) || float.IsInfinity(r.Height) ||
+                    r.Width <= 0f || r.Height <= 0f)
+                {
+                    continue;
+                }
+                if (useEnvelope && (r.XMax < minX || r.XMin > maxX || r.YMax < minY || r.YMin > maxY))
+                    continue;
+                matched++;
+                MixFnv64(ref sig, (ulong)(long)Math.Round(r.XMin * 2f));
+                MixFnv64(ref sig, (ulong)(long)Math.Round(r.YMin * 2f));
+                MixFnv64(ref sig, (ulong)(long)Math.Round(r.Width * 2f));
+                MixFnv64(ref sig, (ulong)(long)Math.Round(r.Height * 2f));
+            }
+            MixFnv64(ref sig, (ulong)matched);
+        }
+
+        private bool SyncGroupExternalObstacleSignature(
+            int landId,
+            Point2 tilePt,
+            int count,
+            float stackGap,
+            float cardGap,
+            float baseCardTether)
+        {
+            // Keep the obstacle envelope strictly invariant to this tile's own detail-page size flips (Astra R12 M4).
+            bool useEnvelope = !float.IsNaN(tilePt.X) && !float.IsInfinity(tilePt.X) &&
+                               !float.IsNaN(tilePt.Y) && !float.IsInfinity(tilePt.Y) &&
+                               !float.IsNaN(baseCardTether) && !float.IsInfinity(baseCardTether) &&
+                               baseCardTether >= 0f;
+            float envMaxW = 0f;
+            float envTotalH = 0f;
+            if (useEnvelope)
+            {
+                for (int gi = 0; gi < count; gi++)
+                {
+                    var pc = _preparedCardsScratch[_groupCardIndicesScratch[gi]];
+                    var pp = pc.PagePlan;
+                    float w, h;
+                    if (pp != null && pp.Pages != null && pp.Pages.Count > 1)
+                    {
+                        if (pp.EffectiveMaxW <= 0f || pp.EffectiveMaxH <= 0f ||
+                            float.IsNaN(pp.EffectiveMaxW) || float.IsInfinity(pp.EffectiveMaxW) ||
+                            float.IsNaN(pp.EffectiveMaxH) || float.IsInfinity(pp.EffectiveMaxH))
+                        {
+                            useEnvelope = false;
+                            break;
+                        }
+                        w = pp.EffectiveMaxW;
+                        h = pp.EffectiveMaxH;
+                    }
+                    else
+                    {
+                        w = gi < _groupCardSizesScratch.Count ? _groupCardSizesScratch[gi].X : (pc.Pill != null ? pc.Pill.Width : 0f);
+                        h = gi < _groupCardSizesScratch.Count ? _groupCardSizesScratch[gi].Y : (pc.Pill != null ? pc.Pill.Height : 0f);
+                    }
+                    if (w > envMaxW) envMaxW = w;
+                    envTotalH += h;
+                    if (gi > 0 && stackGap > 0f) envTotalH += stackGap;
+                }
+            }
+            float padY = (cardGap > 0f && !float.IsNaN(cardGap) && !float.IsInfinity(cardGap)) ? cardGap : 0f;
+            float minX = tilePt.X - baseCardTether - envMaxW - 4f;
+            float maxX = tilePt.X + baseCardTether + envMaxW + 4f;
+            float minY = tilePt.Y - baseCardTether - envTotalH - padY - 4f;
+            float maxY = tilePt.Y + baseCardTether + envTotalH + padY + 4f;
+
+            ulong sig = 14695981039346656037UL;
+            MixFnv64(ref sig, (ulong)(long)Math.Round(tilePt.X * 2f));
+            MixFnv64(ref sig, (ulong)(long)Math.Round(tilePt.Y * 2f));
+            MixNearbyRectsFnv64(ref sig, 0x504C4143UL, _placedLayoutScratch, useEnvelope, minX, maxX, minY, maxY);
+            MixNearbyRectsFnv64(ref sig, 0x4354524CUL, _controlReservedLayoutScratch, useEnvelope, minX, maxX, minY, maxY);
+            MixNearbyRectsFnv64(ref sig, 0x4D41524BUL, _markerLayoutScratch, useEnvelope, minX, maxX, minY, maxY);
+
+            var map = _landingTileStrideObstacleGeo ??= new Dictionary<int, ulong>(8);
+            bool existed = map.TryGetValue(landId, out ulong prevSig);
+            map[landId] = sig;
+            return existed && prevSig != sig;
+        }
+
         private static ulong ComputeStackPageMask(List<OverlayPlacement.SameTileSubStackPlacement> page)
         {
             ulong mask = 0UL;
@@ -2126,10 +2248,14 @@ namespace MonsterPathPredictor.Runtime
 
             if (count > 1)
             {
-                if (SyncGroupStrideGeometrySignature(landId, count, viewW, viewH, stackGap, cardGap, sideGap, baseCardTether))
+                bool ownGeoChanged = SyncGroupStrideGeometrySignature(landId, count, viewW, viewH, stackGap, cardGap, sideGap, baseCardTether);
+                bool extObsChanged = SyncGroupExternalObstacleSignature(landId, tilePt, count, stackGap, cardGap, baseCardTether);
+                if (ownGeoChanged || extObsChanged)
                 {
                     _landingTileLastStackPageCount.Remove(landId);
-                    _landingTileStackRotation?.Remove(landId);
+                    // Preserve fair card-rotation history when only external obstacles changed (protects Astra R9 H1).
+                    if (ownGeoChanged)
+                        _landingTileStackRotation?.Remove(landId);
                 }
                 bool isControlSplit = _landingTileControlSplitActive != null && _landingTileControlSplitActive.Contains(landId);
                 int pageCount = precomputedPageCount >= 0
@@ -2295,6 +2421,7 @@ namespace MonsterPathPredictor.Runtime
                 _landingTileLastStackPageCount.Remove(landId);
                 _landingTileStackRotation?.Remove(landId);
                 _landingTileStrideGeo?.Remove(landId);
+                _landingTileStrideObstacleGeo?.Remove(landId);
                 _landingTileControlSplitActive?.Remove(landId);
             }
 
@@ -3073,6 +3200,7 @@ namespace MonsterPathPredictor.Runtime
 
         internal const double LocalCardPageSeconds = 4.0;
         private const int MaxLocalCardPageCacheEntries = 32;
+        private const int MaxActiveLocalCardPageCacheEntries = 256;
 
         private sealed class LocalCardPageCacheEntry
         {
@@ -3095,9 +3223,50 @@ namespace MonsterPathPredictor.Runtime
             public IReadOnlyList<string> Pages;
             public float[] ObservedPageWidths;
             public float[] ObservedPageHeights;
+            public long LastUsedFrame;
+            public long LastUsedSeq;
         }
 
         private readonly List<LocalCardPageCacheEntry> _localCardPageCache = new List<LocalCardPageCacheEntry>(8);
+        private long _localCardPageCacheFrameId;
+        private long _localCardPageCacheSeq;
+        private int _activeVisibleLandingCardCount;
+
+        private void BeginLocalCardPageCacheFrame(int visibleCardCount)
+        {
+            _localCardPageCacheFrameId++;
+            _activeVisibleLandingCardCount = visibleCardCount > 0 ? visibleCardCount : 0;
+        }
+
+        private void TrimInactiveLocalCardPageCache()
+        {
+            if (_localCardPageCache == null || _localCardPageCache.Count <= MaxLocalCardPageCacheEntries)
+                return;
+            long curFrame = _localCardPageCacheFrameId;
+            int inactiveCount = 0;
+            for (int i = 0; i < _localCardPageCache.Count; i++)
+            {
+                if (_localCardPageCache[i].LastUsedFrame != curFrame)
+                    inactiveCount++;
+            }
+            while (inactiveCount > MaxLocalCardPageCacheEntries)
+            {
+                int victim = -1;
+                long oldestSeq = long.MaxValue;
+                for (int i = 0; i < _localCardPageCache.Count; i++)
+                {
+                    var e = _localCardPageCache[i];
+                    if (e.LastUsedFrame != curFrame && e.LastUsedSeq < oldestSeq)
+                    {
+                        oldestSeq = e.LastUsedSeq;
+                        victim = i;
+                    }
+                }
+                if (victim < 0) break;
+                _localCardPageCache.RemoveAt(victim);
+                inactiveCount--;
+            }
+        }
 
         private static long ComputeAutoCycleBucket(double elapsedSeconds, double secondsPerPage = LocalCardPageSeconds)
         {
@@ -3191,6 +3360,8 @@ namespace MonsterPathPredictor.Runtime
                     Math.Abs(e.ViewH - viewH) < 1f &&
                     string.Equals(e.SourceText, text, StringComparison.Ordinal))
                 {
+                    e.LastUsedFrame = _localCardPageCacheFrameId;
+                    e.LastUsedSeq = ++_localCardPageCacheSeq;
                     return e;
                 }
             }
@@ -3361,8 +3532,61 @@ namespace MonsterPathPredictor.Runtime
                 return;
             }
 
-            if (_localCardPageCache.Count >= MaxLocalCardPageCacheEntries)
-                _localCardPageCache.RemoveAt(0);
+            // Retain all plans belonging to the active visible set (plus immediately prior frame mid-pass so
+            // card i+1 is never evicted before lookup); apply the 32-entry history cap only to inactive plans (Astra R12 H2).
+            long curFrame = _localCardPageCacheFrameId;
+            int staleInactiveCount = 0;
+            int oldestStaleIdx = -1;
+            long oldestStaleSeq = long.MaxValue;
+            for (int ci = 0; ci < _localCardPageCache.Count; ci++)
+            {
+                var ce = _localCardPageCache[ci];
+                if (ce.LastUsedFrame < curFrame - 1L)
+                {
+                    staleInactiveCount++;
+                    if (ce.LastUsedSeq < oldestStaleSeq)
+                    {
+                        oldestStaleSeq = ce.LastUsedSeq;
+                        oldestStaleIdx = ci;
+                    }
+                }
+            }
+            if (staleInactiveCount >= MaxLocalCardPageCacheEntries && oldestStaleIdx >= 0)
+            {
+                _localCardPageCache.RemoveAt(oldestStaleIdx);
+            }
+            else
+            {
+                int hardCap = Math.Max(MaxActiveLocalCardPageCacheEntries, _activeVisibleLandingCardCount + MaxLocalCardPageCacheEntries);
+                if (_localCardPageCache.Count >= hardCap)
+                {
+                    int victim = -1;
+                    long victimSeq = long.MaxValue;
+                    for (int ci = 0; ci < _localCardPageCache.Count; ci++)
+                    {
+                        var ce = _localCardPageCache[ci];
+                        if (ce.LastUsedFrame != curFrame && ce.LastUsedSeq < victimSeq)
+                        {
+                            victimSeq = ce.LastUsedSeq;
+                            victim = ci;
+                        }
+                    }
+                    if (victim < 0)
+                    {
+                        for (int ci = 0; ci < _localCardPageCache.Count; ci++)
+                        {
+                            var ce = _localCardPageCache[ci];
+                            if (ce.LastUsedSeq < victimSeq)
+                            {
+                                victimSeq = ce.LastUsedSeq;
+                                victim = ci;
+                            }
+                        }
+                    }
+                    if (victim >= 0)
+                        _localCardPageCache.RemoveAt(victim);
+                }
+            }
             cachedEntry = new LocalCardPageCacheEntry
             {
                 SourceText = text,
@@ -3381,7 +3605,9 @@ namespace MonsterPathPredictor.Runtime
                 EffectiveMaxH = plan.EffectiveMaxHeight,
                 EffectiveFont = plan.EffectiveFont,
                 PagesHaveTitleRow = plan.PagesHaveTitleRow,
-                Pages = plan.Pages
+                Pages = plan.Pages,
+                LastUsedFrame = curFrame,
+                LastUsedSeq = ++_localCardPageCacheSeq
             };
             _localCardPageCache.Add(cachedEntry);
 
@@ -4180,6 +4406,37 @@ namespace MonsterPathPredictor.Runtime
             if (!g.visible) g.visible = true;
         }
 
+        private static bool TryResolvePillOverflowForText(
+            GTextField textField,
+            string text,
+            bool compact,
+            float padX,
+            float padY,
+            float maxAllowedW,
+            float maxAllowedH,
+            out string finalText,
+            out float resolvedW,
+            out float resolvedH,
+            out bool needsFixedBox)
+        {
+            return PopupPagination.TryResolvePillOverflowLayout(
+                text,
+                compact,
+                padX,
+                padY,
+                maxAllowedW,
+                maxAllowedH,
+                cand =>
+                {
+                    textField.text = LandingCardStyler.EscapeHtml(cand);
+                    return (textField.textWidth, textField.height);
+                },
+                out finalText,
+                out resolvedW,
+                out resolvedH,
+                out needsFixedBox);
+        }
+
         private PooledPill PreparePill(string text, int fontSize, Color textColor, bool compact, float maxPillWidth = 0f, float maxPillHeight = 0f)
         {
             var pill = AcquirePill();
@@ -4250,18 +4507,14 @@ namespace MonsterPathPredictor.Runtime
                     {
                         pill.Text.autoSize = AutoSizeType.Both;
                         pill.Text.singleLine = true;
-                        bool fitOk = PopupPagination.TryResolvePillOverflowLayout(
+                        bool fitOk = TryResolvePillOverflowForText(
+                            pill.Text,
                             text,
                             compact,
                             padX,
                             padY,
                             maxAllowedW,
                             maxAllowedH,
-                            cand =>
-                            {
-                                pill.Text.text = LandingCardStyler.EscapeHtml(cand);
-                                return (pill.Text.textWidth, pill.Text.height);
-                            },
                             out string finalText,
                             out float resolvedW,
                             out float resolvedH,

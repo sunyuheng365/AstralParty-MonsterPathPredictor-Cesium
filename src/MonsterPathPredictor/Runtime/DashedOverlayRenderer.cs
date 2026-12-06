@@ -293,15 +293,81 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<LandingPlacementKey> _visiblePlacementKeysScratch = new List<LandingPlacementKey>(16);
         private readonly List<(PooledPill Pill, int LandId, Point2 TilePt, Color Accent, bool Quiet, LandingThreatSeverity Severity, float PrefY, LandingCardStyle Style, LocalCardPageCacheEntry PagePlan, int DetailPageIdx)> _preparedCardsScratch =
             new List<(PooledPill, int, Point2, Color, bool, LandingThreatSeverity, float, LandingCardStyle, LocalCardPageCacheEntry, int)>(16);
+        private const int InlineDetailFairnessSlots = 12;
+        private const int MaxDetailFairnessPeriod = 256;
+
         private struct StackRotationState
         {
             public long LastBucket;
             public int CardCount;
             public int LastPageCount;
+            public int DetailPeriod;
             public ulong ShownMask;
             public ulong LastPageMask;
-            public ulong CycleCount;
-            public bool HadDynamicPartition;
+            public ulong ShownD0, ShownD1, ShownD2, ShownD3;
+            public ulong ShownD4, ShownD5, ShownD6, ShownD7;
+            public ulong ShownD8, ShownD9, ShownD10, ShownD11;
+            public ulong[] OverflowDetailShown;
+
+            public ulong GetDetailShown(int slot)
+            {
+                switch (slot)
+                {
+                    case 0: return ShownD0;
+                    case 1: return ShownD1;
+                    case 2: return ShownD2;
+                    case 3: return ShownD3;
+                    case 4: return ShownD4;
+                    case 5: return ShownD5;
+                    case 6: return ShownD6;
+                    case 7: return ShownD7;
+                    case 8: return ShownD8;
+                    case 9: return ShownD9;
+                    case 10: return ShownD10;
+                    case 11: return ShownD11;
+                    default:
+                        return OverflowDetailShown != null && (uint)slot < (uint)OverflowDetailShown.Length
+                            ? OverflowDetailShown[slot]
+                            : 0UL;
+                }
+            }
+
+            public void SetDetailShown(int slot, ulong value, int period)
+            {
+                switch (slot)
+                {
+                    case 0: ShownD0 = value; return;
+                    case 1: ShownD1 = value; return;
+                    case 2: ShownD2 = value; return;
+                    case 3: ShownD3 = value; return;
+                    case 4: ShownD4 = value; return;
+                    case 5: ShownD5 = value; return;
+                    case 6: ShownD6 = value; return;
+                    case 7: ShownD7 = value; return;
+                    case 8: ShownD8 = value; return;
+                    case 9: ShownD9 = value; return;
+                    case 10: ShownD10 = value; return;
+                    case 11: ShownD11 = value; return;
+                    default:
+                        if (period <= InlineDetailFairnessSlots || slot < 0 || slot >= period) return;
+                        if (OverflowDetailShown == null || OverflowDetailShown.Length < period)
+                            OverflowDetailShown = new ulong[period];
+                        OverflowDetailShown[slot] = value;
+                        return;
+                }
+            }
+
+            public void ClearDetailShown()
+            {
+                ShownD0 = 0UL; ShownD1 = 0UL; ShownD2 = 0UL; ShownD3 = 0UL;
+                ShownD4 = 0UL; ShownD5 = 0UL; ShownD6 = 0UL; ShownD7 = 0UL;
+                ShownD8 = 0UL; ShownD9 = 0UL; ShownD10 = 0UL; ShownD11 = 0UL;
+                if (OverflowDetailShown != null)
+                {
+                    for (int i = 0; i < OverflowDetailShown.Length; i++)
+                        OverflowDetailShown[i] = 0UL;
+                }
+            }
         }
 
         private const float ControlSplitExitMarginPx = 2f;
@@ -2188,6 +2254,64 @@ namespace MonsterPathPredictor.Runtime
             return c;
         }
 
+        private static int GreatestCommonDivisor(int a, int b)
+        {
+            while (b != 0)
+            {
+                int t = a % b;
+                a = b;
+                b = t;
+            }
+            return a > 0 ? a : 1;
+        }
+
+        private int ResolveGroupDetailPeriod(int landId, int cardCount)
+        {
+            if (_groupCardIndicesScratch == null || _preparedCardsScratch == null ||
+                _groupCardIndicesScratch.Count != cardCount)
+                return 2;
+
+            int period = 1;
+            int maxDc = 1;
+            for (int gi = 0; gi < cardCount; gi++)
+            {
+                int pi = _groupCardIndicesScratch[gi];
+                if (pi < 0 || pi >= _preparedCardsScratch.Count) return 2;
+                var pc = _preparedCardsScratch[pi];
+                if (pc.LandId != landId) return 2;
+                int dc = (pc.PagePlan != null && pc.PagePlan.Pages != null && pc.PagePlan.Pages.Count > 1)
+                    ? pc.PagePlan.Pages.Count
+                    : 1;
+                if (dc > maxDc) maxDc = dc;
+                if (dc > 1 && period > 0)
+                {
+                    int g = GreatestCommonDivisor(period, dc);
+                    long next = (long)(period / g) * dc;
+                    period = next <= MaxDetailFairnessPeriod ? (int)next : -1;
+                }
+            }
+
+            if (period < 0) return maxDc <= MaxDetailFairnessPeriod ? maxDc : MaxDetailFairnessPeriod;
+            return period > 1 ? period : 2;
+        }
+
+        private static int FindStackPageMatchingMasks(
+            List<List<OverlayPlacement.SameTileSubStackPlacement>> pages,
+            int pageCount,
+            int startIdx,
+            ulong reqA,
+            ulong reqB)
+        {
+            for (int off = 0; off < pageCount; off++)
+            {
+                int p = (startIdx + off) % pageCount;
+                ulong pm = ComputeStackPageMask(pages[p]);
+                if ((pm & reqA) != 0UL && (pm & reqB) != 0UL)
+                    return p;
+            }
+            return -1;
+        }
+
         private int SelectFairStackPageIndex(
             int landId,
             int cardCount,
@@ -2201,20 +2325,34 @@ namespace MonsterPathPredictor.Runtime
                 return modPage >= 0 && modPage < pageCount ? modPage : 0;
 
             long bucket = ComputeAutoCycleBucket(cycleNowSec);
+            if (bucket < 0L) bucket = 0L;
             ulong unionMask = 0UL;
             for (int p = 0; p < pageCount; p++)
                 unionMask |= ComputeStackPageMask(pages[p]);
             if (unionMask == 0UL)
                 return modPage >= 0 && modPage < pageCount ? modPage : 0;
 
+            int effectiveStride = (_landingTileLastStackPageCount != null &&
+                                   _landingTileLastStackPageCount.TryGetValue(landId, out int hint) &&
+                                   hint > pageCount)
+                ? hint
+                : pageCount;
+            int detailPeriod = ResolveGroupDetailPeriod(landId, cardCount);
+            int detailSlot = detailPeriod > 1 ? (int)((bucket / effectiveStride) % detailPeriod) : 0;
+
             var map = _landingTileStackRotation ??= new Dictionary<int, StackRotationState>(8);
-            if (!map.TryGetValue(landId, out var st) || st.CardCount != cardCount || st.LastBucket > bucket)
+            bool resetState = !map.TryGetValue(landId, out var st) || st.CardCount != cardCount || st.LastBucket > bucket;
+            if (resetState)
             {
-                st = new StackRotationState { LastBucket = -1L, CardCount = cardCount };
+                st = new StackRotationState { LastBucket = -1L, CardCount = cardCount, DetailPeriod = detailPeriod };
             }
 
+            bool periodChanged = !resetState && st.DetailPeriod != detailPeriod;
+            ulong curDetailShown = periodChanged ? 0UL : st.GetDetailShown(detailSlot);
+            bool sameBucket = st.LastBucket == bucket && st.LastPageMask != 0UL;
+
             int chosen = (modPage >= 0 && modPage < pageCount) ? modPage : 0;
-            if (st.LastBucket == bucket && st.LastPageMask != 0UL)
+            if (sameBucket)
             {
                 int bestOverlap = -1;
                 for (int p = 0; p < pageCount; p++)
@@ -2229,47 +2367,55 @@ namespace MonsterPathPredictor.Runtime
             }
             else
             {
-                if (st.LastBucket >= 0L && (bucket - st.LastBucket > 1L || (st.LastPageCount > 1 && st.LastPageCount != pageCount)))
-                {
-                    st.HadDynamicPartition = true;
-                }
-                ulong unseen = unionMask & ~st.ShownMask;
-                if (unseen == 0UL)
-                {
-                    st.ShownMask = 0UL;
-                    unseen = unionMask;
-                }
-                int startIdx = st.HadDynamicPartition
-                    ? (chosen + (int)(st.CycleCount % (ulong)pageCount)) % pageCount
-                    : chosen;
-                chosen = startIdx;
-                if ((ComputeStackPageMask(pages[chosen]) & unseen) == 0UL)
-                {
-                    // Rotate starting offset on dynamic/interrupted splits so neither cards nor detail pages starve (Astra R9 H1 / R15 H1).
-                    for (int off = 1; off < pageCount; off++)
-                    {
-                        int p = (startIdx + off) % pageCount;
-                        if ((ComputeStackPageMask(pages[p]) & unseen) != 0UL)
-                        {
-                            chosen = p;
-                            break;
-                        }
-                    }
-                }
+                // Track unseen cards per detail-appearance slot (bucket / stride % period) plus overall card mask
+                // so single interruptions, periodic 1p/2p toggles, and 2p/3p splits never starve any (card, detailPage)
+                // while uninterrupted multi-page runs preserve exact modPage alternation (Astra R9 H1 / R15 H1).
+                ulong unseenCard = unionMask & ~st.ShownMask;
+                if (unseenCard == 0UL) unseenCard = unionMask;
+                ulong unseenDetail = unionMask & ~curDetailShown;
+                if (unseenDetail == 0UL) unseenDetail = unionMask;
+
+                int pick = FindStackPageMatchingMasks(pages, pageCount, chosen, unseenDetail, unseenCard);
+                if (pick < 0) pick = FindStackPageMatchingMasks(pages, pageCount, chosen, unseenDetail, unionMask);
+                if (pick < 0) pick = FindStackPageMatchingMasks(pages, pageCount, chosen, unseenCard, unionMask);
+                if (pick >= 0) chosen = pick;
             }
 
             if (commit)
             {
                 ulong chosenMask = ComputeStackPageMask(pages[chosen]);
+                if (periodChanged)
+                {
+                    st.ClearDetailShown();
+                    st.DetailPeriod = detailPeriod;
+                    curDetailShown = 0UL;
+                }
+                if (!sameBucket)
+                {
+                    ulong nextShown = ((unionMask & ~st.ShownMask) == 0UL ? 0UL : st.ShownMask) | chosenMask;
+                    st.ShownMask = (unionMask & ~nextShown) == 0UL ? 0UL : nextShown;
+                    ulong nextDetail = ((unionMask & ~curDetailShown) == 0UL ? 0UL : curDetailShown) | chosenMask;
+                    st.SetDetailShown(detailSlot, (unionMask & ~nextDetail) == 0UL ? 0UL : nextDetail, detailPeriod);
+                }
+                else
+                {
+                    ulong newlyShown = chosenMask & ~st.LastPageMask;
+                    if (newlyShown != 0UL)
+                    {
+                        ulong nextShown = ((unionMask & ~st.ShownMask) == 0UL ? 0UL : st.ShownMask) | newlyShown;
+                        st.ShownMask = (unionMask & ~nextShown) == 0UL ? 0UL : nextShown;
+                        ulong nextDetail = ((unionMask & ~curDetailShown) == 0UL ? 0UL : curDetailShown) | newlyShown;
+                        st.SetDetailShown(detailSlot, (unionMask & ~nextDetail) == 0UL ? 0UL : nextDetail, detailPeriod);
+                    }
+                    else if (periodChanged)
+                    {
+                        ulong nextDetail = (unionMask & ~chosenMask) == 0UL ? 0UL : chosenMask;
+                        st.SetDetailShown(detailSlot, nextDetail, detailPeriod);
+                    }
+                }
                 st.LastBucket = bucket;
                 st.LastPageCount = pageCount;
                 st.LastPageMask = chosenMask;
-                st.ShownMask |= chosenMask;
-                if ((unionMask & ~st.ShownMask) == 0UL)
-                {
-                    st.ShownMask = 0UL;
-                    st.CycleCount++;
-                }
                 map[landId] = st;
             }
             return chosen;
@@ -3403,10 +3549,10 @@ namespace MonsterPathPredictor.Runtime
                     e.Severity == severity &&
                     e.HasTitleRow == hasTitleRow &&
                     e.LightSurface == lightSurface &&
-                    Math.Abs(e.MaxW - maxCardW) <= 1e-3f &&
-                    Math.Abs(e.MaxH - maxCardH) <= 1e-3f &&
-                    Math.Abs(e.ViewW - viewW) <= 1e-3f &&
-                    Math.Abs(e.ViewH - viewH) <= 1e-3f &&
+                    e.MaxW == maxCardW &&
+                    e.MaxH == maxCardH &&
+                    e.ViewW == viewW &&
+                    e.ViewH == viewH &&
                     string.Equals(e.SourceText, text, StringComparison.Ordinal))
                 {
                     e.LastUsedFrame = _localCardPageCacheFrameId;

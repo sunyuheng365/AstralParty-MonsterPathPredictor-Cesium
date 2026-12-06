@@ -177,15 +177,27 @@ try {
         }
     }
 
-    # R15-M3: Require explicit Gate 5 directDamageGate and non-null numeric directDamageAudit.totalMismatches.
+    # R15-M3: Require explicit non-failing Gate 5 directDamageGate and exact integer 0 directDamageAudit.totalMismatches.
     $ddGateProp = $doc.gates.PSObject.Properties['directDamageGate']
-    Assert-True ($null -ne $ddGateProp -and -not [string]::IsNullOrWhiteSpace([string]$ddGateProp.Value)) "10B report missing gates.directDamageGate"
+    Assert-True ($null -ne $ddGateProp -and ($ddGateProp.Value -is [string]) -and -not [string]::IsNullOrWhiteSpace($ddGateProp.Value)) "10B report missing gates.directDamageGate"
     $ddGate = [string]$ddGateProp.Value
+    Assert-True ($ddGate -ceq 'PASS' -or $ddGate -ceq 'INSUFFICIENT_SAMPLE') "10B Gate 5 directDamageGate must be PASS or INSUFFICIENT_SAMPLE (got '$ddGate')"
     $ddAuditProp = $doc.PSObject.Properties['directDamageAudit']
     Assert-True ($null -ne $ddAuditProp -and $null -ne $ddAuditProp.Value) "10B report missing directDamageAudit evidence"
     $ddMismatchProp = $ddAuditProp.Value.PSObject.Properties['totalMismatches']
-    Assert-True ($null -ne $ddMismatchProp -and $null -ne $ddMismatchProp.Value -and ($ddMismatchProp.Value -is [ValueType]) -and -not ($ddMismatchProp.Value -is [bool])) "10B report directDamageAudit.totalMismatches must be a non-null number"
-    $ddMismatches = [long]$ddMismatchProp.Value
+    $ddRaw = if ($null -ne $ddMismatchProp) { $ddMismatchProp.Value } else { $null }
+    $ddIsExactInt = ($null -ne $ddRaw) -and (
+        ($ddRaw -is [int]) -or ($ddRaw -is [long]) -or ($ddRaw -is [int16]) -or ($ddRaw -is [sbyte]) -or
+        ($ddRaw -is [byte]) -or ($ddRaw -is [uint16]) -or ($ddRaw -is [uint32]) -or ($ddRaw -is [uint64]) -or
+        (($ddRaw -is [decimal]) -and ($ddRaw -eq [decimal]::Truncate($ddRaw)) -and ($ddRaw -ge [long]::MinValue) -and ($ddRaw -le [long]::MaxValue)) -or
+        ((($ddRaw -is [double]) -or ($ddRaw -is [float])) -and
+         -not [double]::IsNaN([double]$ddRaw) -and -not [double]::IsInfinity([double]$ddRaw) -and
+         ([double]$ddRaw -eq [math]::Truncate([double]$ddRaw)) -and
+         ([double]$ddRaw -ge -9223372036854775808.0) -and ([double]$ddRaw -lt 9223372036854775808.0))
+    )
+    Assert-True $ddIsExactInt "10B report directDamageAudit.totalMismatches must be an exact integer (got '$ddRaw')"
+    Assert-True ($ddRaw -eq 0) "10B Gate 5 directDamageAudit mismatches == 0 (got '$ddRaw')"
+    $ddMismatches = [long]$ddRaw
     Assert-Equal 0 $ddMismatches "10B Gate 5 directDamageAudit mismatches == 0"
     $gateVerdicts = "coverage=$($doc.gates.coverageGate), aggro=$($doc.gates.aggroGate), thief=$($doc.gates.thiefGate), calib=$($doc.gates.calibGate), mechanic=$($doc.gates.mechanicGate), directDamage=$ddGate"
     return "SelfTests PASS + full offline stratified certification $expectedCount/$expectedCount replays across $($doc.byMap.Count) maps / $($doc.byMapDifficulty.Count) map-diff cells / $($doc.byMapVariantDifficulty.Count) variant triples (gates=[$gateVerdicts], mechanicMismatches=$($doc.mechanicAudit.totalMismatches), ddMismatches=$ddMismatches, aggro=$($doc.aggressiveDeterministic.hits)/$($doc.aggressiveDeterministic.total), thief=$($doc.thiefDeterministic.hits)/$($doc.thiefDeterministic.total), |z|<=$($doc.gates.worstAbsZ), networkAttempts=0)"

@@ -1961,7 +1961,7 @@ namespace MonsterPathPredictor.Tests
                 detailSeq[ti] = (int)computeDetail.Invoke(null, new object[] { 2, 1, (ti + 1) * 4.0, 4.0 });
             Assert.Equal(new[] { 1, 0, 1, 0 }, detailSeq);
 
-            // R15-L1: Sub-pixel viewport shrink (242 -> 241.25) must miss the pagination plan cache.
+            // R15-L1: Any viewport or max-height change (242 -> 241.25 and 242 -> 241.9995) must miss the pagination plan cache.
             object fracEntry = Activator.CreateInstance(entryType, nonPublic: true);
             entryType.GetField("SourceText").SetValue(fracEntry, "FracCard");
             entryType.GetField("BaseFont").SetValue(fracEntry, 9);
@@ -1976,6 +1976,8 @@ namespace MonsterPathPredictor.Tests
             cacheList.Add(fracEntry);
             Assert.NotNull(findPlan.Invoke(renderer, new object[] { "FracCard", 9, false, false, 260f, 230f, 320f, 242f, riskStyle, LandingThreatSeverity.High, true, false }));
             Assert.Null(findPlan.Invoke(renderer, new object[] { "FracCard", 9, false, false, 260f, 230f, 320f, 241.25f, riskStyle, LandingThreatSeverity.High, true, false }));
+            Assert.Null(findPlan.Invoke(renderer, new object[] { "FracCard", 9, false, false, 260f, 229.9995f, 320f, 241.9995f, riskStyle, LandingThreatSeverity.High, true, false }));
+            Assert.Null(findPlan.Invoke(renderer, new object[] { "FracCard", 9, false, false, 260f, 230f, 320f, 241.9995f, riskStyle, LandingThreatSeverity.High, true, false }));
 
             // R15-L2: Zero-visible frame ages and trims 48 cached plans down to 32 inactive entries.
             cacheList.Clear();
@@ -2021,9 +2023,147 @@ namespace MonsterPathPredictor.Tests
             }
             for (int c = 0; c < 3; c++)
             {
-                Assert.True(counts[c, 0] > 0, $"Card {c} starved of detail page 0 (counts={counts[c, 0]},{counts[c, 1]})");
-                Assert.True(counts[c, 1] > 0, $"Card {c} starved of detail page 1 (counts={counts[c, 0]},{counts[c, 1]})");
+                Assert.Equal(15, counts[c, 0]);
+                Assert.Equal(75, counts[c, 1]);
             }
+
+            // R15-H1 recheck: single 4s interruption (t=0 2p, t=4 1p, t=8..119 2p) + multi-frame per bucket must stay (28,28) across buckets 8..119.
+            var singleCounts = new int[3, 2];
+            for (int b = 0; b < 120; b++)
+            {
+                double tSec = b * 4.0;
+                bool hasNeighbor = b != 1;
+                int pc = OverlayPlacement.PartitionSameTileStackGroupsInto(
+                    pScratch, tile, -1, szList, prefYs, 4f, 6f, 20f, 76f, 320f, 240f,
+                    hasNeighbor ? neighborPlaced : Array.Empty<LayoutRect>(),
+                    Array.Empty<LayoutRect>(),
+                    hasNeighbor ? neighborMarkers : soloMarkers);
+                int detail = (int)computeDetail.Invoke(null, new object[] { 2, pc, tSec, 4.0 });
+                int pageIdx = 0;
+                if (pc > 1)
+                {
+                    int modP = (int)computePage.Invoke(null, new object[] { pc, tSec, 4.0 });
+                    pageIdx = (int)selectFair.Invoke(renderer, new object[] { 771, 3, pc, pScratch.Pages, tSec, modP, true });
+                    int repeatIdx = (int)selectFair.Invoke(renderer, new object[] { 771, 3, pc, pScratch.Pages, tSec + 0.5, modP, true });
+                    Assert.Equal(pageIdx, repeatIdx);
+                }
+                if (b >= 8)
+                {
+                    foreach (var sub in pScratch.Pages[pageIdx])
+                        for (int k = 0; k < sub.Count; k++)
+                            singleCounts[sub.StartIndex + k, detail]++;
+                }
+            }
+            for (int c = 0; c < 3; c++)
+            {
+                Assert.Equal(28, singleCounts[c, 0]);
+                Assert.Equal(28, singleCounts[c, 1]);
+            }
+
+            // R15-H1 recheck: periodic [2p, 1p, 2p, 2p] (mask 0xD) must not starve card 2 of detail page 0, and steady 2p stays exact modPage.
+            var maskDCounts = new int[3, 2];
+            for (int b = 0; b < 120; b++)
+            {
+                double tSec = b * 4.0;
+                bool hasNeighbor = ((0xD >> (b % 4)) & 1) == 1;
+                int pc = OverlayPlacement.PartitionSameTileStackGroupsInto(
+                    pScratch, tile, -1, szList, prefYs, 4f, 6f, 20f, 76f, 320f, 240f,
+                    hasNeighbor ? neighborPlaced : Array.Empty<LayoutRect>(),
+                    Array.Empty<LayoutRect>(),
+                    hasNeighbor ? neighborMarkers : soloMarkers);
+                int detail = (int)computeDetail.Invoke(null, new object[] { 2, pc, tSec, 4.0 });
+                int pageIdx = 0;
+                if (pc > 1)
+                {
+                    int modP = (int)computePage.Invoke(null, new object[] { pc, tSec, 4.0 });
+                    pageIdx = (int)selectFair.Invoke(renderer, new object[] { 772, 3, pc, pScratch.Pages, tSec, modP, true });
+                }
+                foreach (var sub in pScratch.Pages[pageIdx])
+                    for (int k = 0; k < sub.Count; k++)
+                        maskDCounts[sub.StartIndex + k, detail]++;
+            }
+            for (int c = 0; c < 3; c++)
+            {
+                Assert.Equal(15, maskDCounts[c, 0]);
+                Assert.Equal(60, maskDCounts[c, 1]);
+            }
+            int steadyPc = OverlayPlacement.PartitionSameTileStackGroupsInto(
+                pScratch, tile, -1, szList, prefYs, 4f, 6f, 20f, 76f, 320f, 240f,
+                neighborPlaced, Array.Empty<LayoutRect>(), neighborMarkers);
+            Assert.Equal(2, steadyPc);
+            for (int b = 0; b < 120; b++)
+            {
+                double tSec = b * 4.0;
+                int modP = (int)computePage.Invoke(null, new object[] { 2, tSec, 4.0 });
+                int chosen = (int)selectFair.Invoke(renderer, new object[] { 773, 3, 2, pScratch.Pages, tSec, modP, true });
+                int repeat = (int)selectFair.Invoke(renderer, new object[] { 773, 3, 2, pScratch.Pages, tSec + 0.016, modP, true });
+                Assert.Equal(modP, chosen);
+                Assert.Equal(modP, repeat);
+            }
+
+            // R15-H1 recheck: ResolveGroupDetailPeriod uses exact group LCM (3-page cards & 14-page overflow) with pure commit=false.
+            object MakePlan(int nPages)
+            {
+                object pl = Activator.CreateInstance(entryType, nonPublic: true);
+                var arr = new string[nPages];
+                for (int i = 0; i < nPages; i++) arr[i] = $"p{i}";
+                entryType.GetField("Pages").SetValue(pl, (IReadOnlyList<string>)arr);
+                return pl;
+            }
+            prepList.Clear();
+            idxList.Clear();
+            object plan3 = MakePlan(3);
+            for (int i = 0; i < 3; i++)
+            {
+                object rest = Activator.CreateInstance(restType, defaultStyle, plan3, 0);
+                prepList.Add(Activator.CreateInstance(elemType, null, 774, tile, default(UnityEngine.Color), false, LandingThreatSeverity.High, 102f, rest));
+                idxList.Add(i);
+            }
+            var dc3Counts = new int[3, 3];
+            for (int b = 0; b < 180; b++)
+            {
+                double tSec = b * 4.0;
+                bool hasNeighbor = ((0xD >> (b % 4)) & 1) == 1;
+                int pc = OverlayPlacement.PartitionSameTileStackGroupsInto(
+                    pScratch, tile, -1, szList, prefYs, 4f, 6f, 20f, 76f, 320f, 240f,
+                    hasNeighbor ? neighborPlaced : Array.Empty<LayoutRect>(),
+                    Array.Empty<LayoutRect>(),
+                    hasNeighbor ? neighborMarkers : soloMarkers);
+                int detail = (int)computeDetail.Invoke(null, new object[] { 3, pc, tSec, 4.0 });
+                int pageIdx = 0;
+                if (pc > 1)
+                {
+                    int modP = (int)computePage.Invoke(null, new object[] { pc, tSec, 4.0 });
+                    int spec = (int)selectFair.Invoke(renderer, new object[] { 774, 3, pc, pScratch.Pages, tSec, modP, false });
+                    pageIdx = (int)selectFair.Invoke(renderer, new object[] { 774, 3, pc, pScratch.Pages, tSec, modP, true });
+                    Assert.Equal(spec, pageIdx);
+                }
+                foreach (var sub in pScratch.Pages[pageIdx])
+                    for (int k = 0; k < sub.Count; k++)
+                        dc3Counts[sub.StartIndex + k, detail]++;
+            }
+            for (int c = 0; c < 3; c++)
+                for (int d = 0; d < 3; d++)
+                    Assert.True(dc3Counts[c, d] > 0, $"dc=3 card {c} starved of detail {d}");
+            prepList.Clear();
+            idxList.Clear();
+            object plan14 = MakePlan(14);
+            for (int i = 0; i < 3; i++)
+            {
+                object rest = Activator.CreateInstance(restType, defaultStyle, plan14, 0);
+                prepList.Add(Activator.CreateInstance(elemType, null, 775, tile, default(UnityEngine.Color), false, LandingThreatSeverity.High, 102f, rest));
+                idxList.Add(i);
+            }
+            Assert.Equal(14, (int)rt.GetMethod("ResolveGroupDetailPeriod", flags).Invoke(renderer, new object[] { 775, 3 }));
+            int pc14 = OverlayPlacement.PartitionSameTileStackGroupsInto(
+                pScratch, tile, -1, szList, prefYs, 4f, 6f, 20f, 76f, 320f, 240f,
+                neighborPlaced, Array.Empty<LayoutRect>(), neighborMarkers);
+            Assert.Equal(2, pc14);
+            int spec14 = (int)selectFair.Invoke(renderer, new object[] { 775, 3, 2, pScratch.Pages, 13 * 8.0, 0, false });
+            int real14 = (int)selectFair.Invoke(renderer, new object[] { 775, 3, 2, pScratch.Pages, 13 * 8.0, 0, true });
+            Assert.Equal(spec14, real14);
+            prepList.Clear();
+            idxList.Clear();
 
             // R14-M1 companion check: DashedOverlayRenderer carries SnappedPlacementOrigin in _landingCardLastOrigin and prunes it with _landingCardLastSlot.
             var slotMapField = rt.GetField("_landingCardLastSlot", flags);

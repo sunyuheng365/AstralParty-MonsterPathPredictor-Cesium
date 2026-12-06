@@ -62,6 +62,7 @@ try {
         "$ExpectedModId/$ExpectedModId.json",
         "$ExpectedModId/config.json"
     )
+    $extractedBytesByName = @{}
     $zip = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
     try {
         $actualEntries = @($zip.Entries | ForEach-Object { $_.FullName } | Sort-Object)
@@ -76,10 +77,125 @@ try {
             $outPath = Join-Path $extractDir ($exp -replace '/', '\')
             [System.IO.Directory]::CreateDirectory((Split-Path -Parent $outPath)) | Out-Null
             [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $outPath, $true)
+            $extractedBytesByName[$exp] = [System.IO.File]::ReadAllBytes($outPath)
         }
     } finally {
         $zip.Dispose()
     }
+
+    # 0. Explicitly verify IEEE 802.3 CRC-32 in BOTH central-directory and local-file headers (Astra R14 M4):
+    # .NET Framework's ZipArchive (Windows PowerShell 5.1) does not verify stored entry CRC-32 on extraction.
+    if (-not ('MppZipCrcVerifier' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Text;
+
+public static class MppZipCrcVerifier
+{
+    private static readonly uint[] Table = BuildTable();
+    private static uint[] BuildTable()
+    {
+        var t = new uint[256];
+        for (uint i = 0; i < 256; i++)
+        {
+            uint c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1u) != 0 ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+            t[i] = c;
+        }
+        return t;
+    }
+
+    public static uint ComputeCrc32(byte[] data)
+    {
+        uint crc = 0xFFFFFFFFu;
+        for (int i = 0; i < data.Length; i++)
+            crc = Table[(crc ^ data[i]) & 0xFFu] ^ (crc >> 8);
+        return crc ^ 0xFFFFFFFFu;
+    }
+
+    public static string VerifyArchiveCrcs(byte[] zipBytes, IDictionary<string, byte[]> extractedByName)
+    {
+        int eocd = -1;
+        int minOff = Math.Max(0, zipBytes.Length - 65557);
+        for (int i = zipBytes.Length - 22; i >= minOff; i--)
+        {
+            if (BitConverter.ToUInt32(zipBytes, i) == 0x06054B50u)
+            {
+                int commentLen = BitConverter.ToUInt16(zipBytes, i + 20);
+                if (i + 22 + commentLen == zipBytes.Length) { eocd = i; break; }
+            }
+        }
+        if (eocd < 0) return "Missing ZIP End-of-Central-Directory record";
+        int cdCount = BitConverter.ToUInt16(zipBytes, eocd + 10);
+        uint cdSize = BitConverter.ToUInt32(zipBytes, eocd + 12);
+        uint cdOff = BitConverter.ToUInt32(zipBytes, eocd + 16);
+        if ((long)cdOff + cdSize > eocd) return "Invalid ZIP central directory bounds";
+        int pos = (int)cdOff;
+        int end = (int)(cdOff + cdSize);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int idx = 0; idx < cdCount; idx++)
+        {
+            if (pos + 46 > end || BitConverter.ToUInt32(zipBytes, pos) != 0x02014B50u)
+                return "Malformed ZIP central directory header at index " + idx;
+            ushort flags = BitConverter.ToUInt16(zipBytes, pos + 8);
+            uint cdCrc = BitConverter.ToUInt32(zipBytes, pos + 16);
+            uint cdCompSize = BitConverter.ToUInt32(zipBytes, pos + 20);
+            uint cdUncompSize = BitConverter.ToUInt32(zipBytes, pos + 24);
+            int nameLen = BitConverter.ToUInt16(zipBytes, pos + 28);
+            int extraLen = BitConverter.ToUInt16(zipBytes, pos + 30);
+            int cmtLen = BitConverter.ToUInt16(zipBytes, pos + 32);
+            uint lfhOff = BitConverter.ToUInt32(zipBytes, pos + 42);
+            if (pos + 46 + nameLen + extraLen + cmtLen > end)
+                return "Truncated ZIP central directory entry at index " + idx;
+            var enc = (flags & 0x0800) != 0 ? Encoding.UTF8 : Encoding.ASCII;
+            string name = enc.GetString(zipBytes, pos + 46, nameLen);
+            if (!seen.Add(name)) return "Duplicate ZIP central directory entry: " + name;
+            byte[] payload;
+            if (!extractedByName.TryGetValue(name, out payload))
+                return "Unexpected ZIP central directory entry: " + name;
+            if ((uint)payload.Length != cdUncompSize)
+                return "Uncompressed size mismatch for " + name;
+            uint actualCrc = ComputeCrc32(payload);
+            if (actualCrc != cdCrc)
+                return string.Format("Central directory CRC-32 mismatch for {0} (header=0x{1:X8}, actual=0x{2:X8})", name, cdCrc, actualCrc);
+            if ((long)lfhOff + 30 > zipBytes.Length || BitConverter.ToUInt32(zipBytes, (int)lfhOff) != 0x04034B50u)
+                return "Malformed local file header for " + name;
+            ushort lfhFlags = BitConverter.ToUInt16(zipBytes, (int)lfhOff + 6);
+            int lfhNameLen = BitConverter.ToUInt16(zipBytes, (int)lfhOff + 26);
+            int lfhExtraLen = BitConverter.ToUInt16(zipBytes, (int)lfhOff + 28);
+            if ((lfhFlags & 0x0008) == 0)
+            {
+                uint lfhCrc = BitConverter.ToUInt32(zipBytes, (int)lfhOff + 14);
+                if (actualCrc != lfhCrc)
+                    return string.Format("Local file header CRC-32 mismatch for {0} (header=0x{1:X8}, actual=0x{2:X8})", name, lfhCrc, actualCrc);
+            }
+            else
+            {
+                long ddPos = (long)lfhOff + 30 + lfhNameLen + lfhExtraLen + cdCompSize;
+                if (ddPos + 12 > zipBytes.Length) return "Truncated data descriptor for " + name;
+                int sigOff = BitConverter.ToUInt32(zipBytes, (int)ddPos) == 0x08074B50u ? 4 : 0;
+                if (ddPos + sigOff + 12 > zipBytes.Length) return "Truncated data descriptor for " + name;
+                uint ddCrc = BitConverter.ToUInt32(zipBytes, (int)ddPos + sigOff);
+                if (actualCrc != ddCrc)
+                    return string.Format("Data descriptor CRC-32 mismatch for {0} (header=0x{1:X8}, actual=0x{2:X8})", name, ddCrc, actualCrc);
+            }
+            pos += 46 + nameLen + extraLen + cmtLen;
+        }
+        if (seen.Count != extractedByName.Count)
+            return "Central directory entry count mismatch";
+        return null;
+    }
+}
+'@
+    }
+    $rawZipBytes = [System.IO.File]::ReadAllBytes($ZipPath)
+    $crcMap = New-Object 'System.Collections.Generic.Dictionary[string,byte[]]' ([System.StringComparer]::Ordinal)
+    foreach ($kv in $extractedBytesByName.GetEnumerator()) {
+        $crcMap[$kv.Key] = [byte[]]$kv.Value
+    }
+    $crcErr = [MppZipCrcVerifier]::VerifyArchiveCrcs($rawZipBytes, $crcMap)
+    Assert-GateTrue ([string]::IsNullOrEmpty($crcErr)) "ZIP CRC-32 integrity check failed: $crcErr"
 
     $extDll = Join-Path $extractDir "$ExpectedModId\$ExpectedModId.dll"
     $extManifest = Join-Path $extractDir "$ExpectedModId\$ExpectedModId.json"
@@ -96,7 +212,7 @@ try {
     Assert-GateEqual $ExpectedSdkVersion $pkgJsonSdkVer "Packaged JSON sdkVersion"
 
     $configObj = [System.IO.File]::ReadAllText($extConfig, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-    Assert-GateTrue ($null -ne $configObj) "Packaged config.json must parse as valid JSON"
+    Assert-GateTrue ($null -ne $configObj -and ($configObj -is [System.Management.Automation.PSCustomObject])) "Packaged config.json must parse as a JSON object root"
 
     # 2. Verify packaged DLL PE header, AssemblyVersion, FileVersion, and ProductVersion
     $dllBytes = [System.IO.File]::ReadAllBytes($extDll)
@@ -166,7 +282,12 @@ try {
     Assert-GateEqual ([string]$manifestObj.id) ([string]$sdkManifestObj.id) "SDK-serialized ModManifest id vs packaged JSON"
     Assert-GateEqual ([string]$manifestObj.name) ([string]$sdkManifestObj.name) "SDK-serialized ModManifest name vs packaged JSON"
     Assert-GateEqual ([string]$manifestObj.author) ([string]$sdkManifestObj.author) "SDK-serialized ModManifest author vs packaged JSON"
+    Assert-GateEqual ([string]$manifestObj.description) ([string]$sdkManifestObj.description) "SDK-serialized ModManifest description vs packaged JSON"
     Assert-GateEqual ([string]$manifestObj.permissions) ([string]$sdkManifestObj.permissions) "SDK-serialized ModManifest permissions vs packaged JSON"
+    $pkgPlatforms = @($manifestObj.platforms | ForEach-Object { [string]$_ })
+    $sdkPlatforms = @($sdkManifestObj.platforms | ForEach-Object { [string]$_ })
+    Assert-GateTrue ($pkgPlatforms.Count -gt 0) "Packaged JSON platforms must be a non-empty array"
+    Assert-GateEqual ($pkgPlatforms -join ',') ($sdkPlatforms -join ',') "SDK-serialized ModManifest platforms vs packaged JSON"
 
     # Invoke actual compiled MonsterPathController.Version getter from the packaged DLL
     $ctrlType = $extModAsm.GetType("MonsterPathPredictor.Runtime.MonsterPathController", $true)
@@ -179,8 +300,10 @@ try {
     Assert-GateEqual $sdkVer $ctrlVersion "In-game MonsterPathController.Version vs SDK ModManifest version"
     Assert-GateEqual $pkgJsonVer $ctrlVersion "In-game MonsterPathController.Version vs packaged JSON version"
 
-    # 4. Optional source consistency checks (blocks residual stale source drift when invoked from package.ps1)
-    if (-not [string]::IsNullOrWhiteSpace($CsprojPath) -and (Test-Path -LiteralPath $CsprojPath -PathType Leaf)) {
+    # 4. Optional source consistency checks (fail loudly if caller explicitly supplied a missing path, Astra R14 L2)
+    $hasCsprojParam = $PSBoundParameters.ContainsKey('CsprojPath') -or -not [string]::IsNullOrWhiteSpace($CsprojPath)
+    if ($hasCsprojParam) {
+        Assert-GateTrue (-not [string]::IsNullOrWhiteSpace($CsprojPath) -and (Test-Path -LiteralPath $CsprojPath -PathType Leaf)) "Explicit -CsprojPath not found: '$CsprojPath'"
         [xml]$csprojXml = Get-Content -LiteralPath $CsprojPath -Raw -Encoding UTF8
         $pgNodes = @($csprojXml.Project.PropertyGroup)
         $csprojVer = ""
@@ -202,16 +325,23 @@ try {
             Assert-GateEqual $ExpectedSdkVersion $csprojSdkVer "Csproj <ModSdkVersion>"
         }
     }
-    if (-not [string]::IsNullOrWhiteSpace($SourceManifestPath) -and (Test-Path -LiteralPath $SourceManifestPath -PathType Leaf)) {
+    $hasSourceManifestParam = $PSBoundParameters.ContainsKey('SourceManifestPath') -or -not [string]::IsNullOrWhiteSpace($SourceManifestPath)
+    if ($hasSourceManifestParam) {
+        Assert-GateTrue (-not [string]::IsNullOrWhiteSpace($SourceManifestPath) -and (Test-Path -LiteralPath $SourceManifestPath -PathType Leaf)) "Explicit -SourceManifestPath not found: '$SourceManifestPath'"
         $srcManifestObj = [System.IO.File]::ReadAllText($SourceManifestPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
         Assert-ThreePartVersion ([string]$srcManifestObj.version) "Source MonsterPathPredictor.json version"
         Assert-GateEqual $ExpectedVersion ([string]$srcManifestObj.version) "Source MonsterPathPredictor.json version"
         Assert-GateEqual $ExpectedSdkVersion ([string]$srcManifestObj.sdkVersion) "Source MonsterPathPredictor.json sdkVersion"
     }
 
+    $refSdkInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($sdkDllPath)
+    $refSdkVer = (([string]$refSdkInfo.ProductVersion) -split '\+', 2)[0]
+    if ([string]::IsNullOrWhiteSpace($refSdkVer)) {
+        $refSdkVer = "$($refSdkInfo.FileMajorPart).$($refSdkInfo.FileMinorPart).$($refSdkInfo.FileBuildPart)"
+    }
     $zipSha256 = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash
-    Write-Host ("VERIFIED_RELEASE_ZIP: version={0} modManifest={1} controllerVersion={2} packageJson={3} productVersion={4} sdkVersion={5} sha256={6}" -f `
-        $ExpectedVersion, $sdkVer, $ctrlVersion, $pkgJsonVer, $productVerFull, $sdkCompatVer, $zipSha256)
+    Write-Host ("VERIFIED_RELEASE_ZIP: version={0} modManifest={1} controllerVersion={2} packageJson={3} productVersion={4} sdkVersion={5} refSdkVersion={6} sha256={7}" -f `
+        $ExpectedVersion, $sdkVer, $ctrlVersion, $pkgJsonVer, $productVerFull, $sdkCompatVer, $refSdkVer, $zipSha256)
     exit 0
 } finally {
     if ($null -ne $resolveHandler) {

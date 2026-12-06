@@ -1,1 +1,3 @@
 tests/MonsterPathPredictor.Tests/Unicode15_1_GraphemeBreakTest.txt text eol=lf
+src/MonsterPathPredictor/config.json text eol=lf
+src/MonsterPathPredictor/MonsterPathPredictor.json text eol=lf

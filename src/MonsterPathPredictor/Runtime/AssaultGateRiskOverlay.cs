@@ -1118,24 +1118,62 @@ namespace MonsterPathPredictor.Runtime
             return created;
         }
 
+        private static readonly FieldInfo MonsterItemCounterField = FindOptionalMonsterItemField("com_Counter");
+        private static readonly FieldInfo MonsterItemAttrField = FindOptionalMonsterItemField("attr");
+        private static readonly FieldInfo MonsterItemAtkIconField = FindOptionalMonsterItemField("com_AtkIcon");
+        private static readonly FieldInfo MonsterItemAtkTextField = FindOptionalMonsterItemField("txt_ATK");
+        private static readonly FieldInfo MonsterItemDefIconField = FindOptionalMonsterItemField("com_DefIcon");
+        private static readonly FieldInfo MonsterItemDefTextField = FindOptionalMonsterItemField("txt_DEF");
+        private static readonly FieldInfo MonsterItemBuffListField = FindOptionalMonsterItemField("list_buff");
+        private static readonly FieldInfo MonsterItemShowBuffField = FindOptionalMonsterItemField("btn_showBuff");
+
+        private static FieldInfo FindOptionalMonsterItemField(string name)
+        {
+            try
+            {
+                return typeof(UIButton_MonsterItem).GetField(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static GObject ReadOptionalMonsterItemChild(FieldInfo field, UIButton_MonsterItem btn)
+        {
+            if (field == null || btn == null) return null;
+            try
+            {
+                return field.GetValue(btn) as GObject;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         private static void CollectObstacleRects(UIButton_MonsterItem btn, List<AssaultGateRect> outRects)
         {
             outRects.Clear();
+            // Universal UIButton_MonsterItem fields present on both CN and INT 3.2.0/3.3.0 row layouts.
             AddObstacleIfVisible(btn.txt_Name, btn, outRects);
             AddObstacleIfVisible(btn.txt_Ordin, btn, outRects);
             AddObstacleIfVisible(btn.txt_curLife, btn, outRects);
             AddObstacleIfVisible(btn.txt_maxLife, btn, outRects);
-            AddObstacleIfVisible(btn.com_Counter, btn, outRects);
-            bool attrVisible = btn.attr == null || (!btn.attr.isDisposed && btn.attr.visible);
+            // Newer row children absent on older INT snapshots (e.g. 3.2.0-116): look up via cached FieldInfo so
+            // preparing CollectObstacleRects never throws MissingFieldException (Astra R14 H2).
+            AddObstacleIfVisible(ReadOptionalMonsterItemChild(MonsterItemCounterField, btn), btn, outRects);
+            var attrObj = ReadOptionalMonsterItemChild(MonsterItemAttrField, btn);
+            bool attrVisible = attrObj == null || (!attrObj.isDisposed && attrObj.visible);
             if (attrVisible)
             {
-                AddObstacleIfVisible(btn.com_AtkIcon, btn, outRects);
-                AddObstacleIfVisible(btn.txt_ATK, btn, outRects);
-                AddObstacleIfVisible(btn.com_DefIcon, btn, outRects);
-                AddObstacleIfVisible(btn.txt_DEF, btn, outRects);
+                AddObstacleIfVisible(ReadOptionalMonsterItemChild(MonsterItemAtkIconField, btn), btn, outRects);
+                AddObstacleIfVisible(ReadOptionalMonsterItemChild(MonsterItemAtkTextField, btn), btn, outRects);
+                AddObstacleIfVisible(ReadOptionalMonsterItemChild(MonsterItemDefIconField, btn), btn, outRects);
+                AddObstacleIfVisible(ReadOptionalMonsterItemChild(MonsterItemDefTextField, btn), btn, outRects);
             }
-            AddObstacleIfVisible(btn.list_buff, btn, outRects);
-            AddObstacleIfVisible(btn.btn_showBuff, btn, outRects);
+            AddObstacleIfVisible(ReadOptionalMonsterItemChild(MonsterItemBuffListField, btn), btn, outRects);
+            AddObstacleIfVisible(ReadOptionalMonsterItemChild(MonsterItemShowBuffField, btn), btn, outRects);
         }
 
         private static void AddObstacleIfVisible(GObject obj, GComponent root, List<AssaultGateRect> outRects)

@@ -1830,6 +1830,34 @@ namespace MonsterPathPredictor.Tests
             Assert.Same(pooledBox, slotType.GetField("Box").GetValue(adopted));
             Assert.Single(slotsDict);
         }
+
+        [Fact]
+        public void AstraR14_CollectObstacleRects_AvoidsHardFieldRefsToOptionalNewerMonsterItemFields()
+        {
+            var mi = typeof(AssaultGateRiskOverlay).GetMethod("CollectObstacleRects", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.NotNull(mi);
+            var optional = new HashSet<string>(StringComparer.Ordinal)
+            {
+                "com_Counter", "attr", "com_AtkIcon", "txt_ATK",
+                "com_DefIcon", "txt_DEF", "list_buff", "btn_showBuff"
+            };
+            var il = mi.GetMethodBody().GetILAsByteArray();
+            for (int i = 0; i < il.Length; i++)
+            {
+                if (il[i] == 0x7B && i + 4 < il.Length) // ldfld
+                {
+                    int tok = BitConverter.ToInt32(il, i + 1);
+                    try
+                    {
+                        var f = mi.Module.ResolveField(tok);
+                        if (f != null && f.DeclaringType == typeof(UIButton_MonsterItem))
+                            Assert.DoesNotContain(f.Name, optional);
+                    }
+                    catch { }
+                    i += 4;
+                }
+            }
+        }
 #endif
     }
 }

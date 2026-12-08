@@ -312,7 +312,7 @@ namespace MonsterPathPredictor.Core
                                     {
                                         int c0 = Math.Max(0, targetPlayer.CrimeNum);
                                         int cMin = c0 > earlierCrimeLossUpper ? (c0 - earlierCrimeLossUpper) : 0;
-                                        int cMax = (!targetPlayer.HasCompleteBuffInventory || earlierCrimeGainUnbounded)
+                                        int cMax = (!targetPlayer.HasRawCrimeNum || !targetPlayer.HasCompleteBuffInventory || earlierCrimeGainUnbounded)
                                             ? int.MaxValue
                                             : (c0 > int.MaxValue - earlierCrimeGainUpper ? int.MaxValue : c0 + earlierCrimeGainUpper);
                                         baseDmgMin = MonsterDiceModel.GetTrendyMageBaseDamage(cMax);
@@ -1427,6 +1427,7 @@ namespace MonsterPathPredictor.Core
             string craneCasterName = string.Empty;
 
             var primaryState = initialState;
+            bool anyDynamicCrimeShiftPossible = false;
 
             for (int mi = 0; mi < eligibleMonsters.Count; mi++)
             {
@@ -1436,6 +1437,12 @@ namespace MonsterPathPredictor.Core
                 ddStepsByMonster[mi] = ddStep;
                 ddStepsNoActorCombat[mi] = LandingDirectDamageSimulator.AdvanceOneMonster(
                     ddCtxNoActorCombat, mi, item.EvalState, item.DisplayName, hypotheticalPlayers);
+                if (item.EvalState.HeroId == MonsterDiceModel.HeroIdLibraryWarden_1067 &&
+                    (!item.EvalState.RequiresCrimeTarget || !item.EvalState.HasCompleteBuffInventory) &&
+                    !(item.EvalState.HasHp && item.EvalState.Hp <= 0))
+                {
+                    anyDynamicCrimeShiftPossible = true;
+                }
                 ddStepCanDamageActor[mi] = ddCtx.ByMonsterIdx.TryGetValue(mi, out var ddAccMi) &&
                                            (ddAccMi.MaxDmgWhenHit > 0 || ddAccMi.HasUnresolvedUpperBound);
                 bool isPinata = item.EvalState.HeroId == MonsterDiceModel.HeroIdPinata_1040;
@@ -1535,6 +1542,7 @@ namespace MonsterPathPredictor.Core
                 bool bestHigherWasFromAltSkillBranch = false;
                 string bestHigherCauseLabel = string.Empty;
                 bool hasReduction = false;
+                bool promotedBaselineFromAltCrime = false;
                 LandingMonsterThreatEntry worstReductionEntry = null;
                 SkillSimulationState reductionState = primaryState;
 
@@ -2124,6 +2132,161 @@ namespace MonsterPathPredictor.Core
                             {
                                 walkActorFromUnknownBorn = true;
                             }
+                            // Astra v1.4.5 R1 #1: When an earlier revealed/incomplete-buff Warden (106702) or 1067/1068/1069
+                            // combat may have shifted any player's CrimeNum across the 0 / >0 boundary, also route restricted
+                            // (RequiresCrimeTarget) monsters over every alternative feasible zero/positive crime mask!
+                            if (item.EvalState.RequiresCrimeTarget && anyDynamicCrimeShiftPossible &&
+                                br.EffectiveDistribution.CanMove && !wState.IsActorTeleportDestinationUnknown &&
+                                ddCtx.Frontier.Count > 0)
+                            {
+                                var basePl = GetPlayersFor(wState);
+                                int pCount = Math.Min(basePl.Count, 8);
+                                uint origCrimeMask = 0u, flipMask = 0u;
+                                for (int bi2 = 0; bi2 < pCount; bi2++)
+                                {
+                                    var bp = basePl[bi2];
+                                    if (bp == null || !bp.IsAlive || (bp.HasHp && bp.Hp <= 0) || bp.IsConfirmedAbsent || bp.IsPresenceQuarantined) continue;
+                                    if (bp.CrimeNum > 0) origCrimeMask |= (1u << bi2);
+                                    int ddIdx = -1;
+                                    for (int pi2 = 0; pi2 < ddCtx.PlayerMeta.Length; pi2++)
+                                    {
+                                        if (ddCtx.PlayerMeta[pi2].PlayerId == bp.PlayerId) { ddIdx = pi2; break; }
+                                    }
+                                    if (ddIdx < 0) continue;
+                                    bool canZ = false, canP = false;
+                                    for (int hi2 = 0; hi2 < ddCtx.Frontier.Count; hi2++)
+                                    {
+                                        var dps = ddCtx.Frontier[hi2].Players[ddIdx];
+                                        if (!dps.CanBeAlive) continue;
+                                        if (dps.CrimeMin <= 0) canZ = true;
+                                        if (dps.CrimeMax > 0) canP = true;
+                                        if (canZ && canP) break;
+                                    }
+                                    bool origP = bp.CrimeNum > 0;
+                                    if ((origP && canZ) || (!origP && canP)) flipMask |= (1u << bi2);
+                                }
+                                if (flipMask != 0u)
+                                {
+                                    var flipBits = new List<int>(8);
+                                    for (int bi2 = 0; bi2 < pCount; bi2++)
+                                        if ((flipMask & (1u << bi2)) != 0u) flipBits.Add(bi2);
+                                    int altComb = flipBits.Count <= 4 ? (1 << flipBits.Count) : 16;
+                                    bool strippedBaseExact = false;
+                                    bool hadBaseEnc = walkEncounters != null && walkEncounters.Count > 0;
+                                    for (int cm = 1; cm < altComb; cm++)
+                                    {
+                                        uint altMask = origCrimeMask;
+                                        for (int fb = 0; fb < flipBits.Count; fb++)
+                                            if ((cm & (1 << fb)) != 0) altMask ^= (1u << flipBits[fb]);
+                                        if (altMask == origCrimeMask) continue;
+                                        var altPlayers = new List<TrackedPlayer>(basePl.Count);
+                                        for (int bi2 = 0; bi2 < basePl.Count; bi2++)
+                                        {
+                                            var bp = basePl[bi2];
+                                            if (bp == null) { altPlayers.Add(null); continue; }
+                                            int targetLand = bi2 == localPlayerIdx ? br.EffectiveActorLandId : bp.LandId;
+                                            int wantCrime = bi2 < 8 && (altMask & (1u << bi2)) != 0u ? Math.Max(1, bp.CrimeNum) : 0;
+                                            if (targetLand != bp.LandId || (wantCrime > 0) != (bp.CrimeNum > 0))
+                                            {
+                                                var cp = ClonePlayerAtLand(bp, targetLand, bp.IsAlive);
+                                                cp.CrimeNum = wantCrime;
+                                                altPlayers.Add(cp);
+                                            }
+                                            else altPlayers.Add(bp);
+                                        }
+                                        var altEval = ComputeFirstContactCached(
+                                            board, mi, item.EvalState, altPlayers, localPlayerId,
+                                            br.EffectiveActorLandId, br.EffectiveDistribution.MaxSteps, collectEncounterGroups: true);
+                                        var altGrouped = BuildGroupedEntry(
+                                            item, altEval, br.EffectiveDistribution, "前序罪证变化",
+                                            wState.IsActorTeleported, wState.IsActorTeleportDestinationUnknown, false);
+                                        if (!actorStealthNoCombat && !preWalkActorGuarDead)
+                                        {
+                                            if (altGrouped != null && altGrouped.HasPositiveSupport)
+                                            {
+                                                if (baselineEntry == null || !baselineEntry.HasPositiveSupport)
+                                                {
+                                                    baselineEntry = CloneEntryWithReduction(
+                                                        altGrouped, "前序罪证变化", 0.0, double.NegativeInfinity, false, minExact: false, isReduction: false);
+                                                    hasReduction = true;
+                                                    promotedBaselineFromAltCrime = true;
+                                                    worstReductionEntry = null;
+                                                }
+                                                else if (IsStrictlyHigherOutcome(altGrouped, baselineEntry))
+                                                {
+                                                    var prevMinE = hasReduction ? worstReductionEntry : baselineEntry;
+                                                    baselineEntry = CloneEntryWithReduction(
+                                                        altGrouped, "前序罪证变化",
+                                                        prevMinE != null ? prevMinE.MinAttackProbabilityAcrossReachableStates : 0.0,
+                                                        prevMinE != null ? prevMinE.MinAttackLogProbabilityAcrossReachableStates : double.NegativeInfinity,
+                                                        prevMinE != null && prevMinE.MinAcrossReachableHasPositiveSupport,
+                                                        minExact: false, isReduction: false);
+                                                    hasReduction = true;
+                                                    worstReductionEntry = prevMinE;
+                                                }
+                                            }
+                                            else if (baselineEntry != null && baselineEntry.HasPositiveSupport)
+                                            {
+                                                hasReduction = true;
+                                                worstReductionEntry = null;
+                                            }
+                                            if (altGrouped != null && baselineEntry != null && CompareEntryLowerBound(altGrouped, baselineEntry) < 0)
+                                            {
+                                                if (!hasReduction || (worstReductionEntry != null && CompareEntryLowerBound(altGrouped, worstReductionEntry) < 0))
+                                                    worstReductionEntry = altGrouped;
+                                                hasReduction = true;
+                                            }
+                                        }
+                                        bool altHadAnyEnc = false;
+                                        if (altEval != null && altEval.EncounterDefenderGroups != null)
+                                        {
+                                            for (int gi2 = 0; gi2 < altEval.EncounterDefenderGroups.Count; gi2++)
+                                            {
+                                                var grp = altEval.EncounterDefenderGroups[gi2];
+                                                if (grp == null || grp.Count == 0) continue;
+                                                bool gAct = false; ulong gTm = 0UL;
+                                                for (int di2 = 0; di2 < grp.Count; di2++)
+                                                {
+                                                    long dpid = grp[di2];
+                                                    if (dpid == localPlayerId) { if (!actorStealthNoCombat && !preWalkActorGuarDead) gAct = true; }
+                                                    else if (teammateBitById.TryGetValue(dpid, out int tbit) && tbit >= 0 && tbit < 63) gTm |= (1UL << tbit);
+                                                }
+                                                if (gAct || gTm != 0UL)
+                                                {
+                                                    altHadAnyEnc = true;
+                                                    if (!strippedBaseExact && walkEncounters != null)
+                                                    {
+                                                        for (int wi2 = 0; wi2 < walkEncounters.Count; wi2++)
+                                                            walkEncounters[wi2] = new LandingDirectDamageSimulator.ExternalCombatEncounter(
+                                                                walkEncounters[wi2].ActorHit, walkEncounters[wi2].TeammateMask, -1.0,
+                                                                walkEncounters[wi2].HasEarlierStackedDefender, walkEncounters[wi2].EarlierStackedTeammateMask);
+                                                        strippedBaseExact = true;
+                                                    }
+                                                    walkEncounters ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(4);
+                                                    if (!hadBaseEnc)
+                                                    {
+                                                        walkEncounters.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(false, 0UL, -1.0));
+                                                        hadBaseEnc = true;
+                                                    }
+                                                    walkEncounters.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(gAct, gTm, -1.0));
+                                                }
+                                            }
+                                        }
+                                        if (!altHadAnyEnc && walkEncounters != null && walkEncounters.Count > 0)
+                                        {
+                                            if (!strippedBaseExact)
+                                            {
+                                                for (int wi2 = 0; wi2 < walkEncounters.Count; wi2++)
+                                                    walkEncounters[wi2] = new LandingDirectDamageSimulator.ExternalCombatEncounter(
+                                                        walkEncounters[wi2].ActorHit, walkEncounters[wi2].TeammateMask, -1.0,
+                                                        walkEncounters[wi2].HasEarlierStackedDefender, walkEncounters[wi2].EarlierStackedTeammateMask);
+                                                strippedBaseExact = true;
+                                            }
+                                            walkEncounters.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(false, 0UL, -1.0));
+                                        }
+                                    }
+                                }
+                            }
                             if (walkEncounters != null && walkEncounters.Count > 0)
                             {
                                 RecordCombatWorldEncounters(wState, br.EffectiveActorLandId, walkEncounters.ToArray());
@@ -2171,7 +2334,7 @@ namespace MonsterPathPredictor.Core
                     // pre-walk death cannot certify an exact 100% baseline hit!
                     double entryMaxAliveNoHit = isPinata ? 1.0 : ddStepsNoActorCombat[mi].ActorMaxAliveProbability;
                     bool canCertifyBaselineAlive = !(preWalkActorPossDead && (ddCtxNoActorCombat.HasUnexpandedUnknownHpInterval || ddCtxNoActorCombat.FrontierOverflowUnresolved));
-                    if (canCertifyBaselineAlive && baselineEntry.BaselineIsExactCertain && entryMaxAliveNoHit >= 1.0 - 1e-12 && prevMaxAliveForAny >= 1.0 - 1e-12)
+                    if (canCertifyBaselineAlive && !promotedBaselineFromAltCrime && baselineEntry.BaselineIsExactCertain && entryMaxAliveNoHit >= 1.0 - 1e-12 && prevMaxAliveForAny >= 1.0 - 1e-12)
                         baselineAnyCertain = true;
 
                     double effectiveMinP = baselineEntry.MinAttackProbabilityAcrossReachableStates;
@@ -2327,6 +2490,12 @@ namespace MonsterPathPredictor.Core
                         }
                     }
                     int stepAttackerHeroId = eligibleMonsters[mi].EvalState != null ? eligibleMonsters[mi].EvalState.HeroId : 0;
+                    if (stepAttackerHeroId == MonsterDiceModel.HeroIdSinTeapot_1069 ||
+                        stepAttackerHeroId == MonsterDiceModel.HeroIdLibraryWarden_1067 ||
+                        stepAttackerHeroId == MonsterDiceModel.HeroIdLibraryGuard_1068)
+                    {
+                        anyDynamicCrimeShiftPossible = true;
+                    }
                     LandingDirectDamageSimulator.ApplyExternalCombatUncertainty(
                         ddCtx, stepCombatWorlds,
                         recordExpectedAttacks: combatStepHasEntry,
@@ -4278,11 +4447,34 @@ namespace MonsterPathPredictor.Core
                 }
                 if (eligibleMonsters[mi].CanInitiateCombat)
                 {
-                    int limit = (int)Math.Min(20L, Math.Max(12L, eligibleMonsters[mi].Distribution.MaxSteps + 6L));
+                    bool isCrimeCombatant =
+                        m.HeroId == MonsterDiceModel.HeroIdSinTeapot_1069 ||
+                        m.HeroId == MonsterDiceModel.HeroIdLibraryWarden_1067 ||
+                        m.HeroId == MonsterDiceModel.HeroIdLibraryGuard_1068;
+                    long rawLimit = Math.Max(12L, eligibleMonsters[mi].Distribution.MaxSteps + 6L);
+                    int limit = isCrimeCombatant
+                        ? (int)Math.Min(Math.Max(20L, (long)board.Count), rawLimit)
+                        : (int)Math.Min(20L, rawLimit);
                     var combatSet = CollectDirectedNeighborhood(board, m.CurrentLandId, limit, m.FromLandId);
+                    if (isCrimeCombatant)
+                    {
+                        // Astra v1.4.5 R1 #2: Partition destinations by crime-mutating combat reachability so the
+                        // 256-destination cap never silently collapses a Teapot/Guard/Warden-reachable Born tile
+                        // with an unreachable tile of identical skill-range signature!
+                        sigSets.Add(combatSet);
+                        int exactSteps = (int)Math.Min((long)board.Count, Math.Max(0L, eligibleMonsters[mi].Distribution.MaxSteps));
+                        if (exactSteps > 0 && exactSteps != limit)
+                            sigSets.Add(CollectDirectedNeighborhood(board, m.CurrentLandId, exactSteps, m.FromLandId));
+                    }
+                    bool anyCrimeTileSkipped = false;
                     foreach (int cid in combatSet)
                     {
                         if (result.Count < 256) AddDest(cid);
+                        else if (isCrimeCombatant) anyCrimeTileSkipped = true;
+                    }
+                    if (anyCrimeTileSkipped && ((players != null && players.Count > 1) || (m.FrontNodeIds != null && m.FrontNodeIds.Length > 0)))
+                    {
+                        budgetExceeded = true;
                     }
                 }
             }
@@ -5458,6 +5650,10 @@ namespace MonsterPathPredictor.Core
             // partitions); when a genuine dense >256-node board exhausts the reverse-BFS budget, sample unanimity
             // cannot prove either KO certainty, so suppress BOTH certainty flags and widen conservatively!
             bool effCraneLethalCertain = !bornSignatureBudgetExceeded && allCraneLethalCertain;
+            if (!bornSignatureBudgetExceeded && mergedAnyDd && mergedDdMinLong > 0L)
+            {
+                mergedCertainDd = true;
+            }
 
             if (bornSignatureBudgetExceeded)
             {
@@ -5709,19 +5905,35 @@ namespace MonsterPathPredictor.Core
                     bool anyWidened = false;
                     Dictionary<int, bool> boardHasPairBeyondMinCache = null;
                     int earlier1069CombatCount = 0;
+                    int earlierCrimeGainUpper = 0;
+                    bool earlierCrimeGainUnbounded = false;
 
                     for (int oi = 0; oi < orderedStates.Length; oi++)
                     {
                         var om = orderedStates[oi];
                         if (om == null) continue;
-                        if (!om.IsDormantSleeping &&
-                            !(om.HasHp && om.Hp <= 0) &&
-                            om.HeroId == MonsterDiceModel.HeroIdSinTeapot_1069 &&
-                            om.InitiatesMovementCombat &&
-                            om.DiceMode != MonsterDiceMode.ImmovableZero &&
-                            earlier1069CombatCount < int.MaxValue)
+                        if (!om.IsDormantSleeping && !(om.HasHp && om.Hp <= 0))
                         {
-                            earlier1069CombatCount++;
+                            if (om.HeroId == MonsterDiceModel.HeroIdLibraryWarden_1067 &&
+                                (!om.RequiresCrimeTarget || !om.HasCompleteBuffInventory) &&
+                                earlierCrimeGainUpper < int.MaxValue)
+                            {
+                                earlierCrimeGainUpper++;
+                            }
+                            if (om.InitiatesMovementCombat && om.DiceMode != MonsterDiceMode.ImmovableZero)
+                            {
+                                if (om.HeroId == MonsterDiceModel.HeroIdSinTeapot_1069)
+                                {
+                                    if (earlier1069CombatCount < int.MaxValue) earlier1069CombatCount++;
+                                    earlierCrimeGainUnbounded = true;
+                                }
+                                else if ((om.HeroId == MonsterDiceModel.HeroIdLibraryWarden_1067 ||
+                                          om.HeroId == MonsterDiceModel.HeroIdLibraryGuard_1068) &&
+                                         earlierCrimeGainUpper < int.MaxValue)
+                                {
+                                    earlierCrimeGainUpper++;
+                                }
+                            }
                         }
                         if (oi < firstCraneIdx) continue;
                         if (om.HeroId == MonsterDiceModel.HeroIdCrane_1045 ||
@@ -5820,6 +6032,7 @@ namespace MonsterPathPredictor.Core
                             continue;
 
                         int baseMax;
+                        int? explicitMinWhenHit = null;
                         bool unresolvedUpper = false;
                         int maxHits = 1;
                         int skillId = MonsterDiceModel.GetModeledActiveSkillId(om.HeroId);
@@ -5833,17 +6046,61 @@ namespace MonsterPathPredictor.Core
                                 break;
                             case MonsterDiceModel.HeroIdJellyMage_1022: baseMax = MonsterDiceModel.JellyMissileDamage; break;
                             case MonsterDiceModel.HeroIdTrendyMage_1076:
+                            {
+                                int baseMin1076;
                                 if (rawSelf != null && rawSelf.HasCrimeNum)
                                 {
                                     int c0 = Math.Max(0, rawSelf.CrimeNum);
                                     int cMin = c0 > earlier1069CombatCount ? (c0 - earlier1069CombatCount) : 0;
+                                    int cMax = (!rawSelf.HasRawCrimeNum || !rawSelf.HasCompleteBuffInventory || earlierCrimeGainUnbounded)
+                                        ? int.MaxValue
+                                        : (c0 > int.MaxValue - earlierCrimeGainUpper ? int.MaxValue : c0 + earlierCrimeGainUpper);
                                     baseMax = MonsterDiceModel.GetTrendyMageBaseDamage(cMin);
+                                    baseMin1076 = MonsterDiceModel.GetTrendyMageBaseDamage(cMax);
                                 }
                                 else
                                 {
                                     baseMax = MonsterDiceModel.ShadowMissileBaseDamage;
+                                    baseMin1076 = MonsterDiceModel.ShadowMissileMinBaseDamage;
+                                }
+                                if (rawSelf != null)
+                                {
+                                    bool hasUncondMinus = rawSelf.HasSkillDamageMinusOne &&
+                                        !rawSelf.HasWhetstoneBuff && !rawSelf.HasWhetstoneActiveBuff && !rawSelf.HasNancyFirewallBuff;
+                                    int extraFlat = rawSelf.SkillDamageExtraFlatReduction > 0 ? rawSelf.SkillDamageExtraFlatReduction : 0;
+                                    if (rawSelf.HasPartner306ReduceBuff && extraFlat < int.MaxValue) extraFlat++;
+                                    if (rawSelf.HasSkillDamageMinusOneConditional && !rawSelf.HasWhetstoneBuff && !rawSelf.HasNancyFirewallBuff && extraFlat < int.MaxValue) extraFlat++;
+                                    int vStacks = rawSelf.SkillDamageVulnStacks > 0 ? rawSelf.SkillDamageVulnStacks : (rawSelf.HasSkillDamageVuln ? 1 : 0);
+                                    MonsterDiceModel.GetFeasibleSkillDamageBounds(
+                                        baseDamage: baseMin1076,
+                                        hasCompleteBuffInventory: rawSelf.HasCompleteBuffInventory,
+                                        hasActiveShield1071101: rawSelf.HasSkillDamageInvuln,
+                                        hasMapMinusTwo8000001: rawSelf.HasMapDamageMinusTwo,
+                                        hasUnconditionalMinusOne: hasUncondMinus,
+                                        hasWhetstone50082: rawSelf.HasWhetstoneBuff,
+                                        hasWhetstoneActive5008202: rawSelf.HasWhetstoneActiveBuff,
+                                        preHpMin: 1,
+                                        preHpMax: rawSelf.HasHp ? Math.Max(1, rawSelf.Hp) : 0,
+                                        maxHp: rawSelf.MaxHp,
+                                        hasNancyFirewall1201202: rawSelf.HasNancyFirewallBuff,
+                                        hasNancyPassive1201301: rawSelf.HasNancyPvePassiveBuff,
+                                        distanceSteps: MonsterDiceModel.ShadowMissileMinExclusiveRange + 1,
+                                        hasVulnPlusOne2000801: rawSelf.HasSkillDamageVuln,
+                                        hasTrueCulpritPlusTwo10671302: rawSelf.HasTrueCulpritMark,
+                                        allowUnobservedTrueCulprit: true,
+                                        allowUnobservedMapMinusTwo: true,
+                                        extraFlatReduction: extraFlat,
+                                        vulnPlusOneStacks: vStacks,
+                                        out int minHit1076,
+                                        out _);
+                                    explicitMinWhenHit = minHit1076;
+                                }
+                                else
+                                {
+                                    explicitMinWhenHit = 0;
                                 }
                                 break;
+                            }
                             case MonsterDiceModel.HeroIdDreamAzusa_1026: baseMax = MonsterDiceModel.DreamDiscardDamage; break;
                             case MonsterDiceModel.HeroIdLoudmouth_1031: baseMax = MonsterDiceModel.LoudmouthDamage; break;
                             case MonsterDiceModel.HeroIdOmen_1038:
@@ -5886,11 +6143,21 @@ namespace MonsterPathPredictor.Core
                         if (existingIdx >= 0)
                         {
                             var ex = mergedDdEntries[existingIdx];
-                            if (totalCasterMax > ex.MaxDamage || (unresolvedUpper && !ex.HasUnresolvedUpperBound))
+                            bool growUpper = totalCasterMax > ex.MaxDamage || (unresolvedUpper && !ex.HasUnresolvedUpperBound);
+                            bool dropLower = explicitMinWhenHit.HasValue && explicitMinWhenHit.Value < ex.MinDamage;
+                            if (growUpper || dropLower)
                             {
+                                int newMin = explicitMinWhenHit.HasValue
+                                    ? Math.Min(ex.MinDamage, explicitMinWhenHit.Value)
+                                    : 0;
+                                if (newMin < ex.MinDamage)
+                                {
+                                    long delta = (long)ex.MinDamage - newMin;
+                                    mergedDdMinLong = mergedDdMinLong > delta ? (mergedDdMinLong - delta) : 0L;
+                                }
                                 mergedDdEntries[existingIdx] = new LandingDirectDamageEntry(
                                     ex.MonsterId, ex.MonsterName, ex.HeroId, ex.SkillId,
-                                    ex.ActionOrderRank, ex.DistanceSteps, 0, Math.Max(ex.MaxDamage, totalCasterMax),
+                                    ex.ActionOrderRank, ex.DistanceSteps, newMin, Math.Max(ex.MaxDamage, totalCasterMax),
                                     1.0, 0.0, 1.0, false,
                                     ex.HasUnresolvedUpperBound || unresolvedUpper,
                                     isCertain: false, isUncertain: true,
@@ -5898,8 +6165,11 @@ namespace MonsterPathPredictor.Core
                                     isUnconditionalLowHpGawu: ex.IsUnconditionalLowHpGawu, teleportsToBorn: ex.TeleportsToBorn,
                                     conditionNote: string.IsNullOrEmpty(ex.ConditionNote) ? "传送落点待确认" : ex.ConditionNote)
                                 {
-                                    SourceMonsterIndex = ex.SourceMonsterIndex
+                                    SourceMonsterIndex = ex.SourceMonsterIndex,
+                                    MinDamageLong = Math.Min(ex.MinDamageLong, (long)newMin)
                                 };
+                                mergedUncertainDd = true;
+                                mergedCertainDd = false;
                                 anyWidened = true;
                             }
                         }

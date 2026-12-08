@@ -442,6 +442,136 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(0.5, pEntry.HitProbabilityMax, 6);
             Assert.Equal(4, seqRes.TotalDirectDamageMin); // either 4 (Pirate) or 6 (1076)
             Assert.Equal(6, seqRes.TotalDirectDamageMax);
+            // Astra R1 #4: Guaranteed 4..6 aggregate direct damage MUST set HasCertainDirectDamage=true and rank >= Medium (not Low)!
+            Assert.True(seqRes.HasCertainDirectDamage);
+            Assert.True(seqRes.Severity >= LandingThreatSeverity.Medium);
+        }
+
+        [Fact]
+        public void TrendyMage1076_AstraR1_DynamicCrimeRouting_IntervalTie_Modifiers_AndBuffOnlyCrime()
+        {
+            var board = BuildLineBoard(10);
+            var ctx = new LandingEvaluationContext { MapId = 82016, Difficulty = 2 };
+
+            // Astra R1 #1: Zero-crime actor@7, revealed Warden 1067 (rank 1), restricted Guard 1068@6 facing 7 (rank 2), Mage 1076@0 (rank 3).
+            // If 106702 fires, Guard 1068 CAN attack actor (0..1 expected attacks), and counter-killing it raises crime to 2 -> Mage dmg [4, 6]!
+            var revWarden = MakeMonster(67, 1067, 1, rank: 1, combat: false, requiresCrime: false, completeBuffs: true);
+            var resGuard = MakeMonster(68, 1068, 6, rank: 2, combat: true, requiresCrime: true, completeBuffs: true);
+            resGuard.FrontNodeIds = new[] { 7 };
+            var mage3 = MakeMonster(76, 1076, 0, rank: 3);
+            var r1 = LandingThreatPredictor.EvaluateCandidate(
+                board, new[] { revWarden, resGuard, mage3 },
+                new[] { MakePlayer(1, 0, 7, hp: 10, maxHp: 10, crime: 0) }, 1, 7, 6, false, ctx);
+            Assert.Contains(r1.Entries, e => e.MonsterId == 68 && e.AttackProbability > 0.99 && e.MinAttackProbabilityAcrossReachableStates < 1e-6);
+            Assert.True(r1.ExpectedAttackCount >= 1.0 - 1e-6);
+            Assert.Equal(0.0, r1.ExpectedAttackCountMin, 6);
+            Assert.False(r1.Entries.Single(e => e.MonsterId == 68).IsExactCertain);
+            var r1Mage = Assert.Single(r1.DirectDamageEntries);
+            Assert.Equal(4, r1Mage.MinDamage);
+            Assert.Equal(6, r1Mage.MaxDamage);
+
+            // Astra R1 #5: Actor@8 HP=10, teammate@7 HP=16; revealed Warden + Mage #1 (deals 5 or 6 to tm -> [10, 11]) + Mage #2.
+            // Mage #2 hits actor with 0% (vs 11 HP) or 50% (vs 10 HP) -> EXACT [0.0, 0.5], NOT [0.0, 1.0]!
+            var mageA = MakeMonster(761, 1076, 0, rank: 2);
+            var mageB = MakeMonster(762, 1076, 0, rank: 3);
+            var tm16 = MakePlayer(1, 0, 7, hp: 16, maxHp: 16, crime: 0);
+            var act10 = MakePlayer(2, 1, 8, hp: 10, maxHp: 10, crime: 0);
+            var r5 = LandingThreatPredictor.EvaluateCandidate(
+                board, new[] { revWarden, mageA, mageB }, new[] { tm16, act10 }, 2, 8, 6, false, ctx);
+            var m2Entry = r5.DirectDamageEntries.Single(e => e.MonsterId == 762);
+            Assert.Equal(0.0, m2Entry.HitProbabilityMin, 6);
+            Assert.Equal(0.5, m2Entry.HitProbabilityMax, 6);
+
+            // Astra R1 #6a: Sole target with crime=6 and incomplete buffs -> dmg [0, 5], MUST NOT be HasCertainDirectDamage!
+            var soleInc = MakePlayer(1, 0, 7, hp: 10, maxHp: 10, crime: 6, hasCrime: true, completeBuffs: false);
+            var r6a = LandingThreatPredictor.EvaluateCandidate(
+                board, new[] { MakeMonster(76, 1076, 0, rank: 1) }, new[] { soleInc }, 1, 7, 6, false, ctx);
+            var r6aEntry = Assert.Single(r6a.DirectDamageEntries);
+            Assert.Equal(0, r6aEntry.MinDamage);
+            Assert.Equal(5, r6aEntry.MaxDamage);
+            Assert.True(r6aEntry.IsUncertain);
+            Assert.False(r6aEntry.IsCertain);
+            Assert.False(r6a.HasCertainDirectDamage);
+
+            // Astra R1 #6b: Exact 2-way tie where ONLY teammate's crime is unknown -> actor entry stays exact 50% / 6 dmg (IsUncertain == false)!
+            var tmUnkC = MakePlayer(1, 0, 7, hp: 10, maxHp: 10, crime: 0, hasCrime: false, completeBuffs: true);
+            var actKnownC = MakePlayer(2, 1, 8, hp: 10, maxHp: 10, crime: 0, hasCrime: true, completeBuffs: true);
+            var r6b = LandingThreatPredictor.EvaluateCandidate(
+                board, new[] { MakeMonster(76, 1076, 0, rank: 1) }, new[] { tmUnkC, actKnownC }, 2, 8, 6, false, ctx);
+            var r6bEntry = Assert.Single(r6b.DirectDamageEntries);
+            Assert.Equal(6, r6bEntry.MinDamage);
+            Assert.Equal(6, r6bEntry.MaxDamage);
+            Assert.Equal(0.5, r6bEntry.HitProbabilityMin, 6);
+            Assert.Equal(0.5, r6bEntry.HitProbabilityMax, 6);
+            Assert.False(r6bEntry.IsUncertain);
+
+            // Astra R1 #7: Buff-only crime evidence (HasCrimeNum=true, HasRawCrimeNum=false, completeBuffs=true, CrimeNum=2)
+            // establishes CrimeMin=2 (max base dmg 4) while leaving CrimeMax unbounded (min base dmg 1)!
+            var buffOnly = MakePlayer(1, 0, 7, hp: 10, maxHp: 10, crime: 2, hasCrime: true, completeBuffs: true);
+            buffOnly.HasRawCrimeNum = false;
+            var r7Entry = Assert.Single(LandingThreatPredictor.EvaluateCandidate(
+                board, new[] { MakeMonster(76, 1076, 0, rank: 1) }, new[] { buffOnly }, 1, 7, 6, false, ctx).DirectDamageEntries);
+            Assert.Equal(1, r7Entry.MinDamage);
+            Assert.Equal(4, r7Entry.MaxDamage);
+            Assert.True(r7Entry.IsUncertain);
+        }
+
+        [Fact]
+        public void TrendyMage1076_AstraR1_Board282CapAndOverflowLowerBoundWidening()
+        {
+            var ctx = new LandingEvaluationContext { MapId = 82016, Difficulty = 2 };
+            // Astra R1 #2: 282-node board where tile 280 is at dist 7 from Mage@0 and reachable by Teapot@279 (crime=3 -> 1..4 dmg).
+            var nodes = new LandNodeSnapshot[282];
+            var from0 = new List<int>(270) { 1 };
+            for (int k = 8; k < 279; k++) from0.Add(k);
+            nodes[0] = new LandNodeSnapshot(0, from0.ToArray());
+            for (int i = 1; i <= 5; i++) nodes[i] = new LandNodeSnapshot(i, new[] { i + 1 });
+            nodes[6] = new LandNodeSnapshot(6, new[] { 7, 280 });
+            nodes[7] = new LandNodeSnapshot(7, Array.Empty<int>());
+            for (int k = 8; k < 279; k++) nodes[k] = new LandNodeSnapshot(k, Array.Empty<int>());
+            nodes[279] = new LandNodeSnapshot(279, new[] { 280 });
+            nodes[280] = new LandNodeSnapshot(280, new[] { 281 });
+            nodes[281] = new LandNodeSnapshot(281, Array.Empty<int>());
+            var b282 = new BoardGraph(nodes);
+            var crane = MakeMonster(45, 1045, 0, rank: 1);
+            var teapot = MakeMonster(69, 1069, 279, rank: 2, combat: true);
+            var mage = MakeMonster(76, 1076, 0, rank: 3);
+            var actorC3 = MakePlayer(1, 0, 0, hp: 10, maxHp: 10, crime: 3, bornLandId: -1);
+            var r2 = LandingThreatPredictor.EvaluateCandidate(
+                b282, new[] { crane, teapot, mage }, new[] { actorC3 }, 1, 0, 6, false, ctx);
+            var r2Mage = r2.DirectDamageEntries.Single(e => e.HeroId == 1076);
+            Assert.Equal(1, r2Mage.MinDamage);
+            Assert.Equal(4, r2Mage.MaxDamage);
+
+            // Astra R1 #3: Overflow fallback MUST widen existing 1076 entry MinDamage 6 -> 1 when earlier Teapot exists,
+            // even though MaxDamage is already 6!
+            var combine = typeof(LandingThreatPredictor).GetMethod(
+                "CombineUnknownActorBornSummaries",
+                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+            Assert.NotNull(combine);
+            var b8 = BuildLineBoard(9);
+            var actorC0 = MakePlayer(1, 0, 0, hp: 10, maxHp: 10, crime: 0, bornLandId: 7);
+            var crane1 = MakeMonster(45, 1045, 0, rank: 1);
+            var teapot2 = MakeMonster(69, 1069, 2, rank: 2, combat: true);
+            var mage3 = MakeMonster(76, 1076, 0, rank: 3);
+            var sampleHit6 = LandingThreatPredictor.EvaluateCandidate(
+                b8, new[] { crane1, mage3 }, new[] { actorC0 }, 1, 0, 6, false, ctx);
+            // Fix SourceMonsterIndex to 2 to match orderedStates=[crane1, teapot2, mage3].
+            var origE = sampleHit6.DirectDamageEntries.Single(e => e.HeroId == 1076);
+            origE.SourceMonsterIndex = 2;
+            Assert.Equal(6, origE.MinDamage);
+            Assert.Equal(6, origE.MaxDamage);
+            var merged = (LandingTileThreatSummary)combine.Invoke(null, new object[]
+            {
+                new List<LandingTileThreatSummary> { sampleHit6 }, b8, new[] { crane1, teapot2, mage3 },
+                actorC0, new LandingCandidateSpec(0, default(LandingCandidateKind)), new List<int> { 7 }, 2, 6, false, "P1",
+                true, new[] { actorC0 }, null, null, null, null, false, null, false, null, false
+            });
+            var mE = merged.DirectDamageEntries.Single(e => e.HeroId == 1076);
+            Assert.Equal(1, mE.MinDamage);
+            Assert.Equal(6, mE.MaxDamage);
+            Assert.False(mE.IsCertain);
+            Assert.True(mE.IsUncertain);
         }
     }
 }

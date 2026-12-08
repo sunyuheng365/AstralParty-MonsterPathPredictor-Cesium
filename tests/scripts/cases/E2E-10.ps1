@@ -600,7 +600,7 @@ public static class MppE2E10Gate5JsonScanner
     }
     Assert-True ($ddMismatches -eq $sumDdSkillMismatches) "10B directDamageAudit.totalMismatches must equal sum of skill mismatches"
 
-    # Match ReplayCertifier ReportWriter.HasRequiredDirectDamageCoverage (all 12 skills & 23 conditional branches).
+    # Match ReplayCertifier ReportWriter.HasRequiredDirectDamageCoverage (all 13 skills & 26 conditional branches).
     $requiredDdSubChecks = [ordered]@{
         'pirate1004'      = @('hitMatch', 'negSleepOrCd')
         'halberd1010'     = @('hitMatch')
@@ -614,6 +614,7 @@ public static class MppE2E10Gate5JsonScanner
         'gawu1071'        = @('hitMarked', 'hitUncondLowHp', 'negHighHpUnmarked', 'negUnmarkedOrRange')
         'dino1072'        = @('hitMatch')
         'bear1073'        = @('hitMatch', 'negCd')
+        'trendy1076'      = @('hitMatch', 'hitTieMatch', 'negInRange6Safe')
     }
     $hasAllRequiredDdCoverage = $true
     foreach ($reqSkill in $requiredDdSubChecks.Keys) {

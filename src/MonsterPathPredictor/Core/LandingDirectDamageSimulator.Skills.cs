@@ -668,6 +668,210 @@ namespace MonsterPathPredictor.Core
                 }
 
                 bool canHaveNoHitBranch = isUncCast || !anyGuaranteedEligible;
+                // Astra v1.4.5 R1 #5: For uniform random tie-break skills (1076), branch epistemically over
+                // the EXACT feasible highest-HP tied subsets T ⊆ winners (existence of H in common alive range
+                // strictly above every guaranteed-alive, guaranteed-in-range rival outside T), then split each
+                // tied set T stochastically with uniform weight 1/|T| under the same EpistemicPath!
+                if (randomHpTieBreak && winners.Count > 1 && winners.Count <= 6)
+                {
+                    int wCount = winners.Count;
+                    int maxMask = (1 << wCount) - 1;
+                    var feasibleSets = new List<(int Mask, int LoH, int HiH, bool HasFiniteHi, int Count, bool HasActor)>(maxMask);
+                    for (int mask = 1; mask <= maxMask; mask++)
+                    {
+                        int loH = 1;
+                        int hiH = int.MaxValue;
+                        bool hasFiniteHi = false;
+                        int cnt = 0;
+                        bool hasActor = false;
+                        for (int wi = 0; wi < wCount; wi++)
+                        {
+                            if ((mask & (1 << wi)) == 0) continue;
+                            cnt++;
+                            int pIdx = winners[wi].Idx;
+                            if (pIdx == 0) hasActor = true;
+                            var simW = h.Players[pIdx];
+                            int wMin = Math.Max(1, simW.MinHp);
+                            if (wMin > loH) loH = wMin;
+                            if (simW.HasFiniteMaxHp)
+                            {
+                                hasFiniteHi = true;
+                                if (simW.MaxHp < hiH) hiH = simW.MaxHp;
+                            }
+                        }
+                        if (loH > hiH) continue;
+                        bool feasible = true;
+                        for (int b = 0; b < inRange.Count; b++)
+                        {
+                            var pb = inRange[b];
+                            bool inSet = false;
+                            for (int wi = 0; wi < wCount; wi++)
+                            {
+                                if ((mask & (1 << wi)) != 0 && winners[wi].Idx == pb.Idx) { inSet = true; break; }
+                            }
+                            if (inSet || !pb.GuaranteedInRange) continue;
+                            var simB = h.Players[pb.Idx];
+                            if (!simB.IsGuaranteedAlive) continue;
+                            int rMin = simB.HasHp ? simB.MinHp : Math.Max(1, simB.MinHp);
+                            if (rMin == int.MaxValue) { feasible = false; break; }
+                            if (rMin + 1 > loH) loH = rMin + 1;
+                            if (loH > hiH) { feasible = false; break; }
+                        }
+                        if (feasible) feasibleSets.Add((mask, loH, hiH, hasFiniteHi, cnt, hasActor));
+                    }
+
+                    if (feasibleSets.Count > 0)
+                    {
+                        int setChoices = feasibleSets.Count + (canHaveNoHitBranch ? 1 : 0);
+                        bool hasSetAmbiguity = setChoices > 1;
+                        if (hasSetAmbiguity)
+                        {
+                            stepUncertain = true;
+                            acc.AnyUncertain = true;
+                        }
+                        double setWeight = h.ProbabilityWeight / setChoices;
+                        int setForkId = hasSetAmbiguity ? ++ctx.NextEpistemicForkId : 0;
+                        int setOrd = 0;
+                        if (canHaveNoHitBranch)
+                        {
+                            var noCast = h.Clone();
+                            noCast.HasUncertainty = true;
+                            noCast.ProbabilityWeight = setWeight;
+                            if (setForkId > 0) noCast.EpistemicPath = AppendEpistemicStep(h.EpistemicPath, setForkId, setOrd++);
+                            if (!isUncCast)
+                            {
+                                for (int a = 0; a < inRange.Count; a++)
+                                {
+                                    var pa = inRange[a];
+                                    if (pa.GuaranteedInRange && !noCast.Players[pa.Idx].IsGuaranteedAlive)
+                                        MarkConditionedDead(ref noCast.Players[pa.Idx], pa.Idx);
+                                    else if (!pa.GuaranteedInRange && noCast.Players[pa.Idx].IsGuaranteedAlive && noCast.Players[pa.Idx].HasPositionUnknown)
+                                    {
+                                        PartitionUnknownPlayerTilesByRange(ctx, monster, noCast.Players[pa.Idx], out _, out var outTiles);
+                                        if (outTiles != null && outTiles.Count > 0) noCast.Players[pa.Idx].FeasibleUnknownTiles = outTiles;
+                                    }
+                                }
+                            }
+                            nextFrontier.Add(noCast);
+                            acc.AnyMiss = true;
+                            RecordStochasticWorldProb(acc, 0.0);
+                        }
+
+                        for (int fsi = 0; fsi < feasibleSets.Count; fsi++)
+                        {
+                            var fs = feasibleSets[fsi];
+                            var setPath = setForkId > 0 ? AppendEpistemicStep(h.EpistemicPath, setForkId, setOrd++) : h.EpistemicPath;
+                            double memberW = setWeight / fs.Count;
+                            double memberStoch = h.StochasticProb / fs.Count;
+                            RecordStochasticWorldProb(acc, fs.HasActor ? (1.0 / fs.Count) : 0.0);
+
+                            for (int wi = 0; wi < wCount; wi++)
+                            {
+                                if ((fs.Mask & (1 << wi)) == 0) continue;
+                                var w = winners[wi];
+                                var branch = h.Clone();
+                                branch.ProbabilityWeight = memberW;
+                                branch.StochasticProb = memberStoch;
+                                branch.EpistemicPath = setPath;
+
+                                for (int ti = 0; ti < wCount; ti++)
+                                {
+                                    if ((fs.Mask & (1 << ti)) == 0) continue;
+                                    int tIdx = winners[ti].Idx;
+                                    if (branch.Players[tIdx].HasPositionUnknown)
+                                    {
+                                        PartitionUnknownPlayerTilesByRange(ctx, monster, branch.Players[tIdx], out var inTiles, out _);
+                                        if (inTiles != null && inTiles.Count > 0) branch.Players[tIdx].FeasibleUnknownTiles = inTiles;
+                                    }
+                                    if (branch.Players[tIdx].MinHp < fs.LoH) branch.Players[tIdx].MinHp = fs.LoH;
+                                    if (fs.HasFiniteHi && (!branch.Players[tIdx].HasFiniteMaxHp || branch.Players[tIdx].MaxHp > fs.HiH))
+                                    {
+                                        branch.Players[tIdx].MaxHp = fs.HiH;
+                                        branch.Players[tIdx].HasFiniteMaxHp = true;
+                                    }
+                                    if (branch.Players[tIdx].HasHp && !branch.Players[tIdx].IsGuaranteedAlive)
+                                        branch.Players[tIdx].PossibleDead = false;
+                                }
+                                if (fs.HasFiniteHi)
+                                {
+                                    int capOther = fs.HiH - 1;
+                                    for (int b = 0; b < inRange.Count; b++)
+                                    {
+                                        var pb = inRange[b];
+                                        bool inSet = false;
+                                        for (int ti = 0; ti < wCount; ti++)
+                                        {
+                                            if ((fs.Mask & (1 << ti)) != 0 && winners[ti].Idx == pb.Idx) { inSet = true; break; }
+                                        }
+                                        if (inSet) continue;
+                                        var simB = branch.Players[pb.Idx];
+                                        if (!pb.GuaranteedInRange)
+                                        {
+                                            if (simB.IsGuaranteedAlive && simB.HasPositionUnknown &&
+                                                (simB.HasHp ? simB.MinHp : Math.Max(1, simB.MinHp)) >= fs.HiH)
+                                            {
+                                                PartitionUnknownPlayerTilesByRange(ctx, monster, simB, out _, out var outTiles);
+                                                if (outTiles != null && outTiles.Count > 0) branch.Players[pb.Idx].FeasibleUnknownTiles = outTiles;
+                                            }
+                                            continue;
+                                        }
+                                        if (capOther <= 0 || (simB.PossibleDead && capOther < simB.MinHp))
+                                        {
+                                            MarkConditionedDead(ref branch.Players[pb.Idx], pb.Idx);
+                                        }
+                                        else if (!simB.HasFiniteMaxHp || simB.MaxHp > capOther)
+                                        {
+                                            branch.Players[pb.Idx].MaxHp = capOther;
+                                            branch.Players[pb.Idx].HasFiniteMaxHp = true;
+                                            if (branch.Players[pb.Idx].MinHp > capOther) branch.Players[pb.Idx].MinHp = capOther;
+                                        }
+                                    }
+                                }
+
+                                var wSim = branch.Players[w.Idx];
+                                int wBaseMin = MonsterDiceModel.GetTrendyMageBaseDamage(wSim.CrimeMax);
+                                int wBaseMax = MonsterDiceModel.GetTrendyMageBaseDamage(wSim.CrimeMin);
+                                bool wBaseUncertain = baseUncertain || wBaseMin != wBaseMax;
+                                if (wBaseUncertain && w.Idx == 0)
+                                {
+                                    stepUncertain = true;
+                                    acc.AnyUncertain = true;
+                                }
+                                if (isUncCast || hasSetAmbiguity || wBaseUncertain || canHaveNoHitBranch)
+                                    branch.HasUncertainty = true;
+                                ResolvePartner306ReduceBounds(ctx, branch, w.Idx, out int p306Min, out int p306Max, monster);
+                                ApplySingleHitToPlayerBounds(ctx.PlayerMeta[w.Idx], ref branch.Players[w.Idx], wBaseMin, wBaseMax, w.Dist, ctx.MapId,
+                                    out int minD, out int maxD, out long minDLong, p306Min, p306Max, unboundedUpper, assumeSurvivesRound: true);
+                                if (w.Idx == 0)
+                                {
+                                    branch.ActorCumMinDmg = SaturatingAdd(branch.ActorCumMinDmg, minD);
+                                    branch.ActorCumMinDmgLong = SaturatingAddLong(branch.ActorCumMinDmgLong, minDLong);
+                                    branch.ActorCumMaxDmg = SaturatingAdd(branch.ActorCumMaxDmg, maxD);
+                                    branch.ActorAnyHit = true;
+                                    branch.HitByCurrentMonster = true;
+                                    RecordActorHitSample(acc, w.Dist, minD, maxD, memberW,
+                                        isUncertain: isUncCast || hasSetAmbiguity || wBaseUncertain || canHaveNoHitBranch || minD != maxD,
+                                        teleportsToBorn: false, appliesAttention: false, isUncondGawu: false, isPassThrough: false,
+                                        fromUncertainHistory: branch.HasAnyUncertainty,
+                                        minDLong: minDLong);
+                                    string effNote = GetDefaultSkillConditionNote(monster, wBaseUncertain, isUncCast);
+                                    if (string.IsNullOrEmpty(acc.ConditionNote) ||
+                                        (wBaseUncertain && acc.ConditionNote == "6格外最高血(罪证减伤)"))
+                                    {
+                                        acc.ConditionNote = effNote;
+                                    }
+                                }
+                                else
+                                {
+                                    acc.AnyMiss = true;
+                                }
+                                nextFrontier.Add(branch);
+                            }
+                        }
+                        continue;
+                    }
+                }
+
                 bool exactUniformTie = false;
                 bool actorInExactTie = false;
                 if (randomHpTieBreak && !canHaveNoHitBranch && winners.Count > 1)
@@ -893,8 +1097,11 @@ namespace MonsterPathPredictor.Core
                         if (wBaseMin != wBaseMax)
                         {
                             wBaseUncertain = true;
-                            stepUncertain = true;
-                            acc.AnyUncertain = true;
+                            if (w.Idx == 0)
+                            {
+                                stepUncertain = true;
+                                acc.AnyUncertain = true;
+                            }
                         }
                     }
                     if (isUncCast || ambiguousWinner || wBaseUncertain || canHaveNoHitBranch) branch.HasUncertainty = true;
@@ -3573,16 +3780,19 @@ namespace MonsterPathPredictor.Core
                     bool probInterval = hitProbMax - hitProbMin > 1e-12;
                     // Re-review #9 (#4): Hit-probability exactness depends on exact world hit bounds rather than
                     // unrelated surviving-HP uncertainty (damage/condition uncertainty still keeps uncertain = true).
+                    bool dmgRangeUncertain = minD != maxD || acc.HasUnresolvedUpperBound;
                     hasExactProb = acc.WorldHitAllExact && !probInterval;
-                    uncertain = acc.AnyUncertain || !hasExactProb;
+                    uncertain = acc.AnyUncertain || !hasExactProb || dmgRangeUncertain;
                     hitProb = hitProbMax;
                 }
                 else
                 {
+                    bool dmgRangeUncertain = minD != maxD || acc.HasUnresolvedUpperBound;
                     bool epistemicSplit = acc.AnyHitFromUncertainHistory &&
                         (acc.AnyMiss || (acc.HasStochasticSample && acc.MaxStochasticHitProb - acc.MinStochasticHitProb > 1e-12));
-                    uncertain = acc.AnyUncertain || epistemicSplit || ctx.FrontierOverflowUnresolved;
-                    if (!uncertain)
+                    bool probUncertain = acc.AnyUncertain || epistemicSplit || ctx.FrontierOverflowUnresolved;
+                    uncertain = probUncertain || dmgRangeUncertain;
+                    if (!probUncertain)
                     {
                         hitProb = acc.TotalWeightMass > 0.0
                             ? Math.Min(1.0, acc.HitProbMass / acc.TotalWeightMass)
@@ -3601,6 +3811,7 @@ namespace MonsterPathPredictor.Core
                         hasExactProb = false;
                     }
                 }
+                bool certainHit = !acc.AnyUncertain && hasExactProb && !acc.AnyMiss && hitProb >= 1.0 - 1e-12 && hitProbMin >= 1.0 - 1e-12;
                 bool certain = !uncertain && !acc.AnyMiss && hitProb >= 1.0 - 1e-12 && hitProbMin >= 1.0 - 1e-12;
                 int dist = acc.MinDist == int.MaxValue ? -1 : acc.MinDist;
 
@@ -3635,7 +3846,7 @@ namespace MonsterPathPredictor.Core
                 if (isImpactful)
                 {
                     res.HasAnyDirectDamage = true;
-                    if (certain) res.HasCertainDirectDamage = true;
+                    if (certain || (certainHit && acc.TeleportsToBorn)) res.HasCertainDirectDamage = true;
                     if (uncertain) res.HasUncertainDirectDamage = true;
                 }
             }
@@ -3679,6 +3890,13 @@ namespace MonsterPathPredictor.Core
             res.TotalMinDamageLong = hasTotalMinSample ? totalMinLong : 0L;
             res.TotalMinDamage = res.TotalMinDamageLong > int.MaxValue ? int.MaxValue : (int)res.TotalMinDamageLong;
             res.TotalMaxDamage = totalMax;
+            // Astra v1.4.5 R1 #4: When the completed frontier proves positive aggregate minimum damage across
+            // mutually exclusive casters (e.g. 50% 1076 for 6 dmg vs 50% Pirate 1004 for 4 dmg -> TotalMin=4),
+            // mark aggregate direct damage certain just like the portal merger does.
+            if (res.HasAnyDirectDamage && !ctx.FrontierOverflowUnresolved && res.TotalMinDamageLong > 0L)
+            {
+                res.HasCertainDirectDamage = true;
+            }
             // Player KO during the monster round and lethal warnings are disabled.
             res.LethalCertain = false;
             res.LethalRisk = false;

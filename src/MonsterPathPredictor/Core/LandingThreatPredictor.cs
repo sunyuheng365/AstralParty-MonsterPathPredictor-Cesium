@@ -996,6 +996,7 @@ namespace MonsterPathPredictor.Core
                 Gold = p.Gold,
                 CrimeNum = p.CrimeNum,
                 HasCrimeNum = p.HasCrimeNum,
+                HasRawCrimeNum = p.HasRawCrimeNum,
                 HasProblemStudentMark = p.HasProblemStudentMark,
                 HasMandarinDuckMark = p.HasMandarinDuckMark,
                 IsPresenceQuarantined = p.IsPresenceQuarantined
@@ -1782,7 +1783,8 @@ namespace MonsterPathPredictor.Core
                       .Append(p.IsPresenceQuarantined ? '1' : '0')
                       .Append(p.HasProblemStudentMark ? '1' : '0')
                       .Append(p.HasMandarinDuckMark ? '1' : '0')
-                      .Append(p.HasCrimeNum ? '1' : '0').Append(':')
+                      .Append(p.HasCrimeNum ? '1' : '0')
+                      .Append(p.HasRawCrimeNum ? '1' : '0').Append(':')
                       .Append(p.Gold).Append(':').Append(p.CrimeNum).Append(';');
                 }
             }

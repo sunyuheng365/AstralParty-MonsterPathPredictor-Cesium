@@ -144,7 +144,7 @@ namespace MonsterPathPredictor.Core
                     HandMin = p.HasHandCardCount ? Math.Max(0, p.HandCardCount) : 0,
                     HandMax = p.HasHandCardCount ? Math.Max(0, p.HandCardCount) : int.MaxValue,
                     CrimeMin = p.HasCrimeNum ? Math.Max(0, p.CrimeNum) : 0,
-                    CrimeMax = (p.HasCrimeNum && p.HasCompleteBuffInventory) ? Math.Max(0, p.CrimeNum) : int.MaxValue,
+                    CrimeMax = (p.HasCrimeNum && p.HasRawCrimeNum && p.HasCompleteBuffInventory) ? Math.Max(0, p.CrimeNum) : int.MaxValue,
                     PossibleDead = !initAlive,
                     DirectDamagePossibleDead = false,
                     DirectDamageGuaranteedDead = false

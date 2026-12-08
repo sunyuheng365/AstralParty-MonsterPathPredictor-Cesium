@@ -5446,6 +5446,16 @@ namespace MonsterPathPredictor.ReplayCertifier
                 s135.MechanicAudit.Mechanics["specialStopsHero"].RecordMatch("roadblockFloatingBypass");
                 s135.MechanicAudit.Mechanics["specialStopsHero"].RecordMatch("fillingStationStop");
                 s135.MechanicAudit.Mechanics["specialStopsHero"].RecordMatch("ownBornStop");
+                // Astra v1.4.5 R1 #8: Missing trendy1076 submatches MUST keep Gate 5 InsufficientSample and AllGatesPassed=false!
+                var evMissing1076 = ReportWriter.EvaluateGates(s135, new GateThresholds { RequireAllGates = true });
+                if (evMissing1076.DirectDamageGate != GateStatus.InsufficientSample || evMissing1076.AllGatesPassed || evMissing1076.Passed)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 135-1076): Gate 5 passed without trendy1076 coverage ({evMissing1076.DirectDamageGate}, all={evMissing1076.AllGatesPassed}).");
+                    return 1;
+                }
+                s135.DirectDamageAudit.Skills["trendy1076"].RecordMatch("hitMatch");
+                s135.DirectDamageAudit.Skills["trendy1076"].RecordMatch("hitTieMatch");
+                s135.DirectDamageAudit.Skills["trendy1076"].RecordMatch("negInRange6Safe");
                 var evPass = ReportWriter.EvaluateGates(s135, new GateThresholds { RequireAllGates = true });
                 if (evPass.DirectDamageGate != GateStatus.Pass || !evPass.AllGatesPassed || !evPass.Passed)
                 {

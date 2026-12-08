@@ -12,16 +12,19 @@ namespace MonsterPathPredictor.Core
         private readonly struct RoutingPlayersKey : IEquatable<RoutingPlayersKey>
         {
             public readonly int L0, L1, L2, L3, L4, L5, L6, L7;
+            public readonly byte CrimePosMask;
 
-            public RoutingPlayersKey(int l0, int l1, int l2, int l3, int l4, int l5, int l6, int l7)
+            public RoutingPlayersKey(int l0, int l1, int l2, int l3, int l4, int l5, int l6, int l7, byte crimePosMask)
             {
                 L0 = l0; L1 = l1; L2 = l2; L3 = l3;
                 L4 = l4; L5 = l5; L6 = l6; L7 = l7;
+                CrimePosMask = crimePosMask;
             }
 
             public bool Equals(RoutingPlayersKey other) =>
                 L0 == other.L0 && L1 == other.L1 && L2 == other.L2 && L3 == other.L3 &&
-                L4 == other.L4 && L5 == other.L5 && L6 == other.L6 && L7 == other.L7;
+                L4 == other.L4 && L5 == other.L5 && L6 == other.L6 && L7 == other.L7 &&
+                CrimePosMask == other.CrimePosMask;
 
             public override bool Equals(object obj) => obj is RoutingPlayersKey other && Equals(other);
 
@@ -37,6 +40,7 @@ namespace MonsterPathPredictor.Core
                     h = (h * 397) ^ L5;
                     h = (h * 397) ^ L6;
                     h = (h * 397) ^ L7;
+                    h = (h * 397) ^ CrimePosMask;
                     return h;
                 }
             }
@@ -175,6 +179,7 @@ namespace MonsterPathPredictor.Core
                 if (!_canCacheRouting || _basePlayerIds == null || players == null) return false;
                 int l0 = SlotAbsent, l1 = SlotAbsent, l2 = SlotAbsent, l3 = SlotAbsent;
                 int l4 = SlotAbsent, l5 = SlotAbsent, l6 = SlotAbsent, l7 = SlotAbsent;
+                byte crimePosMask = 0;
                 int nBase = _basePlayerIds.Length;
                 for (int i = 0; i < players.Count; i++)
                 {
@@ -189,6 +194,7 @@ namespace MonsterPathPredictor.Core
                     int val = (!p.IsAlive || (p.HasHp && p.Hp <= 0) || p.IsConfirmedAbsent || p.IsPresenceQuarantined)
                         ? SlotDead
                         : (p.LandId >= 0 ? p.LandId : -1);
+                    if (val != SlotDead && p.CrimeNum > 0) crimePosMask |= (byte)(1 << idx);
                     switch (idx)
                     {
                         case 0: l0 = val; break;
@@ -201,7 +207,7 @@ namespace MonsterPathPredictor.Core
                         case 7: l7 = val; break;
                     }
                 }
-                key = new RoutingPlayersKey(l0, l1, l2, l3, l4, l5, l6, l7);
+                key = new RoutingPlayersKey(l0, l1, l2, l3, l4, l5, l6, l7, crimePosMask);
                 return true;
             }
 

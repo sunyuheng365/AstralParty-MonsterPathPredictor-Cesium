@@ -231,8 +231,8 @@ namespace MonsterPathPredictor.ReplayCertifier
         private static bool HasRequiredDirectDamageCoverage(DirectDamageAuditSummary audit)
         {
             if (audit?.Skills == null || audit.Skills.Count == 0) return false;
-            // V13-R1-M23: Require positive observations across all 12 skills AND all critical conditional branches
-            // (including Gawu 107113 <=60% HP unconditional 3-dmg and high-HP unmarked negative branch).
+            // V13-R1-M23 + v1.4.5 (Astra R1 #8): Require positive observations across all 13 skills AND all critical
+            // conditional branches (including Gawu 107113 and Trendy Mage 1076 hit/tie/range-6-safe branches).
             return HasDirectDamageSubMatch(audit, "pirate1004", "hitMatch") &&
                    HasDirectDamageSubMatch(audit, "pirate1004", "negSleepOrCd") &&
                    HasDirectDamageSubMatch(audit, "halberd1010", "hitMatch") &&
@@ -255,7 +255,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                    HasDirectDamageSubMatch(audit, "gawu1071", "negUnmarkedOrRange") &&
                    HasDirectDamageSubMatch(audit, "dino1072", "hitMatch") &&
                    HasDirectDamageSubMatch(audit, "bear1073", "hitMatch") &&
-                   HasDirectDamageSubMatch(audit, "bear1073", "negCd");
+                   HasDirectDamageSubMatch(audit, "bear1073", "negCd") &&
+                   HasDirectDamageSubMatch(audit, "trendy1076", "hitMatch") &&
+                   HasDirectDamageSubMatch(audit, "trendy1076", "hitTieMatch") &&
+                   HasDirectDamageSubMatch(audit, "trendy1076", "negInRange6Safe");
         }
 
         private static bool HasSubMatch(MechanicAuditSummary audit, string mechanicKey, string subKey)

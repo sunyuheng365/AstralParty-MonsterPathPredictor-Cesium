@@ -269,6 +269,7 @@ namespace MonsterPathPredictor.Core
                   .Append(tm.HasRemoldMark ? '1' : '0')
                   .Append(tm.HasModityNum ? '1' : '0')
                   .Append('|').Append(tm.HasCrimeNum ? Math.Max(0, tm.CrimeNum) : -1)
+                  .Append(tm.HasRawCrimeNum ? '1' : '0')
                   .Append(tm.HasPartner306ReduceBuff ? '1' : '0')
                   .Append(':').Append(tm.SkillDamageVulnStacks)
                   .Append(':').Append(tm.SkillDamageExtraFlatReduction);

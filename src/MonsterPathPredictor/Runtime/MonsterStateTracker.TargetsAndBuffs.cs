@@ -621,6 +621,7 @@ namespace MonsterPathPredictor.Runtime
                     Gold = gold,
                     CrimeNum = crimeNum,
                     HasCrimeNum = hasRawCrimeNum || crimeFromBuff > 0,
+                    HasRawCrimeNum = hasRawCrimeNum,
                     HasProblemStudentMark = hasProblemStudent,
                     HasMandarinDuckMark = hasMandarinDuck,
                     // Preserve quarantine independently of HP so unseen hidden HP=0 heroes remain quarantined

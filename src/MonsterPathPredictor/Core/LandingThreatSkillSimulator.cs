@@ -1897,6 +1897,7 @@ namespace MonsterPathPredictor.Core
                     case MonsterDiceModel.HeroIdGawuKid_1071: return "孩子王嘎呜";
                     case MonsterDiceModel.HeroIdToyDino_1072: return "玩具恐龙";
                     case MonsterDiceModel.HeroIdCollectorBear_1073: return "采集小熊";
+                    case MonsterDiceModel.HeroIdTrendyMage_1076: return "潮流巫师";
                 }
                 if (m.NameOrdinal > 0) return "未知怪物 " + m.NameOrdinal;
             }

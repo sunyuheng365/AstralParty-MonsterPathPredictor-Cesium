@@ -218,7 +218,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             ["pinata1040"] = new MechanicAuditCounter { Key = "pinata1040", Name = "糖果皮纳塔「104011」(固定4步经过2伤)" },
             ["gawu1071"] = new MechanicAuditCounter { Key = "gawu1071", Name = "孩子王嘎呜「107111/107113」(5格关注/≤60%血无条件3伤)" },
             ["dino1072"] = new MechanicAuditCounter { Key = "dino1072", Name = "玩具恐龙「107201」(2格内全体2伤)" },
-            ["bear1073"] = new MechanicAuditCounter { Key = "bear1073", Name = "采集小熊「107301」(5格最近2伤+关注)" }
+            ["bear1073"] = new MechanicAuditCounter { Key = "bear1073", Name = "采集小熊「107301」(5格最近2伤+关注)" },
+            ["trendy1076"] = new MechanicAuditCounter { Key = "trendy1076", Name = "潮流巫师「107601」(6格外最高血max(1,6-罪证)伤)" }
         };
 
         public long TotalMismatches

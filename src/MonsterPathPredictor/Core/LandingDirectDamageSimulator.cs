@@ -21,6 +21,8 @@ namespace MonsterPathPredictor.Core
         public bool GawuAttentionUncertain;
         public int HandMin;
         public int HandMax;
+        public int CrimeMin;
+        public int CrimeMax;
         public bool PossibleDead;
         public bool DirectDamagePossibleDead;
         public bool DirectDamageGuaranteedDead;
@@ -47,6 +49,8 @@ namespace MonsterPathPredictor.Core
                GawuAttentionUncertain == other.GawuAttentionUncertain &&
                HandMin == other.HandMin &&
                HandMax == other.HandMax &&
+               CrimeMin == other.CrimeMin &&
+               CrimeMax == other.CrimeMax &&
                PossibleDead == other.PossibleDead &&
                DirectDamagePossibleDead == other.DirectDamagePossibleDead &&
                DirectDamageGuaranteedDead == other.DirectDamageGuaranteedDead;
@@ -71,6 +75,8 @@ namespace MonsterPathPredictor.Core
                 h = (h * 397) ^ (PossibleDead ? 32 : 0);
                 h = (h * 397) ^ HandMin;
                 h = (h * 397) ^ HandMax;
+                h = (h * 397) ^ CrimeMin;
+                h = (h * 397) ^ CrimeMax;
                 return h;
             }
         }

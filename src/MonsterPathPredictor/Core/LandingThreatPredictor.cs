@@ -709,7 +709,9 @@ namespace MonsterPathPredictor.Core
             if (m.IsDormantSleeping) return;
             bool canCombat = m.InitiatesMovementCombat &&
                              MonsterDiceModel.CanInitiateMovementCombat(m.HeroId, m.IsNormalAggressive, m.IsThief, m.DiceMode);
-            if (!canCombat && !hasModeledSkill) return;
+            bool canCastCrimeSkill = m.HeroId == MonsterDiceModel.HeroIdLibraryWarden_1067 &&
+                                     (!m.RequiresCrimeTarget || !m.HasCompleteBuffInventory);
+            if (!canCombat && !hasModeledSkill && !canCastCrimeSkill) return;
 
             var dist = MonsterDiceModel.GetDistribution(m);
             // Keep zero-step combat monsters too because an earlier 1043 (迎宾燕) or turn-start 1048/1053 passive

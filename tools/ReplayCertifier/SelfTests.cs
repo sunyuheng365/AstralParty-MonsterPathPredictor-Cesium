@@ -7493,7 +7493,101 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
             }
 
-            Console.WriteLine("ReplayCertifier self-tests PASSED (156/156).");
+            // Test 157 (v1.4.5): Trendy Mage (1076) 「暗影飞弹」(107601) audit:
+            //   - 157a: dist=6 ignored even with higher HP; dist=7 hit for max(1, 6 - crime=2) = 4 dmg (hitMatch).
+            //   - 157b: 1040 CrimeNum=8 clamps base dmg at floor 1, stacking +2 from True Culprit 10671302 -> 3 dmg.
+            //   - 157c: Eligible player at dist=6 earns negInRange6Safe; NotSelect-only at dist=6 yields negNoEligibleTarget (0 negInRange6Safe).
+            //   - 157d: Wrong damage (-6 vs expected -4 at crime=2) and late post-roll 107601 damage both mismatch.
+            {
+                var cat157 = BuildTestCatalog(82016,
+                    "{\"id\":0,\"land_type\":0,\"neighbors\":[1]}," +
+                    "{\"id\":1,\"land_type\":0,\"neighbors\":[0,2]}," +
+                    "{\"id\":2,\"land_type\":0,\"neighbors\":[1,3]}," +
+                    "{\"id\":3,\"land_type\":0,\"neighbors\":[2,4]}," +
+                    "{\"id\":4,\"land_type\":0,\"neighbors\":[3,5]}," +
+                    "{\"id\":5,\"land_type\":0,\"neighbors\":[4,6]}," +
+                    "{\"id\":6,\"land_type\":0,\"neighbors\":[5,7]}," +
+                    "{\"id\":7,\"land_type\":0,\"neighbors\":[6]}");
+                var dec157 = new StubDecoder();
+                var p6 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 6, BeBornNodeId = 0, Hp = 12, MaxHp = 12, CrimeNum = 0 } };
+                var p7 = new StubUnit { Id = 2, Slot = 1, Hero = new StubHero { HeroId = 102, NodeId = 7, BeBornNodeId = 0, Hp = 10, MaxHp = 10, CrimeNum = 2 } };
+                var tm = new StubUnit { Id = 76, Hero = new StubHero { HeroId = 1076, MonsterType = 11, NodeId = 0, Hp = 24, MaxHp = 24 } };
+                int runAB = dec157.Register(new StubRunning { Room = new StubRoom { Id = 15701, StartTime = 1700015701, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, Players = new List<StubUnit> { p6, p7 }, Monsters = new List<StubUnit> { tm } } });
+                int actTm = dec157.Register(new StubActionStart { PlayerId = 76 });
+                int castTm = dec157.Register(new StubUseEffectCard { PlayerId = 76, UseSkill = true, SkillId = 107601, SkillCds = new Dictionary<int, int> { [107601] = 1 } });
+                int dmg4 = dec157.Register(new StubAttr { PlayerId = 76, Cause = new StubCause { Id = 107601 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 2, Hp = new StubHp { PlayerId = 2, ChangeHp = -4, RealChangeHp = -4, CurrHp = 6, RealHp = 6, MaxHp = 10 } } } });
+                int rollTm = dec157.Register(new StubThrowDice { PlayerId = 76 });
+                int r2 = dec157.Register(new StubRoundNotify { Round = 2 });
+                int crimeAndTc = dec157.Register(new StubAttr { PlayerId = 99, Cause = new StubCause { Id = 106702 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 2, CrimeNum = new StubModifyNum { PlayerId = 2, CurrNum = 8 }, Buff = new StubBuffOp { Op = 1, Buff = new StubBuffInfo { UniqueId = 7601, BuffId = MonsterDiceModel.BuffIdTrueCulpritVulnPlusTwo_1067 } } } } });
+                int dmg3FloorTc = dec157.Register(new StubAttr { PlayerId = 76, Cause = new StubCause { Id = 107601 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 2, Hp = new StubHp { PlayerId = 2, ChangeHp = -3, RealChangeHp = -3, CurrHp = 3, RealHp = 3, MaxHp = 10 } } } });
+                int dmg6Wrong = dec157.Register(new StubAttr { PlayerId = 76, Cause = new StubCause { Id = 107601 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 2, Hp = new StubHp { PlayerId = 2, ChangeHp = -6, RealChangeHp = -6, CurrHp = 4, RealHp = 4, MaxHp = 10 } } } });
+                int p6NotSel = dec157.Register(new StubRunning { Room = new StubRoom { Id = 15702, StartTime = 1700015702, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, Players = new List<StubUnit> { new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 6, BeBornNodeId = 0, Hp = 12, MaxHp = 12, NotSelect = true } } }, Monsters = new List<StubUnit> { tm } } });
+                int p6Only = dec157.Register(new StubRunning { Room = new StubRoom { Id = 15703, StartTime = 1700015703, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, Players = new List<StubUnit> { p6 }, Monsters = new List<StubUnit> { tm } } });
+                int lateDmg = dec157.Register(new StubAttr { PlayerId = 76, Cause = new StubCause { Id = 107601 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, ChangeHp = -6, RealChangeHp = -6, CurrHp = 6, RealHp = 6, MaxHp = 12 } } } });
+                int fin157 = dec157.Register(new StubFinish());
+
+                var rAB = ReplayEvaluator.EvaluateBytes("v145-1076-ab",
+                    ConcatFrames(MakeFrame(1003, runAB),
+                        MakeFrame(1026, actTm), MakeFrame(5056, castTm), MakeFrame(1040, dmg4), MakeFrame(5022, rollTm),
+                        MakeFrame(1015, r2), MakeFrame(1040, crimeAndTc),
+                        MakeFrame(1026, actTm), MakeFrame(5056, castTm), MakeFrame(1040, dmg3FloorTc), MakeFrame(5022, rollTm),
+                        MakeFrame(1016, fin157)), dec157, cat157).DirectDamageAudit.Skills["trendy1076"];
+                var rSafe = ReplayEvaluator.EvaluateBytes("v145-1076-safe",
+                    ConcatFrames(MakeFrame(1003, p6Only), MakeFrame(1026, actTm), MakeFrame(5022, rollTm), MakeFrame(1016, fin157)),
+                    dec157, cat157).DirectDamageAudit.Skills["trendy1076"];
+                var rNoElig = ReplayEvaluator.EvaluateBytes("v145-1076-noelig",
+                    ConcatFrames(MakeFrame(1003, p6NotSel), MakeFrame(1026, actTm), MakeFrame(5022, rollTm), MakeFrame(1016, fin157)),
+                    dec157, cat157).DirectDamageAudit.Skills["trendy1076"];
+                var rWrong = ReplayEvaluator.EvaluateBytes("v145-1076-wrong",
+                    ConcatFrames(MakeFrame(1003, runAB), MakeFrame(1026, actTm), MakeFrame(5056, castTm), MakeFrame(1040, dmg6Wrong), MakeFrame(5022, rollTm), MakeFrame(1016, fin157)),
+                    dec157, cat157).DirectDamageAudit.Skills["trendy1076"];
+                var rLate = ReplayEvaluator.EvaluateBytes("v145-1076-late",
+                    ConcatFrames(MakeFrame(1003, p6Only), MakeFrame(1026, actTm), MakeFrame(5022, rollTm), MakeFrame(1040, lateDmg), MakeFrame(1016, fin157)),
+                    dec157, cat157).DirectDamageAudit.Skills["trendy1076"];
+
+                rAB.SubMatches.TryGetValue("hitMatch", out long hm157);
+                rSafe.SubMatches.TryGetValue("negInRange6Safe", out long safe157);
+                rNoElig.SubMatches.TryGetValue("negInRange6Safe", out long noEligSafe157);
+                rNoElig.SubMatches.TryGetValue("negNoEligibleTarget", out long noElig157);
+                if (rAB.Mismatches != 0 || hm157 != 2 ||
+                    rSafe.Mismatches != 0 || safe157 != 1 ||
+                    rNoElig.Mismatches != 0 || noEligSafe157 != 0 || noElig157 != 1 ||
+                    rWrong.Mismatches == 0 || rLate.Mismatches == 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 157): Trendy Mage 1076 audit failed (hm={hm157}/mis={rAB.Mismatches}, safe={safe157}, noEligSafe={noEligSafe157}, noElig={noElig157}, wrongMis={rWrong.Mismatches}, lateMis={rLate.Mismatches}).");
+                    return 1;
+                }
+
+                // 157e: Highest-HP tie (both dist=7, HP=10): later-slot P2 hit matches hitTieMatch; hitting both mismatches; hitting non-tied P3 mismatches!
+                var pTie1 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 7, BeBornNodeId = 0, Hp = 10, MaxHp = 10, CrimeNum = 0 } };
+                var pTie2 = new StubUnit { Id = 2, Slot = 1, Hero = new StubHero { HeroId = 102, NodeId = 7, BeBornNodeId = 0, Hp = 10, MaxHp = 10, CrimeNum = 2 } };
+                var pLow3 = new StubUnit { Id = 3, Slot = 2, Hero = new StubHero { HeroId = 103, NodeId = 7, BeBornNodeId = 0, Hp = 9, MaxHp = 10, CrimeNum = 0 } };
+                int runTie = dec157.Register(new StubRunning { Room = new StubRoom { Id = 15704, StartTime = 1700015704, MapId = 82016, Difficulty = 2, MapDifficultyId = 82016, Round = 1, Players = new List<StubUnit> { pTie1, pTie2, pLow3 }, Monsters = new List<StubUnit> { tm } } });
+                int dmgBoth = dec157.Register(new StubAttr { PlayerId = 76, Cause = new StubCause { Id = 107601 }, EffectDatas = new List<StubEffect> {
+                    new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, ChangeHp = -6, RealChangeHp = -6, CurrHp = 4, RealHp = 4, MaxHp = 10 } },
+                    new StubEffect { PlayerId = 2, Hp = new StubHp { PlayerId = 2, ChangeHp = -4, RealChangeHp = -4, CurrHp = 6, RealHp = 6, MaxHp = 10 } }
+                } });
+                int dmgLow3 = dec157.Register(new StubAttr { PlayerId = 76, Cause = new StubCause { Id = 107601 }, EffectDatas = new List<StubEffect> {
+                    new StubEffect { PlayerId = 3, Hp = new StubHp { PlayerId = 3, ChangeHp = -6, RealChangeHp = -6, CurrHp = 3, RealHp = 3, MaxHp = 10 } }
+                } });
+                var rTieOk = ReplayEvaluator.EvaluateBytes("v145-1076-tie-ok",
+                    ConcatFrames(MakeFrame(1003, runTie), MakeFrame(1026, actTm), MakeFrame(5056, castTm), MakeFrame(1040, dmg4), MakeFrame(5022, rollTm), MakeFrame(1016, fin157)),
+                    dec157, cat157).DirectDamageAudit.Skills["trendy1076"];
+                var rTieBoth = ReplayEvaluator.EvaluateBytes("v145-1076-tie-both",
+                    ConcatFrames(MakeFrame(1003, runTie), MakeFrame(1026, actTm), MakeFrame(5056, castTm), MakeFrame(1040, dmgBoth), MakeFrame(5022, rollTm), MakeFrame(1016, fin157)),
+                    dec157, cat157).DirectDamageAudit.Skills["trendy1076"];
+                var rTieLow = ReplayEvaluator.EvaluateBytes("v145-1076-tie-low",
+                    ConcatFrames(MakeFrame(1003, runTie), MakeFrame(1026, actTm), MakeFrame(5056, castTm), MakeFrame(1040, dmgLow3), MakeFrame(5022, rollTm), MakeFrame(1016, fin157)),
+                    dec157, cat157).DirectDamageAudit.Skills["trendy1076"];
+                rTieOk.SubMatches.TryGetValue("hitTieMatch", out long tieHit157);
+                if (rTieOk.Mismatches != 0 || tieHit157 != 1 || rTieBoth.Mismatches == 0 || rTieLow.Mismatches == 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 157e): Trendy Mage 1076 tie audit failed (tieHit={tieHit157}/mis={rTieOk.Mismatches}, bothMis={rTieBoth.Mismatches}, lowMis={rTieLow.Mismatches}).");
+                    return 1;
+                }
+            }
+
+            Console.WriteLine("ReplayCertifier self-tests PASSED (157/157).");
             return 0;
         }
     }

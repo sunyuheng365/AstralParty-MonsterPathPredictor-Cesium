@@ -268,6 +268,7 @@ namespace MonsterPathPredictor.Core
                   .Append(tm.HasGawuAttentionMark ? '1' : '0')
                   .Append(tm.HasRemoldMark ? '1' : '0')
                   .Append(tm.HasModityNum ? '1' : '0')
+                  .Append('|').Append(tm.HasCrimeNum ? Math.Max(0, tm.CrimeNum) : -1)
                   .Append(tm.HasPartner306ReduceBuff ? '1' : '0')
                   .Append(':').Append(tm.SkillDamageVulnStacks)
                   .Append(':').Append(tm.SkillDamageExtraFlatReduction);
@@ -392,7 +393,9 @@ namespace MonsterPathPredictor.Core
                             case MonsterDiceModel.HeroIdCollectorBear_1073: radius = Math.Max(radius, MonsterDiceModel.CollectorBearRange); break;
                             case MonsterDiceModel.HeroIdHalberd_1010: radius = Math.Max(radius, MonsterDiceModel.HalberdRange); break;
                             case MonsterDiceModel.HeroIdFirecracker_1016: radius = Math.Max(radius, MonsterDiceModel.FirecrackerRange); break;
-                            case MonsterDiceModel.HeroIdJellyMage_1022: radius = Math.Max(radius, board.Count); break;
+                            case MonsterDiceModel.HeroIdJellyMage_1022:
+                            case MonsterDiceModel.HeroIdTrendyMage_1076:
+                                radius = Math.Max(radius, board.Count); break;
                             case MonsterDiceModel.HeroIdDreamAzusa_1026: radius = Math.Max(radius, MonsterDiceModel.DreamDiscardRange); break;
                             case MonsterDiceModel.HeroIdLoudmouth_1031: radius = Math.Max(radius, MonsterDiceModel.LoudmouthRange); break;
                             case MonsterDiceModel.HeroIdCrane_1045: radius = Math.Max(radius, MonsterDiceModel.CraneTeleportRange); break;
@@ -468,6 +471,7 @@ namespace MonsterPathPredictor.Core
                                     case MonsterDiceModel.HeroIdHalberd_1010: inRange = validD && d <= MonsterDiceModel.HalberdRange; break;
                                     case MonsterDiceModel.HeroIdFirecracker_1016: inRange = validD && d <= MonsterDiceModel.FirecrackerRange; break;
                                     case MonsterDiceModel.HeroIdJellyMage_1022: inRange = validD && d > MonsterDiceModel.JellyMissileMinExclusiveRange; break;
+                                    case MonsterDiceModel.HeroIdTrendyMage_1076: inRange = validD && d > MonsterDiceModel.ShadowMissileMinExclusiveRange; break;
                                     case MonsterDiceModel.HeroIdDreamAzusa_1026: inRange = validD && d <= MonsterDiceModel.DreamDiscardRange; break;
                                     case MonsterDiceModel.HeroIdLoudmouth_1031: inRange = validD && d <= MonsterDiceModel.LoudmouthRange; break;
                                     case MonsterDiceModel.HeroIdCrane_1045: inRange = validD && d <= MonsterDiceModel.CraneTeleportRange; break;

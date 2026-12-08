@@ -143,6 +143,8 @@ namespace MonsterPathPredictor.Core
                     GawuAttentionUncertain = !p.HasCompleteBuffInventory && !p.HasGawuAttentionMark,
                     HandMin = p.HasHandCardCount ? Math.Max(0, p.HandCardCount) : 0,
                     HandMax = p.HasHandCardCount ? Math.Max(0, p.HandCardCount) : int.MaxValue,
+                    CrimeMin = p.HasCrimeNum ? Math.Max(0, p.CrimeNum) : 0,
+                    CrimeMax = (p.HasCrimeNum && p.HasCompleteBuffInventory) ? Math.Max(0, p.CrimeNum) : int.MaxValue,
                     PossibleDead = !initAlive,
                     DirectDamagePossibleDead = false,
                     DirectDamageGuaranteedDead = false
@@ -498,7 +500,8 @@ namespace MonsterPathPredictor.Core
             double actorMinHitWhenAlive = 0.0,
             double actorMaxHitWhenAlive = 0.0,
             bool hasExtraMinReduction = false,
-            bool expandSurvivingActorHp = true)
+            bool expandSurvivingActorHp = true,
+            int combatAttackerHeroId = 0)
         {
             if (ctx == null || worlds == null || worlds.Count == 0 || ctx.Frontier.Count == 0) return;
             List<DirectDamageHistory> branched = null;
@@ -667,9 +670,10 @@ namespace MonsterPathPredictor.Core
                                 eh.Players[0].MaxHp = hp;
                                 eh.Players[0].HasFiniteMaxHp = true;
                                 eh.Players[0].PossibleDead = false;
+                                ApplyCombatCrimeMutation(ref eh.Players[0], combatAttackerHeroId);
                                 if (enc.TmMask != 0UL)
                                 {
-                                    ApplySurvivingTeammateCombatMask(eh.Players, enc.TmMask);
+                                    ApplySurvivingTeammateCombatMask(eh.Players, enc.TmMask, combatAttackerHeroId);
                                 }
                                 branched.Add(eh);
                             }
@@ -682,14 +686,18 @@ namespace MonsterPathPredictor.Core
                             eh.EpistemicPath = basePath;
                             if (enc.ActorHit) eh.ActorCombatPossible = true;
                             CreditActorEncounter(eh, enc.ActorHit, enc.Prob, enc.HasEarlierStacked);
-                            if (enc.ActorHit && eh.Players[0].MinHp > 1)
+                            if (enc.ActorHit)
                             {
-                                eh.Players[0].MinHp = 1;
-                                eh.HasUncertainty = true;
+                                if (eh.Players[0].MinHp > 1)
+                                {
+                                    eh.Players[0].MinHp = 1;
+                                    eh.HasUncertainty = true;
+                                }
+                                ApplyCombatCrimeMutation(ref eh.Players[0], combatAttackerHeroId);
                             }
                             if (enc.TmMask != 0UL)
                             {
-                                ApplySurvivingTeammateCombatMask(eh.Players, enc.TmMask);
+                                ApplySurvivingTeammateCombatMask(eh.Players, enc.TmMask, combatAttackerHeroId);
                                 if (emitNoEncBranch) eh.HasUncertainty = true;
                             }
                             branched.Add(eh);
@@ -703,14 +711,18 @@ namespace MonsterPathPredictor.Core
                     var enc = matchedEncounters[0];
                     if (enc.ActorHit) h.ActorCombatPossible = true;
                     CreditActorEncounter(h, enc.ActorHit, enc.Prob, enc.HasEarlierStacked);
-                    if (enc.ActorHit && h.Players[0].MinHp > 1)
+                    if (enc.ActorHit)
                     {
-                        h.Players[0].MinHp = 1;
-                        h.HasUncertainty = true;
+                        if (h.Players[0].MinHp > 1)
+                        {
+                            h.Players[0].MinHp = 1;
+                            h.HasUncertainty = true;
+                        }
+                        ApplyCombatCrimeMutation(ref h.Players[0], combatAttackerHeroId);
                     }
                     if (enc.TmMask != 0UL)
                     {
-                        ApplySurvivingTeammateCombatMask(h.Players, enc.TmMask);
+                        ApplySurvivingTeammateCombatMask(h.Players, enc.TmMask, combatAttackerHeroId);
                     }
                     branched?.Add(h);
                     continue;
@@ -742,14 +754,18 @@ namespace MonsterPathPredictor.Core
                     if (multiForkId > 0) eh.EpistemicPath = AppendEpistemicStep(h.EpistemicPath, multiForkId, mi);
                     if (enc.ActorHit) eh.ActorCombatPossible = true;
                     CreditActorEncounter(eh, enc.ActorHit, enc.Prob, enc.HasEarlierStacked);
-                    if (enc.ActorHit && eh.Players[0].MinHp > 1)
+                    if (enc.ActorHit)
                     {
-                        eh.Players[0].MinHp = 1;
-                        eh.HasUncertainty = true;
+                        if (eh.Players[0].MinHp > 1)
+                        {
+                            eh.Players[0].MinHp = 1;
+                            eh.HasUncertainty = true;
+                        }
+                        ApplyCombatCrimeMutation(ref eh.Players[0], combatAttackerHeroId);
                     }
                     if (enc.TmMask != 0UL)
                     {
-                        ApplySurvivingTeammateCombatMask(eh.Players, enc.TmMask);
+                        ApplySurvivingTeammateCombatMask(eh.Players, enc.TmMask, combatAttackerHeroId);
                         if (emitNoEncBranch) eh.HasUncertainty = true;
                     }
                     branched.Add(eh);
@@ -764,16 +780,34 @@ namespace MonsterPathPredictor.Core
         /// teammate's HP lower bound down to 1 (preserving highest/lowest-HP &amp; Whetstone targeting bounds) while
         /// keeping them alive in subsequent target selection.
         /// </summary>
-        private static void ApplySurvivingTeammateCombatMask(DirectDamagePlayerSim[] players, ulong tmMask)
+        private static void ApplyCombatCrimeMutation(ref DirectDamagePlayerSim ps, int attackerHeroId)
+        {
+            if (!ps.CanBeAlive) return;
+            if (attackerHeroId == MonsterDiceModel.HeroIdSinTeapot_1069)
+            {
+                // 106911 steals 1 【罪证】 after active challenge; 106912 transfers all of 1069's 【罪证】 if counter-killed.
+                if (ps.CrimeMin > 0) ps.CrimeMin--;
+                ps.CrimeMax = int.MaxValue;
+            }
+            else if (attackerHeroId == MonsterDiceModel.HeroIdLibraryWarden_1067 ||
+                     attackerHeroId == MonsterDiceModel.HeroIdLibraryGuard_1068)
+            {
+                // 106711 / 106811 grants +1 【罪证】 if counter-killed.
+                if (ps.CrimeMax < int.MaxValue) ps.CrimeMax++;
+            }
+        }
+
+        private static void ApplySurvivingTeammateCombatMask(DirectDamagePlayerSim[] players, ulong tmMask, int attackerHeroId = 0)
         {
             if (players == null || tmMask == 0UL) return;
             for (int ti = 0; ti + 1 < players.Length && ti < 63; ti++)
             {
                 if ((tmMask & (1UL << ti)) == 0UL) continue;
                 ref var ps = ref players[1 + ti];
-                if (ps.CanBeAlive && ps.MinHp > 1)
+                if (ps.CanBeAlive)
                 {
-                    ps.MinHp = 1;
+                    if (ps.MinHp > 1) ps.MinHp = 1;
+                    ApplyCombatCrimeMutation(ref ps, attackerHeroId);
                 }
             }
         }
@@ -1383,6 +1417,8 @@ namespace MonsterPathPredictor.Core
                     dst.GawuAttentionUncertain = anyAttn && !bothAttn;
                     dst.HandMin = Math.Min(dst.HandMin, src.HandMin);
                     dst.HandMax = Math.Max(dst.HandMax, src.HandMax);
+                    dst.CrimeMin = Math.Min(dst.CrimeMin, src.CrimeMin);
+                    dst.CrimeMax = Math.Max(dst.CrimeMax, src.CrimeMax);
                 }
             }
             ctx.Frontier.Add(folded);

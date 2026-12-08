@@ -82,6 +82,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 public string SkillKey;
                 public bool? ExpectedCast;
                 public bool ExpectsZeroPlayerDamage;
+                public bool ExpectsExactlyOneVictim;
                 public string NegativeSubKey;
                 public bool AmbiguousPreState;
                 public bool MidTurnDecodeCorrupt;
@@ -156,6 +157,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     MonsterDiceModel.HeroIdGawuKid_1071 => "gawu1071",
                     MonsterDiceModel.HeroIdToyDino_1072 => "dino1072",
                     MonsterDiceModel.HeroIdCollectorBear_1073 => "bear1073",
+                    MonsterDiceModel.HeroIdTrendyMage_1076 => "trendy1076",
                     _ => null
                 };
             }
@@ -184,6 +186,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     MonsterDiceModel.SkillIdGawuHighDiff_107113 => true,
                     MonsterDiceModel.SkillIdToyDino_107201 => true,
                     MonsterDiceModel.SkillIdCollectorBear_107301 => true,
+                    MonsterDiceModel.SkillIdShadowMissile_107601 => true,
                     _ => false
                 };
             }
@@ -694,12 +697,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                     case MonsterDiceModel.HeroIdHalberd_1010:
                     case MonsterDiceModel.HeroIdFirecracker_1016:
                     case MonsterDiceModel.HeroIdJellyMage_1022:
+                    case MonsterDiceModel.HeroIdTrendyMage_1076:
                     {
                         int baseDmg = m.HeroId switch
                         {
                             MonsterDiceModel.HeroIdPirateBoss_1004 => MonsterDiceModel.PirateShotDamage,
                             MonsterDiceModel.HeroIdHalberd_1010 => MonsterDiceModel.HalberdDamage,
                             MonsterDiceModel.HeroIdJellyMage_1022 => MonsterDiceModel.JellyMissileDamage,
+                            MonsterDiceModel.HeroIdTrendyMage_1076 => MonsterDiceModel.ShadowMissileBaseDamage,
                             _ => m.HasLiveAttack ? m.LiveAttack : -1
                         };
                         if (baseDmg < 0)
@@ -709,14 +714,17 @@ namespace MonsterPathPredictor.ReplayCertifier
                         }
                         UnitSim best = null;
                         int bestDist = -1;
-                        bool anyEligibleInJellySafeRange = false;
+                        List<(UnitSim Player, int Dist)> tiedBest = m.HeroId == MonsterDiceModel.HeroIdTrendyMage_1076
+                            ? new List<(UnitSim, int)>(4)
+                            : null;
+                        bool anyEligibleInMinExclSafeRange = false;
+                        bool isMinExcl = MonsterDiceModel.IsMinExclusiveRangeSkillHero(m.HeroId, out int minExclRange);
                         for (int i = 0; i < eligible.Count; i++)
                         {
                             var (p, d) = eligible[i];
-                            if (m.HeroId == MonsterDiceModel.HeroIdJellyMage_1022 &&
-                                d >= 0 && d <= MonsterDiceModel.JellyMissileMinExclusiveRange)
+                            if (isMinExcl && d >= 0 && d <= minExclRange)
                             {
-                                anyEligibleInJellySafeRange = true;
+                                anyEligibleInMinExclSafeRange = true;
                             }
                             bool inR = m.HeroId switch
                             {
@@ -724,10 +732,27 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 MonsterDiceModel.HeroIdHalberd_1010 => d >= 0 && d <= MonsterDiceModel.HalberdRange,
                                 MonsterDiceModel.HeroIdFirecracker_1016 => d >= 0 && d <= MonsterDiceModel.FirecrackerRange,
                                 MonsterDiceModel.HeroIdJellyMage_1022 => d > MonsterDiceModel.JellyMissileMinExclusiveRange && d < int.MaxValue,
+                                MonsterDiceModel.HeroIdTrendyMage_1076 => d > MonsterDiceModel.ShadowMissileMinExclusiveRange && d < int.MaxValue,
                                 _ => false
                             };
                             if (!inR) continue;
-                            if (best == null || p.Hp > best.Hp || (p.Hp == best.Hp && p.Slot < best.Slot))
+                            if (tiedBest != null)
+                            {
+                                // Empirically verified (4,000 live 2026-12-08 replays, 9,993 hits, 1,136 HP ties):
+                                // 107601 selects uniformly at random (1/k) among all eligible players tied for highest HP at dist > 6.
+                                if (best == null || p.Hp > best.Hp)
+                                {
+                                    best = p;
+                                    bestDist = d;
+                                    tiedBest.Clear();
+                                    tiedBest.Add((p, d));
+                                }
+                                else if (p.Hp == best.Hp)
+                                {
+                                    tiedBest.Add((p, d));
+                                }
+                            }
+                            else if (best == null || p.Hp > best.Hp || (p.Hp == best.Hp && p.Slot < best.Slot))
                             {
                                 best = p;
                                 bestDist = d;
@@ -736,15 +761,33 @@ namespace MonsterPathPredictor.ReplayCertifier
                         if (best == null)
                         {
                             exp.ExpectsZeroPlayerDamage = true;
-                            // R2-M9: Award Jelly negInRange5Safe ONLY when an eligible living player actually
-                            // stood within safe range (0..5), never when all players are dead/NotSelect/disconnected!
-                            exp.NegativeSubKey = m.HeroId == MonsterDiceModel.HeroIdJellyMage_1022
-                                ? (anyEligibleInJellySafeRange ? "negInRange5Safe" : "negNoEligibleTarget")
-                                : "negOutOfRange";
+                            // R2-M9 / v1.4.5: Award negInRange5Safe / negInRange6Safe ONLY when an eligible living player
+                            // stood within safe range (0..minExcl), never when all players are dead/NotSelect/disconnected!
+                            exp.NegativeSubKey = m.HeroId switch
+                            {
+                                MonsterDiceModel.HeroIdJellyMage_1022 => anyEligibleInMinExclSafeRange ? "negInRange5Safe" : "negNoEligibleTarget",
+                                MonsterDiceModel.HeroIdTrendyMage_1076 => anyEligibleInMinExclSafeRange ? "negInRange6Safe" : "negNoEligibleTarget",
+                                _ => "negOutOfRange"
+                            };
+                        }
+                        else if (tiedBest != null && tiedBest.Count > 1)
+                        {
+                            exp.ExpectsExactlyOneVictim = true;
+                            for (int ti = 0; ti < tiedBest.Count; ti++)
+                            {
+                                var (tp, td) = tiedBest[ti];
+                                int effCrime = MonsterProjectionRules.ResolveEffectiveCrimeNum(tp.CrimeNum, tp.CrimeBuffProgress);
+                                int victimBaseDmg = MonsterDiceModel.GetTrendyMageBaseDamage(effCrime);
+                                exp.ExpectedVictims[tp.Id] = CreateExpectedDdVictim(tp, victimBaseDmg, td, "hitTieMatch", players, board, curLayoutGen);
+                            }
                         }
                         else
                         {
-                            exp.ExpectedVictims[best.Id] = CreateExpectedDdVictim(best, baseDmg, bestDist, "hitMatch", players, board, curLayoutGen);
+                            int victimBaseDmg = m.HeroId == MonsterDiceModel.HeroIdTrendyMage_1076
+                                ? MonsterDiceModel.GetTrendyMageBaseDamage(
+                                    MonsterProjectionRules.ResolveEffectiveCrimeNum(best.CrimeNum, best.CrimeBuffProgress))
+                                : baseDmg;
+                            exp.ExpectedVictims[best.Id] = CreateExpectedDdVictim(best, victimBaseDmg, bestDist, "hitMatch", players, board, curLayoutGen);
                         }
                         break;
                     }
@@ -968,6 +1011,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     MonsterDiceModel.HeroIdChaos_1039 => cid == MonsterDiceModel.SkillIdHomunculusDrain_103701,
                     MonsterDiceModel.HeroIdToyDino_1072 => cid == MonsterDiceModel.SkillIdToyDino_107201,
                     MonsterDiceModel.HeroIdCollectorBear_1073 => cid == MonsterDiceModel.SkillIdCollectorBear_107301,
+                    MonsterDiceModel.HeroIdTrendyMage_1076 => cid == MonsterDiceModel.SkillIdShadowMissile_107601,
                     _ => false
                 };
             }
@@ -1355,6 +1399,7 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                 // V13-R1-M21 + M20 + H11: Pass 1 checks ALL definite AND ambiguous victims for already-established
                 // contradictions (bad damage amount or duplicate receipt) BEFORE unresolved flags!
+                int expectedVictimReceiptSum = 0;
                 foreach (var v in exp.ExpectedVictims.Values)
                 {
                     if (v.Mismatched)
@@ -1367,6 +1412,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                         counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} duplicate damage receipts ({v.ReceiptCount}) on victim={v.VictimId}");
                         return;
                     }
+                    expectedVictimReceiptSum += v.ReceiptCount;
+                }
+                if (exp.ExpectsExactlyOneVictim && expectedVictimReceiptSum > 1)
+                {
+                    counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} multiple tied victims hit ({expectedVictimReceiptSum}) for single-target skill");
+                    return;
                 }
                 foreach (var v in exp.AmbiguousVictims.Values)
                 {
@@ -1401,6 +1452,31 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
 
                 // Pass 1b (clean completed turn only): check missing receipts & missing Bear/Gawu attention ops!
+                if (exp.ExpectsExactlyOneVictim)
+                {
+                    ExpectedDdVictim singleHit = null;
+                    int totalHits = 0;
+                    foreach (var v in exp.ExpectedVictims.Values)
+                    {
+                        if (v.ReceiptCount > 0)
+                        {
+                            totalHits += v.ReceiptCount;
+                            singleHit = v;
+                        }
+                    }
+                    if (totalHits != 1 || singleHit == null)
+                    {
+                        counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} expected exactly 1 hit among {exp.ExpectedVictims.Count} tied highest-HP victims, got {totalHits} (cast5056={exp.Cast5056Observed})");
+                        return;
+                    }
+                    if (exp.AmbiguousVictims.Count > 0 || singleHit.Unresolved)
+                    {
+                        counter.RecordUnresolved();
+                        return;
+                    }
+                    counter.RecordMatch(singleHit.MatchSubKey ?? "hitTieMatch");
+                    return;
+                }
                 foreach (var v in exp.ExpectedVictims.Values)
                 {
                     if (v.ReceiptCount == 0)

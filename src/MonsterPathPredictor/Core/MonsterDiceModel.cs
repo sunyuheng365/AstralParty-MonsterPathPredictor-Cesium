@@ -200,6 +200,17 @@ namespace MonsterPathPredictor.Core
         public const int CollectorBearDamage = 2;
         public const int CollectorBearCooldown = 2;
 
+        public const int HeroIdTrendyMage_1076 = 1076;
+        public const int SkillIdShadowMissile_107601 = 107601;
+        public const int ShadowMissileMinExclusiveRange = 6;
+        public const int ShadowMissileBaseDamage = 6;
+        public const int ShadowMissileMinBaseDamage = 1;
+        public const int ShadowMissileCooldown = 1;
+
+        public const int HeroIdLibraryWarden_1067 = 1067;
+        public const int HeroIdLibraryGuard_1068 = 1068;
+        public const int HeroIdSinTeapot_1069 = 1069;
+
         public const int BuffIdRoadblock_210001 = 210001;
         public const int BuffIdReinforcedRoadblock_210101 = 210101;
         public const int BuffIdGourdDrink_1301204 = 1301204;
@@ -227,6 +238,36 @@ namespace MonsterPathPredictor.Core
         public static bool IsGawuLowHpUnconditionalActive(int monsterHp, int monsterMaxHp)
         {
             return monsterHp > 0 && monsterMaxHp > 0 && (long)monsterHp * 5L <= (long)monsterMaxHp * 3L;
+        }
+
+        /// <summary>
+        /// Computes exact skill base damage for 潮流巫师 (1076)「暗影飞弹」(107601) from confirmed 【罪证】
+        /// (Buff 10013 / Hero.CrimeNum) stacks: <c>max(1, 6 - max(0, crimeStacks))</c> (<c>Params=[6,6,1,-1,1]</c>).
+        /// Global incoming skill-damage modifiers (1071101 shield, 10671302 +2, 2000801 +1, Nancy/Whetstone/306/5006001)
+        /// apply afterwards through <see cref="GetFeasibleSkillDamageBounds"/>.
+        /// </summary>
+        public static int GetTrendyMageBaseDamage(int crimeStacks)
+        {
+            int effCrime = crimeStacks > 0 ? crimeStacks : 0;
+            if (effCrime >= ShadowMissileBaseDamage - ShadowMissileMinBaseDamage)
+                return ShadowMissileMinBaseDamage;
+            return ShadowMissileBaseDamage - effCrime;
+        }
+
+        internal static bool IsMinExclusiveRangeSkillHero(int heroId, out int minExclusiveRange)
+        {
+            if (heroId == HeroIdJellyMage_1022)
+            {
+                minExclusiveRange = JellyMissileMinExclusiveRange;
+                return true;
+            }
+            if (heroId == HeroIdTrendyMage_1076)
+            {
+                minExclusiveRange = ShadowMissileMinExclusiveRange;
+                return true;
+            }
+            minExclusiveRange = 0;
+            return false;
         }
 
         /// <summary>
@@ -732,6 +773,7 @@ namespace MonsterPathPredictor.Core
                 case HeroIdGawuKid_1071:
                 case HeroIdToyDino_1072:
                 case HeroIdCollectorBear_1073:
+                case HeroIdTrendyMage_1076:
                     return true;
                 default:
                     return false;
@@ -759,6 +801,7 @@ namespace MonsterPathPredictor.Core
                 case HeroIdChaos_1039: return HomunculusDrainCooldown;
                 case HeroIdToyDino_1072: return ToyDinoCooldown;
                 case HeroIdCollectorBear_1073: return CollectorBearCooldown;
+                case HeroIdTrendyMage_1076: return ShadowMissileCooldown;
                 default: return 0;
             }
         }
@@ -779,6 +822,7 @@ namespace MonsterPathPredictor.Core
                 case HeroIdChaos_1039: return SkillIdHomunculusDrain_103701;
                 case HeroIdToyDino_1072: return SkillIdToyDino_107201;
                 case HeroIdCollectorBear_1073: return SkillIdCollectorBear_107301;
+                case HeroIdTrendyMage_1076: return SkillIdShadowMissile_107601;
                 default: return 0;
             }
         }
@@ -798,6 +842,7 @@ namespace MonsterPathPredictor.Core
                 case SkillIdHomunculusDrain_103701:
                 case SkillIdToyDino_107201:
                 case SkillIdCollectorBear_107301:
+                case SkillIdShadowMissile_107601:
                     return true;
                 default:
                     return false;
@@ -820,6 +865,7 @@ namespace MonsterPathPredictor.Core
                 case SkillIdLoudmouth_103101: return HeroIdLoudmouth_1031;
                 case SkillIdToyDino_107201: return HeroIdToyDino_1072;
                 case SkillIdCollectorBear_107301: return HeroIdCollectorBear_1073;
+                case SkillIdShadowMissile_107601: return HeroIdTrendyMage_1076;
                 default: return 0; // 103701 is shared by 1038 & 1039 -> requires casterHeroIdHint!
             }
         }

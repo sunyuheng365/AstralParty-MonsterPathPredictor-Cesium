@@ -106,7 +106,25 @@ namespace MonsterPathPredictor.Core
             // return live cumulative ActorGuaranteedDead / ActorPossibleDead from ctx.Frontier without
             // re-emitting movement-combat teammate KOs that Evaluation already tracks per mutually exclusive fork!
             if (!MonsterDiceModel.HasModeledDirectDamageAbility(monster.HeroId))
+            {
+                // 82016 revealed (or incomplete-buff possibly-revealed) Warden (1067) may cast 106702 「全员有罪」
+                // (+1 【罪证】 to all living players, CD=3), which can lower a downstream Trendy Mage (1076) strike by 1.
+                if (monster.HeroId == MonsterDiceModel.HeroIdLibraryWarden_1067 &&
+                    (!monster.RequiresCrimeTarget || !monster.HasCompleteBuffInventory) &&
+                    !(monster.HasHp && monster.Hp <= 0))
+                {
+                    for (int hi = 0; hi < ctx.Frontier.Count; hi++)
+                    {
+                        var fpl = ctx.Frontier[hi].Players;
+                        for (int pi = 0; pi < fpl.Length; pi++)
+                        {
+                            if (fpl[pi].CanBeAlive && fpl[pi].CrimeMax < int.MaxValue)
+                                fpl[pi].CrimeMax++;
+                        }
+                    }
+                }
                 return BuildStepFeedback(ctx, stepUncertain: false, includeTeammateDirectKo: false, preMaxHp, preHasHp, preMayShield, preBoundsByLand);
+            }
 
             var castCert = ResolveDirectDamageCastCertainty(monster, ctx.Difficulty);
             if (castCert == SkillCastCertainty.WillNotCast)
@@ -239,7 +257,8 @@ namespace MonsterPathPredictor.Core
             else if (monster.HeroId == MonsterDiceModel.HeroIdPirateBoss_1004 ||
                      monster.HeroId == MonsterDiceModel.HeroIdHalberd_1010 ||
                      monster.HeroId == MonsterDiceModel.HeroIdFirecracker_1016 ||
-                     monster.HeroId == MonsterDiceModel.HeroIdJellyMage_1022)
+                     monster.HeroId == MonsterDiceModel.HeroIdJellyMage_1022 ||
+                     monster.HeroId == MonsterDiceModel.HeroIdTrendyMage_1076)
             {
                 AdvanceHighestHpSkill(ctx, monster, castCert, acc, nextFrontier, ref stepUncertain);
             }
@@ -605,8 +624,13 @@ namespace MonsterPathPredictor.Core
                     continue;
                 }
 
-                // Determine single-winner highest-HP candidates (tie: ascending Seat Slot)
-                var winners = new List<(int Idx, int Dist)>(4);
+                // Determine single-winner highest-HP candidates.
+                // Empirically verified on 4,000 live 2026-12-08 82016 replays (9,993 hits, 1,136 HP ties):
+                // Trendy Mage 1076 (107601) breaks highest-HP ties uniformly at random (1/k: 532:506 for n=2,
+                // 30:31:32 for n=3, 16 flipped vs 15 same on repeated pairs), unlike 1004/1010/1016/1022 which
+                // break ties by ascending Seat Slot (0 mismatches across all 4 legacy heroes).
+                bool randomHpTieBreak = monster.HeroId == MonsterDiceModel.HeroIdTrendyMage_1076;
+                var winners = new List<(int Idx, int Dist, bool GuaranteedInRange)>(4);
                 int guaranteedWinner = -1;
                 bool anyGuaranteedEligible = false;
                 for (int a = 0; a < inRange.Count; a++)
@@ -627,7 +651,7 @@ namespace MonsterPathPredictor.Core
                         bool bGuaranteedValid = simB.IsGuaranteedAlive && pb.GuaranteedInRange;
 
                         bool bStrictlyBeatsA = simB.MinHp > simA.MaxHp ||
-                            (simB.MinHp == simA.MaxHp && slotB < slotA);
+                            (!randomHpTieBreak && simB.MinHp == simA.MaxHp && slotB < slotA);
                         if (bGuaranteedValid && bStrictlyBeatsA)
                         {
                             blockedByStronger = true;
@@ -635,25 +659,51 @@ namespace MonsterPathPredictor.Core
                         }
 
                         bool aStrictlyBeatsB = simA.MinHp > simB.MaxHp ||
-                            (simA.MinHp == simB.MaxHp && slotA < slotB);
+                            (!randomHpTieBreak && simA.MinHp == simB.MaxHp && slotA < slotB);
                         if (!aStrictlyBeatsB) strictlyBeatsAll = false;
                     }
 
-                    if (!blockedByStronger) winners.Add((pa.Idx, pa.Dist));
+                    if (!blockedByStronger) winners.Add((pa.Idx, pa.Dist, pa.GuaranteedInRange));
                     if (strictlyBeatsAll && !blockedByStronger) guaranteedWinner = pa.Idx;
                 }
 
                 bool canHaveNoHitBranch = isUncCast || !anyGuaranteedEligible;
-                bool ambiguousWinner = guaranteedWinner < 0 || winners.Count > 1;
+                bool exactUniformTie = false;
+                bool actorInExactTie = false;
+                if (randomHpTieBreak && !canHaveNoHitBranch && winners.Count > 1)
+                {
+                    int tieHp = -1;
+                    bool allExactTie = true;
+                    for (int wi = 0; wi < winners.Count; wi++)
+                    {
+                        var ww = winners[wi];
+                        var simW = h.Players[ww.Idx];
+                        if (!ww.GuaranteedInRange || !simW.HasHp || !simW.IsGuaranteedAlive ||
+                            !simW.HasFiniteMaxHp || simW.MinHp != simW.MaxHp)
+                        {
+                            allExactTie = false;
+                            break;
+                        }
+                        if (tieHp < 0) tieHp = simW.MinHp;
+                        else if (simW.MinHp != tieHp) { allExactTie = false; break; }
+                        if (ww.Idx == 0) actorInExactTie = true;
+                    }
+                    exactUniformTie = allExactTie && tieHp > 0;
+                }
+                bool ambiguousWinner = !exactUniformTie && (guaranteedWinner < 0 || winners.Count > 1);
                 if (ambiguousWinner || canHaveNoHitBranch)
                 {
                     stepUncertain = true;
                     acc.AnyUncertain = true;
                 }
+                if (exactUniformTie)
+                {
+                    RecordStochasticWorldProb(acc, actorInExactTie ? (1.0 / winners.Count) : 0.0);
+                }
 
                 int totalChoices = winners.Count + (canHaveNoHitBranch ? 1 : 0);
                 double branchWeight = totalChoices > 0 ? (h.ProbabilityWeight / totalChoices) : h.ProbabilityWeight;
-                int choiceForkId = totalChoices > 1 ? ++ctx.NextEpistemicForkId : 0;
+                int choiceForkId = (!exactUniformTie && totalChoices > 1) ? ++ctx.NextEpistemicForkId : 0;
                 int choiceOrd = 0;
                 if (canHaveNoHitBranch)
                 {
@@ -708,7 +758,7 @@ namespace MonsterPathPredictor.Core
                         int rivalMinHp = simB.HasHp ? simB.MinHp : Math.Max(1, simB.MinHp);
                         if (rivalMinHp <= 0) continue;
                         int slotB = ctx.PlayerMeta[pb.Idx].Slot;
-                        int req = slotB < slotW
+                        int req = (!randomHpTieBreak && slotB < slotW)
                             ? (rivalMinHp < int.MaxValue ? rivalMinHp + 1 : int.MaxValue)
                             : rivalMinHp;
                         if (req > minReqForWinner) minReqForWinner = req;
@@ -732,7 +782,7 @@ namespace MonsterPathPredictor.Core
                             if (simB.IsGuaranteedAlive && simB.HasPositionUnknown)
                             {
                                 int rivalMinHp = simB.HasHp ? simB.MinHp : Math.Max(1, simB.MinHp);
-                                bool bStrictlyBeatsW = rivalMinHp > wMaxHp || (rivalMinHp == wMaxHp && slotB < slotW);
+                                bool bStrictlyBeatsW = rivalMinHp > wMaxHp || (!randomHpTieBreak && rivalMinHp == wMaxHp && slotB < slotW);
                                 if (bStrictlyBeatsW)
                                 {
                                     PartitionUnknownPlayerTilesByRange(ctx, monster, simB, out _, out var outTiles);
@@ -742,7 +792,7 @@ namespace MonsterPathPredictor.Core
                             }
                             continue;
                         }
-                        int capB = slotB < slotW ? (wMaxHp - 1) : wMaxHp;
+                        int capB = (!randomHpTieBreak && slotB < slotW) ? (wMaxHp - 1) : wMaxHp;
                         if (capB < 0) capB = 0;
                         if (!targetH.Players[pb.Idx].HasFiniteMaxHp || targetH.Players[pb.Idx].MaxHp > capB)
                         {
@@ -829,17 +879,33 @@ namespace MonsterPathPredictor.Core
 
                     var branch = h.Clone();
                     branch.ProbabilityWeight = branchWeight;
+                    if (exactUniformTie) branch.StochasticProb = h.StochasticProb / winners.Count;
                     branch.EpistemicPath = winPath;
-                    if (isUncCast || ambiguousWinner || baseUncertain || canHaveNoHitBranch) branch.HasUncertainty = true;
                     TightenHighestHpBranchCondition(branch, w.Idx);
+                    int wBaseMin = baseMin;
+                    int wBaseMax = baseMax;
+                    bool wBaseUncertain = baseUncertain;
+                    if (monster.HeroId == MonsterDiceModel.HeroIdTrendyMage_1076)
+                    {
+                        var wSim = branch.Players[w.Idx];
+                        wBaseMin = MonsterDiceModel.GetTrendyMageBaseDamage(wSim.CrimeMax);
+                        wBaseMax = MonsterDiceModel.GetTrendyMageBaseDamage(wSim.CrimeMin);
+                        if (wBaseMin != wBaseMax)
+                        {
+                            wBaseUncertain = true;
+                            stepUncertain = true;
+                            acc.AnyUncertain = true;
+                        }
+                    }
+                    if (isUncCast || ambiguousWinner || wBaseUncertain || canHaveNoHitBranch) branch.HasUncertainty = true;
                     int minD = 0, maxD = 0;
                     long minDLong = 0L;
                     bool hitWasUnbounded = false;
-                    if (baseMax > 0 || unboundedUpper)
+                    if (wBaseMax > 0 || unboundedUpper)
                     {
                         bool preShield = branch.Players[w.Idx].ShieldActive;
                         ResolvePartner306ReduceBounds(ctx, branch, w.Idx, out int p306Min, out int p306Max, monster);
-                        ApplySingleHitToPlayerBounds(ctx.PlayerMeta[w.Idx], ref branch.Players[w.Idx], baseMin, baseMax, w.Dist, ctx.MapId, out minD, out maxD, out minDLong, p306Min, p306Max, unboundedUpper, assumeSurvivesRound: true);
+                        ApplySingleHitToPlayerBounds(ctx.PlayerMeta[w.Idx], ref branch.Players[w.Idx], wBaseMin, wBaseMax, w.Dist, ctx.MapId, out minD, out maxD, out minDLong, p306Min, p306Max, unboundedUpper, assumeSurvivesRound: true);
                         hitWasUnbounded = unboundedUpper && !preShield;
                     }
                     if (w.Idx == 0)
@@ -854,18 +920,26 @@ namespace MonsterPathPredictor.Core
                             branch.ActorHasUnboundedDamage = true;
                             acc.HasUnresolvedUpperBound = true;
                         }
-                        RecordStochasticWorldProb(acc, 1.0);
+                        if (!exactUniformTie) RecordStochasticWorldProb(acc, 1.0);
                         RecordActorHitSample(acc, w.Dist, minD, maxD, branchWeight,
-                            isUncertain: isUncCast || ambiguousWinner || baseUncertain || canHaveNoHitBranch,
+                            isUncertain: isUncCast || ambiguousWinner || wBaseUncertain || canHaveNoHitBranch,
                             teleportsToBorn: false, appliesAttention: false, isUncondGawu: false, isPassThrough: false,
                             fromUncertainHistory: branch.HasAnyUncertainty,
                             minDLong: minDLong);
-                        if (string.IsNullOrEmpty(acc.ConditionNote)) acc.ConditionNote = condNote;
+                        string effNote = monster.HeroId == MonsterDiceModel.HeroIdTrendyMage_1076
+                            ? GetDefaultSkillConditionNote(monster, wBaseUncertain, isUncCast)
+                            : condNote;
+                        if (string.IsNullOrEmpty(acc.ConditionNote) ||
+                            (monster.HeroId == MonsterDiceModel.HeroIdTrendyMage_1076 && wBaseUncertain &&
+                             acc.ConditionNote == "6格外最高血(罪证减伤)"))
+                        {
+                            acc.ConditionNote = effNote;
+                        }
                     }
                     else
                     {
                         acc.AnyMiss = true;
-                        RecordStochasticWorldProb(acc, 0.0);
+                        if (!exactUniformTie) RecordStochasticWorldProb(acc, 0.0);
                     }
                     nextFrontier.Add(branch);
                 }
@@ -2787,6 +2861,7 @@ namespace MonsterPathPredictor.Core
                 case MonsterDiceModel.HeroIdHalberd_1010: return dist <= MonsterDiceModel.HalberdRange;
                 case MonsterDiceModel.HeroIdFirecracker_1016: return dist <= MonsterDiceModel.FirecrackerRange;
                 case MonsterDiceModel.HeroIdJellyMage_1022: return dist > MonsterDiceModel.JellyMissileMinExclusiveRange;
+                case MonsterDiceModel.HeroIdTrendyMage_1076: return dist > MonsterDiceModel.ShadowMissileMinExclusiveRange;
                 case MonsterDiceModel.HeroIdDreamAzusa_1026: return dist <= MonsterDiceModel.DreamDiscardRange;
                 case MonsterDiceModel.HeroIdLoudmouth_1031: return dist <= MonsterDiceModel.LoudmouthRange;
                 case MonsterDiceModel.HeroIdCrane_1045: return dist <= MonsterDiceModel.CraneTeleportRange;
@@ -2820,6 +2895,11 @@ namespace MonsterPathPredictor.Core
                     baseMax = Math.Max(hint, 1);
                     return;
                 case MonsterDiceModel.HeroIdJellyMage_1022: baseMin = baseMax = MonsterDiceModel.JellyMissileDamage; return;
+                case MonsterDiceModel.HeroIdTrendyMage_1076:
+                    // Per-victim 【罪证】 reduction resolves inside AdvanceHighestHpSkill from CrimeMin/CrimeMax.
+                    baseMin = MonsterDiceModel.ShadowMissileMinBaseDamage;
+                    baseMax = MonsterDiceModel.ShadowMissileBaseDamage;
+                    return;
                 case MonsterDiceModel.HeroIdDreamAzusa_1026: baseMin = baseMax = MonsterDiceModel.DreamDiscardDamage; return;
                 case MonsterDiceModel.HeroIdLoudmouth_1031: baseMin = baseMax = MonsterDiceModel.LoudmouthDamage; return;
                 case MonsterDiceModel.HeroIdOmen_1038:
@@ -2841,6 +2921,7 @@ namespace MonsterPathPredictor.Core
                 case MonsterDiceModel.HeroIdHalberd_1010: return "7格内最高血+中毒";
                 case MonsterDiceModel.HeroIdFirecracker_1016: return baseUncertain ? "攻击力待确认·4格内最高血" : "4格内最高血(实时攻击力)";
                 case MonsterDiceModel.HeroIdJellyMage_1022: return "5格外最高血";
+                case MonsterDiceModel.HeroIdTrendyMage_1076: return baseUncertain ? "6格外最高血(罪证待确认)" : "6格外最高血(罪证减伤)";
                 case MonsterDiceModel.HeroIdDreamAzusa_1026: return isUncertain ? "5格内手牌数待确认(<4伤)" : "5格内手牌<4";
                 case MonsterDiceModel.HeroIdLoudmouth_1031: return "4格内全体";
                 case MonsterDiceModel.HeroIdOmen_1038: return isUncertain ? "难度/冷却/改造待确认" : "全局改造目标";

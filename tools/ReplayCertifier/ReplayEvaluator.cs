@@ -75,6 +75,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             public int[] FrontNodeIds = Array.Empty<int>();
             public int Hp;
             public int MaxHp;
+            public bool HasAmbiguousHp;
             public int LiveAttack = -1;
             public bool HasLiveAttack;
             public int HandCardCount = -1;
@@ -176,6 +177,9 @@ namespace MonsterPathPredictor.ReplayCertifier
             var seenMonsters = new HashSet<long>();
             var spawnedAtTile = new Dictionary<long, int>();
             var pendingMoveEffects = new Dictionary<long, PendingMoveEffectBundle>();
+            var preAppliedHpEffectsByFrame = new Dictionary<int, HashSet<int>>();
+            var deferredOuterBuffOpsAfterFrame = new Dictionary<int, List<CraneBuffOpRecord>>();
+            PendingCraneSplitCastState pendingCraneSplitCast = null;
             var battleRegistry = new CombatBattleRegistry();
             var auditor = new ReplayMechanicAuditor(replayId, summary);
             Dictionary<int, int> curLandTypes = null;
@@ -331,6 +335,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 turnStartLandId = -1;
                 startedOnFork = false;
                 pendingMoveEffects.Clear();
+                pendingCraneSplitCast = null;
                 spawnedAtTile.Clear();
                 ClearTileScopedTurnFlags();
                 foreach (var pUnit in players.Values)
@@ -630,6 +635,11 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     if (isStateFrame) { decodeFailed = true; break; }
                     continue;
+                }
+
+                if (lifecycle == StreamLifecycleState.Running && cmd != 1040 && cmd != CmdRoomHeroCardChange)
+                {
+                    pendingCraneSplitCast = null;
                 }
 
                 if (cmd == 1016)
@@ -1342,8 +1352,27 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     var preHints = SnapshotMonsterRuntimeHints(monsters);
                     var intraPacketPriorAtks = new Dictionary<long, List<int>>(2);
-                    auditor.OnAttrEffectsBeforeApply(attr, board, players, monsters, curLayoutGen);
-                    bool stole = ApplyAttr(attr, board, players, monsters, false, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool curActorLeftTile, curLandTypes, curRound, intraPacketPriorAtks);
+                    HashSet<int> skipHpEffIndices = null;
+                    if (preAppliedHpEffectsByFrame.Remove(fi, out var preAppliedSet))
+                        skipHpEffIndices = preAppliedSet;
+                    var cranePreDamageBuffOverrides = TryPreApplyCrane1045Reentrant1047Heals(
+                        (object)attr, fi, bytes, frames, nextNon1040StateFrame, decoder, players, monsters, curLayoutGen,
+                        ref pendingCraneSplitCast, preAppliedHpEffectsByFrame, deferredOuterBuffOpsAfterFrame,
+                        out var skipOuterBuffEffIndices, out var craneForceUnresolvedVictims);
+                    auditor.OnAttrEffectsBeforeApply(attr, board, players, monsters, curLayoutGen, skipHpEffIndices, cranePreDamageBuffOverrides, craneForceUnresolvedVictims);
+                    bool stole = ApplyAttr(attr, board, players, monsters, false, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool curActorLeftTile, curLandTypes, curRound, intraPacketPriorAtks, skipHpEffIndices, skipOuterBuffEffIndices);
+                    if (deferredOuterBuffOpsAfterFrame.Remove(fi, out var deferredBuffOps))
+                    {
+                        for (int db = 0; db < deferredBuffOps.Count; db++)
+                        {
+                            var opRec = deferredBuffOps[db];
+                            if (players.TryGetValue(opRec.TargetPlayerId, out var defTarget) && defTarget.LayoutGeneration == curLayoutGen)
+                            {
+                                defTarget.BuffMap.ApplyOperation(opRec.Op, opRec.Entries, opRec.CauseId);
+                                defTarget.SyncBuffSummary();
+                            }
+                        }
+                    }
                     foreach (var kvM in monsters)
                     {
                         var u = kvM.Value;
@@ -1567,8 +1596,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                     dynamic die = decoder.TryDecode("party.protocol.ReplayDieS2C", bytes, fOff, fLen);
                     if (die == null) { decodeFailed = true; continue; }
                     long pid = (long)die.PlayerId;
-                    if (players.TryGetValue(pid, out var dp)) dp.Hp = 0;
-                    if (monsters.TryGetValue(pid, out var dm)) dm.Hp = 0;
+                    if (players.TryGetValue(pid, out var dp)) { dp.Hp = 0; dp.HasAmbiguousHp = false; }
+                    if (monsters.TryGetValue(pid, out var dm)) { dm.Hp = 0; dm.HasAmbiguousHp = false; }
                     auditor.OnUnitDied(pid);
                 }
                 else if (cmd == 5028)

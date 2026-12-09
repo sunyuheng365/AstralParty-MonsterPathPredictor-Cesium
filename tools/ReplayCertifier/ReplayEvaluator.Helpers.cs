@@ -584,8 +584,16 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
             else if (maxHp > 0 || oriHp > 0 || changeHp != 0 || currHp > 0)
             {
-                nextHp = Math.Max(0, currHp);
-                isDamageReceipt = changeHp <= 0 && (changeHp < 0 || nextHp < currentHp);
+                if (maxHp > 0 && oriHp == 0 && changeHp == 0 && currHp == 0)
+                {
+                    nextHp = Math.Min(Math.Max(0, currentHp), nextMaxHp);
+                    isDamageReceipt = false;
+                }
+                else
+                {
+                    nextHp = Math.Max(0, currHp);
+                    isDamageReceipt = changeHp <= 0 && (changeHp < 0 || nextHp < currentHp);
+                }
             }
             return true;
         }
@@ -705,21 +713,24 @@ namespace MonsterPathPredictor.ReplayCertifier
             return entries;
         }
 
-        private static bool ApplyAttr(dynamic attr, BoardGraph board, Dictionary<long, UnitSim> players, Dictionary<long, UnitSim> monsters, bool fromSkillMove, long curTurnActor, int curLayoutGen, CertificationSummary summary, out bool curActorLeftTile, Dictionary<int, int> curLandTypes = null, int curRound = 0, Dictionary<long, List<int>> intermediatePriorAtksByMonster = null)
+        private static bool ApplyAttr(dynamic attr, BoardGraph board, Dictionary<long, UnitSim> players, Dictionary<long, UnitSim> monsters, bool fromSkillMove, long curTurnActor, int curLayoutGen, CertificationSummary summary, out bool curActorLeftTile, Dictionary<int, int> curLandTypes = null, int curRound = 0, Dictionary<long, List<int>> intermediatePriorAtksByMonster = null, HashSet<int> skipHpEffIndices = null, HashSet<int> skipBuffEffIndices = null)
         {
             bool thiefStole = false;
             curActorLeftTile = false;
             if (attr?.EffectDatas == null) return false;
             long attrOwner = (long)attr.PlayerId;
-            int causeSkillId = 0;
-            try { if (attr.Cause != null) causeSkillId = (int)attr.Cause.Id; } catch { }
+            long rawCauseId = 0;
+            try { if (attr.Cause != null) rawCauseId = (long)attr.Cause.Id; } catch { }
+            int causeSkillId = (rawCauseId >= int.MinValue && rawCauseId <= int.MaxValue) ? (int)rawCauseId : 0;
             SkillMoveKind displacementKind = SkillMoveClassifier.IdentifyActiveDisplacementSkill(causeSkillId);
 
             bool actorIsThief = curTurnActor != 0 && attrOwner == curTurnActor &&
                 monsters.TryGetValue(curTurnActor, out var curM) && MonsterClassifier.TryClassifyThief(curM.MonsterType) == true;
 
+            int effIdx = -1;
             foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
             {
+                effIdx++;
                 if (eff == null) continue;
                 long pid = (long)eff.PlayerId;
                 UnitSim target = null;
@@ -797,7 +808,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 catch { }
 
-                if (eff.Hp != null)
+                if (eff.Hp != null && (skipHpEffIndices == null || !skipHpEffIndices.Contains(effIdx)))
                 {
                     // R7-H1 + R8-H6: Honor positive nested Hp.PlayerId and select LiveHpFormula by schema
                     // availability (RealHp/RealChangeHp properties exist) so max-HP-only updates (RealHp=0,
@@ -856,16 +867,18 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (monsters.TryGetValue(disPid, out var disMonster))
                     {
                         disMonster.Hp = 0;
+                        disMonster.HasAmbiguousHp = false;
                         disMonster.IsConfirmedAbsent = true;
                     }
                     else if (players.TryGetValue(disPid, out var disPlayer))
                     {
                         disPlayer.Hp = 0;
+                        disPlayer.HasAmbiguousHp = false;
                         disPlayer.IsConfirmedAbsent = true;
                     }
                 }
 
-                if (eff.Buff != null)
+                if (eff.Buff != null && (skipBuffEffIndices == null || !skipBuffEffIndices.Contains(effIdx)))
                 {
                     long buffPid = pid;
                     try { long nested = (long)eff.Buff.PlayerId; if (nested > 0) buffPid = nested; } catch { }
@@ -880,7 +893,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             ? buffTarget.BuffMap.CountBuffInstances(MonsterDiceModel.BuffIdFirecrackerAtkPlusOne_10150101)
                             : 0;
                         // Handles op 0 (full replace), op 1 (insert), op 2 (delete by UniqueId), op 3 (change).
-                        buffTarget.BuffMap.ApplyOperation(op, entries, causeSkillId);
+                        buffTarget.BuffMap.ApplyOperation(op, entries, rawCauseId);
                         buffTarget.SyncBuffSummary();
                         if (buffTarget.IsMonster && buffTarget.HasLiveAttack && pre1015 > 0)
                         {
@@ -904,10 +917,19 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                 }
 
-                if (target != null && eff.Place != null && eff.Place.Place != null)
+                if (eff.Place != null && eff.Place.Place != null)
                 {
+                    long placePid = pid;
+                    try { long nested = (long)eff.Place.PlayerId; if (nested > 0) placePid = nested; } catch { }
+                    UnitSim placeTarget = target;
+                    if (placePid != pid)
+                    {
+                        if (!players.TryGetValue(placePid, out placeTarget)) monsters.TryGetValue(placePid, out placeTarget);
+                    }
+                    if (placeTarget == null) continue;
+
                     dynamic pl = eff.Place.Place;
-                    int oldNode = target.NodeId;
+                    int oldNode = placeTarget.NodeId;
                     int newNode = (int)pl.NodeId;
                     int newBack = (int)pl.BackNodeId;
                     int[] newFront = ToIntArray((IEnumerable)pl.FrontNodeIds);
@@ -916,41 +938,41 @@ namespace MonsterPathPredictor.ReplayCertifier
                     // on a loaded board layout MUST exist on that layout; otherwise fail GATE 0 integrity.
                     if (newNode >= 0 && board != null && !board.Contains(newNode))
                     {
-                        summary?.RecordIllegalMoveEdge($"{summary.RequestedReplayId} ApplyAttr.Place(fromSkillMove={fromSkillMove},cause={causeSkillId}) unit={target.Id}(m={target.IsMonster},h={target.HeroId}) {oldNode}->{newNode}");
+                        summary?.RecordIllegalMoveEdge($"{summary.RequestedReplayId} ApplyAttr.Place(fromSkillMove={fromSkillMove},cause={rawCauseId}) unit={placeTarget.Id}(m={placeTarget.IsMonster},h={placeTarget.HeroId}) {oldNode}->{newNode}");
                         continue;
                     }
 
-                    bool layoutChangedForTarget = newNode >= 0 && target.LayoutGeneration != curLayoutGen;
+                    bool layoutChangedForTarget = newNode >= 0 && placeTarget.LayoutGeneration != curLayoutGen;
                     bool tileChanged = newNode >= 0 && (newNode != oldNode || layoutChangedForTarget);
-                    int oldBack = target.BackNodeId;
+                    int oldBack = placeTarget.BackNodeId;
                     if (newNode >= 0)
                     {
-                        target.NodeId = newNode;
-                        target.LayoutGeneration = curLayoutGen;
+                        placeTarget.NodeId = newNode;
+                        placeTarget.LayoutGeneration = curLayoutGen;
                     }
-                    target.BackNodeId = newBack;
-                    if (!target.IsMonster)
+                    placeTarget.BackNodeId = newBack;
+                    if (!placeTarget.IsMonster)
                     {
                         if (tileChanged && !layoutChangedForTarget && newBack < 0 && oldBack >= 0 && board != null && board.Contains(oldBack))
                         {
-                            target.PreTeleportBackNodeId = oldBack;
-                            target.PreTeleportLandingNodeId = newNode;
+                            placeTarget.PreTeleportBackNodeId = oldBack;
+                            placeTarget.PreTeleportLandingNodeId = newNode;
                         }
                         else if (tileChanged || newBack >= 0)
                         {
-                            target.PreTeleportBackNodeId = -1;
-                            target.PreTeleportLandingNodeId = -1;
+                            placeTarget.PreTeleportBackNodeId = -1;
+                            placeTarget.PreTeleportLandingNodeId = -1;
                         }
                     }
                     if (tileChanged)
                     {
                         // Always replace FrontNodeIds on tile change (including empty []) so stale old-tile
                         // facing can never leak onto the new tile.
-                        target.FrontNodeIds = newFront;
+                        placeTarget.FrontNodeIds = newFront;
                     }
                     else if (newFront.Length > 0)
                     {
-                        target.FrontNodeIds = newFront;
+                        placeTarget.FrontNodeIds = newFront;
                     }
 
                     // Record displacement (From -> To) pair for BOTH 1040.Place and 1096.Place so subsequent
@@ -959,16 +981,16 @@ namespace MonsterPathPredictor.ReplayCertifier
                     // tile via an ordinary Place can NEVER reactivate an expired skill tag.
                     if (tileChanged)
                     {
-                        if (!target.IsMonster) target.RemainingRollSteps = -1;
+                        if (!placeTarget.IsMonster) placeTarget.RemainingRollSteps = -1;
                         if (!layoutChangedForTarget)
                         {
-                            target.PendingDisplacementHops.Add((oldNode, newNode));
+                            placeTarget.PendingDisplacementHops.Add((oldNode, newNode));
                         }
-                        target.PendingSkillMoveKind = SkillMoveKind.None;
-                        target.PendingSkillMoveLandId = -1;
-                        target.PendingSkillMovePushDirId = -1;
-                        target.PendingSkillMovePushFromId = -1;
-                        if (curTurnActor != 0 && target.Id == curTurnActor)
+                        placeTarget.PendingSkillMoveKind = SkillMoveKind.None;
+                        placeTarget.PendingSkillMoveLandId = -1;
+                        placeTarget.PendingSkillMovePushDirId = -1;
+                        placeTarget.PendingSkillMovePushFromId = -1;
+                        if (curTurnActor != 0 && placeTarget.Id == curTurnActor)
                         {
                             // Leaving the current tile invalidates tile-scoped combat/steal flags IMMEDIATELY
                             // even if a subsequent effect in the same 1040 moves the actor back (F->G->F).
@@ -977,21 +999,21 @@ namespace MonsterPathPredictor.ReplayCertifier
                         }
                     }
 
-                    if (target.IsMonster && displacementKind != SkillMoveKind.None && newNode >= 0)
+                    if (placeTarget.IsMonster && displacementKind != SkillMoveKind.None && newNode >= 0)
                     {
                         bool sameTileDuplicateLingling =
                             !tileChanged &&
                             displacementKind == SkillMoveKind.LinglingPush &&
-                            target.PendingSkillMoveKind == SkillMoveKind.LinglingPush &&
-                            target.PendingSkillMoveLandId == newNode &&
-                            target.PendingSkillMovePushFromId >= 0;
+                            placeTarget.PendingSkillMoveKind == SkillMoveKind.LinglingPush &&
+                            placeTarget.PendingSkillMoveLandId == newNode &&
+                            placeTarget.PendingSkillMovePushFromId >= 0;
 
-                        target.PendingSkillMoveKind = displacementKind;
-                        target.PendingSkillMoveLandId = newNode;
+                        placeTarget.PendingSkillMoveKind = displacementKind;
+                        placeTarget.PendingSkillMoveLandId = newNode;
                         if (!sameTileDuplicateLingling)
                         {
-                            target.PendingSkillMovePushDirId = -1;
-                            target.PendingSkillMovePushFromId = -1;
+                            placeTarget.PendingSkillMovePushDirId = -1;
+                            placeTarget.PendingSkillMovePushFromId = -1;
                             if (displacementKind == SkillMoveKind.LinglingPush)
                             {
                                 // Unified predecessor priority matching Runtime MonsterStateTracker:
@@ -1006,14 +1028,1233 @@ namespace MonsterPathPredictor.ReplayCertifier
                                     ? casterUnit.NodeId
                                     : -1;
                                 SkillMoveClassifier.InferLinglingPushDirection(board, pushOrigin, newNode, casterLand, out int pushDir, out int pushFrom);
-                                target.PendingSkillMovePushDirId = pushDir;
-                                target.PendingSkillMovePushFromId = pushFrom;
+                                placeTarget.PendingSkillMovePushDirId = pushDir;
+                                placeTarget.PendingSkillMovePushFromId = pushFrom;
                             }
                         }
                     }
                 }
             }
             return thiefStole;
+        }
+
+        private const int CraneCauseSourceUnknown = 0;
+        private const int CraneCauseSourceSkill = 1;
+        private const int CraneCauseSourceHeroBuff = 7;
+        private const int CraneCauseSourceLandBuff = 8;
+        private const int BuffIdMandarinDuck_10470101 = 10470101;
+        private const int MandarinDuckReunionHealAmount = 2;
+        private const int DamageTypeBuff = 8;
+        private const int CmdGameProgressChange = 1071;
+        private const int CmdRoomHeroCardChange = 1109;
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, bool> DamageTypeSchemaCache = new();
+
+        private static bool HasDamageTypeSchema(object hpObj)
+        {
+            if (hpObj == null) return false;
+            return DamageTypeSchemaCache.GetOrAdd(hpObj.GetType(), t => t.GetProperty("DamageType") != null);
+        }
+
+        private static bool ContainsUidWithBuffId(LiveBuffMap map, long uniqueId, int buffId)
+        {
+            if (map == null || uniqueId <= 0) return false;
+            var snap = map.SnapshotEntries();
+            for (int i = 0; i < snap.Count; i++)
+            {
+                var e = snap[i];
+                if (e.UniqueId == uniqueId && e.BuffId == buffId) return true;
+            }
+            return false;
+        }
+
+        private readonly struct Crane1045VictimCandidate
+        {
+            public readonly UnitSim Player;
+            public readonly int HpSeqIdx;
+            public readonly int CraneOriHp;
+            public readonly int CraneMaxHp;
+
+            public Crane1045VictimCandidate(UnitSim player, int hpSeqIdx, int craneOriHp, int craneMaxHp)
+            {
+                Player = player;
+                HpSeqIdx = hpSeqIdx;
+                CraneOriHp = craneOriHp;
+                CraneMaxHp = craneMaxHp;
+            }
+        }
+
+        private readonly struct CraneBuffOpRecord
+        {
+            public readonly int FrameIdx;
+            public readonly int LocalEffIdx;
+            public readonly int SeqIdx;
+            public readonly long TargetPlayerId;
+            public readonly int Op;
+            public readonly List<LiveBuffEntry> Entries;
+            public readonly long CauseId;
+
+            public CraneBuffOpRecord(int frameIdx, int localEffIdx, int seqIdx, long targetPlayerId, int op, List<LiveBuffEntry> entries, long causeId)
+            {
+                FrameIdx = frameIdx;
+                LocalEffIdx = localEffIdx;
+                SeqIdx = seqIdx;
+                TargetPlayerId = targetPlayerId;
+                Op = op;
+                Entries = entries;
+                CauseId = causeId;
+            }
+        }
+
+        private sealed class CranePlaceMeetingEvent
+        {
+            public int PlaceSeqIdx;
+            public long MoverId;
+            public int DestNode;
+            public HashSet<long> LivingOccupantsAtIdx;
+        }
+
+        private sealed class PendingCraneSplitCastState
+        {
+            public long CasterId;
+            public int CasterIncarnation;
+            public int LayoutGen;
+            public int NextSeqIdx;
+            public readonly Dictionary<long, int> SimNode = new();
+            public readonly Dictionary<long, bool> SimAlive = new();
+            public readonly Dictionary<long, int> SimHp = new();
+            public readonly Dictionary<long, int> SimMaxHp = new();
+            public readonly Dictionary<long, LiveBuffMap> InitialBuffs = new();
+            public readonly Dictionary<long, List<CraneBuffOpRecord>> OuterBuffOpsByPlayer = new();
+            public readonly List<CranePlaceMeetingEvent> MeetingEvents = new();
+            public readonly Dictionary<long, (int FrameIdx, int SeqIdx, int OriHp, int MaxHp, bool IsNonHeal)> FirstHpByPlayer = new();
+            public readonly HashSet<long> KilledInCrane = new();
+            public readonly HashSet<(int FrameIdx, int LocalEffIdx)> DeferredOuterBuffKeys = new();
+        }
+
+        private sealed class StagedCommitSnapshot
+        {
+            public readonly int FinalHp;
+            public readonly int FinalMaxHp;
+            public readonly bool HasUncorroboratedPartner;
+            public readonly List<(int FrameIdx, int EffIdx)> SkipHpEffects;
+
+            public StagedCommitSnapshot(int finalHp, int finalMaxHp, bool hasUncorroboratedPartner, List<(int FrameIdx, int EffIdx)> skipHpEffects)
+            {
+                FinalHp = finalHp;
+                FinalMaxHp = finalMaxHp;
+                HasUncorroboratedPartner = hasUncorroboratedPartner;
+                SkipHpEffects = skipHpEffects;
+            }
+        }
+
+        private sealed class StagedVictimState
+        {
+            public Crane1045VictimCandidate Cand;
+            public int StagedHp;
+            public int StagedMaxHp;
+            public bool Blocked;
+            public bool HasAnyHealStep;
+            public bool HasUncorroboratedPartner;
+            public bool MarkAmbiguousHp;
+            public StagedCommitSnapshot BestMatch;
+            public readonly List<(int FrameIdx, int EffIdx)> StagedSkipHpEffects = new(4);
+        }
+
+        private sealed class MatchedReunionRecord
+        {
+            public int MeetingIdx;
+            public int PlaceSeqIdx;
+            public int ReunionFrameIdx;
+            public long OwnerId;
+            public bool HasConfirmedPartner;
+            public HashSet<long> LivingOccupants;
+            public HashSet<long> BuffTouchedPlayers;
+        }
+
+        private static bool TryExtractPlayerBuffOp(object effRaw, long causeId, int frameIdx, int localEffIdx, int seqIdx, out CraneBuffOpRecord rec)
+        {
+            rec = default;
+            dynamic eff = effRaw;
+            dynamic buffOp = null;
+            try { buffOp = eff.Buff; } catch { }
+            if (buffOp == null) return false;
+
+            long buffPid = (long)eff.PlayerId;
+            try { long nested = (long)buffOp.PlayerId; if (nested > 0) buffPid = nested; } catch { }
+            int op = 0;
+            try { op = Convert.ToInt32(buffOp.Op); } catch { return false; }
+
+            if (op == 0)
+            {
+                object rawMap = null;
+                try { rawMap = buffOp.Buffs; } catch { }
+                if (rawMap == null) return false;
+            }
+            List<LiveBuffEntry> entries = ExtractBuffEntriesFromEffect(buffOp, op);
+            rec = new CraneBuffOpRecord(frameIdx, localEffIdx, seqIdx, buffPid, op, entries, causeId);
+            return true;
+        }
+
+        private static bool TryAppendCrane1045OuterPacket(
+            object attrRaw,
+            int frameIdx,
+            Dictionary<long, UnitSim> players,
+            Dictionary<long, UnitSim> monsters,
+            int curLayoutGen,
+            ref PendingCraneSplitCastState state,
+            out Dictionary<long, Crane1045VictimCandidate> candidates,
+            out Dictionary<long, int> currentFrameHpSeqByPlayer,
+            out bool hasPostPlaceOuterBuffOps)
+        {
+            candidates = null;
+            currentFrameHpSeqByPlayer = null;
+            hasPostPlaceOuterBuffOps = false;
+
+            dynamic attr = attrRaw;
+            if (attr?.EffectDatas == null || attr.Cause == null || players == null || monsters == null)
+            {
+                state = null;
+                return false;
+            }
+
+            int causeSource = -1;
+            long causeId = 0;
+            long casterId = 0;
+            try { causeSource = Convert.ToInt32(attr.Cause.S); } catch { }
+            try { causeId = (long)attr.Cause.Id; } catch { }
+            try { casterId = (long)attr.PlayerId; } catch { }
+
+            if (causeSource != CraneCauseSourceSkill ||
+                causeId != (long)MonsterDiceModel.SkillIdCraneTeleport_104501 ||
+                casterId <= 0 ||
+                !monsters.TryGetValue(casterId, out var caster) ||
+                caster.Hp <= 0 ||
+                caster.IsConfirmedAbsent ||
+                caster.LayoutGeneration != curLayoutGen ||
+                caster.HeroId != MonsterDiceModel.HeroIdCrane_1045)
+            {
+                state = null;
+                return false;
+            }
+
+            if (state == null ||
+                state.CasterId != casterId ||
+                state.CasterIncarnation != caster.Incarnation ||
+                state.LayoutGen != curLayoutGen)
+            {
+                state = new PendingCraneSplitCastState
+                {
+                    CasterId = casterId,
+                    CasterIncarnation = caster.Incarnation,
+                    LayoutGen = curLayoutGen
+                };
+                foreach (var p in players.Values)
+                {
+                    if (p == null || p.LayoutGeneration != curLayoutGen) continue;
+                    bool alive = p.Hp > 0 && !p.IsConfirmedAbsent;
+                    state.SimNode[p.Id] = p.NodeId;
+                    state.SimAlive[p.Id] = alive;
+                    state.SimHp[p.Id] = p.Hp;
+                    state.SimMaxHp[p.Id] = p.MaxHp;
+                    state.InitialBuffs[p.Id] = p.BuffMap.Clone();
+                }
+            }
+
+            int localIdx = -1;
+            foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
+            {
+                localIdx++;
+                if (eff == null) continue;
+                int seqIdx = state.NextSeqIdx++;
+                long effPid = (long)eff.PlayerId;
+
+                if (TryExtractPlayerBuffOp((object)eff, causeId, frameIdx, localIdx, seqIdx, out var buffRec) &&
+                    state.InitialBuffs.ContainsKey(buffRec.TargetPlayerId))
+                {
+                    if (!state.OuterBuffOpsByPlayer.TryGetValue(buffRec.TargetPlayerId, out var opList))
+                    {
+                        opList = new List<CraneBuffOpRecord>(2);
+                        state.OuterBuffOpsByPlayer[buffRec.TargetPlayerId] = opList;
+                    }
+                    opList.Add(buffRec);
+                }
+
+                try
+                {
+                    if (eff.Disappear != null)
+                    {
+                        long disPid = effPid;
+                        try { long nested = (long)eff.Disappear.PlayerId; if (nested > 0) disPid = nested; } catch { }
+                        if (state.SimAlive.ContainsKey(disPid)) state.SimAlive[disPid] = false;
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    if (eff.Place?.Place != null)
+                    {
+                        long placePid = effPid;
+                        try { long nested = (long)eff.Place.PlayerId; if (nested > 0) placePid = nested; } catch { }
+                        int destNode = (int)eff.Place.Place.NodeId;
+                        if (destNode >= 0 && state.SimAlive.TryGetValue(placePid, out bool moverAlive) && moverAlive)
+                        {
+                            state.SimNode[placePid] = destNode;
+                            var livingOcc = new HashSet<long>();
+                            foreach (var kv in state.SimNode)
+                            {
+                                long qid = kv.Key;
+                                if (kv.Value == destNode && state.SimAlive.TryGetValue(qid, out bool qa) && qa)
+                                    livingOcc.Add(qid);
+                            }
+                            if (livingOcc.Count >= 2)
+                            {
+                                state.MeetingEvents.Add(new CranePlaceMeetingEvent
+                                {
+                                    PlaceSeqIdx = seqIdx,
+                                    MoverId = placePid,
+                                    DestNode = destNode,
+                                    LivingOccupantsAtIdx = livingOcc
+                                });
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    object hpRaw = eff.Hp;
+                    if (hpRaw != null)
+                    {
+                        dynamic hp = hpRaw;
+                        long hpPid = effPid;
+                        try { long nested = (long)hp.PlayerId; if (nested > 0) hpPid = nested; } catch { }
+                        int oriHp = 0, currHp = 0, chg = 0, rChg = 0, realHp = 0, maxHp = 0;
+                        bool hasReal = HasRealHpSchema(hpRaw);
+                        try { oriHp = (int)hp.OriHp; } catch { }
+                        try { currHp = (int)hp.CurrHp; } catch { }
+                        try { chg = (int)hp.ChangeHp; } catch { }
+                        try { maxHp = (int)hp.MaxHp; } catch { }
+                        if (hasReal)
+                        {
+                            try { realHp = (int)hp.RealHp; rChg = (int)hp.RealChangeHp; } catch { hasReal = false; }
+                        }
+                        bool nonHeal = chg <= 0 && (!hasReal || rChg <= 0);
+                        if (!state.FirstHpByPlayer.ContainsKey(hpPid))
+                            state.FirstHpByPlayer[hpPid] = (frameIdx, seqIdx, oriHp, maxHp, nonHeal);
+
+                        if (players.TryGetValue(hpPid, out var hpUnit) && hpUnit != null && hpUnit.LayoutGeneration == curLayoutGen)
+                        {
+                            bool inMeeting = false;
+                            for (int mi = 0; mi < state.MeetingEvents.Count; mi++)
+                            {
+                                if (state.MeetingEvents[mi].LivingOccupantsAtIdx.Contains(hpPid)) { inMeeting = true; break; }
+                            }
+                            int preMax = maxHp > 0
+                                ? maxHp
+                                : (state.SimMaxHp.TryGetValue(hpPid, out int sm) ? sm : hpUnit.MaxHp);
+                            int preHit = oriHp > 0
+                                ? oriHp
+                                : (state.SimHp.TryGetValue(hpPid, out int sh)
+                                    ? (inMeeting
+                                        ? (preMax > 0 ? Math.Min(preMax, sh + MandarinDuckReunionHealAmount) : sh + MandarinDuckReunionHealAmount)
+                                        : sh)
+                                    : 0);
+                            if (preHit > 0 &&
+                                TryComputeNextHpFromEffect(preHit, preMax, hpRaw, out int postHitHp, out int postMaxHp, out bool isDmgRec))
+                            {
+                                state.SimHp[hpPid] = postHitHp;
+                                state.SimMaxHp[hpPid] = postMaxHp;
+                                if (isDmgRec && (chg < 0 || rChg < 0) && postHitHp <= 0 && currHp <= 0 && (!hasReal || realHp <= 0))
+                                {
+                                    state.KilledInCrane.Add(hpPid);
+                                    if (state.SimAlive.ContainsKey(hpPid)) state.SimAlive[hpPid] = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (state.MeetingEvents.Count == 0)
+                return false;
+
+            foreach (var kv in state.FirstHpByPlayer)
+            {
+                long pid = kv.Key;
+                var hpRec = kv.Value;
+                if (hpRec.FrameIdx != frameIdx) continue;
+                if (!players.TryGetValue(pid, out var p) || p == null ||
+                    p.Hp <= 0 || p.IsConfirmedAbsent || p.LayoutGeneration != curLayoutGen)
+                    continue;
+                currentFrameHpSeqByPlayer ??= new Dictionary<long, int>(2);
+                currentFrameHpSeqByPlayer[pid] = hpRec.SeqIdx;
+
+                bool hasPriorMeeting = false;
+                for (int mi = 0; mi < state.MeetingEvents.Count; mi++)
+                {
+                    var ev = state.MeetingEvents[mi];
+                    if (ev.PlaceSeqIdx <= hpRec.SeqIdx && ev.LivingOccupantsAtIdx.Contains(pid))
+                    {
+                        hasPriorMeeting = true;
+                        break;
+                    }
+                }
+                if (hasPriorMeeting && hpRec.IsNonHeal)
+                {
+                    candidates ??= new Dictionary<long, Crane1045VictimCandidate>(2);
+                    candidates[pid] = new Crane1045VictimCandidate(p, hpRec.SeqIdx, hpRec.OriHp, hpRec.MaxHp);
+                }
+            }
+
+            foreach (var kv in state.OuterBuffOpsByPlayer)
+            {
+                var ops = kv.Value;
+                for (int i = 0; i < ops.Count; i++)
+                {
+                    if (ops[i].FrameIdx != frameIdx) continue;
+                    for (int mi = 0; mi < state.MeetingEvents.Count; mi++)
+                    {
+                        if (ops[i].SeqIdx > state.MeetingEvents[mi].PlaceSeqIdx)
+                        {
+                            hasPostPlaceOuterBuffOps = true;
+                            break;
+                        }
+                    }
+                    if (hasPostPlaceOuterBuffOps) break;
+                }
+                if (hasPostPlaceOuterBuffOps) break;
+            }
+
+            return (candidates != null && candidates.Count > 0) ||
+                   (currentFrameHpSeqByPlayer != null && currentFrameHpSeqByPlayer.Count > 0) ||
+                   hasPostPlaceOuterBuffOps;
+        }
+
+        private static bool TryMatchCranePreDamage1047Heal(
+            int currentStagedHp,
+            int currentStagedMaxHp,
+            int craneMaxHp,
+            object hpObjRaw,
+            out int nextHp,
+            out int nextMaxHp)
+        {
+            nextHp = 0;
+            nextMaxHp = 0;
+            if (hpObjRaw == null || currentStagedHp <= 0) return false;
+
+            dynamic hp = hpObjRaw;
+            bool hasReal = HasRealHpSchema(hpObjRaw);
+            bool hasDamageType = HasDamageTypeSchema(hpObjRaw);
+            int oriHp = 0, currHp = 0, chg = 0, maxHp = 0, realHp = 0, rChg = 0, damageType = 0;
+            try { oriHp = (int)hp.OriHp; } catch { }
+            try { currHp = (int)hp.CurrHp; } catch { }
+            try { chg = (int)hp.ChangeHp; } catch { }
+            try { maxHp = (int)hp.MaxHp; } catch { }
+            if (hasReal)
+            {
+                try { realHp = (int)hp.RealHp; rChg = (int)hp.RealChangeHp; }
+                catch { hasReal = false; }
+            }
+            if (hasDamageType)
+            {
+                try { damageType = (int)hp.DamageType; } catch { return false; }
+            }
+
+            if (oriHp <= 0 || oriHp != currentStagedHp) return false;
+            if (chg != MandarinDuckReunionHealAmount) return false;
+            if (hasReal && rChg != MandarinDuckReunionHealAmount) return false;
+            if (hasDamageType && damageType != DamageTypeBuff) return false;
+            if (maxHp > 0 && currentStagedMaxHp > 0 && maxHp != currentStagedMaxHp) return false;
+
+            int knownMax = maxHp > 0
+                ? maxHp
+                : (currentStagedMaxHp > 0 ? currentStagedMaxHp : craneMaxHp);
+            int expectedEndpoint = knownMax > 0
+                ? Math.Min(knownMax, currentStagedHp + MandarinDuckReunionHealAmount)
+                : (currentStagedHp + MandarinDuckReunionHealAmount);
+            if (currHp <= 0 || currHp != expectedEndpoint) return false;
+            if (hasReal && realHp != 0 && realHp != expectedEndpoint) return false;
+
+            int reducerMax = knownMax > 0 ? knownMax : currentStagedMaxHp;
+            if (!TryComputeNextHpFromEffect(currentStagedHp, reducerMax, hpObjRaw, out int computedHp, out _, out _))
+                return false;
+            if (computedHp != expectedEndpoint) return false;
+
+            nextHp = expectedEndpoint;
+            nextMaxHp = maxHp > 0 ? maxHp : currentStagedMaxHp;
+            return true;
+        }
+
+        private static bool IsCorroboratingPartner1047Heal(object hpObjRaw)
+        {
+            if (hpObjRaw == null) return false;
+            dynamic hp = hpObjRaw;
+            bool hasReal = HasRealHpSchema(hpObjRaw);
+            bool hasDamageType = HasDamageTypeSchema(hpObjRaw);
+            int oriHp = 0, currHp = 0, chg = 0, maxHp = 0, realHp = 0, rChg = 0, damageType = 0;
+            try { oriHp = (int)hp.OriHp; } catch { }
+            try { currHp = (int)hp.CurrHp; } catch { }
+            try { chg = (int)hp.ChangeHp; } catch { }
+            try { maxHp = (int)hp.MaxHp; } catch { }
+            if (hasReal)
+            {
+                try { realHp = (int)hp.RealHp; rChg = (int)hp.RealChangeHp; }
+                catch { hasReal = false; }
+            }
+            if (hasDamageType)
+            {
+                try { damageType = (int)hp.DamageType; } catch { return false; }
+            }
+            if (chg != MandarinDuckReunionHealAmount) return false;
+            if (hasReal && rChg != MandarinDuckReunionHealAmount) return false;
+            if (hasDamageType && damageType != DamageTypeBuff) return false;
+            if (oriHp <= 0 || currHp <= 0) return false;
+            if (currHp < oriHp || currHp > oriHp + MandarinDuckReunionHealAmount) return false;
+            if (maxHp > 0 && currHp != Math.Min(maxHp, oriHp + MandarinDuckReunionHealAmount)) return false;
+            if (hasReal && realHp != 0 && realHp != currHp) return false;
+            return true;
+        }
+
+        private static bool HasBlockingMovementOrLayoutEffect(
+            object attrRaw,
+            Dictionary<long, UnitSim> players,
+            int frameIdx,
+            List<FrameSlice> frames,
+            int[] nextNon1040StateFrame)
+        {
+            dynamic attr = attrRaw;
+            if (HasEmptyCausePlaceEffect(attr) &&
+                nextNon1040StateFrame != null &&
+                frameIdx >= 0 && frameIdx < nextNon1040StateFrame.Length)
+            {
+                int look = nextNon1040StateFrame[frameIdx];
+                if (look >= 0 && look < frames.Count && frames[look].CmdId == 1086 && frames[look].Length > 0)
+                    return true;
+            }
+            if (attr?.EffectDatas == null) return false;
+            foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
+            {
+                if (eff == null) continue;
+                try { if (eff.Place?.Place != null) return true; } catch { return true; }
+                try { if (eff.LandTypeChange != null) return true; } catch { return true; }
+                try
+                {
+                    if (eff.Disappear != null)
+                    {
+                        long disPid = (long)eff.PlayerId;
+                        try { long nested = (long)eff.Disappear.PlayerId; if (nested > 0) disPid = nested; } catch { }
+                        if (players != null && players.ContainsKey(disPid)) return true;
+                    }
+                }
+                catch { return true; }
+            }
+            return false;
+        }
+
+        private static bool HasAnyHpEffect(object attrRaw)
+        {
+            dynamic attr = attrRaw;
+            if (attr?.EffectDatas == null) return false;
+            foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
+            {
+                if (eff == null) continue;
+                try { if (eff.Hp != null) return true; } catch { return true; }
+            }
+            return false;
+        }
+
+        private static bool TryExtractCapOnlyMaxHp(object hpObjRaw, out int newMaxHp)
+        {
+            newMaxHp = 0;
+            if (hpObjRaw == null) return false;
+            dynamic hp = hpObjRaw;
+            bool hasReal = HasRealHpSchema(hpObjRaw);
+            int oriHp = 0, currHp = 0, chg = 0, maxHp = 0, realHp = 0, rChg = 0;
+            try { oriHp = (int)hp.OriHp; } catch { }
+            try { currHp = (int)hp.CurrHp; } catch { }
+            try { chg = (int)hp.ChangeHp; } catch { }
+            try { maxHp = (int)hp.MaxHp; } catch { }
+            if (hasReal)
+            {
+                try { realHp = (int)hp.RealHp; rChg = (int)hp.RealChangeHp; }
+                catch { hasReal = false; }
+            }
+            if (maxHp > 0 && oriHp == 0 && currHp == 0 && chg == 0 && (!hasReal || (realHp == 0 && rChg == 0)))
+            {
+                newMaxHp = maxHp;
+                return true;
+            }
+            return false;
+        }
+
+        private static LiveBuffMap BuildCausalBuffMap(
+            PendingCraneSplitCastState state,
+            Dictionary<long, List<CraneBuffOpRecord>> interveningBuffOpsByPlayer,
+            List<MatchedReunionRecord> matchedMeetings,
+            long pid,
+            int outerSeqLimit,
+            int maxInterveningFrameInclusive)
+        {
+            if (!state.InitialBuffs.TryGetValue(pid, out var initMap) || initMap == null)
+                return null;
+
+            LiveBuffMap map = initMap.Clone();
+            state.OuterBuffOpsByPlayer.TryGetValue(pid, out var outList);
+            interveningBuffOpsByPlayer.TryGetValue(pid, out var inList);
+
+            List<MatchedReunionRecord> rel = null;
+            for (int i = 0; i < matchedMeetings.Count; i++)
+            {
+                var mr = matchedMeetings[i];
+                if (mr.ReunionFrameIdx <= maxInterveningFrameInclusive &&
+                    mr.PlaceSeqIdx <= outerSeqLimit &&
+                    (mr.LivingOccupants.Contains(pid) || mr.BuffTouchedPlayers.Contains(pid)))
+                {
+                    rel ??= new List<MatchedReunionRecord>(2);
+                    rel.Add(mr);
+                }
+            }
+            if (rel != null && rel.Count > 1)
+            {
+                rel.Sort((a, b) =>
+                {
+                    int c = a.PlaceSeqIdx.CompareTo(b.PlaceSeqIdx);
+                    return c != 0 ? c : a.ReunionFrameIdx.CompareTo(b.ReunionFrameIdx);
+                });
+            }
+
+            int oi = 0, ii = 0;
+            if (rel != null)
+            {
+                for (int r = 0; r < rel.Count; r++)
+                {
+                    var mr = rel[r];
+                    while (outList != null && oi < outList.Count && outList[oi].SeqIdx <= mr.PlaceSeqIdx)
+                    {
+                        var op = outList[oi++];
+                        map.ApplyOperation(op.Op, op.Entries, op.CauseId);
+                    }
+                    while (inList != null && ii < inList.Count && inList[ii].FrameIdx <= mr.ReunionFrameIdx)
+                    {
+                        var op = inList[ii++];
+                        map.ApplyOperation(op.Op, op.Entries, op.CauseId);
+                    }
+                }
+            }
+            while (outList != null && oi < outList.Count && outList[oi].SeqIdx <= outerSeqLimit)
+            {
+                var op = outList[oi++];
+                map.ApplyOperation(op.Op, op.Entries, op.CauseId);
+            }
+            while (inList != null && ii < inList.Count && inList[ii].FrameIdx <= maxInterveningFrameInclusive)
+            {
+                var op = inList[ii++];
+                map.ApplyOperation(op.Op, op.Entries, op.CauseId);
+            }
+            return map;
+        }
+
+        private static bool TryInspectContiguousOuterCranePacket(
+            object attrRaw,
+            long expectedCasterId,
+            int frameIdx,
+            List<FrameSlice> frames,
+            int[] nextNon1040StateFrame,
+            Dictionary<long, UnitSim> players,
+            int curLayoutGen,
+            Dictionary<long, StagedVictimState> stagedByVictim,
+            HashSet<long> remainingCraneDeaths)
+        {
+            dynamic attr = attrRaw;
+            if (attr?.EffectDatas == null || attr.Cause == null) return false;
+            int src = -1;
+            long cid = 0, owner = 0;
+            try { src = Convert.ToInt32(attr.Cause.S); } catch { }
+            try { cid = (long)attr.Cause.Id; } catch { }
+            try { owner = (long)attr.PlayerId; } catch { }
+            if (src != CraneCauseSourceSkill || cid != (long)MonsterDiceModel.SkillIdCraneTeleport_104501 || owner != expectedCasterId)
+                return false;
+
+            if (HasEmptyCausePlaceEffect(attr) && nextNon1040StateFrame != null &&
+                frameIdx >= 0 && frameIdx < nextNon1040StateFrame.Length)
+            {
+                int look = nextNon1040StateFrame[frameIdx];
+                if (look >= 0 && look < frames.Count && frames[look].CmdId == 1086 && frames[look].Length > 0)
+                    return false;
+            }
+
+            foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
+            {
+                if (eff == null) continue;
+                try { if (eff.LandTypeChange != null) return false; } catch { return false; }
+                try
+                {
+                    object hpRaw = eff.Hp;
+                    if (hpRaw != null)
+                    {
+                        dynamic hp = hpRaw;
+                        long hpPid = (long)eff.PlayerId;
+                        try { long nested = (long)hp.PlayerId; if (nested > 0) hpPid = nested; } catch { }
+                        if (stagedByVictim != null && stagedByVictim.TryGetValue(hpPid, out var dupSt))
+                        {
+                            dupSt.Blocked = true;
+                            dupSt.BestMatch = null;
+                        }
+                        int oriHp = 0, currHp = 0, chg = 0, rChg = 0, realHp = 0, maxHp = 0;
+                        bool hasReal = HasRealHpSchema(hpRaw);
+                        try { oriHp = (int)hp.OriHp; } catch { }
+                        try { currHp = (int)hp.CurrHp; } catch { }
+                        try { chg = (int)hp.ChangeHp; } catch { }
+                        try { maxHp = (int)hp.MaxHp; } catch { }
+                        if (hasReal) { try { realHp = (int)hp.RealHp; rChg = (int)hp.RealChangeHp; } catch { hasReal = false; } }
+                        if (oriHp > 0 && players.TryGetValue(hpPid, out var hpUnit) && hpUnit != null && hpUnit.LayoutGeneration == curLayoutGen)
+                        {
+                            int preMax = maxHp > 0 ? maxHp : hpUnit.MaxHp;
+                            if (TryComputeNextHpFromEffect(oriHp, preMax, hpRaw, out int postHp, out _, out bool isDmg) &&
+                                isDmg && (chg < 0 || rChg < 0) && postHp <= 0 && currHp <= 0 && (!hasReal || realHp <= 0))
+                            {
+                                remainingCraneDeaths.Add(hpPid);
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+            return true;
+        }
+
+        private static MatchedReunionRecord TryMatchReunionFrame(
+            PendingCraneSplitCastState state,
+            Dictionary<long, List<CraneBuffOpRecord>> interveningBuffOpsByPlayer,
+            List<MatchedReunionRecord> matchedMeetings,
+            HashSet<int> consumedMeetings,
+            int frameJ,
+            int nextCauseSource,
+            long nextCauseId,
+            long nextAttrOwner,
+            List<CraneBuffOpRecord> frameBuffOps,
+            Dictionary<long, List<(int EffIdx, object HpRaw)>> frameHpByVictim)
+        {
+            if (nextCauseSource != CraneCauseSourceHeroBuff || nextCauseId <= 0 || frameBuffOps == null || frameBuffOps.Count == 0)
+                return null;
+
+            for (int mi = 0; mi < state.MeetingEvents.Count; mi++)
+            {
+                if (consumedMeetings.Contains(mi)) continue;
+                var ev = state.MeetingEvents[mi];
+                foreach (long q in ev.LivingOccupantsAtIdx)
+                {
+                    if (nextAttrOwner > 0 && nextAttrOwner != q) continue;
+                    var preOwnerMap = BuildCausalBuffMap(state, interveningBuffOpsByPlayer, matchedMeetings, q, ev.PlaceSeqIdx, frameJ - 1);
+                    if (preOwnerMap == null || !ContainsUidWithBuffId(preOwnerMap, nextCauseId, BuffIdMandarinDuck_10470101))
+                        continue;
+
+                    var postOwnerMap = preOwnerMap.Clone();
+                    bool sawExplicitRemovalOnOwner = false;
+                    for (int bi = 0; bi < frameBuffOps.Count; bi++)
+                    {
+                        var bRec = frameBuffOps[bi];
+                        if (bRec.TargetPlayerId != q) continue;
+                        bool hadBefore = ContainsUidWithBuffId(postOwnerMap, nextCauseId, BuffIdMandarinDuck_10470101);
+                        postOwnerMap.ApplyOperation(bRec.Op, bRec.Entries, bRec.CauseId);
+                        if (hadBefore && (bRec.Op == 0 || bRec.Op == 2) &&
+                            !ContainsUidWithBuffId(postOwnerMap, nextCauseId, BuffIdMandarinDuck_10470101))
+                        {
+                            sawExplicitRemovalOnOwner = true;
+                        }
+                    }
+                    if (!sawExplicitRemovalOnOwner || ContainsUidWithBuffId(postOwnerMap, nextCauseId, BuffIdMandarinDuck_10470101))
+                        continue;
+
+                    int confirmedOtherCount = 0;
+                    List<long> uncertainOthers = null;
+                    foreach (long other in ev.LivingOccupantsAtIdx)
+                    {
+                        if (other == q) continue;
+                        var preOther = BuildCausalBuffMap(state, interveningBuffOpsByPlayer, matchedMeetings, other, ev.PlaceSeqIdx, frameJ - 1);
+                        if (preOther == null) continue;
+                        if (preOther.ContainsBuff(BuffIdMandarinDuck_10470101))
+                        {
+                            confirmedOtherCount++;
+                        }
+                        else if (!preOther.HasCompleteInventory)
+                        {
+                            uncertainOthers ??= new List<long>(2);
+                            uncertainOthers.Add(other);
+                        }
+                    }
+                    if (confirmedOtherCount == 0 && (uncertainOthers == null || uncertainOthers.Count == 0))
+                        continue;
+
+                    bool hasConfirmedPartner = confirmedOtherCount > 0;
+                    if (!hasConfirmedPartner && uncertainOthers != null)
+                    {
+                        for (int ui = 0; ui < uncertainOthers.Count && !hasConfirmedPartner; ui++)
+                        {
+                            long uPid = uncertainOthers[ui];
+                            for (int bi = 0; bi < frameBuffOps.Count && !hasConfirmedPartner; bi++)
+                            {
+                                var bRec = frameBuffOps[bi];
+                                if (bRec.TargetPlayerId != uPid || bRec.Op != 2 || bRec.Entries == null) continue;
+                                for (int ei = 0; ei < bRec.Entries.Count; ei++)
+                                {
+                                    if (bRec.Entries[ei].BuffId == BuffIdMandarinDuck_10470101)
+                                    {
+                                        hasConfirmedPartner = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!hasConfirmedPartner && frameHpByVictim != null && frameHpByVictim.TryGetValue(uPid, out var uHpList))
+                            {
+                                for (int hi = 0; hi < uHpList.Count; hi++)
+                                {
+                                    if (IsCorroboratingPartner1047Heal(uHpList[hi].HpRaw))
+                                    {
+                                        hasConfirmedPartner = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    var buffTouched = new HashSet<long>();
+                    for (int bi = 0; bi < frameBuffOps.Count; bi++)
+                        buffTouched.Add(frameBuffOps[bi].TargetPlayerId);
+
+                    return new MatchedReunionRecord
+                    {
+                        MeetingIdx = mi,
+                        PlaceSeqIdx = ev.PlaceSeqIdx,
+                        ReunionFrameIdx = frameJ,
+                        OwnerId = q,
+                        HasConfirmedPartner = hasConfirmedPartner,
+                        LivingOccupants = ev.LivingOccupantsAtIdx,
+                        BuffTouchedPlayers = buffTouched
+                    };
+                }
+            }
+            return null;
+        }
+
+        private static Dictionary<long, LiveBuffMap> TryPreApplyCrane1045Reentrant1047Heals(
+            object attrRaw,
+            int frameIdx,
+            byte[] bytes,
+            List<FrameSlice> frames,
+            int[] nextNon1040StateFrame,
+            IProtocolDecoder decoder,
+            Dictionary<long, UnitSim> players,
+            Dictionary<long, UnitSim> monsters,
+            int curLayoutGen,
+            ref PendingCraneSplitCastState splitCastState,
+            Dictionary<int, HashSet<int>> preAppliedHpEffectsByFrame,
+            Dictionary<int, List<CraneBuffOpRecord>> deferredOuterBuffOpsAfterFrame,
+            out HashSet<int> skipOuterBuffEffIndices,
+            out HashSet<long> craneForceUnresolvedVictims)
+        {
+            skipOuterBuffEffIndices = null;
+            craneForceUnresolvedVictims = null;
+            if (!TryAppendCrane1045OuterPacket(
+                    attrRaw, frameIdx, players, monsters, curLayoutGen,
+                    ref splitCastState,
+                    out var candidates, out var currentFrameHpSeqByPlayer, out _))
+            {
+                return null;
+            }
+
+            var state = splitCastState;
+            var stagedByVictim = new Dictionary<long, StagedVictimState>(candidates != null ? candidates.Count : 0);
+            if (candidates != null)
+            {
+                foreach (var kv in candidates)
+                {
+                    stagedByVictim[kv.Key] = new StagedVictimState
+                    {
+                        Cand = kv.Value,
+                        StagedHp = kv.Value.Player.Hp,
+                        StagedMaxHp = kv.Value.Player.MaxHp
+                    };
+                }
+            }
+
+            var remainingCraneDeaths = new HashSet<long>(state.KilledInCrane);
+            bool sawCraneDeathInBurst = false;
+            bool stillInOuterCranePrefix = true;
+            var consumedMeetings = new HashSet<int>();
+            var matchedMeetings = new List<MatchedReunionRecord>(2);
+            var interveningBuffOpsByPlayer = new Dictionary<long, List<CraneBuffOpRecord>>();
+            HashSet<long> extraDuplicateHealVictims = null;
+
+            for (int j = frameIdx + 1; j < frames.Count; j++)
+            {
+                int fCmd = frames[j].CmdId;
+                int fLen = frames[j].Length;
+                if (fCmd == CmdRoomHeroCardChange) continue;
+                if (fCmd == CmdGameProgressChange)
+                {
+                    if (sawCraneDeathInBurst) continue;
+                    break;
+                }
+                if (fCmd == 1115)
+                {
+                    if (fLen <= 0 || remainingCraneDeaths.Count == 0) break;
+                    dynamic die = decoder.TryDecode("party.protocol.ReplayDieS2C", bytes, frames[j].Offset, fLen);
+                    if (die == null) break;
+                    long diePid = 0;
+                    try { diePid = (long)die.PlayerId; } catch { }
+                    if (diePid > 0 && remainingCraneDeaths.Remove(diePid))
+                    {
+                        sawCraneDeathInBurst = true;
+                        stillInOuterCranePrefix = false;
+                        continue;
+                    }
+                    break;
+                }
+                if (fCmd != 1040 || fLen <= 0) break;
+
+                dynamic nextAttr = decoder.TryDecode("party.protocol.UpdateHeroAttrS2C", bytes, frames[j].Offset, fLen);
+                if (nextAttr == null) break;
+
+                if (stillInOuterCranePrefix &&
+                    TryInspectContiguousOuterCranePacket(
+                        (object)nextAttr, state.CasterId, j, frames, nextNon1040StateFrame,
+                        players, curLayoutGen, stagedByVictim, remainingCraneDeaths))
+                {
+                    continue;
+                }
+                stillInOuterCranePrefix = false;
+
+                if (HasBlockingMovementOrLayoutEffect((object)nextAttr, players, j, frames, nextNon1040StateFrame))
+                    break;
+
+                int nextCauseSource = CraneCauseSourceUnknown;
+                long nextCauseId = 0;
+                long nextAttrOwner = 0;
+                try { if (nextAttr.Cause != null) nextCauseSource = Convert.ToInt32(nextAttr.Cause.S); } catch { }
+                try { if (nextAttr.Cause != null) nextCauseId = (long)nextAttr.Cause.Id; } catch { }
+                try { nextAttrOwner = (long)nextAttr.PlayerId; } catch { }
+
+                if (nextCauseSource == CraneCauseSourceUnknown)
+                {
+                    if (HasAnyHpEffect((object)nextAttr)) break;
+                    if (nextAttr.EffectDatas != null)
+                    {
+                        int uIdx = -1;
+                        foreach (dynamic eff in (IEnumerable)nextAttr.EffectDatas)
+                        {
+                            uIdx++;
+                            if (eff == null) continue;
+                            if (TryExtractPlayerBuffOp((object)eff, nextCauseId, j, uIdx, -1, out var bRec) &&
+                                state.InitialBuffs.ContainsKey(bRec.TargetPlayerId))
+                            {
+                                if (!interveningBuffOpsByPlayer.TryGetValue(bRec.TargetPlayerId, out var bList))
+                                {
+                                    bList = new List<CraneBuffOpRecord>(2);
+                                    interveningBuffOpsByPlayer[bRec.TargetPlayerId] = bList;
+                                }
+                                bList.Add(bRec);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (nextCauseSource != CraneCauseSourceHeroBuff && nextCauseSource != CraneCauseSourceLandBuff)
+                    break;
+
+                List<CraneBuffOpRecord> frameBuffOps = null;
+                Dictionary<long, List<(int EffIdx, object HpRaw)>> frameHpByVictim = null;
+                if (nextAttr.EffectDatas != null)
+                {
+                    int neIdx = -1;
+                    foreach (dynamic eff in (IEnumerable)nextAttr.EffectDatas)
+                    {
+                        neIdx++;
+                        if (eff == null) continue;
+                        if (TryExtractPlayerBuffOp((object)eff, nextCauseId, j, neIdx, -1, out var bRec) &&
+                            state.InitialBuffs.ContainsKey(bRec.TargetPlayerId))
+                        {
+                            frameBuffOps ??= new List<CraneBuffOpRecord>(4);
+                            frameBuffOps.Add(bRec);
+                        }
+                        object hpRaw = null;
+                        try { hpRaw = eff.Hp; } catch { }
+                        if (hpRaw != null)
+                        {
+                            long hpPid = (long)eff.PlayerId;
+                            try { long nested = (long)((dynamic)hpRaw).PlayerId; if (nested > 0) hpPid = nested; } catch { }
+                            frameHpByVictim ??= new Dictionary<long, List<(int, object)>>(4);
+                            if (!frameHpByVictim.TryGetValue(hpPid, out var hList))
+                            {
+                                hList = new List<(int, object)>(2);
+                                frameHpByVictim[hpPid] = hList;
+                            }
+                            hList.Add((neIdx, hpRaw));
+                        }
+                    }
+                }
+
+                var matchedRec = TryMatchReunionFrame(
+                    state, interveningBuffOpsByPlayer, matchedMeetings, consumedMeetings,
+                    j, nextCauseSource, nextCauseId, nextAttrOwner, frameBuffOps, frameHpByVictim);
+                if (matchedRec != null)
+                {
+                    consumedMeetings.Add(matchedRec.MeetingIdx);
+                    matchedMeetings.Add(matchedRec);
+                }
+
+                if (frameBuffOps != null)
+                {
+                    for (int bi = 0; bi < frameBuffOps.Count; bi++)
+                    {
+                        var bRec = frameBuffOps[bi];
+                        if (!interveningBuffOpsByPlayer.TryGetValue(bRec.TargetPlayerId, out var bList))
+                        {
+                            bList = new List<CraneBuffOpRecord>(2);
+                            interveningBuffOpsByPlayer[bRec.TargetPlayerId] = bList;
+                        }
+                        bList.Add(bRec);
+                    }
+                }
+
+                if (frameHpByVictim == null) continue;
+                foreach (var kv in frameHpByVictim)
+                {
+                    long hpPid = kv.Key;
+                    var recList = kv.Value;
+                    if (!stagedByVictim.TryGetValue(hpPid, out var st))
+                    {
+                        if (matchedRec != null && recList.Count > 1 && matchedRec.LivingOccupants.Contains(hpPid))
+                        {
+                            int nonCapCount = 0;
+                            for (int ri = 0; ri < recList.Count; ri++)
+                            {
+                                if (!TryExtractCapOnlyMaxHp(recList[ri].HpRaw, out _)) nonCapCount++;
+                            }
+                            if (nonCapCount > 1)
+                            {
+                                extraDuplicateHealVictims ??= new HashSet<long>();
+                                extraDuplicateHealVictims.Add(hpPid);
+                            }
+                        }
+                        continue;
+                    }
+                    if (st.Blocked) continue;
+
+                    if (matchedRec == null)
+                    {
+                        for (int ri = 0; ri < recList.Count; ri++)
+                        {
+                            var (effIdx, hpRaw) = recList[ri];
+                            if (TryExtractCapOnlyMaxHp(hpRaw, out int capMaxHp))
+                            {
+                                st.StagedMaxHp = capMaxHp;
+                                st.StagedHp = Math.Min(st.StagedHp, capMaxHp);
+                                st.StagedSkipHpEffects.Add((j, effIdx));
+                                bool capEvidenced = (st.Cand.CraneMaxHp > 0 && st.StagedMaxHp == st.Cand.CraneMaxHp) ||
+                                                    (st.Cand.CraneOriHp > 0 && st.StagedHp == st.Cand.CraneOriHp);
+                                bool oriOkCap = st.Cand.CraneOriHp <= 0 || st.StagedHp == st.Cand.CraneOriHp;
+                                bool maxOkCap = st.Cand.CraneMaxHp <= 0 || st.StagedMaxHp <= 0 || st.StagedMaxHp == st.Cand.CraneMaxHp;
+                                if (st.HasAnyHealStep && capEvidenced && oriOkCap && maxOkCap)
+                                {
+                                    st.BestMatch = new StagedCommitSnapshot(
+                                        st.StagedHp,
+                                        st.StagedMaxHp,
+                                        st.HasUncorroboratedPartner,
+                                        new List<(int, int)>(st.StagedSkipHpEffects));
+                                }
+                            }
+                            else
+                            {
+                                st.Blocked = true;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+
+                    bool relevantToReunion =
+                        st.Cand.HpSeqIdx >= matchedRec.PlaceSeqIdx &&
+                        matchedRec.LivingOccupants.Contains(hpPid);
+                    if (!relevantToReunion)
+                    {
+                        for (int ri = 0; ri < recList.Count; ri++)
+                        {
+                            if (!TryExtractCapOnlyMaxHp(recList[ri].HpRaw, out _))
+                            {
+                                st.Blocked = true;
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+
+                    if (recList.Count > 1)
+                    {
+                        st.Blocked = true;
+                        st.BestMatch = null;
+                        st.MarkAmbiguousHp = true;
+                        continue;
+                    }
+
+                    var (singleEffIdx, singleHpRaw) = recList[0];
+                    bool alreadyPreApplied =
+                        preAppliedHpEffectsByFrame.TryGetValue(j, out var existingSet) &&
+                        existingSet.Contains(singleEffIdx);
+                    if (alreadyPreApplied ||
+                        !TryMatchCranePreDamage1047Heal(st.StagedHp, st.StagedMaxHp, st.Cand.CraneMaxHp, singleHpRaw, out int nextHp, out int nextMaxHp))
+                    {
+                        st.Blocked = true;
+                        st.BestMatch = null;
+                        continue;
+                    }
+
+                    st.StagedHp = nextHp;
+                    st.StagedMaxHp = nextMaxHp;
+                    st.HasAnyHealStep = true;
+                    if (!matchedRec.HasConfirmedPartner) st.HasUncorroboratedPartner = true;
+                    st.StagedSkipHpEffects.Add((j, singleEffIdx));
+                    bool oriOk = st.Cand.CraneOriHp <= 0 || st.StagedHp == st.Cand.CraneOriHp;
+                    bool maxOk = st.Cand.CraneMaxHp <= 0 || st.StagedMaxHp <= 0 || st.StagedMaxHp == st.Cand.CraneMaxHp;
+                    if (oriOk && maxOk)
+                    {
+                        st.BestMatch = new StagedCommitSnapshot(
+                            st.StagedHp,
+                            st.StagedMaxHp,
+                            st.HasUncorroboratedPartner,
+                            new List<(int, int)>(st.StagedSkipHpEffects));
+                    }
+                }
+            }
+
+            foreach (var kv in stagedByVictim)
+            {
+                long hpPid = kv.Key;
+                var st = kv.Value;
+                if (st.MarkAmbiguousHp)
+                {
+                    st.Cand.Player.HasAmbiguousHp = true;
+                    craneForceUnresolvedVictims ??= new HashSet<long>();
+                    craneForceUnresolvedVictims.Add(hpPid);
+                }
+                else if (st.BestMatch != null)
+                {
+                    if (st.BestMatch.FinalMaxHp > 0) st.Cand.Player.MaxHp = st.BestMatch.FinalMaxHp;
+                    st.Cand.Player.Hp = st.BestMatch.FinalHp;
+                    for (int si = 0; si < st.BestMatch.SkipHpEffects.Count; si++)
+                    {
+                        var (sf, se) = st.BestMatch.SkipHpEffects[si];
+                        if (!preAppliedHpEffectsByFrame.TryGetValue(sf, out var idxSet))
+                        {
+                            idxSet = new HashSet<int>();
+                            preAppliedHpEffectsByFrame[sf] = idxSet;
+                        }
+                        idxSet.Add(se);
+                    }
+                    if (st.BestMatch.HasUncorroboratedPartner)
+                    {
+                        craneForceUnresolvedVictims ??= new HashSet<long>();
+                        craneForceUnresolvedVictims.Add(hpPid);
+                    }
+                }
+            }
+            if (extraDuplicateHealVictims != null)
+            {
+                foreach (long dpPid in extraDuplicateHealVictims)
+                {
+                    if (players.TryGetValue(dpPid, out var dpUnit) && dpUnit != null)
+                        dpUnit.HasAmbiguousHp = true;
+                    if (currentFrameHpSeqByPlayer != null && currentFrameHpSeqByPlayer.ContainsKey(dpPid))
+                    {
+                        craneForceUnresolvedVictims ??= new HashSet<long>();
+                        craneForceUnresolvedVictims.Add(dpPid);
+                    }
+                }
+            }
+
+            if (matchedMeetings.Count == 0)
+                return null;
+
+            Dictionary<long, LiveBuffMap> preDamageBuffOverrides = null;
+            if (currentFrameHpSeqByPlayer != null)
+            {
+                foreach (var kv in currentFrameHpSeqByPlayer)
+                {
+                    long pid = kv.Key;
+                    int hpSeqIdx = kv.Value;
+                    int lastReunionFrame = -1;
+                    bool hasUncorroboratedMeeting = false;
+                    for (int mi = 0; mi < matchedMeetings.Count; mi++)
+                    {
+                        var mr = matchedMeetings[mi];
+                        if (mr.PlaceSeqIdx <= hpSeqIdx &&
+                            (mr.LivingOccupants.Contains(pid) || mr.BuffTouchedPlayers.Contains(pid)))
+                        {
+                            if (mr.ReunionFrameIdx > lastReunionFrame) lastReunionFrame = mr.ReunionFrameIdx;
+                            if (!mr.HasConfirmedPartner) hasUncorroboratedMeeting = true;
+                        }
+                    }
+                    if (lastReunionFrame >= 0)
+                    {
+                        var damageTimeMap = BuildCausalBuffMap(state, interveningBuffOpsByPlayer, matchedMeetings, pid, hpSeqIdx, lastReunionFrame);
+                        if (damageTimeMap != null)
+                        {
+                            preDamageBuffOverrides ??= new Dictionary<long, LiveBuffMap>(2);
+                            preDamageBuffOverrides[pid] = damageTimeMap;
+                        }
+                        if (hasUncorroboratedMeeting)
+                        {
+                            craneForceUnresolvedVictims ??= new HashSet<long>();
+                            craneForceUnresolvedVictims.Add(pid);
+                        }
+                    }
+                }
+            }
+
+            foreach (var kv in state.OuterBuffOpsByPlayer)
+            {
+                long pid = kv.Key;
+                var outOps = kv.Value;
+                for (int k = 0; k < outOps.Count; k++)
+                {
+                    var opRec = outOps[k];
+                    int deferAfterFrame = -1;
+                    for (int mi = 0; mi < matchedMeetings.Count; mi++)
+                    {
+                        var mr = matchedMeetings[mi];
+                        if (mr.PlaceSeqIdx < opRec.SeqIdx &&
+                            (mr.LivingOccupants.Contains(pid) || mr.BuffTouchedPlayers.Contains(pid)) &&
+                            mr.ReunionFrameIdx > deferAfterFrame)
+                        {
+                            deferAfterFrame = mr.ReunionFrameIdx;
+                        }
+                    }
+                    if (deferAfterFrame >= 0)
+                    {
+                        if (opRec.FrameIdx == frameIdx)
+                        {
+                            skipOuterBuffEffIndices ??= new HashSet<int>();
+                            skipOuterBuffEffIndices.Add(opRec.LocalEffIdx);
+                        }
+                        if (state.DeferredOuterBuffKeys.Add((opRec.FrameIdx, opRec.LocalEffIdx)))
+                        {
+                            if (!deferredOuterBuffOpsAfterFrame.TryGetValue(deferAfterFrame, out var defList))
+                            {
+                                defList = new List<CraneBuffOpRecord>(2);
+                                deferredOuterBuffOpsAfterFrame[deferAfterFrame] = defList;
+                            }
+                            defList.Add(opRec);
+                        }
+                    }
+                }
+            }
+
+            return preDamageBuffOverrides;
         }
     }
 }

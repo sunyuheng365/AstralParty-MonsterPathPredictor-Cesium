@@ -736,6 +736,11 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 _ => false
                             };
                             if (!inR) continue;
+                            if (p.HasAmbiguousHp)
+                            {
+                                exp.AmbiguousPreState = true;
+                                return exp;
+                            }
                             if (tiedBest != null)
                             {
                                 // Empirically verified (4,000 live 2026-12-08 replays, 9,993 hits, 1,136 HP ties):
@@ -944,6 +949,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                 }
 
+                foreach (var kvExp in exp.ExpectedVictims)
+                {
+                    if (players.TryGetValue(kvExp.Key, out var expP) && expP != null && expP.HasAmbiguousHp)
+                    {
+                        exp.AmbiguousPreState = true;
+                        break;
+                    }
+                }
+
                 return exp;
             }
 
@@ -1102,8 +1116,7 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                     if (shadow != null)
                     {
-                        int causeForApply = (rawCauseId >= int.MinValue && rawCauseId <= int.MaxValue) ? (int)rawCauseId : 0;
-                        shadow.ApplyOperation(op, entries, causeForApply);
+                        shadow.ApplyOperation(op, entries, rawCauseId);
                     }
 
                     if (exp.HeroId == MonsterDiceModel.HeroIdGawuKid_1071)

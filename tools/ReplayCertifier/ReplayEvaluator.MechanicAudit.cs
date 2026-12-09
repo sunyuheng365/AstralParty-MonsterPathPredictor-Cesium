@@ -1394,9 +1394,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                 BoardGraph board,
                 int curLayoutGen,
                 out int extraFlatReduction,
-                out int vulnPlusOneStacks)
+                out int vulnPlusOneStacks,
+                LiveBuffMap buffMapOverride = null,
+                Dictionary<long, int> playerNodeOverride = null,
+                Dictionary<long, bool> playerAliveOverride = null)
             {
-                var bsum = victim.BuffMap.BuildSummary();
+                var bsum = (buffMapOverride ?? victim.BuffMap).BuildSummary();
                 extraFlatReduction = bsum.SkillDamageFlatReduction;
                 vulnPlusOneStacks = bsum.SkillDamageVulnStacks;
                 if (bsum.HasPartner306ReduceBuff &&
@@ -1408,10 +1411,17 @@ namespace MonsterPathPredictor.ReplayCertifier
                     foreach (var p in players.Values)
                     {
                         if (p == null || p.Id == victim.Id || p.HeroId != MonsterDiceModel.HeroIdPartner306) continue;
-                        if (p.Hp <= 0 || p.IsConfirmedAbsent || p.LayoutGeneration != curLayoutGen) continue;
-                        if (p.NodeId < 0 || !board.Contains(p.NodeId)) continue;
-                        int d1 = board.ComputeShortestPathsTo(p.NodeId).GetDistance(effectiveVictimNodeId);
-                        int d2 = board.ComputeShortestPathsTo(effectiveVictimNodeId).GetDistance(p.NodeId);
+                        if (p.LayoutGeneration != curLayoutGen) continue;
+                        bool pAlive = playerAliveOverride != null && playerAliveOverride.TryGetValue(p.Id, out bool ovAlive)
+                            ? ovAlive
+                            : (p.Hp > 0 && !p.IsConfirmedAbsent);
+                        if (!pAlive) continue;
+                        int pNode = playerNodeOverride != null && playerNodeOverride.TryGetValue(p.Id, out int ovNode)
+                            ? ovNode
+                            : p.NodeId;
+                        if (pNode < 0 || !board.Contains(pNode)) continue;
+                        int d1 = board.ComputeShortestPathsTo(pNode).GetDistance(effectiveVictimNodeId);
+                        int d2 = board.ComputeShortestPathsTo(effectiveVictimNodeId).GetDistance(pNode);
                         int minD = Math.Min(d1, d2);
                         if (minD >= 0 && minD <= MonsterDiceModel.Partner306ReduceMaxRange)
                         {
@@ -1594,7 +1604,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                 BoardGraph board,
                 int curLayoutGen,
                 object hpObjRaw,
-                out string detail)
+                out string detail,
+                LiveBuffMap preDamageBuffOverride = null,
+                Dictionary<long, int> playerNodeOverride = null,
+                Dictionary<long, bool> playerAliveOverride = null)
             {
                 if (!TryParseAndValidateSkillHpHeader(
                     hpObjRaw, victim,
@@ -1605,23 +1618,28 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return earlyOutcome;
                 }
 
-                var bsum = victim.BuffMap.BuildSummary();
-                bool hasInvuln = victim.BuffIds.Contains(MonsterDiceModel.BuffIdSkillDamageInvuln_107) || bsum.HasSkillDamageInvuln;
+                var effectiveBuffMap = preDamageBuffOverride ?? victim.BuffMap;
+                var bsum = effectiveBuffMap.BuildSummary();
+                bool hasInvuln = preDamageBuffOverride != null
+                    ? bsum.HasSkillDamageInvuln
+                    : (victim.BuffIds.Contains(MonsterDiceModel.BuffIdSkillDamageInvuln_107) || bsum.HasSkillDamageInvuln);
                 bool hasMapMinusTwo = bsum.HasMapDamageMinusTwoBuff;
                 bool hasWhetstone = bsum.HasWhetstoneLowHpBuff;
                 bool hasWhetstoneActive = bsum.HasWhetstoneActiveBuff;
                 bool hasNancyFirewall = bsum.HasNancyFirewallBuff;
                 bool hasNancyPassive = bsum.HasNancyPvePassiveBuff;
                 bool hasPlusOneVuln = bsum.HasSkillDamageVuln;
-                bool hasTrueCulprit = victim.BuffIds.Contains(MonsterDiceModel.BuffIdTrueCulpritVulnPlusTwo_1067) || bsum.IsTrueCulprit;
+                bool hasTrueCulprit = preDamageBuffOverride != null
+                    ? bsum.IsTrueCulprit
+                    : (victim.BuffIds.Contains(MonsterDiceModel.BuffIdTrueCulpritVulnPlusTwo_1067) || bsum.IsTrueCulprit);
                 bool hasKnownMaxHpForAudit = hasRawMaxHp || victim.MaxHp > 0;
-                ComputeExtraSkillDamageModifiers(victim, effectiveVictimNodeId, players, board, curLayoutGen, out int extraFlatRed, out int vulnStacks);
+                ComputeExtraSkillDamageModifiers(victim, effectiveVictimNodeId, players, board, curLayoutGen, out int extraFlatRed, out int vulnStacks, effectiveBuffMap, playerNodeOverride, playerAliveOverride);
 
                 // R5-H9 + R6-H5 + v1.3 empirical parity: Crane teleports victim to Born FIRST, then deals 2 dmg,
                 // so Nancy 1201202+1201301 checks POST-teleport distance > 2!
                 MonsterDiceModel.GetFeasibleSkillDamageBounds(
                     baseDamage: MonsterDiceModel.CraneTeleportDamage,
-                    hasCompleteBuffInventory: victim.BuffMap.HasCompleteInventory,
+                    hasCompleteBuffInventory: effectiveBuffMap.HasCompleteInventory,
                     hasActiveShield1071101: hasInvuln,
                     hasMapMinusTwo8000001: hasMapMinusTwo,
                     hasUnconditionalMinusOne: false,
@@ -1635,8 +1653,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                     distanceSteps: postTeleportDistance >= 0 && postTeleportDistance < int.MaxValue ? postTeleportDistance : -1,
                     hasVulnPlusOne2000801: hasPlusOneVuln,
                     hasTrueCulpritPlusTwo10671302: hasTrueCulprit,
-                    allowUnobservedTrueCulprit: _mapId == 82016 && !victim.BuffMap.HasCompleteInventory,
-                    allowUnobservedMapMinusTwo: _mapId == 82017 && !victim.BuffMap.HasCompleteInventory,
+                    allowUnobservedTrueCulprit: _mapId == 82016 && !effectiveBuffMap.HasCompleteInventory,
+                    allowUnobservedMapMinusTwo: _mapId == 82017 && !effectiveBuffMap.HasCompleteInventory,
                     extraFlatReduction: extraFlatRed,
                     vulnPlusOneStacks: vulnStacks,
                     out int expectedMinDmg,
@@ -1651,7 +1669,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                 BoardGraph board,
                 Dictionary<long, UnitSim> players,
                 Dictionary<long, UnitSim> monsters,
-                int curLayoutGen)
+                int curLayoutGen,
+                HashSet<int> skipHpEffIndices = null,
+                Dictionary<long, LiveBuffMap> cranePreDamageBuffOverrides = null,
+                HashSet<long> craneForceUnresolvedVictims = null)
             {
                 if (attr?.EffectDatas == null || board == null) return;
                 long rawCauseId = 0;
@@ -1738,7 +1759,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             try { if (eff.Place?.Place != null) placedTile = (int)eff.Place.Place.NodeId; } catch { }
                             try
                             {
-                                object hpRaw = eff.Hp;
+                                object hpRaw = (skipHpEffIndices != null && skipHpEffIndices.Contains(p0Idx)) ? null : eff.Hp;
                                 if (hpRaw != null &&
                                     TryComputeNextHpFromEffect(pendPlayer.Hp, pendPlayer.MaxHp, hpRaw, out int nHp, out _, out _) &&
                                     nHp <= 0)
@@ -2268,6 +2289,20 @@ namespace MonsterPathPredictor.ReplayCertifier
                     _turnWrongModeledSkillCast = true;
                 }
 
+                Dictionary<long, int> craneSimPlayerNode = null;
+                Dictionary<long, bool> craneSimPlayerAlive = null;
+                if (rawCauseId == (long)MonsterDiceModel.SkillIdCraneTeleport_104501 && players != null)
+                {
+                    craneSimPlayerNode = new Dictionary<long, int>(players.Count);
+                    craneSimPlayerAlive = new Dictionary<long, bool>(players.Count);
+                    foreach (var pl in players.Values)
+                    {
+                        if (pl == null || pl.LayoutGeneration != curLayoutGen) continue;
+                        craneSimPlayerNode[pl.Id] = pl.NodeId;
+                        craneSimPlayerAlive[pl.Id] = pl.Hp > 0 && !pl.IsConfirmedAbsent;
+                    }
+                }
+
                 int p3Idx = -1;
                 foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
                 {
@@ -2359,6 +2394,34 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     else if (rawCauseId == (long)MonsterDiceModel.SkillIdCraneTeleport_104501)
                     {
+                        // Track sequential player positions & liveness in effect order (Place runs before Hp on server)
+                        // so Partner306 4-tile reduction sees exact post-effect positions and liveness for later victims.
+                        if (craneSimPlayerNode != null)
+                        {
+                            try
+                            {
+                                if (eff.Disappear != null)
+                                {
+                                    long disPid = pid;
+                                    try { long nested = (long)eff.Disappear.PlayerId; if (nested > 0) disPid = nested; } catch { }
+                                    if (craneSimPlayerAlive.ContainsKey(disPid)) craneSimPlayerAlive[disPid] = false;
+                                }
+                            }
+                            catch { }
+                            try
+                            {
+                                if (eff.Place?.Place != null)
+                                {
+                                    long pNodePid = pid;
+                                    try { long nested = (long)eff.Place.PlayerId; if (nested > 0) pNodePid = nested; } catch { }
+                                    int pNewNode = (int)eff.Place.Place.NodeId;
+                                    if (pNewNode >= 0 && craneSimPlayerNode.ContainsKey(pNodePid))
+                                        craneSimPlayerNode[pNodePid] = pNewNode;
+                                }
+                            }
+                            catch { }
+                        }
+
                         dynamic hpObj = null;
                         try { hpObj = eff.Hp; } catch { }
                         if (hpObj != null)
@@ -2379,7 +2442,22 @@ namespace MonsterPathPredictor.ReplayCertifier
                                     int postTpDist = (postTpNode >= 0 && board.Contains(postTpNode) && board.Contains(caster.NodeId))
                                         ? board.ComputeShortestPathsTo(postTpNode).GetDistance(caster.NodeId)
                                         : -1;
-                                    var outcome = TryAuditCraneHpDamage(hpP, postTpDist, postTpNode >= 0 ? postTpNode : hpP.NodeId, players, board, curLayoutGen, (object)hpObj, out string dmgDetail);
+                                    LiveBuffMap craneBuffOvr = null;
+                                    cranePreDamageBuffOverrides?.TryGetValue(hpPid, out craneBuffOvr);
+                                    var outcome = TryAuditCraneHpDamage(hpP, postTpDist, postTpNode >= 0 ? postTpNode : hpP.NodeId, players, board, curLayoutGen, (object)hpObj, out string dmgDetail, craneBuffOvr, craneSimPlayerNode, craneSimPlayerAlive);
+                                    if (outcome == CraneDamageAuditOutcome.Match &&
+                                        craneForceUnresolvedVictims != null &&
+                                        craneForceUnresolvedVictims.Contains(hpPid))
+                                    {
+                                        outcome = CraneDamageAuditOutcome.Unresolved;
+                                        dmgDetail = "uncorroborated or duplicate reunion evidence";
+                                    }
+                                    if (craneSimPlayerAlive != null && craneSimPlayerAlive.ContainsKey(hpPid) &&
+                                        TryComputeNextHpFromEffect(hpP.Hp, hpP.MaxHp, (object)hpObj, out int postSimHp, out _, out _) &&
+                                        postSimHp <= 0)
+                                    {
+                                        craneSimPlayerAlive[hpPid] = false;
+                                    }
                                     // R3-H6: Reject duplicate damage receipts (e.g. 10->8->6) from ONE cast against ONE victim!
                                     if (_turnObservedCraneHpOutcome.TryGetValue(hpPid, out var prev))
                                     {
@@ -2411,10 +2489,25 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 int postTpDistOut = (postTpNodeOut >= 0 && board.Contains(postTpNodeOut) && board.Contains(caster.NodeId))
                                     ? board.ComputeShortestPathsTo(postTpNodeOut).GetDistance(caster.NodeId)
                                     : -1;
-                                var outOutcome = TryAuditCraneHpDamage(hpPOut, postTpDistOut, postTpNodeOut >= 0 ? postTpNodeOut : hpPOut.NodeId, players, board, curLayoutGen, (object)hpObj, out string outDetail);
+                                LiveBuffMap craneBuffOvrOut = null;
+                                cranePreDamageBuffOverrides?.TryGetValue(hpPid, out craneBuffOvrOut);
+                                var outOutcome = TryAuditCraneHpDamage(hpPOut, postTpDistOut, postTpNodeOut >= 0 ? postTpNodeOut : hpPOut.NodeId, players, board, curLayoutGen, (object)hpObj, out string outDetail, craneBuffOvrOut, craneSimPlayerNode, craneSimPlayerAlive);
+                                if (outOutcome == CraneDamageAuditOutcome.Match &&
+                                    craneForceUnresolvedVictims != null &&
+                                    craneForceUnresolvedVictims.Contains(hpPid))
+                                {
+                                    outOutcome = CraneDamageAuditOutcome.Unresolved;
+                                    outDetail = "uncorroborated or duplicate reunion evidence";
+                                }
+                                if (craneSimPlayerAlive != null && craneSimPlayerAlive.ContainsKey(hpPid) &&
+                                    TryComputeNextHpFromEffect(hpPOut.Hp, hpPOut.MaxHp, (object)hpObj, out int postSimHpOut, out _, out _) &&
+                                    postSimHpOut <= 0)
+                                {
+                                    craneSimPlayerAlive[hpPid] = false;
+                                }
                                 if (preD > MonsterDiceModel.CraneTeleportRange || outOutcome == CraneDamageAuditOutcome.Mismatch)
                                     _summary.MechanicAudit.Mechanics["crane1045"].RecordMismatch($"{_replayId} R{_curRound} 1045 out-of-turn damage mismatch p={hpPid} preD={preD} ({outDetail})");
-                                else if (eff.Place?.Place == null)
+                                else if (eff.Place?.Place == null || outOutcome == CraneDamageAuditOutcome.Unresolved)
                                     _summary.MechanicAudit.Mechanics["crane1045"].RecordUnresolved();
                             }
                             else

@@ -29,7 +29,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                 public bool Matched;
                 public bool Mismatched;
                 public bool Unresolved;
-                public bool HasAmbiguousPreHp;
                 public string Detail;
                 // R2-M1: Snapshot of damage-bound inputs so intra-packet HP changes (e.g. dmgType=7 heal crossing
                 // Whetstone <=50% threshold!) recompute exact feasible bounds at the stepped shadow HP!
@@ -488,7 +487,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                     VictimId = victim.Id,
                     PreHp = victim.Hp,
                     PreMaxHp = victim.MaxHp,
-                    HasAmbiguousPreHp = victim.HasAmbiguousHp,
                     Dist = dist,
                     MustHit = true,
                     HasShield1071101 = hasShield,
@@ -518,7 +516,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 out string detail,
                 out bool victimDied,
                 int shadowPreHp = -1,
-                int shadowMaxHp = -1)
+                int shadowMaxHp = -1,
+                bool? shadowHasAmbiguousHp = null)
             {
                 detail = null;
                 victimDied = false;
@@ -528,33 +527,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return CraneDamageAuditOutcome.Unresolved;
                 }
 
-                int effectiveShadowPreHp = shadowPreHp;
-                int reportedOri = 0;
-                if (exp.HasAmbiguousPreHp)
+                // R4-F7: Honor live/stepped ambiguity (cleared by authoritative receipts even after 1026/5056)
+                // rather than a stale turn-start snapshot.
+                bool isAmbiguous = shadowHasAmbiguousHp ?? victim.HasAmbiguousHp;
+                if (isAmbiguous)
                 {
-                    int repCurr = 0, repRealHp = 0, repChg = 0, repRChg = 0;
-                    bool repHasReal = HasRealHpSchema((object)hpObj);
-                    try { reportedOri = (int)hpObj.OriHp; } catch { }
-                    try { repCurr = (int)hpObj.CurrHp; } catch { }
-                    try { repChg = (int)hpObj.ChangeHp; } catch { }
-                    if (repHasReal) { try { repRealHp = (int)hpObj.RealHp; repRChg = (int)hpObj.RealChangeHp; } catch { repHasReal = false; } }
-                    if (reportedOri > 0)
-                    {
-                        effectiveShadowPreHp = reportedOri;
-                    }
-                    else if (repCurr > 0 && (repChg < 0 || (repHasReal && repRChg < 0)))
-                    {
-                        int d = (repHasReal && repRChg < 0) ? repRChg : repChg;
-                        effectiveShadowPreHp = Math.Max(1, repCurr - d);
-                    }
-                    else if (repCurr > 0 && repChg == 0 && (!repHasReal || repRChg == 0))
-                    {
-                        effectiveShadowPreHp = repCurr;
-                    }
-                    else if (repCurr == 0 && repRealHp == 0 && repHasReal && repRChg < 0 && repChg < repRChg)
-                    {
-                        effectiveShadowPreHp = -repRChg;
-                    }
+                    return EvaluateAmbiguousDirectDamageHpReceipt((object)hpObj, victim, exp, shadowMaxHp, out detail, out victimDied);
                 }
 
                 // V13-R1-H12 + R2-M1: Share the exact same schema-aware HP & zero-damage/shielded validator as Gate 4,
@@ -564,36 +542,189 @@ namespace MonsterPathPredictor.ReplayCertifier
                     out int preHp, out int auditMaxHp, out int nextHp, out int changeHp, out int realChangeHp,
                     out bool hasRealFields, out int effectiveLoss, out _, out victimDied,
                     out var earlyOutcome, out detail,
-                    effectiveShadowPreHp, shadowMaxHp))
+                    shadowPreHp, shadowMaxHp))
                 {
                     return earlyOutcome;
                 }
 
                 int effMinDmg = exp.MinDmg;
                 int effMaxDmg = exp.MaxDmg;
-                if (exp.HasAmbiguousPreHp)
+                if (shadowPreHp >= 0 && (shadowPreHp != exp.PreHp || (shadowMaxHp > 0 && shadowMaxHp != exp.PreMaxHp)))
                 {
-                    int effMax = shadowMaxHp > 0 ? shadowMaxHp : (auditMaxHp > 0 ? auditMaxHp : exp.PreMaxHp);
-                    if (reportedOri > 0)
-                        exp.ComputeBoundsForHp(reportedOri, effMax, out effMinDmg, out effMaxDmg);
-                    else
-                        exp.ComputeBoundsForHp(1, effMax, out effMinDmg, out effMaxDmg, Math.Max(1, effMax > 0 ? effMax : preHp));
-                }
-                else if (shadowPreHp >= 0 && (shadowPreHp != exp.PreHp || (shadowMaxHp > 0 && shadowMaxHp != exp.PreMaxHp)))
-                {
-                    int effMax = shadowMaxHp > 0 ? shadowMaxHp : (auditMaxHp > 0 ? auditMaxHp : exp.PreMaxHp);
+                    int effMax = auditMaxHp > 0 ? auditMaxHp : (shadowMaxHp > 0 ? shadowMaxHp : exp.PreMaxHp);
                     exp.ComputeBoundsForHp(shadowPreHp, effMax, out effMinDmg, out effMaxDmg);
                 }
 
-                var outcome = ValidateSkillHpReceiptAgainstBounds(
+                return ValidateSkillHpReceiptAgainstBounds(
                     exp.HasShield1071101, effMinDmg, effMaxDmg,
                     preHp, nextHp, effectiveLoss, changeHp, realChangeHp, hasRealFields, out detail);
-                if (exp.HasAmbiguousPreHp && outcome == CraneDamageAuditOutcome.Match)
+            }
+
+            // R4-F6: Under ambiguous pre-hit HP, test exact feasible candidate pre-hit HP values inferred from the
+            // receipt itself (exact unique preHp when OriHp or surviving negative delta is reported; bounded search
+            // when both OriHp and deltas are omitted or lethal-clamped). Return Unresolved iff >=1 candidate is
+            // plausible; return Mismatch iff EVERY feasible candidate contradicts the receipt.
+            private static CraneDamageAuditOutcome EvaluateAmbiguousDirectDamageHpReceipt(
+                object hpObjRaw,
+                UnitSim victim,
+                ExpectedDdVictim exp,
+                int shadowMaxHp,
+                out string detail,
+                out bool victimDied)
+            {
+                detail = null;
+                victimDied = false;
+                dynamic hpObj = hpObjRaw;
+                bool repHasReal = HasRealHpSchema(hpObjRaw);
+                int repOri = 0, repCurr = 0, repChg = 0, repMax = 0, repRealHp = 0, repRChg = 0;
+                try { repOri = (int)hpObj.OriHp; } catch { }
+                try { repCurr = (int)hpObj.CurrHp; } catch { }
+                try { repChg = (int)hpObj.ChangeHp; } catch { }
+                try { repMax = (int)hpObj.MaxHp; } catch { }
+                if (repHasReal)
                 {
-                    detail = "ambiguous pre-hit HP from prior duplicate reunion heal";
+                    try { repRealHp = (int)hpObj.RealHp; repRChg = (int)hpObj.RealChangeHp; }
+                    catch { repHasReal = false; }
+                }
+
+                if (repChg == 0 && repRChg == 0 && repOri == 0 && repCurr == 0 && repRealHp == 0 && repMax == 0)
+                {
+                    detail = "hp payload lacks damage fields";
                     return CraneDamageAuditOutcome.Unresolved;
                 }
-                return outcome;
+                if (repChg > 0 || repRChg > 0)
+                {
+                    detail = $"ambiguous preHp healing chg={repChg} rchg={repRChg}";
+                    return CraneDamageAuditOutcome.Mismatch;
+                }
+                if (repHasReal && repRealHp > 0 && repCurr > 0 && repRealHp != repCurr)
+                {
+                    detail = $"postHp contradiction realHp={repRealHp} currHp={repCurr}";
+                    return CraneDamageAuditOutcome.Mismatch;
+                }
+
+                int effMax = repMax > 0
+                    ? repMax
+                    : (shadowMaxHp > 0 ? shadowMaxHp : (exp.PreMaxHp > 0 ? exp.PreMaxHp : victim.MaxHp));
+                int obsPostHp = (repHasReal && repRealHp > 0) ? repRealHp : repCurr;
+
+                int candMin = 1, candMax = 1;
+                bool twoPointProbe = false;
+                int probeA = 1, probeB = 1;
+                if (repOri > 0)
+                {
+                    candMin = candMax = repOri;
+                }
+                else if (obsPostHp > 0)
+                {
+                    if (repHasReal ? repRChg < 0 : repChg < 0)
+                    {
+                        int negDelta = repHasReal ? repRChg : repChg;
+                        candMin = candMax = Math.Max(1, obsPostHp - negDelta);
+                    }
+                    else if (repHasReal && repRChg == 0 && repChg < 0)
+                    {
+                        candMin = candMax = obsPostHp;
+                    }
+                    else
+                    {
+                        exp.ComputeBoundsForHp(1, effMax, out _, out int upperAnyDmg, Math.Max(1, effMax > 0 ? effMax : obsPostHp + 100));
+                        candMin = obsPostHp;
+                        int maxReachable = obsPostHp + Math.Max(0, upperAnyDmg);
+                        candMax = effMax > 0 ? Math.Max(obsPostHp, Math.Min(effMax, maxReachable)) : maxReachable;
+                    }
+                }
+                else
+                {
+                    if (repHasReal && repRChg < 0)
+                    {
+                        if (repChg < repRChg)
+                        {
+                            candMin = candMax = -repRChg;
+                        }
+                        else
+                        {
+                            candMin = 1;
+                            candMax = Math.Max(1, effMax > 0 ? Math.Min(effMax, -repRChg) : -repRChg);
+                        }
+                    }
+                    else if (!repHasReal && repChg < 0)
+                    {
+                        candMin = 1;
+                        candMax = Math.Max(1, effMax > 0 ? Math.Min(effMax, -repChg) : -repChg);
+                    }
+                    else if (repHasReal && repRChg == 0 && repChg < 0)
+                    {
+                        twoPointProbe = true;
+                        probeA = 1;
+                        probeB = effMax > 0 ? effMax : 100;
+                    }
+                    else
+                    {
+                        exp.ComputeBoundsForHp(1, effMax, out _, out int upperAnyDmg, Math.Max(1, effMax > 0 ? effMax : 100));
+                        candMin = 1;
+                        int maxLethal = Math.Max(1, upperAnyDmg);
+                        candMax = Math.Max(1, effMax > 0 ? Math.Min(effMax, maxLethal) : maxLethal);
+                    }
+                }
+
+                string lastMismatchDetail = null;
+                bool CheckCandidate(int candPre, out bool candDied)
+                {
+                    candDied = false;
+                    if (!TryParseAndValidateSkillHpHeader(
+                        hpObjRaw, victim,
+                        out int preHp, out int auditMaxHp, out int nextHp, out int changeHp, out int realChangeHp,
+                        out bool hasRealFields, out int effectiveLoss, out _, out candDied,
+                        out var earlyOutcome, out string candDetail,
+                        candPre, shadowMaxHp))
+                    {
+                        if (earlyOutcome == CraneDamageAuditOutcome.Mismatch)
+                        {
+                            lastMismatchDetail = candDetail;
+                            return false;
+                        }
+                        return true;
+                    }
+
+                    int cMaxHp = auditMaxHp > 0 ? auditMaxHp : (shadowMaxHp > 0 ? shadowMaxHp : exp.PreMaxHp);
+                    exp.ComputeBoundsForHp(preHp, cMaxHp, out int cMinDmg, out int cMaxDmg);
+                    var cOutcome = ValidateSkillHpReceiptAgainstBounds(
+                        exp.HasShield1071101, cMinDmg, cMaxDmg,
+                        preHp, nextHp, effectiveLoss, changeHp, realChangeHp, hasRealFields, out candDetail);
+                    if (cOutcome == CraneDamageAuditOutcome.Mismatch)
+                    {
+                        lastMismatchDetail = candDetail;
+                        return false;
+                    }
+                    return true;
+                }
+
+                if (twoPointProbe)
+                {
+                    if (CheckCandidate(probeA, out bool dA) || (probeB != probeA && CheckCandidate(probeB, out dA)))
+                    {
+                        victimDied = dA;
+                        detail = "ambiguous pre-hit HP from prior duplicate reunion heal";
+                        return CraneDamageAuditOutcome.Unresolved;
+                    }
+                }
+                else
+                {
+                    for (int candPre = candMin; candPre <= candMax; candPre++)
+                    {
+                        if (CheckCandidate(candPre, out bool dCand))
+                        {
+                            victimDied = dCand;
+                            detail = "ambiguous pre-hit HP from prior duplicate reunion heal";
+                            return CraneDamageAuditOutcome.Unresolved;
+                        }
+                    }
+                }
+
+                victimDied = obsPostHp <= 0 && !(repHasReal && repRChg == 0 && repChg < 0);
+                detail = lastMismatchDetail ?? "receipt impossible for all feasible pre-hit HPs";
+                return CraneDamageAuditOutcome.Mismatch;
             }
 
             private DirectDamageTurnExpectation BuildFrozenDirectDamageExpectation(
@@ -1204,13 +1335,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                 int rawCauseSource,
                 long casterId,
                 DirectDamageTurnExpectation exp,
-                Dictionary<long, UnitSim> players)
+                Dictionary<long, UnitSim> players,
+                int currentFrameIdx = -1)
             {
                 if (attr?.EffectDatas == null || exp == null || players == null) return;
                 ObserveDirectDamageBuffOps(attr, rawCauseId, rawCauseSource, casterId, exp, players);
-                // R2-M1: Step a per-player intra-packet shadow (Hp, MaxHp) across EVERY eff.Hp (including dmgType=7 heals!)
-                // so a damage receipt following a same-packet heal validates against the updated post-heal HP!
-                Dictionary<long, (int Hp, int MaxHp)> shadowHpByPlayer = null;
+                // R2-M1 + R4-F7: Step a per-player intra-packet shadow (Hp, MaxHp, Ambiguous) across EVERY eff.Hp
+                // (including dmgType=7 heals!) so a damage receipt following a same-packet heal or authoritative
+                // receipt validates against the updated post-heal HP and live ambiguity!
+                Dictionary<long, (int Hp, int MaxHp, bool Ambiguous)> shadowHpByPlayer = null;
                 foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
                 {
                     if (eff == null || eff.Hp == null) continue;
@@ -1219,16 +1352,20 @@ namespace MonsterPathPredictor.ReplayCertifier
                     try { long nested = (long)eff.Hp.PlayerId; if (nested > 0) pid = nested; } catch { }
                     if (pid <= 0 || !players.TryGetValue(pid, out var victim)) continue;
 
-                    shadowHpByPlayer ??= new Dictionary<long, (int Hp, int MaxHp)>(4);
+                    shadowHpByPlayer ??= new Dictionary<long, (int Hp, int MaxHp, bool Ambiguous)>(4);
                     if (!shadowHpByPlayer.TryGetValue(pid, out var curShadow))
-                        curShadow = (victim.Hp, victim.MaxHp);
+                        curShadow = (victim.Hp, victim.MaxHp, victim.HasAmbiguousHp);
                     TryComputeNextHpFromEffect(curShadow.Hp, curShadow.MaxHp, (object)eff.Hp, out int steppedHp, out int steppedMaxHp, out _);
+                    bool nextAmbiguous = curShadow.Ambiguous &&
+                        !(steppedHp <= 0 ||
+                          (currentFrameIdx > victim.AmbiguousHpMinClearAfterFrameIdx &&
+                           IsAuthoritativeAbsoluteHpEffect((object)eff.Hp)));
 
                     int dmgType = 0;
                     try { dmgType = Convert.ToInt32(eff.Hp.DamageType); } catch { }
                     if (dmgType == 7)
                     {
-                        shadowHpByPlayer[pid] = (steppedHp, steppedMaxHp);
+                        shadowHpByPlayer[pid] = (steppedHp, steppedMaxHp, nextAmbiguous);
                         continue;
                     }
 
@@ -1236,7 +1373,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (exp.ExpectedVictims.TryGetValue(pid, out var vExp))
                     {
                         vExp.ReceiptCount++;
-                        var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vExp, out string detail, out bool victimDied, curShadow.Hp, curShadow.MaxHp);
+                        var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vExp, out string detail, out bool victimDied, curShadow.Hp, curShadow.MaxHp, curShadow.Ambiguous);
                         if (victimDied) vExp.VictimDiedFromHit = true;
                         if (outcome == CraneDamageAuditOutcome.Match) vExp.Matched = true;
                         else if (outcome == CraneDamageAuditOutcome.Mismatch) { vExp.Mismatched = true; vExp.Detail = detail; }
@@ -1247,7 +1384,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         // V13-R1-M21: Even when hit vs miss is unknown (e.g. unknown hand), an observed damage
                         // receipt MUST still obey the exact feasible damage bounds if hit (never permitting e.g. 8 dmg)!
                         vAmb.ReceiptCount++;
-                        var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vAmb, out string detail, out bool victimDied, curShadow.Hp, curShadow.MaxHp);
+                        var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vAmb, out string detail, out bool victimDied, curShadow.Hp, curShadow.MaxHp, curShadow.Ambiguous);
                         if (victimDied) vAmb.VictimDiedFromHit = true;
                         if (outcome == CraneDamageAuditOutcome.Mismatch) { vAmb.Mismatched = true; vAmb.Detail = detail; }
                     }
@@ -1256,7 +1393,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         exp.UnexpectedVictimObserved = true;
                         exp.UnexpectedDetail = $"unexpected victim={pid}(h={victim.HeroId},hp={curShadow.Hp},node={victim.NodeId}) for h={exp.HeroId} cause={rawCauseId}";
                     }
-                    shadowHpByPlayer[pid] = (steppedHp, steppedMaxHp);
+                    shadowHpByPlayer[pid] = (steppedHp, steppedMaxHp, nextAmbiguous);
                 }
             }
 
@@ -1268,7 +1405,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 BoardGraph board,
                 Dictionary<long, UnitSim> players,
                 Dictionary<long, UnitSim> monsters,
-                int curLayoutGen)
+                int curLayoutGen,
+                int currentFrameIdx = -1)
             {
                 if (attr?.EffectDatas == null) return;
 
@@ -1276,7 +1414,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                      IsCompatibleDirectDamageCauseSource(rawCauseSource, MonsterDiceModel.HeroIdPinata_1040)) ||
                     (_pinataTurnActive && casterId == _pinataActorId))
                 {
-                    ProcessPinataAttrBeforeApply(attr, rawCauseId, rawCauseSource, casterId, -1, players);
+                    ProcessPinataAttrBeforeApply(attr, rawCauseId, rawCauseSource, casterId, -1, players, currentFrameIdx);
                 }
 
                 // V13-R1-M20 + R3-H4: Pre-1026 turn-start passive 107111/107113 on 1071 (GawuKid):
@@ -1311,7 +1449,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         }
                         else
                         {
-                            ApplyDirectDamageAttrToExpectation(attr, rawCauseId, rawCauseSource, casterId, preExp, players);
+                            ApplyDirectDamageAttrToExpectation(attr, rawCauseId, rawCauseSource, casterId, preExp, players, currentFrameIdx);
                         }
                         _gawuPreTurnAuditedByMonster[gawuM.Id] = (_curRound, gawuM.Incarnation);
                         _ddTurn = preExp;
@@ -1352,7 +1490,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         }
                         else if (IsMatchingDirectDamageCause(rawCauseId, rawCauseSource, _ddTurn))
                         {
-                            ApplyDirectDamageAttrToExpectation(attr, rawCauseId, rawCauseSource, casterId, _ddTurn, players);
+                            ApplyDirectDamageAttrToExpectation(attr, rawCauseId, rawCauseSource, casterId, _ddTurn, players, currentFrameIdx);
                         }
                         else if (rawCauseSource == CauseSourceSkill &&
                                  IsAnyModeledDirectDamageSkillId(rawCauseId) &&
@@ -1729,7 +1867,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 BoardGraph board,
                 Dictionary<long, UnitSim> players,
                 Dictionary<long, UnitSim> monsters,
-                int curLayoutGen)
+                int curLayoutGen,
+                int currentFrameIdx = -1)
             {
                 if (attr?.EffectDatas == null) return;
                 long rawCauseId = 0;
@@ -1744,7 +1883,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                      IsCompatibleDirectDamageCauseSource(rawCauseSource, MonsterDiceModel.HeroIdPinata_1040)) ||
                     (_pinataTurnActive && mover != null && mover.Id == _pinataActorId))
                 {
-                    ProcessPinataAttrBeforeApply(attr, rawCauseId, rawCauseSource, casterId, tileId, players);
+                    ProcessPinataAttrBeforeApply(attr, rawCauseId, rawCauseSource, casterId, tileId, players, currentFrameIdx);
                 }
             }
 
@@ -1754,7 +1893,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 int rawCauseSource,
                 long casterId,
                 int hintTileId,
-                Dictionary<long, UnitSim> players)
+                Dictionary<long, UnitSim> players,
+                int currentFrameIdx = -1)
             {
                 if (attr?.EffectDatas == null || players == null) return;
                 if (rawCauseId != MonsterDiceModel.SkillIdPinataPass_104011 ||
@@ -1774,8 +1914,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return;
                 }
 
-                // R2-M1: Step intra-packet shadow HP on Pinata 104011 packets too!
-                Dictionary<long, (int Hp, int MaxHp)> pinataShadowHpByPlayer = null;
+                // R2-M1 + R4-F7: Step intra-packet shadow (Hp, MaxHp, Ambiguous) on Pinata 104011 packets too!
+                Dictionary<long, (int Hp, int MaxHp, bool Ambiguous)> pinataShadowHpByPlayer = null;
                 foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
                 {
                     if (eff == null || eff.Hp == null) continue;
@@ -1784,16 +1924,20 @@ namespace MonsterPathPredictor.ReplayCertifier
                     try { long nested = (long)eff.Hp.PlayerId; if (nested > 0) pid = nested; } catch { }
                     if (pid <= 0 || !players.TryGetValue(pid, out var victim)) continue;
 
-                    pinataShadowHpByPlayer ??= new Dictionary<long, (int Hp, int MaxHp)>(4);
+                    pinataShadowHpByPlayer ??= new Dictionary<long, (int Hp, int MaxHp, bool Ambiguous)>(4);
                     if (!pinataShadowHpByPlayer.TryGetValue(pid, out var curPShadow))
-                        curPShadow = (victim.Hp, victim.MaxHp);
+                        curPShadow = (victim.Hp, victim.MaxHp, victim.HasAmbiguousHp);
                     TryComputeNextHpFromEffect(curPShadow.Hp, curPShadow.MaxHp, (object)eff.Hp, out int pSteppedHp, out int pSteppedMaxHp, out _);
+                    bool pNextAmbiguous = curPShadow.Ambiguous &&
+                        !(pSteppedHp <= 0 ||
+                          (currentFrameIdx > victim.AmbiguousHpMinClearAfterFrameIdx &&
+                           IsAuthoritativeAbsoluteHpEffect((object)eff.Hp)));
 
                     int dmgType = 0;
                     try { dmgType = Convert.ToInt32(eff.Hp.DamageType); } catch { }
                     if (dmgType == 7)
                     {
-                        pinataShadowHpByPlayer[pid] = (pSteppedHp, pSteppedMaxHp);
+                        pinataShadowHpByPlayer[pid] = (pSteppedHp, pSteppedMaxHp, pNextAmbiguous);
                         continue;
                     }
 
@@ -1802,7 +1946,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     {
                         _summary.DirectDamageAudit.Skills["pinata1040"].RecordMismatch(
                             $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1040 invalid 104011 receipt caster={casterId} activePinata={_pinataActorId} steps={_pinataStepsTaken} victim={pid}");
-                        pinataShadowHpByPlayer[pid] = (pSteppedHp, pSteppedMaxHp);
+                        pinataShadowHpByPlayer[pid] = (pSteppedHp, pSteppedMaxHp, pNextAmbiguous);
                         continue;
                     }
 
@@ -1811,7 +1955,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         _pinataStep0HitObserved = true;
                         _summary.DirectDamageAudit.Skills["pinata1040"].RecordMismatch(
                             $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1040 unexpected step-0 hit on player={pid} at tile={_pinataStartTile}");
-                        pinataShadowHpByPlayer[pid] = (pSteppedHp, pSteppedMaxHp);
+                        pinataShadowHpByPlayer[pid] = (pSteppedHp, pSteppedMaxHp, pNextAmbiguous);
                         continue;
                     }
 
@@ -1819,7 +1963,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         _pinataCurrentTileExp.ExpectedVictims.TryGetValue(pid, out var vExp))
                     {
                         vExp.ReceiptCount++;
-                        var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vExp, out string detail, out bool _, curPShadow.Hp, curPShadow.MaxHp);
+                        var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vExp, out string detail, out bool _, curPShadow.Hp, curPShadow.MaxHp, curPShadow.Ambiguous);
                         if (outcome == CraneDamageAuditOutcome.Mismatch) { vExp.Mismatched = true; vExp.Detail = detail; }
                         else if (casterId <= 0)
                         {
@@ -1843,7 +1987,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1040 unexpected 104011 damage on player={pid} outside active pass-through tile (steps={_pinataStepsTaken}, hint={hintTileId})");
                         }
                     }
-                    pinataShadowHpByPlayer[pid] = (pSteppedHp, pSteppedMaxHp);
+                    pinataShadowHpByPlayer[pid] = (pSteppedHp, pSteppedMaxHp, pNextAmbiguous);
                 }
             }
 

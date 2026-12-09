@@ -21,17 +21,18 @@ namespace MonsterPathPredictor.ReplayCertifier
         {
             public int Incarnation;
             public int TurnSeq;
-            public Dictionary<int, List<dynamic>> ByTile = new();
+            public Dictionary<int, List<(dynamic Attr, int SourceFrameIdx)>> ByTile = new();
             public List<int> OrderedTileIds = new();
 
-            public void AddTileEffects(int tileId, List<dynamic> attrs)
+            public void AddTileEffects(int tileId, List<dynamic> attrs, int sourceFrameIdx)
             {
                 if (!ByTile.TryGetValue(tileId, out var list))
                 {
-                    ByTile[tileId] = list = new List<dynamic>();
+                    ByTile[tileId] = list = new List<(dynamic Attr, int SourceFrameIdx)>();
                     OrderedTileIds.Add(tileId);
                 }
-                list.AddRange(attrs);
+                for (int i = 0; i < attrs.Count; i++)
+                    list.Add((attrs[i], sourceFrameIdx));
             }
 
             public bool RemoveTile(int tileId)
@@ -1125,7 +1126,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 if (!bundle.ByTile.TryGetValue(unit.NodeId, out var list)) return;
                                 for (int i = list.Count - 1; i >= 0; i--)
                                 {
-                                    if (!HasSelfMoveAwayFromTile(list[i], unit.Id, unit.NodeId))
+                                    if (!HasSelfMoveAwayFromTile(list[i].Attr, unit.Id, unit.NodeId))
                                         list.RemoveAt(i);
                                 }
                                 if (list.Count == 0) bundle.RemoveTile(unit.NodeId);
@@ -1359,7 +1360,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         (object)attr, fi, bytes, frames, nextNon1040StateFrame, decoder, players, monsters, curLayoutGen,
                         ref pendingCraneSplitCast, preAppliedHpEffectsByFrame, deferredOuterBuffOpsAfterFrame,
                         out var skipOuterBuffEffIndices, out var craneForceUnresolvedVictims);
-                    auditor.OnAttrEffectsBeforeApply(attr, board, players, monsters, curLayoutGen, skipHpEffIndices, cranePreDamageBuffOverrides, craneForceUnresolvedVictims);
+                    auditor.OnAttrEffectsBeforeApply(attr, board, players, monsters, curLayoutGen, skipHpEffIndices, cranePreDamageBuffOverrides, craneForceUnresolvedVictims, fi);
                     bool stole = ApplyAttr(attr, board, players, monsters, false, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool curActorLeftTile, curLandTypes, curRound, intraPacketPriorAtks, skipHpEffIndices, skipOuterBuffEffIndices, fi);
                     if (deferredOuterBuffOpsAfterFrame.Remove(fi, out var deferredBuffOps))
                     {
@@ -1490,13 +1491,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                             for (int i = 0; i < newTileEntries.Count; i++)
                             {
                                 var (triggerTile, tileList) = newTileEntries[i];
-                                bundle.AddTileEffects(triggerTile, tileList);
+                                bundle.AddTileEffects(triggerTile, tileList, fi);
                             }
                         }
 
                         for (int i = 0; i < immediateAttrs.Count; i++)
                         {
-                            ApplyAttr(immediateAttrs[i], board, players, monsters, true, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool immLeft, curLandTypes, curRound);
+                            ApplyAttr(immediateAttrs[i], board, players, monsters, true, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool immLeft, curLandTypes, curRound, currentFrameIdx: fi);
                             if (immLeft) ClearTileScopedTurnFlags();
                         }
 

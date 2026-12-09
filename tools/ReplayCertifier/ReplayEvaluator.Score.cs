@@ -33,8 +33,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (!bundle.ByTile.TryGetValue(orderedTiles[i], out var attrs)) continue;
                 for (int j = 0; j < attrs.Count; j++)
                 {
-                    auditor?.OnSkillMoveAttrBeforeApply(mover, orderedTiles[i], attrs[j], board, players, monsters, curLayoutGen);
-                    ApplyAttr(attrs[j], board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left, curLandTypes, curRound);
+                    var (attrItem, srcFrameIdx) = attrs[j];
+                    auditor?.OnSkillMoveAttrBeforeApply(mover, orderedTiles[i], attrItem, board, players, monsters, curLayoutGen, srcFrameIdx);
+                    ApplyAttr(attrItem, board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left, curLandTypes, curRound, currentFrameIdx: srcFrameIdx);
                     if (left) curActorLeftTile = true;
                 }
             }
@@ -73,7 +74,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (!bundle.ByTile.TryGetValue(orderedTiles[tIdx], out var attrs)) continue;
                     for (int j = 0; j < attrs.Count; j++)
                     {
-                        ApplyAttr(attrs[j], board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left, curLandTypes, curRound);
+                        var (attrItem, srcFrameIdx) = attrs[j];
+                        ApplyAttr(attrItem, board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left, curLandTypes, curRound, currentFrameIdx: srcFrameIdx);
                         if (left) curActorLeftTile = true;
                     }
                 }
@@ -105,10 +107,10 @@ namespace MonsterPathPredictor.ReplayCertifier
             if (!bundle.ByTile.TryGetValue(tileId, out var attrs)) return false;
             bundle.RemoveTile(tileId);
             if (bundle.ByTile.Count == 0) pendingMoveEffects.Remove(mover.Id);
-            foreach (var attr in attrs)
+            foreach (var (attrItem, srcFrameIdx) in attrs)
             {
-                auditor?.OnSkillMoveAttrBeforeApply(mover, tileId, attr, board, players, monsters, curLayoutGen);
-                ApplyAttr(attr, board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left, curLandTypes, curRound);
+                auditor?.OnSkillMoveAttrBeforeApply(mover, tileId, attrItem, board, players, monsters, curLayoutGen, srcFrameIdx);
+                ApplyAttr(attrItem, board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left, curLandTypes, curRound, currentFrameIdx: srcFrameIdx);
                 if (left) curActorLeftTile = true;
             }
             return true;

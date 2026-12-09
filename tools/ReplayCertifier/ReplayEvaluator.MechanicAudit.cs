@@ -1672,7 +1672,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 int curLayoutGen,
                 HashSet<int> skipHpEffIndices = null,
                 Dictionary<long, LiveBuffMap> cranePreDamageBuffOverrides = null,
-                HashSet<long> craneForceUnresolvedVictims = null)
+                HashSet<long> craneForceUnresolvedVictims = null,
+                int currentFrameIdx = -1)
             {
                 if (attr?.EffectDatas == null || board == null) return;
                 long rawCauseId = 0;
@@ -1687,7 +1688,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 bool isSwallowSkillCause = isSkillCauseSource && rawCauseId == (long)MonsterDiceModel.SkillIdSwallowHaste_104301;
                 bool isCraneSkillCause = isSkillCauseSource && rawCauseId == (long)MonsterDiceModel.SkillIdCraneTeleport_104501;
                 bool isPhoenixSkillCause = isSkillCauseSource && rawCauseId == 105311L;
-                OnDirectDamageAttrEffectsBeforeApply(attr, rawCauseId, rawCauseSource, casterId, board, players, monsters, curLayoutGen);
+                OnDirectDamageAttrEffectsBeforeApply(attr, rawCauseId, rawCauseSource, casterId, board, players, monsters, curLayoutGen, currentFrameIdx);
 
                 // R1-M17 + R3-H5: Capture pre-batch AddMove baselines AND active Swallow 10430101 UIDs BEFORE Pass 0
                 // runs so a same-batch Replace (Remove old UID + Add new UID + net AM +0) sees PreHadActive1043 == true!

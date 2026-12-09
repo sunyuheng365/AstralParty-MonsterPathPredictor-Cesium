@@ -1501,6 +1501,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                 auditMaxHp = maxHp > 0
                     ? maxHp
                     : (baseVictimMaxHp > 0 ? baseVictimMaxHp : Math.Max(preHp, Math.Max(realHp, currHp)));
+                // R6-F2: Enforce the receipt/known cap consistently on BOTH unambiguous and ambiguous paths!
+                if ((hasRawMaxHp || baseVictimMaxHp > 0) && auditMaxHp > 0 && preHp > auditMaxHp)
+                {
+                    detail = $"preHp {preHp} exceeds maxHp {auditMaxHp}";
+                    earlyOutcome = CraneDamageAuditOutcome.Mismatch;
+                    return false;
+                }
                 nextHp = hasRealFields
                     ? LiveHpFormula.Apply(baseVictimHp, auditMaxHp, realHp, realChangeHp, auditMaxHp)
                     : (maxHp > 0 || oriHp > 0 || changeHp != 0 || currHp > 0 ? Math.Max(0, currHp) : baseVictimHp);

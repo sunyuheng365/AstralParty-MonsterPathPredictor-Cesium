@@ -545,7 +545,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (!TryParseAndValidateSkillHpHeader(
                     (object)hpObj, victim,
                     out int preHp, out int auditMaxHp, out int nextHp, out int changeHp, out int realChangeHp,
-                    out bool hasRealFields, out int effectiveLoss, out _, out victimDied,
+                    out bool hasRealFields, out int effectiveLoss, out bool hasRawMaxHp, out victimDied,
                     out var earlyOutcome, out detail,
                     shadowPreHp, shadowMaxHp))
                 {
@@ -554,10 +554,12 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                 int effMinDmg = exp.MinDmg;
                 int effMaxDmg = exp.MaxDmg;
-                // R5-F10: Recompute bounds whenever EITHER preHp OR effective receipt/shadow MaxHp differs from the
-                // turn-start snapshot, keeping pre-1026 and post-5056 authoritative HP placements 100% consistent.
-                int effMax = auditMaxHp > 0 ? auditMaxHp : (shadowMaxHp > 0 ? shadowMaxHp : exp.PreMaxHp);
-                if (preHp != exp.PreHp || (effMax > 0 && effMax != exp.PreMaxHp))
+                // R5-F10 + R6-F1: Recompute bounds whenever EITHER preHp OR a KNOWN receipt/shadow MaxHp differs from
+                // the turn-start snapshot; never treat TryParseAndValidateSkillHpHeader's synthesized fallback as a cap!
+                int effMax = hasRawMaxHp
+                    ? auditMaxHp
+                    : (shadowMaxHp > 0 ? shadowMaxHp : (exp.PreMaxHp > 0 ? exp.PreMaxHp : victim.MaxHp));
+                if (preHp != exp.PreHp || effMax != exp.PreMaxHp)
                 {
                     exp.ComputeBoundsForHp(preHp, effMax, out effMinDmg, out effMaxDmg);
                 }

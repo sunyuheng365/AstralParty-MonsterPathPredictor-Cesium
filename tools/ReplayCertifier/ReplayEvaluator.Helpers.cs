@@ -1187,8 +1187,10 @@ namespace MonsterPathPredictor.ReplayCertifier
             public bool HasAnyHealStep;
             public bool MarkAmbiguousHp;
             public int AmbiguousDupFrameIdx = -1;
+            public int StagedReunionMaxHp;
             public StagedCommitSnapshot BestMatch;
             public readonly List<(int FrameIdx, int EffIdx)> StagedSkipHpEffects = new(4);
+            public readonly List<(int FrameIdx, int EffIdx)> StagedReunionCapSkips = new(2);
             public readonly List<(int FrameIdx, int EffIdx)> PendingNeutralNoOpSkips = new(2);
             public readonly List<(int FrameIdx, int EffIdx, int CapMaxHp)> PendingCapSteps = new(2);
             public readonly List<MatchedReunionRecord> ParticipatedMeetings = new(2);
@@ -1753,23 +1755,176 @@ namespace MonsterPathPredictor.ReplayCertifier
                    legIsDmg && legPostHp <= 0;
         }
 
+        private static int CountSubstantiveNonCapHpEntries(
+            List<(int FrameIdx, int EffIdx, object HpRaw)> recList,
+            int initHp,
+            int initMaxHp,
+            List<(int FrameIdx, int EffIdx, int CapMaxHp)> pendingCapSteps,
+            int craneMaxHp,
+            out HashSet<int> neutralIndices)
+        {
+            neutralIndices = null;
+            if (recList == null || recList.Count == 0) return 0;
+            int simHp = initHp;
+            int simMax = initMaxHp;
+            bool usedPendingCaps = false;
+            int substantiveCount = 0;
+            for (int ri = 0; ri < recList.Count; ri++)
+            {
+                var hpRaw = recList[ri].HpRaw;
+                if (TryExtractCapOnlyMaxHp(hpRaw, out int cMax))
+                {
+                    simMax = cMax;
+                    if (simHp > 0) simHp = Math.Min(simHp, cMax);
+                    usedPendingCaps = true;
+                    continue;
+                }
+                if (simHp > 0 && IsNeutralNoOpHpEffect(simHp, simMax, hpRaw))
+                {
+                    neutralIndices ??= new HashSet<int>();
+                    neutralIndices.Add(ri);
+                    continue;
+                }
+                substantiveCount++;
+                if (simHp > 0)
+                {
+                    if (TryMatchCranePreDamage1047Heal(simHp, simMax, craneMaxHp, hpRaw, out int nh, out int nm))
+                    {
+                        simHp = nh;
+                        simMax = nm;
+                    }
+                    else if (!usedPendingCaps && pendingCapSteps != null && pendingCapSteps.Count > 0)
+                    {
+                        FoldPendingCapSteps(simHp, simMax, pendingCapSteps, out int capPreHp, out int capPreMax);
+                        if (TryMatchCranePreDamage1047Heal(capPreHp, capPreMax, craneMaxHp, hpRaw, out nh, out nm))
+                        {
+                            simHp = nh;
+                            simMax = nm;
+                            usedPendingCaps = true;
+                        }
+                        else if (TryComputeNextHpFromEffect(simHp, simMax, hpRaw, out nh, out nm, out _))
+                        {
+                            simHp = nh;
+                            simMax = nm;
+                        }
+                    }
+                    else if (TryComputeNextHpFromEffect(simHp, simMax, hpRaw, out nh, out nm, out _))
+                    {
+                        simHp = nh;
+                        simMax = nm;
+                    }
+                }
+            }
+            return substantiveCount;
+        }
+
+        private static void RecordStagedReunionCaps(
+            StagedVictimState st,
+            List<(int FrameIdx, int EffIdx, object HpRaw)> recList,
+            Dictionary<int, HashSet<int>> preAppliedHpEffectsByFrame)
+        {
+            if (st == null || recList == null) return;
+            for (int ri = 0; ri < recList.Count; ri++)
+            {
+                var (itemFrameIdx, itemEffIdx, itemHpRaw) = recList[ri];
+                if (preAppliedHpEffectsByFrame != null &&
+                    preAppliedHpEffectsByFrame.TryGetValue(itemFrameIdx, out var existingSet) &&
+                    existingSet.Contains(itemEffIdx))
+                {
+                    continue;
+                }
+                if (TryExtractCapOnlyMaxHp(itemHpRaw, out int inReCapMax))
+                {
+                    st.StagedReunionMaxHp = inReCapMax;
+                    st.StagedReunionCapSkips.Add((itemFrameIdx, itemEffIdx));
+                }
+            }
+        }
+
+        private static bool TryExtractPureNeutralBridgeSkips(
+            object attrRaw,
+            int frameJ,
+            PendingCraneSplitCastState state,
+            Dictionary<long, StagedVictimState> stagedByVictim,
+            Dictionary<long, int> trackedHpByPlayer,
+            Dictionary<long, int> trackedMaxHpByPlayer,
+            Dictionary<long, List<(int FrameIdx, int EffIdx, object HpRaw)>> currentGroupHpByVictim,
+            out List<(long HpPid, int FrameIdx, int EffIdx)> skips)
+        {
+            skips = null;
+            dynamic attr = attrRaw;
+            if (attr?.EffectDatas == null) return false;
+            int neIdx = -1;
+            foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
+            {
+                neIdx++;
+                if (eff == null) continue;
+                if (TryExtractPlayerBuffOp((object)eff, 0, frameJ, neIdx, -1, out var bRec) &&
+                    state.InitialBuffs.ContainsKey(bRec.TargetPlayerId))
+                {
+                    return false;
+                }
+                object hpRaw = null;
+                try { hpRaw = eff.Hp; } catch { }
+                if (hpRaw == null) continue;
+                if (TryExtractCapOnlyMaxHp(hpRaw, out _)) return false;
+
+                long hpPid = (long)eff.PlayerId;
+                try { long nested = (long)((dynamic)hpRaw).PlayerId; if (nested > 0) hpPid = nested; } catch { }
+                int baseHp, baseMax;
+                if (stagedByVictim != null && stagedByVictim.TryGetValue(hpPid, out var st))
+                {
+                    baseHp = st.StagedHp;
+                    baseMax = st.StagedMaxHp;
+                }
+                else
+                {
+                    baseHp = trackedHpByPlayer != null && trackedHpByPlayer.TryGetValue(hpPid, out int th) ? th : 0;
+                    baseMax = trackedMaxHpByPlayer != null && trackedMaxHpByPlayer.TryGetValue(hpPid, out int tm) ? tm : 0;
+                }
+                bool isNeutral = baseHp > 0 && IsNeutralNoOpHpEffect(baseHp, baseMax, hpRaw);
+                if (!isNeutral && currentGroupHpByVictim != null &&
+                    currentGroupHpByVictim.TryGetValue(hpPid, out var grpList) && grpList.Count > 0)
+                {
+                    int tentHp = baseHp;
+                    int tentMax = baseMax;
+                    for (int gi = 0; gi < grpList.Count; gi++)
+                    {
+                        var gHp = grpList[gi].HpRaw;
+                        if (TryExtractCapOnlyMaxHp(gHp, out int gCap))
+                        {
+                            tentMax = gCap;
+                            if (tentHp > 0) tentHp = Math.Min(tentHp, gCap);
+                        }
+                        else if (tentHp > 0 && TryComputeNextHpFromEffect(tentHp, tentMax, gHp, out int nh, out int nm, out _))
+                        {
+                            tentHp = nh;
+                            tentMax = nm;
+                        }
+                    }
+                    isNeutral = tentHp > 0 && IsNeutralNoOpHpEffect(tentHp, tentMax, hpRaw);
+                }
+                if (!isNeutral) return false;
+                skips ??= new List<(long, int, int)>(2);
+                skips.Add((hpPid, frameJ, neIdx));
+            }
+            return skips != null && skips.Count > 0;
+        }
+
         private static bool HasCorroboratingPartnerHealInFrame(
             List<(int FrameIdx, int EffIdx, object HpRaw)> uHpList,
             int initHp,
             int initMaxHp)
         {
             if (uHpList == null || uHpList.Count == 0) return false;
-            int nonCapCount = 0;
-            for (int i = 0; i < uHpList.Count; i++)
-            {
-                if (!TryExtractCapOnlyMaxHp(uHpList[i].HpRaw, out _)) nonCapCount++;
-            }
-            if (nonCapCount != 1) return false;
+            int substantiveCount = CountSubstantiveNonCapHpEntries(uHpList, initHp, initMaxHp, null, 0, out var neutralIndices);
+            if (substantiveCount != 1) return false;
 
             int uHp = initHp;
             int uMax = initMaxHp;
             for (int hi = 0; hi < uHpList.Count; hi++)
             {
+                if (neutralIndices != null && neutralIndices.Contains(hi)) continue;
                 var uHpRaw = uHpList[hi].HpRaw;
                 if (TryExtractCapOnlyMaxHp(uHpRaw, out int uCapMax))
                 {
@@ -1987,7 +2142,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             Dictionary<long, List<(int FrameIdx, int EffIdx, object HpRaw)>> frameHpByVictim,
             Dictionary<long, int> trackedHpByPlayer = null,
             Dictionary<long, int> trackedMaxHpByPlayer = null,
-            Dictionary<long, StagedVictimState> stagedByVictim = null)
+            Dictionary<long, StagedVictimState> stagedByVictim = null,
+            Dictionary<long, List<(int FrameIdx, int EffIdx, int CapMaxHp)>> nonStagedPendingCapSteps = null)
         {
             if (nextCauseSource != CraneCauseSourceHeroBuff || nextCauseId <= 0 || frameBuffOps == null || frameBuffOps.Count == 0)
                 return null;
@@ -2133,6 +2289,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 {
                                     FoldPendingCapSteps(uHp, uMax, uSt.PendingCapSteps, out uHp, out uMax);
                                 }
+                                else if (nonStagedPendingCapSteps != null && nonStagedPendingCapSteps.TryGetValue(uPid, out var nsCaps) && nsCaps.Count > 0)
+                                {
+                                    FoldPendingCapSteps(uHp, uMax, nsCaps, out uHp, out uMax);
+                                }
                                 if (HasCorroboratingPartnerHealInFrame(uHpList, uHp, uMax))
                                 {
                                     rec.HealCorroboratedPartners.Add(uPid);
@@ -2224,9 +2384,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                 extraDuplicateHealVictims = null;
                 var nonStagedBlockedByNonReunionHp = new HashSet<long>();
                 var nonStagedAmbiguousHp = new HashSet<long>();
+                var nonStagedPendingCapSteps = new Dictionary<long, List<(int FrameIdx, int EffIdx, int CapMaxHp)>>();
+                var consumedGroupFrames = new HashSet<int>();
 
                 for (int j = frameIdx + 1; j < scanEndExclusive; j++)
                 {
+                    if (consumedGroupFrames.Contains(j)) continue;
                     int fCmd = frames[j].CmdId;
                     int fLen = frames[j].Length;
                     if (fCmd == CmdRoomHeroCardChange) continue;
@@ -2283,8 +2446,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                         nextCauseSource != CraneCauseSourceLandBuff)
                         break;
 
-                    // R5-F5 + R5-F6 + R5-F7: Merge contiguous same-cause/same-source HeroBuff receipt frames into one
-                    // atomic group before reunion recognition, duplicate detection, and HP staging.
+                    // R5-F5 + R5-F6 + R5-F7 + R6-F5: Merge contiguous same-cause/same-source HeroBuff receipt frames
+                    // (bridging pure neutral HP-only frames with no buff ops) into one atomic group before reunion
+                    // recognition, duplicate detection, and HP staging.
                     int groupStartJ = j;
                     int groupEndJ = j;
                     bool anyZeroOwner = nextAttrOwner <= 0;
@@ -2294,8 +2458,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                     AppendCraneLookaheadAttrEffects((object)nextAttr, nextCauseId, j, state, ref frameBuffOps, ref frameHpByVictim);
                     if (nextCauseSource == CraneCauseSourceHeroBuff && nextCauseId > 0)
                     {
+                        List<(int FrameIdx, List<(long HpPid, int FrameIdx, int EffIdx)> Skips)> pendingBridgedNeutrals = null;
                         for (int lookK = j + 1; lookK < scanEndExclusive; lookK++)
                         {
+                            if (consumedGroupFrames.Contains(lookK)) continue;
                             int pCmd = frames[lookK].CmdId;
                             int pLen = frames[lookK].Length;
                             if (pCmd == CmdRoomHeroCardChange) continue;
@@ -2310,25 +2476,54 @@ namespace MonsterPathPredictor.ReplayCertifier
                             try { if (peekAttr.Cause != null) peekCauseSource = Convert.ToInt32(peekAttr.Cause.S); } catch { }
                             try { if (peekAttr.Cause != null) peekCauseId = (long)peekAttr.Cause.Id; } catch { }
                             try { peekOwner = (long)peekAttr.PlayerId; } catch { }
-                            if (peekCauseSource != CraneCauseSourceHeroBuff || peekCauseId != nextCauseId)
-                                break;
-                            AppendCraneLookaheadAttrEffects((object)peekAttr, nextCauseId, lookK, state, ref frameBuffOps, ref frameHpByVictim);
-                            if (peekOwner <= 0) anyZeroOwner = true;
-                            else
+                            if (peekCauseSource == CraneCauseSourceHeroBuff && peekCauseId == nextCauseId)
                             {
-                                groupOwners ??= new HashSet<long>();
-                                groupOwners.Add(peekOwner);
+                                if (pendingBridgedNeutrals != null && pendingBridgedNeutrals.Count > 0)
+                                {
+                                    for (int bi = 0; bi < pendingBridgedNeutrals.Count; bi++)
+                                    {
+                                        var (bf, bSkips) = pendingBridgedNeutrals[bi];
+                                        consumedGroupFrames.Add(bf);
+                                        for (int si = 0; si < bSkips.Count; si++)
+                                        {
+                                            var (bPid, fIdx, eIdx) = bSkips[si];
+                                            if (stagedByVictim.TryGetValue(bPid, out var bSt))
+                                                bSt.PendingNeutralNoOpSkips.Add((fIdx, eIdx));
+                                        }
+                                    }
+                                    pendingBridgedNeutrals.Clear();
+                                }
+                                AppendCraneLookaheadAttrEffects((object)peekAttr, nextCauseId, lookK, state, ref frameBuffOps, ref frameHpByVictim);
+                                consumedGroupFrames.Add(lookK);
+                                if (peekOwner <= 0) anyZeroOwner = true;
+                                else
+                                {
+                                    groupOwners ??= new HashSet<long>();
+                                    groupOwners.Add(peekOwner);
+                                }
+                                groupEndJ = lookK;
+                                continue;
                             }
-                            groupEndJ = lookK;
+                            if ((peekCauseSource == CraneCauseSourceUnknown ||
+                                 peekCauseSource == CraneCauseSourceHeroBuff ||
+                                 peekCauseSource == CraneCauseSourceLandBuff) &&
+                                TryExtractPureNeutralBridgeSkips(
+                                    (object)peekAttr, lookK, state, stagedByVictim, trackedHpByPlayer, trackedMaxHpByPlayer,
+                                    frameHpByVictim, out var bridgeSkips))
+                            {
+                                pendingBridgedNeutrals ??= new List<(int, List<(long, int, int)>)>(2);
+                                pendingBridgedNeutrals.Add((lookK, bridgeSkips));
+                                continue;
+                            }
+                            break;
                         }
-                        j = groupEndJ;
                     }
                     HashSet<long> effectiveGroupOwners = anyZeroOwner ? null : groupOwners;
 
                     var matchedRec = TryMatchReunionFrame(
                         state, interveningBuffOpsByPlayer, matchedMeetings, consumedMeetings,
                         groupStartJ, groupEndJ, nextCauseSource, nextCauseId, effectiveGroupOwners, frameBuffOps, frameHpByVictim,
-                        trackedHpByPlayer, trackedMaxHpByPlayer, stagedByVictim);
+                        trackedHpByPlayer, trackedMaxHpByPlayer, stagedByVictim, nonStagedPendingCapSteps);
                     if (matchedRec != null)
                     {
                         consumedMeetings.Add(matchedRec.MeetingIdx);
@@ -2410,17 +2605,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                             var bRec = frameBuffOps[bi];
                             long bPid = bRec.TargetPlayerId;
                             if (!causeOwnerMeeting.LivingOccupants.Contains(bPid)) continue;
-                            bool bHasDupHp = false;
-                            if (frameHpByVictim != null && frameHpByVictim.TryGetValue(bPid, out var bHpList))
-                            {
-                                int bNonCap = 0;
-                                for (int ri = 0; ri < bHpList.Count; ri++)
-                                    if (!TryExtractCapOnlyMaxHp(bHpList[ri].HpRaw, out _)) bNonCap++;
-                                if (bNonCap > 0 && (causeOwnerMeeting.HealedParticipants.Contains(bPid) || bNonCap > 1))
-                                    bHasDupHp = true;
-                            }
-                            if (bHasDupHp) continue;
 
+                            // R6-F7: Explicit Op=2 / known Op=0 mark removal is independent proof that bPid carried
+                            // 10470101 and must NOT be discarded when bPid also has duplicate HP heals in the group.
                             bool removed1047 = false;
                             if (bRec.Op == 2 && bRec.Entries != null)
                             {
@@ -2518,15 +2705,26 @@ namespace MonsterPathPredictor.ReplayCertifier
                     {
                         long hpPid = kv.Key;
                         var recList = kv.Value;
-                        int nonCapCount = 0;
-                        for (int ri = 0; ri < recList.Count; ri++)
-                        {
-                            if (!TryExtractCapOnlyMaxHp(recList[ri].HpRaw, out _)) nonCapCount++;
-                        }
+                        bool isStagedVictim = stagedByVictim.TryGetValue(hpPid, out var stPreCheck);
+                        int curInitHp = isStagedVictim
+                            ? stPreCheck.StagedHp
+                            : (trackedHpByPlayer.TryGetValue(hpPid, out int thInit) ? thInit : 0);
+                        int curInitMax = isStagedVictim
+                            ? stPreCheck.StagedMaxHp
+                            : (trackedMaxHpByPlayer.TryGetValue(hpPid, out int tmInit) ? tmInit : 0);
+                        List<(int FrameIdx, int EffIdx, int CapMaxHp)> curPendCaps = isStagedVictim
+                            ? stPreCheck.PendingCapSteps
+                            : (nonStagedPendingCapSteps.TryGetValue(hpPid, out var nsInitCaps) ? nsInitCaps : null);
+                        int curCraneMax = isStagedVictim ? stPreCheck.Cand.CraneMaxHp : 0;
+                        // R6-F6: Count only substantive non-cap HP entries (excluding zero-delta neutral receipts at
+                        // the stepped HP) so a same-UID neutral 11->11 receipt never triggers false duplicate ambiguity.
+                        int nonCapCount = CountSubstantiveNonCapHpEntries(
+                            recList, curInitHp, curInitMax, curPendCaps, curCraneMax, out var neutralRecIndices);
 
-                        // R3-F1 + R4-F3 + R5-F6: Cross-frame HeroBuff reusing an already-consumed 10470101 cause UID
+                        // R3-F1 + R4-F3 + R5-F6 + R6-F3: Cross-frame HeroBuff reusing an already-consumed 10470101 cause UID
                         // is a DUPLICATE iff this participant already received a heal from that meeting (or gets >1
-                        // non-cap HP entries here); taint partner heal-only corroboration immediately!
+                        // substantive non-cap HP entries here); taint partner heal-only corroboration immediately and
+                        // preserve any same-group cap-only update!
                         if (causeOwnerMeeting != null &&
                             causeOwnerMeeting.LivingOccupants.Contains(hpPid) &&
                             nonCapCount > 0 &&
@@ -2534,12 +2732,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                         {
                             causeOwnerMeeting.DuplicateTaintedPartners.Add(hpPid);
                             causeOwnerMeeting.RefreshPartnerConfirmation();
-                            if (stagedByVictim.TryGetValue(hpPid, out var stCrossDup))
+                            if (isStagedVictim)
                             {
-                                stCrossDup.Blocked = true;
-                                stCrossDup.BestMatch = null;
-                                stCrossDup.MarkAmbiguousHp = true;
-                                if (groupEndJ > stCrossDup.AmbiguousDupFrameIdx) stCrossDup.AmbiguousDupFrameIdx = groupEndJ;
+                                RecordStagedReunionCaps(stPreCheck, recList, preAppliedHpEffectsByFrame);
+                                stPreCheck.Blocked = true;
+                                stPreCheck.BestMatch = null;
+                                stPreCheck.MarkAmbiguousHp = true;
+                                if (groupEndJ > stPreCheck.AmbiguousDupFrameIdx) stPreCheck.AmbiguousDupFrameIdx = groupEndJ;
                             }
                             else
                             {
@@ -2552,8 +2751,8 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                         MatchedReunionRecord effectiveMeeting = matchedRec;
                         bool isSplitContinuation = false;
-                        // R5-F7: Admit cap-only continuations (nonCapCount == 0) under the same reunion UID even after
-                        // the participant already healed, while still excluding duplicate heals above.
+                        // R5-F7 + R6-F6: Admit cap-only / pure-neutral continuations (nonCapCount == 0) under the same
+                        // reunion UID even after the participant already healed, while excluding duplicate heals above.
                         if (effectiveMeeting == null &&
                             causeOwnerMeeting != null &&
                             causeOwnerIsLatest &&
@@ -2568,17 +2767,23 @@ namespace MonsterPathPredictor.ReplayCertifier
                             effectiveMeeting.ReunionFrameIdx = Math.Max(effectiveMeeting.ReunionFrameIdx, groupEndJ);
                         }
 
-                        if (!stagedByVictim.TryGetValue(hpPid, out var st))
+                        if (!isStagedVictim)
                         {
                             if (effectiveMeeting == null)
                             {
                                 for (int ri = 0; ri < recList.Count; ri++)
                                 {
-                                    var hpRaw = recList[ri].HpRaw;
+                                    var (itemFrameIdx, itemEffIdx, hpRaw) = recList[ri];
                                     if (TryExtractCapOnlyMaxHp(hpRaw, out int cMax))
                                     {
-                                        if (trackedMaxHpByPlayer.ContainsKey(hpPid)) trackedMaxHpByPlayer[hpPid] = cMax;
-                                        if (trackedHpByPlayer.TryGetValue(hpPid, out int th)) trackedHpByPlayer[hpPid] = Math.Min(th, cMax);
+                                        // R6-F4: Defer unrelated cap-only updates for non-staged players identically to
+                                        // staged victims so split outer packets never eagerly clamp tracked pre-hit HP.
+                                        if (!nonStagedPendingCapSteps.TryGetValue(hpPid, out var nsList))
+                                        {
+                                            nsList = new List<(int, int, int)>(2);
+                                            nonStagedPendingCapSteps[hpPid] = nsList;
+                                        }
+                                        nsList.Add((itemFrameIdx, itemEffIdx, cMax));
                                     }
                                     else
                                     {
@@ -2625,6 +2830,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                             {
                                 int preTh = trackedHpByPlayer.TryGetValue(hpPid, out int th0) ? th0 : 0;
                                 int preTm = trackedMaxHpByPlayer.TryGetValue(hpPid, out int tm0) ? tm0 : 0;
+                                if (nonStagedPendingCapSteps.TryGetValue(hpPid, out var nsSplitCaps) && nsSplitCaps.Count > 0)
+                                    FoldPendingCapSteps(preTh, preTm, nsSplitCaps, out preTh, out preTm);
                                 if (HasCorroboratingPartnerHealInFrame(recList, preTh, preTm))
                                 {
                                     effectiveMeeting.HealCorroboratedPartners.Add(hpPid);
@@ -2638,9 +2845,11 @@ namespace MonsterPathPredictor.ReplayCertifier
                                  priorFirstHp.SeqIdx >= effectiveMeeting.PlaceSeqIdx);
                             for (int ri = 0; ri < recList.Count; ri++)
                             {
+                                if (neutralRecIndices != null && neutralRecIndices.Contains(ri)) continue;
                                 var hpRaw = recList[ri].HpRaw;
                                 if (TryExtractCapOnlyMaxHp(hpRaw, out int cMax))
                                 {
+                                    nonStagedPendingCapSteps.Remove(hpPid);
                                     if (trackedMaxHpByPlayer.ContainsKey(hpPid)) trackedMaxHpByPlayer[hpPid] = cMax;
                                     if (trackedHpByPlayer.TryGetValue(hpPid, out int th)) trackedHpByPlayer[hpPid] = Math.Min(th, cMax);
                                 }
@@ -2652,6 +2861,16 @@ namespace MonsterPathPredictor.ReplayCertifier
                                         trackedHpByPlayer[hpPid] = nTh;
                                         trackedMaxHpByPlayer[hpPid] = nTm;
                                     }
+                                    else if (nonStagedPendingCapSteps.TryGetValue(hpPid, out var nsHealCaps) && nsHealCaps.Count > 0)
+                                    {
+                                        FoldPendingCapSteps(curTh, curTm, nsHealCaps, out int capPreHp, out int capPreMax);
+                                        if (TryMatchCranePreDamage1047Heal(capPreHp, capPreMax, 0, hpRaw, out nTh, out nTm))
+                                        {
+                                            nonStagedPendingCapSteps.Remove(hpPid);
+                                            trackedHpByPlayer[hpPid] = nTh;
+                                            trackedMaxHpByPlayer[hpPid] = nTm;
+                                        }
+                                    }
                                 }
                             }
                             if (nonCapCount > 0 && effectiveMeeting.LivingOccupants.Contains(hpPid))
@@ -2660,10 +2879,11 @@ namespace MonsterPathPredictor.ReplayCertifier
                             }
                             continue;
                         }
+                        var st = stPreCheck;
 
                         if (st.Blocked)
                         {
-                            // R4-F1: If a causal pre-damage reunion for this victim occurs AFTER a non-neutral
+                            // R4-F1 + R6-F3: If a causal pre-damage reunion for this victim occurs AFTER a non-neutral
                             // blocking non-reunion HP effect, any prior BestMatch is stale and must not be certified.
                             if (st.BlockedByNonReunionHp &&
                                 effectiveMeeting != null &&
@@ -2672,6 +2892,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 effectiveMeeting.EligibleHealParticipants.Contains(hpPid) &&
                                 nonCapCount > 0)
                             {
+                                RecordStagedReunionCaps(st, recList, preAppliedHpEffectsByFrame);
                                 effectiveMeeting.HealedParticipants.Add(hpPid);
                                 st.BestMatch = null;
                                 st.MarkAmbiguousHp = true;
@@ -2750,6 +2971,9 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                         if (nonCapCount > 1)
                         {
+                            // R6-F3: Preserve independently reported same-group reunion cap-only updates even when
+                            // duplicate heals mark pre-hit HP ambiguous.
+                            RecordStagedReunionCaps(st, recList, preAppliedHpEffectsByFrame);
                             effectiveMeeting.HealedParticipants.Add(hpPid);
                             effectiveMeeting.DuplicateTaintedPartners.Add(hpPid);
                             effectiveMeeting.RefreshPartnerConfirmation();
@@ -2772,6 +2996,20 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 st.BestMatch = null;
                                 break;
                             }
+                            if (neutralRecIndices != null && neutralRecIndices.Contains(ri))
+                            {
+                                // R6-F6: Skip same-UID zero-delta neutral receipts cleanly without poisoning reunion HP.
+                                st.StagedSkipHpEffects.Add((itemFrameIdx, itemEffIdx));
+                                if (st.HasAnyHealStep)
+                                {
+                                    st.BestMatch = new StagedCommitSnapshot(
+                                        st.StagedHp,
+                                        st.StagedMaxHp,
+                                        false,
+                                        new List<(int, int)>(st.StagedSkipHpEffects));
+                                }
+                                continue;
+                            }
                             if (TryExtractCapOnlyMaxHp(itemHpRaw, out int inReCapMax))
                             {
                                 if (st.PendingNeutralNoOpSkips.Count > 0)
@@ -2780,6 +3018,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                                     st.PendingNeutralNoOpSkips.Clear();
                                 }
                                 st.PendingCapSteps.Clear();
+                                st.StagedReunionMaxHp = inReCapMax;
+                                st.StagedReunionCapSkips.Add((itemFrameIdx, itemEffIdx));
                                 st.StagedMaxHp = inReCapMax;
                                 st.StagedHp = Math.Min(st.StagedHp, inReCapMax);
                                 trackedHpByPlayer[hpPid] = st.StagedHp;
@@ -2874,6 +3114,24 @@ namespace MonsterPathPredictor.ReplayCertifier
                                            (extraDuplicateHealVictims != null && extraDuplicateHealVictims.ContainsKey(diePid));
                             verPreHp = trackedHpByPlayer.TryGetValue(diePid, out int dth) ? dth : (players.TryGetValue(diePid, out var du) ? du.Hp : 0);
                             verPreMax = trackedMaxHpByPlayer.TryGetValue(diePid, out int dtm) && dtm > 0 ? dtm : pchk.PreMax;
+                            // R6-F4: Promote deferred non-staged cap-only updates ONLY when evidenced by pchk.HpRaw
+                            // (matching staged TryPromotePendingCapsIfEvidenced symmetrically across split packets!).
+                            if (!dieAmbiguous && nonStagedPendingCapSteps.TryGetValue(diePid, out var dieCaps) && dieCaps.Count > 0)
+                            {
+                                int pchkOri = 0, pchkMax = 0;
+                                try { pchkOri = (int)((dynamic)pchk.HpRaw).OriHp; } catch { }
+                                try { pchkMax = (int)((dynamic)pchk.HpRaw).MaxHp; } catch { }
+                                FoldPendingCapSteps(verPreHp, verPreMax, dieCaps, out int candHp, out int candMax);
+                                bool capEvidenced =
+                                    (pchkMax > 0 && candMax == pchkMax && candMax != verPreMax) ||
+                                    (candHp < verPreHp && pchkOri > 0 && candHp == pchkOri);
+                                bool maxOkCap = pchkMax <= 0 || candMax <= 0 || candMax == pchkMax;
+                                if (capEvidenced && maxOkCap)
+                                {
+                                    verPreHp = candHp;
+                                    verPreMax = candMax;
+                                }
+                            }
                         }
                         if (dieAmbiguous || !IsCraneHpReceiptLethalForPreHp(verPreHp, verPreMax, pchk.HpRaw))
                         {
@@ -2898,6 +3156,21 @@ namespace MonsterPathPredictor.ReplayCertifier
                 var st = kv.Value;
                 if (st.MarkAmbiguousHp)
                 {
+                    // R6-F3: Apply any independently reported same-reunion cap-only update even when HP is ambiguous.
+                    if (st.StagedReunionMaxHp > 0)
+                    {
+                        st.Cand.Player.MaxHp = st.StagedReunionMaxHp;
+                        for (int si = 0; si < st.StagedReunionCapSkips.Count; si++)
+                        {
+                            var (sf, se) = st.StagedReunionCapSkips[si];
+                            if (!preAppliedHpEffectsByFrame.TryGetValue(sf, out var idxSet))
+                            {
+                                idxSet = new HashSet<int>();
+                                preAppliedHpEffectsByFrame[sf] = idxSet;
+                            }
+                            idxSet.Add(se);
+                        }
+                    }
                     st.Cand.Player.HasAmbiguousHp = true;
                     if (st.AmbiguousDupFrameIdx > st.Cand.Player.AmbiguousHpMinClearAfterFrameIdx)
                         st.Cand.Player.AmbiguousHpMinClearAfterFrameIdx = st.AmbiguousDupFrameIdx;

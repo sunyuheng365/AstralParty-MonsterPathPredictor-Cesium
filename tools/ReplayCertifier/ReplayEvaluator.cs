@@ -76,6 +76,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             public int Hp;
             public int MaxHp;
             public bool HasAmbiguousHp;
+            public int AmbiguousHpMinClearAfterFrameIdx = -1;
             public int LiveAttack = -1;
             public bool HasLiveAttack;
             public int HandCardCount = -1;
@@ -543,6 +544,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                 int fOff = frame.Offset;
                 int fLen = frame.Length;
                 bool isStateFrame = IsStateFrame(cmd);
+                if (lifecycle == StreamLifecycleState.Running && cmd != 1040 && cmd != CmdRoomHeroCardChange)
+                {
+                    pendingCraneSplitCast = null;
+                }
                 if (fLen == 0)
                 {
                     // State-carrying protocol frames must never have empty payload
@@ -635,11 +640,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     if (isStateFrame) { decodeFailed = true; break; }
                     continue;
-                }
-
-                if (lifecycle == StreamLifecycleState.Running && cmd != 1040 && cmd != CmdRoomHeroCardChange)
-                {
-                    pendingCraneSplitCast = null;
                 }
 
                 if (cmd == 1016)
@@ -1360,7 +1360,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         ref pendingCraneSplitCast, preAppliedHpEffectsByFrame, deferredOuterBuffOpsAfterFrame,
                         out var skipOuterBuffEffIndices, out var craneForceUnresolvedVictims);
                     auditor.OnAttrEffectsBeforeApply(attr, board, players, monsters, curLayoutGen, skipHpEffIndices, cranePreDamageBuffOverrides, craneForceUnresolvedVictims);
-                    bool stole = ApplyAttr(attr, board, players, monsters, false, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool curActorLeftTile, curLandTypes, curRound, intraPacketPriorAtks, skipHpEffIndices, skipOuterBuffEffIndices);
+                    bool stole = ApplyAttr(attr, board, players, monsters, false, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool curActorLeftTile, curLandTypes, curRound, intraPacketPriorAtks, skipHpEffIndices, skipOuterBuffEffIndices, fi);
                     if (deferredOuterBuffOpsAfterFrame.Remove(fi, out var deferredBuffOps))
                     {
                         for (int db = 0; db < deferredBuffOps.Count; db++)
@@ -1596,8 +1596,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                     dynamic die = decoder.TryDecode("party.protocol.ReplayDieS2C", bytes, fOff, fLen);
                     if (die == null) { decodeFailed = true; continue; }
                     long pid = (long)die.PlayerId;
-                    if (players.TryGetValue(pid, out var dp)) { dp.Hp = 0; dp.HasAmbiguousHp = false; }
-                    if (monsters.TryGetValue(pid, out var dm)) { dm.Hp = 0; dm.HasAmbiguousHp = false; }
+                    if (players.TryGetValue(pid, out var dp)) { dp.Hp = 0; dp.HasAmbiguousHp = false; dp.AmbiguousHpMinClearAfterFrameIdx = -1; }
+                    if (monsters.TryGetValue(pid, out var dm)) { dm.Hp = 0; dm.HasAmbiguousHp = false; dm.AmbiguousHpMinClearAfterFrameIdx = -1; }
                     auditor.OnUnitDied(pid);
                 }
                 else if (cmd == 5028)

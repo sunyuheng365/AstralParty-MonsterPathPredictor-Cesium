@@ -29,6 +29,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 public bool Matched;
                 public bool Mismatched;
                 public bool Unresolved;
+                public bool HasAmbiguousPreHp;
                 public string Detail;
                 // R2-M1: Snapshot of damage-bound inputs so intra-packet HP changes (e.g. dmgType=7 heal crossing
                 // Whetstone <=50% threshold!) recompute exact feasible bounds at the stepped shadow HP!
@@ -46,7 +47,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 public int ExtraFlatRed;
                 public int VulnStacks;
 
-                public void ComputeBoundsForHp(int effPreHp, int effMaxHp, out int minDmg, out int maxDmg)
+                public void ComputeBoundsForHp(int effPreHp, int effMaxHp, out int minDmg, out int maxDmg, int effPreHpMax = -1)
                 {
                     MonsterDiceModel.GetFeasibleSkillDamageBounds(
                         baseDamage: BaseDamage,
@@ -57,7 +58,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         hasWhetstone50082: HasWhetstone50082,
                         hasWhetstoneActive5008202: HasWhetstoneActive5008202,
                         preHpMin: effPreHp,
-                        preHpMax: effPreHp,
+                        preHpMax: effPreHpMax >= effPreHp ? effPreHpMax : effPreHp,
                         maxHp: effMaxHp,
                         hasNancyFirewall1201202: HasNancyFw,
                         hasNancyPassive1201301: HasNancyPas,
@@ -487,6 +488,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     VictimId = victim.Id,
                     PreHp = victim.Hp,
                     PreMaxHp = victim.MaxHp,
+                    HasAmbiguousPreHp = victim.HasAmbiguousHp,
                     Dist = dist,
                     MustHit = true,
                     HasShield1071101 = hasShield,
@@ -526,6 +528,35 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return CraneDamageAuditOutcome.Unresolved;
                 }
 
+                int effectiveShadowPreHp = shadowPreHp;
+                int reportedOri = 0;
+                if (exp.HasAmbiguousPreHp)
+                {
+                    int repCurr = 0, repRealHp = 0, repChg = 0, repRChg = 0;
+                    bool repHasReal = HasRealHpSchema((object)hpObj);
+                    try { reportedOri = (int)hpObj.OriHp; } catch { }
+                    try { repCurr = (int)hpObj.CurrHp; } catch { }
+                    try { repChg = (int)hpObj.ChangeHp; } catch { }
+                    if (repHasReal) { try { repRealHp = (int)hpObj.RealHp; repRChg = (int)hpObj.RealChangeHp; } catch { repHasReal = false; } }
+                    if (reportedOri > 0)
+                    {
+                        effectiveShadowPreHp = reportedOri;
+                    }
+                    else if (repCurr > 0 && (repChg < 0 || (repHasReal && repRChg < 0)))
+                    {
+                        int d = (repHasReal && repRChg < 0) ? repRChg : repChg;
+                        effectiveShadowPreHp = Math.Max(1, repCurr - d);
+                    }
+                    else if (repCurr > 0 && repChg == 0 && (!repHasReal || repRChg == 0))
+                    {
+                        effectiveShadowPreHp = repCurr;
+                    }
+                    else if (repCurr == 0 && repRealHp == 0 && repHasReal && repRChg < 0 && repChg < repRChg)
+                    {
+                        effectiveShadowPreHp = -repRChg;
+                    }
+                }
+
                 // V13-R1-H12 + R2-M1: Share the exact same schema-aware HP & zero-damage/shielded validator as Gate 4,
                 // honoring stepped intra-packet shadow HP (including recomputed Whetstone bounds after same-packet heals!).
                 if (!TryParseAndValidateSkillHpHeader(
@@ -533,22 +564,36 @@ namespace MonsterPathPredictor.ReplayCertifier
                     out int preHp, out int auditMaxHp, out int nextHp, out int changeHp, out int realChangeHp,
                     out bool hasRealFields, out int effectiveLoss, out _, out victimDied,
                     out var earlyOutcome, out detail,
-                    shadowPreHp, shadowMaxHp))
+                    effectiveShadowPreHp, shadowMaxHp))
                 {
                     return earlyOutcome;
                 }
 
                 int effMinDmg = exp.MinDmg;
                 int effMaxDmg = exp.MaxDmg;
-                if (shadowPreHp >= 0 && (shadowPreHp != exp.PreHp || (shadowMaxHp > 0 && shadowMaxHp != exp.PreMaxHp)))
+                if (exp.HasAmbiguousPreHp)
+                {
+                    int effMax = shadowMaxHp > 0 ? shadowMaxHp : (auditMaxHp > 0 ? auditMaxHp : exp.PreMaxHp);
+                    if (reportedOri > 0)
+                        exp.ComputeBoundsForHp(reportedOri, effMax, out effMinDmg, out effMaxDmg);
+                    else
+                        exp.ComputeBoundsForHp(1, effMax, out effMinDmg, out effMaxDmg, Math.Max(1, effMax > 0 ? effMax : preHp));
+                }
+                else if (shadowPreHp >= 0 && (shadowPreHp != exp.PreHp || (shadowMaxHp > 0 && shadowMaxHp != exp.PreMaxHp)))
                 {
                     int effMax = shadowMaxHp > 0 ? shadowMaxHp : (auditMaxHp > 0 ? auditMaxHp : exp.PreMaxHp);
                     exp.ComputeBoundsForHp(shadowPreHp, effMax, out effMinDmg, out effMaxDmg);
                 }
 
-                return ValidateSkillHpReceiptAgainstBounds(
+                var outcome = ValidateSkillHpReceiptAgainstBounds(
                     exp.HasShield1071101, effMinDmg, effMaxDmg,
                     preHp, nextHp, effectiveLoss, changeHp, realChangeHp, hasRealFields, out detail);
+                if (exp.HasAmbiguousPreHp && outcome == CraneDamageAuditOutcome.Match)
+                {
+                    detail = "ambiguous pre-hit HP from prior duplicate reunion heal";
+                    return CraneDamageAuditOutcome.Unresolved;
+                }
+                return outcome;
             }
 
             private DirectDamageTurnExpectation BuildFrozenDirectDamageExpectation(
@@ -945,15 +990,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 ? "negHighHpUnmarked"
                                 : "negUnmarkedOrRange";
                         }
-                        break;
-                    }
-                }
-
-                foreach (var kvExp in exp.ExpectedVictims)
-                {
-                    if (players.TryGetValue(kvExp.Key, out var expP) && expP != null && expP.HasAmbiguousHp)
-                    {
-                        exp.AmbiguousPreState = true;
                         break;
                     }
                 }

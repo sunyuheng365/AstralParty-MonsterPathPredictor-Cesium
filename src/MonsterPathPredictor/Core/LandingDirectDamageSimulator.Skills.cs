@@ -108,18 +108,61 @@ namespace MonsterPathPredictor.Core
             if (!MonsterDiceModel.HasModeledDirectDamageAbility(monster.HeroId))
             {
                 // 82016 revealed (or incomplete-buff possibly-revealed) Warden (1067) may cast 106702 「全员有罪」
-                // (+1 【罪证】 to all living players, CD=3), which can lower a downstream Trendy Mage (1076) strike by 1.
+                // (+1 【罪证】 to all living players, CD=3), which can lower a downstream Trendy Mage (1076) strike by 1
+                // or enable downstream restricted 1068/1067 routing. Model cast vs no-cast as an all-or-nothing
+                // epistemic fork so correlated players gain +1 crime together rather than independently.
                 if (monster.HeroId == MonsterDiceModel.HeroIdLibraryWarden_1067 &&
                     (!monster.RequiresCrimeTarget || !monster.HasCompleteBuffInventory) &&
                     !(monster.HasHp && monster.Hp <= 0))
                 {
-                    for (int hi = 0; hi < ctx.Frontier.Count; hi++)
+                    if (ctx.Frontier.Count * 2 <= DirectDamageSimulationContext.MaxFrontierHistories)
                     {
-                        var fpl = ctx.Frontier[hi].Players;
-                        for (int pi = 0; pi < fpl.Length; pi++)
+                        int crimeForkId = ++ctx.NextEpistemicForkId;
+                        var forked = new List<DirectDamageHistory>(ctx.Frontier.Count * 2);
+                        for (int hi = 0; hi < ctx.Frontier.Count; hi++)
                         {
-                            if (fpl[pi].CanBeAlive && fpl[pi].CrimeMax < int.MaxValue)
-                                fpl[pi].CrimeMax++;
+                            var hBase = ctx.Frontier[hi];
+                            var hNoCast = hBase.Clone();
+                            hNoCast.ProbabilityWeight = hBase.ProbabilityWeight * 0.5;
+                            hNoCast.StochasticProb = hBase.StochasticProb;
+                            hNoCast.EpistemicPath = AppendEpistemicStep(hBase.EpistemicPath, crimeForkId, 0);
+                            hNoCast.HasWorldUncertainty = true;
+                            for (int pi = 0; pi < hNoCast.Players.Length; pi++)
+                            {
+                                if (hNoCast.Players[pi].CanBeAlive) hNoCast.Players[pi].CrimeMutated = true;
+                            }
+                            forked.Add(hNoCast);
+
+                            var hCast = hBase.Clone();
+                            hCast.ProbabilityWeight = hBase.ProbabilityWeight * 0.5;
+                            hCast.StochasticProb = hBase.StochasticProb;
+                            hCast.EpistemicPath = AppendEpistemicStep(hBase.EpistemicPath, crimeForkId, 1);
+                            hCast.HasWorldUncertainty = true;
+                            for (int pi = 0; pi < hCast.Players.Length; pi++)
+                            {
+                                ref var fps = ref hCast.Players[pi];
+                                if (!fps.CanBeAlive) continue;
+                                if (fps.CrimeMin < int.MaxValue) fps.CrimeMin++;
+                                if (fps.CrimeMax < int.MaxValue) fps.CrimeMax++;
+                                fps.CrimeMutated = true;
+                            }
+                            forked.Add(hCast);
+                        }
+                        CompressFrontier(ctx, forked);
+                    }
+                    else
+                    {
+                        for (int hi = 0; hi < ctx.Frontier.Count; hi++)
+                        {
+                            var fpl = ctx.Frontier[hi].Players;
+                            for (int pi = 0; pi < fpl.Length; pi++)
+                            {
+                                if (fpl[pi].CanBeAlive && fpl[pi].CrimeMax < int.MaxValue)
+                                {
+                                    fpl[pi].CrimeMax++;
+                                    fpl[pi].CrimeMutated = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -854,9 +897,10 @@ namespace MonsterPathPredictor.Core
                                         teleportsToBorn: false, appliesAttention: false, isUncondGawu: false, isPassThrough: false,
                                         fromUncertainHistory: branch.HasAnyUncertainty,
                                         minDLong: minDLong);
-                                    string effNote = GetDefaultSkillConditionNote(monster, wBaseUncertain, isUncCast);
+                                    bool noteCrimeUncertain = wBaseUncertain || (branch.Players[0].CrimeMutated && acc.MinDmgWhenHit < acc.MaxDmgWhenHit);
+                                    string effNote = GetDefaultSkillConditionNote(monster, noteCrimeUncertain, isUncCast);
                                     if (string.IsNullOrEmpty(acc.ConditionNote) ||
-                                        (wBaseUncertain && acc.ConditionNote == "6格外最高血(罪证减伤)"))
+                                        (noteCrimeUncertain && acc.ConditionNote == "6格外最高血(罪证减伤)"))
                                     {
                                         acc.ConditionNote = effNote;
                                     }
@@ -1133,12 +1177,13 @@ namespace MonsterPathPredictor.Core
                             teleportsToBorn: false, appliesAttention: false, isUncondGawu: false, isPassThrough: false,
                             fromUncertainHistory: branch.HasAnyUncertainty,
                             minDLong: minDLong);
+                        bool noteCrimeUncertain = monster.HeroId == MonsterDiceModel.HeroIdTrendyMage_1076 &&
+                            (wBaseUncertain || (branch.Players[0].CrimeMutated && acc.MinDmgWhenHit < acc.MaxDmgWhenHit));
                         string effNote = monster.HeroId == MonsterDiceModel.HeroIdTrendyMage_1076
-                            ? GetDefaultSkillConditionNote(monster, wBaseUncertain, isUncCast)
+                            ? GetDefaultSkillConditionNote(monster, noteCrimeUncertain, isUncCast)
                             : condNote;
                         if (string.IsNullOrEmpty(acc.ConditionNote) ||
-                            (monster.HeroId == MonsterDiceModel.HeroIdTrendyMage_1076 && wBaseUncertain &&
-                             acc.ConditionNote == "6格外最高血(罪证减伤)"))
+                            (noteCrimeUncertain && acc.ConditionNote == "6格外最高血(罪证减伤)"))
                         {
                             acc.ConditionNote = effNote;
                         }
@@ -3541,6 +3586,347 @@ namespace MonsterPathPredictor.Core
                 maxProb = root.MaxDenom > 1e-15 ? Math.Max(minProb, Math.Min(1.0, root.MaxNum / root.MaxDenom)) : minProb;
             }
             allExact = (maxProb - minProb) <= 1e-12;
+        }
+
+        private readonly struct EpistemicBoundsAccum
+        {
+            public readonly double MinNum;
+            public readonly double MaxNum;
+            public readonly double MinDenom;
+            public readonly double MaxDenom;
+            public readonly bool MinPos;
+            public readonly bool MaxPos;
+            public readonly bool MinExact;
+            public readonly bool MaxExact;
+
+            public EpistemicBoundsAccum(
+                double minNum, double maxNum, double minDenom, double maxDenom,
+                bool minPos, bool maxPos, bool minExact, bool maxExact)
+            {
+                MinNum = minNum;
+                MaxNum = maxNum;
+                MinDenom = minDenom;
+                MaxDenom = maxDenom;
+                MinPos = minPos;
+                MaxPos = maxPos;
+                MinExact = minExact;
+                MaxExact = maxExact;
+            }
+        }
+
+        private static bool ReduceEpistemicValueBounds(
+            IReadOnlyList<DirectDamageHistory> frontier,
+            Func<DirectDamageHistory, (double Lo, double Hi, bool LoPos, bool HiPos, bool LoExact, bool HiExact)> leafEval,
+            out double minProb,
+            out double maxProb,
+            out bool minPos,
+            out bool maxPos,
+            out bool minExact,
+            out bool maxExact)
+        {
+            minProb = 0.0;
+            maxProb = 0.0;
+            minPos = false;
+            maxPos = false;
+            minExact = false;
+            maxExact = false;
+            if (frontier == null || frontier.Count == 0 || leafEval == null) return false;
+
+            var emptyPath = Array.Empty<EpistemicStep>();
+            var nodes = new Dictionary<EpistemicStep[], EpistemicBoundsAccum>(frontier.Count, EpistemicPathComparer.Instance);
+            int maxDepth = 0;
+            bool hasAnySample = false;
+
+            for (int hi = 0; hi < frontier.Count; hi++)
+            {
+                var h = frontier[hi];
+                double s = h.StochasticProb > 0.0 ? h.StochasticProb : 0.0;
+                if (s <= 0.0) continue;
+                hasAnySample = true;
+                var leaf = leafEval(h);
+                double lo = Math.Max(0.0, Math.Min(1.0, leaf.Lo));
+                double hiVal = Math.Max(lo, Math.Min(1.0, leaf.Hi));
+
+                var path = (h.EpistemicPath != null && h.EpistemicPath.Length > 0) ? h.EpistemicPath : emptyPath;
+                if (path.Length > maxDepth) maxDepth = path.Length;
+                if (nodes.TryGetValue(path, out var cur))
+                {
+                    nodes[path] = new EpistemicBoundsAccum(
+                        cur.MinNum + s * lo,
+                        cur.MaxNum + s * hiVal,
+                        cur.MinDenom + s,
+                        cur.MaxDenom + s,
+                        cur.MinPos || leaf.LoPos,
+                        cur.MaxPos || leaf.HiPos,
+                        cur.MinExact && leaf.LoExact,
+                        cur.MaxExact && leaf.HiExact);
+                }
+                else
+                {
+                    nodes[path] = new EpistemicBoundsAccum(
+                        s * lo, s * hiVal, s, s,
+                        leaf.LoPos, leaf.HiPos, leaf.LoExact, leaf.HiExact);
+                }
+            }
+            if (!hasAnySample) return false;
+
+            for (int depth = maxDepth; depth >= 1; depth--)
+            {
+                var levelKeys = new List<EpistemicStep[]>();
+                foreach (var kv in nodes)
+                {
+                    if (kv.Key.Length == depth) levelKeys.Add(kv.Key);
+                }
+                if (levelKeys.Count == 0) continue;
+
+                var groups = new Dictionary<EpistemicForkKey, List<EpistemicBoundsAccum>>(levelKeys.Count);
+                for (int ki = 0; ki < levelKeys.Count; ki++)
+                {
+                    var path = levelKeys[ki];
+                    var acc = nodes[path];
+                    nodes.Remove(path);
+
+                    EpistemicStep[] parentPath;
+                    if (depth == 1)
+                    {
+                        parentPath = emptyPath;
+                    }
+                    else
+                    {
+                        parentPath = new EpistemicStep[depth - 1];
+                        Array.Copy(path, parentPath, depth - 1);
+                    }
+                    var gKey = new EpistemicForkKey(parentPath, path[depth - 1].ForkId);
+                    if (!groups.TryGetValue(gKey, out var list))
+                    {
+                        list = new List<EpistemicBoundsAccum>(4);
+                        groups[gKey] = list;
+                    }
+                    list.Add(acc);
+                }
+
+                foreach (var gkv in groups)
+                {
+                    var list = gkv.Value;
+                    double minMinDen = double.MaxValue, maxMinDen = 0.0;
+                    double minMaxDen = double.MaxValue, maxMaxDen = 0.0;
+                    bool gMinPos = true, gMaxPos = false, gMinExact = true, gMaxExact = false;
+                    for (int ci = 0; ci < list.Count; ci++)
+                    {
+                        var c = list[ci];
+                        if (c.MinDenom < minMinDen) minMinDen = c.MinDenom;
+                        if (c.MinDenom > maxMinDen) maxMinDen = c.MinDenom;
+                        if (c.MaxDenom < minMaxDen) minMaxDen = c.MaxDenom;
+                        if (c.MaxDenom > maxMaxDen) maxMaxDen = c.MaxDenom;
+                        gMinPos &= c.MinPos;
+                        gMaxPos |= c.MaxPos;
+                        gMinExact &= c.MinExact;
+                        gMaxExact |= c.MaxExact;
+                    }
+
+                    double gMinNum, gMaxNum, gMinDen, gMaxDen;
+                    bool sameDenom = (maxMinDen - minMinDen <= 1e-12) && (maxMaxDen - minMaxDen <= 1e-12);
+                    if (sameDenom)
+                    {
+                        gMinNum = double.MaxValue;
+                        gMaxNum = 0.0;
+                        for (int ci = 0; ci < list.Count; ci++)
+                        {
+                            var c = list[ci];
+                            if (c.MinNum < gMinNum) gMinNum = c.MinNum;
+                            if (c.MaxNum > gMaxNum) gMaxNum = c.MaxNum;
+                        }
+                        gMinDen = minMinDen;
+                        gMaxDen = maxMaxDen;
+                    }
+                    else
+                    {
+                        double minFrac = 1.0;
+                        double maxFrac = 0.0;
+                        for (int ci = 0; ci < list.Count; ci++)
+                        {
+                            var c = list[ci];
+                            double fLo = c.MinDenom > 1e-15 ? Math.Max(0.0, Math.Min(1.0, c.MinNum / c.MinDenom)) : 0.0;
+                            double fHi = c.MaxDenom > 1e-15 ? Math.Max(0.0, Math.Min(1.0, c.MaxNum / c.MaxDenom)) : 0.0;
+                            if (fLo < minFrac) minFrac = fLo;
+                            if (fHi > maxFrac) maxFrac = fHi;
+                        }
+                        gMinDen = minFrac < 1.0 - 1e-12 ? maxMinDen : minMinDen;
+                        gMinNum = minFrac * gMinDen;
+                        gMaxDen = maxFrac > 1e-12 ? maxMaxDen : minMaxDen;
+                        gMaxNum = maxFrac * gMaxDen;
+                    }
+
+                    var pPath = gkv.Key.ParentPath;
+                    if (nodes.TryGetValue(pPath, out var existing))
+                    {
+                        nodes[pPath] = new EpistemicBoundsAccum(
+                            existing.MinNum + gMinNum,
+                            existing.MaxNum + gMaxNum,
+                            existing.MinDenom + gMinDen,
+                            existing.MaxDenom + gMaxDen,
+                            existing.MinPos || gMinPos,
+                            existing.MaxPos || gMaxPos,
+                            existing.MinExact && gMinExact,
+                            existing.MaxExact && gMaxExact);
+                    }
+                    else
+                    {
+                        nodes[pPath] = new EpistemicBoundsAccum(
+                            gMinNum, gMaxNum, gMinDen, gMaxDen,
+                            gMinPos, gMaxPos, gMinExact, gMaxExact);
+                    }
+                }
+            }
+
+            if (!nodes.TryGetValue(emptyPath, out var root))
+                return false;
+            minProb = root.MinDenom > 1e-15 ? Math.Max(0.0, Math.Min(1.0, root.MinNum / root.MinDenom)) : 0.0;
+            maxProb = root.MaxDenom > 1e-15 ? Math.Max(minProb, Math.Min(1.0, root.MaxNum / root.MaxDenom)) : minProb;
+            minPos = root.MinPos || minProb > 0.0;
+            maxPos = root.MaxPos || maxProb > 0.0;
+            minExact = root.MinExact && minProb >= 1.0 - 1e-12;
+            maxExact = root.MaxExact && maxProb >= 1.0 - 1e-12;
+            return true;
+        }
+
+        internal static bool ComputeWorldGroupedAnyMovementHitBounds(
+            DirectDamageSimulationContext ctx,
+            out double minHitProb,
+            out double maxHitProb,
+            out bool minPos,
+            out bool maxPos,
+            out bool minExact,
+            out bool maxExact)
+        {
+            minHitProb = 0.0;
+            maxHitProb = 0.0;
+            minPos = false;
+            maxPos = false;
+            minExact = false;
+            maxExact = false;
+            if (ctx == null || ctx.Frontier == null || ctx.Frontier.Count == 0 || ctx.FrontierOverflowUnresolved)
+                return false;
+            return ReduceEpistemicValueBounds(
+                ctx.Frontier,
+                h => (
+                    h.ActorMovementHitProbMin,
+                    h.ActorMovementHitProbMax,
+                    h.ActorMovementHitMinPos,
+                    h.ActorMovementHitMaxPos,
+                    h.ActorMovementHitMinExact,
+                    h.ActorMovementHitMaxExact),
+                out minHitProb, out maxHitProb, out minPos, out maxPos, out minExact, out maxExact);
+        }
+
+        internal static bool ComputeWorldGroupedCrimeMaskBounds(
+            IReadOnlyList<DirectDamageHistory> frontier,
+            int[] ddIdxByBit,
+            uint origCrimeMask,
+            Func<uint, (double MinP, double MaxP, bool MinPos, bool MaxPos, bool MinExact, bool MaxExact)> evalMask,
+            out double minProb,
+            out double maxProb,
+            out bool minPos,
+            out bool maxPos,
+            out bool minExact,
+            out bool maxExact,
+            out bool anyMaskTruncated,
+            out Dictionary<uint, double> exactSingleWorldMaskWeights)
+        {
+            minProb = 0.0;
+            maxProb = 0.0;
+            minPos = false;
+            maxPos = false;
+            minExact = false;
+            maxExact = false;
+            anyMaskTruncated = false;
+            exactSingleWorldMaskWeights = null;
+            if (frontier == null || frontier.Count == 0 || ddIdxByBit == null || evalMask == null)
+                return false;
+
+            bool singleWorldExact = true;
+            double totalExactStochastic = 0.0;
+            var rawWeights = new Dictionary<uint, double>(4);
+            bool truncatedLocal = false;
+
+            bool ok = ReduceEpistemicValueBounds(
+                frontier,
+                h =>
+                {
+                    if (h.EpistemicPath != null && h.EpistemicPath.Length > 0) singleWorldExact = false;
+                    uint fixedPosMask = 0u;
+                    int ambigCount = 0;
+                    int[] ambigBits = null;
+                    int pCount = Math.Min(ddIdxByBit.Length, 8);
+                    for (int bit = 0; bit < pCount; bit++)
+                    {
+                        int ddIdx = ddIdxByBit[bit];
+                        if (ddIdx < 0 || ddIdx >= h.Players.Length)
+                        {
+                            if ((origCrimeMask & (1u << bit)) != 0u) fixedPosMask |= (1u << bit);
+                            continue;
+                        }
+                        var dps = h.Players[ddIdx];
+                        if (!dps.CanBeAlive) continue;
+                        if (!dps.CrimeMutated)
+                        {
+                            if ((origCrimeMask & (1u << bit)) != 0u) fixedPosMask |= (1u << bit);
+                            continue;
+                        }
+                        bool canZ = dps.CrimeMin <= 0;
+                        bool canP = dps.CrimeMax > 0;
+                        if (canP && !canZ)
+                        {
+                            fixedPosMask |= (1u << bit);
+                        }
+                        else if (canP && canZ)
+                        {
+                            ambigBits ??= new int[8];
+                            ambigBits[ambigCount++] = bit;
+                        }
+                    }
+
+                    if (ambigCount == 0)
+                    {
+                        var r = evalMask(fixedPosMask);
+                        if (singleWorldExact && h.StochasticProb > 0.0)
+                        {
+                            totalExactStochastic += h.StochasticProb;
+                            rawWeights[fixedPosMask] = (rawWeights.TryGetValue(fixedPosMask, out double curW) ? curW : 0.0) + h.StochasticProb;
+                        }
+                        return (r.MinP, r.MaxP, r.MinPos, r.MaxPos, r.MinExact, r.MaxExact);
+                    }
+
+                    singleWorldExact = false;
+                    int comb = ambigCount <= 4 ? (1 << ambigCount) : 16;
+                    if (ambigCount > 4) truncatedLocal = true;
+                    double loP = 1.0, hiP = 0.0;
+                    bool loPos = true, hiPos = false, loExact = true, hiExact = false;
+                    for (int cm = 0; cm < comb; cm++)
+                    {
+                        uint m = fixedPosMask;
+                        for (int ai = 0; ai < ambigCount && ai < 4; ai++)
+                            if ((cm & (1 << ai)) != 0) m |= (1u << ambigBits[ai]);
+                        var r = evalMask(m);
+                        if (r.MinP < loP) loP = r.MinP;
+                        if (r.MaxP > hiP) hiP = r.MaxP;
+                        loPos &= r.MinPos;
+                        hiPos |= r.MaxPos;
+                        loExact &= r.MinExact;
+                        hiExact |= r.MaxExact;
+                    }
+                    return (loP, hiP, loPos, hiPos, loExact, hiExact);
+                },
+                out minProb, out maxProb, out minPos, out maxPos, out minExact, out maxExact);
+
+            anyMaskTruncated = truncatedLocal;
+            if (ok && singleWorldExact && totalExactStochastic > 1e-15 && rawWeights.Count > 0)
+            {
+                exactSingleWorldMaskWeights = new Dictionary<uint, double>(rawWeights.Count);
+                foreach (var kv in rawWeights)
+                    exactSingleWorldMaskWeights[kv.Key] = kv.Value / totalExactStochastic;
+            }
+            return ok;
         }
 
         internal static bool ComputeWorldGroupedExpectedAttacksBounds(

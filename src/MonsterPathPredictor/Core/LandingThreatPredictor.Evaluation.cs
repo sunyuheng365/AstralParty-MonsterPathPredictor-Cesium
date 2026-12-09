@@ -226,7 +226,6 @@ namespace MonsterPathPredictor.Core
             bool seenMovementCombat = false;
             bool anyMovementCombatBeforeHighestHp = false;
             int earlierCrimeGainUpper = 0;
-            bool earlierCrimeGainUnbounded = false;
             int earlierCrimeLossUpper = 0;
             if (eligibleMonsters != null)
             {
@@ -312,7 +311,7 @@ namespace MonsterPathPredictor.Core
                                     {
                                         int c0 = Math.Max(0, targetPlayer.CrimeNum);
                                         int cMin = c0 > earlierCrimeLossUpper ? (c0 - earlierCrimeLossUpper) : 0;
-                                        int cMax = (!targetPlayer.HasRawCrimeNum || !targetPlayer.HasCompleteBuffInventory || earlierCrimeGainUnbounded)
+                                        int cMax = (!targetPlayer.HasRawCrimeNum || !targetPlayer.HasCompleteBuffInventory)
                                             ? int.MaxValue
                                             : (c0 > int.MaxValue - earlierCrimeGainUpper ? int.MaxValue : c0 + earlierCrimeGainUpper);
                                         baseDmgMin = MonsterDiceModel.GetTrendyMageBaseDamage(cMax);
@@ -350,16 +349,10 @@ namespace MonsterPathPredictor.Core
                     if (m.InitiatesMovementCombat && m.DiceMode != MonsterDiceMode.ImmovableZero)
                     {
                         seenMovementCombat = true;
-                        if (m.HeroId == MonsterDiceModel.HeroIdSinTeapot_1069)
+                        if (m.HeroId == MonsterDiceModel.HeroIdSinTeapot_1069 &&
+                            earlierCrimeLossUpper < int.MaxValue)
                         {
-                            if (earlierCrimeLossUpper < int.MaxValue) earlierCrimeLossUpper++;
-                            earlierCrimeGainUnbounded = true;
-                        }
-                        else if ((m.HeroId == MonsterDiceModel.HeroIdLibraryWarden_1067 ||
-                                  m.HeroId == MonsterDiceModel.HeroIdLibraryGuard_1068) &&
-                                 earlierCrimeGainUpper < int.MaxValue)
-                        {
-                            earlierCrimeGainUpper++;
+                            earlierCrimeLossUpper++;
                         }
                     }
                 }
@@ -1428,6 +1421,7 @@ namespace MonsterPathPredictor.Core
 
             var primaryState = initialState;
             bool anyDynamicCrimeShiftPossible = false;
+            bool anyCrimeWeightedEntry = false;
 
             for (int mi = 0; mi < eligibleMonsters.Count; mi++)
             {
@@ -1459,57 +1453,78 @@ namespace MonsterPathPredictor.Core
                     bool forceActorUnk = false,
                     bool actorKnownBornFallback = false,
                     int reqSkillMonsterIdx = -1,
-                    HashSet<int> reqSkillOrigins = null)
+                    HashSet<int> reqSkillOrigins = null,
+                    bool hasCrimeMaskConstraint = false,
+                    uint requiredCrimePosMask = 0u,
+                    uint origCrimePosMask = 0u,
+                    int[] crimeMaskDdPlayerIndices = null,
+                    bool hasExplicitActorHitBounds = false,
+                    double worldActorMinHit = 0.0,
+                    double worldActorMaxHit = 0.0,
+                    bool worldActorMinPos = false,
+                    bool worldActorMaxPos = false,
+                    bool worldActorMinExact = false,
+                    bool worldActorMaxExact = false,
+                    bool worldHasExtraMinReduction = false)
                 {
-                    if (encounters == null || encounters.Length == 0) return;
+                    bool hasEncs = encounters != null && encounters.Length > 0;
+                    if (!hasEncs && !hasCrimeMaskConstraint) return;
+                    var safeEncs = hasEncs ? encounters : Array.Empty<LandingDirectDamageSimulator.ExternalCombatEncounter>();
                     stepCombatWorlds ??= new List<LandingDirectDamageSimulator.ExternalCombatWorld>(4);
                     var tiles = BuildWorldPlayerTiles(board, trackedTeammates, ddTeammates, cwState, cwActorLand, forceActorUnk);
                     stepCombatWorlds.Add(new LandingDirectDamageSimulator.ExternalCombatWorld(
-                        tiles, encounters, actorKnownBornFallback, reqSkillMonsterIdx, reqSkillOrigins));
+                        tiles, safeEncs, actorKnownBornFallback, reqSkillMonsterIdx, reqSkillOrigins,
+                        hasCrimeMaskConstraint, requiredCrimePosMask, origCrimePosMask, crimeMaskDdPlayerIndices,
+                        hasExplicitActorHitBounds, worldActorMinHit, worldActorMaxHit,
+                        worldActorMinPos, worldActorMaxPos, worldActorMinExact, worldActorMaxExact,
+                        worldHasExtraMinReduction));
 
                     // Re-review #4/#5 (High #1/#2): Mirror teammate-only combat encounters into ddCtxNoActorCombat
                     // (stripping actorHit and re-normalizing conditional probability given no actor hit) so missed
                     // rolls never injure a teammate and no-prior-actor-hit histories stay Bayes-exact!
                     bool allExact = true;
                     double sumActorHitP = 0.0;
-                    for (int ei = 0; ei < encounters.Length; ei++)
+                    for (int ei = 0; ei < safeEncs.Length; ei++)
                     {
-                        if (encounters[ei].Probability < 0.0) { allExact = false; break; }
-                        if (encounters[ei].ActorHit) sumActorHitP += encounters[ei].Probability;
+                        if (safeEncs[ei].Probability < 0.0) { allExact = false; break; }
+                        if (safeEncs[ei].ActorHit) sumActorHitP += safeEncs[ei].Probability;
                     }
                     double noActorMass = allExact ? Math.Max(0.0, 1.0 - sumActorHitP) : -1.0;
                     List<LandingDirectDamageSimulator.ExternalCombatEncounter> tmOnly = null;
-                    for (int ei = 0; ei < encounters.Length; ei++)
+                    for (int ei = 0; ei < safeEncs.Length; ei++)
                     {
-                        if (encounters[ei].TeammateMask != 0UL && !encounters[ei].ActorHit)
+                        if (safeEncs[ei].TeammateMask != 0UL && !safeEncs[ei].ActorHit)
                         {
                             double condP = (allExact && noActorMass > 1e-12)
-                                ? Math.Min(1.0, encounters[ei].Probability / noActorMass)
+                                ? Math.Min(1.0, safeEncs[ei].Probability / noActorMass)
                                 : -1.0;
-                            tmOnly ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(encounters.Length);
-                            tmOnly.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(false, encounters[ei].TeammateMask, condP));
+                            tmOnly ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(safeEncs.Length);
+                            tmOnly.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(false, safeEncs[ei].TeammateMask, condP));
                         }
-                        else if (encounters[ei].TeammateMask != 0UL && encounters[ei].ActorHit && encounters[ei].HasEarlierStackedDefender)
+                        else if (safeEncs[ei].TeammateMask != 0UL && safeEncs[ei].ActorHit && safeEncs[ei].HasEarlierStackedDefender)
                         {
                             // Re-review #6/#7 (High #2): On a shared tile, ONLY teammates strictly EARLIER in seat
                             // order than the actor (EarlierStackedTeammateMask) can be fought without fighting the actor;
                             // later-seat teammates behind the actor are NEVER injured when the actor is missed!
-                            ulong earlierOnlyMask = encounters[ei].EarlierStackedTeammateMask;
+                            ulong earlierOnlyMask = safeEncs[ei].EarlierStackedTeammateMask;
                             if (earlierOnlyMask != 0UL)
                             {
                                 double condP = (allExact && noActorMass > 1e-12)
-                                    ? Math.Min(1.0, encounters[ei].Probability / noActorMass)
+                                    ? Math.Min(1.0, safeEncs[ei].Probability / noActorMass)
                                     : -1.0;
-                                tmOnly ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(encounters.Length);
+                                tmOnly ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(safeEncs.Length);
                                 tmOnly.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(false, earlierOnlyMask, condP));
                             }
                         }
                     }
-                    if (tmOnly != null && tmOnly.Count > 0)
+                    if ((tmOnly != null && tmOnly.Count > 0) || hasCrimeMaskConstraint)
                     {
                         stepCombatWorldsNoActor ??= new List<LandingDirectDamageSimulator.ExternalCombatWorld>(4);
                         stepCombatWorldsNoActor.Add(new LandingDirectDamageSimulator.ExternalCombatWorld(
-                            tiles, tmOnly.ToArray(), actorKnownBornFallback, reqSkillMonsterIdx, reqSkillOrigins));
+                            tiles,
+                            tmOnly != null ? tmOnly.ToArray() : Array.Empty<LandingDirectDamageSimulator.ExternalCombatEncounter>(),
+                            actorKnownBornFallback, reqSkillMonsterIdx, reqSkillOrigins,
+                            hasCrimeMaskConstraint, requiredCrimePosMask, origCrimePosMask, crimeMaskDdPlayerIndices));
                     }
                 }
                 var orderedStatesList = new List<SkillSimulationState>(reachableStates);
@@ -1542,7 +1557,6 @@ namespace MonsterPathPredictor.Core
                 bool bestHigherWasFromAltSkillBranch = false;
                 string bestHigherCauseLabel = string.Empty;
                 bool hasReduction = false;
-                bool promotedBaselineFromAltCrime = false;
                 LandingMonsterThreatEntry worstReductionEntry = null;
                 SkillSimulationState reductionState = primaryState;
 
@@ -1977,6 +1991,193 @@ namespace MonsterPathPredictor.Core
                                 }
                             }
 
+                            // Exact ddCtx.Frontier-weighted dynamic crime routing for restricted (RequiresCrimeTarget)
+                            // monsters when an earlier 106702 (+1) or 106911 (-1) mutated any living player's CrimeNum.
+                            bool usedCrimeMaskWorlds = false;
+                            Dictionary<uint, (FirstContactEvaluation Eval, LandingMonsterThreatEntry Grouped)> crimeMaskEvals = null;
+                            int[] crimeDdIdxByBit = null;
+                            uint crimeOrigMaskForWorlds = 0u;
+                            if (item.EvalState.RequiresCrimeTarget && anyDynamicCrimeShiftPossible &&
+                                br.EffectiveDistribution.CanMove && !wState.IsActorTeleportDestinationUnknown &&
+                                ddCtx.Frontier.Count > 0)
+                            {
+                                var basePl = GetPlayersFor(wState);
+                                int pCount = Math.Min(basePl.Count, 8);
+                                uint origCrimeMask = 0u;
+                                var ddIdxByBit = new int[pCount];
+                                for (int bi2 = 0; bi2 < pCount; bi2++)
+                                {
+                                    ddIdxByBit[bi2] = -1;
+                                    var bp = basePl[bi2];
+                                    if (bp == null || !bp.IsAlive || (bp.HasHp && bp.Hp <= 0) || bp.IsConfirmedAbsent || bp.IsPresenceQuarantined) continue;
+                                    if (bp.CrimeNum > 0) origCrimeMask |= (1u << bi2);
+                                    for (int pi2 = 0; pi2 < ddCtx.PlayerMeta.Length; pi2++)
+                                    {
+                                        if (ddCtx.PlayerMeta[pi2].PlayerId == bp.PlayerId) { ddIdxByBit[bi2] = pi2; break; }
+                                    }
+                                }
+                                var matchTiles = BuildWorldPlayerTiles(board, trackedTeammates, ddTeammates, wState, br.EffectiveActorLandId, false);
+                                var matchingFrontier = new List<DirectDamageHistory>(ddCtx.Frontier.Count);
+                                for (int hi2 = 0; hi2 < ddCtx.Frontier.Count; hi2++)
+                                {
+                                    if (LandingDirectDamageSimulator.MatchesWorldPlayerTiles(ddCtx.Frontier[hi2], matchTiles, actorHasKnownBornFallback: false, knownBornTiles))
+                                        matchingFrontier.Add(ddCtx.Frontier[hi2]);
+                                }
+                                if (matchingFrontier.Count == 0) matchingFrontier.AddRange(ddCtx.Frontier);
+
+                                bool anyCrimeDiffersFromOrig = false;
+                                for (int bi2 = 0; bi2 < pCount && !anyCrimeDiffersFromOrig; bi2++)
+                                {
+                                    int ddIdx = ddIdxByBit[bi2];
+                                    if (ddIdx < 0) continue;
+                                    bool origP = (origCrimeMask & (1u << bi2)) != 0u;
+                                    for (int hi2 = 0; hi2 < matchingFrontier.Count; hi2++)
+                                    {
+                                        var dps = matchingFrontier[hi2].Players[ddIdx];
+                                        if (!dps.CanBeAlive || !dps.CrimeMutated) continue;
+                                        if ((origP && dps.CrimeMin <= 0) || (!origP && dps.CrimeMax > 0))
+                                        {
+                                            anyCrimeDiffersFromOrig = true;
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                if (anyCrimeDiffersFromOrig)
+                                {
+                                    crimeMaskEvals = new Dictionary<uint, (FirstContactEvaluation Eval, LandingMonsterThreatEntry Grouped)>(4);
+                                    crimeMaskEvals[origCrimeMask] = (eval, grouped);
+                                    (FirstContactEvaluation Eval, LandingMonsterThreatEntry Grouped) GetOrEvalCrimeMask(uint mask)
+                                    {
+                                        if (crimeMaskEvals.TryGetValue(mask, out var cachedM)) return cachedM;
+                                        var altPlayers = new List<TrackedPlayer>(basePl.Count);
+                                        for (int bi2 = 0; bi2 < basePl.Count; bi2++)
+                                        {
+                                            var bp = basePl[bi2];
+                                            if (bp == null) { altPlayers.Add(null); continue; }
+                                            int targetLand = bi2 == localPlayerIdx ? br.EffectiveActorLandId : bp.LandId;
+                                            int wantCrime = bi2 < 8 && (mask & (1u << bi2)) != 0u ? Math.Max(1, bp.CrimeNum) : 0;
+                                            if (targetLand != bp.LandId || (wantCrime > 0) != (bp.CrimeNum > 0))
+                                            {
+                                                var cp = ClonePlayerAtLand(bp, targetLand, bp.IsAlive);
+                                                cp.CrimeNum = wantCrime;
+                                                altPlayers.Add(cp);
+                                            }
+                                            else altPlayers.Add(bp);
+                                        }
+                                        var altEval = ComputeFirstContactCached(
+                                            board, mi, item.EvalState, altPlayers, localPlayerId,
+                                            br.EffectiveActorLandId, br.EffectiveDistribution.MaxSteps, collectEncounterGroups: true);
+                                        if (altEval.HasUnresolvedHorizon)
+                                        {
+                                            hasUnresolved = true;
+                                            hasOtherUnresolved = true;
+                                            hasComputationalUnresolved = true;
+                                        }
+                                        var altGrouped = BuildGroupedEntry(
+                                            item, altEval, br.EffectiveDistribution, br.SkillProvenanceNote,
+                                            wState.IsActorTeleported, wState.IsActorTeleportDestinationUnknown, false);
+                                        var pair = (altEval, altGrouped);
+                                        crimeMaskEvals[mask] = pair;
+                                        return pair;
+                                    }
+
+                                    double wMinP = 0.0, wMaxP = 0.0;
+                                    bool wMinPos = false, wMaxPos = false, wMinExact = false, wMaxExact = false;
+                                    Dictionary<uint, double> exactSingleWorldWeights = null;
+                                    if (!ddCtx.FrontierOverflowUnresolved)
+                                    {
+                                        LandingDirectDamageSimulator.ComputeWorldGroupedCrimeMaskBounds(
+                                            matchingFrontier, ddIdxByBit, origCrimeMask,
+                                            m =>
+                                            {
+                                                var (_, mg) = GetOrEvalCrimeMask(m);
+                                                if (mg == null || actorStealthNoCombat || preWalkActorGuarDead)
+                                                    return (0.0, 0.0, false, false, false, false);
+                                                double hiM = Math.Max(0.0, Math.Min(1.0, mg.AttackProbability));
+                                                double loM = Math.Max(0.0, Math.Min(hiM, mg.MinAttackProbabilityAcrossReachableStates));
+                                                return (loM, hiM, mg.MinAcrossReachableHasPositiveSupport, mg.HasPositiveSupport,
+                                                    mg.MinAcrossReachableIsExactCertain, mg.IsExactCertain);
+                                            },
+                                            out wMinP, out wMaxP, out wMinPos, out wMaxPos, out wMinExact, out wMaxExact,
+                                            out bool maskTruncated, out exactSingleWorldWeights);
+                                        if (maskTruncated)
+                                        {
+                                            hasUnresolved = true;
+                                            hasOtherUnresolved = true;
+                                            hasComputationalUnresolved = true;
+                                            wMinP = 0.0;
+                                            wMinPos = false;
+                                            wMinExact = false;
+                                            exactSingleWorldWeights = null;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        // Frontier overflowed: fall back to conservative unweighted [min, max] across feasible masks.
+                                        hasUnresolved = true;
+                                        hasOtherUnresolved = true;
+                                        uint flipMaskOv = 0u;
+                                        for (int bi2 = 0; bi2 < pCount; bi2++)
+                                        {
+                                            int ddIdx = ddIdxByBit[bi2];
+                                            if (ddIdx < 0) continue;
+                                            bool origP = (origCrimeMask & (1u << bi2)) != 0u;
+                                            for (int hi2 = 0; hi2 < matchingFrontier.Count; hi2++)
+                                            {
+                                                var dps = matchingFrontier[hi2].Players[ddIdx];
+                                                if (!dps.CanBeAlive || !dps.CrimeMutated) continue;
+                                                if ((origP && dps.CrimeMin <= 0) || (!origP && dps.CrimeMax > 0))
+                                                {
+                                                    flipMaskOv |= (1u << bi2);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        var flipBitsOv = new List<int>(8);
+                                        for (int bi2 = 0; bi2 < pCount; bi2++)
+                                            if ((flipMaskOv & (1u << bi2)) != 0u) flipBitsOv.Add(bi2);
+                                        int altCombOv = flipBitsOv.Count <= 4 ? (1 << flipBitsOv.Count) : 16;
+                                        wMinP = 1.0;
+                                        wMinPos = true;
+                                        for (int cm = 0; cm < altCombOv; cm++)
+                                        {
+                                            uint m = origCrimeMask;
+                                            for (int fb = 0; fb < flipBitsOv.Count && fb < 4; fb++)
+                                                if ((cm & (1 << fb)) != 0) m ^= (1u << flipBitsOv[fb]);
+                                            var (_, mg) = GetOrEvalCrimeMask(m);
+                                            double hiM = (mg != null && !actorStealthNoCombat && !preWalkActorGuarDead) ? Math.Max(0.0, Math.Min(1.0, mg.AttackProbability)) : 0.0;
+                                            double loM = (mg != null && !actorStealthNoCombat && !preWalkActorGuarDead) ? Math.Max(0.0, Math.Min(hiM, mg.MinAttackProbabilityAcrossReachableStates)) : 0.0;
+                                            if (loM < wMinP) wMinP = loM;
+                                            if (hiM > wMaxP) wMaxP = hiM;
+                                            wMinPos &= (mg != null && !actorStealthNoCombat && !preWalkActorGuarDead && mg.MinAcrossReachableHasPositiveSupport);
+                                            wMaxPos |= (mg != null && !actorStealthNoCombat && !preWalkActorGuarDead && mg.HasPositiveSupport);
+                                        }
+                                        if (flipBitsOv.Count > 4) { wMinP = 0.0; wMinPos = false; }
+                                        wMinExact = false;
+                                        wMaxExact = false;
+                                    }
+
+                                    bool anyMaskHitActor = false;
+                                    foreach (var kv in crimeMaskEvals)
+                                    {
+                                        if (kv.Value.Grouped != null && kv.Value.Grouped.HasPositiveSupport)
+                                        {
+                                            anyMaskHitActor = true;
+                                            break;
+                                        }
+                                    }
+                                    if (anyMaskHitActor) anyCrimeWeightedEntry = true;
+
+                                    grouped = BuildWeightedCrimeEntry(
+                                        crimeMaskEvals, origCrimeMask, exactSingleWorldWeights,
+                                        wMinP, wMaxP, wMinPos, wMaxPos, wMinExact, wMaxExact);
+                                    usedCrimeMaskWorlds = true;
+                                    crimeDdIdxByBit = ddIdxByBit;
+                                    crimeOrigMaskForWorlds = origCrimeMask;
+                                }
+                            }
+
                             if (!actorStealthNoCombat && !preWalkActorGuarDead)
                             {
                                 // R1-H2 + R4-L2: Assign baselineEntry FIRST before comparing unknown-Born alternatives!
@@ -2032,264 +2233,147 @@ namespace MonsterPathPredictor.Core
                                 }
                             }
 
-                            List<LandingDirectDamageSimulator.ExternalCombatEncounter> walkEncounters = null;
-                            bool anyGrpActorHit = false;
-                            bool walkActorFromUnknownBorn = false;
+                            List<LandingDirectDamageSimulator.ExternalCombatEncounter> BuildEncountersForEval(
+                                FirstContactEvaluation targetEval,
+                                LandingMonsterThreatEntry targetGrouped)
+                            {
+                                List<LandingDirectDamageSimulator.ExternalCombatEncounter> encList = null;
+                                bool anyGrpAct = false;
+                                bool canAttachExact =
+                                    targetEval != null &&
+                                    targetEval.EncounterGroupOutcomes != null &&
+                                    targetEval.EncounterGroupOutcomes.Count > 0 &&
+                                    !targetEval.HasUnresolvedHorizon &&
+                                    !item.EvalState.HasUnresolvedCombatState &&
+                                    !wState.IsActorTeleportDestinationUnknown &&
+                                    orderedStatesList.Count == 1 &&
+                                    branches.Count == 1 &&
+                                    unplacedExtraTmMask == 0UL;
 
-                            bool canAttachExactEncProbs =
-                                eval != null &&
-                                eval.EncounterGroupOutcomes != null &&
-                                eval.EncounterGroupOutcomes.Count > 0 &&
-                                !eval.HasUnresolvedHorizon &&
-                                !item.EvalState.HasUnresolvedCombatState &&
-                                !wState.IsActorTeleportDestinationUnknown &&
-                                orderedStatesList.Count == 1 &&
-                                branches.Count == 1 &&
-                                unplacedExtraTmMask == 0UL;
+                                if (canAttachExact)
+                                {
+                                    for (int gi = 0; gi < targetEval.EncounterGroupOutcomes.Count; gi++)
+                                    {
+                                        var ego = targetEval.EncounterGroupOutcomes[gi];
+                                        if (ego == null || ego.DefenderIds == null || ego.DefenderIds.Count == 0) continue;
+                                        double gProb = 0.0;
+                                        for (int si2 = 0; si2 < ego.StepArrivals.Count; si2++)
+                                        {
+                                            var sa = ego.StepArrivals[si2];
+                                            if (!sa.HasPositiveSupport || sa.DistanceSteps <= 0 || sa.DistanceSteps > br.EffectiveDistribution.MaxSteps) continue;
+                                            double r = br.EffectiveDistribution.ProbabilityAtLeast(sa.DistanceSteps);
+                                            if (r > 0.0) gProb += sa.PathProbability * r;
+                                        }
+                                        if (gProb <= 0.0) continue;
+                                        bool grpActorHit = false;
+                                        ulong grpTmMask = 0UL;
+                                        ulong grpEarlierTmMask = 0UL;
+                                        for (int di = 0; di < ego.DefenderIds.Count; di++)
+                                        {
+                                            long dpid = ego.DefenderIds[di];
+                                            if (dpid == localPlayerId)
+                                            {
+                                                if (!actorStealthNoCombat && !preWalkActorGuarDead) grpActorHit = true;
+                                            }
+                                            else if (teammateBitById.TryGetValue(dpid, out int tbit) && tbit >= 0 && tbit < 63)
+                                            {
+                                                grpTmMask |= (1UL << tbit);
+                                                if (ego.HasEarlierStackedDefender && tbit < trackedTeammates.Count && origSelf != null)
+                                                {
+                                                    var tmObj = trackedTeammates[tbit];
+                                                    if (tmObj != null && (tmObj.Slot < origSelf.Slot || (tmObj.Slot == origSelf.Slot && tmObj.PlayerId < localPlayerId)))
+                                                        grpEarlierTmMask |= (1UL << tbit);
+                                                }
+                                            }
+                                        }
+                                        if (grpActorHit || grpTmMask != 0UL)
+                                        {
+                                            if (grpActorHit) anyGrpAct = true;
+                                            encList ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(targetEval.EncounterGroupOutcomes.Count + 1);
+                                            encList.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(
+                                                grpActorHit, grpTmMask, Math.Min(1.0, gProb), ego.HasEarlierStackedDefender, grpEarlierTmMask));
+                                        }
+                                    }
+                                }
+                                else if (targetEval != null && targetEval.EncounterDefenderGroups != null)
+                                {
+                                    for (int gi = 0; gi < targetEval.EncounterDefenderGroups.Count; gi++)
+                                    {
+                                        var grp = targetEval.EncounterDefenderGroups[gi];
+                                        if (grp == null || grp.Count == 0) continue;
+                                        bool grpActorHit = false;
+                                        ulong grpTmMask = unplacedExtraTmMask;
+                                        for (int di = 0; di < grp.Count; di++)
+                                        {
+                                            long dpid = grp[di];
+                                            if (dpid == localPlayerId)
+                                            {
+                                                if (!actorStealthNoCombat && !preWalkActorGuarDead) grpActorHit = true;
+                                            }
+                                            else if (teammateBitById.TryGetValue(dpid, out int tbit) && tbit >= 0 && tbit < 63)
+                                                grpTmMask |= (1UL << tbit);
+                                        }
+                                        if (grpActorHit || grpTmMask != 0UL)
+                                        {
+                                            if (grpActorHit) anyGrpAct = true;
+                                            encList ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(targetEval.EncounterDefenderGroups.Count + 1);
+                                            encList.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(grpActorHit, grpTmMask));
+                                        }
+                                    }
+                                }
+                                if (targetGrouped != null && targetGrouped.HasPositiveSupport && !actorStealthNoCombat && !preWalkActorGuarDead && !anyGrpAct)
+                                {
+                                    encList ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(2);
+                                    encList.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(true, unplacedExtraTmMask));
+                                }
+                                if (unplacedExtraTmMask != 0UL)
+                                {
+                                    encList ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(1);
+                                    encList.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(false, unplacedExtraTmMask));
+                                }
+                                return encList;
+                            }
 
-                            if (canAttachExactEncProbs)
+                            bool walkActorFromUnknownBorn = unkBornEntry != null && unkBornEntry.HasPositiveSupport &&
+                                !actorStealthNoCombat && !preWalkActorGuarDead;
+
+                            if (usedCrimeMaskWorlds && crimeMaskEvals != null)
                             {
-                                for (int gi = 0; gi < eval.EncounterGroupOutcomes.Count; gi++)
+                                foreach (var kv in crimeMaskEvals)
                                 {
-                                    var ego = eval.EncounterGroupOutcomes[gi];
-                                    if (ego == null || ego.DefenderIds == null || ego.DefenderIds.Count == 0) continue;
-                                    double gProb = 0.0;
-                                    for (int si2 = 0; si2 < ego.StepArrivals.Count; si2++)
-                                    {
-                                        var sa = ego.StepArrivals[si2];
-                                        if (!sa.HasPositiveSupport || sa.DistanceSteps <= 0 || sa.DistanceSteps > br.EffectiveDistribution.MaxSteps) continue;
-                                        double r = br.EffectiveDistribution.ProbabilityAtLeast(sa.DistanceSteps);
-                                        if (r > 0.0) gProb += sa.PathProbability * r;
-                                    }
-                                    if (gProb <= 0.0) continue;
-                                    bool grpActorHit = false;
-                                    ulong grpTmMask = 0UL;
-                                    ulong grpEarlierTmMask = 0UL;
-                                    for (int di = 0; di < ego.DefenderIds.Count; di++)
-                                    {
-                                        long dpid = ego.DefenderIds[di];
-                                        if (dpid == localPlayerId)
-                                        {
-                                            if (!actorStealthNoCombat && !preWalkActorGuarDead) grpActorHit = true;
-                                        }
-                                        else if (teammateBitById.TryGetValue(dpid, out int tbit) && tbit >= 0 && tbit < 63)
-                                        {
-                                            grpTmMask |= (1UL << tbit);
-                                            if (ego.HasEarlierStackedDefender && tbit < trackedTeammates.Count && origSelf != null)
-                                            {
-                                                var tmObj = trackedTeammates[tbit];
-                                                if (tmObj != null && (tmObj.Slot < origSelf.Slot || (tmObj.Slot == origSelf.Slot && tmObj.PlayerId < localPlayerId)))
-                                                    grpEarlierTmMask |= (1UL << tbit);
-                                            }
-                                        }
-                                    }
-                                    if (grpActorHit || grpTmMask != 0UL)
-                                    {
-                                        if (grpActorHit) anyGrpActorHit = true;
-                                        walkEncounters ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(eval.EncounterGroupOutcomes.Count + 1);
-                                        walkEncounters.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(
-                                            grpActorHit, grpTmMask, Math.Min(1.0, gProb), ego.HasEarlierStackedDefender, grpEarlierTmMask));
-                                    }
+                                    var mEncs = BuildEncountersForEval(kv.Value.Eval, kv.Value.Grouped);
+                                    var mg = kv.Value.Grouped;
+                                    double mMaxP = (mg != null && !actorStealthNoCombat && !preWalkActorGuarDead) ? Math.Max(0.0, Math.Min(1.0, mg.AttackProbability)) : 0.0;
+                                    double mMinP = (mg != null && !actorStealthNoCombat && !preWalkActorGuarDead) ? Math.Max(0.0, Math.Min(mMaxP, mg.MinAttackProbabilityAcrossReachableStates)) : 0.0;
+                                    bool mMinPos = mg != null && !actorStealthNoCombat && !preWalkActorGuarDead && mg.MinAcrossReachableHasPositiveSupport;
+                                    bool mMaxPos = mg != null && !actorStealthNoCombat && !preWalkActorGuarDead && mg.HasPositiveSupport;
+                                    bool mMinExact = mg != null && !actorStealthNoCombat && !preWalkActorGuarDead && mg.MinAcrossReachableIsExactCertain;
+                                    bool mMaxExact = mg != null && !actorStealthNoCombat && !preWalkActorGuarDead && mg.IsExactCertain;
+                                    bool mHasExtraRed = missingMonstersPossible || item.EvalState.HasUnresolvedCombatState || (mMaxP - mMinP > 1e-12);
+                                    RecordCombatWorldEncounters(
+                                        wState, br.EffectiveActorLandId,
+                                        mEncs != null ? mEncs.ToArray() : Array.Empty<LandingDirectDamageSimulator.ExternalCombatEncounter>(),
+                                        hasCrimeMaskConstraint: true,
+                                        requiredCrimePosMask: kv.Key,
+                                        origCrimePosMask: crimeOrigMaskForWorlds,
+                                        crimeMaskDdPlayerIndices: crimeDdIdxByBit,
+                                        hasExplicitActorHitBounds: true,
+                                        worldActorMinHit: mMinP,
+                                        worldActorMaxHit: mMaxP,
+                                        worldActorMinPos: mMinPos,
+                                        worldActorMaxPos: mMaxPos,
+                                        worldActorMinExact: mMinExact,
+                                        worldActorMaxExact: mMaxExact,
+                                        worldHasExtraMinReduction: mHasExtraRed);
                                 }
                             }
-                            else if (eval != null && eval.EncounterDefenderGroups != null)
+                            else
                             {
-                                for (int gi = 0; gi < eval.EncounterDefenderGroups.Count; gi++)
+                                var walkEncounters = BuildEncountersForEval(eval, grouped);
+                                if (walkEncounters != null && walkEncounters.Count > 0)
                                 {
-                                    var grp = eval.EncounterDefenderGroups[gi];
-                                    if (grp == null || grp.Count == 0) continue;
-                                    bool grpActorHit = false;
-                                    ulong grpTmMask = unplacedExtraTmMask;
-                                    for (int di = 0; di < grp.Count; di++)
-                                    {
-                                        long dpid = grp[di];
-                                        if (dpid == localPlayerId)
-                                        {
-                                            if (!actorStealthNoCombat && !preWalkActorGuarDead) grpActorHit = true;
-                                        }
-                                        else if (teammateBitById.TryGetValue(dpid, out int tbit) && tbit >= 0 && tbit < 63)
-                                            grpTmMask |= (1UL << tbit);
-                                    }
-                                    if (grpActorHit || grpTmMask != 0UL)
-                                    {
-                                        if (grpActorHit) anyGrpActorHit = true;
-                                        walkEncounters ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(eval.EncounterDefenderGroups.Count + 1);
-                                        walkEncounters.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(grpActorHit, grpTmMask));
-                                    }
+                                    RecordCombatWorldEncounters(wState, br.EffectiveActorLandId, walkEncounters.ToArray());
                                 }
-                            }
-                            if (grouped != null && grouped.HasPositiveSupport && !actorStealthNoCombat && !preWalkActorGuarDead && !anyGrpActorHit)
-                            {
-                                walkEncounters ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(2);
-                                walkEncounters.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(true, unplacedExtraTmMask));
-                            }
-                            if (unplacedExtraTmMask != 0UL)
-                            {
-                                walkEncounters ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(1);
-                                walkEncounters.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(false, unplacedExtraTmMask));
-                            }
-                            if (unkBornEntry != null && unkBornEntry.HasPositiveSupport && !actorStealthNoCombat && !preWalkActorGuarDead)
-                            {
-                                walkActorFromUnknownBorn = true;
-                            }
-                            // Astra v1.4.5 R1 #1: When an earlier revealed/incomplete-buff Warden (106702) or 1067/1068/1069
-                            // combat may have shifted any player's CrimeNum across the 0 / >0 boundary, also route restricted
-                            // (RequiresCrimeTarget) monsters over every alternative feasible zero/positive crime mask!
-                            if (item.EvalState.RequiresCrimeTarget && anyDynamicCrimeShiftPossible &&
-                                br.EffectiveDistribution.CanMove && !wState.IsActorTeleportDestinationUnknown &&
-                                ddCtx.Frontier.Count > 0)
-                            {
-                                var basePl = GetPlayersFor(wState);
-                                int pCount = Math.Min(basePl.Count, 8);
-                                uint origCrimeMask = 0u, flipMask = 0u;
-                                for (int bi2 = 0; bi2 < pCount; bi2++)
-                                {
-                                    var bp = basePl[bi2];
-                                    if (bp == null || !bp.IsAlive || (bp.HasHp && bp.Hp <= 0) || bp.IsConfirmedAbsent || bp.IsPresenceQuarantined) continue;
-                                    if (bp.CrimeNum > 0) origCrimeMask |= (1u << bi2);
-                                    int ddIdx = -1;
-                                    for (int pi2 = 0; pi2 < ddCtx.PlayerMeta.Length; pi2++)
-                                    {
-                                        if (ddCtx.PlayerMeta[pi2].PlayerId == bp.PlayerId) { ddIdx = pi2; break; }
-                                    }
-                                    if (ddIdx < 0) continue;
-                                    bool canZ = false, canP = false;
-                                    for (int hi2 = 0; hi2 < ddCtx.Frontier.Count; hi2++)
-                                    {
-                                        var dps = ddCtx.Frontier[hi2].Players[ddIdx];
-                                        if (!dps.CanBeAlive) continue;
-                                        if (dps.CrimeMin <= 0) canZ = true;
-                                        if (dps.CrimeMax > 0) canP = true;
-                                        if (canZ && canP) break;
-                                    }
-                                    bool origP = bp.CrimeNum > 0;
-                                    if ((origP && canZ) || (!origP && canP)) flipMask |= (1u << bi2);
-                                }
-                                if (flipMask != 0u)
-                                {
-                                    var flipBits = new List<int>(8);
-                                    for (int bi2 = 0; bi2 < pCount; bi2++)
-                                        if ((flipMask & (1u << bi2)) != 0u) flipBits.Add(bi2);
-                                    int altComb = flipBits.Count <= 4 ? (1 << flipBits.Count) : 16;
-                                    bool strippedBaseExact = false;
-                                    bool hadBaseEnc = walkEncounters != null && walkEncounters.Count > 0;
-                                    for (int cm = 1; cm < altComb; cm++)
-                                    {
-                                        uint altMask = origCrimeMask;
-                                        for (int fb = 0; fb < flipBits.Count; fb++)
-                                            if ((cm & (1 << fb)) != 0) altMask ^= (1u << flipBits[fb]);
-                                        if (altMask == origCrimeMask) continue;
-                                        var altPlayers = new List<TrackedPlayer>(basePl.Count);
-                                        for (int bi2 = 0; bi2 < basePl.Count; bi2++)
-                                        {
-                                            var bp = basePl[bi2];
-                                            if (bp == null) { altPlayers.Add(null); continue; }
-                                            int targetLand = bi2 == localPlayerIdx ? br.EffectiveActorLandId : bp.LandId;
-                                            int wantCrime = bi2 < 8 && (altMask & (1u << bi2)) != 0u ? Math.Max(1, bp.CrimeNum) : 0;
-                                            if (targetLand != bp.LandId || (wantCrime > 0) != (bp.CrimeNum > 0))
-                                            {
-                                                var cp = ClonePlayerAtLand(bp, targetLand, bp.IsAlive);
-                                                cp.CrimeNum = wantCrime;
-                                                altPlayers.Add(cp);
-                                            }
-                                            else altPlayers.Add(bp);
-                                        }
-                                        var altEval = ComputeFirstContactCached(
-                                            board, mi, item.EvalState, altPlayers, localPlayerId,
-                                            br.EffectiveActorLandId, br.EffectiveDistribution.MaxSteps, collectEncounterGroups: true);
-                                        var altGrouped = BuildGroupedEntry(
-                                            item, altEval, br.EffectiveDistribution, "前序罪证变化",
-                                            wState.IsActorTeleported, wState.IsActorTeleportDestinationUnknown, false);
-                                        if (!actorStealthNoCombat && !preWalkActorGuarDead)
-                                        {
-                                            if (altGrouped != null && altGrouped.HasPositiveSupport)
-                                            {
-                                                if (baselineEntry == null || !baselineEntry.HasPositiveSupport)
-                                                {
-                                                    baselineEntry = CloneEntryWithReduction(
-                                                        altGrouped, "前序罪证变化", 0.0, double.NegativeInfinity, false, minExact: false, isReduction: false);
-                                                    hasReduction = true;
-                                                    promotedBaselineFromAltCrime = true;
-                                                    worstReductionEntry = null;
-                                                }
-                                                else if (IsStrictlyHigherOutcome(altGrouped, baselineEntry))
-                                                {
-                                                    var prevMinE = hasReduction ? worstReductionEntry : baselineEntry;
-                                                    baselineEntry = CloneEntryWithReduction(
-                                                        altGrouped, "前序罪证变化",
-                                                        prevMinE != null ? prevMinE.MinAttackProbabilityAcrossReachableStates : 0.0,
-                                                        prevMinE != null ? prevMinE.MinAttackLogProbabilityAcrossReachableStates : double.NegativeInfinity,
-                                                        prevMinE != null && prevMinE.MinAcrossReachableHasPositiveSupport,
-                                                        minExact: false, isReduction: false);
-                                                    hasReduction = true;
-                                                    worstReductionEntry = prevMinE;
-                                                }
-                                            }
-                                            else if (baselineEntry != null && baselineEntry.HasPositiveSupport)
-                                            {
-                                                hasReduction = true;
-                                                worstReductionEntry = null;
-                                            }
-                                            if (altGrouped != null && baselineEntry != null && CompareEntryLowerBound(altGrouped, baselineEntry) < 0)
-                                            {
-                                                if (!hasReduction || (worstReductionEntry != null && CompareEntryLowerBound(altGrouped, worstReductionEntry) < 0))
-                                                    worstReductionEntry = altGrouped;
-                                                hasReduction = true;
-                                            }
-                                        }
-                                        bool altHadAnyEnc = false;
-                                        if (altEval != null && altEval.EncounterDefenderGroups != null)
-                                        {
-                                            for (int gi2 = 0; gi2 < altEval.EncounterDefenderGroups.Count; gi2++)
-                                            {
-                                                var grp = altEval.EncounterDefenderGroups[gi2];
-                                                if (grp == null || grp.Count == 0) continue;
-                                                bool gAct = false; ulong gTm = 0UL;
-                                                for (int di2 = 0; di2 < grp.Count; di2++)
-                                                {
-                                                    long dpid = grp[di2];
-                                                    if (dpid == localPlayerId) { if (!actorStealthNoCombat && !preWalkActorGuarDead) gAct = true; }
-                                                    else if (teammateBitById.TryGetValue(dpid, out int tbit) && tbit >= 0 && tbit < 63) gTm |= (1UL << tbit);
-                                                }
-                                                if (gAct || gTm != 0UL)
-                                                {
-                                                    altHadAnyEnc = true;
-                                                    if (!strippedBaseExact && walkEncounters != null)
-                                                    {
-                                                        for (int wi2 = 0; wi2 < walkEncounters.Count; wi2++)
-                                                            walkEncounters[wi2] = new LandingDirectDamageSimulator.ExternalCombatEncounter(
-                                                                walkEncounters[wi2].ActorHit, walkEncounters[wi2].TeammateMask, -1.0,
-                                                                walkEncounters[wi2].HasEarlierStackedDefender, walkEncounters[wi2].EarlierStackedTeammateMask);
-                                                        strippedBaseExact = true;
-                                                    }
-                                                    walkEncounters ??= new List<LandingDirectDamageSimulator.ExternalCombatEncounter>(4);
-                                                    if (!hadBaseEnc)
-                                                    {
-                                                        walkEncounters.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(false, 0UL, -1.0));
-                                                        hadBaseEnc = true;
-                                                    }
-                                                    walkEncounters.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(gAct, gTm, -1.0));
-                                                }
-                                            }
-                                        }
-                                        if (!altHadAnyEnc && walkEncounters != null && walkEncounters.Count > 0)
-                                        {
-                                            if (!strippedBaseExact)
-                                            {
-                                                for (int wi2 = 0; wi2 < walkEncounters.Count; wi2++)
-                                                    walkEncounters[wi2] = new LandingDirectDamageSimulator.ExternalCombatEncounter(
-                                                        walkEncounters[wi2].ActorHit, walkEncounters[wi2].TeammateMask, -1.0,
-                                                        walkEncounters[wi2].HasEarlierStackedDefender, walkEncounters[wi2].EarlierStackedTeammateMask);
-                                                strippedBaseExact = true;
-                                            }
-                                            walkEncounters.Add(new LandingDirectDamageSimulator.ExternalCombatEncounter(false, 0UL, -1.0));
-                                        }
-                                    }
-                                }
-                            }
-                            if (walkEncounters != null && walkEncounters.Count > 0)
-                            {
-                                RecordCombatWorldEncounters(wState, br.EffectiveActorLandId, walkEncounters.ToArray());
                             }
                             if (walkActorFromUnknownBorn)
                             {
@@ -2334,7 +2418,7 @@ namespace MonsterPathPredictor.Core
                     // pre-walk death cannot certify an exact 100% baseline hit!
                     double entryMaxAliveNoHit = isPinata ? 1.0 : ddStepsNoActorCombat[mi].ActorMaxAliveProbability;
                     bool canCertifyBaselineAlive = !(preWalkActorPossDead && (ddCtxNoActorCombat.HasUnexpandedUnknownHpInterval || ddCtxNoActorCombat.FrontierOverflowUnresolved));
-                    if (canCertifyBaselineAlive && !promotedBaselineFromAltCrime && baselineEntry.BaselineIsExactCertain && entryMaxAliveNoHit >= 1.0 - 1e-12 && prevMaxAliveForAny >= 1.0 - 1e-12)
+                    if (canCertifyBaselineAlive && baselineEntry.BaselineIsExactCertain && entryMaxAliveNoHit >= 1.0 - 1e-12 && prevMaxAliveForAny >= 1.0 - 1e-12)
                         baselineAnyCertain = true;
 
                     double effectiveMinP = baselineEntry.MinAttackProbabilityAcrossReachableStates;
@@ -2490,9 +2574,7 @@ namespace MonsterPathPredictor.Core
                         }
                     }
                     int stepAttackerHeroId = eligibleMonsters[mi].EvalState != null ? eligibleMonsters[mi].EvalState.HeroId : 0;
-                    if (stepAttackerHeroId == MonsterDiceModel.HeroIdSinTeapot_1069 ||
-                        stepAttackerHeroId == MonsterDiceModel.HeroIdLibraryWarden_1067 ||
-                        stepAttackerHeroId == MonsterDiceModel.HeroIdLibraryGuard_1068)
+                    if (stepAttackerHeroId == MonsterDiceModel.HeroIdSinTeapot_1069)
                     {
                         anyDynamicCrimeShiftPossible = true;
                     }
@@ -2503,7 +2585,11 @@ namespace MonsterPathPredictor.Core
                         actorMaxHitWhenAlive: combatStepRawMaxP,
                         hasExtraMinReduction: combatStepHasExtraMinReduction,
                         expandSurvivingActorHp: hasDownstreamDirectDamage,
-                        combatAttackerHeroId: stepAttackerHeroId);
+                        combatAttackerHeroId: stepAttackerHeroId,
+                        actorMinHitPosOverride: combatStepHasEntry && baselineEntry.MinAcrossReachableHasPositiveSupport,
+                        actorMaxHitPosOverride: combatStepHasEntry && baselineEntry.HasPositiveSupport,
+                        actorMinHitExactOverride: combatStepHasEntry && baselineEntry.MinAcrossReachableIsExactCertain,
+                        actorMaxHitExactOverride: combatStepHasEntry && baselineEntry.IsExactCertain);
                 }
                 else if (combatStepHasEntry)
                 {
@@ -2559,6 +2645,17 @@ namespace MonsterPathPredictor.Core
             bool hasDdExpBounds = entries.Count > 0 && allEntriesTrackedInDdExp &&
                 LandingDirectDamageSimulator.ComputeWorldGroupedExpectedAttacksBounds(ddCtx, out ddExpMin, out ddExpMax);
 
+            double ddAnyHitMin = 0.0;
+            double ddAnyHitMax = 0.0;
+            bool ddAnyHitMinPos = false;
+            bool ddAnyHitMaxPos = false;
+            bool ddAnyHitMinExact = false;
+            bool ddAnyHitMaxExact = false;
+            bool hasDdAnyHitBounds = anyCrimeWeightedEntry && entries.Count > 0 && allEntriesTrackedInDdExp &&
+                LandingDirectDamageSimulator.ComputeWorldGroupedAnyMovementHitBounds(
+                    ddCtx, out ddAnyHitMin, out ddAnyHitMax,
+                    out ddAnyHitMinPos, out ddAnyHitMaxPos, out ddAnyHitMinExact, out ddAnyHitMaxExact);
+
             return FinalizeCandidateSummary(
                 board, eligibleMonsters, orderedStates, hypotheticalPlayers, trackedTeammates, teammateBitById,
                 localPlayerIdx, localPlayerId, origSelf, candidateSpec, fullAliveMask, initialState,
@@ -2578,7 +2675,161 @@ namespace MonsterPathPredictor.Core
                 fallbackLowerWitnesses: fallbackLowerWitnesses,
                 ddTeammates: ddTeammates,
                 anyFallbackTileOrWitnessTruncated: anyFallbackTileOrWitnessTruncated,
-                fallbackAffectedMonsterIndices: fallbackAffectedMonsterIndices);
+                fallbackAffectedMonsterIndices: fallbackAffectedMonsterIndices,
+                hasDdAnyHitBounds: hasDdAnyHitBounds,
+                ddAnyHitMin: ddAnyHitMin, ddAnyHitMax: ddAnyHitMax,
+                ddAnyHitMinPos: ddAnyHitMinPos, ddAnyHitMaxPos: ddAnyHitMaxPos,
+                ddAnyHitMinExact: ddAnyHitMinExact, ddAnyHitMaxExact: ddAnyHitMaxExact);
+        }
+
+        private static LandingMonsterThreatEntry BuildWeightedCrimeEntry(
+            Dictionary<uint, (FirstContactEvaluation Eval, LandingMonsterThreatEntry Grouped)> crimeMaskEvals,
+            uint origCrimeMask,
+            Dictionary<uint, double> exactSingleWorldWeights,
+            double weightedMinP,
+            double weightedMaxP,
+            bool weightedMinPos,
+            bool weightedMaxPos,
+            bool weightedMinExact,
+            bool weightedMaxExact)
+        {
+            if (!weightedMaxPos || crimeMaskEvals == null || crimeMaskEvals.Count == 0)
+                return null;
+
+            LandingMonsterThreatEntry template = null;
+            uint templateMask = 0u;
+            foreach (var kv in crimeMaskEvals)
+            {
+                var g = kv.Value.Grouped;
+                if (g == null || !g.HasPositiveSupport) continue;
+                if (template == null ||
+                    g.AttackProbability > template.AttackProbability + 1e-12 ||
+                    (Math.Abs(g.AttackProbability - template.AttackProbability) <= 1e-12 &&
+                     (kv.Key == origCrimeMask || (templateMask != origCrimeMask && g.DistanceSteps < template.DistanceSteps))))
+                {
+                    template = g;
+                    templateMask = kv.Key;
+                }
+            }
+            if (template == null) return null;
+
+            double clampedMaxP = Math.Max(0.0, Math.Min(1.0, weightedMaxP));
+            double clampedMinP = Math.Max(0.0, Math.Min(clampedMaxP, weightedMinP));
+            double logMax = clampedMaxP > 0.0 ? Math.Log(clampedMaxP) : double.NegativeInfinity;
+            double logMin = clampedMinP > 0.0 ? Math.Log(clampedMinP) : double.NegativeInfinity;
+            bool exactBothCertain = weightedMinExact && weightedMaxExact &&
+                clampedMinP >= 1.0 - 1e-12 && clampedMaxP >= 1.0 - 1e-12 &&
+                !template.HasUnresolvedCombatState;
+            bool hasStacked = template.HasEarlierStackedDefender && clampedMinP <= 1e-12;
+
+            int finalDist = template.DistanceSteps;
+            double finalPathP = template.PathProbability;
+            double finalRollP = template.AttackProbability > 1e-15
+                ? Math.Max(0.0, Math.Min(1.0, template.RollReachProbability * (clampedMaxP / template.AttackProbability)))
+                : clampedMaxP;
+            IReadOnlyList<LandingThreatDistanceBreakdown> finalBds = template.DistanceBreakdowns;
+
+            if (exactSingleWorldWeights != null && exactSingleWorldWeights.Count > 0)
+            {
+                var byDist = new Dictionary<int, (double Atk, double Roll, double PathSum, double SinglePath, int Count, bool Pos, bool Exact)>(4);
+                int minDistFound = int.MaxValue;
+                foreach (var kv in exactSingleWorldWeights)
+                {
+                    double w = kv.Value;
+                    if (w <= 0.0) continue;
+                    if (!crimeMaskEvals.TryGetValue(kv.Key, out var pair) || pair.Grouped == null || !pair.Grouped.HasPositiveSupport) continue;
+                    var g = pair.Grouped;
+                    if (g.DistanceSteps > 0 && g.DistanceSteps < minDistFound) minDistFound = g.DistanceSteps;
+                    if (g.DistanceBreakdowns != null && g.DistanceBreakdowns.Count > 0)
+                    {
+                        for (int bdi = 0; bdi < g.DistanceBreakdowns.Count; bdi++)
+                        {
+                            var bd = g.DistanceBreakdowns[bdi];
+                            if (bd.DistanceSteps > 0 && bd.DistanceSteps < minDistFound) minDistFound = bd.DistanceSteps;
+                            if (byDist.TryGetValue(bd.DistanceSteps, out var cur))
+                            {
+                                byDist[bd.DistanceSteps] = (
+                                    cur.Atk + w * bd.AttackProbability,
+                                    cur.Roll + w * bd.RollReachProbability,
+                                    cur.PathSum + w * bd.PathProbability,
+                                    cur.SinglePath,
+                                    cur.Count + 1,
+                                    cur.Pos || bd.HasPositiveSupport,
+                                    cur.Exact && bd.IsExactCertain && w >= 1.0 - 1e-12);
+                            }
+                            else
+                            {
+                                byDist[bd.DistanceSteps] = (
+                                    w * bd.AttackProbability,
+                                    w * bd.RollReachProbability,
+                                    w * bd.PathProbability,
+                                    bd.PathProbability,
+                                    1,
+                                    bd.HasPositiveSupport,
+                                    bd.IsExactCertain && w >= 1.0 - 1e-12);
+                            }
+                        }
+                    }
+                }
+                if (byDist.Count > 0)
+                {
+                    var distKeys = new List<int>(byDist.Keys);
+                    distKeys.Sort();
+                    var bdList = new List<LandingThreatDistanceBreakdown>(distKeys.Count);
+                    for (int di = 0; di < distKeys.Count; di++)
+                    {
+                        int d = distKeys[di];
+                        var acc = byDist[d];
+                        double bdAtk = Math.Max(0.0, Math.Min(1.0, acc.Atk));
+                        double bdRoll = Math.Max(0.0, Math.Min(1.0, acc.Roll));
+                        double bdPath = acc.Count == 1 ? acc.SinglePath : Math.Max(0.0, Math.Min(1.0, acc.PathSum));
+                        double bdLog = bdAtk > 0.0 ? Math.Log(bdAtk) : double.NegativeInfinity;
+                        bdList.Add(new LandingThreatDistanceBreakdown(
+                            d, bdPath, bdRoll, bdAtk, bdLog,
+                            hasPositiveSupport: acc.Pos,
+                            isExactCertain: acc.Exact && bdAtk >= 1.0 - 1e-12));
+                    }
+                    finalBds = bdList;
+                    if (minDistFound < int.MaxValue) finalDist = minDistFound;
+                }
+            }
+            else if (template.DistanceBreakdowns != null && template.DistanceBreakdowns.Count > 0)
+            {
+                double scale = template.AttackProbability > 1e-15 ? Math.Min(1.0, clampedMaxP / template.AttackProbability) : 0.0;
+                var bdList = new List<LandingThreatDistanceBreakdown>(template.DistanceBreakdowns.Count);
+                for (int bdi = 0; bdi < template.DistanceBreakdowns.Count; bdi++)
+                {
+                    var bd = template.DistanceBreakdowns[bdi];
+                    double bdAtk = Math.Max(0.0, Math.Min(1.0, bd.AttackProbability * scale));
+                    double bdRoll = Math.Max(0.0, Math.Min(1.0, bd.RollReachProbability * scale));
+                    double bdLog = bdAtk > 0.0 ? Math.Log(bdAtk) : double.NegativeInfinity;
+                    bdList.Add(new LandingThreatDistanceBreakdown(
+                        bd.DistanceSteps, bd.PathProbability, bdRoll, bdAtk, bdLog,
+                        hasPositiveSupport: bd.HasPositiveSupport && weightedMaxPos,
+                        isExactCertain: exactBothCertain && bd.IsExactCertain && scale >= 1.0 - 1e-12));
+                }
+                finalBds = bdList;
+            }
+
+            return new LandingMonsterThreatEntry(
+                template.MonsterId, template.MonsterName, template.ActionOrderRank, finalDist,
+                finalPathP, finalRollP, clampedMaxP, logMax,
+                hasPositiveSupport: weightedMaxPos,
+                isExactCertain: exactBothCertain,
+                hasEarlierStackedDefender: hasStacked,
+                template.DiceMode, template.NetMoveModifier, finalBds,
+                minAttackProbabilityAcrossReachableStates: clampedMinP,
+                hasEarlierCombatReduction: false,
+                reductionConditionTeammatesLabel: null,
+                baselineIsExactCertain: exactBothCertain,
+                minAttackLogProbabilityAcrossReachableStates: logMin,
+                minAcrossReachableHasPositiveSupport: weightedMinPos,
+                minAcrossReachableIsExactCertain: exactBothCertain,
+                hasUnresolvedCombatState: template.HasUnresolvedCombatState,
+                unresolvedStateNote: template.UnresolvedStateNote,
+                skillProvenanceNote: template.SkillProvenanceNote,
+                evaluatesAfterCraneTeleport: template.EvaluatesAfterCraneTeleport)
+            { SourceMonsterIndex = template.SourceMonsterIndex };
         }
 
         private static LandingTileThreatSummary FinalizeCandidateSummary(
@@ -2643,7 +2894,14 @@ namespace MonsterPathPredictor.Core
             List<(int MonsterIdx, TrackedPlayer Teammate, int Tile)> fallbackLowerWitnesses = null,
             List<TrackedPlayer> ddTeammates = null,
             bool anyFallbackTileOrWitnessTruncated = false,
-            HashSet<int> fallbackAffectedMonsterIndices = null)
+            HashSet<int> fallbackAffectedMonsterIndices = null,
+            bool hasDdAnyHitBounds = false,
+            double ddAnyHitMin = 0.0,
+            double ddAnyHitMax = 0.0,
+            bool ddAnyHitMinPos = false,
+            bool ddAnyHitMaxPos = false,
+            bool ddAnyHitMinExact = false,
+            bool ddAnyHitMaxExact = false)
         {
             int candidateLandId = candidateSpec.LandId;
             var dpDdSteps = ddStepsNoActorCombat ?? ddStepsByMonster;
@@ -2665,6 +2923,16 @@ namespace MonsterPathPredictor.Core
             double maxSurvivalAcrossHistories = trackedDp.MaxSurvival;
             bool allHistoriesGuaranteedHit = entries.Count > 0 && trackedDp.GuaranteedHit;
             bool allHistoriesHavePositiveHit = entries.Count > 0 && trackedDp.AnyPositiveHit;
+
+            if (hasDdAnyHitBounds && entries.Count > 0)
+            {
+                anyAttackProb = Math.Max(0.0, Math.Min(1.0, ddAnyHitMax));
+                maxSurvivalAcrossHistories = Math.Max(0.0, Math.Min(1.0, 1.0 - ddAnyHitMin));
+                allHistoriesGuaranteedHit = ddAnyHitMinExact && ddAnyHitMin >= 1.0 - 1e-12;
+                allHistoriesHavePositiveHit = ddAnyHitMinPos;
+                hasAnyPositiveSupport = ddAnyHitMaxPos;
+                baselineAnyCertain = ddAnyHitMaxExact && ddAnyHitMax >= 1.0 - 1e-12;
+            }
 
             bool missingCranePossible = missingMonstersPossible && (difficulty < 0 || difficulty >= MonsterDiceModel.CraneTeleportMinDifficulty);
             bool actorBornValid = reportActorHasBorn && origSelf != null && origSelf.BornLandId >= 0 && board.Contains(origSelf.BornLandId);
@@ -3082,7 +3350,8 @@ namespace MonsterPathPredictor.Core
             conditionalThreats.Sort(CompareConditionalEntries);
 
             bool actorCanDieBeforeMove = ddRes != null && ddRes.LethalRisk && !ddRes.LethalCertain;
-            bool useMinAttackBounds = actorCanDieBeforeMove || anyEntryExpRange || hasJointExpRange || lowerSearchIncomplete || hasUnresolved;
+            bool hasAnyProbRange = hasDdAnyHitBounds && ((anyAttackProb - minAnyAttackProb) > 1e-12 || (hasAnyPositiveSupport != allHistoriesHavePositiveHit));
+            bool useMinAttackBounds = actorCanDieBeforeMove || anyEntryExpRange || hasJointExpRange || hasAnyProbRange || lowerSearchIncomplete || hasUnresolved;
             double summaryMinAnyProb = useMinAttackBounds ? minAnyAttackProb : anyAttackProb;
             bool summaryMinAnyPos = useMinAttackBounds ? allHistoriesHavePositiveHit : hasAnyPositiveSupport;
             bool summaryExactCertain = useMinAttackBounds ? isAnyAttackExactCertain : baselineAnyCertain;
@@ -4447,10 +4716,7 @@ namespace MonsterPathPredictor.Core
                 }
                 if (eligibleMonsters[mi].CanInitiateCombat)
                 {
-                    bool isCrimeCombatant =
-                        m.HeroId == MonsterDiceModel.HeroIdSinTeapot_1069 ||
-                        m.HeroId == MonsterDiceModel.HeroIdLibraryWarden_1067 ||
-                        m.HeroId == MonsterDiceModel.HeroIdLibraryGuard_1068;
+                    bool isCrimeCombatant = m.HeroId == MonsterDiceModel.HeroIdSinTeapot_1069;
                     long rawLimit = Math.Max(12L, eligibleMonsters[mi].Distribution.MaxSteps + 6L);
                     int limit = isCrimeCombatant
                         ? (int)Math.Min(Math.Max(20L, (long)board.Count), rawLimit)
@@ -5906,7 +6172,6 @@ namespace MonsterPathPredictor.Core
                     Dictionary<int, bool> boardHasPairBeyondMinCache = null;
                     int earlier1069CombatCount = 0;
                     int earlierCrimeGainUpper = 0;
-                    bool earlierCrimeGainUnbounded = false;
 
                     for (int oi = 0; oi < orderedStates.Length; oi++)
                     {
@@ -5922,16 +6187,10 @@ namespace MonsterPathPredictor.Core
                             }
                             if (om.InitiatesMovementCombat && om.DiceMode != MonsterDiceMode.ImmovableZero)
                             {
-                                if (om.HeroId == MonsterDiceModel.HeroIdSinTeapot_1069)
+                                if (om.HeroId == MonsterDiceModel.HeroIdSinTeapot_1069 &&
+                                    earlier1069CombatCount < int.MaxValue)
                                 {
-                                    if (earlier1069CombatCount < int.MaxValue) earlier1069CombatCount++;
-                                    earlierCrimeGainUnbounded = true;
-                                }
-                                else if ((om.HeroId == MonsterDiceModel.HeroIdLibraryWarden_1067 ||
-                                          om.HeroId == MonsterDiceModel.HeroIdLibraryGuard_1068) &&
-                                         earlierCrimeGainUpper < int.MaxValue)
-                                {
-                                    earlierCrimeGainUpper++;
+                                    earlier1069CombatCount++;
                                 }
                             }
                         }
@@ -6052,7 +6311,7 @@ namespace MonsterPathPredictor.Core
                                 {
                                     int c0 = Math.Max(0, rawSelf.CrimeNum);
                                     int cMin = c0 > earlier1069CombatCount ? (c0 - earlier1069CombatCount) : 0;
-                                    int cMax = (!rawSelf.HasRawCrimeNum || !rawSelf.HasCompleteBuffInventory || earlierCrimeGainUnbounded)
+                                    int cMax = (!rawSelf.HasRawCrimeNum || !rawSelf.HasCompleteBuffInventory)
                                         ? int.MaxValue
                                         : (c0 > int.MaxValue - earlierCrimeGainUpper ? int.MaxValue : c0 + earlierCrimeGainUpper);
                                     baseMax = MonsterDiceModel.GetTrendyMageBaseDamage(cMin);

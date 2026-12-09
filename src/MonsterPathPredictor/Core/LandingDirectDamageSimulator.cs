@@ -23,6 +23,7 @@ namespace MonsterPathPredictor.Core
         public int HandMax;
         public int CrimeMin;
         public int CrimeMax;
+        public bool CrimeMutated;
         public bool PossibleDead;
         public bool DirectDamagePossibleDead;
         public bool DirectDamageGuaranteedDead;
@@ -51,6 +52,7 @@ namespace MonsterPathPredictor.Core
                HandMax == other.HandMax &&
                CrimeMin == other.CrimeMin &&
                CrimeMax == other.CrimeMax &&
+               CrimeMutated == other.CrimeMutated &&
                PossibleDead == other.PossibleDead &&
                DirectDamagePossibleDead == other.DirectDamagePossibleDead &&
                DirectDamageGuaranteedDead == other.DirectDamageGuaranteedDead;
@@ -77,6 +79,7 @@ namespace MonsterPathPredictor.Core
                 h = (h * 397) ^ HandMax;
                 h = (h * 397) ^ CrimeMin;
                 h = (h * 397) ^ CrimeMax;
+                h = (h * 397) ^ (CrimeMutated ? 256 : 0);
                 return h;
             }
         }
@@ -111,6 +114,12 @@ namespace MonsterPathPredictor.Core
         public double StochasticProb = 1.0;
         public double ActorCumExpectedAttacksMin;
         public double ActorCumExpectedAttacksMax;
+        public double ActorMovementHitProbMin;
+        public double ActorMovementHitProbMax;
+        public bool ActorMovementHitMinPos;
+        public bool ActorMovementHitMaxPos;
+        public bool ActorMovementHitMinExact;
+        public bool ActorMovementHitMaxExact;
         public EpistemicStep[] EpistemicPath;
         public bool HasUncertainty;
         public bool HasWorldUncertainty;
@@ -143,6 +152,12 @@ namespace MonsterPathPredictor.Core
                 StochasticProb = StochasticProb,
                 ActorCumExpectedAttacksMin = ActorCumExpectedAttacksMin,
                 ActorCumExpectedAttacksMax = ActorCumExpectedAttacksMax,
+                ActorMovementHitProbMin = ActorMovementHitProbMin,
+                ActorMovementHitProbMax = ActorMovementHitProbMax,
+                ActorMovementHitMinPos = ActorMovementHitMinPos,
+                ActorMovementHitMaxPos = ActorMovementHitMaxPos,
+                ActorMovementHitMinExact = ActorMovementHitMinExact,
+                ActorMovementHitMaxExact = ActorMovementHitMaxExact,
                 EpistemicPath = EpistemicPath,
                 HasUncertainty = HasUncertainty,
                 HasWorldUncertainty = HasWorldUncertainty,

@@ -509,6 +509,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 return expected;
             }
 
+            private delegate void SkillDamageBoundsComputer(int effPreHp, int effMaxHp, int effPreHpMax, out int minDmg, out int maxDmg);
+
             private static CraneDamageAuditOutcome EvaluateDirectDamageHpReceipt(
                 dynamic hpObj,
                 UnitSim victim,
@@ -532,7 +534,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                 bool isAmbiguous = shadowHasAmbiguousHp ?? victim.HasAmbiguousHp;
                 if (isAmbiguous)
                 {
-                    return EvaluateAmbiguousDirectDamageHpReceipt((object)hpObj, victim, exp, shadowMaxHp, out detail, out victimDied);
+                    return EvaluateAmbiguousSkillHpReceipt(
+                        (object)hpObj, victim, exp.HasShield1071101, exp.PreMaxHp, shadowMaxHp,
+                        (int pMin, int mHp, int pMax, out int dMin, out int dMax) => exp.ComputeBoundsForHp(pMin, mHp, out dMin, out dMax, pMax),
+                        out detail, out victimDied);
                 }
 
                 // V13-R1-H12 + R2-M1: Share the exact same schema-aware HP & zero-damage/shielded validator as Gate 4,
@@ -549,10 +554,12 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                 int effMinDmg = exp.MinDmg;
                 int effMaxDmg = exp.MaxDmg;
-                if (shadowPreHp >= 0 && (shadowPreHp != exp.PreHp || (shadowMaxHp > 0 && shadowMaxHp != exp.PreMaxHp)))
+                // R5-F10: Recompute bounds whenever EITHER preHp OR effective receipt/shadow MaxHp differs from the
+                // turn-start snapshot, keeping pre-1026 and post-5056 authoritative HP placements 100% consistent.
+                int effMax = auditMaxHp > 0 ? auditMaxHp : (shadowMaxHp > 0 ? shadowMaxHp : exp.PreMaxHp);
+                if (preHp != exp.PreHp || (effMax > 0 && effMax != exp.PreMaxHp))
                 {
-                    int effMax = auditMaxHp > 0 ? auditMaxHp : (shadowMaxHp > 0 ? shadowMaxHp : exp.PreMaxHp);
-                    exp.ComputeBoundsForHp(shadowPreHp, effMax, out effMinDmg, out effMaxDmg);
+                    exp.ComputeBoundsForHp(preHp, effMax, out effMinDmg, out effMaxDmg);
                 }
 
                 return ValidateSkillHpReceiptAgainstBounds(
@@ -560,20 +567,26 @@ namespace MonsterPathPredictor.ReplayCertifier
                     preHp, nextHp, effectiveLoss, changeHp, realChangeHp, hasRealFields, out detail);
             }
 
-            // R4-F6: Under ambiguous pre-hit HP, test exact feasible candidate pre-hit HP values inferred from the
-            // receipt itself (exact unique preHp when OriHp or surviving negative delta is reported; bounded search
-            // when both OriHp and deltas are omitted or lethal-clamped). Return Unresolved iff >=1 candidate is
-            // plausible; return Mismatch iff EVERY feasible candidate contradicts the receipt.
-            private static CraneDamageAuditOutcome EvaluateAmbiguousDirectDamageHpReceipt(
+            // R4-F6 + R5-F2 + R5-F8 + R5-F9: Shared exact ambiguous-HP receipt validator used by BOTH Gate 4 and Gate 5.
+            // Tests feasible candidate pre-hit HPs (<= known cap), including both lethal and surviving delta-only RealHp
+            // receipts. Returns Unresolved iff >=1 candidate is plausible; Mismatch iff EVERY candidate contradicts.
+            private static CraneDamageAuditOutcome EvaluateAmbiguousSkillHpReceipt(
                 object hpObjRaw,
                 UnitSim victim,
-                ExpectedDdVictim exp,
+                bool hasShield1071101,
+                int baseMaxHp,
                 int shadowMaxHp,
+                SkillDamageBoundsComputer computeBounds,
                 out string detail,
                 out bool victimDied)
             {
                 detail = null;
                 victimDied = false;
+                if (hpObjRaw == null || victim == null)
+                {
+                    detail = "missing hp payload";
+                    return CraneDamageAuditOutcome.Unresolved;
+                }
                 dynamic hpObj = hpObjRaw;
                 bool repHasReal = HasRealHpSchema(hpObjRaw);
                 int repOri = 0, repCurr = 0, repChg = 0, repMax = 0, repRealHp = 0, repRChg = 0;
@@ -605,79 +618,30 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                 int effMax = repMax > 0
                     ? repMax
-                    : (shadowMaxHp > 0 ? shadowMaxHp : (exp.PreMaxHp > 0 ? exp.PreMaxHp : victim.MaxHp));
+                    : (shadowMaxHp > 0 ? shadowMaxHp : (baseMaxHp > 0 ? baseMaxHp : victim.MaxHp));
                 int obsPostHp = (repHasReal && repRealHp > 0) ? repRealHp : repCurr;
-
-                int candMin = 1, candMax = 1;
-                bool twoPointProbe = false;
-                int probeA = 1, probeB = 1;
-                if (repOri > 0)
-                {
-                    candMin = candMax = repOri;
-                }
-                else if (obsPostHp > 0)
-                {
-                    if (repHasReal ? repRChg < 0 : repChg < 0)
-                    {
-                        int negDelta = repHasReal ? repRChg : repChg;
-                        candMin = candMax = Math.Max(1, obsPostHp - negDelta);
-                    }
-                    else if (repHasReal && repRChg == 0 && repChg < 0)
-                    {
-                        candMin = candMax = obsPostHp;
-                    }
-                    else
-                    {
-                        exp.ComputeBoundsForHp(1, effMax, out _, out int upperAnyDmg, Math.Max(1, effMax > 0 ? effMax : obsPostHp + 100));
-                        candMin = obsPostHp;
-                        int maxReachable = obsPostHp + Math.Max(0, upperAnyDmg);
-                        candMax = effMax > 0 ? Math.Max(obsPostHp, Math.Min(effMax, maxReachable)) : maxReachable;
-                    }
-                }
-                else
-                {
-                    if (repHasReal && repRChg < 0)
-                    {
-                        if (repChg < repRChg)
-                        {
-                            candMin = candMax = -repRChg;
-                        }
-                        else
-                        {
-                            candMin = 1;
-                            candMax = Math.Max(1, effMax > 0 ? Math.Min(effMax, -repRChg) : -repRChg);
-                        }
-                    }
-                    else if (!repHasReal && repChg < 0)
-                    {
-                        candMin = 1;
-                        candMax = Math.Max(1, effMax > 0 ? Math.Min(effMax, -repChg) : -repChg);
-                    }
-                    else if (repHasReal && repRChg == 0 && repChg < 0)
-                    {
-                        twoPointProbe = true;
-                        probeA = 1;
-                        probeB = effMax > 0 ? effMax : 100;
-                    }
-                    else
-                    {
-                        exp.ComputeBoundsForHp(1, effMax, out _, out int upperAnyDmg, Math.Max(1, effMax > 0 ? effMax : 100));
-                        candMin = 1;
-                        int maxLethal = Math.Max(1, upperAnyDmg);
-                        candMax = Math.Max(1, effMax > 0 ? Math.Min(effMax, maxLethal) : maxLethal);
-                    }
-                }
 
                 string lastMismatchDetail = null;
                 bool CheckCandidate(int candPre, out bool candDied)
                 {
                     candDied = false;
+                    if (candPre <= 0)
+                    {
+                        lastMismatchDetail = $"invalid preHp {candPre}";
+                        return false;
+                    }
+                    // R5-F9: Never admit a pre-hit HP exceeding the known cap.
+                    if (effMax > 0 && candPre > effMax)
+                    {
+                        lastMismatchDetail = $"preHp {candPre} exceeds maxHp {effMax}";
+                        return false;
+                    }
                     if (!TryParseAndValidateSkillHpHeader(
                         hpObjRaw, victim,
-                        out int preHp, out int auditMaxHp, out int nextHp, out int changeHp, out int realChangeHp,
+                        out int preHp, out _, out int nextHp, out int changeHp, out int realChangeHp,
                         out bool hasRealFields, out int effectiveLoss, out _, out candDied,
                         out var earlyOutcome, out string candDetail,
-                        candPre, shadowMaxHp))
+                        candPre, shadowMaxHp > 0 ? shadowMaxHp : baseMaxHp))
                     {
                         if (earlyOutcome == CraneDamageAuditOutcome.Mismatch)
                         {
@@ -687,10 +651,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                         return true;
                     }
 
-                    int cMaxHp = auditMaxHp > 0 ? auditMaxHp : (shadowMaxHp > 0 ? shadowMaxHp : exp.PreMaxHp);
-                    exp.ComputeBoundsForHp(preHp, cMaxHp, out int cMinDmg, out int cMaxDmg);
+                    if (effMax > 0 && preHp > effMax)
+                    {
+                        lastMismatchDetail = $"preHp {preHp} exceeds maxHp {effMax}";
+                        return false;
+                    }
+                    computeBounds(preHp, effMax, preHp, out int cMinDmg, out int cMaxDmg);
                     var cOutcome = ValidateSkillHpReceiptAgainstBounds(
-                        exp.HasShield1071101, cMinDmg, cMaxDmg,
+                        hasShield1071101, cMinDmg, cMaxDmg,
                         preHp, nextHp, effectiveLoss, changeHp, realChangeHp, hasRealFields, out candDetail);
                     if (cOutcome == CraneDamageAuditOutcome.Mismatch)
                     {
@@ -700,26 +668,106 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return true;
                 }
 
-                if (twoPointProbe)
+                bool TryRange(int lo, int hi, out bool diedOut)
                 {
-                    if (CheckCandidate(probeA, out bool dA) || (probeB != probeA && CheckCandidate(probeB, out dA)))
+                    diedOut = false;
+                    for (int candPre = lo; candPre <= hi; candPre++)
                     {
-                        victimDied = dA;
-                        detail = "ambiguous pre-hit HP from prior duplicate reunion heal";
-                        return CraneDamageAuditOutcome.Unresolved;
+                        if (CheckCandidate(candPre, out diedOut)) return true;
+                    }
+                    return false;
+                }
+
+                bool plausible = false;
+                bool plausibleDied = false;
+                if (repOri > 0)
+                {
+                    plausible = CheckCandidate(repOri, out plausibleDied);
+                }
+                else if (obsPostHp > 0)
+                {
+                    if (repHasReal ? repRChg < 0 : repChg < 0)
+                    {
+                        int negDelta = repHasReal ? repRChg : repChg;
+                        plausible = CheckCandidate(Math.Max(1, obsPostHp - negDelta), out plausibleDied);
+                    }
+                    else if (repHasReal && repRChg == 0 && repChg < 0)
+                    {
+                        plausible = CheckCandidate(obsPostHp, out plausibleDied);
+                    }
+                    else
+                    {
+                        computeBounds(1, effMax, Math.Max(1, effMax > 0 ? effMax : obsPostHp + 100), out _, out int upperAnyDmg);
+                        int maxReachable = obsPostHp + Math.Max(0, upperAnyDmg);
+                        int hi = effMax > 0 ? Math.Min(effMax, maxReachable) : maxReachable;
+                        plausible = TryRange(obsPostHp, hi, out plausibleDied);
                     }
                 }
                 else
                 {
-                    for (int candPre = candMin; candPre <= candMax; candPre++)
+                    if (repHasReal && repRChg < 0)
                     {
-                        if (CheckCandidate(candPre, out bool dCand))
+                        if (repChg < repRChg)
                         {
-                            victimDied = dCand;
-                            detail = "ambiguous pre-hit HP from prior duplicate reunion heal";
-                            return CraneDamageAuditOutcome.Unresolved;
+                            plausible = CheckCandidate(-repRChg, out plausibleDied);
+                        }
+                        else
+                        {
+                            // R5-F8: RealHp delta-only (RealHp=0, CurrHp=0, RealChangeHp<0) may be EITHER lethal
+                            // (1..-repRChg) OR a surviving delta-only hit (-repRChg+1..effMax)!
+                            int lethalHi = effMax > 0 ? Math.Min(effMax, -repRChg) : -repRChg;
+                            plausible = TryRange(1, lethalHi, out plausibleDied);
+                            if (!plausible)
+                            {
+                                if (effMax > 0 && effMax > -repRChg)
+                                {
+                                    if (effMax <= 128)
+                                    {
+                                        plausible = TryRange(-repRChg + 1, effMax, out plausibleDied);
+                                    }
+                                    else
+                                    {
+                                        int loSurv = -repRChg + 1;
+                                        int halfLo = Math.Max(loSurv, effMax / 2);
+                                        int halfHi = Math.Min(effMax, Math.Max(loSurv, effMax / 2 + 1));
+                                        plausible = CheckCandidate(loSurv, out plausibleDied) ||
+                                                    CheckCandidate(halfLo, out plausibleDied) ||
+                                                    CheckCandidate(halfHi, out plausibleDied) ||
+                                                    CheckCandidate(effMax, out plausibleDied);
+                                    }
+                                }
+                                else if (effMax <= 0)
+                                {
+                                    plausible = CheckCandidate(-repRChg + 1, out plausibleDied);
+                                }
+                            }
                         }
                     }
+                    else if (!repHasReal && repChg < 0)
+                    {
+                        int hi = effMax > 0 ? Math.Min(effMax, -repChg) : -repChg;
+                        plausible = TryRange(1, hi, out plausibleDied);
+                    }
+                    else if (repHasReal && repRChg == 0 && repChg < 0)
+                    {
+                        int probeB = effMax > 0 ? effMax : 100;
+                        plausible = CheckCandidate(1, out plausibleDied) ||
+                                    (probeB != 1 && CheckCandidate(probeB, out plausibleDied));
+                    }
+                    else
+                    {
+                        computeBounds(1, effMax, Math.Max(1, effMax > 0 ? effMax : 100), out _, out int upperAnyDmg);
+                        int maxLethal = Math.Max(1, upperAnyDmg);
+                        int hi = effMax > 0 ? Math.Min(effMax, maxLethal) : maxLethal;
+                        plausible = TryRange(1, hi, out plausibleDied);
+                    }
+                }
+
+                if (plausible)
+                {
+                    victimDied = plausibleDied;
+                    detail = "ambiguous pre-hit HP from prior duplicate reunion heal";
+                    return CraneDamageAuditOutcome.Unresolved;
                 }
 
                 victimDied = obsPostHp <= 0 && !(repHasReal && repRChg == 0 && repChg < 0);

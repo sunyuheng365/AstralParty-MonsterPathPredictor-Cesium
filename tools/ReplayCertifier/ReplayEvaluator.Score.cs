@@ -20,7 +20,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             out bool curActorLeftTile,
             ReplayMechanicAuditor auditor = null,
             Dictionary<int, int> curLandTypes = null,
-            int curRound = 0)
+            int curRound = 0,
+            int currentFrameIdx = -1)
         {
             curActorLeftTile = false;
             if (mover == null || pendingMoveEffects == null || !pendingMoveEffects.TryGetValue(mover.Id, out var bundle)) return;
@@ -33,9 +34,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (!bundle.ByTile.TryGetValue(orderedTiles[i], out var attrs)) continue;
                 for (int j = 0; j < attrs.Count; j++)
                 {
-                    var (attrItem, srcFrameIdx) = attrs[j];
-                    auditor?.OnSkillMoveAttrBeforeApply(mover, orderedTiles[i], attrItem, board, players, monsters, curLayoutGen, srcFrameIdx);
-                    ApplyAttr(attrItem, board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left, curLandTypes, curRound, currentFrameIdx: srcFrameIdx);
+                    auditor?.OnSkillMoveAttrBeforeApply(mover, orderedTiles[i], attrs[j], board, players, monsters, curLayoutGen, currentFrameIdx);
+                    ApplyAttr(attrs[j], board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left, curLandTypes, curRound, currentFrameIdx: currentFrameIdx);
                     if (left) curActorLeftTile = true;
                 }
             }
@@ -51,7 +51,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             CertificationSummary summary,
             out bool curActorLeftTile,
             Dictionary<int, int> curLandTypes = null,
-            int curRound = 0)
+            int curRound = 0,
+            int currentFrameIdx = -1)
         {
             curActorLeftTile = false;
             if (pendingMoveEffects == null || pendingMoveEffects.Count == 0) return;
@@ -74,8 +75,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (!bundle.ByTile.TryGetValue(orderedTiles[tIdx], out var attrs)) continue;
                     for (int j = 0; j < attrs.Count; j++)
                     {
-                        var (attrItem, srcFrameIdx) = attrs[j];
-                        ApplyAttr(attrItem, board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left, curLandTypes, curRound, currentFrameIdx: srcFrameIdx);
+                        ApplyAttr(attrs[j], board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left, curLandTypes, curRound, currentFrameIdx: currentFrameIdx);
                         if (left) curActorLeftTile = true;
                     }
                 }
@@ -95,7 +95,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             out bool curActorLeftTile,
             ReplayMechanicAuditor auditor = null,
             Dictionary<int, int> curLandTypes = null,
-            int curRound = 0)
+            int curRound = 0,
+            int currentFrameIdx = -1)
         {
             curActorLeftTile = false;
             if (mover == null || pendingMoveEffects == null || !pendingMoveEffects.TryGetValue(mover.Id, out var bundle)) return false;
@@ -107,10 +108,10 @@ namespace MonsterPathPredictor.ReplayCertifier
             if (!bundle.ByTile.TryGetValue(tileId, out var attrs)) return false;
             bundle.RemoveTile(tileId);
             if (bundle.ByTile.Count == 0) pendingMoveEffects.Remove(mover.Id);
-            foreach (var (attrItem, srcFrameIdx) in attrs)
+            foreach (var attr in attrs)
             {
-                auditor?.OnSkillMoveAttrBeforeApply(mover, tileId, attrItem, board, players, monsters, curLayoutGen, srcFrameIdx);
-                ApplyAttr(attrItem, board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left, curLandTypes, curRound, currentFrameIdx: srcFrameIdx);
+                auditor?.OnSkillMoveAttrBeforeApply(mover, tileId, attr, board, players, monsters, curLayoutGen, currentFrameIdx);
+                ApplyAttr(attr, board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left, curLandTypes, curRound, currentFrameIdx: currentFrameIdx);
                 if (left) curActorLeftTile = true;
             }
             return true;
@@ -132,13 +133,14 @@ namespace MonsterPathPredictor.ReplayCertifier
             CertificationSummary summary,
             ReplayMechanicAuditor auditor = null,
             Dictionary<int, int> curLandTypes = null,
-            int curRound = 0)
+            int curRound = 0,
+            int currentFrameIdx = -1)
         {
             while (true)
             {
                 int beforeNode = u.NodeId;
                 int hopsBefore = u.PendingDisplacementHops.Count;
-                bool consumed = ConsumePendingMoveEffects(u, u.NodeId, board, pendingMoveEffects, players, monsters, curTurnActor, curLayoutGen, summary, out bool curActorLeft, auditor, curLandTypes, curRound);
+                bool consumed = ConsumePendingMoveEffects(u, u.NodeId, board, pendingMoveEffects, players, monsters, curTurnActor, curLayoutGen, summary, out bool curActorLeft, auditor, curLandTypes, curRound, currentFrameIdx);
                 if (!consumed) break;
 
                 if ((curActorLeft || (u.NodeId != beforeNode && moverId == curTurnActor)))
@@ -236,7 +238,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (moveEnd)
                 {
                     if (isKnownPlayer) mover.RemainingRollSteps = -1;
-                    FlushPendingMoveEffectsForMover(mover, pendingMoveEffects, board, players, monsters, effectiveTurnActor, curLayoutGen, summary, out bool endLeft, auditor, curLandTypes, curRound);
+                    FlushPendingMoveEffectsForMover(mover, pendingMoveEffects, board, players, monsters, effectiveTurnActor, curLayoutGen, summary, out bool endLeft, auditor, curLandTypes, curRound, fi);
                     if (endLeft) { foughtOnTile = false; thiefStoleOnTile = false; }
                 }
                 return true;
@@ -251,11 +253,11 @@ namespace MonsterPathPredictor.ReplayCertifier
 
             if (idx >= nodeIds.Length)
             {
-                ConsumeAndSkipInlineDisplacements(mover, moverId, nodeIds, ref idx, board, pendingMoveEffects, players, monsters, effectiveTurnActor, curLayoutGen, ref foughtOnTile, ref thiefStoleOnTile, summary, auditor, curLandTypes, curRound);
+                ConsumeAndSkipInlineDisplacements(mover, moverId, nodeIds, ref idx, board, pendingMoveEffects, players, monsters, effectiveTurnActor, curLayoutGen, ref foughtOnTile, ref thiefStoleOnTile, summary, auditor, curLandTypes, curRound, fi);
                 if (moveEnd)
                 {
                     if (isKnownPlayer) mover.RemainingRollSteps = -1;
-                    FlushPendingMoveEffectsForMover(mover, pendingMoveEffects, board, players, monsters, effectiveTurnActor, curLayoutGen, summary, out bool endLeft, auditor, curLandTypes, curRound);
+                    FlushPendingMoveEffectsForMover(mover, pendingMoveEffects, board, players, monsters, effectiveTurnActor, curLayoutGen, summary, out bool endLeft, auditor, curLandTypes, curRound, fi);
                     if (endLeft) { foughtOnTile = false; thiefStoleOnTile = false; }
                 }
                 return true;
@@ -264,7 +266,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             mover.PendingDisplacementHops.Clear();
 
             if (nodeIds[idx] == mover.NodeId) idx++;
-            ConsumeAndSkipInlineDisplacements(mover, moverId, nodeIds, ref idx, board, pendingMoveEffects, players, monsters, effectiveTurnActor, curLayoutGen, ref foughtOnTile, ref thiefStoleOnTile, summary, auditor, curLandTypes, curRound);
+            ConsumeAndSkipInlineDisplacements(mover, moverId, nodeIds, ref idx, board, pendingMoveEffects, players, monsters, effectiveTurnActor, curLayoutGen, ref foughtOnTile, ref thiefStoleOnTile, summary, auditor, curLandTypes, curRound, fi);
 
             while (idx < nodeIds.Length)
             {
@@ -273,7 +275,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (nextTile == curTile)
                 {
                     idx++;
-                    ConsumeAndSkipInlineDisplacements(mover, moverId, nodeIds, ref idx, board, pendingMoveEffects, players, monsters, effectiveTurnActor, curLayoutGen, ref foughtOnTile, ref thiefStoleOnTile, summary, auditor, curLandTypes, curRound);
+                    ConsumeAndSkipInlineDisplacements(mover, moverId, nodeIds, ref idx, board, pendingMoveEffects, players, monsters, effectiveTurnActor, curLayoutGen, ref foughtOnTile, ref thiefStoleOnTile, summary, auditor, curLandTypes, curRound, fi);
                     continue;
                 }
 
@@ -362,13 +364,13 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                 auditor?.OnUnitSteppedOntoTile(mover, nextTile, board, players, monsters, curLayoutGen);
                 idx++;
-                ConsumeAndSkipInlineDisplacements(mover, moverId, nodeIds, ref idx, board, pendingMoveEffects, players, monsters, effectiveTurnActor, curLayoutGen, ref foughtOnTile, ref thiefStoleOnTile, summary, auditor, curLandTypes, curRound);
+                ConsumeAndSkipInlineDisplacements(mover, moverId, nodeIds, ref idx, board, pendingMoveEffects, players, monsters, effectiveTurnActor, curLayoutGen, ref foughtOnTile, ref thiefStoleOnTile, summary, auditor, curLandTypes, curRound, fi);
             }
 
             if (moveEnd)
             {
                 if (isKnownPlayer) mover.RemainingRollSteps = -1;
-                FlushPendingMoveEffectsForMover(mover, pendingMoveEffects, board, players, monsters, effectiveTurnActor, curLayoutGen, summary, out bool endLeft, auditor, curLandTypes, curRound);
+                FlushPendingMoveEffectsForMover(mover, pendingMoveEffects, board, players, monsters, effectiveTurnActor, curLayoutGen, summary, out bool endLeft, auditor, curLandTypes, curRound, fi);
                 if (endLeft)
                 {
                     foughtOnTile = false;

@@ -1609,13 +1609,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                 Dictionary<long, int> playerNodeOverride = null,
                 Dictionary<long, bool> playerAliveOverride = null)
             {
-                if (!TryParseAndValidateSkillHpHeader(
-                    hpObjRaw, victim,
-                    out int preHp, out int auditMaxHp, out int nextHp, out int changeHp, out int realChangeHp,
-                    out bool hasRealFields, out int effectiveLoss, out bool hasRawMaxHp, out _,
-                    out var earlyOutcome, out detail))
+                if (victim == null || hpObjRaw == null)
                 {
-                    return earlyOutcome;
+                    detail = "missing hp payload";
+                    return CraneDamageAuditOutcome.Unresolved;
                 }
 
                 var effectiveBuffMap = preDamageBuffOverride ?? victim.BuffMap;
@@ -1632,33 +1629,56 @@ namespace MonsterPathPredictor.ReplayCertifier
                 bool hasTrueCulprit = preDamageBuffOverride != null
                     ? bsum.IsTrueCulprit
                     : (victim.BuffIds.Contains(MonsterDiceModel.BuffIdTrueCulpritVulnPlusTwo_1067) || bsum.IsTrueCulprit);
-                bool hasKnownMaxHpForAudit = hasRawMaxHp || victim.MaxHp > 0;
                 ComputeExtraSkillDamageModifiers(victim, effectiveVictimNodeId, players, board, curLayoutGen, out int extraFlatRed, out int vulnStacks, effectiveBuffMap, playerNodeOverride, playerAliveOverride);
+                int effDist = postTeleportDistance >= 0 && postTeleportDistance < int.MaxValue ? postTeleportDistance : -1;
 
-                // R5-H9 + R6-H5 + v1.3 empirical parity: Crane teleports victim to Born FIRST, then deals 2 dmg,
-                // so Nancy 1201202+1201301 checks POST-teleport distance > 2!
-                MonsterDiceModel.GetFeasibleSkillDamageBounds(
-                    baseDamage: MonsterDiceModel.CraneTeleportDamage,
-                    hasCompleteBuffInventory: effectiveBuffMap.HasCompleteInventory,
-                    hasActiveShield1071101: hasInvuln,
-                    hasMapMinusTwo8000001: hasMapMinusTwo,
-                    hasUnconditionalMinusOne: false,
-                    hasWhetstone50082: hasWhetstone,
-                    hasWhetstoneActive5008202: hasWhetstoneActive,
-                    preHpMin: preHp,
-                    preHpMax: preHp,
-                    maxHp: hasKnownMaxHpForAudit ? auditMaxHp : 0,
-                    hasNancyFirewall1201202: hasNancyFirewall,
-                    hasNancyPassive1201301: hasNancyPassive,
-                    distanceSteps: postTeleportDistance >= 0 && postTeleportDistance < int.MaxValue ? postTeleportDistance : -1,
-                    hasVulnPlusOne2000801: hasPlusOneVuln,
-                    hasTrueCulpritPlusTwo10671302: hasTrueCulprit,
-                    allowUnobservedTrueCulprit: _mapId == 82016 && !effectiveBuffMap.HasCompleteInventory,
-                    allowUnobservedMapMinusTwo: _mapId == 82017 && !effectiveBuffMap.HasCompleteInventory,
-                    extraFlatReduction: extraFlatRed,
-                    vulnPlusOneStacks: vulnStacks,
-                    out int expectedMinDmg,
-                    out int expectedMaxDmg);
+                void ComputeCraneBounds(int preHpMin, int maxHpVal, int preHpMax, out int minDmg, out int maxDmg)
+                {
+                    // R5-H9 + R6-H5 + v1.3 empirical parity: Crane teleports victim to Born FIRST, then deals 2 dmg,
+                    // so Nancy 1201202+1201301 checks POST-teleport distance > 2!
+                    MonsterDiceModel.GetFeasibleSkillDamageBounds(
+                        baseDamage: MonsterDiceModel.CraneTeleportDamage,
+                        hasCompleteBuffInventory: effectiveBuffMap.HasCompleteInventory,
+                        hasActiveShield1071101: hasInvuln,
+                        hasMapMinusTwo8000001: hasMapMinusTwo,
+                        hasUnconditionalMinusOne: false,
+                        hasWhetstone50082: hasWhetstone,
+                        hasWhetstoneActive5008202: hasWhetstoneActive,
+                        preHpMin: preHpMin,
+                        preHpMax: preHpMax >= preHpMin ? preHpMax : preHpMin,
+                        maxHp: maxHpVal,
+                        hasNancyFirewall1201202: hasNancyFirewall,
+                        hasNancyPassive1201301: hasNancyPassive,
+                        distanceSteps: effDist,
+                        hasVulnPlusOne2000801: hasPlusOneVuln,
+                        hasTrueCulpritPlusTwo10671302: hasTrueCulprit,
+                        allowUnobservedTrueCulprit: _mapId == 82016 && !effectiveBuffMap.HasCompleteInventory,
+                        allowUnobservedMapMinusTwo: _mapId == 82017 && !effectiveBuffMap.HasCompleteInventory,
+                        extraFlatReduction: extraFlatRed,
+                        vulnPlusOneStacks: vulnStacks,
+                        out minDmg,
+                        out maxDmg);
+                }
+
+                // R5-F2: When victim.HasAmbiguousHp is true, never raise a hard preHp contradiction against the
+                // known-stale victim.Hp; validate via the exact same ambiguous-HP evaluator used by Gate 5.
+                if (victim.HasAmbiguousHp)
+                {
+                    return EvaluateAmbiguousSkillHpReceipt(
+                        hpObjRaw, victim, hasInvuln, victim.MaxHp, -1, ComputeCraneBounds, out detail, out _);
+                }
+
+                if (!TryParseAndValidateSkillHpHeader(
+                    hpObjRaw, victim,
+                    out int preHp, out int auditMaxHp, out int nextHp, out int changeHp, out int realChangeHp,
+                    out bool hasRealFields, out int effectiveLoss, out bool hasRawMaxHp, out _,
+                    out var earlyOutcome, out detail))
+                {
+                    return earlyOutcome;
+                }
+
+                bool hasKnownMaxHpForAudit = hasRawMaxHp || victim.MaxHp > 0;
+                ComputeCraneBounds(preHp, hasKnownMaxHpForAudit ? auditMaxHp : 0, preHp, out int expectedMinDmg, out int expectedMaxDmg);
 
                 return ValidateSkillHpReceiptAgainstBounds(
                     hasInvuln, expectedMinDmg, expectedMaxDmg, preHp, nextHp, effectiveLoss, changeHp, realChangeHp, hasRealFields, out detail);

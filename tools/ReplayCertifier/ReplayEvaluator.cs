@@ -21,18 +21,17 @@ namespace MonsterPathPredictor.ReplayCertifier
         {
             public int Incarnation;
             public int TurnSeq;
-            public Dictionary<int, List<(dynamic Attr, int SourceFrameIdx)>> ByTile = new();
+            public Dictionary<int, List<dynamic>> ByTile = new();
             public List<int> OrderedTileIds = new();
 
-            public void AddTileEffects(int tileId, List<dynamic> attrs, int sourceFrameIdx)
+            public void AddTileEffects(int tileId, List<dynamic> attrs)
             {
                 if (!ByTile.TryGetValue(tileId, out var list))
                 {
-                    ByTile[tileId] = list = new List<(dynamic Attr, int SourceFrameIdx)>();
+                    ByTile[tileId] = list = new List<dynamic>();
                     OrderedTileIds.Add(tileId);
                 }
-                for (int i = 0; i < attrs.Count; i++)
-                    list.Add((attrs[i], sourceFrameIdx));
+                list.AddRange(attrs);
             }
 
             public bool RemoveTile(int tileId)
@@ -1126,7 +1125,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 if (!bundle.ByTile.TryGetValue(unit.NodeId, out var list)) return;
                                 for (int i = list.Count - 1; i >= 0; i--)
                                 {
-                                    if (!HasSelfMoveAwayFromTile(list[i].Attr, unit.Id, unit.NodeId))
+                                    if (!HasSelfMoveAwayFromTile(list[i], unit.Id, unit.NodeId))
                                         list.RemoveAt(i);
                                 }
                                 if (list.Count == 0) bundle.RemoveTile(unit.NodeId);
@@ -1473,7 +1472,7 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                         if (hasAnyMapKeys && pendingMoveEffects.Count > 0)
                         {
-                            FlushAllPendingMoveEffects(pendingMoveEffects, board, players, monsters, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool flushLeft, curLandTypes, curRound);
+                            FlushAllPendingMoveEffects(pendingMoveEffects, board, players, monsters, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool flushLeft, curLandTypes, curRound, fi);
                             if (flushLeft) ClearTileScopedTurnFlags();
                         }
 
@@ -1491,7 +1490,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             for (int i = 0; i < newTileEntries.Count; i++)
                             {
                                 var (triggerTile, tileList) = newTileEntries[i];
-                                bundle.AddTileEffects(triggerTile, tileList, fi);
+                                bundle.AddTileEffects(triggerTile, tileList);
                             }
                         }
 
@@ -1508,7 +1507,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             while (ReplayBoundaryRules.IsUnitOnCurrentLayout(moverUnit.LayoutGeneration, curLayoutGen))
                             {
                                 int beforeNode = moverUnit.NodeId;
-                                bool consumed = ConsumePendingMoveEffects(moverUnit, moverUnit.NodeId, board, pendingMoveEffects, players, monsters, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool chainedLeft, auditor, curLandTypes, curRound);
+                                bool consumed = ConsumePendingMoveEffects(moverUnit, moverUnit.NodeId, board, pendingMoveEffects, players, monsters, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool chainedLeft, auditor, curLandTypes, curRound, fi);
                                 if (chainedLeft) ClearTileScopedTurnFlags();
                                 if (!consumed || moverUnit.NodeId == beforeNode) break;
                             }

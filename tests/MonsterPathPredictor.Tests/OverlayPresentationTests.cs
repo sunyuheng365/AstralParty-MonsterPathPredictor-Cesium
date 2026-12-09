@@ -2436,5 +2436,139 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(76f, pubBounds.XMin);
             Assert.Equal(18f, pubBounds.YMin);
         }
+
+        [Fact]
+        public void V146_CameraPan_TracksTileWithoutOriginPinning_ReclaimsFarSlot_AndBoundsReservedJump()
+        {
+            const float viewW = 1920f, viewH = 1080f, sideGap = 20f, stackGap = 4f, cardGap = 6f;
+            float tether = OverlayPlacement.MaxLandingCardTetherPx(viewW, viewH); // 136px
+            var card = new[] { new Point2(220f, 88f) };
+            var centers = new List<Point2>(1);
+
+            // 1) Normal unblocked card tracks camera pan 1:1 across 1px, 4px, 15px, diagonal, and large jumps
+            //    (v1.4.4/v1.4.5 regression froze the card at (620, 356) up to 136px off the real tile when |delta| > 2px).
+            PlacementSlot panSlot = default;
+            SnappedPlacementOrigin panOrigin = default;
+            var path = new[]
+            {
+                new Point2(600f, 400f),
+                new Point2(599f, 400f), // 1px pan
+                new Point2(595f, 400f), // 4px pan
+                new Point2(580f, 400f), // 15px pan
+                new Point2(484f, 400f), // 116px cumulative left pan (previously frozen at x=620, edgeDist=136!)
+                new Point2(484f, 300f), // 100px vertical pan
+                new Point2(710f, 520f), // diagonal jump
+            };
+            foreach (var pt in path)
+            {
+                var mk = new[] { new LayoutRect(pt.X - 8f, pt.Y - 8f, 16f, 16f) };
+                Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                    pt, 1, card, stackGap, cardGap, sideGap, pt.Y, tether,
+                    viewW, viewH, Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>(), mk,
+                    panSlot, panOrigin, centers, out LayoutRect b, out _, out panSlot, out panOrigin, out bool ov));
+                Assert.False(ov);
+                Assert.False(panOrigin.IsEdgeGrazing);
+                Assert.Equal((float)Math.Round(pt.X + sideGap), b.XMin);
+                Assert.Equal((float)Math.Round(pt.Y - 44f), b.YMin);
+            }
+
+            // 2) Edge-grazing card retains origin on 1px jitter (56 <-> 57) preserving original AnchorX=56,
+            //    then breaks free on continuous 1px/frame pan past 2px (no creep-freeze!) and on fast pan.
+            var button = new[] { new LayoutRect(254f, 6f, 60f, 36f) };
+            var neighbor = new[] { new LayoutRect(36f, 68f, 115f, 48f) };
+            var grazingCard = new[] { new Point2(178f, 37f) };
+            PlacementSlot gSlot = default;
+            SnappedPlacementOrigin gOrigin = default;
+            foreach (float x in new[] { 56f, 57f, 56f, 55f, 54f })
+            {
+                var pt = new Point2(x, 42f);
+                var mk = new[] { new LayoutRect(pt.X - 8f, pt.Y - 8f, 16f, 16f) };
+                Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                    pt, 1, grazingCard, stackGap, cardGap, sideGap, pt.Y - 6f, 76f,
+                    320f, 240f, neighbor, button, mk, gSlot, gOrigin,
+                    centers, out LayoutRect gb, out _, out gSlot, out gOrigin, out bool gov));
+                Assert.False(gov);
+                Assert.True(gOrigin.HasAnchor && gOrigin.AnchorX == 56f);
+                Assert.Equal(66f, gb.XMin);
+            }
+            // At x=53 (|53 - 56| = 3 > 2), origin releases and tracks TightSide (53 + 20 = 73, clear of button 254-2=252).
+            var releasedPt = new Point2(53f, 42f);
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                releasedPt, 1, grazingCard, stackGap, cardGap, sideGap, 36f, 76f,
+                320f, 240f, neighbor, button, new[] { new LayoutRect(45f, 34f, 16f, 16f) }, gSlot, gOrigin,
+                centers, out LayoutRect relBounds, out _, out gSlot, out gOrigin, out bool relOv));
+            Assert.False(relOv);
+            Assert.Equal(73f, relBounds.XMin);
+            Assert.False(gOrigin.IsEdgeGrazing);
+
+            // 3) Cache preserves distinct AnchorX when two origins share (Left, Top) within the micro-pan window.
+            var tightNeighbors = new[] { new LayoutRect(36f, 68f, 115f, 48f), new LayoutRect(40f, 10f, 36f, 40f) };
+            var seedSlot = new PlacementSlot(PlacementSlotKind.TightSide, 1, 0);
+            var mk57 = new[] { new LayoutRect(49f, 34f, 16f, 16f) };
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                new Point2(57f, 42f), 1, grazingCard, stackGap, cardGap, sideGap, 36f, 76f,
+                320f, 240f, tightNeighbors, button, mk57, seedSlot, new SnappedPlacementOrigin(76f, 18f, 55f, 42f, true),
+                centers, out _, out _, out _, out var outOrig55, out _));
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                new Point2(57f, 42f), 1, grazingCard, stackGap, cardGap, sideGap, 36f, 76f,
+                320f, 240f, tightNeighbors, button, mk57, seedSlot, new SnappedPlacementOrigin(76f, 18f, 56f, 42f, true),
+                centers, out _, out _, out _, out var outOrig56, out _));
+            Assert.Equal(55f, outOrig55.AnchorX);
+            Assert.Equal(56f, outOrig56.AnchorX);
+
+            // 4) Crowded best-effort card tracks camera pan instead of freezing at old screen pixel.
+            var crowdPt0 = new Point2(600f, 400f);
+            var blanket0 = new[] { new LayoutRect(400f, 260f, 460f, 280f) };
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                crowdPt0, 1, card, stackGap, cardGap, sideGap, crowdPt0.Y, tether,
+                viewW, viewH, blanket0, Array.Empty<LayoutRect>(), new[] { new LayoutRect(592f, 392f, 16f, 16f) },
+                default, default, centers, out LayoutRect cb0, out _, out var cSlot, out var cOrig, out bool cOv0));
+            Assert.True(cOv0);
+            var crowdPt1 = new Point2(510f, 400f);
+            var blanket1 = new[] { new LayoutRect(310f, 260f, 460f, 280f) };
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                crowdPt1, 1, card, stackGap, cardGap, sideGap, crowdPt1.Y, tether,
+                viewW, viewH, blanket1, Array.Empty<LayoutRect>(), new[] { new LayoutRect(502f, 392f, 16f, 16f) },
+                cSlot, cOrig, centers, out LayoutRect cb1, out _, out _, out _, out _));
+            Assert.Equal(cb0.XMin - 90f, cb1.XMin);
+
+            // 5) FarSide slot reclaims TightSide(0) once obstacle clears by >= DenseExitHysteresisGapPx (even with own marker).
+            var reclaimPt = new Point2(600f, 400f);
+            var ownMk = new[] { new LayoutRect(592f, 392f, 16f, 16f) };
+            var farSlot = new PlacementSlot(PlacementSlotKind.FarSide, 1, 1);
+            var farOrigin = new SnappedPlacementOrigin(620f, 440f, 600f, 400f, true);
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                reclaimPt, 1, card, stackGap, cardGap, sideGap, reclaimPt.Y, tether,
+                viewW, viewH, Array.Empty<LayoutRect>(), Array.Empty<LayoutRect>(), ownMk,
+                farSlot, farOrigin, centers, out LayoutRect recBounds, out _, out var recSlot, out _, out bool recOv));
+            Assert.False(recOv);
+            Assert.Equal(new PlacementSlot(PlacementSlotKind.TightSide, 1, 0), recSlot);
+            Assert.Equal(620f, recBounds.XMin);
+            Assert.Equal(356f, recBounds.YMin);
+
+            // When an obstacle leaves < DenseExitHysteresisGapPx (12px) spare margin, FarSide stays retained (no 1px jitter).
+            var tightBlocker = new[] { new LayoutRect(846f, 356f, 60f, 88f) }; // 846 - (620 + 220) = 6px (< 2 + 12 = 14px)
+            Assert.True(OverlayPlacement.PlaceSameTileStackGroupBestEffort(
+                reclaimPt, 1, card, stackGap, cardGap, sideGap, reclaimPt.Y, tether,
+                viewW, viewH, tightBlocker, Array.Empty<LayoutRect>(), ownMk,
+                farSlot, default, centers, out _, out _, out var heldSlot, out _, out bool heldOv));
+            Assert.False(heldOv);
+            Assert.Equal(farSlot, heldSlot);
+
+            // 6) FindNonOverlappingCenter never teleports a crowded badge across the viewport onto a distant reserved rect,
+            //    while still stepping off a reserved rect that directly covers prefCenter.
+            var pref = new Point2(300f, 300f);
+            var denseCover = new[] { new LayoutRect(0f, 0f, 1100f, 900f) };
+            var farReserved = new[] { new LayoutRect(1500f, 800f, 16f, 16f) };
+            var chosen = OverlayPlacement.FindNonOverlappingCenter(pref, 52f, 22f, 4f, viewW, viewH, denseCover, farReserved, out bool hasOv);
+            Assert.True(hasOv);
+            Assert.True(Math.Abs(chosen.X - pref.X) <= (52f + 6f) * 4f + 1f, $"Badge teleported horizontally to {chosen.X}");
+            Assert.True(Math.Abs(chosen.Y - pref.Y) <= (22f + 4f) * 5f + 1f, $"Badge teleported vertically to {chosen.Y}");
+
+            var coveringReserved = new[] { new LayoutRect(100f, 120f, 400f, 360f) };
+            var escaped = OverlayPlacement.FindNonOverlappingCenter(pref, 52f, 22f, 4f, viewW, viewH, Array.Empty<LayoutRect>(), coveringReserved, out bool escOv);
+            Assert.False(escOv);
+            Assert.True(escaped.X < 100f || escaped.X > 500f || escaped.Y < 120f || escaped.Y > 480f);
+        }
     }
 }

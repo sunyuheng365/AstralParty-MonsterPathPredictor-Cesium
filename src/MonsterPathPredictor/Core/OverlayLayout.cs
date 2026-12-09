@@ -71,20 +71,64 @@ namespace MonsterPathPredictor.Core
 
     /// <summary>
     /// Internal frame-to-frame snapped top-left origin paired alongside the ABI-stable 12-byte
-    /// <see cref="PlacementSlot"/> so edge-grazing local slots remain anchored across 1 px pans
-    /// without altering <see cref="PlacementSlot"/>'s published sequential layout (Astra R8 M4 / R14 M1).
+    /// <see cref="PlacementSlot"/> so edge-grazing local slots remain anchored across 1 px jitter
+    /// without pinning cards to stale screen coordinates during real camera pan/zoom
+    /// or altering <see cref="PlacementSlot"/>'s published sequential layout (Astra R8 M4 / R14 M1).
     /// </summary>
     internal readonly struct SnappedPlacementOrigin
     {
+        public const float DefaultMicroPanTolerancePx = 2f;
+
         public readonly bool HasValue;
         public readonly float Left;
         public readonly float Top;
+        public readonly bool HasAnchor;
+        public readonly float AnchorX;
+        public readonly float AnchorY;
+        public readonly bool IsEdgeGrazing;
 
         public SnappedPlacementOrigin(float left, float top)
+            : this(left, top, hasAnchor: false, anchorX: 0f, anchorY: 0f, isEdgeGrazing: true)
         {
-            HasValue = !float.IsNaN(left) && !float.IsInfinity(left) && !float.IsNaN(top) && !float.IsInfinity(top);
-            Left = HasValue ? left : 0f;
-            Top = HasValue ? top : 0f;
+        }
+
+        public SnappedPlacementOrigin(float left, float top, float anchorX, float anchorY, bool isEdgeGrazing)
+            : this(left, top, hasAnchor: true, anchorX: anchorX, anchorY: anchorY, isEdgeGrazing: isEdgeGrazing)
+        {
+        }
+
+        private SnappedPlacementOrigin(float left, float top, bool hasAnchor, float anchorX, float anchorY, bool isEdgeGrazing)
+        {
+            bool originOk = !float.IsNaN(left) && !float.IsInfinity(left) && !float.IsNaN(top) && !float.IsInfinity(top);
+            bool anchorOk = hasAnchor && !float.IsNaN(anchorX) && !float.IsInfinity(anchorX) && !float.IsNaN(anchorY) && !float.IsInfinity(anchorY);
+            HasValue = originOk;
+            Left = originOk ? left : 0f;
+            Top = originOk ? top : 0f;
+            HasAnchor = originOk && anchorOk;
+            AnchorX = HasAnchor ? anchorX : 0f;
+            AnchorY = HasAnchor ? anchorY : 0f;
+            IsEdgeGrazing = originOk && isEdgeGrazing;
+        }
+
+        public bool CanRetainAtAnchor(Point2 tilePt, float maxMicroPanPx = DefaultMicroPanTolerancePx)
+        {
+            if (!HasValue || float.IsNaN(tilePt.X) || float.IsInfinity(tilePt.X) ||
+                float.IsNaN(tilePt.Y) || float.IsInfinity(tilePt.Y))
+            {
+                return false;
+            }
+            if (!HasAnchor)
+                return true;
+            return IsEdgeGrazing &&
+                   Math.Abs(tilePt.X - AnchorX) <= maxMicroPanPx &&
+                   Math.Abs(tilePt.Y - AnchorY) <= maxMicroPanPx;
+        }
+
+        public SnappedPlacementOrigin WithRetainedOrigin(float left, float top, Point2 currentAnchor, bool isEdgeGrazing)
+        {
+            if (HasValue && HasAnchor && Left == left && Top == top && IsEdgeGrazing == isEdgeGrazing)
+                return this;
+            return new SnappedPlacementOrigin(left, top, currentAnchor.X, currentAnchor.Y, isEdgeGrazing);
         }
     }
 
@@ -596,6 +640,58 @@ namespace MonsterPathPredictor.Core
             return true;
         }
 
+        private static bool TryComputeDiscreteSlotCenter(
+            PlacementSlot slot,
+            Point2 tilePt,
+            float sideOffset,
+            float preferredY,
+            float aboveY,
+            float belowY,
+            float shiftUnitX,
+            float shiftUnitY,
+            out float cx,
+            out float cy)
+        {
+            cx = 0f;
+            cy = 0f;
+            switch (slot.Kind)
+            {
+                case PlacementSlotKind.TightSide:
+                    if (slot.ShiftIndex >= 0 && slot.ShiftIndex < LocalTightYShifts.Length)
+                    {
+                        cx = tilePt.X + slot.Side * sideOffset;
+                        cy = preferredY + LocalTightYShifts[slot.ShiftIndex] * shiftUnitY;
+                        return true;
+                    }
+                    break;
+                case PlacementSlotKind.Above:
+                    if (slot.ShiftIndex >= 0 && slot.ShiftIndex < LocalHorizShifts.Length)
+                    {
+                        cx = tilePt.X + (slot.Side * LocalHorizShifts[slot.ShiftIndex]) * shiftUnitX;
+                        cy = aboveY;
+                        return true;
+                    }
+                    break;
+                case PlacementSlotKind.Below:
+                    if (slot.ShiftIndex >= 0 && slot.ShiftIndex < LocalHorizShifts.Length)
+                    {
+                        cx = tilePt.X + (slot.Side * LocalHorizShifts[slot.ShiftIndex]) * shiftUnitX;
+                        cy = belowY;
+                        return true;
+                    }
+                    break;
+                case PlacementSlotKind.FarSide:
+                    if (slot.ShiftIndex >= 0 && slot.ShiftIndex < LocalFarYShifts.Length)
+                    {
+                        cx = tilePt.X + slot.Side * sideOffset;
+                        cy = preferredY + LocalFarYShifts[slot.ShiftIndex] * shiftUnitY;
+                        return true;
+                    }
+                    break;
+            }
+            return false;
+        }
+
         private static Point2 FindLocalLandingCenterCore(
             Point2 tilePt,
             int preferredSide,
@@ -652,26 +748,34 @@ namespace MonsterPathPredictor.Core
 
             Point2 fallbackCenter = new Point2(SnapLeft(tilePt.X + firstSide * sideOffset) + halfW, SnapTop(preferredY) + halfH);
 
-            bool OverlapsAnySnapped(float l, float t)
+            bool OverlapsAnySnapped(float l, float t, float extraMargin = 0f)
             {
                 float r = l + w;
                 float b = t + h;
+                float padX = 2f + extraMargin;
+                float padY = gapPx + extraMargin;
                 for (int i = 0; i < placedCount; i++)
                 {
                     var pr = placed[i];
-                    if (IsValidFiniteRect(pr) && l < pr.XMax + 2f && r > pr.XMin - 2f && t < pr.YMax + gapPx && b > pr.YMin - gapPx)
+                    if (IsValidFiniteRect(pr) && l < pr.XMax + padX && r > pr.XMin - padX && t < pr.YMax + padY && b > pr.YMin - padY)
                         return true;
                 }
                 for (int i = 0; i < reservedCount; i++)
                 {
                     var rr = reserved[i];
-                    if (IsValidFiniteRect(rr) && l < rr.XMax + 2f && r > rr.XMin - 2f && t < rr.YMax + gapPx && b > rr.YMin - gapPx)
+                    if (IsValidFiniteRect(rr) && l < rr.XMax + padX && r > rr.XMin - padX && t < rr.YMax + padY && b > rr.YMin - padY)
                         return true;
                 }
                 for (int i = 0; i < extraReservedCount; i++)
                 {
                     var er = extraReserved[i];
-                    if (IsValidFiniteRect(er) && l < er.XMax + 2f && r > er.XMin - 2f && t < er.YMax + gapPx && b > er.YMin - gapPx)
+                    if (!IsValidFiniteRect(er)) continue;
+                    bool isOwnMarker = extraMargin > 0f &&
+                        Math.Abs(er.CenterX - tilePt.X) <= 1f &&
+                        Math.Abs(er.CenterY - tilePt.Y) <= 1f;
+                    float exPadX = isOwnMarker ? 2f : padX;
+                    float exPadY = isOwnMarker ? gapPx : padY;
+                    if (l < er.XMax + exPadX && r > er.XMin - exPadX && t < er.YMax + exPadY && b > er.YMin - exPadY)
                         return true;
                 }
                 return false;
@@ -692,6 +796,22 @@ namespace MonsterPathPredictor.Core
                 return true;
             }
 
+            bool TryLocalWithMargin(float cx, float cy, int sideTag, PlacementSlot slot, float extraMargin)
+            {
+                float rawL = (float)Math.Round(cx - halfW);
+                if (rawL < minIntLeft || rawL > maxIntLeft)
+                    return false;
+                float t = SnapTop(cy);
+                if (!AreSnappedMembersValidAndTethered(rawL, t, w, h, tilePt, stackMemberSizes, stackMemberGap, tetherLimit, viewW, viewH))
+                    return false;
+                if (OverlapsAnySnapped(rawL, t, extraMargin))
+                    return false;
+                accepted = new Point2(rawL + halfW, t + halfH);
+                acceptedSide = sideTag;
+                acceptedSlot = slot;
+                return true;
+            }
+
             bool TryLocal(float cx, float cy, int sideTag, PlacementSlot slot)
             {
                 return TryLocalSnapped(SnapLeft(cx), SnapTop(cy), sideTag, slot);
@@ -702,47 +822,38 @@ namespace MonsterPathPredictor.Core
             float aboveY = tilePt.Y - vertOffset;
             float belowY = tilePt.Y + vertOffset;
 
-            // 0) Retain previous accepted semantic slot while still valid & tethered (eliminates 1px obstacle jumps & dense-exit oscillation!)
+            // 0) Retain previous accepted semantic slot while still valid & tethered (eliminates 1px obstacle jumps & dense-exit oscillation!),
+            //    while releasing stale absolute snapped origins after >2px camera pan and reclaiming far-displaced slots once tight margin opens.
             if (previousSlot.IsValid)
             {
-                float prevX = 0f, prevY = 0f;
-                bool validPrevIdx = false;
-                switch (previousSlot.Kind)
+                bool validPrevIdx = TryComputeDiscreteSlotCenter(
+                    previousSlot, tilePt, sideOffset, preferredY, aboveY, belowY, shiftUnitX, shiftUnitY,
+                    out float prevX, out float prevY);
+                bool prevWrongSideClamped = validPrevIdx &&
+                    previousSlot.Side != firstSide &&
+                    (previousSlot.Kind == PlacementSlotKind.TightSide || previousSlot.Kind == PlacementSlotKind.FarSide) &&
+                    (prevX - halfW < minIntLeft - SideHysteresisPx || prevX + halfW > maxIntLeft + w + SideHysteresisPx);
+
+                bool isFarDisplaced = previousSlot.Kind == PlacementSlotKind.FarSide ||
+                    ((previousSlot.Kind == PlacementSlotKind.Above || previousSlot.Kind == PlacementSlotKind.Below) && previousSlot.ShiftIndex >= 3);
+                if ((isFarDisplaced || prevWrongSideClamped) &&
+                    TryLocalWithMargin(tilePt.X + firstSide * sideOffset, preferredY, firstSide, new PlacementSlot(PlacementSlotKind.TightSide, firstSide, 0), DenseExitHysteresisGapPx))
                 {
-                    case PlacementSlotKind.TightSide:
-                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalTightYShifts.Length)
-                        {
-                            prevX = tilePt.X + previousSlot.Side * sideOffset;
-                            prevY = preferredY + LocalTightYShifts[previousSlot.ShiftIndex] * shiftUnitY;
-                            validPrevIdx = true;
-                        }
-                        break;
-                    case PlacementSlotKind.Above:
-                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalHorizShifts.Length)
-                        {
-                            prevX = tilePt.X + (previousSlot.Side * LocalHorizShifts[previousSlot.ShiftIndex]) * shiftUnitX;
-                            prevY = aboveY;
-                            validPrevIdx = true;
-                        }
-                        break;
-                    case PlacementSlotKind.Below:
-                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalHorizShifts.Length)
-                        {
-                            prevX = tilePt.X + (previousSlot.Side * LocalHorizShifts[previousSlot.ShiftIndex]) * shiftUnitX;
-                            prevY = belowY;
-                            validPrevIdx = true;
-                        }
-                        break;
-                    case PlacementSlotKind.FarSide:
-                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalFarYShifts.Length)
-                        {
-                            prevX = tilePt.X + previousSlot.Side * sideOffset;
-                            prevY = preferredY + LocalFarYShifts[previousSlot.ShiftIndex] * shiftUnitY;
-                            validPrevIdx = true;
-                        }
-                        break;
+                    chosenSide = acceptedSide;
+                    chosenSlot = acceptedSlot;
+                    hasOverlap = false;
+                    return accepted;
                 }
-                bool hasSnappedPrev = previousOrigin.HasValue && IsFinite(previousOrigin.Left) && IsFinite(previousOrigin.Top);
+                if (previousSlot.Kind == PlacementSlotKind.TightSide && previousSlot.ShiftIndex != 0 &&
+                    TryLocalWithMargin(tilePt.X + previousSlot.Side * sideOffset, preferredY, previousSlot.Side, new PlacementSlot(PlacementSlotKind.TightSide, previousSlot.Side, 0), DenseExitHysteresisGapPx))
+                {
+                    chosenSide = acceptedSide;
+                    chosenSlot = acceptedSlot;
+                    hasOverlap = false;
+                    return accepted;
+                }
+
+                bool hasSnappedPrev = previousOrigin.CanRetainAtAnchor(tilePt);
                 bool preferSnappedPrev = hasSnappedPrev &&
                     (!validPrevIdx ||
                      Math.Abs(SnapLeft(prevX) - previousOrigin.Left) > 2f ||
@@ -1245,10 +1356,10 @@ namespace MonsterPathPredictor.Core
             public long Stamp;
             public float TileX, TileY, StackGap, CardGap, SideGapPx, Card0PrefY, MaxTetherPx, ViewW, ViewH;
             public int FirstSide;
-            public bool PrevValid, PrevHasSnapped;
+            public bool PrevValid, PrevHasSnapped, PrevHasAnchor, PrevIsEdgeGrazing;
             public PlacementSlotKind PrevKind;
             public int PrevSide, PrevShiftIndex;
-            public float PrevSnappedLeft, PrevSnappedTop;
+            public float PrevSnappedLeft, PrevSnappedTop, PrevAnchorX, PrevAnchorY;
             public int CardCount, ControlCount, MarkerCount, PlacedCount;
             public Point2[] CardSizes = Array.Empty<Point2>();
             public LayoutRect[] Controls = Array.Empty<LayoutRect>();
@@ -1283,7 +1394,10 @@ namespace MonsterPathPredictor.Core
                     if (PrevKind != prev.Kind || PrevSide != prev.Side || PrevShiftIndex != prev.ShiftIndex ||
                         PrevHasSnapped != prevOrigin.HasValue)
                         return false;
-                    if (PrevHasSnapped && (PrevSnappedLeft != prevOrigin.Left || PrevSnappedTop != prevOrigin.Top))
+                    if (PrevHasSnapped &&
+                        (PrevSnappedLeft != prevOrigin.Left || PrevSnappedTop != prevOrigin.Top ||
+                         PrevHasAnchor != prevOrigin.HasAnchor || PrevIsEdgeGrazing != prevOrigin.IsEdgeGrazing ||
+                         (PrevHasAnchor && (PrevAnchorX != prevOrigin.AnchorX || PrevAnchorY != prevOrigin.AnchorY))))
                         return false;
                 }
                 for (int i = 0; i < CardCount; i++)
@@ -1316,6 +1430,10 @@ namespace MonsterPathPredictor.Core
                 PrevHasSnapped = prev.IsValid && prevOrigin.HasValue;
                 PrevSnappedLeft = PrevHasSnapped ? prevOrigin.Left : 0f;
                 PrevSnappedTop = PrevHasSnapped ? prevOrigin.Top : 0f;
+                PrevHasAnchor = PrevHasSnapped && prevOrigin.HasAnchor;
+                PrevAnchorX = PrevHasAnchor ? prevOrigin.AnchorX : 0f;
+                PrevAnchorY = PrevHasAnchor ? prevOrigin.AnchorY : 0f;
+                PrevIsEdgeGrazing = PrevHasSnapped && prevOrigin.IsEdgeGrazing;
                 CardCount = s.CardCount;
                 EnsurePointCapacity(ref CardSizes, CardCount);
                 Array.Copy(s.CardSizesBuf, 0, CardSizes, 0, CardCount);
@@ -1538,6 +1656,12 @@ namespace MonsterPathPredictor.Core
                 {
                     MixHash64(ref h, FloatHashBits(prevOrigin.Left));
                     MixHash64(ref h, FloatHashBits(prevOrigin.Top));
+                    MixHash64(ref h, (prevOrigin.HasAnchor ? 2UL : 0UL) | (prevOrigin.IsEdgeGrazing ? 1UL : 0UL));
+                    if (prevOrigin.HasAnchor)
+                    {
+                        MixHash64(ref h, FloatHashBits(prevOrigin.AnchorX));
+                        MixHash64(ref h, FloatHashBits(prevOrigin.AnchorY));
+                    }
                 }
             }
             MixHash64(ref h, (ulong)s.CardCount);
@@ -1653,9 +1777,7 @@ namespace MonsterPathPredictor.Core
             chosenSlot = default;
             chosenOrigin = default;
             hadOverlap = true;
-            if (previousSlot.IsValid && previousOrigin.HasValue && (!IsFinite(previousOrigin.Left) || !IsFinite(previousOrigin.Top)))
-                previousOrigin = default;
-            else if (!previousSlot.IsValid)
+            if (!previousSlot.IsValid || !previousOrigin.CanRetainAtAnchor(tilePt))
                 previousOrigin = default;
             if (outCenters == null || !ValidateStackInputs(
                 tilePt, cardSizes, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx, viewW, viewH,
@@ -1792,13 +1914,40 @@ namespace MonsterPathPredictor.Core
             var sizesBuf = scratch.CardSizesBuf;
             var offsetsY = scratch.MemberOffsetsY;
 
+            float halfW = stackW * 0.5f;
+            float halfH = stackH * 0.5f;
+            float sideOffset = sideGapPx + halfW;
+            float vertOffset = Math.Max(14f, Math.Min(20f, sideGapPx)) + halfH;
+            float groupPrefY = card0PrefY - sizesBuf[0].Y * 0.5f + halfH;
+            float prefTop = (float)Math.Round(groupPrefY - halfH);
+            float shiftUnitY = stackH + cardGap;
+            float shiftUnitX = stackW + 6f;
+            float aboveY = tilePt.Y - vertOffset;
+            float belowY = tilePt.Y + vertOffset;
+
+            float SnapLeft(float cx) => Math.Max(minIntLeft, Math.Min(maxIntLeft, (float)Math.Round(cx - halfW)));
+            float SnapTop(float cy) => Math.Max(minIntTop, Math.Min(maxIntTop, (float)Math.Round(cy - halfH)));
+
+            bool IsAtDiscreteSlot(PlacementSlot slot, float left, float top)
+            {
+                return slot.IsValid &&
+                       TryComputeDiscreteSlotCenter(slot, tilePt, sideOffset, groupPrefY, aboveY, belowY, shiftUnitX, shiftUnitY, out float sx, out float sy) &&
+                       Math.Abs(SnapLeft(sx) - left) <= 0.5f &&
+                       Math.Abs(SnapTop(sy) - top) <= 0.5f;
+            }
+
             if (PlaceSameTileStackGroupInternal(
                 tilePt, preferredSide, cardSizes, stackGap, cardGap, sideGapPx, card0PrefY, maxTetherPx,
                 viewW, viewH, placed, reservedControls, markerRects, previousSlot,
                 outCenters, out groupBounds, out chosenSide, out chosenSlot, previousOrigin))
             {
-                chosenOrigin = new SnappedPlacementOrigin(groupBounds.XMin, groupBounds.YMin);
-                if (previousSlot.IsValid && previousOrigin.HasValue &&
+                bool fastGrazing = !IsAtDiscreteSlot(chosenSlot, groupBounds.XMin, groupBounds.YMin);
+                chosenOrigin = previousOrigin.WithRetainedOrigin(groupBounds.XMin, groupBounds.YMin, tilePt, fastGrazing);
+                bool reclaimedTight = chosenSlot.Kind == PlacementSlotKind.TightSide && chosenSlot.ShiftIndex == 0 &&
+                    (previousSlot.Kind == PlacementSlotKind.FarSide ||
+                     ((previousSlot.Kind == PlacementSlotKind.Above || previousSlot.Kind == PlacementSlotKind.Below) && previousSlot.ShiftIndex >= 3) ||
+                     (previousSlot.Kind == PlacementSlotKind.TightSide && previousSlot.ShiftIndex != 0));
+                if (!reclaimedTight && previousSlot.IsValid && previousOrigin.HasValue &&
                     (Math.Abs(groupBounds.XMin - previousOrigin.Left) > 4f ||
                      Math.Abs(groupBounds.YMin - previousOrigin.Top) > 4f) &&
                     AreSnappedMembersValidAndTethered(previousOrigin.Left, previousOrigin.Top, stackW, stackH, tilePt, cardSizes, stackGap, maxTetherPx, viewW, viewH))
@@ -1825,28 +1974,13 @@ namespace MonsterPathPredictor.Core
                         groupBounds = new LayoutRect(pl, pt, stackW, pBottom - pt);
                         chosenSide = previousSlot.Side;
                         chosenSlot = previousSlot;
-                        chosenOrigin = new SnappedPlacementOrigin(pl, pt);
+                        chosenOrigin = previousOrigin.WithRetainedOrigin(pl, pt, tilePt, isEdgeGrazing: true);
                     }
                 }
                 hadOverlap = false;
                 StoreInCache(true, false, chosenSide, chosenSlot, chosenOrigin, groupBounds);
                 return true;
             }
-
-            float halfW = stackW * 0.5f;
-            float halfH = stackH * 0.5f;
-
-            float sideOffset = sideGapPx + halfW;
-            float vertOffset = Math.Max(14f, Math.Min(20f, sideGapPx)) + halfH;
-            float groupPrefY = card0PrefY - sizesBuf[0].Y * 0.5f + halfH;
-            float prefTop = (float)Math.Round(groupPrefY - halfH);
-            float shiftUnitY = stackH + cardGap;
-            float shiftUnitX = stackW + 6f;
-            float aboveY = tilePt.Y - vertOffset;
-            float belowY = tilePt.Y + vertOffset;
-
-            float SnapLeft(float cx) => Math.Max(minIntLeft, Math.Min(maxIntLeft, (float)Math.Round(cx - halfW)));
-            float SnapTop(float cy) => Math.Max(minIntTop, Math.Min(maxIntTop, (float)Math.Round(cy - halfH)));
 
             bool hasBest = false;
             double bestCtrlOverlap = double.PositiveInfinity;
@@ -2009,8 +2143,16 @@ namespace MonsterPathPredictor.Core
                     return;
                 }
 
-                if (!bestIsPrev && edgeDist < bestEdgeDist - 0.5f)
+                if ((!bestIsPrev && edgeDist < bestEdgeDist - 0.5f) ||
+                    (bestIsPrev && !isPrev &&
+                     ctrlOverlap <= bestCtrlOverlap + 1e-3 &&
+                     markerOverlap <= bestMarkerOverlap + 0.5 &&
+                     cardOverlap <= bestCardOverlap + 0.5 &&
+                     (!bestPaddedClear || paddedClear) &&
+                     edgeDist < bestEdgeDist - 24f))
+                {
                     AcceptBest(ctrlOverlap, markerOverlap, cardOverlap, paddedClear, edgeDist, l, t, sideTag, slot, isPrev);
+                }
             }
 
             void ConsiderSnapped(float l, float t, int sideTag, PlacementSlot slot, bool isPrev)
@@ -2198,43 +2340,9 @@ namespace MonsterPathPredictor.Core
 
             if (previousSlot.IsValid)
             {
-                float prevX = 0f, prevY = 0f;
-                bool validPrevIdx = false;
-                switch (previousSlot.Kind)
-                {
-                    case PlacementSlotKind.TightSide:
-                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalTightYShifts.Length)
-                        {
-                            prevX = tilePt.X + previousSlot.Side * sideOffset;
-                            prevY = groupPrefY + LocalTightYShifts[previousSlot.ShiftIndex] * shiftUnitY;
-                            validPrevIdx = true;
-                        }
-                        break;
-                    case PlacementSlotKind.Above:
-                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalHorizShifts.Length)
-                        {
-                            prevX = tilePt.X + (previousSlot.Side * LocalHorizShifts[previousSlot.ShiftIndex]) * shiftUnitX;
-                            prevY = aboveY;
-                            validPrevIdx = true;
-                        }
-                        break;
-                    case PlacementSlotKind.Below:
-                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalHorizShifts.Length)
-                        {
-                            prevX = tilePt.X + (previousSlot.Side * LocalHorizShifts[previousSlot.ShiftIndex]) * shiftUnitX;
-                            prevY = belowY;
-                            validPrevIdx = true;
-                        }
-                        break;
-                    case PlacementSlotKind.FarSide:
-                        if (previousSlot.ShiftIndex >= 0 && previousSlot.ShiftIndex < LocalFarYShifts.Length)
-                        {
-                            prevX = tilePt.X + previousSlot.Side * sideOffset;
-                            prevY = groupPrefY + LocalFarYShifts[previousSlot.ShiftIndex] * shiftUnitY;
-                            validPrevIdx = true;
-                        }
-                        break;
-                }
+                bool validPrevIdx = TryComputeDiscreteSlotCenter(
+                    previousSlot, tilePt, sideOffset, groupPrefY, aboveY, belowY, shiftUnitX, shiftUnitY,
+                    out float prevX, out float prevY);
                 bool preferSnappedPrev = previousOrigin.HasValue &&
                     (!validPrevIdx ||
                      Math.Abs(SnapLeft(prevX) - previousOrigin.Left) > 2f ||
@@ -2349,7 +2457,8 @@ namespace MonsterPathPredictor.Core
             hadOverlap = bestCtrlOverlap > 0.0 || bestMarkerOverlap > 0.0 || bestCardOverlap > 0.0;
             chosenSide = bestSide;
             chosenSlot = bestSlot;
-            chosenOrigin = new SnappedPlacementOrigin(bestLeft, bestTop);
+            bool bestGrazing = !bestPaddedClear || !IsAtDiscreteSlot(bestSlot, bestLeft, bestTop);
+            chosenOrigin = previousOrigin.WithRetainedOrigin(bestLeft, bestTop, tilePt, bestGrazing);
             float cursorYOut = bestTop;
             float outBottom = bestTop + stackH;
             for (int i = 0; i < cardCount; i++)
@@ -3053,13 +3162,31 @@ namespace MonsterPathPredictor.Core
                 if (TryCandidate(r.CenterX, r.YMax + halfH + gapPx)) { hasOverlap = false; return bestCenter; }
             }
 
+            float maxAdjDx = stepX * 4f;
+            float maxAdjDy = stepY * 5f;
+            float prefLeft = prefCenter.X - halfW;
+            float prefRight = prefCenter.X + halfW;
+            float prefTop = prefCenter.Y - halfH;
+            float prefBottom = prefCenter.Y + halfH;
             for (int i = 0; i < reservedCount; i++)
             {
                 var r = reserved[i];
-                if (TryCandidate(r.XMin - halfW - hGap, r.CenterY)) { hasOverlap = false; return bestCenter; }
-                if (TryCandidate(r.XMax + halfW + hGap, r.CenterY)) { hasOverlap = false; return bestCenter; }
-                if (TryCandidate(r.CenterX, r.YMax + halfH + gapPx)) { hasOverlap = false; return bestCenter; }
-                if (TryCandidate(r.CenterX, r.YMin - halfH - gapPx)) { hasOverlap = false; return bestCenter; }
+                bool overlapsPref = prefLeft < r.XMax + 2f && prefRight > r.XMin - 2f &&
+                                    prefTop < r.YMax + gapPx && prefBottom > r.YMin - gapPx;
+                bool nearPref = r.XMin - prefCenter.X <= maxAdjDx && prefCenter.X - r.XMax <= maxAdjDx &&
+                                r.YMin - prefCenter.Y <= maxAdjDy && prefCenter.Y - r.YMax <= maxAdjDy;
+                if (!overlapsPref && !nearPref)
+                    continue;
+                bool TryReservedAdj(float cx, float cy)
+                {
+                    if (!overlapsPref && (Math.Abs(cx - prefCenter.X) > maxAdjDx || Math.Abs(cy - prefCenter.Y) > maxAdjDy))
+                        return false;
+                    return TryCandidate(cx, cy);
+                }
+                if (TryReservedAdj(r.XMin - halfW - hGap, r.CenterY)) { hasOverlap = false; return bestCenter; }
+                if (TryReservedAdj(r.XMax + halfW + hGap, r.CenterY)) { hasOverlap = false; return bestCenter; }
+                if (TryReservedAdj(r.CenterX, r.YMax + halfH + gapPx)) { hasOverlap = false; return bestCenter; }
+                if (TryReservedAdj(r.CenterX, r.YMin - halfH - gapPx)) { hasOverlap = false; return bestCenter; }
             }
 
             hasOverlap = bestScore > 0f;

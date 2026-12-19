@@ -250,6 +250,8 @@ namespace MonsterPathPredictor.Tests
             finally
             {
                 MonsterPathPredictor.Runtime.PlatformProfile.ResetTestOverrides();
+                CesiumLoader.SDK.Configuration.ModConfig.ClearCache();
+                MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }

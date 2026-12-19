@@ -195,6 +195,8 @@ namespace MonsterPathPredictor.Tests
             finally
             {
                 PlatformProfile.ResetTestOverrides();
+                ModConfig.ClearCache();
+                PredictorConfig.ResetCoordinatorForTests();
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }
@@ -232,6 +234,8 @@ namespace MonsterPathPredictor.Tests
             finally
             {
                 PlatformProfile.ResetTestOverrides();
+                ModConfig.ClearCache();
+                PredictorConfig.ResetCoordinatorForTests();
                 try { Directory.Delete(tempDir, recursive: true); } catch { }
             }
         }

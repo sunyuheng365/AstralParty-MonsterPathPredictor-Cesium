@@ -3,6 +3,7 @@ using Xunit;
 
 namespace MonsterPathPredictor.Tests
 {
+    [Collection("PlatformProfileState")]
     public class ConfigMigrationLogicTests
     {
         private static string FakeNormalizeKey(string raw)

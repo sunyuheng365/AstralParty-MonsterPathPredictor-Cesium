@@ -11,6 +11,7 @@ using Xunit;
 
 namespace MonsterPathPredictor.Tests
 {
+    [Collection("PlatformProfileState")]
     public sealed class CodexTenRoundsRegressionTests
     {
         private static BoardGraph BuildBranchBoard()

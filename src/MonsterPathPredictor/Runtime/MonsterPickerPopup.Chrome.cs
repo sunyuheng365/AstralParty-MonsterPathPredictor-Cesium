@@ -28,12 +28,13 @@ namespace MonsterPathPredictor.Runtime
 
             try
             {
+            bool isTouchDragOnly = PlatformProfile.IsTouchPrimary;
             _root = new GComponent
             {
                 name = "MonsterPathPredictor.PickerPopup",
                 touchable = true,
                 opaque = true,
-                draggable = false,
+                draggable = !isTouchDragOnly,
                 sortingOrder = 2200,
                 visible = IsOpen && !_suppressedByViewport
             };
@@ -59,24 +60,27 @@ namespace MonsterPathPredictor.Runtime
             _headerLine = new GGraph { touchable = false };
             _root.AddChild(_headerLine);
 
-            // Title-bar-only drag handle so scrolling/tapping list rows or steppers never drags the popup on touchscreens.
-            // Must be opaque=true so FairyGUI hit-tests the empty header bounds without requiring child graphics.
-            _headerDragHandle = new GComponent
+            // On touchscreens, use a title-bar-only drag handle so tapping list rows or steppers never drags the popup;
+            // desktop keeps _root.draggable = true unchanged. Must be opaque=true so FairyGUI hit-tests empty bounds.
+            if (isTouchDragOnly)
             {
-                name = "MonsterPathPredictor.HeaderDragHandle",
-                touchable = true,
-                opaque = true
-            };
-            _headerDragHandle.SetXY(0f, 0f);
-            _headerDragHandle.SetSize(PanelWidth - 36f, HeaderHeight);
-            _headerDragHandle.onTouchBegin.Add(ctx =>
-            {
-                if (_root == null || _root.isDisposed) return;
-                if (ctx != null && ctx.inputEvent != null && ctx.inputEvent.button > 0) return;
-                int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : -1;
-                try { _root.StartDrag(tid); } catch { }
-            });
-            _root.AddChild(_headerDragHandle);
+                _headerDragHandle = new GComponent
+                {
+                    name = "MonsterPathPredictor.HeaderDragHandle",
+                    touchable = true,
+                    opaque = true
+                };
+                _headerDragHandle.SetXY(0f, 0f);
+                _headerDragHandle.SetSize(PanelWidth - 36f, HeaderHeight);
+                _headerDragHandle.onTouchBegin.Add(ctx =>
+                {
+                    if (_root == null || _root.isDisposed) return;
+                    if (ctx != null && ctx.inputEvent != null && ctx.inputEvent.button > 0) return;
+                    int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : -1;
+                    try { _root.StartDrag(tid); } catch { }
+                });
+                _root.AddChild(_headerDragHandle);
+            }
 
             _titleText = new GTextField
             {

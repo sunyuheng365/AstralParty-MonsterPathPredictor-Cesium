@@ -500,7 +500,7 @@ namespace MonsterPathPredictor.Runtime
             _skillQueueOverflows.CopyToAndClear(_drainSkillOverflowsBuf);
             _landBuffQueueOverflows.CopyToAndClear(_drainLandBuffOverflowsBuf);
             _turnQueueOverflows.CopyToAndClear(_drainTurnOverflowsBuf);
-            while (_skillQueue.TryDequeue(out var sk)) _drainSkillCastsBuf.Add(sk);
+            while (_skillQueue.Count > 0) _drainSkillCastsBuf.Add(_skillQueue.Dequeue());
             while (_landBuffUpdateQueue.Count > 0) _drainLandBuffsBuf.Add(_landBuffUpdateQueue.Dequeue());
             while (_movePromptQueue.Count > 0) _drainMovePromptsBuf.Add(_movePromptQueue.Dequeue());
         }
@@ -1093,7 +1093,8 @@ namespace MonsterPathPredictor.Runtime
                 long seq = ++_nextEventSeq;
                 if (_skillQueue.Count >= MaxQueuedEvents)
                 {
-                    if (_skillQueue.TryDequeue(out var droppedSk) && droppedSk != null)
+                    var droppedSk = _skillQueue.Count > 0 ? _skillQueue.Dequeue() : null;
+                    if (droppedSk != null)
                     {
                         RecordStreamOverflowLocked(
                             _skillQueueOverflows,

@@ -582,7 +582,8 @@ namespace MonsterPathPredictor.Runtime
             int capturedLayoutGen = _currentLayoutGen;
             int capturedSpawnSeq = st.SpawnSequence;
             bool capturedExpectedDeselect = isSelected;
-            row.onRollOver.Add(() => DrawRowBg(bg, rowW, rowHeight, isSelected, hasActed, isActing, hovered: true));
+            if (!PlatformProfile.IsTouchScreen)
+                row.onRollOver.Add(() => DrawRowBg(bg, rowW, rowHeight, isSelected, hasActed, isActing, hovered: true));
             row.onRollOut.Add(() => DrawRowBg(bg, rowW, rowHeight, isSelected, hasActed, isActing, hovered: false));
             row.onClick.Add(() =>
             {

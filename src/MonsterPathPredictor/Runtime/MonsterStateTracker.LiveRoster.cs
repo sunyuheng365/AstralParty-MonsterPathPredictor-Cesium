@@ -390,7 +390,10 @@ namespace MonsterPathPredictor.Runtime
                 {
                     if (_placeQueue.Count > 0) return true;
                 }
-                if (!_skillQueue.IsEmpty) return true;
+                lock (_eventOrderLock)
+                {
+                    if (_skillQueue.Count > 0) return true;
+                }
             }
             return false;
         }

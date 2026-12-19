@@ -337,7 +337,7 @@ namespace MonsterPathPredictor.Runtime
                     {
                         var curTone = settings != null
                             ? PredictorSettings.NormalizeLandingCardGlassTone(settings.LandingCardGlassTone)
-                            : LandingCardGlassTone.White;
+                            : (PlatformProfile.IsMobile ? LandingCardGlassTone.Gray : LandingCardGlassTone.White);
                         var curStyle = settings != null
                             ? PredictorSettings.NormalizeLandingCardStyle(settings.LandingCardStyle)
                             : LandingCardVisualStyle.Default;

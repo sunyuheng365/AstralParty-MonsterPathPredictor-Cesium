@@ -221,15 +221,20 @@ namespace MonsterPathPredictor.Runtime
                     case PopupPagination.VirtualRowKind.BoardPickToggle:
                     {
                         bool armed = hasLivingSelected && sandbox.BoardPickArmed;
+                        bool isTouchUi = PlatformProfile.IsTouchPrimary;
                         long capturedOwnerId = selectedPlayer != null ? selectedPlayer.PlayerId : 0L;
                         if (contentW >= 180f && item.Height >= 18f)
                         {
                             string swLabel = !hasLivingSelected
                                 ? "暂无存活角色可移位"
-                                : (armed ? "右键棋盘任意格移位 · 已开启" : "右键点棋盘格快速移位");
+                                : (isTouchUi
+                                    ? (armed ? "点击棋盘任意格移位 · 已开启" : "点击棋盘格快速移位")
+                                    : (armed ? "右键棋盘任意格移位 · 已开启" : "右键点棋盘格快速移位"));
                             string swShortLabel = !hasLivingSelected
                                 ? "暂无可移位角色"
-                                : (armed ? "右键棋盘移位·开" : "右键棋盘移位·关");
+                                : (isTouchUi
+                                    ? (armed ? "点格移位·开" : "点格移位·关")
+                                    : (armed ? "右键棋盘移位·开" : "右键棋盘移位·关"));
                             var swRow = BuildSwitchRow(
                                 swLabel,
                                 swShortLabel,
@@ -245,9 +250,13 @@ namespace MonsterPathPredictor.Runtime
                         {
                             string[] toggleCands = !hasLivingSelected
                                 ? new[] { "暂无可移位角色", "不可移位", "无活人" }
-                                : (armed
-                                    ? new[] { "● 右键棋盘移位·开", "● 右键移位·开", "●右选" }
-                                    : new[] { "○ 右键棋盘移位·关", "○ 右键移位·关", "○右选" });
+                                : (isTouchUi
+                                    ? (armed
+                                        ? new[] { "● 点格移位·开", "● 点移·开", "●点选" }
+                                        : new[] { "○ 点格移位·关", "○ 点移·关", "○点选" })
+                                    : (armed
+                                        ? new[] { "● 右键棋盘移位·开", "● 右键移位·开", "●右选" }
+                                        : new[] { "○ 右键棋盘移位·关", "○ 右键移位·关", "○右选" }));
                             int btnFont = (contentW < 100f || item.Height < 15f) ? Math.Max(8, Math.Min(10, (int)Math.Max(8f, item.Height - 2f))) : 11;
                             var pickBtn = CreateStyledButton(
                                 toggleCands[toggleCands.Length - 1],
@@ -491,7 +500,8 @@ namespace MonsterPathPredictor.Runtime
 
             if (enabled)
             {
-                row.onRollOver.Add(() => DrawRound(bg, w, h, RadiusCard, hoverFill, hoverBorder));
+                if (!PlatformProfile.IsTouchScreen)
+                    row.onRollOver.Add(() => DrawRound(bg, w, h, RadiusCard, hoverFill, hoverBorder));
                 row.onRollOut.Add(() => DrawRound(bg, w, h, RadiusCard, fill, border));
                 row.onClick.Add(() => onClick?.Invoke());
             }
@@ -696,7 +706,8 @@ namespace MonsterPathPredictor.Runtime
                 long capturedId = player.PlayerId;
                 int capturedMatchGen = _currentMatchGen;
                 int capturedLayoutGen = sandbox.LayoutGeneration;
-                row.onRollOver.Add(() => DrawPlayerRowBg(bg, rowW, rowH, isSelected, hasVirt, player.IsAlive, hovered: true));
+                if (!PlatformProfile.IsTouchScreen)
+                    row.onRollOver.Add(() => DrawPlayerRowBg(bg, rowW, rowH, isSelected, hasVirt, player.IsAlive, hovered: true));
                 row.onRollOut.Add(() => DrawPlayerRowBg(bg, rowW, rowH, isSelected, hasVirt, player.IsAlive, hovered: false));
                 row.onClick.Add(() => VirtualPlayerSelected?.Invoke(capturedId, capturedMatchGen, capturedLayoutGen));
             }

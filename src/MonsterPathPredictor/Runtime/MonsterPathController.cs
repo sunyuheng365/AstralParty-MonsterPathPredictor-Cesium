@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using CesiumLoader.SDK.Engine;
 using CesiumLoader.SDK.Events;
 using CesiumLoader.SDK.Mods;
@@ -30,6 +29,7 @@ namespace MonsterPathPredictor.Runtime
         private readonly DashedOverlayRenderer _renderer = new DashedOverlayRenderer();
         private readonly AssaultGateRiskOverlay _pursuitRiskOverlay = new AssaultGateRiskOverlay();
         private readonly VirtualPlayerSandbox _virtualSandbox = new VirtualPlayerSandbox();
+        private readonly MobileOverlayBridge _mobileOverlayBridge = new MobileOverlayBridge();
         private readonly StylePendingPatch _pendingStylePatch = new StylePendingPatch();
         private readonly PlanSignatureCache _planCache = new PlanSignatureCache();
         private readonly LandingThreatCache _landingThreatCache = new LandingThreatCache();
@@ -66,6 +66,7 @@ namespace MonsterPathPredictor.Runtime
         private bool _awaitingPostLayoutUnitSync;
         private bool _lastSnapshotInvalid;
         private bool _savingSelfConfig;
+        private bool _stopped;
         private bool _inSelectionCommit;
         private int _activeBattleSceneHandle = -1;
         private int _popupDataRevision = 1;
@@ -74,7 +75,7 @@ namespace MonsterPathPredictor.Runtime
 
         private static double MonotonicSeconds()
         {
-            return Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+            return PlatformProfile.MonotonicSeconds();
         }
 
         public override string Name => "怪物寻路预测";
@@ -112,6 +113,19 @@ namespace MonsterPathPredictor.Runtime
 
             UpdateEvents.LateUpdate += DrawAndTrack;
             Context?.RegisterCleanup(Stop);
+            _stopped = false;
+            if (_mobileOverlayBridge.TryRegister(
+                    getEnabled: () => _settings.Enabled,
+                    setEnabled: SetEnabledFromOverlay,
+                    getPopupOpen: () => !_stopped && _popup.IsOpen,
+                    setPopupOpen: SetPopupOpenFromOverlay,
+                    togglePopup: () => { if (!_stopped) OnPopupTouchEntryToggleRequested(); },
+                    getLandingHints: () => _settings.ShowLandingThreatHints,
+                    setLandingHints: v => { if (!_stopped) OnStyleMutationRequested(s => s.ShowLandingThreatHints = v); },
+                    clearPreview: ClearPreviewFromOverlay))
+            {
+                Log.Info("已向 CesiumOverlayMod 注册悬浮快捷开关与模组菜单项。");
+            }
             Log.Info("怪物寻路预测已启用：点击怪物模型任意处或按 " + _settings.PickerHotkey +
                      " 弹窗选怪/虚拟走位/自定义样式（延伸 " + _settings.PreviewSteps + " 格，按 " + _settings.ClearHotkey + " 取消）。");
         }
@@ -229,6 +243,7 @@ namespace MonsterPathPredictor.Runtime
 
         private void Stop()
         {
+            _stopped = true;
             UpdateEvents.LateUpdate -= DrawAndTrack;
             _popup.MonsterSelected -= OnPopupMonsterSelected;
             _popup.ClearRequested -= OnPopupClearRequested;
@@ -254,6 +269,96 @@ namespace MonsterPathPredictor.Runtime
             // D5-M2: Route touch-only picker entry through the exact same gesture-cancellation & popup toggle path as F10.
             _picker.CancelPendingPointer();
             _popup.Toggle();
+        }
+
+        private void SetEnabledFromOverlay(bool enabled)
+        {
+            if (_stopped || _settings.Enabled == enabled) return;
+            var prev = _settings;
+            bool saveOk;
+            PredictorSettings merged;
+            try
+            {
+                _savingSelfConfig = true;
+                saveOk = PredictorConfig.SetEnabledAndPersist(Config, enabled, _pendingStylePatch, out merged);
+            }
+            finally
+            {
+                _savingSelfConfig = false;
+            }
+            if (merged != null)
+            {
+                _settings = merged;
+            }
+            else
+            {
+                var updated = _settings.Clone();
+                updated.Enabled = enabled;
+                _settings = updated;
+            }
+            _popup.SetStyleSaveFailed(!saveOk || _pendingStylePatch.HasPending);
+            _needsUnitSync = true;
+            if (!_settings.PlanInputsEqual(prev)) MarkPlanInputsChanged();
+            _popupDataRevision++;
+            _popup.Invalidate();
+            if (!_settings.Enabled)
+            {
+                if (_sessionStarted || _selectedMonsterId != 0 || _board != null || _popup.IsOpen)
+                    ResetBattleState();
+                else
+                    _tracker.SetEventCollectionEnabled(false);
+            }
+            Log.Info("已从悬浮菜单切换模组开关：enabled=" + _settings.Enabled + (saveOk ? "" : "（写入配置失败）"));
+        }
+
+        private void SetPopupOpenFromOverlay(bool open)
+        {
+            if (_stopped) return;
+            _picker.CancelPendingPointer();
+            if (open)
+            {
+                if (!_settings.Enabled) return;
+                _popup.Show();
+            }
+            else
+            {
+                _popup.Hide();
+            }
+        }
+
+        private void ClearPreviewFromOverlay()
+        {
+            if (_stopped) return;
+            _picker.CancelPendingPointer();
+            ClearSelectionAndOverlay();
+            if (_virtualSandbox.HasAnyState || _virtualSandbox.BoardPickArmed)
+            {
+                _virtualSandbox.ResetAll(disarmBoardPick: true);
+                MarkPlanInputsChanged();
+            }
+            _popupDataRevision++;
+            _popup.Invalidate();
+        }
+
+        private void OnTouchVirtualPickDone()
+        {
+            if (_stopped) return;
+            _picker.CancelPendingPointer();
+            _virtualSandbox.SetBoardPickArmed(false, _players);
+            _popupDataRevision++;
+            _popup.Invalidate();
+        }
+
+        private string GetVirtualSeatLabel(long playerId)
+        {
+            if (playerId == 0 || _players == null) return string.Empty;
+            for (int i = 0; i < _players.Count; i++)
+            {
+                var p = _players[i];
+                if (p != null && p.PlayerId == playerId)
+                    return !string.IsNullOrEmpty(p.SeatTag) ? p.SeatTag : (p.Name ?? string.Empty);
+            }
+            return string.Empty;
         }
 
         private void MarkPlanInputsChanged(bool forceReplan = false, bool affectsLandingThreats = true)
@@ -578,6 +683,11 @@ namespace MonsterPathPredictor.Runtime
             _virtualSandbox.SetBoardPickArmed(armed, _players);
             _popupDataRevision++;
             _popup.Invalidate();
+            if (armed && _virtualSandbox.BoardPickArmed && PlatformProfile.IsTouchPrimary)
+            {
+                _picker.CancelPendingPointer();
+                _popup.Hide();
+            }
         }
 
         private void OnStyleMutationRequested(Action<PredictorSettings> mutate)
@@ -588,7 +698,8 @@ namespace MonsterPathPredictor.Runtime
 
         private void OnStyleResetRequested()
         {
-            ApplyStyleMutation(s => s.ResetStyleToDefaults(), isFullReset: true);
+            var defaultTone = PlatformProfile.IsMobile ? LandingCardGlassTone.Gray : LandingCardGlassTone.White;
+            ApplyStyleMutation(s => s.ResetStyleToDefaults(defaultTone), isFullReset: true);
         }
 
         private void ApplyStyleMutation(Action<PredictorSettings> mutate, bool isFullReset = false)
@@ -950,6 +1061,7 @@ namespace MonsterPathPredictor.Runtime
                     _pursuitRiskOverlay.HideAll();
                     _popup.SetTemporarilyHidden(true);
                     _popup.SyncTouchEntryButton(false);
+                    _popup.SyncTouchVirtualPickBar(false, null, null);
                     _needsUnitSync = true;
                     return;
                 }
@@ -1124,6 +1236,7 @@ namespace MonsterPathPredictor.Runtime
                 }
 
                 _popup.SetTemporarilyHidden(false);
+                _popup.SuppressTouchEntryForExternalOverlay = _mobileOverlayBridge.IsOverlayUiAvailable;
                 _popup.SyncTouchEntryButton(true);
 
                 var layer = _renderer.EnsureLayer();
@@ -1136,6 +1249,10 @@ namespace MonsterPathPredictor.Runtime
                 }
 
                 bool virtualPickArmed = _virtualSandbox.BoardPickArmed && _virtualSandbox.SelectedPlayerId != 0;
+                _popup.SyncTouchVirtualPickBar(
+                    virtualPickArmed && PlatformProfile.IsTouchPrimary,
+                    GetVirtualSeatLabel(_virtualSandbox.SelectedPlayerId),
+                    OnTouchVirtualPickDone);
                 bool selectionChanged = _picker.ProcessInput(
                     layer,
                     camera,
@@ -1847,6 +1964,7 @@ namespace MonsterPathPredictor.Runtime
             _picker.CancelPendingPointer();
             _popup.CancelPendingPress();
             try { _popup.SyncTouchEntryButton(false); } catch { }
+            try { _popup.SyncTouchVirtualPickBar(false, null, null); } catch { }
             try { _popup.Hide(); } catch { }
             _board = null;
             _boardScanIncomplete = false;

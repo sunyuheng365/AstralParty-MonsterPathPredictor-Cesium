@@ -33,7 +33,7 @@ namespace MonsterPathPredictor.Runtime
                 name = "MonsterPathPredictor.PickerPopup",
                 touchable = true,
                 opaque = true,
-                draggable = true,
+                draggable = false,
                 sortingOrder = 2200,
                 visible = IsOpen && !_suppressedByViewport
             };
@@ -58,6 +58,25 @@ namespace MonsterPathPredictor.Runtime
 
             _headerLine = new GGraph { touchable = false };
             _root.AddChild(_headerLine);
+
+            // Title-bar-only drag handle so scrolling/tapping list rows or steppers never drags the popup on touchscreens.
+            // Must be opaque=true so FairyGUI hit-tests the empty header bounds without requiring child graphics.
+            _headerDragHandle = new GComponent
+            {
+                name = "MonsterPathPredictor.HeaderDragHandle",
+                touchable = true,
+                opaque = true
+            };
+            _headerDragHandle.SetXY(0f, 0f);
+            _headerDragHandle.SetSize(PanelWidth - 36f, HeaderHeight);
+            _headerDragHandle.onTouchBegin.Add(ctx =>
+            {
+                if (_root == null || _root.isDisposed) return;
+                if (ctx != null && ctx.inputEvent != null && ctx.inputEvent.button > 0) return;
+                int tid = (ctx != null && ctx.inputEvent != null) ? ctx.inputEvent.touchId : -1;
+                try { _root.StartDrag(tid); } catch { }
+            });
+            _root.AddChild(_headerDragHandle);
 
             _titleText = new GTextField
             {
@@ -374,6 +393,11 @@ namespace MonsterPathPredictor.Runtime
             float closeW = panelW < 100f ? 14f : (panelW < 200f ? 22f : 28f);
             PopupPagination.ClampChildVertical(layout.HeaderH, (layout.HeaderH - 24f) * 0.5f, Math.Min(24f, Math.Max(1f, layout.HeaderH - 4f)), out float closeY, out float closeH);
             float closeX = Math.Max(padX, panelW - padX - closeW);
+            if (_headerDragHandle != null && !_headerDragHandle.isDisposed)
+            {
+                _headerDragHandle.SetXY(0f, 0f);
+                _headerDragHandle.SetSize(Math.Max(1f, closeX), Math.Max(1f, layout.HeaderH));
+            }
             var closeSkin = GetSkin(_closeBtn);
             if (closeSkin != null && closeSkin.Label != null)
             {
@@ -394,8 +418,11 @@ namespace MonsterPathPredictor.Runtime
             _titleText.visible = titleW >= 12f && titleH >= 6f;
 
             string safeHotkey = string.IsNullOrEmpty(hotkey) ? "F10" : hotkey;
-            bool showChip = panelW >= 220f && layout.HeaderH >= 28f;
-            string titleStr = showChip ? "怪物寻路" : (panelW < 100f ? safeHotkey : ("怪物寻路 [" + safeHotkey + "]"));
+            bool isTouchUi = PlatformProfile.IsTouchPrimary;
+            bool showChip = !isTouchUi && panelW >= 220f && layout.HeaderH >= 28f;
+            string titleStr = isTouchUi
+                ? "怪物寻路"
+                : (showChip ? "怪物寻路" : (panelW < 100f ? safeHotkey : ("怪物寻路 [" + safeHotkey + "]")));
             FitSingleLineText(_titleText, titleStr, titleW);
             if (_hotkeyChip != null && !_hotkeyChip.isDisposed)
             {
@@ -739,6 +766,8 @@ namespace MonsterPathPredictor.Runtime
             }
             catch { }
             _hookedStage = null;
+            _touchVirtualPickDoneCallback = null;
+            DisposeTouchVirtualPickBar();
             if (_touchEntryBtn != null)
             {
                 try { _touchEntryBtn.Dispose(); } catch { }
@@ -752,6 +781,7 @@ namespace MonsterPathPredictor.Runtime
             }
             _panelBg = null;
             _headerBg = null;
+            _headerDragHandle = null;
             _headerLine = null;
             _accentLine = null;
             _titleText = null;

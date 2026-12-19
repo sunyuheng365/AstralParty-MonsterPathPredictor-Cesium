@@ -370,11 +370,14 @@ namespace MonsterPathPredictor.Runtime
             btn.data = skin;
             skin.Redraw();
 
-            btn.onRollOver.Add(() =>
+            if (!PlatformProfile.IsTouchScreen)
             {
-                skin.Hover = true;
-                skin.Redraw();
-            });
+                btn.onRollOver.Add(() =>
+                {
+                    skin.Hover = true;
+                    skin.Redraw();
+                });
+            }
             btn.onRollOut.Add(() =>
             {
                 skin.Hover = false;

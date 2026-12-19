@@ -15,6 +15,7 @@ namespace MonsterPathPredictor.Tests
     /// (<c>SortedDictionary`2</c> and <c>SortedSet`1</c>, including nested types) and that explicit key-sorting
     /// replacements preserve exact traversal order, truncation cutoffs, and probability semantics.
     /// </summary>
+    [Collection("PlatformProfileState")]
     public sealed class LoaderCompatibilityHotfixTests
     {
         private static bool IsMissingGameRuntimeSortedTypeChain(
@@ -77,6 +78,33 @@ namespace MonsterPathPredictor.Tests
             return $"[{rootScopeName}] {full}";
         }
 
+        private static List<(string ParentFullName, string MemberName)> ReadPeMemberReferences(string assemblyPath)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(assemblyPath));
+            Assert.True(File.Exists(assemblyPath), $"Compiled assembly not found: {assemblyPath}");
+
+            using var fs = new FileStream(assemblyPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var pe = new PEReader(fs);
+            var md = pe.GetMetadataReader();
+
+            var result = new List<(string, string)>();
+            foreach (var handle in md.MemberReferences)
+            {
+                var mr = md.GetMemberReference(handle);
+                string memberName = md.GetString(mr.Name);
+                string parentName = string.Empty;
+                if (mr.Parent.Kind == HandleKind.TypeReference)
+                {
+                    var tr = md.GetTypeReference((TypeReferenceHandle)mr.Parent);
+                    string ns = md.GetString(tr.Namespace);
+                    string tn = md.GetString(tr.Name);
+                    parentName = string.IsNullOrEmpty(ns) ? tn : ns + "." + tn;
+                }
+                result.Add((parentName, memberName));
+            }
+            return result;
+        }
+
         [Fact]
         public void CompiledAssembly_HasNoMissingGameRuntimeSortedTypeRefs()
         {
@@ -120,6 +148,112 @@ namespace MonsterPathPredictor.Tests
             Assert.True(hits.Count == 0,
                 "Game-runtime-missing BCL sorted container TypeRef(s) found in compiled assembly: " + string.Join("; ", hits));
         }
+
+        [Fact]
+        public void CompiledAssembly_HasNoMobileDisallowedBclRefs()
+        {
+#if HAS_GAME_REFS
+            var targetAsm = typeof(MonsterPathEngine).Assembly;
+            Assert.Equal("MonsterPathPredictor", targetAsm.GetName().Name);
+
+            var typeRefChains = ReadPeTypeReferenceChains(targetAsm.Location);
+            var bannedTypes = new HashSet<(string Namespace, string Name)>
+            {
+                ("System.Runtime.CompilerServices", "ConditionalWeakTable`2"),
+                ("System.Diagnostics", "Stopwatch"),
+                ("System", "Action`5"),
+                ("System.Collections.Concurrent", "ConcurrentQueue`1"),
+                ("System.Collections.Concurrent", "ConcurrentDictionary`2")
+            };
+
+            var typeHits = new List<string>();
+            foreach (var entry in typeRefChains)
+            {
+                if (string.Equals(entry.RootScopeKind, nameof(HandleKind.AssemblyReference), StringComparison.Ordinal) &&
+                    entry.ChainTopDown.Count > 0 &&
+                    bannedTypes.Contains(entry.ChainTopDown[0]))
+                {
+                    typeHits.Add(FormatTypeRefChain(entry.RootScopeName, entry.ChainTopDown));
+                }
+            }
+            Assert.True(typeHits.Count == 0,
+                "Mobile/AOT-disallowed BCL TypeRef(s) found in compiled assembly: " + string.Join("; ", typeHits));
+
+            var memberRefs = ReadPeMemberReferences(targetAsm.Location);
+            var memberHits = new List<string>();
+            foreach (var m in memberRefs)
+            {
+                if (string.Equals(m.ParentFullName, "System.Reflection.Assembly", StringComparison.Ordinal) &&
+                    string.Equals(m.MemberName, "GetType", StringComparison.Ordinal))
+                {
+                    memberHits.Add(m.ParentFullName + "::" + m.MemberName);
+                }
+            }
+            Assert.True(memberHits.Count == 0,
+                "HybridCLR-stripped MemberRef(s) found in compiled assembly: " + string.Join("; ", memberHits));
+#endif
+        }
+
+#if HAS_GAME_REFS
+        [Fact]
+        public void MobileConfigPersistence_SavesAndDetectsExternalConflictWithoutSidecarFiles()
+        {
+            string tempDir = Path.Combine(Path.GetTempPath(), "mpp-mobile-cfg-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                MonsterPathPredictor.Runtime.PlatformProfile.TestOverrideIsDesktopWindows = false;
+                MonsterPathPredictor.Runtime.PlatformProfile.TestOverrideIsMobile = true;
+                MonsterPathPredictor.Runtime.PlatformProfile.TestOverrideIsAndroid = true;
+
+                Assert.False(MonsterPathPredictor.Runtime.PlatformProfile.IsDesktopWindows);
+                Assert.True(MonsterPathPredictor.Runtime.PlatformProfile.IsMobile);
+                Assert.True(MonsterPathPredictor.Runtime.PlatformProfile.IsAndroid);
+
+                var cfg = CesiumLoader.SDK.Configuration.ModConfig.ForModId("MobileCfgTest_" + Guid.NewGuid().ToString("N"), tempDir);
+                string cfgPath = cfg.Path;
+                var settings = MonsterPathPredictor.Config.PredictorConfig.Load(cfg, isInitial: true, out bool initialSaveOk);
+                Assert.True(initialSaveOk);
+                Assert.True(File.Exists(cfgPath));
+                Assert.Equal(12, settings.PreviewSteps);
+
+                var patch = new StylePendingPatch();
+                var outcome = MonsterPathPredictor.Config.PredictorConfig.ApplyStyleMutationAndPersist(
+                    cfg, settings, patch, s => s.PreviewSteps = 18, isFullReset: false);
+                Assert.True(outcome.SaveOk);
+
+                // Ensure no desktop lock/journal/backup sidecars were left behind.
+                var files = Directory.GetFiles(tempDir);
+                Assert.Single(files);
+                Assert.Equal("config.json", Path.GetFileName(files[0]));
+
+                // Simulate an external edit on disk and verify mobile save reconciles instead of clobbering.
+                string diskJson = File.ReadAllText(cfgPath);
+                File.WriteAllText(cfgPath, diskJson.Replace("\"previewSteps\": 18", "\"previewSteps\": 24"));
+                var conflictOutcome = MonsterPathPredictor.Config.PredictorConfig.ApplyStyleMutationAndPersist(
+                    cfg, outcome.Settings, patch, s => s.LineWidth = 6.5f, isFullReset: false);
+                Assert.True(conflictOutcome.SaveOk);
+                Assert.Equal(24, conflictOutcome.Settings.PreviewSteps);
+                Assert.Equal(6.5f, conflictOutcome.Settings.LineWidth, 3);
+
+                // Verify persisted values round-trip cleanly after reload with zero sidecar clutter.
+                files = Directory.GetFiles(tempDir);
+                Assert.Single(files);
+                Assert.Equal("config.json", Path.GetFileName(files[0]));
+
+                var cfgReload = CesiumLoader.SDK.Configuration.ModConfig.ForModId("MobileCfgReload_" + Guid.NewGuid().ToString("N"), tempDir);
+                var reloaded = MonsterPathPredictor.Config.PredictorConfig.Load(cfgReload, isInitial: false, out bool reloadOk);
+                Assert.True(reloadOk);
+                Assert.Equal(24, reloaded.PreviewSteps);
+                Assert.Equal(6.5f, reloaded.LineWidth, 3);
+            }
+            finally
+            {
+                MonsterPathPredictor.Runtime.PlatformProfile.ResetTestOverrides();
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
+        }
+#endif
 
         private static TrackedPlayer MakePlayer(
             long id, int slot, int landId,

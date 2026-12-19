@@ -16,14 +16,20 @@ namespace MonsterPathPredictor.Runtime
     internal sealed class MonsterPicker
     {
         private const float DragThresholdPx = 8f;
+        private const float TouchDragThresholdPx = 18f;
         private const float BoardTilePickRadiusPx = 44f;
+        private const float TouchBoardTilePickRadiusPx = 56f;
+        private const float TouchMinMonsterClickRadiusPx = 36f;
 
-        private readonly PointerClickTracker _clickTracker = new PointerClickTracker(DragThresholdPx);
+        private readonly PointerClickTracker _clickTrackerDesktop = new PointerClickTracker(DragThresholdPx);
+        private readonly PointerClickTracker _clickTrackerTouch = new PointerClickTracker(TouchDragThresholdPx);
         private readonly PointerClickTracker _rightClickTracker = new PointerClickTracker(DragThresholdPx);
         private readonly List<ProjectedBoardTile> _tileProjBuf = new List<ProjectedBoardTile>(96);
+        private bool _multiTouchSuppressUntilZero;
         private int _lastProcessedFrame = -1;
         private int _downHitSpawnSeq;
         private int _downLayoutGen = -1;
+        private long _downVirtualPickPlayerId;
         private long _rightDownPlayerId;
         private int _rightDownLayoutGen;
         private string _cachedPickerHotkeyStr;
@@ -33,11 +39,22 @@ namespace MonsterPathPredictor.Runtime
         private bool _cachedClearKeyValid;
         private KeyCode _cachedClearKey;
 
+        internal static float ComputeEffectiveDragThresholdPx(bool isTouch)
+            => isTouch ? TouchDragThresholdPx : DragThresholdPx;
+
+        internal static float ComputeEffectiveBoardTilePickRadiusPx(bool isTouch)
+            => isTouch ? TouchBoardTilePickRadiusPx : BoardTilePickRadiusPx;
+
+        internal static float ComputeEffectiveMonsterClickRadius(float baseRadius, bool isTouch)
+            => isTouch ? Math.Max(baseRadius, TouchMinMonsterClickRadiusPx) : baseRadius;
+
         public void CancelPendingPointer()
         {
-            _clickTracker.Reset();
+            _clickTrackerDesktop.Reset();
+            _clickTrackerTouch.Reset();
             _downHitSpawnSeq = 0;
             _downLayoutGen = -1;
+            _downVirtualPickPlayerId = 0;
             CancelRightClickOnly();
         }
 
@@ -111,8 +128,34 @@ namespace MonsterPathPredictor.Runtime
                 return false;
             }
 
-            // 3. Optional right-click board tile placement when virtual-move board picking is armed
-            if (virtualBoardPickArmed && activeVirtualPlayerId != 0 && board != null && camera != null)
+            // 2b. Multi-touch pinch/zoom guard: cancel any in-flight selection or tile-pick gesture
+            //     whenever 2+ fingers touch the screen and keep suppressing until all fingers lift.
+            int touchCount = ReadActiveTouchCount();
+            if (touchCount >= 2)
+            {
+                _multiTouchSuppressUntilZero = true;
+                CancelPendingPointer();
+                return false;
+            }
+            if (_multiTouchSuppressUntilZero)
+            {
+                bool anyHeld = InputService.IsMouseButtonHeld(0) || InputService.IsMouseButtonHeld(1);
+                if (touchCount == 0 && !anyHeld)
+                {
+                    _multiTouchSuppressUntilZero = false;
+                }
+                else
+                {
+                    CancelPendingPointer();
+                    return false;
+                }
+            }
+
+            bool isTouchMode = PlatformProfile.IsTouchPrimary;
+            bool touchVirtualPickActive = isTouchMode && virtualBoardPickArmed && activeVirtualPlayerId != 0 && board != null && camera != null;
+
+            // 3. Optional right-click board tile placement on desktop when virtual-move board picking is armed
+            if (!isTouchMode && virtualBoardPickArmed && activeVirtualPlayerId != 0 && board != null && camera != null)
             {
                 pickedVirtualLandId = ProcessRightClickTilePick(layer, camera, board, popup, activeVirtualPlayerId, layoutGeneration, out pickedVirtualPlayerId);
             }
@@ -123,19 +166,20 @@ namespace MonsterPathPredictor.Runtime
                 _rightDownLayoutGen = -1;
             }
 
+            var clickTracker = isTouchMode ? _clickTrackerTouch : _clickTrackerDesktop;
             bool isDown = InputService.IsMouseButtonPressed(0);
             bool isHeld = InputService.IsMouseButtonHeld(0);
             bool isUp = InputService.IsMouseButtonReleased(0);
 
-            if (!isDown && !isHeld && !isUp && !_clickTracker.IsTracking)
+            if (!isDown && !isHeld && !isUp && !clickTracker.IsTracking)
                 return false;
 
-            // Cancel in-flight left-click if board layout changed mid-gesture.
-            if (_clickTracker.IsTracking && _downLayoutGen >= 0 && _downLayoutGen != layoutGeneration)
+            // Cancel in-flight left-click / tap if board layout or virtual-pick ownership changed mid-gesture.
+            if (clickTracker.IsTracking &&
+                ((_downLayoutGen >= 0 && _downLayoutGen != layoutGeneration) ||
+                 (_downVirtualPickPlayerId != 0 && (!touchVirtualPickActive || _downVirtualPickPlayerId != activeVirtualPlayerId))))
             {
-                _clickTracker.Reset();
-                _downHitSpawnSeq = 0;
-                _downLayoutGen = -1;
+                CancelPendingPointer();
                 if (!isDown) return false;
             }
 
@@ -145,13 +189,20 @@ namespace MonsterPathPredictor.Runtime
             long downHitId = 0;
             if (isDown && hasPos)
             {
-                // Ignore clicks starting inside our own picker popup or blocking game UI (buttons/cards/windows)
-                if ((popup != null && popup.IsOpen && popup.ContainsStagePoint(stagePos)) ||
+                // Ignore clicks starting inside our own picker popup, floating touch buttons/bars, or blocking game UI
+                if ((popup != null && popup.ContainsStagePoint(stagePos)) ||
                     IsPointerOverBlockingUi())
                 {
                     blockedOnDown = true;
                     _downHitSpawnSeq = 0;
                     _downLayoutGen = -1;
+                    _downVirtualPickPlayerId = 0;
+                }
+                else if (touchVirtualPickActive)
+                {
+                    _downHitSpawnSeq = 0;
+                    _downLayoutGen = layoutGeneration;
+                    _downVirtualPickPlayerId = activeVirtualPlayerId;
                 }
                 else
                 {
@@ -160,15 +211,17 @@ namespace MonsterPathPredictor.Runtime
                     downHitId = HitTestMonsters(layer, camera, tracker, monsters, localPos, settings);
                     _downHitSpawnSeq = FindSpawnSequence(monsters, downHitId);
                     _downLayoutGen = layoutGeneration;
+                    _downVirtualPickPlayerId = 0;
                 }
             }
 
             int capturedDownSpawnSeq = _downHitSpawnSeq;
             int capturedDownLayoutGen = _downLayoutGen;
+            long capturedVirtualOwner = _downVirtualPickPlayerId;
 
             // Track pointer displacement in layer-local coordinates so DragThresholdPx matches
             // ClickRadius and sprite hitboxes consistently across all FairyGUI GRoot scale factors.
-            var outcome = _clickTracker.Update(
+            var outcome = clickTracker.Update(
                 isDownThisFrame: isDown,
                 isHeld: isHeld,
                 isUpThisFrame: isUp,
@@ -177,16 +230,31 @@ namespace MonsterPathPredictor.Runtime
                 blockedByUiOnDown: blockedOnDown,
                 downHitMonsterId: downHitId);
 
-            if (!_clickTracker.IsTracking)
+            if (!clickTracker.IsTracking)
             {
                 _downHitSpawnSeq = 0;
                 _downLayoutGen = -1;
+                _downVirtualPickPlayerId = 0;
             }
             if (!outcome.IsBoardClick) return false;
 
             // Reject releases that land inside our open popup or blocking game UI.
             if (hasPos && ((popup != null && popup.IsOpen && popup.ContainsStagePoint(stagePos)) || IsPointerOverBlockingUi()))
             {
+                return false;
+            }
+
+            // Touch virtual-move mode: single tap on board places the selected virtual player continuously.
+            if (capturedVirtualOwner != 0)
+            {
+                if (!touchVirtualPickActive || capturedVirtualOwner != activeVirtualPlayerId || capturedDownLayoutGen != layoutGeneration)
+                    return false;
+                int landId = HitTestBoardTile(layer, camera, board, localPos);
+                if (landId >= 0)
+                {
+                    pickedVirtualLandId = landId;
+                    pickedVirtualPlayerId = capturedVirtualOwner;
+                }
                 return false;
             }
 
@@ -372,6 +440,18 @@ namespace MonsterPathPredictor.Runtime
             catch { }
         }
 
+        private static int ReadActiveTouchCount()
+        {
+            try
+            {
+                return Stage.inst != null ? Stage.inst.touchCount : 0;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
         private int HitTestBoardTile(
             GComponent layer,
             Camera camera,
@@ -408,7 +488,8 @@ namespace MonsterPathPredictor.Runtime
                 _tileProjBuf.Add(new ProjectedBoardTile(node.Id, new Point2(p.x, p.y), (float)depth));
             }
 
-            return BoardTileHitTester.PickTile(new Point2(clickLocal.x, clickLocal.y), _tileProjBuf, BoardTilePickRadiusPx);
+            float pickRadius = ComputeEffectiveBoardTilePickRadiusPx(PlatformProfile.IsTouchPrimary);
+            return BoardTileHitTester.PickTile(new Point2(clickLocal.x, clickLocal.y), _tileProjBuf, pickRadius);
         }
 
         private static int FindSpawnSequence(IReadOnlyList<LiveMonsterInfo> monsters, long monsterId)
@@ -552,16 +633,17 @@ namespace MonsterPathPredictor.Runtime
                 boxes.Add(hitBox);
             }
 
+            float effectiveClickRadius = ComputeEffectiveMonsterClickRadius(settings.ClickRadius, PlatformProfile.IsTouchPrimary);
             if (!requireLiveEligible)
             {
-                return MonsterHitTester.PickMonster(new Point2(clickLocal.x, clickLocal.y), boxes, settings.ClickRadius);
+                return MonsterHitTester.PickMonster(new Point2(clickLocal.x, clickLocal.y), boxes, effectiveClickRadius);
             }
 
             bool allowNonAgg = settings.AllowNonAggressiveMonsters;
             return MonsterHitTester.PickMonsterWithEligibility(
                 new Point2(clickLocal.x, clickLocal.y),
                 boxes,
-                settings.ClickRadius,
+                effectiveClickRadius,
                 monsterId =>
                 {
                     int expectedSeq = FindSpawnSequence(monsters, monsterId);

@@ -752,9 +752,11 @@ namespace MonsterPathPredictor.Core
             Func<string, string> normalizeHotkeyOrNull,
             Action<IConfigStore, string> applyDefaultsAndDocs,
             out bool saveOk,
-            PredictorSettings fallbackOnError = null)
+            PredictorSettings fallbackOnError = null,
+            LandingCardGlassTone defaultGlassTone = LandingCardGlassTone.White)
         {
-            var settings = new PredictorSettings();
+            var normDefaultTone = PredictorSettings.NormalizeLandingCardGlassTone(defaultGlassTone);
+            var settings = new PredictorSettings { LandingCardGlassTone = normDefaultTone };
             if (store == null)
             {
                 saveOk = false;
@@ -775,7 +777,9 @@ namespace MonsterPathPredictor.Core
                         if (isInitial) _pendingMigrationSave = true;
                         // D5-M1: Never adopt unvalidated SDK values after strict JSON validation failed!
                         // Use previously validated fallback settings or safe defaults while preserving the file & warning.
-                        var safe = fallbackOnError != null ? fallbackOnError.Clone() : new PredictorSettings();
+                        var safe = fallbackOnError != null
+                            ? fallbackOnError.Clone()
+                            : new PredictorSettings { LandingCardGlassTone = normDefaultTone };
                         safe.ClampInPlace();
                         return safe;
                     }
@@ -799,7 +803,7 @@ namespace MonsterPathPredictor.Core
                         applyDefaultsAndDocs?.Invoke(store, pickerDefault);
                     }
 
-                    settings = ReadSettingsOnly(store, normalizeHotkeyOrNull);
+                    settings = ReadSettingsOnly(store, normalizeHotkeyOrNull, normDefaultTone);
 
                     if (!(isInitial || migrated || _pendingMigrationSave))
                     {
@@ -819,7 +823,7 @@ namespace MonsterPathPredictor.Core
                         saveOk = true;
                         if (externalReloadedAfterSave)
                         {
-                            settings = ReadSettingsOnly(store, normalizeHotkeyOrNull);
+                            settings = ReadSettingsOnly(store, normalizeHotkeyOrNull, normDefaultTone);
                         }
                         return settings;
                     }
@@ -851,9 +855,10 @@ namespace MonsterPathPredictor.Core
             IConfigStore store,
             StylePendingPatch patch,
             Func<string, string> normalizeHotkeyOrNull,
-            out PredictorSettings mergedFromDisk)
+            out PredictorSettings mergedFromDisk,
+            LandingCardGlassTone defaultGlassTone = LandingCardGlassTone.White)
         {
-            return SaveStylePatchInternal(store, patch, normalizeHotkeyOrNull, skipInitialReload: false, out mergedFromDisk, out _);
+            return SaveStylePatchInternal(store, patch, normalizeHotkeyOrNull, skipInitialReload: false, out mergedFromDisk, out _, defaultGlassTone);
         }
 
         private bool SaveStylePatchInternal(
@@ -862,7 +867,8 @@ namespace MonsterPathPredictor.Core
             Func<string, string> normalizeHotkeyOrNull,
             bool skipInitialReload,
             out PredictorSettings mergedFromDisk,
-            out bool reloadFailed)
+            out bool reloadFailed,
+            LandingCardGlassTone defaultGlassTone = LandingCardGlassTone.White)
         {
             mergedFromDisk = null;
             reloadFailed = false;
@@ -885,7 +891,7 @@ namespace MonsterPathPredictor.Core
                         {
                             bool migrated = ApplyMigrationsIfNeeded(store, normalizeHotkeyOrNull);
                             if (migrated) _pendingMigrationSave = true;
-                            mergedFromDisk = ReadSettingsOnly(store, normalizeHotkeyOrNull);
+                            mergedFromDisk = ReadSettingsOnly(store, normalizeHotkeyOrNull, defaultGlassTone);
                             patch?.ApplyTo(mergedFromDisk);
                         }
                     }
@@ -917,7 +923,7 @@ namespace MonsterPathPredictor.Core
                         patch?.Clear();
                         if (externalReloadedAfterSave)
                         {
-                            mergedFromDisk = ReadSettingsOnly(store, normalizeHotkeyOrNull);
+                            mergedFromDisk = ReadSettingsOnly(store, normalizeHotkeyOrNull, defaultGlassTone);
                         }
                         return true;
                     }
@@ -931,6 +937,63 @@ namespace MonsterPathPredictor.Core
                         return false;
                     }
                     // Concurrent external edit landed between reload and commit: reload and retry cleanly.
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Persists the master <c>enabled</c> toggle using the same reload/conflict-retry path as style edits
+        /// so mobile overlays never leave desktop sidecars or clobber concurrent config edits.
+        /// </summary>
+        public bool SaveEnabled(
+            IConfigStore store,
+            bool enabled,
+            StylePendingPatch pendingPatch,
+            Func<string, string> normalizeHotkeyOrNull,
+            out PredictorSettings mergedFromDisk,
+            LandingCardGlassTone defaultGlassTone = LandingCardGlassTone.White)
+        {
+            mergedFromDisk = null;
+            if (store == null) return false;
+
+            const int MaxCommitAttempts = 3;
+            try
+            {
+                for (int attempt = 0; attempt < MaxCommitAttempts; attempt++)
+                {
+                    var status = store.ReloadIfChanged();
+                    if (status == ConfigReloadStatus.Failed) return false;
+
+                    bool migrated = ApplyMigrationsIfNeeded(store, normalizeHotkeyOrNull);
+                    if (migrated) _pendingMigrationSave = true;
+
+                    long expectedRev = store.StoreRevision;
+                    store.Set("enabled", enabled);
+
+                    bool ok = store.TrySaveIfRevisionMatches(
+                        expectedRev,
+                        onlyIfDirty: false,
+                        out bool conflict,
+                        out bool commitReloadFailed,
+                        out bool externalReloadedAfterSave);
+                    if (ok)
+                    {
+                        _pendingMigrationSave = false;
+                        if (status == ConfigReloadStatus.Reloaded || externalReloadedAfterSave || attempt > 0)
+                        {
+                            mergedFromDisk = ReadSettingsOnly(store, normalizeHotkeyOrNull, defaultGlassTone);
+                            if (!externalReloadedAfterSave) mergedFromDisk.Enabled = enabled;
+                            pendingPatch?.ApplyTo(mergedFromDisk);
+                        }
+                        return true;
+                    }
+                    if (commitReloadFailed) return false;
+                    if (!conflict) return false;
                 }
                 return false;
             }
@@ -978,11 +1041,13 @@ namespace MonsterPathPredictor.Core
             StylePendingPatch pendingPatch,
             Action<PredictorSettings> mutate,
             bool isFullReset,
-            Func<string, string> normalizeHotkeyOrNull)
+            Func<string, string> normalizeHotkeyOrNull,
+            LandingCardGlassTone defaultGlassTone = LandingCardGlassTone.White)
         {
+            var normDefaultTone = PredictorSettings.NormalizeLandingCardGlassTone(defaultGlassTone);
             // Never report a successful mutation with a null patch: allocate a local patch if caller omitted one.
             var effectivePatch = pendingPatch ?? new StylePendingPatch();
-            var working = (currentSettings ?? new PredictorSettings()).Clone();
+            var working = (currentSettings ?? new PredictorSettings { LandingCardGlassTone = normDefaultTone }).Clone();
             bool externalChanged = false;
             bool reloadFailed = false;
 
@@ -999,7 +1064,7 @@ namespace MonsterPathPredictor.Core
                     {
                         bool migrated = ApplyMigrationsIfNeeded(store, normalizeHotkeyOrNull);
                         if (migrated) _pendingMigrationSave = true;
-                        var reloaded = ReadSettingsOnly(store, normalizeHotkeyOrNull);
+                        var reloaded = ReadSettingsOnly(store, normalizeHotkeyOrNull, normDefaultTone);
                         effectivePatch.ApplyTo(reloaded);
                         externalChanged = !reloaded.PlanInputsEqual(working) || !reloaded.StyleSettingsEqual(working);
                         working = reloaded;
@@ -1037,7 +1102,7 @@ namespace MonsterPathPredictor.Core
                 return new StylePersistOutcome(working, styleChanged, planInputsChanged, externalChanged, reloadFailed, saveAttempted: true, saveOk: false);
             }
 
-            bool saved = SaveStylePatchInternal(store, effectivePatch, normalizeHotkeyOrNull, skipInitialReload: true, out var mergedDisk, out bool saveReloadFailed);
+            bool saved = SaveStylePatchInternal(store, effectivePatch, normalizeHotkeyOrNull, skipInitialReload: true, out var mergedDisk, out bool saveReloadFailed, normDefaultTone);
             if (mergedDisk != null)
             {
                 if (!mergedDisk.PlanInputsEqual(working)) planInputsChanged = true;
@@ -1048,8 +1113,13 @@ namespace MonsterPathPredictor.Core
             return new StylePersistOutcome(working, styleChanged, planInputsChanged, externalChanged, reloadFailed: saveReloadFailed, saveAttempted: true, saveOk: saved);
         }
 
-        private static PredictorSettings ReadSettingsOnly(IConfigStore store, Func<string, string> normalizeHotkeyOrNull)
+        private static PredictorSettings ReadSettingsOnly(
+            IConfigStore store,
+            Func<string, string> normalizeHotkeyOrNull,
+            LandingCardGlassTone defaultGlassTone = LandingCardGlassTone.White)
         {
+            var normDefaultTone = PredictorSettings.NormalizeLandingCardGlassTone(defaultGlassTone);
+            string defaultToneStr = PredictorSettings.FormatLandingCardGlassTone(normDefaultTone);
             var settings = new PredictorSettings
             {
                 Enabled = store.GetBool("enabled", true),
@@ -1069,7 +1139,7 @@ namespace MonsterPathPredictor.Core
                 HideDirectDamageHints = store.GetBool("hideDirectDamageHints", false),
                 CompactLandingCards = store.GetBool("compactLandingCards", false),
                 LandingCardStyle = PredictorSettings.ParseLandingCardStyle(store.GetString("landingCardStyle", "default")),
-                LandingCardGlassTone = PredictorSettings.ParseLandingCardGlassTone(store.GetString("landingCardGlassTone", "white")),
+                LandingCardGlassTone = PredictorSettings.ParseLandingCardGlassTone(store.GetString("landingCardGlassTone", defaultToneStr), normDefaultTone),
                 ShowIdleAllPlayerThreats = store.GetBool("showIdleAllPlayerThreats", false),
                 HideIdleThreatsOnTeammateMove = store.GetBool("hideIdleThreatsOnTeammateMove", false),
                 SimulateCombatOnFork = store.GetBool("simulateCombatOnFork", true),

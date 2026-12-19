@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Reflection;
 using System.Threading;
 using CesiumLoader.SDK.Engine;
@@ -990,7 +989,7 @@ namespace MonsterPathPredictor.Runtime
 
         private readonly object _diceQueueLock = new object();
         private readonly Queue<DiceRollRecord> _diceQueue = new Queue<DiceRollRecord>(16);
-        private readonly ConcurrentQueue<SkillCastRecord> _skillQueue = new ConcurrentQueue<SkillCastRecord>();
+        private readonly Queue<SkillCastRecord> _skillQueue = new Queue<SkillCastRecord>(16);
         private readonly object _placeQueueLock = new object();
         private readonly Queue<SkillDisplacementRecord> _placeQueue = new Queue<SkillDisplacementRecord>(16);
 
@@ -1120,7 +1119,7 @@ namespace MonsterPathPredictor.Runtime
 
         private static double MonotonicSeconds()
         {
-            return Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+            return PlatformProfile.MonotonicSeconds();
         }
 
         private int CommittedDiceSequence
@@ -1504,7 +1503,10 @@ namespace MonsterPathPredictor.Runtime
                 _diceQueue.Clear();
                 _lastConsumedDiceSeq = _totalDiceSeq;
             }
-            while (_skillQueue.TryDequeue(out _)) { }
+            lock (_eventOrderLock)
+            {
+                _skillQueue.Clear();
+            }
             ResetV12State();
             _nextSpawnSequence = 1;
             _localPlayerId = 0;

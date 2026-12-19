@@ -2337,7 +2337,8 @@ namespace MonsterPathPredictor.Runtime
                 long seq = ++_nextEventSeq;
                 if (_skillQueue.Count >= MaxQueuedEvents)
                 {
-                    if (_skillQueue.TryDequeue(out var droppedSk) && droppedSk != null)
+                    var droppedSk = _skillQueue.Count > 0 ? _skillQueue.Dequeue() : null;
+                    if (droppedSk != null)
                     {
                         RecordStreamOverflowLocked(
                             _skillQueueOverflows,

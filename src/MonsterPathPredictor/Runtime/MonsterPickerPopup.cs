@@ -36,8 +36,15 @@ namespace MonsterPathPredictor.Runtime
 
         private GComponent _root;
         private GComponent _touchEntryBtn;
+        private GComponent _touchVirtualPickBar;
+        private GGraph _touchVirtualPickBg;
+        private GTextField _touchVirtualPickText;
+        private GComponent _touchVirtualPickDoneBtn;
+        private Action _touchVirtualPickDoneCallback;
+        private string _touchVirtualPickLastText = string.Empty;
         private GGraph _panelBg;
         private GGraph _headerBg;
+        private GComponent _headerDragHandle;
         private GGraph _headerLine;
         private GGraph _accentLine;
         private GTextField _titleText;
@@ -258,12 +265,16 @@ namespace MonsterPathPredictor.Runtime
             if (_plusPressTouchIds.Count > 0) _plusPressTouchIds.IntersectWith(_activePopupTouchIds);
         }
 
-        public event Action<long, int, int, int, bool> MonsterSelected;
-        public event Action<long, int, bool, int, int> ClearRequested;
+        internal delegate void MonsterSelectedHandler(long monsterId, int expectedMatchGen, int expectedLayoutGen, int expectedSpawnSeq, bool expectedDeselect);
+        internal delegate void ClearRequestedHandler(long expectedSelectedMonsterId, int expectedSelectedSpawnSeq, bool expectedHadVirtualState, int expectedMatchGen, int expectedLayoutGen);
+        internal delegate void VirtualStepNeighborHandler(long playerId, int fromLandId, int toLandId, int expectedMatchGen, int expectedLayoutGen);
+
+        public event MonsterSelectedHandler MonsterSelected;
+        public event ClearRequestedHandler ClearRequested;
         public event Action<int> StepsDeltaRequested;
 
         public event Action<long, int, int> VirtualPlayerSelected;
-        public event Action<long, int, int, int, int> VirtualStepNeighborRequested;
+        public event VirtualStepNeighborHandler VirtualStepNeighborRequested;
         public event Action<long, int, int> VirtualUndoRequested;
         public event Action<long, int, int> VirtualResetPlayerRequested;
         public event Action<int, int> VirtualResetAllRequested;
@@ -322,10 +333,13 @@ namespace MonsterPathPredictor.Runtime
             TouchEntryToggleRequested?.Invoke();
         }
 
+        public bool SuppressTouchEntryForExternalOverlay { get; set; }
+
         public void SyncTouchEntryButton(bool visibleInBattle)
         {
             bool shouldShow = visibleInBattle &&
                               !_temporarilyHidden &&
+                              !SuppressTouchEntryForExternalOverlay &&
                               ShouldShowTouchEntryButton(Application.isMobilePlatform, SystemInfo.deviceType);
             if (!shouldShow)
             {
@@ -373,6 +387,112 @@ namespace MonsterPathPredictor.Runtime
                 _touchEntryBtn.visible = true;
             }
             catch { }
+        }
+
+        public void SyncTouchVirtualPickBar(bool active, string seatLabel, Action onDone)
+        {
+            _touchVirtualPickDoneCallback = active ? onDone : null;
+            bool shouldShow = active && !_temporarilyHidden && GRoot.inst != null &&
+                              IsViewportSupported(GRoot.inst.width, GRoot.inst.height);
+            if (!shouldShow)
+            {
+                if (_touchVirtualPickBar != null && !_touchVirtualPickBar.isDisposed && _touchVirtualPickBar.visible)
+                    _touchVirtualPickBar.visible = false;
+                return;
+            }
+
+            float stageW = GRoot.inst.width;
+            float stageH = GRoot.inst.height;
+            float barW = Math.Min(340f, Math.Max(140f, stageW - 24f));
+            const float barH = 38f;
+            float bx = Math.Max(6f, (stageW - barW) * 0.5f);
+            float by = Math.Max(6f, Math.Min(stageH - barH - 6f, 44f));
+            float doneW = barW < 180f ? 48f : 62f;
+            const float doneH = 26f;
+            float doneX = Math.Max(8f, barW - doneW - 6f);
+            float doneY = (barH - doneH) * 0.5f;
+            float textW = Math.Max(20f, doneX - 16f);
+            string seatPart = string.IsNullOrEmpty(seatLabel) ? string.Empty : (" · " + seatLabel);
+            string labelText = barW < 220f
+                ? ("移位" + seatPart + " · 点棋盘格")
+                : ("「虚拟移位" + seatPart + "」点棋盘格放置");
+
+            try
+            {
+                bool created = false;
+                if (_touchVirtualPickBar == null || _touchVirtualPickBar.isDisposed || _touchVirtualPickBar.parent != GRoot.inst)
+                {
+                    DisposeTouchVirtualPickBar();
+                    _touchVirtualPickBar = new GComponent
+                    {
+                        name = "MonsterPathPredictor.TouchVirtualPickBar",
+                        touchable = true,
+                        opaque = true,
+                        sortingOrder = 2196
+                    };
+                    _touchVirtualPickBg = new GGraph { touchable = false };
+                    _touchVirtualPickBar.AddChild(_touchVirtualPickBg);
+
+                    _touchVirtualPickText = new GTextField
+                    {
+                        touchable = false,
+                        autoSize = AutoSizeType.None,
+                        singleLine = true,
+                        verticalAlign = VertAlignType.Middle,
+                        textFormat = CreateTextFormat(12, TextPrimary, bold: true, align: AlignType.Left)
+                    };
+                    _touchVirtualPickBar.AddChild(_touchVirtualPickText);
+
+                    _touchVirtualPickDoneBtn = CreateStyledButton(
+                        "完成", doneW, doneH,
+                        VioletSoft, WithAlpha(Violet, 0.75f), Violet,
+                        () => _touchVirtualPickDoneCallback?.Invoke(),
+                        fontSize: 12,
+                        radius: RadiusChip,
+                        hoverFill: Lighten(VioletSoft, 0.08f),
+                        hoverBorder: Violet,
+                        hoverText: Color.white);
+                    _touchVirtualPickBar.AddChild(_touchVirtualPickDoneBtn);
+                    GRoot.inst.AddChild(_touchVirtualPickBar);
+                    created = true;
+                }
+
+                bool resized = created ||
+                               Math.Abs(_touchVirtualPickBar.width - barW) > 0.5f ||
+                               Math.Abs(_touchVirtualPickBar.height - barH) > 0.5f;
+                if (resized)
+                {
+                    _touchVirtualPickBar.SetSize(barW, barH);
+                    if (_touchVirtualPickBg != null)
+                        DrawRound(_touchVirtualPickBg, barW, barH, 10f, WithAlpha(Surface0, 0.96f), WithAlpha(Violet, 0.85f));
+                    ResizeMiniButton(_touchVirtualPickDoneBtn, doneW, doneH);
+                    _touchVirtualPickDoneBtn.SetXY(doneX, doneY);
+                    _touchVirtualPickText.SetXY(12f, 0f);
+                    _touchVirtualPickText.SetSize(textW, barH);
+                    _touchVirtualPickLastText = string.Empty;
+                }
+                if (_touchVirtualPickLastText != labelText)
+                {
+                    FitSingleLineText(_touchVirtualPickText, labelText, textW);
+                    _touchVirtualPickLastText = labelText;
+                }
+                _touchVirtualPickBar.SetXY(bx, by);
+                _touchVirtualPickBar.visible = true;
+            }
+            catch { }
+        }
+
+        private void DisposeTouchVirtualPickBar()
+        {
+            _touchVirtualPickLastText = string.Empty;
+            if (_touchVirtualPickBar != null)
+            {
+                try { _touchVirtualPickBar.Dispose(); } catch { }
+                _touchVirtualPickBar = null;
+            }
+            _touchVirtualPickBg = null;
+            _touchVirtualPickText = null;
+            _touchVirtualPickDoneBtn = null;
         }
 
         public void Toggle()
@@ -461,6 +581,10 @@ namespace MonsterPathPredictor.Runtime
             {
                 _touchEntryBtn.visible = false;
             }
+            if (hidden && _touchVirtualPickBar != null && !_touchVirtualPickBar.isDisposed)
+            {
+                _touchVirtualPickBar.visible = false;
+            }
         }
 
         public bool ContainsStagePoint(Vector2 stagePos)
@@ -472,18 +596,10 @@ namespace MonsterPathPredictor.Runtime
             {
                 return true;
             }
-            if (_touchEntryBtn != null && !_touchEntryBtn.isDisposed && _touchEntryBtn.visible)
+            if (IsStagePointInsideWidget(_touchEntryBtn, stagePos) ||
+                IsStagePointInsideWidget(_touchVirtualPickBar, stagePos))
             {
-                try
-                {
-                    Vector2 tLocal = _touchEntryBtn.GlobalToLocal(stagePos);
-                    if (tLocal.x >= 0f && tLocal.x <= _touchEntryBtn.width &&
-                        tLocal.y >= 0f && tLocal.y <= _touchEntryBtn.height)
-                    {
-                        return true;
-                    }
-                }
-                catch { }
+                return true;
             }
             if (!IsOpen || _suppressedByViewport || _root == null || _root.isDisposed || !_root.visible) return false;
             try

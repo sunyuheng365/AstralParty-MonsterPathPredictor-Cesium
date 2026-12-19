@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 
 namespace MonsterPathPredictor.Core
@@ -131,7 +130,7 @@ namespace MonsterPathPredictor.Core
         private readonly Dictionary<int, IReadOnlyList<int>> _readonlyNeighbors =
             new Dictionary<int, IReadOnlyList<int>>();
         private readonly Dictionary<int, List<int>> _reverseAdjacency = new Dictionary<int, List<int>>();
-        private readonly ConcurrentDictionary<int, ShortestPathField> _shortestPathCache = new ConcurrentDictionary<int, ShortestPathField>();
+        private readonly Dictionary<int, ShortestPathField> _shortestPathCache = new Dictionary<int, ShortestPathField>();
         private readonly object _shortestPathCacheGate = new object();
         private readonly int _activeNodeCount;
         private readonly int _activeDirectedEdgeCount;
@@ -139,7 +138,10 @@ namespace MonsterPathPredictor.Core
         public int Count => _nodes.Count;
         public int ActiveNodeCount => _activeNodeCount;
         public int ActiveDirectedEdgeCount => _activeDirectedEdgeCount;
-        internal int CachedShortestPathTargetCount => _shortestPathCache.Count;
+        internal int CachedShortestPathTargetCount
+        {
+            get { lock (_shortestPathCacheGate) return _shortestPathCache.Count; }
+        }
 
         /// <summary>
         /// Shared board admission check: requires at least 2 active non-negative nodes and at least 1 active edge.
@@ -426,9 +428,12 @@ namespace MonsterPathPredictor.Core
                     new Dictionary<int, double>());
             }
 
-            if (_shortestPathCache.TryGetValue(targetLandId, out var cached))
+            lock (_shortestPathCacheGate)
             {
-                return cached;
+                if (_shortestPathCache.TryGetValue(targetLandId, out var cached))
+                {
+                    return cached;
+                }
             }
 
             var distances = new Dictionary<int, int>();
@@ -489,7 +494,7 @@ namespace MonsterPathPredictor.Core
                 }
                 if (_shortestPathCache.Count < MaxCachedShortestPathTargets)
                 {
-                    _shortestPathCache.TryAdd(targetLandId, built);
+                    _shortestPathCache[targetLandId] = built;
                 }
             }
             return built;

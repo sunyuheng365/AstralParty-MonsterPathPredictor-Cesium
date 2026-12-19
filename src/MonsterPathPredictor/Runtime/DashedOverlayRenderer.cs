@@ -3345,7 +3345,7 @@ namespace MonsterPathPredictor.Runtime
                 int totalPages = _cachedDenseLegendPages.Count;
                 int activePage = totalPages <= 1
                     ? 0
-                    : (int)((System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency / 4.0) % totalPages);
+                    : (int)((PlatformProfile.MonotonicSeconds() / 4.0) % totalPages);
                 var pageCols = _cachedDenseLegendPages[activePage];
                 var pageTagCols = activePage < _cachedDenseLegendPageTags.Count ? _cachedDenseLegendPageTags[activePage] : null;
 
@@ -3676,7 +3676,7 @@ namespace MonsterPathPredictor.Runtime
         }
 
         private static double CurrentAutoCycleSeconds()
-            => System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
+            => PlatformProfile.MonotonicSeconds();
 
         private static void GetLandingCardPadding(bool styled, bool isSafe, bool compactCards, out float padX, out float padY)
         {

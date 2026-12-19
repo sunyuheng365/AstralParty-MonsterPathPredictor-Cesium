@@ -8,7 +8,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using CesiumLoader.SDK.Configuration;
+using CesiumLoader.SDK.Runtime;
 using MonsterPathPredictor.Core;
+using MonsterPathPredictor.Runtime;
 using UnityEngine;
 
 namespace MonsterPathPredictor.Config
@@ -20,8 +22,20 @@ namespace MonsterPathPredictor.Config
         internal static Action<string, string, string> TestHookRollbackReplaceOverride;
         internal static bool TestForceFileLockFallback;
         internal static int TestConfigLockTimeoutMs = 2000;
-        private static readonly ConditionalWeakTable<ModConfig, ModConfigStoreAdapter> Adapters =
-            new ConditionalWeakTable<ModConfig, ModConfigStoreAdapter>();
+        private sealed class WeakAdapterEntry
+        {
+            public readonly WeakReference ConfigRef;
+            public readonly ModConfigStoreAdapter Adapter;
+
+            public WeakAdapterEntry(ModConfig cfg, ModConfigStoreAdapter adapter)
+            {
+                ConfigRef = new WeakReference(cfg);
+                Adapter = adapter;
+            }
+        }
+
+        private static readonly object AdaptersLock = new object();
+        private static readonly List<WeakAdapterEntry> Adapters = new List<WeakAdapterEntry>(4);
         private static readonly Dictionary<string, ConfigDoc> DefaultDocs =
             new Dictionary<string, ConfigDoc>(StringComparer.Ordinal);
         private static readonly object DefaultDocsLock = new object();
@@ -29,7 +43,27 @@ namespace MonsterPathPredictor.Config
 
         private static ModConfigStoreAdapter GetAdapter(ModConfig config)
         {
-            return config != null ? Adapters.GetValue(config, c => new ModConfigStoreAdapter(c)) : null;
+            if (config == null) return null;
+            lock (AdaptersLock)
+            {
+                for (int i = Adapters.Count - 1; i >= 0; i--)
+                {
+                    var entry = Adapters[i];
+                    var target = entry.ConfigRef.Target;
+                    if (target == null)
+                    {
+                        Adapters.RemoveAt(i);
+                        continue;
+                    }
+                    if (ReferenceEquals(target, config))
+                    {
+                        return entry.Adapter;
+                    }
+                }
+                var created = new ModConfigStoreAdapter(config);
+                Adapters.Add(new WeakAdapterEntry(config, created));
+                return created;
+            }
         }
 
         private sealed class ModConfigStoreAdapter : IConfigStore
@@ -284,6 +318,13 @@ namespace MonsterPathPredictor.Config
                         return true;
                     }
 
+                    // Mobile (Android/iOS) runs single-process inside the app sandbox; avoid File.Replace,
+                    // named mutexes, FileShare.Delete, and .mpp.lock/.mpp.tx/.mpp.*.bak sidecar clutter.
+                    if (!PlatformProfile.IsDesktopWindows)
+                    {
+                        return TrySaveSimpleMobileLocked(path, out revisionConflict, out reloadFailed, out externalReloadedAfterSave);
+                    }
+
                     if (!File.Exists(path))
                     {
                         var preRec = TryReconcileCrashTransactionIfPresent(path);
@@ -358,29 +399,51 @@ namespace MonsterPathPredictor.Config
                 }
             }
 
-            // IL2CPP/HybridCLR strips System.Threading.Mutex(bool, string) and ReleaseMutex() from mscorlib.
-            // Probe via reflection once so desktop .NET retains OS named mutexes while IL2CPP games fall back
-            // cleanly to our cross-process FileShare.None lock-file without emitting stripped MemberRefs!
-            private static readonly Type NamedMutexType = typeof(WaitHandle).Assembly.GetType("System.Threading.Mutex");
-            private static readonly ConstructorInfo NamedMutexCtor = NamedMutexType != null
-                ? NamedMutexType.GetConstructor(new[] { typeof(bool), typeof(string) })
-                : null;
-            private static readonly MethodInfo MutexReleaseMethod = NamedMutexType != null
-                ? NamedMutexType.GetMethod("ReleaseMutex", Type.EmptyTypes)
-                : null;
-            private static readonly bool SupportsNamedMutex = NamedMutexCtor != null && MutexReleaseMethod != null;
+            // IL2CPP/HybridCLR strips Assembly.GetType and System.Threading.Mutex(bool, string).
+            // Never probe named mutexes on mobile; on desktop probe lazily via RuntimeAssemblyService.FindType
+            // so the compiled PE emits zero System.Reflection.Assembly::GetType MemberRefs!
+            private static bool _namedMutexProbed;
+            private static ConstructorInfo _namedMutexCtor;
+            private static MethodInfo _mutexReleaseMethod;
+
+            private static bool EnsureNamedMutexProbed()
+            {
+                if (_namedMutexProbed) return _namedMutexCtor != null && _mutexReleaseMethod != null;
+                if (!PlatformProfile.IsDesktopWindows)
+                {
+                    _namedMutexProbed = true;
+                    return false;
+                }
+                try
+                {
+                    var t = RuntimeAssemblyService.FindType("System.Threading.Mutex");
+                    if (t != null)
+                    {
+                        var ctor = t.GetConstructor(new[] { typeof(bool), typeof(string) });
+                        var rel = t.GetMethod("ReleaseMutex", Type.EmptyTypes);
+                        if (ctor != null && rel != null)
+                        {
+                            _namedMutexCtor = ctor;
+                            _mutexReleaseMethod = rel;
+                        }
+                    }
+                }
+                catch { }
+                _namedMutexProbed = true;
+                return _namedMutexCtor != null && _mutexReleaseMethod != null;
+            }
 
             private static bool TryAcquireCrossProcessConfigLock(string path, out IDisposable scope)
             {
                 scope = null;
                 int timeoutMs = Math.Max(0, TestConfigLockTimeoutMs);
-                if (!TestForceFileLockFallback && SupportsNamedMutex)
+                if (!TestForceFileLockFallback && EnsureNamedMutexProbed())
                 {
                     WaitHandle mutex = null;
                     bool acquired = false;
                     try
                     {
-                        mutex = (WaitHandle)NamedMutexCtor.Invoke(new object[] { false, ComputeConfigMutexName(path) });
+                        mutex = (WaitHandle)_namedMutexCtor.Invoke(new object[] { false, ComputeConfigMutexName(path) });
                         try
                         {
                             acquired = mutex.WaitOne(timeoutMs);
@@ -423,9 +486,9 @@ namespace MonsterPathPredictor.Config
             private static void ReleaseAndDisposeMutexQuietly(WaitHandle mutex, bool acquired)
             {
                 if (mutex == null) return;
-                if (acquired && MutexReleaseMethod != null)
+                if (acquired && _mutexReleaseMethod != null)
                 {
-                    try { MutexReleaseMethod.Invoke(mutex, null); } catch { }
+                    try { _mutexReleaseMethod.Invoke(mutex, null); } catch { }
                 }
                 try { mutex.Dispose(); } catch { }
             }
@@ -487,6 +550,91 @@ namespace MonsterPathPredictor.Config
                     var m = Interlocked.Exchange(ref _mutex, null);
                     if (m == null) return;
                     ReleaseAndDisposeMutexQuietly(m, acquired: true);
+                }
+            }
+
+            private bool TrySaveSimpleMobileLocked(
+                string path,
+                out bool revisionConflict,
+                out bool reloadFailed,
+                out bool externalReloadedAfterSave)
+            {
+                revisionConflict = false;
+                reloadFailed = false;
+                externalReloadedAfterSave = false;
+                string tmpPath = path + ".tmp";
+                try
+                {
+                    bool existed = File.Exists(path);
+                    if (!existed && _hasObservedFileOnDisk)
+                    {
+                        reloadFailed = true;
+                        return false;
+                    }
+                    if (existed)
+                    {
+                        if (_lastValidatedText == null || _lastValidatedMap == null)
+                        {
+                            var pre = ReloadIfChangedLocked();
+                            if (pre == ConfigReloadStatus.Failed) { reloadFailed = true; return false; }
+                            if (pre == ConfigReloadStatus.Reloaded) { revisionConflict = true; return false; }
+                            if (_lastValidatedText == null || _lastValidatedMap == null) { reloadFailed = true; return false; }
+                        }
+                        if (!TryReadTextShared(path, out string currentDiskText))
+                        {
+                            reloadFailed = true;
+                            return false;
+                        }
+                        if (!string.Equals(currentDiskText, _lastValidatedText, StringComparison.Ordinal))
+                        {
+                            var st = ReloadIfChangedLocked();
+                            if (st == ConfigReloadStatus.Failed) reloadFailed = true;
+                            else revisionConflict = true;
+                            return false;
+                        }
+                    }
+
+                    string dir = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+
+                    string writtenJson = BuildSerializedJson(existed ? _lastValidatedMap : null, _mergeDefaultDocsOnNextSave, out var writtenBusiness);
+                    TryDeleteQuietly(tmpPath);
+                    File.WriteAllText(tmpPath, writtenJson, Utf8NoBom);
+
+                    // Verify staged file was completely flushed and readable before replacing the live config.
+                    if (!File.Exists(tmpPath) || !string.Equals(File.ReadAllText(tmpPath, Encoding.UTF8), writtenJson, StringComparison.Ordinal))
+                    {
+                        TryDeleteQuietly(tmpPath);
+                        return false;
+                    }
+
+                    if (File.Exists(path))
+                    {
+                        File.Delete(path);
+                    }
+                    File.Move(tmpPath, path);
+
+                    _hasObservedFileOnDisk = true;
+                    _mergeDefaultDocsOnNextSave = false;
+                    SyncSdkAfterWriteLocked(writtenJson, writtenBusiness, out externalReloadedAfterSave);
+                    return true;
+                }
+                catch
+                {
+                    // Preserve tmpPath if live config disappeared mid-move so data is recoverable.
+                    try
+                    {
+                        if (!File.Exists(path) && File.Exists(tmpPath))
+                        {
+                            File.Move(tmpPath, path);
+                        }
+                        else if (File.Exists(path))
+                        {
+                            TryDeleteQuietly(tmpPath);
+                        }
+                    }
+                    catch { }
+                    return false;
                 }
             }
 
@@ -1171,6 +1319,11 @@ namespace MonsterPathPredictor.Config
             text = null;
             try
             {
+                if (!PlatformProfile.IsDesktopWindows)
+                {
+                    text = File.ReadAllText(path, Encoding.UTF8);
+                    return true;
+                }
                 using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 using (var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
                 {
@@ -1481,6 +1634,9 @@ namespace MonsterPathPredictor.Config
             return Load(config, isInitial, out _, fallbackOnError: null);
         }
 
+        private static LandingCardGlassTone PlatformDefaultGlassTone
+            => PlatformProfile.IsMobile ? LandingCardGlassTone.Gray : LandingCardGlassTone.White;
+
         public static PredictorSettings Load(ModConfig config, bool isInitial, out bool saveOk, PredictorSettings fallbackOnError = null)
         {
             var adapter = GetAdapter(config);
@@ -1490,7 +1646,8 @@ namespace MonsterPathPredictor.Config
                 NormalizeHotkeyOrNull,
                 (s, pickerDefault) => ApplyDefaultsAndDocs(config, adapter, pickerDefault),
                 out saveOk,
-                fallbackOnError);
+                fallbackOnError,
+                PlatformDefaultGlassTone);
         }
 
         public static ConfigPersistenceCoordinator.StylePersistOutcome ApplyStyleMutationAndPersist(
@@ -1507,18 +1664,29 @@ namespace MonsterPathPredictor.Config
                 pendingPatch,
                 mutate,
                 isFullReset,
-                NormalizeHotkeyOrNull);
+                NormalizeHotkeyOrNull,
+                PlatformDefaultGlassTone);
         }
 
         public static bool SaveStylePatch(ModConfig config, StylePendingPatch patch, out PredictorSettings mergedFromDisk)
         {
             var adapter = GetAdapter(config);
-            return Coordinator.SaveStylePatch(adapter, patch, NormalizeHotkeyOrNull, out mergedFromDisk);
+            return Coordinator.SaveStylePatch(adapter, patch, NormalizeHotkeyOrNull, out mergedFromDisk, PlatformDefaultGlassTone);
         }
 
         public static bool SaveStylePatch(ModConfig config, StylePendingPatch patch)
         {
             return SaveStylePatch(config, patch, out _);
+        }
+
+        public static bool SetEnabledAndPersist(
+            ModConfig config,
+            bool enabled,
+            StylePendingPatch pendingPatch,
+            out PredictorSettings mergedFromDisk)
+        {
+            var adapter = GetAdapter(config);
+            return Coordinator.SaveEnabled(adapter, enabled, pendingPatch, NormalizeHotkeyOrNull, out mergedFromDisk, PlatformDefaultGlassTone);
         }
 
         private static void ApplyDefaultsAndDocs(ModConfig cfg, ModConfigStoreAdapter adapter, string pickerDefault = "F10")
@@ -1626,10 +1794,10 @@ namespace MonsterPathPredictor.Config
                 "【實驗性】怪物攻擊機率樣式框材質：default（預設）/ frosted（磨砂玻璃）/ gaussian（高斯模糊）/ liquid（液態玻璃）/ liquid_enhanced（液態玻璃增強）",
                 "Experimental landing attack-probability card style: default | frosted | gaussian | liquid | liquid_enhanced"));
 
-            RegisterDefault(cfg, "landingCardGlassTone", "white", ConfigDoc.Of(
-                "玻璃样式框的背景基色：white（白色基调，配深色文字）/ gray（灰色基调，配浅色文字）",
-                "玻璃樣式框的背景基色：white（白色基調，配深色文字）/ gray（灰色基調，配淺色文字）",
-                "Glass card background base tone: white (light glass) | gray (smoky dark glass)"));
+            RegisterDefault(cfg, "landingCardGlassTone", PredictorSettings.FormatLandingCardGlassTone(PlatformDefaultGlassTone), ConfigDoc.Of(
+                "玻璃样式框的背景基色：white（白色基调，配深色文字）/ gray（灰色基调，配浅色文字；移动端默认）",
+                "玻璃樣式框的背景基色：white（白色基調，配深色文字）/ gray（灰色基調，配淺色文字；行動端預設）",
+                "Glass card background base tone: white (light glass) | gray (smoky dark glass; mobile default)"));
 
             RegisterDefault(cfg, "compactLandingCards", false, ConfigDoc.Of(
                 "使用更小的紧凑样式显示落点怪物攻击概率框（缩小字号、内边距、行距与最大宽高，保留完整信息）",

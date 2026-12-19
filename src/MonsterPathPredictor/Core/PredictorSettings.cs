@@ -91,6 +91,11 @@ namespace MonsterPathPredictor.Core
 
         public void ResetStyleToDefaults()
         {
+            ResetStyleToDefaults(LandingCardGlassTone.White);
+        }
+
+        public void ResetStyleToDefaults(LandingCardGlassTone defaultGlassTone)
+        {
             DashLength = 12f;
             GapLength = 8f;
             DashSpeed = 26f;
@@ -104,7 +109,7 @@ namespace MonsterPathPredictor.Core
             HideDirectDamageHints = false;
             CompactLandingCards = false;
             LandingCardStyle = LandingCardVisualStyle.Default;
-            LandingCardGlassTone = LandingCardGlassTone.White;
+            LandingCardGlassTone = NormalizeLandingCardGlassTone(defaultGlassTone);
             PostCombatMode = PostCombatMode.ContinueByGuide;
             DeterministicColorHex = StyleColor.DefaultDeterministicHex;
             MajorBranchColorHex = StyleColor.DefaultMajorBranchHex;
@@ -283,11 +288,19 @@ namespace MonsterPathPredictor.Core
 
         public static LandingCardGlassTone ParseLandingCardGlassTone(string raw)
         {
-            if (string.IsNullOrWhiteSpace(raw)) return LandingCardGlassTone.White;
+            return ParseLandingCardGlassTone(raw, LandingCardGlassTone.White);
+        }
+
+        public static LandingCardGlassTone ParseLandingCardGlassTone(string raw, LandingCardGlassTone defaultTone)
+        {
+            var fallback = NormalizeLandingCardGlassTone(defaultTone);
+            if (string.IsNullOrWhiteSpace(raw)) return fallback;
             string s = raw.Trim().ToLowerInvariant();
             if (s == "gray" || s == "grey" || s == "dark" || s == "1" || s == "灰色" || s == "灰")
                 return LandingCardGlassTone.Gray;
-            return LandingCardGlassTone.White;
+            if (s == "white" || s == "light" || s == "0" || s == "白色" || s == "白")
+                return LandingCardGlassTone.White;
+            return fallback;
         }
 
         public static string FormatLandingCardGlassTone(LandingCardGlassTone tone)

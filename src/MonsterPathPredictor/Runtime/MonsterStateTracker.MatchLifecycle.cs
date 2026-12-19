@@ -1519,8 +1519,9 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
             _parkedOtherMatchSkills.Clear();
-            while (_skillQueue.TryDequeue(out var skq))
+            while (_skillQueue.Count > 0)
             {
+                var skq = _skillQueue.Dequeue();
                 if (skq != null && IsIncomingMatchRecord(skq.MatchRoomId, skq.MatchStartTime, skq.MatchGeneration))
                 {
                     skq.MatchGeneration = newMatchGen;

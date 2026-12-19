@@ -551,12 +551,14 @@ namespace MonsterPathPredictor.Runtime
         private struct ProtocolTurnEvent
         {
             public long Seq;
-            public int Kind; // 1 = ActionStart(1026), 2 = RoundChange(1015/1117), 3 = FullSnapshot
+            public int Kind; // 1 = ActionStart(1026), 2 = RoundChange(1015/1117), 3 = FullSnapshot, 4 = Azusa, 5 = DelayedSite250001Freeze
             public long ActorId;
             public int Round;
             public long MatchRoomId;
             public long MatchStartTime;
             public int MatchGeneration;
+            public int LayoutGeneration;
+            public int MapTransitionVersion;
         }
 
         private struct UnitRelocationEvent
@@ -1044,12 +1046,15 @@ namespace MonsterPathPredictor.Runtime
             public long MatchStartTime;
             public int MatchGeneration;
             public int LayoutGeneration;
+            public int MapTransitionVersion;
+            public long LastAuthoritativeSnapshotSeq;
             public readonly Dictionary<int, List<long>> UidsByNode = new Dictionary<int, List<long>>(4);
             public readonly Dictionary<int, long> LastSeqByNode = new Dictionary<int, long>(4);
         }
         private readonly List<DelayedSite250001Bucket> _delayedSite250001Buckets = new List<DelayedSite250001Bucket>(4);
         private readonly Dictionary<int, List<long>> _pendingSnapshotDelayedSite250001ByNode = new Dictionary<int, List<long>>(4);
         private long _pendingSnapshotDelayedSite250001Seq;
+        private int _pendingSnapshotDelayedSite250001TransitionVer = -1;
         private readonly List<SkillCastRecord> _recentSkills = new List<SkillCastRecord>();
         private readonly List<ExactDisplacementReceipt> _recentExactDisplacements = new List<ExactDisplacementReceipt>();
         private readonly Dictionary<long, List<SkillDisplacementRecord>> _pendingPlaceByMonster = new Dictionary<long, List<SkillDisplacementRecord>>();
@@ -1528,6 +1533,7 @@ namespace MonsterPathPredictor.Runtime
             }
             _pendingSnapshotDelayedSite250001ByNode.Clear();
             _pendingSnapshotDelayedSite250001Seq = 0;
+            _pendingSnapshotDelayedSite250001TransitionVer = -1;
             ResetV12State();
             _nextSpawnSequence = 1;
             _localPlayerId = 0;

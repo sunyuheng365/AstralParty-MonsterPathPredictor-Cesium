@@ -235,7 +235,8 @@ namespace MonsterPathPredictor.Runtime
 
         private bool TryRegisterMobileOverlayBridge(bool throttled)
         {
-            if (_stopped || _mobileOverlayBridge.IsRegistered) return _mobileOverlayBridge.IsRegistered;
+            if (_stopped || _mobileOverlayBridge.HasRegisteredPickerControl)
+                return _mobileOverlayBridge.HasRegisteredPickerControl;
             bool ok = throttled
                 ? _mobileOverlayBridge.TryRegisterWithThrottle(
                     MonotonicSeconds(),
@@ -256,7 +257,7 @@ namespace MonsterPathPredictor.Runtime
                     getLandingHints: () => !_stopped && _settings.ShowLandingThreatHints,
                     setLandingHints: v => { if (!_stopped) OnStyleMutationRequested(s => s.ShowLandingThreatHints = v); },
                     clearPreview: ClearPreviewFromOverlay);
-            return ok;
+            return ok && _mobileOverlayBridge.HasRegisteredPickerControl;
         }
 
         private void Stop()
@@ -1044,7 +1045,7 @@ namespace MonsterPathPredictor.Runtime
         {
             try
             {
-                if (!_stopped && !_mobileOverlayBridge.IsRegistered && TryRegisterMobileOverlayBridge(throttled: true))
+                if (!_stopped && !_mobileOverlayBridge.HasRegisteredPickerControl && TryRegisterMobileOverlayBridge(throttled: true))
                 {
                     Log.Info("延迟检测到 CesiumOverlayMod，已补注册悬浮快捷开关与模组菜单项。");
                 }

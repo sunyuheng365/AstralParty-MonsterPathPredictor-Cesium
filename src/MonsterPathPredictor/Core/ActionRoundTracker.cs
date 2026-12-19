@@ -82,6 +82,49 @@ namespace MonsterPathPredictor.Core
         public int EffectiveRoundNumber => _hasProvisionalNextRound ? _provisionalNextRoundNumber : _lastObservedRound;
         public int TurnSequence => _turnSequence;
 
+        private void FreezeForConfirmedMonsterInActiveRound(long monsterId)
+        {
+            FreezeMonsterPhase();
+            if (monsterId > 0)
+            {
+                if (_hasProvisionalNextRound) _provisionalDeferredToNextRoundMonsters.Remove(monsterId);
+                else _deferredToNextRoundMonsters.Remove(monsterId);
+            }
+        }
+
+        public void ReconcileContinuousReplayCheckpoint(
+            int checkpointRound,
+            HashSet<long> survivingSameIncarnationIds,
+            HashSet<long> changedIncarnationIds)
+        {
+            if (_hasProvisionalNextRound && checkpointRound == _provisionalNextRoundNumber)
+            {
+                PromoteProvisionalRound(checkpointRound);
+                _lastObservedRound = checkpointRound;
+            }
+            else if (checkpointRound >= 0 && !_hasProvisionalNextRound && checkpointRound > _lastObservedRound)
+            {
+                _lastObservedRound = checkpointRound;
+            }
+
+            if (changedIncarnationIds != null)
+            {
+                foreach (long cid in changedIncarnationIds)
+                {
+                    RemoveDeadMonster(cid);
+                }
+            }
+
+            bool isLaggingDuringProvisional =
+                _hasProvisionalNextRound && checkpointRound >= 0 && checkpointRound < _provisionalNextRoundNumber;
+            if (!isLaggingDuringProvisional && survivingSameIncarnationIds != null)
+            {
+                RetainFrozenQueueUnitIds(survivingSameIncarnationIds);
+            }
+
+            _turnSequence++;
+        }
+
         public void FreezeMonsterPhase()
         {
             if (_hasProvisionalNextRound)
@@ -388,6 +431,7 @@ namespace MonsterPathPredictor.Core
 
             if (monsterId == EffectiveActiveActorId)
             {
+                FreezeForConfirmedMonsterInActiveRound(monsterId);
                 _inferredActedSawServerTrue.Remove(monsterId);
                 _serverActedMonsterIdsThisRound.Remove(monsterId);
                 _provisionalInferredActedSawServerTrue.Remove(monsterId);
@@ -435,6 +479,7 @@ namespace MonsterPathPredictor.Core
                         _inferredActedSawServerTrue[monsterId] = true;
                     }
                     _serverActedMonsterIdsThisRound.Add(monsterId);
+                    FreezeMonsterPhase();
                 }
             }
             else
@@ -520,6 +565,7 @@ namespace MonsterPathPredictor.Core
                 _serverActionEndHistory[mid] = (actionEnd, roundKey, false);
                 if (mid == EffectiveActiveActorId)
                 {
+                    FreezeForConfirmedMonsterInActiveRound(mid);
                     _activeActorSawServerActionEndTrue = actionEnd;
                     ClearActedThisRound(mid);
                 }
@@ -709,6 +755,7 @@ namespace MonsterPathPredictor.Core
             int roundKey = currentRound >= 0 ? currentRound : EffectiveRoundNumber;
             if (monsterId == EffectiveActiveActorId)
             {
+                FreezeForConfirmedMonsterInActiveRound(monsterId);
                 int activeRoundKey = _activeActorStartedRound >= 0 ? _activeActorStartedRound : roundKey;
                 _serverActionEndHistory[monsterId] = (serverActionEnd, activeRoundKey, false);
                 _activeActorSawServerActionEndTrue = serverActionEnd;
@@ -726,6 +773,7 @@ namespace MonsterPathPredictor.Core
             if (serverActionEnd)
             {
                 MarkActedThisRound(monsterId);
+                FreezeMonsterPhase();
             }
         }
 
@@ -925,6 +973,15 @@ namespace MonsterPathPredictor.Core
                 : (acceptedRound >= 0 ? acceptedRound : _lastObservedRound);
             int remainingRolls = hasCurrentActor ? Math.Max(0, ownedNewRollsForActor) : 0;
 
+            // If an active monster's identity arrived AFTER its initial 1026/poll, resolve monster-phase
+            // freezing BEFORE any same-actor early returns (including coalesced first owned dice!).
+            if (hasCurrentActor && !actorChanged && curActorId > 0 && curActorId == EffectiveActiveActorId &&
+                (isHeroUnit == null || !isHeroUnit(curActorId)) &&
+                isAliveMonster != null && isAliveMonster(curActorId))
+            {
+                FreezeForConfirmedMonsterInActiveRound(curActorId);
+            }
+
             // Coalesce an actor's very first owned dice roll that arrives slightly AFTER actorChanged,
             // recovery, or provisional-round promotion. If 2+ owned rolls arrived between polls
             // (first roll + extra turn roll), consume the first here and advance on the remainder.
@@ -957,14 +1014,6 @@ namespace MonsterPathPredictor.Core
             bool boundaryAdvanced = actorChanged || hasNewOwnedDice || (_pendingNullRoundReset && hasCurrentActor);
             if (!boundaryAdvanced)
             {
-                if (hasCurrentActor && curActorId > 0 && curActorId == EffectiveActiveActorId &&
-                    (isHeroUnit == null || !isHeroUnit(curActorId)) &&
-                    isAliveMonster != null && isAliveMonster(curActorId))
-                {
-                    FreezeMonsterPhase();
-                    if (_hasProvisionalNextRound) _provisionalDeferredToNextRoundMonsters.Remove(curActorId);
-                    else _deferredToNextRoundMonsters.Remove(curActorId);
-                }
                 return new TurnBoundaryResult(boundaryAdvanced: false, roundChanged: roundChanged, shouldResetMovementState: false);
             }
 

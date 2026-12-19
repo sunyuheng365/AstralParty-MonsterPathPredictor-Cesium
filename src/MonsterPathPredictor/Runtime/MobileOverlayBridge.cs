@@ -1,6 +1,8 @@
 using System;
 using System.Reflection;
+using CesiumLoader.SDK.Mods;
 using CesiumLoader.SDK.Runtime;
+using FairyGUI;
 
 namespace MonsterPathPredictor.Runtime
 {
@@ -108,10 +110,16 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
-        private bool _registered;
-        private bool _hasPickerControl;
+        private bool _registeredMod;
+        private bool _registeredEnabledToggle;
+        private bool _registeredPickerToggle;
+        private bool _registeredLandingToggle;
+        private bool _registeredClearButton;
+        private bool _registeredPickerShortcut;
+        private bool _registeredClearShortcut;
+        private bool _attemptedExternalRegistration;
         private bool _disposed;
-        private bool _overlayPresentCached;
+        private bool _overlayReadyCached;
         private double _nextOverlayProbeSec;
         private double _nextRegisterRetrySec;
         private Type _registeredApiType;
@@ -120,14 +128,23 @@ namespace MonsterPathPredictor.Runtime
         internal static Func<Type> TestApiTypeResolver;
         internal static Func<bool> TestOverlayPresenceResolver;
 
-        public bool IsRegistered => _registered;
-        public bool HasRegisteredPickerControl => _hasPickerControl;
+        public bool IsRegistered =>
+            _registeredMod || _registeredEnabledToggle || _registeredPickerToggle ||
+            _registeredLandingToggle || _registeredClearButton ||
+            _registeredPickerShortcut || _registeredClearShortcut;
+
+        public bool HasRegisteredPickerControl => _registeredPickerToggle || _registeredPickerShortcut;
+
+        private bool IsFullyRegistered =>
+            _registeredMod && _registeredEnabledToggle && _registeredPickerToggle &&
+            _registeredLandingToggle && _registeredClearButton &&
+            _registeredPickerShortcut && _registeredClearShortcut;
 
         public bool IsOverlayUiAvailable
         {
             get
             {
-                if (!_registered || !_hasPickerControl || _disposed) return false;
+                if (!HasRegisteredPickerControl || _disposed) return false;
                 if (TestOverlayPresenceResolver != null)
                 {
                     try { return TestOverlayPresenceResolver(); } catch { return false; }
@@ -136,17 +153,86 @@ namespace MonsterPathPredictor.Runtime
                 if (now >= _nextOverlayProbeSec)
                 {
                     _nextOverlayProbeSec = now + 2.0;
-                    try
-                    {
-                        _overlayPresentCached = RuntimeAssemblyService.FindType("CesiumOverlayMod.OverlayController") != null;
-                    }
-                    catch
-                    {
-                        _overlayPresentCached = false;
-                    }
+                    _overlayReadyCached = ProbeOverlayControllerReady();
                 }
-                return _overlayPresentCached;
+                return _overlayReadyCached;
             }
+        }
+
+        private static bool ProbeOverlayControllerReady()
+        {
+            try
+            {
+                // Verify an actual Initialized, non-cleaned CesiumOverlayMod.OverlayController mod instance
+                // exists in ModRegistry (and that its UI root is alive & visible when exposed), rather than
+                // trusting bare assembly/type presence which stays true when the overlay is disabled or failed!
+                var allMods = ModRegistry.All;
+                if (allMods == null || allMods.Count == 0) return false;
+                for (int i = 0; i < allMods.Count; i++)
+                {
+                    var ctx = allMods[i];
+                    if (ctx == null || ctx.IsCleaned || ctx.State != ModLifecycleState.Initialized || ctx.Mod == null)
+                        continue;
+                    var modType = ctx.Mod.GetType();
+                    if (!string.Equals(modType.FullName, "CesiumOverlayMod.OverlayController", StringComparison.Ordinal))
+                        continue;
+
+                    var rootField = modType.GetField("root", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+                    if (rootField != null)
+                    {
+                        object rootObj = rootField.GetValue(ctx.Mod);
+                        if (rootObj == null) return false;
+                        if (rootObj is GObject gRoot)
+                        {
+                            return !gRoot.isDisposed && gRoot.parent != null && gRoot.visible;
+                        }
+                    }
+                    return true;
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static bool TryInvokeUnregister(Type apiType)
+        {
+            if (apiType == null) return false;
+            try
+            {
+                var unreg = apiType.GetMethod(
+                                "UnregisterMod",
+                                BindingFlags.Public | BindingFlags.Static,
+                                binder: null,
+                                types: new[] { typeof(string) },
+                                modifiers: null)
+                            ?? apiType.GetMethod(
+                                "Unregister",
+                                BindingFlags.Public | BindingFlags.Static,
+                                binder: null,
+                                types: new[] { typeof(string) },
+                                modifiers: null);
+                if (unreg == null) return false;
+                unreg.Invoke(null, new object[] { ModId });
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private void ResetRegistrationFlags()
+        {
+            _registeredMod = false;
+            _registeredEnabledToggle = false;
+            _registeredPickerToggle = false;
+            _registeredLandingToggle = false;
+            _registeredClearButton = false;
+            _registeredPickerShortcut = false;
+            _registeredClearShortcut = false;
         }
 
         public bool TryRegisterWithThrottle(
@@ -161,7 +247,7 @@ namespace MonsterPathPredictor.Runtime
             Action clearPreview,
             double retryIntervalSec = 2.0)
         {
-            if (_registered) return true;
+            if (IsFullyRegistered) return true;
             if (_disposed) return false;
             if (nowSec < _nextRegisterRetrySec) return false;
             _nextRegisterRetrySec = nowSec + Math.Max(0.25, retryIntervalSec);
@@ -178,15 +264,29 @@ namespace MonsterPathPredictor.Runtime
             Action<bool> setLandingHints,
             Action clearPreview)
         {
-            if (_registered) return true;
+            if (IsFullyRegistered) return true;
             if (_disposed) return false;
-            CallbackHub hub = null;
+
+            Type apiType = null;
+            bool createdFreshHub = false;
+            CallbackHub hub = _activeHub;
             try
             {
-                Type apiType = TestApiTypeResolver != null
+                apiType = TestApiTypeResolver != null
                     ? TestApiTypeResolver()
                     : RuntimeAssemblyService.FindType("CesiumAndroid.AndroidApi");
                 if (apiType == null) return false;
+
+                // If a different API type appeared after an earlier partial registration, clean up the old one first.
+                if (_registeredApiType != null && _registeredApiType != apiType)
+                {
+                    if (_attemptedExternalRegistration) TryInvokeUnregister(_registeredApiType);
+                    _activeHub?.Detach();
+                    _activeHub = null;
+                    hub = null;
+                    ResetRegistrationFlags();
+                    _attemptedExternalRegistration = false;
+                }
 
                 var regMod = apiType.GetMethod(
                     "RegisterMod",
@@ -221,15 +321,19 @@ namespace MonsterPathPredictor.Runtime
 
                 if (regMod == null && regToggle == null && regShortcut == null) return false;
 
-                hub = new CallbackHub(
-                    getEnabled,
-                    setEnabled,
-                    getPopupOpen,
-                    setPopupOpen,
-                    togglePopup,
-                    getLandingHints,
-                    setLandingHints,
-                    clearPreview);
+                if (hub == null)
+                {
+                    hub = new CallbackHub(
+                        getEnabled,
+                        setEnabled,
+                        getPopupOpen,
+                        setPopupOpen,
+                        togglePopup,
+                        getLandingHints,
+                        setLandingHints,
+                        clearPreview);
+                    createdFreshHub = true;
+                }
 
                 Func<bool> fwdGetEnabled = getEnabled != null ? (Func<bool>)hub.GetEnabled : null;
                 Action<bool> fwdSetEnabled = setEnabled != null ? (Action<bool>)hub.SetEnabled : null;
@@ -240,47 +344,71 @@ namespace MonsterPathPredictor.Runtime
                 Action<bool> fwdSetLandingHints = setLandingHints != null ? (Action<bool>)hub.SetLandingHints : null;
                 Action fwdClearPreview = clearPreview != null ? (Action)hub.ClearPreview : null;
 
-                bool registeredPickerControl = false;
-                regMod?.Invoke(null, new object[] { ModId, ModDisplayName });
+                // Record API identity and attempted-registration state BEFORE the first external invocation so
+                // any partial failure or subsequent Detach() can cleanly unregister/recover!
+                _registeredApiType = apiType;
+                _attemptedExternalRegistration = true;
+                _activeHub = hub;
+
+                if (!_registeredMod && regMod != null)
+                {
+                    regMod.Invoke(null, new object[] { ModId, ModDisplayName });
+                    _registeredMod = true;
+                }
                 // Register enabled first so CesiumOverlayMod's FindMainToggle picks it up as the mod master toggle.
-                if (regToggle != null && fwdGetEnabled != null && fwdSetEnabled != null)
+                if (!_registeredEnabledToggle && regToggle != null && fwdGetEnabled != null && fwdSetEnabled != null)
                 {
                     regToggle.Invoke(null, new object[] { ModId, "enabled", "启用模组", fwdGetEnabled, fwdSetEnabled });
+                    _registeredEnabledToggle = true;
                 }
-                if (regToggle != null && fwdGetPopupOpen != null && fwdSetPopupOpen != null)
+                if (!_registeredPickerToggle && regToggle != null && fwdGetPopupOpen != null && fwdSetPopupOpen != null)
                 {
                     regToggle.Invoke(null, new object[] { ModId, "picker", "寻路面板", fwdGetPopupOpen, fwdSetPopupOpen });
-                    registeredPickerControl = true;
+                    _registeredPickerToggle = true;
                 }
-                if (regToggle != null && fwdGetLandingHints != null && fwdSetLandingHints != null)
+                if (!_registeredLandingToggle && regToggle != null && fwdGetLandingHints != null && fwdSetLandingHints != null)
                 {
                     regToggle.Invoke(null, new object[] { ModId, "landingHints", "落点风险提示", fwdGetLandingHints, fwdSetLandingHints });
+                    _registeredLandingToggle = true;
                 }
-                if (regButton != null && fwdClearPreview != null)
+                if (!_registeredClearButton && regButton != null && fwdClearPreview != null)
                 {
                     regButton.Invoke(null, new object[] { ModId, "clear", "清除预览", fwdClearPreview });
+                    _registeredClearButton = true;
                 }
-                if (regShortcut != null && fwdGetPopupOpen != null && fwdTogglePopup != null)
+                if (!_registeredPickerShortcut && regShortcut != null && fwdGetPopupOpen != null && fwdTogglePopup != null)
                 {
                     regShortcut.Invoke(null, new object[] { ModId, "picker", "寻路面板", fwdGetPopupOpen, fwdTogglePopup, "展开/收起怪物寻路面板" });
-                    registeredPickerControl = true;
+                    _registeredPickerShortcut = true;
                 }
-                if (regShortcutButton != null && fwdClearPreview != null)
+                if (!_registeredClearShortcut && regShortcutButton != null && fwdClearPreview != null)
                 {
                     regShortcutButton.Invoke(null, new object[] { ModId, "clear", "清除预览", fwdClearPreview, "取消锁定与虚拟走位" });
+                    _registeredClearShortcut = true;
                 }
 
-                _activeHub?.Detach();
-                _activeHub = hub;
-                _registeredApiType = apiType;
-                _registered = true;
-                _hasPickerControl = registeredPickerControl;
                 _nextOverlayProbeSec = 0.0;
-                return true;
+                return IsRegistered;
             }
             catch
             {
-                hub?.Detach();
+                // On partial registration failure: if the API supports Unregister, unwind cleanly and reset all flags
+                // so no dead controls are left behind; if no Unregister API exists, keep already-registered control
+                // flags & _activeHub intact so retries remain idempotent without duplicating live controls (and Detach
+                // still clears everything on unload)!
+                if (apiType != null && TryInvokeUnregister(apiType))
+                {
+                    _activeHub?.Detach();
+                    _activeHub = null;
+                    ResetRegistrationFlags();
+                    _attemptedExternalRegistration = false;
+                    _registeredApiType = null;
+                }
+                else if (createdFreshHub && !IsRegistered)
+                {
+                    hub?.Detach();
+                    if (ReferenceEquals(_activeHub, hub)) _activeHub = null;
+                }
                 return false;
             }
         }
@@ -288,35 +416,20 @@ namespace MonsterPathPredictor.Runtime
         public void Detach()
         {
             _disposed = true;
-            _hasPickerControl = false;
-            _overlayPresentCached = false;
+            _overlayReadyCached = false;
             var hub = _activeHub;
             _activeHub = null;
             hub?.Detach();
 
             var apiType = _registeredApiType;
             _registeredApiType = null;
-            if (_registered && apiType != null)
+            bool hadExternal = _attemptedExternalRegistration || IsRegistered;
+            _attemptedExternalRegistration = false;
+            ResetRegistrationFlags();
+            if (hadExternal && apiType != null)
             {
-                try
-                {
-                    var unreg = apiType.GetMethod(
-                                    "UnregisterMod",
-                                    BindingFlags.Public | BindingFlags.Static,
-                                    binder: null,
-                                    types: new[] { typeof(string) },
-                                    modifiers: null)
-                                ?? apiType.GetMethod(
-                                    "Unregister",
-                                    BindingFlags.Public | BindingFlags.Static,
-                                    binder: null,
-                                    types: new[] { typeof(string) },
-                                    modifiers: null);
-                    unreg?.Invoke(null, new object[] { ModId });
-                }
-                catch { }
+                TryInvokeUnregister(apiType);
             }
-            _registered = false;
         }
     }
 }

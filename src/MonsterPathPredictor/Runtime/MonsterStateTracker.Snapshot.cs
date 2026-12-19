@@ -677,6 +677,14 @@ namespace MonsterPathPredictor.Runtime
                             mem.PendingActionEndSeed = true;
                         }
                     }
+                    else if (!awaitingHeroReplacement && !reseededActionEndThisSample.Contains(mid) &&
+                             serverActionEnd.HasValue && !serverActionEnd.Value)
+                    {
+                        // Mid-match attachment without a fresh snapshot/spawn: recording an explicit ActionEnd=false
+                        // baseline is always safe (never miscredits acted) and enables live false -> true detection!
+                        _roundTracker.ReconcileServerActionEnd(mid, false, acceptedRound);
+                        mem.PendingActionEndSeed = false;
+                    }
                 }
                 else
                 {
@@ -732,6 +740,34 @@ namespace MonsterPathPredictor.Runtime
                 }
 
                 int heroId = rawHeroId > 0 ? rawHeroId : mem.LastHeroId;
+                if (!awaitingHeroReplacement && heroId > 0)
+                {
+                    int liveMIdx = 0;
+                    int liveUNum = 0;
+                    try
+                    {
+                        var hObj = pd.player.Hero;
+                        if (hObj != null)
+                        {
+                            liveMIdx = hObj.MonsterIndex;
+                            liveUNum = hObj.UniqueNum;
+                        }
+                    }
+                    catch { }
+                    if (!_lastMonsterIncarnationByUnit.TryGetValue(mid, out var prevLiveInc))
+                    {
+                        _lastMonsterIncarnationByUnit[mid] = (heroId, liveMIdx, liveUNum);
+                    }
+                    else if ((prevLiveInc.HeroId <= 0 && heroId > 0) ||
+                             (prevLiveInc.MonsterIndex <= 0 && liveMIdx > 0) ||
+                             (prevLiveInc.UniqueNum <= 0 && liveUNum > 0))
+                    {
+                        _lastMonsterIncarnationByUnit[mid] = (
+                            prevLiveInc.HeroId > 0 ? prevLiveInc.HeroId : heroId,
+                            prevLiveInc.MonsterIndex > 0 ? prevLiveInc.MonsterIndex : liveMIdx,
+                            prevLiveInc.UniqueNum > 0 ? prevLiveInc.UniqueNum : liveUNum);
+                    }
+                }
                 // Publish the accepted authoritative NameBucket so a resolved name never reverts to a nickname.
                 string monsterName = !string.IsNullOrEmpty(mem.NameBucket) ? mem.NameBucket : resolvedName;
 
@@ -2630,12 +2666,19 @@ namespace MonsterPathPredictor.Runtime
                         _latestLogicalThreatMonsters.Add(lm.State);
                         exportedOnBoardThreatIds?.Add(lm.State.MonsterId);
                     }
+                    else if (lm.State.DeferredToNextRound)
+                    {
+                        // Deferred closing deployments do not act in the current round; account for them explicitly
+                        // without falsely marking current-round landing forecasts incomplete!
+                        accountedOffBoardThreatIds?.Add(lm.State.MonsterId);
+                    }
                     else
                     {
                         bool aliveUpcomingNonDormant =
                             !lm.State.IsDormantSleeping &&
                             !lm.State.IsCurrentlyActing &&
                             !lm.State.HasActedThisRound &&
+                            !lm.State.DeferredToNextRound &&
                             (!lm.State.HasHp || lm.State.Hp > 0);
                         bool keepOffBoardSkillCaster =
                             aliveUpcomingNonDormant &&
@@ -2769,7 +2812,7 @@ namespace MonsterPathPredictor.Runtime
 
         private static bool ShouldFlagOffBoardMonsterIncompleteForDifficulty(MonsterState st, int difficulty)
         {
-            if (st == null || st.IsDormantSleeping || (st.HasHp && st.Hp <= 0) || st.HasActedThisRound) return false;
+            if (st == null || st.IsDormantSleeping || st.DeferredToNextRound || (st.HasHp && st.Hp <= 0) || st.HasActedThisRound) return false;
             if (CanOffBoardCasterTriggerSkillThisTurn(st, difficulty)) return true;
             return (st.InitiatesMovementCombat || st.HasUnresolvedCombatState) &&
                    st.IsNormalAggressive &&

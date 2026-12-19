@@ -1531,6 +1531,7 @@ namespace MonsterPathPredictor.Runtime
                 TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
                 int matchGen = AtomicRead(ref _matchGeneration);
                 int layoutGen = AtomicRead(ref _layoutGeneration);
+                int mapTransVer = AtomicRead(ref _mapIndexTransitionVersion);
                 lock (_eventOrderLock)
                 {
                     if (CanPublishLocked(entryEpoch) &&
@@ -1544,7 +1545,9 @@ namespace MonsterPathPredictor.Runtime
                             Round = -1,
                             MatchRoomId = matchRoomId,
                             MatchStartTime = matchStartTime,
-                            MatchGeneration = matchGen
+                            MatchGeneration = matchGen,
+                            LayoutGeneration = layoutGen,
+                            MapTransitionVersion = mapTransVer
                         });
                     }
                 }

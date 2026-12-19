@@ -373,10 +373,118 @@ namespace MonsterPathPredictor.Tests
             }
         }
 
+        private static class FailingPickerWithUnregisterApi
+        {
+            public static readonly List<string> Calls = new List<string>();
+            public static bool ThrowOnPicker = true;
+            public static void Reset() { Calls.Clear(); ThrowOnPicker = true; }
+            public static void RegisterMod(string modId, string displayName) => Calls.Add("mod:" + modId);
+            public static void UnregisterMod(string modId) => Calls.Add("unreg:" + modId);
+            public static void RegisterToggle(string modId, string id, string label, Func<bool> get, Action<bool> set)
+            {
+                if (id == "picker" && ThrowOnPicker) throw new InvalidOperationException("picker failed");
+                Calls.Add("toggle:" + id);
+            }
+        }
+
+        private static class FailingPickerNoUnregisterApi
+        {
+            public static readonly List<string> Calls = new List<string>();
+            public static bool ThrowOnPicker = true;
+            public static void Reset() { Calls.Clear(); ThrowOnPicker = true; }
+            public static void RegisterMod(string modId, string displayName) => Calls.Add("mod:" + modId);
+            public static void RegisterToggle(string modId, string id, string label, Func<bool> get, Action<bool> set)
+            {
+                if (id == "picker" && ThrowOnPicker) throw new InvalidOperationException("picker failed");
+                Calls.Add("toggle:" + id);
+            }
+        }
+
+        [Fact]
+        public void MobileOverlayBridge_PartialFailureUnwinds_RetriesIdempotently_AndUpgradesSameBridge()
+        {
+            // R2 #19 (with UnregisterMod): partial failure on picker unwinds via UnregisterMod and allows clean retry!
+            FailingPickerWithUnregisterApi.Reset();
+            try
+            {
+                MobileOverlayBridge.TestApiTypeResolver = () => typeof(FailingPickerWithUnregisterApi);
+                MobileOverlayBridge.TestOverlayPresenceResolver = () => true;
+
+                var bUnreg = new MobileOverlayBridge();
+                Assert.False(bUnreg.TryRegister(() => true, _ => { }, () => false, _ => { }, () => { }, () => true, _ => { }, () => { }));
+                Assert.Contains("unreg:MonsterPathPredictor", FailingPickerWithUnregisterApi.Calls);
+                Assert.False(bUnreg.IsRegistered);
+                Assert.False(bUnreg.HasRegisteredPickerControl);
+
+                FailingPickerWithUnregisterApi.ThrowOnPicker = false;
+                Assert.True(bUnreg.TryRegister(() => true, _ => { }, () => false, _ => { }, () => { }, () => true, _ => { }, () => { }));
+                Assert.True(bUnreg.HasRegisteredPickerControl);
+
+                // R2 #19 (without UnregisterMod): partial failure keeps already-registered flags so retry does NOT duplicate RegisterMod/enabled!
+                FailingPickerNoUnregisterApi.Reset();
+                MobileOverlayBridge.TestApiTypeResolver = () => typeof(FailingPickerNoUnregisterApi);
+                var bNoUnreg = new MobileOverlayBridge();
+                Assert.False(bNoUnreg.TryRegister(() => true, _ => { }, () => false, _ => { }, () => { }, () => true, _ => { }, () => { }));
+                Assert.Equal(new[] { "mod:MonsterPathPredictor", "toggle:enabled" }, FailingPickerNoUnregisterApi.Calls);
+                FailingPickerNoUnregisterApi.ThrowOnPicker = false;
+                Assert.True(bNoUnreg.TryRegister(() => true, _ => { }, () => false, _ => { }, () => { }, () => true, _ => { }, () => { }));
+                Assert.Single(FailingPickerNoUnregisterApi.Calls.FindAll(c => c == "mod:MonsterPathPredictor"));
+                Assert.Single(FailingPickerNoUnregisterApi.Calls.FindAll(c => c == "toggle:enabled"));
+                Assert.Contains("toggle:picker", FailingPickerNoUnregisterApi.Calls);
+                Assert.True(bNoUnreg.HasRegisteredPickerControl);
+
+                // R2 #20: Same bridge instance retries and upgrades cleanly from RegisterMod-only partial API -> full API,
+                // AND without TestOverlayPresenceResolver (no live Initialized OverlayController in ModRegistry), IsOverlayUiAvailable stays false!
+                PartialModOnlyAndroidApi.Reset();
+                FakeAndroidApi.Reset();
+                bool upgraded = false;
+                MobileOverlayBridge.TestApiTypeResolver = () => upgraded ? typeof(FakeAndroidApi) : typeof(PartialModOnlyAndroidApi);
+                MobileOverlayBridge.TestOverlayPresenceResolver = () => true;
+                var bUpgrade = new MobileOverlayBridge();
+                Assert.True(bUpgrade.TryRegisterWithThrottle(1.0, () => true, _ => { }, () => false, _ => { }, () => { }, () => true, _ => { }, () => { }, retryIntervalSec: 2.0));
+                Assert.True(bUpgrade.IsRegistered);
+                Assert.False(bUpgrade.HasRegisteredPickerControl);
+                Assert.False(bUpgrade.IsOverlayUiAvailable);
+
+                upgraded = true;
+                Assert.True(bUpgrade.TryRegisterWithThrottle(3.5, () => true, _ => { }, () => false, _ => { }, () => { }, () => true, _ => { }, () => { }, retryIntervalSec: 2.0));
+                Assert.True(bUpgrade.HasRegisteredPickerControl);
+                Assert.True(bUpgrade.IsOverlayUiAvailable);
+
+                MobileOverlayBridge.TestOverlayPresenceResolver = null;
+                Assert.False(bUpgrade.IsOverlayUiAvailable);
+            }
+            finally
+            {
+                MobileOverlayBridge.TestApiTypeResolver = null;
+                MobileOverlayBridge.TestOverlayPresenceResolver = null;
+            }
+        }
+
+        private sealed class ThrowingConfigStore : IConfigStore
+        {
+            public long StoreRevision => 0;
+            public bool Has(string key) => throw new InvalidOperationException("boom");
+            public bool TryGetInt(string key, out int value) { value = 0; throw new InvalidOperationException("boom"); }
+            public bool GetBool(string key, bool defaultValue) => throw new InvalidOperationException("boom");
+            public int GetInt(string key, int defaultValue) => throw new InvalidOperationException("boom");
+            public float GetFloat(string key, float defaultValue) => throw new InvalidOperationException("boom");
+            public string GetString(string key, string defaultValue) => throw new InvalidOperationException("boom");
+            public void Set(string key, bool value) => throw new InvalidOperationException("boom");
+            public void Set(string key, int value) => throw new InvalidOperationException("boom");
+            public void Set(string key, float value) => throw new InvalidOperationException("boom");
+            public void Set(string key, string value) => throw new InvalidOperationException("boom");
+            public ConfigReloadStatus ReloadIfChanged() => ConfigReloadStatus.Unchanged;
+            public bool TrySaveIfRevisionMatches(long expectedRevision, bool onlyIfDirty, out bool revisionConflict, out bool reloadFailed, out bool externalReloadedAfterSave)
+            {
+                revisionConflict = false; reloadFailed = false; externalReloadedAfterSave = false; return false;
+            }
+        }
+
         [Fact]
         public void PlatformProfile_MonotonicSeconds_WrapsAcrossSignedAndUnsigned32BitTickBoundaries()
         {
-            // Astra #14: Wrap-safe unsigned 32-bit TickCount accumulation handles int.MaxValue->int.MinValue and uint wrap.
+            // Astra #14 + R2 #3: Wrap-safe unsigned 32-bit TickCount accumulation AND concurrent thread safety (no 49.7-day jump!).
             try
             {
                 PlatformProfile.ResetTestOverrides();
@@ -397,6 +505,41 @@ namespace MonsterPathPredictor.Tests
                 fakeTick = 0x10; // +32 ms across unsigned 32-bit rollover
                 double t3 = PlatformProfile.MonotonicSeconds();
                 Assert.Equal(t2 + 0.032, t3, 6);
+
+                // R2 #3 forced concurrent interleaving: two threads racing on MonotonicSeconds() with incrementing ticks
+                // MUST NEVER experience a 49.7-day backward-subtraction jump!
+                PlatformProfile.ResetTestOverrides();
+                int concurrentTick = 1000;
+                PlatformProfile.TestTickCountProvider = () => System.Threading.Interlocked.Increment(ref concurrentTick);
+                double maxObserved = 0.0;
+                object maxGate = new object();
+                using var go = new System.Threading.ManualResetEventSlim(false);
+                var workers = new System.Threading.Thread[4];
+                for (int w = 0; w < workers.Length; w++)
+                {
+                    workers[w] = new System.Threading.Thread(() =>
+                    {
+                        go.Wait(2000);
+                        double prev = 0.0;
+                        for (int k = 0; k < 400; k++)
+                        {
+                            double cur = PlatformProfile.MonotonicSeconds();
+                            Assert.True(cur >= prev);
+                            prev = cur;
+                            lock (maxGate) { if (cur > maxObserved) maxObserved = cur; }
+                        }
+                    });
+                    workers[w].Start();
+                }
+                go.Set();
+                for (int w = 0; w < workers.Length; w++) Assert.True(workers[w].Join(3000));
+                Assert.True(maxObserved < 10.0, $"Expected < 10s elapsed, got {maxObserved}s (possible 49.7-day wrap jump!)");
+
+                // R2 #22: ConfigPersistenceCoordinator exception fallback preserves mobile Gray default!
+                var coord = new ConfigPersistenceCoordinator();
+                var fallback = coord.Load(new ThrowingConfigStore(), isInitial: true, _ => null, null, out bool ok, fallbackOnError: null, defaultGlassTone: LandingCardGlassTone.Gray);
+                Assert.False(ok);
+                Assert.Equal(LandingCardGlassTone.Gray, fallback.LandingCardGlassTone);
             }
             finally
             {
@@ -530,7 +673,62 @@ namespace MonsterPathPredictor.Tests
                 Assert.Equal(7.25f, mergedC.Settings.LineWidth, 3);
                 Assert.Single(Directory.GetFiles(dirRec));
 
-                // 3b. Astra #11: Two independent ModConfig instances targeting the same config.json serialize cleanly without corrupting disk!
+                // 3a. R2 #1: External edit arriving AFTER final pre-commit read (right before File.Replace AND fallback File.Move)
+                // MUST be detected on the displaced backup, restored, and merged — NEVER silently deleted!
+                foreach (bool forceFallback in new[] { false, true })
+                {
+                    PredictorConfig.TestMobileForceFallbackMove = forceFallback;
+                    int expectedSteps = forceFallback ? 27 : 26;
+                    float expectedLine = forceFallback ? 8.25f : 7.75f;
+                    bool injectedAfterPreCheck = false;
+                    PredictorConfig.TestMobileHookAfterPreCommitCheckBeforeReplace = livePath =>
+                    {
+                        if (!injectedAfterPreCheck)
+                        {
+                            injectedAfterPreCheck = true;
+                            string cur = File.ReadAllText(livePath);
+                            int curSteps = forceFallback ? 26 : 25;
+                            File.WriteAllText(livePath, cur.Replace("\"previewSteps\": " + curSteps, "\"previewSteps\": " + expectedSteps));
+                        }
+                    };
+                    var pCas = new StylePendingPatch();
+                    var casRes = PredictorConfig.ApplyStyleMutationAndPersist(cfgRecovered, mergedC.Settings, pCas, s => s.LineWidth = expectedLine, isFullReset: false);
+                    PredictorConfig.TestMobileHookAfterPreCommitCheckBeforeReplace = null;
+                    Assert.True(injectedAfterPreCheck);
+                    Assert.True(casRes.SaveOk);
+                    Assert.Equal(expectedSteps, casRes.Settings.PreviewSteps);
+                    Assert.Equal(expectedLine, casRes.Settings.LineWidth, 3);
+                    Assert.Single(Directory.GetFiles(dirRec));
+                    mergedC = casRes;
+                }
+                PredictorConfig.TestMobileForceFallbackMove = false;
+
+                // 3b. R2 #2: Corrupt live file alongside valid .mpp.mobile.bak MUST fail closed and retain backup;
+                // missing live file alongside corrupt .mpp.mobile.bak MUST fail closed (NOT overwrite with defaults)!
+                string dirCorrupt = Path.Combine(tempDir, "corrupt-bak");
+                Directory.CreateDirectory(dirCorrupt);
+                string liveCorruptPath = Path.Combine(dirCorrupt, "config.json");
+                string bakCorruptPath = liveCorruptPath + ".mpp.mobile.bak";
+                // Construct ModConfig before corrupting disk (SDK ForModId moves corrupt config.json -> config.json.bak on init).
+                var cfgCorruptLive = ModConfig.ForModId("MobCorruptLive_" + Guid.NewGuid().ToString("N"), dirCorrupt);
+                File.WriteAllText(liveCorruptPath, "{\"truncated\":");
+                File.WriteAllText(bakCorruptPath, "{\"configVersion\":3,\"previewSteps\":29}");
+                PredictorConfig.Load(cfgCorruptLive, isInitial: true, out bool corruptLiveOk);
+                Assert.False(corruptLiveOk);
+                Assert.True(File.Exists(bakCorruptPath));
+                Assert.Contains("\"previewSteps\":29", File.ReadAllText(bakCorruptPath));
+
+                File.Delete(liveCorruptPath);
+                File.WriteAllText(bakCorruptPath, "{\"corrupt-backup\":");
+                ModConfig.ClearCache();
+                var cfgCorruptBak = ModConfig.ForModId("MobCorruptBak_" + Guid.NewGuid().ToString("N"), dirCorrupt);
+                PredictorConfig.Load(cfgCorruptBak, isInitial: true, out bool corruptBakOk);
+                Assert.False(corruptBakOk);
+                Assert.False(File.Exists(liveCorruptPath));
+                Assert.True(File.Exists(bakCorruptPath));
+
+                // 3c. Astra #11 + R2 #24: Two independent ModConfig instances targeting the same config.json serialize cleanly
+                // AND preserve BOTH writers' final independent edits (previewSteps == 14 and fontSize == 22)!
                 string dirRace = Path.Combine(tempDir, "race");
                 Directory.CreateDirectory(dirRace);
                 var cfgA = ModConfig.ForModId("MobRaceA_" + Guid.NewGuid().ToString("N"), dirRace);
@@ -539,16 +737,22 @@ namespace MonsterPathPredictor.Tests
                 var sB = PredictorConfig.Load(cfgB, isInitial: false, out bool okB);
                 Assert.True(okA && okB);
                 Exception threadErr = null;
+                bool allASaved = true;
+                bool allBSaved = true;
+                using var raceGo = new System.Threading.ManualResetEventSlim(false);
                 var tA = new System.Threading.Thread(() =>
                 {
                     try
                     {
+                        raceGo.Wait(2000);
                         var pA = new StylePendingPatch();
                         var cur = sA;
                         for (int k = 0; k < 5; k++)
                         {
-                            var outA = PredictorConfig.ApplyStyleMutationAndPersist(cfgA, cur, pA, s => s.PreviewSteps = 10 + k, isFullReset: false);
+                            int target = 10 + k;
+                            var outA = PredictorConfig.ApplyStyleMutationAndPersist(cfgA, cur, pA, s => s.PreviewSteps = target, isFullReset: false);
                             cur = outA.Settings;
+                            if (!outA.SaveOk) allASaved = false;
                         }
                     }
                     catch (Exception ex) { threadErr = ex; }
@@ -557,27 +761,35 @@ namespace MonsterPathPredictor.Tests
                 {
                     try
                     {
+                        raceGo.Wait(2000);
                         var pB = new StylePendingPatch();
                         var cur = sB;
                         for (int k = 0; k < 5; k++)
                         {
-                            var outB = PredictorConfig.ApplyStyleMutationAndPersist(cfgB, cur, pB, s => s.FontSize = 18 + k, isFullReset: false);
+                            int target = 18 + k;
+                            var outB = PredictorConfig.ApplyStyleMutationAndPersist(cfgB, cur, pB, s => s.FontSize = target, isFullReset: false);
                             cur = outB.Settings;
+                            if (!outB.SaveOk) allBSaved = false;
                         }
                     }
                     catch (Exception ex) { threadErr = ex; }
                 });
                 tA.Start();
                 tB.Start();
+                raceGo.Set();
                 Assert.True(tA.Join(5000));
                 Assert.True(tB.Join(5000));
                 Assert.Null(threadErr);
+                Assert.True(allASaved);
+                Assert.True(allBSaved);
                 Assert.Single(Directory.GetFiles(dirRace));
                 Assert.Equal("config.json", Path.GetFileName(Directory.GetFiles(dirRace)[0]));
-                using (var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(cfgA.Path)))
-                {
-                    Assert.Equal(System.Text.Json.JsonValueKind.Object, doc.RootElement.ValueKind);
-                }
+                ModConfig.ClearCache();
+                var cfgRaceVerify = ModConfig.ForModId("MobRaceVerify_" + Guid.NewGuid().ToString("N"), dirRace);
+                var raceFinal = PredictorConfig.Load(cfgRaceVerify, isInitial: false, out bool raceVerifyOk);
+                Assert.True(raceVerifyOk);
+                Assert.Equal(14, raceFinal.PreviewSteps);
+                Assert.Equal(22, raceFinal.FontSize);
 
                 // 4. Astra #12: WeakAdapterEntry releases ModConfig once callers drop strong references!
                 GC.Collect();

@@ -155,10 +155,10 @@ namespace MonsterPathPredictor.Runtime
         /// </summary>
         public static double MonotonicSeconds()
         {
-            uint now = unchecked((uint)(TestTickCountProvider != null ? TestTickCountProvider() : Environment.TickCount));
             long totalMs;
             lock (ClockLock)
             {
+                uint now = unchecked((uint)(TestTickCountProvider != null ? TestTickCountProvider() : Environment.TickCount));
                 if (!_clockInitialized)
                 {
                     _clockInitialized = true;

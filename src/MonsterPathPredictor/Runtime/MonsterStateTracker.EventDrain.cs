@@ -113,12 +113,53 @@ namespace MonsterPathPredictor.Runtime
             return false;
         }
 
+        internal Func<long, bool?> _testLiveActionEndReader;
+
+        private void TryReconcileLiveActiveMonsterActionEndBeforeSpawn(long activeId)
+        {
+            if (activeId <= 0 || _roundTracker.HasActiveActorConfirmedActionEnd) return;
+            if (_reconnectReconciler.IsAwaitingReplacement(activeId) ||
+                _reconnectReconciler.IsAwaitingPendingSpawnReplacement(activeId))
+            {
+                return;
+            }
+            bool? liveAe = null;
+            if (_testLiveActionEndReader != null)
+            {
+                try { liveAe = _testLiveActionEndReader(activeId); } catch { }
+            }
+            else
+            {
+                try
+                {
+                    var pd = Players.Get(activeId);
+                    if (pd != null && pd.player != null)
+                        liveAe = SafeActionEnd(pd);
+                }
+                catch { }
+            }
+            if (!liveAe.HasValue) return;
+            bool fromFresh = _hasSeenFreshFullSnapshot || _freshSpawnedMonsterIds.Contains(activeId);
+            if (fromFresh || !liveAe.Value || _roundTracker.HasObservedServerActionEndFalseInCurrentRound(activeId))
+            {
+                _roundTracker.ReconcileServerActionEnd(activeId, liveAe.Value, _roundTracker.EffectiveRoundNumber);
+            }
+        }
+
         private bool IsMonsterPhaseClosingForNewSpawn(long spawningUnitId, HashSet<long> batchExcludedIds = null)
         {
             if (!_roundTracker.IsMonsterPhaseFrozen) return false;
+            long activeId = _roundTracker.EffectiveActiveActorId;
+            if (activeId > 0 && activeId != spawningUnitId &&
+                (batchExcludedIds == null || !batchExcludedIds.Contains(activeId)) &&
+                IsKnownAliveMonsterId(activeId))
+            {
+                // Reconcile eligible live Hero.ActionEnd on the active monster BEFORE classifying a same-frame
+                // 1018 closing deployment so live false -> true completion is never observed too late!
+                TryReconcileLiveActiveMonsterActionEndBeforeSpawn(activeId);
+            }
             if (!_roundTracker.HasAnyMonsterActedThisRound && !_roundTracker.HasActiveActorConfirmedActionEnd)
                 return false;
-            long activeId = _roundTracker.EffectiveActiveActorId;
             if (activeId > 0 && activeId != spawningUnitId &&
                 (batchExcludedIds == null || !batchExcludedIds.Contains(activeId)) &&
                 IsKnownAliveMonsterId(activeId) &&
@@ -634,7 +675,12 @@ namespace MonsterPathPredictor.Runtime
                     }
                     else if (ev.Kind == 5)
                     {
-                        _roundTracker.FreezeMonsterPhase();
+                        int curLayoutGen = AtomicRead(ref _layoutGeneration);
+                        int curTransVer = AtomicRead(ref _mapIndexTransitionVersion);
+                        if (ev.LayoutGeneration == curLayoutGen && ev.MapTransitionVersion == curTransVer)
+                        {
+                            _roundTracker.FreezeMonsterPhase();
+                        }
                     }
                     continue;
                 }
@@ -857,6 +903,8 @@ namespace MonsterPathPredictor.Runtime
             RecordV12MonsterDisappear(unitId, disCutoff);
             _retiredLethalMonsterByUnit.Remove(unitId);
             ClearUnitIncarnationState(unitId, preserveRetiredSpawnFingerprint: true, retirementCutoffSeq: disCutoff);
+            _expectedFullSnapshotMonsters.Remove(unitId);
+            _roundTracker.RemoveDeadMonster(unitId);
             if (_memories.ContainsKey(unitId) || _rosterAliveMonsterIds.Contains(unitId))
             {
                 RetireMonster(unitId, nowSec, preserveReconnectBaselineForSpawn: false, retirementCutoffSeq: disCutoff);
@@ -958,6 +1006,8 @@ namespace MonsterPathPredictor.Runtime
                 _reconnectReconciler.OnExplicitSpawn(pe.UnitId);
                 _incarnationGate.RecordIncarnationClosed(pe.UnitId, priorCloseSeq);
                 ClearUnitIncarnationState(pe.UnitId, preserveRetiredSpawnFingerprint: false, retirementCutoffSeq: priorCloseSeq);
+                _expectedFullSnapshotMonsters.Remove(pe.UnitId);
+                _roundTracker.RemoveDeadMonster(pe.UnitId);
                 if (_memories.ContainsKey(pe.UnitId) || _rosterAliveMonsterIds.Contains(pe.UnitId))
                 {
                     RetireMonster(pe.UnitId, nowSec, preserveReconnectBaselineForSpawn: true, retirementCutoffSeq: priorCloseSeq);

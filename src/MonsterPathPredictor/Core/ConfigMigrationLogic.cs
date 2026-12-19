@@ -845,7 +845,9 @@ namespace MonsterPathPredictor.Core
             {
                 saveOk = false;
                 _pendingMigrationSave = true;
-                var safe = fallbackOnError != null ? fallbackOnError.Clone() : new PredictorSettings();
+                var safe = fallbackOnError != null
+                    ? fallbackOnError.Clone()
+                    : new PredictorSettings { LandingCardGlassTone = normDefaultTone };
                 safe.ClampInPlace();
                 return safe;
             }

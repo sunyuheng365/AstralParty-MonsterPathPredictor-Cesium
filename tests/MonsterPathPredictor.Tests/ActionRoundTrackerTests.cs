@@ -368,5 +368,133 @@ namespace MonsterPathPredictor.Tests
             tActive.ReconcileServerActionEnd(101, serverActionEnd: false, currentRound: 8);
             Assert.False(tActive.HasActedThisRound(101));
         }
+
+        [Fact]
+        public void MidMonsterPhaseLowerWeightReinforcement_AppendsToTail_NeverTriggersFalseProvisionalRollover_AndActsNextRound()
+        {
+            // Reproduces real Map 82010 replay timeline:
+            //   Round 5 player phase: hero P4 (id=4) acts -> monster phase NOT frozen yet (spawn during P4 gets Tail=0).
+            //   F728: M1 (id=101, w=35) starts monster phase -> queue freezes!
+            //   F733: M_new (id=103, w=45) spawns mid-monster-phase -> TailAppendOrder=1 (behind existing M2 id=102, w=50).
+            //   F747: M2 (id=102, w=50) acts (M1 marked acted).
+            //   F758: M_new (id=103, w=45) acts right after M2 (w=50) in SAME Round 5!
+            //   MUST NOT trigger IsProvisionalNextRoundActive, MUST keep M1 & M2 acted in Round 5,
+            //   and MUST reset cleanly in Round 6 so M_new is NOT falsely marked already-acted during Round 6 player turns!
+            var aliveMonsters = new HashSet<long> { 101, 102 };
+            var weights = new Dictionary<long, int> { [101] = 35, [102] = 50, [103] = 45, [104] = 20 };
+            var tracker = new ActionRoundTracker();
+            bool IsHero(long id) => id >= 1 && id <= 4;
+            bool BaseEarlier(long inc, long prev) =>
+                weights.TryGetValue(inc, out int wi) && weights.TryGetValue(prev, out int wp) && wi < wp;
+
+            // Round 5 player turn (P4): monster spawned BEFORE freeze has TailAppendOrder == 0.
+            tracker.ObserveExplicitRoundChange(5);
+            tracker.ObserveExplicitActionStart(4, -1, aliveMonsters.Contains, IsHero);
+            Assert.False(tracker.IsMonsterPhaseFrozen);
+            tracker.RecordMonsterPhaseSpawn(102);
+            Assert.Equal(0, tracker.GetTailAppendOrder(102));
+
+            // F728: M1 (w=35) opens monster phase -> freezes queue!
+            tracker.ObserveExplicitActionStart(101, -1, aliveMonsters.Contains, IsHero,
+                tracker.IsEarlierFrozenQueuePriority(101, tracker.ActiveActorId, BaseEarlier(101, tracker.ActiveActorId)));
+            Assert.True(tracker.IsMonsterPhaseFrozen);
+
+            // F733: M_new (id=103, w=45) & M_new2 (id=104, w=20) spawn mid-monster-phase -> Tail=1, Tail=2!
+            aliveMonsters.Add(103);
+            tracker.RecordMonsterPhaseSpawn(103);
+            aliveMonsters.Add(104);
+            tracker.RecordMonsterPhaseSpawn(104);
+            Assert.Equal(1, tracker.GetTailAppendOrder(103));
+            Assert.Equal(2, tracker.GetTailAppendOrder(104));
+            // Idempotent re-record does not bump tail order:
+            tracker.RecordMonsterPhaseSpawn(103);
+            Assert.Equal(1, tracker.GetTailAppendOrder(103));
+
+            // F747: M2 (w=50) acts -> M1 acted, still Round 5.
+            tracker.ObserveExplicitActionStart(102, -1, aliveMonsters.Contains, IsHero,
+                tracker.IsEarlierFrozenQueuePriority(102, tracker.ActiveActorId, BaseEarlier(102, tracker.ActiveActorId)));
+            Assert.False(tracker.IsProvisionalNextRoundActive);
+            Assert.Equal(5, tracker.EffectiveRoundNumber);
+            Assert.True(tracker.HasActedThisRound(101));
+
+            // F758: M_new (id=103, w=45 < 50) acts after M2 (w=50) -> MUST NOT trigger false Round 6 rollover!
+            bool earlier103 = tracker.IsEarlierFrozenQueuePriority(103, tracker.ActiveActorId, BaseEarlier(103, tracker.ActiveActorId));
+            Assert.False(earlier103);
+            tracker.ObserveExplicitActionStart(103, -1, aliveMonsters.Contains, IsHero, earlier103);
+            Assert.False(tracker.IsProvisionalNextRoundActive);
+            Assert.Equal(5, tracker.EffectiveRoundNumber);
+            Assert.True(tracker.HasActedThisRound(101));
+            Assert.True(tracker.HasActedThisRound(102));
+
+            // Second tail reinforcement M_new2 (id=104, w=20 < 45) acts after M_new (id=103, Tail=1 < Tail=2) -> STILL Round 5!
+            bool earlier104 = tracker.IsEarlierFrozenQueuePriority(104, tracker.ActiveActorId, BaseEarlier(104, tracker.ActiveActorId));
+            Assert.False(earlier104);
+            tracker.ObserveExplicitActionStart(104, -1, aliveMonsters.Contains, IsHero, earlier104);
+            Assert.False(tracker.IsProvisionalNextRoundActive);
+            Assert.Equal(5, tracker.EffectiveRoundNumber);
+            Assert.True(tracker.HasActedThisRound(101));
+            Assert.True(tracker.HasActedThisRound(102));
+            Assert.True(tracker.HasActedThisRound(103));
+
+            // Polling path on the same state must also stay in Round 5!
+            tracker.ObserveWithOwnedRolls(true, 104, 5, 0, aliveMonsters.Contains, IsHero,
+                tracker.IsEarlierFrozenQueuePriority(104, tracker.ActiveActorId, BaseEarlier(104, tracker.ActiveActorId)));
+            Assert.False(tracker.IsProvisionalNextRoundActive);
+
+            // Round 6 starts (1015 RoundStart -> P1 turn): ALL monsters reset to unacted, unfrozen, Tail=0!
+            tracker.ObserveExplicitRoundChange(6);
+            tracker.ObserveExplicitActionStart(1, -1, aliveMonsters.Contains, IsHero);
+            Assert.False(tracker.IsMonsterPhaseFrozen);
+            Assert.False(tracker.IsProvisionalNextRoundActive);
+            Assert.Equal(6, tracker.EffectiveRoundNumber);
+            foreach (long id in new long[] { 101, 102, 103, 104 })
+            {
+                Assert.False(tracker.HasActedThisRound(id));
+                Assert.Equal(0, tracker.GetTailAppendOrder(id));
+            }
+        }
+
+        [Fact]
+        public void ClosingDeploymentDeferredToNextRound_AndSameGenRevivalPreservesFrozenCohortSlot()
+        {
+            var aliveMonsters = new HashSet<long> { 201, 202 };
+            var tracker = new ActionRoundTracker();
+            bool IsHero(long id) => id >= 1 && id <= 4;
+
+            // Round 3: M1 (201, e.g. Warden 1067) acts and finishes; M2 (202) acts and finishes.
+            tracker.ObserveExplicitRoundChange(3);
+            tracker.ObserveExplicitActionStart(201, -1, aliveMonsters.Contains, IsHero);
+            tracker.ObserveExplicitActionStart(202, -1, aliveMonsters.Contains, IsHero);
+            Assert.True(tracker.HasActedThisRound(201));
+            Assert.Equal(0, tracker.GetTailAppendOrder(201));
+
+            // Same-generation in-place revival (Warden 1067 106711) does NOT call RemoveDeadMonster or RecordMonsterPhaseSpawn:
+            // preserves HasActedThisRound=true and TailAppendOrder=0!
+            Assert.True(tracker.HasActedThisRound(201));
+            Assert.Equal(0, tracker.GetTailAppendOrder(201));
+
+            // Round-closing deployment (203) spawns after M2 confirms ActionEnd=true: marked DeferredToNextRound!
+            tracker.ReconcileServerActionEnd(202, serverActionEnd: true, currentRound: 3);
+            Assert.True(tracker.HasActiveActorConfirmedActionEnd);
+            aliveMonsters.Add(203);
+            tracker.RecordMonsterPhaseSpawn(203, isClosingDeployment: true);
+            Assert.True(tracker.IsDeferredToNextRound(203));
+            Assert.Equal(0, tracker.GetTailAppendOrder(203));
+
+            // Round 4 starts: 203 is no longer deferred and joins the unfrozen Round 4 cohort!
+            tracker.ObserveExplicitRoundChange(4);
+            Assert.False(tracker.IsDeferredToNextRound(203));
+            Assert.False(tracker.HasActedThisRound(203));
+            Assert.False(tracker.IsMonsterPhaseFrozen);
+
+            // 82014 early FreezeMonsterPhase (LandBuff 250001 right before first monster 1026):
+            //   spawned 204 joins Tail=1 even before any monster 1026 arrives!
+            tracker.FreezeMonsterPhase();
+            Assert.True(tracker.IsMonsterPhaseFrozen);
+            aliveMonsters.Add(204);
+            tracker.RecordMonsterPhaseSpawn(204, isClosingDeployment: false);
+            Assert.Equal(1, tracker.GetTailAppendOrder(204));
+            Assert.False(tracker.IsDeferredToNextRound(204));
+        }
     }
 }

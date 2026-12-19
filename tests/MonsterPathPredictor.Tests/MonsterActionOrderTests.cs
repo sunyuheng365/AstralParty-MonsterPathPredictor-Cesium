@@ -117,5 +117,106 @@ namespace MonsterPathPredictor.Tests
             MonsterActionOrder.OrderBatchedNewSpawnIds(midRange);
             Assert.Equal(new long[] { 20000, 80000 }, midRange);
         }
+
+        [Fact]
+        public void FrozenQueueTailReinforcementsSortAfterBaseCohortByAppendOrderEvenWithLowerWeight()
+        {
+            // Map 82010 replay pattern (F728 monster phase -> F733 spawns w=45 -> F747 w=50 acts -> F758 w=45 acts):
+            //   m35 (w=35, currently acting), m50 (w=50, base cohort), m45 (w=45, tail #1), m20 (w=20, tail #2),
+            //   mClose (w=10, round-closing deployment deferred to next round), mDone (w=10, already acted).
+            var mDone = new MonsterState { MonsterId = 6, Name = "已动怪", ActionWeight = 10, SpawnSequence = 1, HasActedThisRound = true };
+            var m35 = new MonsterState { MonsterId = 1, Name = "大王", ActionWeight = 35, SpawnSequence = 2, IsCurrentlyActing = true };
+            var m50 = new MonsterState { MonsterId = 2, Name = "大怪", ActionWeight = 50, SpawnSequence = 3, TailAppendOrder = 0 };
+            var m45 = new MonsterState { MonsterId = 3, Name = "爆竹", ActionWeight = 45, SpawnSequence = 4, TailAppendOrder = 1 };
+            var m20 = new MonsterState { MonsterId = 4, Name = "增援", ActionWeight = 20, SpawnSequence = 5, TailAppendOrder = 2 };
+            var mClose = new MonsterState { MonsterId = 5, Name = "收尾怪", ActionWeight = 10, SpawnSequence = 6, DeferredToNextRound = true };
+
+            var list = new List<MonsterState> { mDone, mClose, m20, m45, m50, m35 };
+            MonsterActionOrder.SortAndAssign(list, m => m);
+
+            Assert.Equal(new long[] { 1, 2, 3, 4, 5, 6 }, list.ConvertAll(m => m.MonsterId));
+            Assert.Equal(new[] { 1, 2, 3, 4, 5, 6 }, list.ConvertAll(m => m.ActionOrderRank));
+
+            // Next round: unfreeze (TailAppendOrder=0, DeferredToNextRound=false, HasActedThisRound=false, IsCurrentlyActing=false)
+            // -> re-ranks strictly by (ActionWeight ASC, SpawnSequence ASC)!
+            foreach (var m in list)
+            {
+                m.IsCurrentlyActing = false;
+                m.HasActedThisRound = false;
+                m.TailAppendOrder = 0;
+                m.DeferredToNextRound = false;
+            }
+            MonsterActionOrder.SortAndAssign(list, m => m);
+            Assert.Equal(new long[] { 6, 5, 4, 1, 3, 2 }, list.ConvertAll(m => m.MonsterId));
+        }
+
+        [Fact]
+        public void LandingThreatPredictorRespectsTailAppendOrderAndSkipsDeferredClosingDeployments()
+        {
+            // Line board 0..9: actor P2 (crime=1) at tile 8.
+            // Teapot 1069 (ActionWeight=40, dist 1 -> 100% steal 1->0) at tile 7 facing 8.
+            // Unrevealed Warden 1067 (ActionWeight=60, RequiresCrimeTarget=true, dist 7 -> 40% iff crime>0) at tile 1 facing 2.
+            var nodes = new LandNodeSnapshot[10];
+            for (int i = 0; i < 10; i++)
+            {
+                var neigh = new List<int>(2);
+                if (i > 0) neigh.Add(i - 1);
+                if (i + 1 < 10) neigh.Add(i + 1);
+                nodes[i] = new LandNodeSnapshot(i, neigh.ToArray());
+            }
+            var board = new BoardGraph(nodes);
+            var actor = new TrackedPlayer
+            {
+                PlayerId = 2, Slot = 1, Name = "P2", LandId = 8, BornLandId = 0,
+                Hp = 10, MaxHp = 10, HasHp = true, CrimeNum = 1, HasCrimeNum = true,
+                IsAlive = true, IsTargetable = true, IsSkillTargetable = true,
+                CanBeAttacked = true, HasCompleteBuffInventory = true, HasModityNum = true
+            };
+            var ctx = new LandingEvaluationContext { MapId = 82016, Difficulty = 2 };
+
+            // Case A (Mid-monster-phase): Teapot spawned AFTER freeze (TailAppendOrder=1) despite lower weight 40 < 60.
+            //   Warden (weight 60, cohort) acts FIRST while actor STILL has crime=1 (40% hit!), THEN Teapot acts (100%)!
+            //   Expected attacks = 1.40 (both Warden and Teapot contribute!).
+            var wardenCohort = new MonsterState
+            {
+                MonsterId = 67, HeroId = 1067, Name = "典狱长", CurrentLandId = 1, FrontNodeIds = new[] { 2 },
+                ActionWeight = 60, SpawnSequence = 1, TailAppendOrder = 0,
+                Hp = 24, MaxHp = 24, HasHp = true, IsNormalAggressive = true, InitiatesMovementCombat = true,
+                DiceMode = MonsterDiceMode.StandardUniform1To10, RequiresCrimeTarget = true, HasCompleteBuffInventory = true
+            };
+            var teapotTail = new MonsterState
+            {
+                MonsterId = 69, HeroId = 1069, Name = "罪恶茶壶", CurrentLandId = 7, FrontNodeIds = new[] { 8 },
+                ActionWeight = 40, SpawnSequence = 2, TailAppendOrder = 1,
+                Hp = 24, MaxHp = 24, HasHp = true, IsNormalAggressive = true, InitiatesMovementCombat = true,
+                DiceMode = MonsterDiceMode.StandardUniform1To10, HasCompleteBuffInventory = true
+            };
+            var deferredGuard = new MonsterState
+            {
+                MonsterId = 68, HeroId = 1068, Name = "看守", CurrentLandId = 7, FrontNodeIds = new[] { 8 },
+                ActionWeight = 30, SpawnSequence = 3, DeferredToNextRound = true,
+                Hp = 24, MaxHp = 24, HasHp = true, IsNormalAggressive = true, InitiatesMovementCombat = true,
+                DiceMode = MonsterDiceMode.StandardUniform1To10, RequiresCrimeTarget = false, HasCompleteBuffInventory = true
+            };
+            var midPhaseList = new List<MonsterState> { teapotTail, wardenCohort, deferredGuard };
+            MonsterActionOrder.SortAndAssign(midPhaseList, m => m);
+            var midRes = LandingThreatPredictor.EvaluateCandidate(board, midPhaseList, new[] { actor }, 2, 8, 6, false, ctx);
+            Assert.DoesNotContain(midRes.Entries, e => e.MonsterId == 68); // deferred closing deployment skipped
+            Assert.Contains(midRes.Entries, e => e.MonsterId == 67 && System.Math.Abs(e.AttackProbability - 0.40) < 1e-6);
+            Assert.Contains(midRes.Entries, e => e.MonsterId == 69 && System.Math.Abs(e.AttackProbability - 1.00) < 1e-6);
+            Assert.Equal(1.40, midRes.ExpectedAttackCount, 6);
+
+            // Case B (Next round unfrozen): TailAppendOrder=0, DeferredToNextRound=false ->
+            //   Teapot (weight 40) acts BEFORE Warden (weight 60), stealing actor's only crime 1->0 and eliminating Warden!
+            //   Deferred Guard (weight 30) also joins Round N+1 normally!
+            teapotTail.TailAppendOrder = 0;
+            deferredGuard.DeferredToNextRound = false;
+            MonsterActionOrder.SortAndAssign(midPhaseList, m => m);
+            var nextRoundRes = LandingThreatPredictor.EvaluateCandidate(board, midPhaseList, new[] { actor }, 2, 8, 6, false, ctx);
+            Assert.DoesNotContain(nextRoundRes.Entries, e => e.MonsterId == 67);
+            Assert.Contains(nextRoundRes.Entries, e => e.MonsterId == 69 && System.Math.Abs(e.AttackProbability - 1.00) < 1e-6);
+            Assert.Contains(nextRoundRes.Entries, e => e.MonsterId == 68 && System.Math.Abs(e.AttackProbability - 1.00) < 1e-6);
+            Assert.Equal(2.00, nextRoundRes.ExpectedAttackCount, 6);
+        }
     }
 }

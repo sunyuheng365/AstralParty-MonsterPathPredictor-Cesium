@@ -85,18 +85,41 @@ namespace MonsterPathPredictor.Runtime
         private bool IsEarlierMonsterPriority(long incomingId, long previousId)
         {
             if (incomingId <= 0 || previousId <= 0 || incomingId == previousId) return false;
-            if (!_memories.TryGetValue(incomingId, out var curMem) || !_memories.TryGetValue(previousId, out var prevMem))
+            bool baseEarlier = false;
+            if (_memories.TryGetValue(incomingId, out var curMem) &&
+                _memories.TryGetValue(previousId, out var prevMem) &&
+                curMem.HasConfirmedActionWeight && prevMem.HasConfirmedActionWeight &&
+                curMem.LastActionWeight > 0 && prevMem.LastActionWeight > 0)
+            {
+                // Infer a base-cohort round rollover from priority ONLY when BOTH weights are positively confirmed
+                // (never using unknown-last int.MaxValue to fabricate a provisional round!).
+                if (curMem.LastActionWeight != prevMem.LastActionWeight)
+                    baseEarlier = curMem.LastActionWeight < prevMem.LastActionWeight;
+                else
+                    baseEarlier = curMem.SpawnSequence > 0 && prevMem.SpawnSequence > 0 && curMem.SpawnSequence < prevMem.SpawnSequence;
+            }
+            return _roundTracker.IsEarlierFrozenQueuePriority(incomingId, previousId, baseEarlier);
+        }
+
+        private bool IsMonsterPhaseClosingForNewSpawn(long spawningUnitId)
+        {
+            if (!_roundTracker.IsMonsterPhaseFrozen) return false;
+            if (!_roundTracker.HasAnyMonsterActedThisRound && !_roundTracker.HasActiveActorConfirmedActionEnd)
                 return false;
-            // Infer a round rollover from priority ONLY when BOTH weights are positively confirmed
-            // (never using unknown-last int.MaxValue to fabricate a provisional round!).
-            if (!curMem.HasConfirmedActionWeight || !prevMem.HasConfirmedActionWeight ||
-                curMem.LastActionWeight <= 0 || prevMem.LastActionWeight <= 0)
+            long activeId = _roundTracker.EffectiveActiveActorId;
+            if (activeId > 0 && activeId != spawningUnitId &&
+                _rosterAliveMonsterIds.Contains(activeId) &&
+                !_roundTracker.HasActiveActorConfirmedActionEnd)
             {
                 return false;
             }
-            if (curMem.LastActionWeight != prevMem.LastActionWeight)
-                return curMem.LastActionWeight < prevMem.LastActionWeight;
-            return curMem.SpawnSequence > 0 && prevMem.SpawnSequence > 0 && curMem.SpawnSequence < prevMem.SpawnSequence;
+            foreach (long id in _rosterAliveMonsterIds)
+            {
+                if (id == spawningUnitId || id == activeId) continue;
+                if (!_roundTracker.HasActedThisRound(id) && !_roundTracker.IsDeferredToNextRound(id))
+                    return false;
+            }
+            return true;
         }
 
         private bool ConsumePendingExplicitActionReset()
@@ -586,6 +609,10 @@ namespace MonsterPathPredictor.Runtime
                             OnV13TurnTransitionLocked(ev.ActorId, ev.Seq, ev.MatchRoomId, ev.MatchStartTime, ev.MatchGeneration);
                         }
                     }
+                    else if (ev.Kind == 5)
+                    {
+                        _roundTracker.FreezeMonsterPhase();
+                    }
                     continue;
                 }
 
@@ -954,6 +981,10 @@ namespace MonsterPathPredictor.Runtime
             if (!pe.HasSpawnHp || pe.SpawnHp > 0)
             {
                 _rosterAliveMonsterIds.Add(pe.UnitId);
+                if (_roundTracker.IsMonsterPhaseFrozen)
+                {
+                    _roundTracker.RecordMonsterPhaseSpawn(pe.UnitId, IsMonsterPhaseClosingForNewSpawn(pe.UnitId));
+                }
             }
             _lastExplicitSpawnByUnit[pe.UnitId] = CreateFingerprintFromSpawnEvent(pe, nowSec);
             if (pe.HasSpawnHp && (pe.SpawnHp > 0 || pe.SpawnMaxHp > 0))

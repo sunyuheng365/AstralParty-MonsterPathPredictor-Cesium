@@ -1517,7 +1517,30 @@ namespace MonsterPathPredictor.Runtime
         private void OnHeroAttrUpdated(UpdateHeroAttrS2C attr)
         {
             int entryEpoch = AtomicRead(ref _collectionEpoch);
-            if (!_acceptEvents || attr == null || attr.EffectDatas == null || attr.EffectDatas.Count == 0) return;
+            if (!_acceptEvents || attr == null) return;
+            if (attr.Cause != null && attr.Cause.S == CauseOrigin.Types.source.LandBuff && attr.Cause.Id > 0)
+            {
+                long causeUid = attr.Cause.Id;
+                TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
+                int matchGen = AtomicRead(ref _matchGeneration);
+                lock (_eventOrderLock)
+                {
+                    if (CanPublishLocked(entryEpoch) && _delayedSite250001Uids.Contains(causeUid))
+                    {
+                        EnqueueProtocolTurnLocked(new ProtocolTurnEvent
+                        {
+                            Seq = ++_nextEventSeq,
+                            Kind = 5,
+                            ActorId = 0,
+                            Round = -1,
+                            MatchRoomId = matchRoomId,
+                            MatchStartTime = matchStartTime,
+                            MatchGeneration = matchGen
+                        });
+                    }
+                }
+            }
+            if (attr.EffectDatas == null || attr.EffectDatas.Count == 0) return;
             IngestHeroAttrEffects(attr, allowThiefSteal: true, requireCollectionEpoch: entryEpoch);
         }
 

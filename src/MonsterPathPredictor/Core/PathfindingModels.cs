@@ -76,6 +76,17 @@ namespace MonsterPathPredictor.Core
         public int ActionWeight { get; set; }
         /// <summary>1-based monotonic spawn sequence within the match (handles 100k -> 1 MonsterId wraparound).</summary>
         public int SpawnSequence { get; set; }
+        /// <summary>
+        /// 1-based append order for monsters spawned AFTER the current round's monster action queue froze
+        /// (0 = normal ranked cohort sorted by ActionWeight ASC; &gt;0 = mid-monster-phase reinforcement appended
+        /// to the tail of the current round's unacted queue, sorted by TailAppendOrder ASC).
+        /// </summary>
+        public int TailAppendOrder { get; set; }
+        /// <summary>
+        /// True when this monster spawned during round-closing deployments after all current-round monsters
+        /// finished acting; it does not act in the closing round and joins next round's ranked cohort.
+        /// </summary>
+        public bool DeferredToNextRound { get; set; }
         /// <summary>Persistent per-match ordinal within monsters sharing the same Name (0 = unset).</summary>
         public int NameOrdinal { get; set; }
         /// <summary>True once two or more monsters with this Name existed in the match, preserving suffixes like "Slime 1".</summary>

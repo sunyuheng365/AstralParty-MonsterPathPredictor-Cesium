@@ -677,8 +677,9 @@ namespace MonsterPathPredictor.Core
         {
             if (m == null) return;
             if (m.HasHp && m.Hp <= 0) return;
-            // Upcoming-turn evaluator: reject monsters currently executing or already finished this round (D1-M1).
-            if (m.IsCurrentlyActing || m.HasActedThisRound) return;
+            // Upcoming-turn evaluator: reject monsters currently executing, already finished this round,
+            // or deferred to next round as round-closing deployments (D1-M1 + frozen-queue tail lifecycle).
+            if (m.IsCurrentlyActing || m.HasActedThisRound || m.DeferredToNextRound) return;
 
             // v1.4.0: Off-board unplaced monsters cannot act immediately in standard play; omit them from landing forecasts.
             // R6-8: Share unresolved off-board accounting with runtime tracker for pursuit evaluation (PreserveRosterIncompleteness).
@@ -753,6 +754,8 @@ namespace MonsterPathPredictor.Core
                 a.ActionOrderRank != b.ActionOrderRank ||
                 a.ActionWeight != b.ActionWeight ||
                 a.SpawnSequence != b.SpawnSequence ||
+                a.TailAppendOrder != b.TailAppendOrder ||
+                a.DeferredToNextRound != b.DeferredToNextRound ||
                 a.IsCurrentlyActing != b.IsCurrentlyActing ||
                 a.HasActedThisRound != b.HasActedThisRound ||
                 a.CurrentLandId != b.CurrentLandId ||
@@ -800,7 +803,7 @@ namespace MonsterPathPredictor.Core
             int rankB = b.EvalState.ActionOrderRank > 0 ? b.EvalState.ActionOrderRank : int.MaxValue;
             int cmp = rankA.CompareTo(rankB);
             if (cmp != 0) return cmp;
-            return MonsterActionOrder.CompareBaseRoundPriority(a.EvalState, b.EvalState);
+            return MonsterActionOrder.CompareActionOrder(a.EvalState, b.EvalState);
         }
 
         internal static MonsterState CloneMonsterForDuelSurvivalUnlock(MonsterState src)
@@ -857,6 +860,8 @@ namespace MonsterPathPredictor.Core
                 ActiveSkillDisabledThisRound = src.ActiveSkillDisabledThisRound,
                 ActionWeight = src.ActionWeight,
                 SpawnSequence = src.SpawnSequence,
+                TailAppendOrder = src.TailAppendOrder,
+                DeferredToNextRound = src.DeferredToNextRound,
                 NameOrdinal = src.NameOrdinal,
                 NameGroupDisambiguated = src.NameGroupDisambiguated,
                 ActionOrderRank = src.ActionOrderRank,
@@ -1809,6 +1814,7 @@ namespace MonsterPathPredictor.Core
                       .Append(m.HasUnresolvedCombatState ? '1' : '0')
                       .Append(m.IsCurrentlyActing ? '1' : '0')
                       .Append(m.HasActedThisRound ? '1' : '0')
+                      .Append(m.DeferredToNextRound ? '1' : '0')
                       .Append(m.JustSpawnedOnFork ? '1' : '0')
                       .Append(m.BossLockInferenceReady ? '1' : '0')
                       .Append(m.IsTaunted ? '1' : '0').Append(':').Append(m.TauntTargetPlayerId).Append(':')
@@ -1816,7 +1822,7 @@ namespace MonsterPathPredictor.Core
                       .Append(m.ChasesProblemStudent ? '1' : '0')
                       .Append(m.ChasesMandarinDuckMark ? '1' : '0').Append(':')
                       .Append(m.BossTargetPlayerId).Append(':')
-                      .Append(m.ActionOrderRank).Append(':').Append(m.ActionWeight).Append(':').Append(m.SpawnSequence).Append(':')
+                      .Append(m.ActionOrderRank).Append(':').Append(m.ActionWeight).Append(':').Append(m.SpawnSequence).Append(':').Append(m.TailAppendOrder).Append(':')
                       .Append(m.CurrentLandId).Append(':').Append(m.FromLandId).Append(':')
                       .Append((int)m.SkillMoveKind).Append(':').Append(m.SkillMovePushDirectionLandId).Append(':').Append(m.SkillMovePushFromLandId).Append(':')
                       .Append((int)m.DiceMode).Append(':').Append(m.ExtraAddMovePoint).Append(':').Append(m.ExtraMinusMovePoint).Append(':')

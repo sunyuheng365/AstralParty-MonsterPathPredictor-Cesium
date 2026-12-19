@@ -42,6 +42,10 @@ namespace MonsterPathPredictor.Core
             new Dictionary<long, (bool Value, int Round, bool IsCarriedStale)>();
         private readonly Dictionary<long, int> _lastActedTurnSeqByMonster = new Dictionary<long, int>();
         private readonly Dictionary<long, int> _provisionalLastActedTurnSeqByMonster = new Dictionary<long, int>();
+        private readonly Dictionary<long, int> _tailAppendOrderByMonster = new Dictionary<long, int>();
+        private readonly HashSet<long> _deferredToNextRoundMonsters = new HashSet<long>();
+        private readonly Dictionary<long, int> _provisionalTailAppendOrderByMonster = new Dictionary<long, int>();
+        private readonly HashSet<long> _provisionalDeferredToNextRoundMonsters = new HashSet<long>();
 
         private long _activeActorId;
         private int _activeActorStartedRound = -1;
@@ -54,6 +58,10 @@ namespace MonsterPathPredictor.Core
         private bool _activeActorSawServerActionEndTrue;
         private bool _activeActorIncarnationRetired;
         private bool _actorAwaitingFirstDice;
+        private bool _monsterPhaseFrozen;
+        private int _nextTailAppendOrder;
+        private bool _provisionalMonsterPhaseFrozen;
+        private int _provisionalNextTailAppendOrder;
         private int _turnSequence;
         private int _lastConsumedDiceEpoch;
 
@@ -62,10 +70,97 @@ namespace MonsterPathPredictor.Core
         public bool IsCurrentActorStalePendingRound => _staleActorRoundPending;
         public bool IsPendingNullRoundReset => _pendingNullRoundReset;
         public bool IsProvisionalNextRoundActive => _hasProvisionalNextRound;
+        public bool IsMonsterPhaseFrozen => _hasProvisionalNextRound ? _provisionalMonsterPhaseFrozen : _monsterPhaseFrozen;
+        public bool HasActiveActorConfirmedActionEnd => _activeActorSawServerActionEndTrue;
+        public bool HasAnyMonsterActedThisRound => _hasProvisionalNextRound
+            ? _provisionalInferredActedSawServerTrue.Count > 0
+            : (_inferredActedSawServerTrue.Count > 0 || _serverActedMonsterIdsThisRound.Count > 0);
         public int ActiveActorStartedRound => _activeActorStartedRound;
         public int LastObservedRound => _lastObservedRound;
         public int EffectiveRoundNumber => _hasProvisionalNextRound ? _provisionalNextRoundNumber : _lastObservedRound;
         public int TurnSequence => _turnSequence;
+
+        public void FreezeMonsterPhase()
+        {
+            if (_hasProvisionalNextRound)
+                _provisionalMonsterPhaseFrozen = true;
+            else
+                _monsterPhaseFrozen = true;
+        }
+
+        public int GetTailAppendOrder(long monsterId)
+        {
+            if (monsterId <= 0) return 0;
+            if (_hasProvisionalNextRound)
+                return _provisionalTailAppendOrderByMonster.TryGetValue(monsterId, out int pOrd) ? pOrd : 0;
+            return _tailAppendOrderByMonster.TryGetValue(monsterId, out int ord) ? ord : 0;
+        }
+
+        public bool IsDeferredToNextRound(long monsterId)
+        {
+            if (monsterId <= 0) return false;
+            return _hasProvisionalNextRound
+                ? _provisionalDeferredToNextRoundMonsters.Contains(monsterId)
+                : _deferredToNextRoundMonsters.Contains(monsterId);
+        }
+
+        /// <summary>
+        /// Records a brand-new monster spawn / new incarnation arriving while the current round's monster action
+        /// queue is frozen. Mid-monster-phase spawns receive a monotonic 1-based <see cref="MonsterState.TailAppendOrder"/>;
+        /// round-closing deployments (after all queued monsters finished acting) are marked deferred until next round.
+        /// Idempotent for the same unit within the active round.
+        /// </summary>
+        public void RecordMonsterPhaseSpawn(long monsterId, bool isClosingDeployment = false)
+        {
+            if (monsterId <= 0 || !IsMonsterPhaseFrozen) return;
+            if (_hasProvisionalNextRound)
+            {
+                if (_provisionalTailAppendOrderByMonster.ContainsKey(monsterId) ||
+                    _provisionalDeferredToNextRoundMonsters.Contains(monsterId))
+                    return;
+                if (isClosingDeployment)
+                {
+                    _provisionalDeferredToNextRoundMonsters.Add(monsterId);
+                }
+                else
+                {
+                    _provisionalTailAppendOrderByMonster[monsterId] = ++_provisionalNextTailAppendOrder;
+                }
+                return;
+            }
+            if (_tailAppendOrderByMonster.ContainsKey(monsterId) ||
+                _deferredToNextRoundMonsters.Contains(monsterId))
+                return;
+            if (isClosingDeployment)
+            {
+                _deferredToNextRoundMonsters.Add(monsterId);
+            }
+            else
+            {
+                _tailAppendOrderByMonster[monsterId] = ++_nextTailAppendOrder;
+            }
+        }
+
+        /// <summary>
+        /// Frozen-queue-aware priority comparison for round-rollover inference: a mid-monster-phase reinforcement
+        /// (TailAppendOrder &gt; 0) acting AFTER a base-cohort monster (TailAppendOrder == 0) is strictly LATER in the
+        /// same round even if its ActionWeight is lower, preventing false provisional round N+1 rollovers.
+        /// </summary>
+        public bool IsEarlierFrozenQueuePriority(long incomingId, long previousId, bool fallbackBasePriorityEarlier)
+        {
+            if (incomingId <= 0 || previousId <= 0 || incomingId == previousId) return false;
+            bool curDeferred = IsDeferredToNextRound(incomingId);
+            bool prevDeferred = IsDeferredToNextRound(previousId);
+            if (curDeferred) return false;
+            if (prevDeferred) return true;
+
+            int curTail = GetTailAppendOrder(incomingId);
+            int prevTail = GetTailAppendOrder(previousId);
+            if (curTail > 0 && prevTail <= 0) return false;
+            if (curTail <= 0 && prevTail > 0) return true;
+            if (curTail > 0 && prevTail > 0) return curTail < prevTail;
+            return fallbackBasePriorityEarlier;
+        }
 
         public void Reset(int currentDiceEpoch = 0)
         {
@@ -75,6 +170,10 @@ namespace MonsterPathPredictor.Core
             _serverActionEndHistory.Clear();
             _lastActedTurnSeqByMonster.Clear();
             _provisionalLastActedTurnSeqByMonster.Clear();
+            _tailAppendOrderByMonster.Clear();
+            _deferredToNextRoundMonsters.Clear();
+            _provisionalTailAppendOrderByMonster.Clear();
+            _provisionalDeferredToNextRoundMonsters.Clear();
             _activeActorId = 0;
             _activeActorStartedRound = -1;
             _lastObservedRound = -1;
@@ -86,6 +185,10 @@ namespace MonsterPathPredictor.Core
             _activeActorSawServerActionEndTrue = false;
             _activeActorIncarnationRetired = false;
             _actorAwaitingFirstDice = false;
+            _monsterPhaseFrozen = false;
+            _nextTailAppendOrder = 0;
+            _provisionalMonsterPhaseFrozen = false;
+            _provisionalNextTailAppendOrder = 0;
             _turnSequence = 0;
             _lastConsumedDiceEpoch = currentDiceEpoch;
         }
@@ -103,6 +206,10 @@ namespace MonsterPathPredictor.Core
             _serverActionEndHistory.Clear();
             _lastActedTurnSeqByMonster.Clear();
             _provisionalLastActedTurnSeqByMonster.Clear();
+            _tailAppendOrderByMonster.Clear();
+            _deferredToNextRoundMonsters.Clear();
+            _provisionalTailAppendOrderByMonster.Clear();
+            _provisionalDeferredToNextRoundMonsters.Clear();
             _activeActorId = 0;
             _activeActorStartedRound = -1;
             _lastObservedRound = targetRound >= 0 ? targetRound : -1;
@@ -114,6 +221,10 @@ namespace MonsterPathPredictor.Core
             _activeActorSawServerActionEndTrue = false;
             _activeActorIncarnationRetired = false;
             _actorAwaitingFirstDice = false;
+            _monsterPhaseFrozen = false;
+            _nextTailAppendOrder = 0;
+            _provisionalMonsterPhaseFrozen = false;
+            _provisionalNextTailAppendOrder = 0;
             _turnSequence++;
         }
 
@@ -315,6 +426,7 @@ namespace MonsterPathPredictor.Core
                 else if (actionEnd)
                 {
                     MarkActedThisRound(mid);
+                    FreezeMonsterPhase();
                 }
                 else
                 {
@@ -435,6 +547,10 @@ namespace MonsterPathPredictor.Core
                     _provisionalNextRoundNumber = _lastObservedRound + 1;
                     _provisionalInferredActedSawServerTrue.Clear();
                     _provisionalLastActedTurnSeqByMonster.Clear();
+                    _provisionalMonsterPhaseFrozen = false;
+                    _provisionalNextTailAppendOrder = 0;
+                    _provisionalTailAppendOrderByMonster.Clear();
+                    _provisionalDeferredToNextRoundMonsters.Clear();
                     _activeActorProvisionalNextRound = true;
                 }
             }
@@ -450,6 +566,14 @@ namespace MonsterPathPredictor.Core
             if (_lastObservedRound < 0 && (_inferredActedSawServerTrue.Count > 0 || _serverActedMonsterIdsThisRound.Count > 0) && incomingIsHero)
             {
                 ClearActedSetsForNewRound();
+            }
+
+            bool incomingIsMonster = !incomingIsHero && isAliveMonster != null && isAliveMonster(actorId);
+            if (incomingIsMonster)
+            {
+                FreezeMonsterPhase();
+                if (_hasProvisionalNextRound) _provisionalDeferredToNextRoundMonsters.Remove(actorId);
+                else _deferredToNextRoundMonsters.Remove(actorId);
             }
 
             _turnSequence++;
@@ -519,6 +643,10 @@ namespace MonsterPathPredictor.Core
             _serverActionEndHistory.Remove(monsterId);
             _lastActedTurnSeqByMonster.Remove(monsterId);
             _provisionalLastActedTurnSeqByMonster.Remove(monsterId);
+            _tailAppendOrderByMonster.Remove(monsterId);
+            _deferredToNextRoundMonsters.Remove(monsterId);
+            _provisionalTailAppendOrderByMonster.Remove(monsterId);
+            _provisionalDeferredToNextRoundMonsters.Remove(monsterId);
         }
 
         private void ClearActedSetsForNewRound()
@@ -526,6 +654,10 @@ namespace MonsterPathPredictor.Core
             _inferredActedSawServerTrue.Clear();
             _serverActedMonsterIdsThisRound.Clear();
             _lastActedTurnSeqByMonster.Clear();
+            _monsterPhaseFrozen = false;
+            _nextTailAppendOrder = 0;
+            _tailAppendOrderByMonster.Clear();
+            _deferredToNextRoundMonsters.Clear();
         }
 
         private void PromoteProvisionalRound(int acceptedRound)
@@ -541,6 +673,16 @@ namespace MonsterPathPredictor.Core
                 {
                     _lastActedTurnSeqByMonster[kv.Key] = kv.Value;
                 }
+                _monsterPhaseFrozen = _provisionalMonsterPhaseFrozen;
+                _nextTailAppendOrder = _provisionalNextTailAppendOrder;
+                foreach (var kv in _provisionalTailAppendOrderByMonster)
+                {
+                    _tailAppendOrderByMonster[kv.Key] = kv.Value;
+                }
+                foreach (long id in _provisionalDeferredToNextRoundMonsters)
+                {
+                    _deferredToNextRoundMonsters.Add(id);
+                }
                 if (_activeActorProvisionalNextRound)
                 {
                     _activeActorStartedRound = acceptedRound;
@@ -549,6 +691,10 @@ namespace MonsterPathPredictor.Core
             }
             _provisionalInferredActedSawServerTrue.Clear();
             _provisionalLastActedTurnSeqByMonster.Clear();
+            _provisionalMonsterPhaseFrozen = false;
+            _provisionalNextTailAppendOrder = 0;
+            _provisionalTailAppendOrderByMonster.Clear();
+            _provisionalDeferredToNextRoundMonsters.Clear();
             _hasProvisionalNextRound = false;
             _provisionalNextRoundNumber = -1;
             _activeActorProvisionalNextRound = false;
@@ -754,6 +900,10 @@ namespace MonsterPathPredictor.Core
                     _provisionalNextRoundNumber = _lastObservedRound + 1;
                     _provisionalInferredActedSawServerTrue.Clear();
                     _provisionalLastActedTurnSeqByMonster.Clear();
+                    _provisionalMonsterPhaseFrozen = false;
+                    _provisionalNextTailAppendOrder = 0;
+                    _provisionalTailAppendOrderByMonster.Clear();
+                    _provisionalDeferredToNextRoundMonsters.Clear();
                     _activeActorProvisionalNextRound = true;
                 }
             }
@@ -772,6 +922,15 @@ namespace MonsterPathPredictor.Core
             if (_lastObservedRound < 0 && (_inferredActedSawServerTrue.Count > 0 || _serverActedMonsterIdsThisRound.Count > 0) && incomingIsHero)
             {
                 ClearActedSetsForNewRound();
+            }
+
+            bool incomingIsMonster = hasCurrentActor && curActorId > 0 && !incomingIsHero &&
+                                     isAliveMonster != null && isAliveMonster(curActorId);
+            if (incomingIsMonster)
+            {
+                FreezeMonsterPhase();
+                if (_hasProvisionalNextRound) _provisionalDeferredToNextRoundMonsters.Remove(curActorId);
+                else _deferredToNextRoundMonsters.Remove(curActorId);
             }
 
             _turnSequence += Math.Max(1, remainingRolls);

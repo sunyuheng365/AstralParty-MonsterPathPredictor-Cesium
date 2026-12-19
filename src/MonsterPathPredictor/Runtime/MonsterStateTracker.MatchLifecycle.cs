@@ -988,6 +988,10 @@ namespace MonsterPathPredictor.Runtime
             _consumedMigrationTransitionVersion = 0;
             _nextRelocSubIndex = 0;
             _syncDirtyTracker.Clear();
+            lock (_eventOrderLock)
+            {
+                _delayedSite250001Uids.Clear();
+            }
             _preLayoutHeroProtoNodeId.Clear();
             _heroConfirmedOnCurrentLayout.Clear();
             _heroVisualConfirmedOnCurrentLayout.Clear();

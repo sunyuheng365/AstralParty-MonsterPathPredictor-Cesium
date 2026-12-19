@@ -644,6 +644,12 @@ namespace MonsterPathPredictor.Runtime
                         LastHeroRef = curHeroRef
                     };
                     _memories[mid] = mem;
+                    if (!awaitingHeroReplacement &&
+                        _roundTracker.IsMonsterPhaseFrozen &&
+                        !_expectedFullSnapshotMonsters.ContainsKey(mid))
+                    {
+                        _roundTracker.RecordMonsterPhaseSpawn(mid, IsMonsterPhaseClosingForNewSpawn(mid));
+                    }
                     // Only seed frozen Hero.ActionEnd on first observation when NOT awaiting replacement ref
                     // and backed by a fresh snapshot or 1018 spawn!
                     bool fromFreshSnapshotOrSpawn = _hasSeenFreshFullSnapshot || _freshSpawnedMonsterIds.Contains(mid) || spawnRefReplacedThisSample;
@@ -1661,6 +1667,8 @@ namespace MonsterPathPredictor.Runtime
                     ActiveSkillCooldownCap = activeSkillCdCap,
                     ActionWeight = actionWeight,
                     SpawnSequence = mem.SpawnSequence,
+                    TailAppendOrder = _roundTracker.GetTailAppendOrder(mid),
+                    DeferredToNextRound = !isCurrentlyActing && _roundTracker.IsDeferredToNextRound(mid),
                     NameOrdinal = mem.NameOrdinal,
                     NameGroupDisambiguated = _disambiguatedNames.Contains(mem.NameBucket),
                     IsCurrentlyActing = isCurrentlyActing,
@@ -2540,6 +2548,8 @@ namespace MonsterPathPredictor.Runtime
                     ActiveSkillCooldownCap = phActiveSkillCdCap,
                     ActionWeight = m.LastActionWeight,
                     SpawnSequence = m.SpawnSequence,
+                    TailAppendOrder = _roundTracker.GetTailAppendOrder(mid),
+                    DeferredToNextRound = !isActing && _roundTracker.IsDeferredToNextRound(mid),
                     NameOrdinal = m.NameOrdinal,
                     NameGroupDisambiguated = _disambiguatedNames.Contains(m.NameBucket),
                     IsCurrentlyActing = isActing,

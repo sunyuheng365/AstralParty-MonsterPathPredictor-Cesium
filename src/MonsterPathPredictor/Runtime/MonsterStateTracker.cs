@@ -1034,6 +1034,7 @@ namespace MonsterPathPredictor.Runtime
         private readonly Dictionary<long, double> _retiredMonsterSec = new Dictionary<long, double>();
         private readonly Dictionary<long, List<DiceRollRecord>> _pendingDiceByOwner = new Dictionary<long, List<DiceRollRecord>>();
         private readonly ActionRoundTracker _roundTracker = new ActionRoundTracker();
+        private readonly HashSet<long> _delayedSite250001Uids = new HashSet<long>();
         private readonly List<SkillCastRecord> _recentSkills = new List<SkillCastRecord>();
         private readonly List<ExactDisplacementReceipt> _recentExactDisplacements = new List<ExactDisplacementReceipt>();
         private readonly Dictionary<long, List<SkillDisplacementRecord>> _pendingPlaceByMonster = new Dictionary<long, List<SkillDisplacementRecord>>();
@@ -1506,6 +1507,7 @@ namespace MonsterPathPredictor.Runtime
             lock (_eventOrderLock)
             {
                 _skillQueue.Clear();
+                _delayedSite250001Uids.Clear();
             }
             ResetV12State();
             _nextSpawnSequence = 1;

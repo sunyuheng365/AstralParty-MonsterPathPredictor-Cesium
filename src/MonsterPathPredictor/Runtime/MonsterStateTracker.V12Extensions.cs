@@ -973,6 +973,7 @@ namespace MonsterPathPredictor.Runtime
             if (!_acceptEvents || msg == null || msg.Buffs == null || msg.Buffs.Count == 0) return;
 
             var deltas = new List<LandBuffNodeDelta>(msg.Buffs.Count);
+            List<long> site250001Uids = null;
             for (int i = 0; i < msg.Buffs.Count; i++)
             {
                 var wrap = msg.Buffs[i];
@@ -988,6 +989,15 @@ namespace MonsterPathPredictor.Runtime
                         {
                             forcedFlags |= MonsterDiceModel.ClassifyForcedStopLandBuff(b.BuffId);
                             brewHealTotal += GetBrewHealContribution(b.BuffId);
+                            if (b.BuffId == 250001)
+                            {
+                                long uid = b.UniqueId > 0 ? b.UniqueId : kv.Key;
+                                if (uid > 0)
+                                {
+                                    if (site250001Uids == null) site250001Uids = new List<long>(4);
+                                    site250001Uids.Add(uid);
+                                }
+                            }
                         }
                     }
                 }
@@ -1001,6 +1011,12 @@ namespace MonsterPathPredictor.Runtime
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
+                _delayedSite250001Uids.Clear();
+                if (site250001Uids != null)
+                {
+                    for (int si = 0; si < site250001Uids.Count; si++)
+                        _delayedSite250001Uids.Add(site250001Uids[si]);
+                }
                 long seq = ++_nextEventSeq;
                 if (_landBuffUpdateQueue.Count >= MaxQueuedEvents)
                 {

@@ -496,5 +496,82 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(1, tracker.GetTailAppendOrder(204));
             Assert.False(tracker.IsDeferredToNextRound(204));
         }
+
+        [Fact]
+        public void RetiredActiveMonsterIdReusedByTailReinforcementDoesNotTriggerProvisionalRollover()
+        {
+            // Astra #4: A (101) is acting, dies, a tail reinforcement reuses ID 101 (Tail=1), then base monster B (102) acts ->
+            // retired outgoing incarnation MUST NOT induce a false provisional Round N+1 in either ObserveExplicitActionStart or ObserveWithOwnedRolls!
+            var alive = new HashSet<long> { 101, 102 };
+            bool IsHero(long id) => id >= 1 && id <= 4;
+
+            var t1 = new ActionRoundTracker();
+            t1.ObserveExplicitRoundChange(5);
+            t1.ObserveExplicitActionStart(101, -1, alive.Contains, IsHero);
+            t1.RemoveDeadMonster(101);
+            t1.RecordMonsterPhaseSpawn(101, isClosingDeployment: false);
+            Assert.Equal(1, t1.GetTailAppendOrder(101));
+            Assert.True(t1.IsEarlierFrozenQueuePriority(102, 101, fallbackBasePriorityEarlier: false));
+
+            t1.ObserveExplicitActionStart(102, -1, alive.Contains, IsHero, isEarlierRoundPriorityThanPrevious: true);
+            Assert.False(t1.IsProvisionalNextRoundActive);
+            Assert.Equal(5, t1.EffectiveRoundNumber);
+            Assert.Equal(102, t1.EffectiveActiveActorId);
+            Assert.False(t1.HasActedThisRound(101));
+            Assert.Equal(1, t1.GetTailAppendOrder(101));
+
+            // Same scenario via ObserveWithOwnedRolls polling path:
+            var t2 = new ActionRoundTracker();
+            t2.ObserveExplicitRoundChange(5);
+            t2.ObserveWithOwnedRolls(true, 101, 5, 0, alive.Contains, IsHero);
+            t2.RemoveDeadMonster(101);
+            t2.RecordMonsterPhaseSpawn(101, isClosingDeployment: false);
+            t2.ObserveWithOwnedRolls(true, 102, 5, 0, alive.Contains, IsHero, isEarlierRoundPriorityThanPrevious: true);
+            Assert.False(t2.IsProvisionalNextRoundActive);
+            Assert.Equal(5, t2.EffectiveRoundNumber);
+            Assert.Equal(102, t2.EffectiveActiveActorId);
+            Assert.Equal(1, t2.GetTailAppendOrder(101));
+        }
+
+        [Fact]
+        public void PreFreezeExplicitSpawn_ReplayCheckpointRetention_AndUnresolvedActiveActorFreeze()
+        {
+            // Astra #3: Pre-freeze explicit spawn X (301) retains explicit base-cohort classification across freeze.
+            var tracker = new ActionRoundTracker();
+            tracker.ObserveExplicitRoundChange(4);
+            tracker.RecordPreFreezeSpawn(301);
+            Assert.True(tracker.HasExplicitSpawnClassification(301));
+            tracker.FreezeMonsterPhase();
+            tracker.RecordMonsterPhaseSpawn(301, isClosingDeployment: false);
+            Assert.Equal(0, tracker.GetTailAppendOrder(301));
+            Assert.False(tracker.IsDeferredToNextRound(301));
+
+            // Mid-phase reinforcement 302 receives Tail=1, and continuous same-round replay checkpoint keeps it while dropping dead 303.
+            tracker.RecordMonsterPhaseSpawn(302, isClosingDeployment: false);
+            tracker.RecordMonsterPhaseSpawn(303, isClosingDeployment: false);
+            Assert.Equal(1, tracker.GetTailAppendOrder(302));
+            Assert.Equal(2, tracker.GetTailAppendOrder(303));
+            tracker.ResetForReplaySeek(4, preserveFrozenQueueForUnitIds: new HashSet<long> { 301, 302 });
+            Assert.True(tracker.IsMonsterPhaseFrozen);
+            Assert.Equal(0, tracker.GetTailAppendOrder(301));
+            Assert.Equal(1, tracker.GetTailAppendOrder(302));
+            Assert.Equal(0, tracker.GetTailAppendOrder(303));
+
+            // Full seek (null preserve set) wipes frozen-queue state completely.
+            tracker.ResetForReplaySeek(3);
+            Assert.False(tracker.IsMonsterPhaseFrozen);
+            Assert.Equal(0, tracker.GetTailAppendOrder(302));
+
+            // Astra #8: Active monster started before roster identity arrived freezes once subsequent poll identifies it!
+            var lateRoster = new HashSet<long>();
+            var tLate = new ActionRoundTracker();
+            tLate.ObserveExplicitRoundChange(2);
+            tLate.ObserveExplicitActionStart(401, -1, lateRoster.Contains, id => id >= 1 && id <= 4);
+            Assert.False(tLate.IsMonsterPhaseFrozen);
+            lateRoster.Add(401);
+            var poll = tLate.ObserveWithOwnedRolls(true, 401, 2, 0, lateRoster.Contains, id => id >= 1 && id <= 4);
+            Assert.False(poll.BoundaryAdvanced);
+            Assert.True(tLate.IsMonsterPhaseFrozen);
+        }
     }
 }

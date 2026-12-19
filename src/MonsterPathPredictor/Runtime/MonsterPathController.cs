@@ -114,15 +114,7 @@ namespace MonsterPathPredictor.Runtime
             UpdateEvents.LateUpdate += DrawAndTrack;
             Context?.RegisterCleanup(Stop);
             _stopped = false;
-            if (_mobileOverlayBridge.TryRegister(
-                    getEnabled: () => _settings.Enabled,
-                    setEnabled: SetEnabledFromOverlay,
-                    getPopupOpen: () => !_stopped && _popup.IsOpen,
-                    setPopupOpen: SetPopupOpenFromOverlay,
-                    togglePopup: () => { if (!_stopped) OnPopupTouchEntryToggleRequested(); },
-                    getLandingHints: () => _settings.ShowLandingThreatHints,
-                    setLandingHints: v => { if (!_stopped) OnStyleMutationRequested(s => s.ShowLandingThreatHints = v); },
-                    clearPreview: ClearPreviewFromOverlay))
+            if (TryRegisterMobileOverlayBridge(throttled: false))
             {
                 Log.Info("已向 CesiumOverlayMod 注册悬浮快捷开关与模组菜单项。");
             }
@@ -241,9 +233,36 @@ namespace MonsterPathPredictor.Runtime
             Stop();
         }
 
+        private bool TryRegisterMobileOverlayBridge(bool throttled)
+        {
+            if (_stopped || _mobileOverlayBridge.IsRegistered) return _mobileOverlayBridge.IsRegistered;
+            bool ok = throttled
+                ? _mobileOverlayBridge.TryRegisterWithThrottle(
+                    MonotonicSeconds(),
+                    getEnabled: () => !_stopped && _settings.Enabled,
+                    setEnabled: SetEnabledFromOverlay,
+                    getPopupOpen: () => !_stopped && _popup.IsOpen,
+                    setPopupOpen: SetPopupOpenFromOverlay,
+                    togglePopup: () => { if (!_stopped) OnPopupTouchEntryToggleRequested(); },
+                    getLandingHints: () => !_stopped && _settings.ShowLandingThreatHints,
+                    setLandingHints: v => { if (!_stopped) OnStyleMutationRequested(s => s.ShowLandingThreatHints = v); },
+                    clearPreview: ClearPreviewFromOverlay)
+                : _mobileOverlayBridge.TryRegister(
+                    getEnabled: () => !_stopped && _settings.Enabled,
+                    setEnabled: SetEnabledFromOverlay,
+                    getPopupOpen: () => !_stopped && _popup.IsOpen,
+                    setPopupOpen: SetPopupOpenFromOverlay,
+                    togglePopup: () => { if (!_stopped) OnPopupTouchEntryToggleRequested(); },
+                    getLandingHints: () => !_stopped && _settings.ShowLandingThreatHints,
+                    setLandingHints: v => { if (!_stopped) OnStyleMutationRequested(s => s.ShowLandingThreatHints = v); },
+                    clearPreview: ClearPreviewFromOverlay);
+            return ok;
+        }
+
         private void Stop()
         {
             _stopped = true;
+            _mobileOverlayBridge.Detach();
             UpdateEvents.LateUpdate -= DrawAndTrack;
             _popup.MonsterSelected -= OnPopupMonsterSelected;
             _popup.ClearRequested -= OnPopupClearRequested;
@@ -1025,6 +1044,11 @@ namespace MonsterPathPredictor.Runtime
         {
             try
             {
+                if (!_stopped && !_mobileOverlayBridge.IsRegistered && TryRegisterMobileOverlayBridge(throttled: true))
+                {
+                    Log.Info("延迟检测到 CesiumOverlayMod，已补注册悬浮快捷开关与模组菜单项。");
+                }
+
                 if (!_settings.Enabled)
                 {
                     if (_sessionStarted || _selectedMonsterId != 0 || _board != null || _popup.IsOpen)

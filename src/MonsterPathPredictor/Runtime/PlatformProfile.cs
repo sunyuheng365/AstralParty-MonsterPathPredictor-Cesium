@@ -13,8 +13,10 @@ namespace MonsterPathPredictor.Runtime
     internal static class PlatformProfile
     {
         private static readonly object ClockLock = new object();
-        private static long _lastMonotonicTicks;
-        private static readonly long ClockEpochTicks = DateTime.UtcNow.Ticks;
+        private static bool _clockInitialized;
+        private static uint _lastTickCount;
+        private static long _accumulatedMs;
+        internal static Func<int> TestTickCountProvider;
 
         private static bool _platformProbed;
         private static int _cachedRuntimePlatform = -1;
@@ -34,6 +36,13 @@ namespace MonsterPathPredictor.Runtime
             TestOverrideIsIos = null;
             TestOverrideIsMobile = null;
             TestOverrideIsTouchScreen = null;
+            TestTickCountProvider = null;
+            lock (ClockLock)
+            {
+                _clockInitialized = false;
+                _lastTickCount = 0;
+                _accumulatedMs = 0;
+            }
         }
 
         private static void EnsurePlatformProbed()
@@ -140,18 +149,31 @@ namespace MonsterPathPredictor.Runtime
         }
 
         /// <summary>
-        /// Monotonic wall-independent seconds unaffected by Unity Time.timeScale.
-        /// Clamps against backward NTP clock adjustments and avoids System.Diagnostics.Stopwatch.
+        /// Monotonic wall-clock-independent seconds unaffected by Unity Time.timeScale or NTP adjustments.
+        /// Accumulates wrap-safe unsigned 32-bit Environment.TickCount deltas into a 64-bit millisecond counter
+        /// without touching System.Diagnostics.Stopwatch.
         /// </summary>
         public static double MonotonicSeconds()
         {
-            long raw = DateTime.UtcNow.Ticks - ClockEpochTicks;
+            uint now = unchecked((uint)(TestTickCountProvider != null ? TestTickCountProvider() : Environment.TickCount));
+            long totalMs;
             lock (ClockLock)
             {
-                if (raw < _lastMonotonicTicks) raw = _lastMonotonicTicks;
-                else _lastMonotonicTicks = raw;
+                if (!_clockInitialized)
+                {
+                    _clockInitialized = true;
+                    _lastTickCount = now;
+                    _accumulatedMs = 0;
+                }
+                else
+                {
+                    uint delta = unchecked(now - _lastTickCount);
+                    _accumulatedMs += delta;
+                    _lastTickCount = now;
+                }
+                totalMs = _accumulatedMs;
             }
-            return raw / (double)TimeSpan.TicksPerSecond;
+            return totalMs / 1000.0;
         }
     }
 }

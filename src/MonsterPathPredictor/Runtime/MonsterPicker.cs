@@ -238,8 +238,8 @@ namespace MonsterPathPredictor.Runtime
             }
             if (!outcome.IsBoardClick) return false;
 
-            // Reject releases that land inside our open popup or blocking game UI.
-            if (hasPos && ((popup != null && popup.IsOpen && popup.ContainsStagePoint(stagePos)) || IsPointerOverBlockingUi()))
+            // Reject releases that land inside our popup, floating touch controls/banners, or blocking game UI.
+            if (hasPos && ((popup != null && popup.ContainsStagePoint(stagePos)) || IsPointerOverBlockingUi()))
             {
                 return false;
             }
@@ -377,7 +377,7 @@ namespace MonsterPathPredictor.Runtime
             bool blockedOnDown = false;
             if (isDown && hasPos)
             {
-                if ((popup != null && popup.IsOpen && popup.ContainsStagePoint(stagePos)) ||
+                if ((popup != null && popup.ContainsStagePoint(stagePos)) ||
                     IsPointerOverBlockingUi())
                 {
                     blockedOnDown = true;
@@ -416,8 +416,8 @@ namespace MonsterPathPredictor.Runtime
             if (!hasPos || ownerPlayerId == 0 || ownerPlayerId != activeVirtualPlayerId || ownerLayoutGen != layoutGeneration)
                 return -1;
 
-            // Reject releases landing inside the open popup or blocking game UI.
-            if ((popup != null && popup.IsOpen && popup.ContainsStagePoint(stagePos)) || IsPointerOverBlockingUi())
+            // Reject releases landing inside our popup, floating touch widgets, or blocking game UI.
+            if ((popup != null && popup.ContainsStagePoint(stagePos)) || IsPointerOverBlockingUi())
                 return -1;
 
             int landId = HitTestBoardTile(layer, camera, board, localPos);

@@ -101,14 +101,27 @@ namespace MonsterPathPredictor.Runtime
             return _roundTracker.IsEarlierFrozenQueuePriority(incomingId, previousId, baseEarlier);
         }
 
-        private bool IsMonsterPhaseClosingForNewSpawn(long spawningUnitId)
+        private bool IsKnownAliveMonsterId(long unitId)
+        {
+            if (unitId <= 0) return false;
+            if (_rosterAliveMonsterIds.Contains(unitId)) return true;
+            if (TryIsUnitHero(unitId)) return false;
+            if (_expectedFullSnapshotMonsters.TryGetValue(unitId, out var sm))
+                return !sm.HasHp || sm.Hp > 0;
+            if (_lastExplicitSpawnByUnit.TryGetValue(unitId, out var sp) && !sp.Retired)
+                return !sp.HasHp || sp.Hp > 0;
+            return false;
+        }
+
+        private bool IsMonsterPhaseClosingForNewSpawn(long spawningUnitId, HashSet<long> batchExcludedIds = null)
         {
             if (!_roundTracker.IsMonsterPhaseFrozen) return false;
             if (!_roundTracker.HasAnyMonsterActedThisRound && !_roundTracker.HasActiveActorConfirmedActionEnd)
                 return false;
             long activeId = _roundTracker.EffectiveActiveActorId;
             if (activeId > 0 && activeId != spawningUnitId &&
-                _rosterAliveMonsterIds.Contains(activeId) &&
+                (batchExcludedIds == null || !batchExcludedIds.Contains(activeId)) &&
+                IsKnownAliveMonsterId(activeId) &&
                 !_roundTracker.HasActiveActorConfirmedActionEnd)
             {
                 return false;
@@ -116,6 +129,16 @@ namespace MonsterPathPredictor.Runtime
             foreach (long id in _rosterAliveMonsterIds)
             {
                 if (id == spawningUnitId || id == activeId) continue;
+                if (batchExcludedIds != null && batchExcludedIds.Contains(id)) continue;
+                if (!_roundTracker.HasActedThisRound(id) && !_roundTracker.IsDeferredToNextRound(id))
+                    return false;
+            }
+            foreach (var kv in _expectedFullSnapshotMonsters)
+            {
+                long id = kv.Key;
+                if (id == spawningUnitId || id == activeId || _rosterAliveMonsterIds.Contains(id)) continue;
+                if (batchExcludedIds != null && batchExcludedIds.Contains(id)) continue;
+                if (kv.Value.HasHp && kv.Value.Hp <= 0) continue;
                 if (!_roundTracker.HasActedThisRound(id) && !_roundTracker.IsDeferredToNextRound(id))
                     return false;
             }
@@ -556,11 +579,11 @@ namespace MonsterPathPredictor.Runtime
                     else if (ev.Kind == 1 && ev.ActorId > 0)
                     {
                         long prevActor = _roundTracker.ActiveActorId;
-                        bool earlier = IsEarlierMonsterPriority(ev.ActorId, prevActor);
+                        bool earlier = IsEarlierMonsterPriority(ev.ActorId, _roundTracker.EffectiveActiveActorId);
                         var res = _roundTracker.ObserveExplicitActionStart(
                             ev.ActorId,
                             ev.Round,
-                            id => _rosterAliveMonsterIds.Contains(id),
+                            IsKnownAliveMonsterId,
                             TryIsUnitHero,
                             earlier);
                         if (ev.Seq > 0)
@@ -984,6 +1007,10 @@ namespace MonsterPathPredictor.Runtime
                 if (_roundTracker.IsMonsterPhaseFrozen)
                 {
                     _roundTracker.RecordMonsterPhaseSpawn(pe.UnitId, IsMonsterPhaseClosingForNewSpawn(pe.UnitId));
+                }
+                else
+                {
+                    _roundTracker.RecordPreFreezeSpawn(pe.UnitId);
                 }
             }
             _lastExplicitSpawnByUnit[pe.UnitId] = CreateFingerprintFromSpawnEvent(pe, nowSec);

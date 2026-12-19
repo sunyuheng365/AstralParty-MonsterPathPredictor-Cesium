@@ -19,7 +19,6 @@
   "clearHotkey": "Escape",
   "excludedPlayerBuffIds": "",
   "landingCardStyle": "default",
-  "landingCardGlassTone": "white",
   "compactLandingCards": false,
   "dashLength": 12.0,
   "gapLength": 8.0,

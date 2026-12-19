@@ -5308,15 +5308,25 @@ namespace MonsterPathPredictor.Tests
         [Fact]
         public void V14_Batch4_ConfigOrderF10TogglesAndVersionSync()
         {
-            string[] expectedTrailing =
+            string[] expectedTrailingComments =
             {
                 "landingCardStyle", "landingCardGlassTone", "compactLandingCards",
                 "dashLength", "gapLength", "dashSpeed", "lineWidth", "heightOffset", "fontSize",
                 "deterministicColor", "majorBranchColor", "minorBranchColor",
                 "postCombatColor", "guideRedColor", "guideBlueColor"
             };
+            // Packaged universal seed config.json intentionally omits platform-dependent landingCardGlassTone
+            // so fresh mobile installs default to "gray" while desktop installs default to "white" on first load.
+            string[] expectedTrailingRoot =
+            {
+                "landingCardStyle", "compactLandingCards",
+                "dashLength", "gapLength", "dashSpeed", "lineWidth", "heightOffset", "fontSize",
+                "deterministicColor", "majorBranchColor", "minorBranchColor",
+                "postCombatColor", "guideRedColor", "guideBlueColor"
+            };
 
-            // 1) Repo default config.json has new toggles default false AND all 15 trailing style keys right before _comments!
+            // 1) Repo default config.json has new toggles default false, omits platform-dependent landingCardGlassTone,
+            //    and keeps all trailing style keys right before _comments!
             string repoRoot = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
             string cfgPath = System.IO.Path.Combine(repoRoot, "src", "MonsterPathPredictor", "config.json");
             Assert.True(System.IO.File.Exists(cfgPath), $"Missing {cfgPath}");
@@ -5326,10 +5336,10 @@ namespace MonsterPathPredictor.Tests
                 var rootKeys = new List<string>();
                 foreach (var p in doc.RootElement.EnumerateObject()) rootKeys.Add(p.Name);
                 Assert.Equal("_comments", rootKeys[rootKeys.Count - 1]);
-                var actualTrailing = rootKeys.GetRange(rootKeys.Count - 1 - expectedTrailing.Length, expectedTrailing.Length);
-                Assert.Equal(expectedTrailing, actualTrailing);
+                var actualTrailing = rootKeys.GetRange(rootKeys.Count - 1 - expectedTrailingRoot.Length, expectedTrailingRoot.Length);
+                Assert.Equal(expectedTrailingRoot, actualTrailing);
                 Assert.Equal("default", doc.RootElement.GetProperty("landingCardStyle").GetString());
-                Assert.Equal("white", doc.RootElement.GetProperty("landingCardGlassTone").GetString());
+                Assert.False(doc.RootElement.TryGetProperty("landingCardGlassTone", out _));
                 Assert.False(doc.RootElement.GetProperty("hideDirectDamageHints").GetBoolean());
                 Assert.False(doc.RootElement.GetProperty("compactLandingCards").GetBoolean());
                 Assert.False(doc.RootElement.GetProperty("showIdleAllPlayerThreats").GetBoolean());
@@ -5338,8 +5348,8 @@ namespace MonsterPathPredictor.Tests
                 var commentKeys = new List<string>();
                 var commentsEl = doc.RootElement.GetProperty("_comments");
                 foreach (var p in commentsEl.EnumerateObject()) commentKeys.Add(p.Name);
-                var actualCommentTrailing = commentKeys.GetRange(commentKeys.Count - expectedTrailing.Length, expectedTrailing.Length);
-                Assert.Equal(expectedTrailing, actualCommentTrailing);
+                var actualCommentTrailing = commentKeys.GetRange(commentKeys.Count - expectedTrailingComments.Length, expectedTrailingComments.Length);
+                Assert.Equal(expectedTrailingComments, actualCommentTrailing);
                 Assert.Equal("虚线单段长度（像素，范围 4-40）", commentsEl.GetProperty("dashLength").GetProperty("zh-Hans").GetString());
             }
 

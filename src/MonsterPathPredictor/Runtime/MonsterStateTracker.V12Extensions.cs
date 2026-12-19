@@ -17,6 +17,176 @@ namespace MonsterPathPredictor.Runtime
             public int NodeId;
             public TileStopFlags ForcedStopFlags;
             public int BrewHealTotal;
+            public List<long> DelayedSite250001Uids;
+        }
+
+        private static bool MatchesDelayedSiteScope(
+            DelayedSite250001Bucket bucket,
+            long roomId,
+            long startTime,
+            int matchGen,
+            int layoutGen)
+        {
+            if (bucket == null || bucket.LayoutGeneration != layoutGen) return false;
+            bool bucketStamped = bucket.MatchRoomId != 0 || bucket.MatchStartTime != 0;
+            bool queryStamped = roomId != 0 || startTime != 0;
+            if (bucketStamped && queryStamped)
+                return bucket.MatchRoomId == roomId && bucket.MatchStartTime == startTime;
+            return bucket.MatchGeneration == matchGen;
+        }
+
+        private DelayedSite250001Bucket FindOrCreateDelayedSiteBucketLocked(
+            long roomId,
+            long startTime,
+            int matchGen,
+            int layoutGen,
+            bool create)
+        {
+            for (int i = _delayedSite250001Buckets.Count - 1; i >= 0; i--)
+            {
+                var b = _delayedSite250001Buckets[i];
+                if (MatchesDelayedSiteScope(b, roomId, startTime, matchGen, layoutGen))
+                {
+                    if ((b.MatchRoomId == 0 && b.MatchStartTime == 0) && (roomId != 0 || startTime != 0))
+                    {
+                        b.MatchRoomId = roomId;
+                        b.MatchStartTime = startTime;
+                    }
+                    return b;
+                }
+            }
+            if (!create) return null;
+            if (_delayedSite250001Buckets.Count >= 8)
+                _delayedSite250001Buckets.RemoveAt(0);
+            var created = new DelayedSite250001Bucket
+            {
+                MatchRoomId = roomId,
+                MatchStartTime = startTime,
+                MatchGeneration = matchGen,
+                LayoutGeneration = layoutGen
+            };
+            _delayedSite250001Buckets.Add(created);
+            return created;
+        }
+
+        private void UpdateDelayedSiteNodesLocked(
+            long roomId,
+            long startTime,
+            int matchGen,
+            int layoutGen,
+            long eventSeq,
+            List<LandBuffNodeDelta> deltas)
+        {
+            if (deltas == null || deltas.Count == 0) return;
+            var bucket = FindOrCreateDelayedSiteBucketLocked(roomId, startTime, matchGen, layoutGen, create: true);
+            for (int i = 0; i < deltas.Count; i++)
+            {
+                var d = deltas[i];
+                if (d.NodeId < 0) continue;
+                if (bucket.LastSeqByNode.TryGetValue(d.NodeId, out long prevSeq) && eventSeq > 0 && eventSeq < prevSeq)
+                    continue;
+                if (eventSeq > 0) bucket.LastSeqByNode[d.NodeId] = eventSeq;
+                if (d.DelayedSite250001Uids != null && d.DelayedSite250001Uids.Count > 0)
+                    bucket.UidsByNode[d.NodeId] = new List<long>(d.DelayedSite250001Uids);
+                else
+                    bucket.UidsByNode.Remove(d.NodeId);
+            }
+        }
+
+        private void ReplaceDelayedSiteFromSnapshotLocked(
+            long roomId,
+            long startTime,
+            int matchGen,
+            int layoutGen,
+            long snapshotSeq,
+            List<LandBuffNodeDelta> snapshotNodes)
+        {
+            var bucket = FindOrCreateDelayedSiteBucketLocked(roomId, startTime, matchGen, layoutGen, create: true);
+            List<int> removeNodes = null;
+            foreach (var kv in bucket.UidsByNode)
+            {
+                if (!bucket.LastSeqByNode.TryGetValue(kv.Key, out long nodeSeq) || nodeSeq <= snapshotSeq)
+                {
+                    if (removeNodes == null) removeNodes = new List<int>(4);
+                    removeNodes.Add(kv.Key);
+                }
+            }
+            if (removeNodes != null)
+            {
+                for (int i = 0; i < removeNodes.Count; i++)
+                    bucket.UidsByNode.Remove(removeNodes[i]);
+            }
+            if (snapshotNodes != null)
+            {
+                for (int i = 0; i < snapshotNodes.Count; i++)
+                {
+                    var d = snapshotNodes[i];
+                    if (d.NodeId < 0 || d.DelayedSite250001Uids == null || d.DelayedSite250001Uids.Count == 0) continue;
+                    if (bucket.LastSeqByNode.TryGetValue(d.NodeId, out long nodeSeq) && nodeSeq > snapshotSeq)
+                        continue;
+                    bucket.UidsByNode[d.NodeId] = new List<long>(d.DelayedSite250001Uids);
+                    if (snapshotSeq > 0) bucket.LastSeqByNode[d.NodeId] = snapshotSeq;
+                }
+            }
+        }
+
+        private bool ContainsDelayedSite250001UidLocked(
+            long roomId,
+            long startTime,
+            int matchGen,
+            int layoutGen,
+            long uid)
+        {
+            if (uid <= 0) return false;
+            var bucket = FindOrCreateDelayedSiteBucketLocked(roomId, startTime, matchGen, layoutGen, create: false);
+            if (bucket == null || bucket.UidsByNode.Count == 0) return false;
+            foreach (var kv in bucket.UidsByNode)
+            {
+                var list = kv.Value;
+                if (list == null) continue;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i] == uid) return true;
+                }
+            }
+            return false;
+        }
+
+        private void PromoteDelayedSiteBucketsOnMatchSwitchLocked(
+            long newRoomId,
+            long newStartTime,
+            int newMatchGen,
+            int newLayoutGen,
+            Func<long, long, int, bool> isIncomingMatchRecord)
+        {
+            DelayedSite250001Bucket promoted = null;
+            for (int i = 0; i < _delayedSite250001Buckets.Count; i++)
+            {
+                var b = _delayedSite250001Buckets[i];
+                if (b == null || !isIncomingMatchRecord(b.MatchRoomId, b.MatchStartTime, b.MatchGeneration)) continue;
+                if (promoted == null)
+                {
+                    promoted = new DelayedSite250001Bucket
+                    {
+                        MatchRoomId = newRoomId,
+                        MatchStartTime = newStartTime,
+                        MatchGeneration = newMatchGen,
+                        LayoutGeneration = newLayoutGen
+                    };
+                }
+                foreach (var kv in b.UidsByNode)
+                {
+                    b.LastSeqByNode.TryGetValue(kv.Key, out long seq);
+                    if (!promoted.LastSeqByNode.TryGetValue(kv.Key, out long curSeq) || seq >= curSeq)
+                    {
+                        promoted.UidsByNode[kv.Key] = new List<long>(kv.Value);
+                        promoted.LastSeqByNode[kv.Key] = seq;
+                    }
+                }
+            }
+            _delayedSite250001Buckets.Clear();
+            if (promoted != null && promoted.UidsByNode.Count > 0)
+                _delayedSite250001Buckets.Add(promoted);
         }
 
         private static int GetBrewHealContribution(int buffId)
@@ -345,6 +515,8 @@ namespace MonsterPathPredictor.Runtime
             _protocolLandBuffLayoutGen = -1;
             _pendingSnapshotRoadblockByLand.Clear();
             _pendingSnapshotBrewHealByLand.Clear();
+            _pendingSnapshotDelayedSite250001ByNode.Clear();
+            _pendingSnapshotDelayedSite250001Seq = 0;
             _hasPendingSnapshotRoadblockBaseline = false;
             _protocolRoadblockPendingBoardAck = false;
             _protocolRoadblockPendingMapIndex = -1;
@@ -433,6 +605,8 @@ namespace MonsterPathPredictor.Runtime
             InvalidateV13StateAtSnapshotBoundary(resetSeq, curLayoutGen, clearContinuousIncarnationState, snapshotRound, isReplaySnapshotSeek, isSameRoundReplaySeek, snapshotMonsters);
             _pendingSnapshotRoadblockByLand.Clear();
             _pendingSnapshotBrewHealByLand.Clear();
+            _pendingSnapshotDelayedSite250001ByNode.Clear();
+            _pendingSnapshotDelayedSite250001Seq = 0;
             _hasPendingSnapshotRoadblockBaseline = false;
             _protocolRoadblockPendingBoardAck = false;
             _protocolRoadblockPendingMapIndex = -1;
@@ -862,6 +1036,8 @@ namespace MonsterPathPredictor.Runtime
             _protocolLandBuffLayoutGen = newLayoutGen;
             _pendingSnapshotRoadblockByLand.Clear();
             _pendingSnapshotBrewHealByLand.Clear();
+            _pendingSnapshotDelayedSite250001ByNode.Clear();
+            _pendingSnapshotDelayedSite250001Seq = 0;
             _hasPendingSnapshotRoadblockBaseline = false;
             _protocolRoadblockPendingBoardAck = false;
             _protocolRoadblockPendingMapIndex = -1;
@@ -891,8 +1067,27 @@ namespace MonsterPathPredictor.Runtime
             }
             _hasProtocolLandBuffBaseline = _hasPendingSnapshotRoadblockBaseline;
             _protocolLandBuffLayoutGen = targetLayoutGen;
+            if (_pendingSnapshotDelayedSite250001ByNode.Count > 0 || _hasPendingSnapshotRoadblockBaseline)
+            {
+                var promotedNodes = new List<LandBuffNodeDelta>(_pendingSnapshotDelayedSite250001ByNode.Count);
+                foreach (var kv in _pendingSnapshotDelayedSite250001ByNode)
+                {
+                    promotedNodes.Add(new LandBuffNodeDelta
+                    {
+                        NodeId = kv.Key,
+                        DelayedSite250001Uids = kv.Value != null ? new List<long>(kv.Value) : null
+                    });
+                }
+                int curMatchGen = AtomicRead(ref _matchGeneration);
+                lock (_eventOrderLock)
+                {
+                    ReplaceDelayedSiteFromSnapshotLocked(_matchRoomId, _matchStartTime, curMatchGen, targetLayoutGen, _pendingSnapshotDelayedSite250001Seq, promotedNodes);
+                }
+            }
             _pendingSnapshotRoadblockByLand.Clear();
             _pendingSnapshotBrewHealByLand.Clear();
+            _pendingSnapshotDelayedSite250001ByNode.Clear();
+            _pendingSnapshotDelayedSite250001Seq = 0;
             _hasPendingSnapshotRoadblockBaseline = false;
             _protocolRoadblockPendingBoardAck = false;
             _protocolRoadblockPendingMapIndex = -1;
@@ -940,6 +1135,8 @@ namespace MonsterPathPredictor.Runtime
                 {
                     _pendingSnapshotRoadblockByLand.Clear();
                     _pendingSnapshotBrewHealByLand.Clear();
+                    _pendingSnapshotDelayedSite250001ByNode.Clear();
+                    _pendingSnapshotDelayedSite250001Seq = 0;
                     _hasPendingSnapshotRoadblockBaseline = false;
                     _protocolRoadblockPendingBoardAck = false;
                     _protocolRoadblockPendingMapIndex = -1;
@@ -973,13 +1170,13 @@ namespace MonsterPathPredictor.Runtime
             if (!_acceptEvents || msg == null || msg.Buffs == null || msg.Buffs.Count == 0) return;
 
             var deltas = new List<LandBuffNodeDelta>(msg.Buffs.Count);
-            List<long> site250001Uids = null;
             for (int i = 0; i < msg.Buffs.Count; i++)
             {
                 var wrap = msg.Buffs[i];
                 if (wrap == null || wrap.NodeId < 0) continue;
                 TileStopFlags forcedFlags = TileStopFlags.None;
                 int brewHealTotal = 0;
+                List<long> nodeSite250001Uids = null;
                 if (wrap.BuffArr != null && wrap.BuffArr.Buffs != null)
                 {
                     foreach (var kv in wrap.BuffArr.Buffs)
@@ -994,14 +1191,20 @@ namespace MonsterPathPredictor.Runtime
                                 long uid = b.UniqueId > 0 ? b.UniqueId : kv.Key;
                                 if (uid > 0)
                                 {
-                                    if (site250001Uids == null) site250001Uids = new List<long>(4);
-                                    site250001Uids.Add(uid);
+                                    if (nodeSite250001Uids == null) nodeSite250001Uids = new List<long>(2);
+                                    nodeSite250001Uids.Add(uid);
                                 }
                             }
                         }
                     }
                 }
-                deltas.Add(new LandBuffNodeDelta { NodeId = wrap.NodeId, ForcedStopFlags = forcedFlags, BrewHealTotal = brewHealTotal });
+                deltas.Add(new LandBuffNodeDelta
+                {
+                    NodeId = wrap.NodeId,
+                    ForcedStopFlags = forcedFlags,
+                    BrewHealTotal = brewHealTotal,
+                    DelayedSite250001Uids = nodeSite250001Uids
+                });
             }
             if (deltas.Count == 0) return;
 
@@ -1011,13 +1214,8 @@ namespace MonsterPathPredictor.Runtime
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
-                _delayedSite250001Uids.Clear();
-                if (site250001Uids != null)
-                {
-                    for (int si = 0; si < site250001Uids.Count; si++)
-                        _delayedSite250001Uids.Add(site250001Uids[si]);
-                }
                 long seq = ++_nextEventSeq;
+                UpdateDelayedSiteNodesLocked(matchRoomId, matchStartTime, matchGen, layoutGen, seq, deltas);
                 if (_landBuffUpdateQueue.Count >= MaxQueuedEvents)
                 {
                     var droppedLb = _landBuffUpdateQueue.Dequeue();
@@ -1281,6 +1479,7 @@ namespace MonsterPathPredictor.Runtime
                 if (nodeId < 0 || arr == null || arr.Buffs == null) continue;
                 TileStopFlags forcedFlags = TileStopFlags.None;
                 int brewHealTotal = 0;
+                List<long> nodeSite250001Uids = null;
                 foreach (var bkv in arr.Buffs)
                 {
                     var b = bkv.Value;
@@ -1288,14 +1487,53 @@ namespace MonsterPathPredictor.Runtime
                     {
                         forcedFlags |= MonsterDiceModel.ClassifyForcedStopLandBuff(b.BuffId);
                         brewHealTotal += GetBrewHealContribution(b.BuffId);
+                        if (b.BuffId == 250001)
+                        {
+                            long uid = b.UniqueId > 0 ? b.UniqueId : bkv.Key;
+                            if (uid > 0)
+                            {
+                                if (nodeSite250001Uids == null) nodeSite250001Uids = new List<long>(2);
+                                nodeSite250001Uids.Add(uid);
+                            }
+                        }
                     }
                 }
-                if (forcedFlags != TileStopFlags.None || brewHealTotal > 0)
+                if (forcedFlags != TileStopFlags.None || brewHealTotal > 0 || (nodeSite250001Uids != null && nodeSite250001Uids.Count > 0))
                 {
-                    nodes.Add(new LandBuffNodeDelta { NodeId = nodeId, ForcedStopFlags = forcedFlags, BrewHealTotal = brewHealTotal });
+                    nodes.Add(new LandBuffNodeDelta
+                    {
+                        NodeId = nodeId,
+                        ForcedStopFlags = forcedFlags,
+                        BrewHealTotal = brewHealTotal,
+                        DelayedSite250001Uids = nodeSite250001Uids
+                    });
                 }
             }
             return nodes;
+        }
+
+        private HashSet<long> ComputeSnapshotChangedIncarnationIds(List<SnapshotMonsterExpectation> snapshotMonsters)
+        {
+            if (snapshotMonsters == null || snapshotMonsters.Count == 0 || _lastMonsterIncarnationByUnit.Count == 0)
+                return null;
+            HashSet<long> changed = null;
+            for (int i = 0; i < snapshotMonsters.Count; i++)
+            {
+                var sm = snapshotMonsters[i];
+                if (sm.UnitId <= 0) continue;
+                if (_lastMonsterIncarnationByUnit.TryGetValue(sm.UnitId, out var prevInc))
+                {
+                    bool heroMatches = prevInc.HeroId <= 0 || sm.HeroId <= 0 || prevInc.HeroId == sm.HeroId;
+                    bool uniqueMatches = (prevInc.UniqueNum <= 0 && sm.UniqueNum <= 0) || prevInc.UniqueNum == sm.UniqueNum;
+                    bool indexMatches = (prevInc.MonsterIndex <= 0 && sm.MonsterIndex <= 0) || prevInc.MonsterIndex == sm.MonsterIndex;
+                    if (!(heroMatches && uniqueMatches && indexMatches))
+                    {
+                        if (changed == null) changed = new HashSet<long>();
+                        changed.Add(sm.UnitId);
+                    }
+                }
+            }
+            return changed;
         }
 
         private void ApplySnapshotV12State(
@@ -1396,12 +1634,16 @@ namespace MonsterPathPredictor.Runtime
                     {
                         _pendingSnapshotRoadblockByLand.Clear();
                         _pendingSnapshotBrewHealByLand.Clear();
+                        _pendingSnapshotDelayedSite250001ByNode.Clear();
+                        _pendingSnapshotDelayedSite250001Seq = resetSeq;
                         for (int i = 0; i < snapshotRoadblocks.Count; i++)
                         {
                             if (snapshotRoadblocks[i].ForcedStopFlags != TileStopFlags.None)
                                 _pendingSnapshotRoadblockByLand[snapshotRoadblocks[i].NodeId] = snapshotRoadblocks[i].ForcedStopFlags;
                             if (snapshotRoadblocks[i].BrewHealTotal > 0)
                                 _pendingSnapshotBrewHealByLand[snapshotRoadblocks[i].NodeId] = snapshotRoadblocks[i].BrewHealTotal;
+                            if (snapshotRoadblocks[i].DelayedSite250001Uids != null && snapshotRoadblocks[i].DelayedSite250001Uids.Count > 0)
+                                _pendingSnapshotDelayedSite250001ByNode[snapshotRoadblocks[i].NodeId] = new List<long>(snapshotRoadblocks[i].DelayedSite250001Uids);
                         }
                         _hasPendingSnapshotRoadblockBaseline = true;
                         _protocolRoadblockPendingBoardAck = true;
@@ -1411,6 +1653,8 @@ namespace MonsterPathPredictor.Runtime
                     {
                         _pendingSnapshotRoadblockByLand.Clear();
                         _pendingSnapshotBrewHealByLand.Clear();
+                        _pendingSnapshotDelayedSite250001ByNode.Clear();
+                        _pendingSnapshotDelayedSite250001Seq = 0;
                         _hasPendingSnapshotRoadblockBaseline = false;
                         _protocolRoadblockPendingBoardAck = false;
                         _protocolRoadblockPendingMapIndex = -1;
@@ -1424,7 +1668,13 @@ namespace MonsterPathPredictor.Runtime
                                 _protocolBrewHealByLand[snapshotRoadblocks[i].NodeId] = snapshotRoadblocks[i].BrewHealTotal;
                         }
                         _hasProtocolLandBuffBaseline = true;
-                        _protocolLandBuffLayoutGen = AtomicRead(ref _layoutGeneration);
+                        int appliedLayoutGen = AtomicRead(ref _layoutGeneration);
+                        _protocolLandBuffLayoutGen = appliedLayoutGen;
+                        int appliedMatchGen = AtomicRead(ref _matchGeneration);
+                        lock (_eventOrderLock)
+                        {
+                            ReplaceDelayedSiteFromSnapshotLocked(_matchRoomId, _matchStartTime, appliedMatchGen, appliedLayoutGen, resetSeq, snapshotRoadblocks);
+                        }
                     }
                 }
 

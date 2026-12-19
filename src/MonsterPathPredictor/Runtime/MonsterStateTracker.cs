@@ -158,6 +158,8 @@ namespace MonsterPathPredictor.Runtime
             public bool HasInitialAddMove;
             public int MonsterIndex;
             public int UniqueNum;
+            public bool HasActionEnd;
+            public bool ActionEnd;
         }
 
         private struct FoldedDisappearRecord
@@ -849,6 +851,8 @@ namespace MonsterPathPredictor.Runtime
         private readonly HashSet<long> _snapRecordedHeroIdsBuf = new HashSet<long>();
         private readonly HashSet<long> _snapRecordedMonsterIdsBuf = new HashSet<long>();
         private readonly List<LiveMonsterInfo> _snapLogicalMonstersBuf = new List<LiveMonsterInfo>(16);
+        private readonly List<(long UnitId, int AssignedSeq)> _snapOnlyReinforcementsBuf = new List<(long UnitId, int AssignedSeq)>(8);
+        private readonly HashSet<long> _snapOnlyReinforcementIdsBuf = new HashSet<long>();
         private CombatCaptureContext _combatCaptureContext = CombatCaptureContext.Empty;
         // R10-H5: Monotonic highest discarded presence sequence (cleared ONLY by an authoritative snapshot strictly > discardSeq).
         private long _presenceOverflowDiscardSeq;
@@ -1034,7 +1038,18 @@ namespace MonsterPathPredictor.Runtime
         private readonly Dictionary<long, double> _retiredMonsterSec = new Dictionary<long, double>();
         private readonly Dictionary<long, List<DiceRollRecord>> _pendingDiceByOwner = new Dictionary<long, List<DiceRollRecord>>();
         private readonly ActionRoundTracker _roundTracker = new ActionRoundTracker();
-        private readonly HashSet<long> _delayedSite250001Uids = new HashSet<long>();
+        private sealed class DelayedSite250001Bucket
+        {
+            public long MatchRoomId;
+            public long MatchStartTime;
+            public int MatchGeneration;
+            public int LayoutGeneration;
+            public readonly Dictionary<int, List<long>> UidsByNode = new Dictionary<int, List<long>>(4);
+            public readonly Dictionary<int, long> LastSeqByNode = new Dictionary<int, long>(4);
+        }
+        private readonly List<DelayedSite250001Bucket> _delayedSite250001Buckets = new List<DelayedSite250001Bucket>(4);
+        private readonly Dictionary<int, List<long>> _pendingSnapshotDelayedSite250001ByNode = new Dictionary<int, List<long>>(4);
+        private long _pendingSnapshotDelayedSite250001Seq;
         private readonly List<SkillCastRecord> _recentSkills = new List<SkillCastRecord>();
         private readonly List<ExactDisplacementReceipt> _recentExactDisplacements = new List<ExactDisplacementReceipt>();
         private readonly Dictionary<long, List<SkillDisplacementRecord>> _pendingPlaceByMonster = new Dictionary<long, List<SkillDisplacementRecord>>();
@@ -1469,6 +1484,8 @@ namespace MonsterPathPredictor.Runtime
             _rosterEntriesBuf.Clear();
             _reconcileBuf.Clear();
             _snapLogicalMonstersBuf.Clear();
+            _snapOnlyReinforcementsBuf.Clear();
+            _snapOnlyReinforcementIdsBuf.Clear();
             _snapNameLookupBuf.Clear();
             _snapPlayerPositionsBuf.Clear();
             _snapHeroIdToPlayerIdBuf.Clear();
@@ -1507,8 +1524,10 @@ namespace MonsterPathPredictor.Runtime
             lock (_eventOrderLock)
             {
                 _skillQueue.Clear();
-                _delayedSite250001Uids.Clear();
+                _delayedSite250001Buckets.Clear();
             }
+            _pendingSnapshotDelayedSite250001ByNode.Clear();
+            _pendingSnapshotDelayedSite250001Seq = 0;
             ResetV12State();
             _nextSpawnSequence = 1;
             _localPlayerId = 0;

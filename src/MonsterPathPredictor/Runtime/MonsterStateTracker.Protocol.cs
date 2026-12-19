@@ -709,7 +709,9 @@ namespace MonsterPathPredictor.Runtime
                         InitialAddMove = initialAddMove,
                         HasInitialAddMove = hasInitialAddMove,
                         MonsterIndex = hero != null ? hero.MonsterIndex : 0,
-                        UniqueNum = hero != null ? hero.UniqueNum : 0
+                        UniqueNum = hero != null ? hero.UniqueNum : 0,
+                        HasActionEnd = hero != null,
+                        ActionEnd = hero != null && hero.ActionEnd
                     });
                 }
             }
@@ -736,6 +738,11 @@ namespace MonsterPathPredictor.Runtime
                     snapshotLandTypeOverrides: snapshotLandTypeOverrides,
                     snapshotHandCards: snapshotHandCards,
                     snapshotModityNums: snapshotModityNums);
+                if (room.LandBuffs != null)
+                {
+                    int snapLayoutGen = AtomicRead(ref _layoutGeneration);
+                    ReplaceDelayedSiteFromSnapshotLocked(matchRoomId, matchStartTime, matchGen, snapLayoutGen, snapSeq, snapshotRoadblocks);
+                }
                 if (snapshotRound >= 0)
                 {
                     if (isReplaySnapshotSeek)
@@ -1523,9 +1530,11 @@ namespace MonsterPathPredictor.Runtime
                 long causeUid = attr.Cause.Id;
                 TryStampCurrentMatch(out long matchRoomId, out long matchStartTime);
                 int matchGen = AtomicRead(ref _matchGeneration);
+                int layoutGen = AtomicRead(ref _layoutGeneration);
                 lock (_eventOrderLock)
                 {
-                    if (CanPublishLocked(entryEpoch) && _delayedSite250001Uids.Contains(causeUid))
+                    if (CanPublishLocked(entryEpoch) &&
+                        ContainsDelayedSite250001UidLocked(matchRoomId, matchStartTime, matchGen, layoutGen, causeUid))
                     {
                         EnqueueProtocolTurnLocked(new ProtocolTurnEvent
                         {

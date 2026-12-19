@@ -340,7 +340,7 @@ namespace MonsterPathPredictor.Runtime
             bool shouldShow = visibleInBattle &&
                               !_temporarilyHidden &&
                               !SuppressTouchEntryForExternalOverlay &&
-                              ShouldShowTouchEntryButton(Application.isMobilePlatform, SystemInfo.deviceType);
+                              PlatformProfile.IsMobile;
             if (!shouldShow)
             {
                 if (_touchEntryBtn != null && !_touchEntryBtn.isDisposed && _touchEntryBtn.visible)
@@ -967,9 +967,9 @@ namespace MonsterPathPredictor.Runtime
                 _minusPressTouchIds.Remove(touchId);
                 _plusPressTouchIds.Remove(touchId);
             }
-            // In FairyGUI desktop/mouse mode, mouse pointers use touchId == 0 while !Stage.touchScreen!
+            // In FairyGUI desktop/mouse mode, mouse pointers use touchId == 0 while !PlatformProfile.IsTouchScreen!
             _activePopupTouchIds.Add(touchId);
-            bool isMouse = touchId < 0 || (touchId == 0 && !Stage.touchScreen);
+            bool isMouse = touchId < 0 || (touchId == 0 && !PlatformProfile.IsTouchScreen);
             if (isMouse)
             {
                 _mouseOriginatedTouchIds.Add(touchId);
@@ -1123,7 +1123,7 @@ namespace MonsterPathPredictor.Runtime
                 int touchId = ctx.inputEvent.touchId;
                 _dropdownDismissSuppressTouchId = touchId;
                 _activePopupTouchIds.Add(touchId);
-                bool isMouse = touchId < 0 || (touchId == 0 && !Stage.touchScreen);
+                bool isMouse = touchId < 0 || (touchId == 0 && !PlatformProfile.IsTouchScreen);
                 if (isMouse) _mouseOriginatedTouchIds.Add(touchId);
             }
             else

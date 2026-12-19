@@ -489,6 +489,8 @@ namespace MonsterPathPredictor.Runtime
 
             var logicalMonsters = _snapLogicalMonstersBuf;
             logicalMonsters.Clear();
+            _snapOnlyReinforcementsBuf.Clear();
+            _snapOnlyReinforcementIdsBuf.Clear();
             // D4-M3 / D4-H5: Only mark unresolved skipped monsters for arrival-suspended Wardens here;
             // quarantined hidden IDs are classified ONCE against passive/non-attacker exemptions below!
             bool hasUnresolvedSkippedMonsters = arrivalSuspendedWardenIds.Count > 0;
@@ -646,9 +648,11 @@ namespace MonsterPathPredictor.Runtime
                     _memories[mid] = mem;
                     if (!awaitingHeroReplacement &&
                         _roundTracker.IsMonsterPhaseFrozen &&
-                        !_expectedFullSnapshotMonsters.ContainsKey(mid))
+                        !_expectedFullSnapshotMonsters.ContainsKey(mid) &&
+                        !_roundTracker.HasExplicitSpawnClassification(mid))
                     {
-                        _roundTracker.RecordMonsterPhaseSpawn(mid, IsMonsterPhaseClosingForNewSpawn(mid));
+                        _snapOnlyReinforcementsBuf.Add((mid, assignedSeq));
+                        _snapOnlyReinforcementIdsBuf.Add(mid);
                     }
                     // Only seed frozen Hero.ActionEnd on first observation when NOT awaiting replacement ref
                     // and backed by a fresh snapshot or 1018 spawn!
@@ -682,9 +686,10 @@ namespace MonsterPathPredictor.Runtime
                     if (curHeroRef != null) mem.LastHeroRef = curHeroRef;
                     // For a delayed replacement ref arrival or previously unreadable ActionEnd, seed once at the
                     // unit's own replacement boundary (1018 spawn OR 1003 snapshot, honoring turnSeq == 0!).
+                    bool fromFreshSnapshotOrSpawn = _hasSeenFreshFullSnapshot || _freshSpawnedMonsterIds.Contains(mid) || spawnRefReplacedThisSample;
                     if (!awaitingHeroReplacement && !reseededActionEndThisSample.Contains(mid) &&
                         (anyRefReplacedThisSample || mem.PendingActionEndSeed) &&
-                        (_hasSeenFreshFullSnapshot || _freshSpawnedMonsterIds.Contains(mid) || spawnRefReplacedThisSample))
+                        fromFreshSnapshotOrSpawn)
                     {
                         if (serverActionEnd.HasValue)
                         {
@@ -695,6 +700,17 @@ namespace MonsterPathPredictor.Runtime
                         else
                         {
                             mem.PendingActionEndSeed = true;
+                        }
+                    }
+                    else if (!awaitingHeroReplacement && !reseededActionEndThisSample.Contains(mid) &&
+                             serverActionEnd.HasValue && !mem.PendingActionEndSeed)
+                    {
+                        // Reconcile live Hero.ActionEnd updates (e.g. false -> true when the final active monster
+                        // finishes before a closing deployment) while preserving carried-stale-true and round guards.
+                        if (fromFreshSnapshotOrSpawn || !serverActionEnd.Value ||
+                            _roundTracker.HasObservedServerActionEndFalseInCurrentRound(mid))
+                        {
+                            _roundTracker.ReconcileServerActionEnd(mid, serverActionEnd.Value, acceptedRound);
                         }
                     }
                 }
@@ -1865,6 +1881,31 @@ namespace MonsterPathPredictor.Runtime
                     continue;
                 }
                 logicalMonsters.Add(BuildRememberedPlaceholderMonster(mid, kv.Value, curActorId));
+            }
+
+            // Classify snapshot-only mid-phase reinforcements in assigned chronological batchSpawnSeq order
+            // (not _rosterEntriesBuf enumeration order) using the freshly synced alive roster before sorting.
+            if (_snapOnlyReinforcementsBuf.Count > 0)
+            {
+                _snapOnlyReinforcementsBuf.Sort((a, b) => a.AssignedSeq != b.AssignedSeq
+                    ? a.AssignedSeq.CompareTo(b.AssignedSeq)
+                    : a.UnitId.CompareTo(b.UnitId));
+                for (int ri = 0; ri < _snapOnlyReinforcementsBuf.Count; ri++)
+                {
+                    long rmid = _snapOnlyReinforcementsBuf[ri].UnitId;
+                    _roundTracker.RecordMonsterPhaseSpawn(rmid, IsMonsterPhaseClosingForNewSpawn(rmid, _snapOnlyReinforcementIdsBuf));
+                }
+                for (int li = 0; li < logicalMonsters.Count; li++)
+                {
+                    var st = logicalMonsters[li].State;
+                    if (st != null && _snapOnlyReinforcementIdsBuf.Contains(st.MonsterId))
+                    {
+                        st.TailAppendOrder = _roundTracker.GetTailAppendOrder(st.MonsterId);
+                        st.DeferredToNextRound = !st.IsCurrentlyActing && _roundTracker.IsDeferredToNextRound(st.MonsterId);
+                    }
+                }
+                _snapOnlyReinforcementsBuf.Clear();
+                _snapOnlyReinforcementIdsBuf.Clear();
             }
 
             // Compute action ranks & persistent display names across the FULL logical living monster roster,

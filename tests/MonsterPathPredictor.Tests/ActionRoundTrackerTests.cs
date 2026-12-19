@@ -23,6 +23,7 @@ namespace MonsterPathPredictor.Tests
             var r2 = tracker.Observe(true, 101, curRound: 8, latestDiceEpoch: 0, latestDiceOwnerId: 0, aliveMonsters.Contains, _ => false);
             Assert.True(r2.RoundChanged);
             Assert.False(r2.BoundaryAdvanced);
+            Assert.False(tracker.IsMonsterPhaseFrozen); // Astra R3 H2: stale previous-round actor must NOT freeze round 8!
             Assert.Equal(seqBefore, tracker.TurnSequence);
             Assert.Equal(7, tracker.ActiveActorStartedRound); // Preserves original round 7 ownership!
 
@@ -31,6 +32,7 @@ namespace MonsterPathPredictor.Tests
             var r2Repeat = tracker.Observe(true, 101, curRound: 8, latestDiceEpoch: 0, latestDiceOwnerId: 0, aliveMonsters.Contains, _ => false);
             Assert.False(r2Repeat.RoundChanged);
             Assert.False(r2Repeat.BoundaryAdvanced);
+            Assert.False(tracker.IsMonsterPhaseFrozen);
             Assert.Equal(seqBefore, tracker.TurnSequence);
             Assert.Equal(7, tracker.ActiveActorStartedRound);
             Assert.True(tracker.IsCurrentActorStalePendingRound);
@@ -39,6 +41,7 @@ namespace MonsterPathPredictor.Tests
             // Actor switches to hero 1 in round 8: monster 101 must remain UPCOMING (not acted) in round 8!
             var r3 = tracker.Observe(true, 1, curRound: 8, latestDiceEpoch: 0, latestDiceOwnerId: 0, aliveMonsters.Contains, id => id == 1);
             Assert.True(r3.BoundaryAdvanced);
+            Assert.False(tracker.IsMonsterPhaseFrozen);
             Assert.Equal(seqBefore + 1, tracker.TurnSequence);
             Assert.False(tracker.HasActedThisRound(101));
             Assert.Equal(1, tracker.ActiveActorId);

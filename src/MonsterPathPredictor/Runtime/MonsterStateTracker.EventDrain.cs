@@ -1054,6 +1054,10 @@ namespace MonsterPathPredictor.Runtime
             if (!pe.HasSpawnHp || pe.SpawnHp > 0)
             {
                 _rosterAliveMonsterIds.Add(pe.UnitId);
+                if (_memories.TryGetValue(pe.UnitId, out var spawnedMem))
+                {
+                    spawnedMem.AbsentFromAuthoritativeSnapshot = false;
+                }
                 if (_roundTracker.IsMonsterPhaseFrozen)
                 {
                     _roundTracker.RecordMonsterPhaseSpawn(pe.UnitId, IsMonsterPhaseClosingForNewSpawn(pe.UnitId));

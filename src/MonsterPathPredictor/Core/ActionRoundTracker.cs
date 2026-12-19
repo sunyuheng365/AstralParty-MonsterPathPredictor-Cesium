@@ -974,8 +974,15 @@ namespace MonsterPathPredictor.Core
             int remainingRolls = hasCurrentActor ? Math.Max(0, ownedNewRollsForActor) : 0;
 
             // If an active monster's identity arrived AFTER its initial 1026/poll, resolve monster-phase
-            // freezing BEFORE any same-actor early returns (including coalesced first owned dice!).
-            if (hasCurrentActor && !actorChanged && curActorId > 0 && curActorId == EffectiveActiveActorId &&
+            // freezing BEFORE any same-actor early returns (including coalesced first owned dice!),
+            // while excluding stale previous-round actors that have not started an action in the new round.
+            bool sameActorStartedBeforeCurrentRound =
+                hasCurrentActor && !actorChanged && effectiveRound >= 0 &&
+                _activeActorStartedRound >= 0 && _activeActorStartedRound < effectiveRound;
+            bool isStaleSameActorRoundAdvance =
+                (roundChanged || _staleActorRoundPending) && sameActorStartedBeforeCurrentRound && remainingRolls == 0;
+            if (!isStaleSameActorRoundAdvance && !_staleActorRoundPending &&
+                hasCurrentActor && !actorChanged && curActorId > 0 && curActorId == EffectiveActiveActorId &&
                 (isHeroUnit == null || !isHeroUnit(curActorId)) &&
                 isAliveMonster != null && isAliveMonster(curActorId))
             {
@@ -1002,9 +1009,6 @@ namespace MonsterPathPredictor.Core
             // Round ticked while GetCurrentPlayer() STILL returns the previous round's actor (with no owned new roll
             // and NOT reconciled from provisional next-round start): keep _staleActorRoundPending latched across
             // repeated reads until actor changes or an owned roll arrives!
-            bool sameActorStartedBeforeCurrentRound =
-                hasCurrentActor && !actorChanged && effectiveRound >= 0 &&
-                _activeActorStartedRound >= 0 && _activeActorStartedRound < effectiveRound;
             if ((roundChanged || _staleActorRoundPending) && sameActorStartedBeforeCurrentRound && !hasNewOwnedDice)
             {
                 _staleActorRoundPending = true;

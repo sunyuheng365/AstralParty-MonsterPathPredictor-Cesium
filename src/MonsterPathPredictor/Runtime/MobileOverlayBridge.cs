@@ -118,6 +118,7 @@ namespace MonsterPathPredictor.Runtime
         private bool _registeredPickerShortcut;
         private bool _registeredClearShortcut;
         private bool _attemptedExternalRegistration;
+        private bool _indeterminateExternalFailure;
         private bool _disposed;
         private bool _overlayReadyCached;
         private double _nextOverlayProbeSec;
@@ -144,7 +145,7 @@ namespace MonsterPathPredictor.Runtime
         {
             get
             {
-                if (!HasRegisteredPickerControl || _disposed) return false;
+                if (!HasRegisteredPickerControl || _indeterminateExternalFailure || _disposed) return false;
                 if (TestOverlayPresenceResolver != null)
                 {
                     try { return TestOverlayPresenceResolver(); } catch { return false; }
@@ -178,16 +179,13 @@ namespace MonsterPathPredictor.Runtime
                         continue;
 
                     var rootField = modType.GetField("root", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
-                    if (rootField != null)
+                    if (rootField == null) return false;
+                    object rootObj = rootField.GetValue(ctx.Mod);
+                    if (rootObj is GObject gRoot)
                     {
-                        object rootObj = rootField.GetValue(ctx.Mod);
-                        if (rootObj == null) return false;
-                        if (rootObj is GObject gRoot)
-                        {
-                            return !gRoot.isDisposed && gRoot.parent != null && gRoot.visible;
-                        }
+                        return !gRoot.isDisposed && gRoot.parent != null && gRoot.visible;
                     }
-                    return true;
+                    return false;
                 }
                 return false;
             }
@@ -268,7 +266,6 @@ namespace MonsterPathPredictor.Runtime
             if (_disposed) return false;
 
             Type apiType = null;
-            bool createdFreshHub = false;
             CallbackHub hub = _activeHub;
             try
             {
@@ -286,6 +283,14 @@ namespace MonsterPathPredictor.Runtime
                     hub = null;
                     ResetRegistrationFlags();
                     _attemptedExternalRegistration = false;
+                    _indeterminateExternalFailure = false;
+                }
+                else if (_indeterminateExternalFailure)
+                {
+                    // A prior registration call on this non-unregisterable API threw with uncertain external
+                    // side effects: do NOT retry uncertain non-idempotent invocations (which could duplicate controls)
+                    // and keep the built-in touch fallback entry visible!
+                    return false;
                 }
 
                 var regMod = apiType.GetMethod(
@@ -332,7 +337,6 @@ namespace MonsterPathPredictor.Runtime
                         getLandingHints,
                         setLandingHints,
                         clearPreview);
-                    createdFreshHub = true;
                 }
 
                 Func<bool> fwdGetEnabled = getEnabled != null ? (Func<bool>)hub.GetEnabled : null;
@@ -393,21 +397,20 @@ namespace MonsterPathPredictor.Runtime
             catch
             {
                 // On partial registration failure: if the API supports Unregister, unwind cleanly and reset all flags
-                // so no dead controls are left behind; if no Unregister API exists, keep already-registered control
-                // flags & _activeHub intact so retries remain idempotent without duplicating live controls (and Detach
-                // still clears everything on unload)!
+                // so retries can start cleanly without dead controls; if no Unregister API exists, latch an indeterminate
+                // state so we NEVER duplicate uncertain controls on retry and keep the built-in touch fallback visible!
                 if (apiType != null && TryInvokeUnregister(apiType))
                 {
                     _activeHub?.Detach();
                     _activeHub = null;
                     ResetRegistrationFlags();
                     _attemptedExternalRegistration = false;
+                    _indeterminateExternalFailure = false;
                     _registeredApiType = null;
                 }
-                else if (createdFreshHub && !IsRegistered)
+                else
                 {
-                    hub?.Detach();
-                    if (ReferenceEquals(_activeHub, hub)) _activeHub = null;
+                    _indeterminateExternalFailure = true;
                 }
                 return false;
             }
@@ -425,6 +428,7 @@ namespace MonsterPathPredictor.Runtime
             _registeredApiType = null;
             bool hadExternal = _attemptedExternalRegistration || IsRegistered;
             _attemptedExternalRegistration = false;
+            _indeterminateExternalFailure = false;
             ResetRegistrationFlags();
             if (hadExternal && apiType != null)
             {

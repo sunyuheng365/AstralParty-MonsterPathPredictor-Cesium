@@ -98,10 +98,13 @@ namespace MonsterPathPredictor.Runtime
             int prevEffectiveRoundBeforeSnapshot = _roundTracker.EffectiveRoundNumber;
             bool isBackwardRoundJump = snapshotRound > 0 && prevRoundBeforeSnapshot > 0 && snapshotRound < prevRoundBeforeSnapshot;
             bool isLaggingConfirmedSnapshotDuringProvisional =
+                !isInteractiveReplayJump &&
                 _roundTracker.IsProvisionalNextRoundActive &&
                 snapshotRound > 0 &&
                 prevEffectiveRoundBeforeSnapshot > 0 &&
+                snapshotRound == prevRoundBeforeSnapshot &&
                 snapshotRound < prevEffectiveRoundBeforeSnapshot;
+            bool hadPriorAuthoritativeBaseline = _hasExpectedFullSnapshotMonsters || _hasSnapshotBoundary;
             // V13-R1-H10 + M13: Separate hard backward/reconnect transitions from same-round replay snapshots.
             // A repeated or forward R6 snapshot still postdates an R5 Pirate cast (BaseRound 5 < 6), so keep
             // prior-round omitted-key CDs via InvalidatePreSnapshotEntriesAtOrAfterRound(snapshotRound, resetSeq)
@@ -114,11 +117,14 @@ namespace MonsterPathPredictor.Runtime
             {
                 lock (_eventOrderLock)
                 {
-                    _delayedSite250001Buckets.Clear();
+                    InvalidateDelayedSitesThroughSeqLocked(resetSeq);
                 }
-                _pendingSnapshotDelayedSite250001ByNode.Clear();
-                _pendingSnapshotDelayedSite250001Seq = 0;
-                _pendingSnapshotDelayedSite250001TransitionVer = -1;
+                if (resetSeq <= 0 || _pendingSnapshotDelayedSite250001Seq <= 0 || _pendingSnapshotDelayedSite250001Seq <= resetSeq)
+                {
+                    _pendingSnapshotDelayedSite250001ByNode.Clear();
+                    _pendingSnapshotDelayedSite250001Seq = 0;
+                    _pendingSnapshotDelayedSite250001TransitionVer = -1;
+                }
             }
             HashSet<long> previousKnownMonsterIds = null;
             if (!isInferredReconnect && snapshotMonsters != null)
@@ -156,64 +162,72 @@ namespace MonsterPathPredictor.Runtime
             bool isContinuousSameRoundReplayCheckpoint = false;
             if (isReplaySnapshotSeek)
             {
-                // D3-L3 / D4-M6: Distinguish genuine seeks / same-round rewinds from ordinary forward periodic 1113
-                // checkpoints within the SAME effective (including provisional) round so continuous checkpoints retain
-                // compatible active-turn continuity, MonsterMemory/SpawnSequence, and frozen-queue tail order!
-                isContinuousSameRoundReplayCheckpoint =
-                    !isInteractiveReplayJump &&
-                    snapshotRound > 0 &&
-                    prevEffectiveRoundBeforeSnapshot > 0 &&
-                    snapshotRound == prevEffectiveRoundBeforeSnapshot &&
-                    snapshotMonsters != null;
-                if (isContinuousSameRoundReplayCheckpoint)
+                if (isLaggingConfirmedSnapshotDuringProvisional)
                 {
-                    long effActiveId = _roundTracker.EffectiveActiveActorId;
-                    bool activeConfirmedEnd = _roundTracker.HasActiveActorConfirmedActionEnd;
-                    for (int smi = 0; smi < snapshotMonsters.Count; smi++)
-                    {
-                        var sm = snapshotMonsters[smi];
-                        if (sm.UnitId <= 0 || !sm.HasActionEnd || sm.ActionEnd) continue;
-                        if (changedIncarnationIds != null && changedIncarnationIds.Contains(sm.UnitId)) continue;
-                        if (_roundTracker.HasActedThisRound(sm.UnitId) ||
-                            (sm.UnitId == effActiveId && activeConfirmedEnd))
-                        {
-                            isContinuousSameRoundReplayCheckpoint = false;
-                            break;
-                        }
-                    }
-                }
-                if (isContinuousSameRoundReplayCheckpoint)
-                {
-                    _roundTracker.ReconcileContinuousReplayCheckpoint(
-                        snapshotRound,
-                        sameIncarnationSnapshotIds,
-                        changedIncarnationIds);
+                    // Non-interactive periodic 1113 lagging at the previously confirmed round while provisional
+                    // next-round state is already active: preserve provisional actor, queue, dice, and memories!
                 }
                 else
                 {
-                    _roundTracker.ResetForReplaySeek(snapshotRound);
-                }
-                lock (_eventOrderLock)
-                {
-                    if (resetSeq <= 0 || resetSeq >= _latestQueuedRoundSeq)
+                    // D3-L3 / D4-M6: Distinguish genuine seeks / same-round rewinds from ordinary forward periodic 1113
+                    // checkpoints within the SAME effective (including provisional) round so continuous checkpoints retain
+                    // compatible active-turn continuity, MonsterMemory/SpawnSequence, and frozen-queue tail order!
+                    isContinuousSameRoundReplayCheckpoint =
+                        !isInteractiveReplayJump &&
+                        snapshotRound > 0 &&
+                        prevEffectiveRoundBeforeSnapshot > 0 &&
+                        snapshotRound == prevEffectiveRoundBeforeSnapshot &&
+                        snapshotMonsters != null;
+                    if (isContinuousSameRoundReplayCheckpoint)
                     {
-                        _latestQueuedRound = snapshotRound >= 0 ? snapshotRound : -1;
-                        _latestQueuedRoundSeq = resetSeq;
-                        _latestQueuedRoundRoomId = _matchRoomId;
-                        _latestQueuedRoundTime = _matchStartTime;
-                        _latestQueuedRoundGen = AtomicRead(ref _matchGeneration);
+                        long effActiveId = _roundTracker.EffectiveActiveActorId;
+                        bool activeConfirmedEnd = _roundTracker.HasActiveActorConfirmedActionEnd;
+                        for (int smi = 0; smi < snapshotMonsters.Count; smi++)
+                        {
+                            var sm = snapshotMonsters[smi];
+                            if (sm.UnitId <= 0 || !sm.HasActionEnd || sm.ActionEnd) continue;
+                            if (changedIncarnationIds != null && changedIncarnationIds.Contains(sm.UnitId)) continue;
+                            if (_roundTracker.HasActedThisRound(sm.UnitId) ||
+                                (sm.UnitId == effActiveId && activeConfirmedEnd))
+                            {
+                                isContinuousSameRoundReplayCheckpoint = false;
+                                break;
+                            }
+                        }
                     }
-                    if (resetSeq <= 0 || resetSeq >= _latestQueuedActionStartSeq)
+                    if (isContinuousSameRoundReplayCheckpoint)
                     {
-                        _latestQueuedActionStartActorId = 0;
-                        if (resetSeq > 0) _latestQueuedActionStartSeq = resetSeq;
+                        _roundTracker.ReconcileContinuousReplayCheckpoint(
+                            snapshotRound,
+                            sameIncarnationSnapshotIds,
+                            changedIncarnationIds);
                     }
+                    else
+                    {
+                        _roundTracker.ResetForReplaySeek(snapshotRound);
+                    }
+                    lock (_eventOrderLock)
+                    {
+                        if (resetSeq <= 0 || resetSeq >= _latestQueuedRoundSeq)
+                        {
+                            _latestQueuedRound = snapshotRound >= 0 ? snapshotRound : -1;
+                            _latestQueuedRoundSeq = resetSeq;
+                            _latestQueuedRoundRoomId = _matchRoomId;
+                            _latestQueuedRoundTime = _matchStartTime;
+                            _latestQueuedRoundGen = AtomicRead(ref _matchGeneration);
+                        }
+                        if (resetSeq <= 0 || resetSeq >= _latestQueuedActionStartSeq)
+                        {
+                            _latestQueuedActionStartActorId = 0;
+                            if (resetSeq > 0) _latestQueuedActionStartSeq = resetSeq;
+                        }
+                    }
+                    if (!isContinuousSameRoundReplayCheckpoint)
+                    {
+                        _pendingDiceByOwner.Clear();
+                    }
+                    _pendingReseedRoundTracker = true;
                 }
-                if (!isContinuousSameRoundReplayCheckpoint)
-                {
-                    _pendingDiceByOwner.Clear();
-                }
-                _pendingReseedRoundTracker = true;
             }
             else if (snapshotRound >= 0 && snapshotRound > _roundTracker.LastObservedRound)
             {
@@ -233,7 +247,7 @@ namespace MonsterPathPredictor.Runtime
                     _roundTracker.RetainFrozenQueueUnitIds(presentSnapshotIds);
                 }
             }
-            if (!isInferredReconnect && snapshotMonsters != null && snapshotMonsters.Count > 0)
+            if (!isInferredReconnect && !isLaggingConfirmedSnapshotDuringProvisional && snapshotMonsters != null && snapshotMonsters.Count > 0)
             {
                 List<(long MonsterId, bool ActionEnd)> snapActionEnds = null;
                 for (int smi = 0; smi < snapshotMonsters.Count; smi++)
@@ -272,78 +286,82 @@ namespace MonsterPathPredictor.Runtime
             _buffOverflowPendingReseedByUnit.Clear();
             _lastFullBuffOpSeqByUnit.Clear();
             _ambiguousDuplicateSpawnByUnit.Clear();
-            _expectedFullSnapshotMonsters.Clear();
-            if (snapshotMonsters != null)
+            if (!isLaggingConfirmedSnapshotDuringProvisional)
             {
-                _hasExpectedFullSnapshotMonsters = true;
-                if (!isInferredReconnect && !isLaggingConfirmedSnapshotDuringProvisional)
+                _expectedFullSnapshotMonsters.Clear();
+                if (snapshotMonsters != null)
                 {
-                    // Rebuild phase-liveness membership directly from the authoritative snapshot so removed or
-                    // confirmed-dead monsters cannot block same-drain closing-deployment classification!
-                    _rosterAliveMonsterIds.Clear();
-                }
-                for (int smi = 0; smi < snapshotMonsters.Count; smi++)
-                {
-                    var sm = snapshotMonsters[smi];
-                    if (sm.UnitId > 0)
+                    _hasExpectedFullSnapshotMonsters = true;
+                    if (!isInferredReconnect)
                     {
-                        _expectedFullSnapshotMonsters[sm.UnitId] = sm;
-                        // D4-H3: Supersede pre-snapshot retirement markers for IDs explicitly listed alive!
-                        if (!sm.HasHp || sm.Hp > 0)
-                        {
-                            if (!isInferredReconnect && !isLaggingConfirmedSnapshotDuringProvisional)
-                                _rosterAliveMonsterIds.Add(sm.UnitId);
-                            _retiredMonsterSec.Remove(sm.UnitId);
-                            _retiredZeroHpWardenIds.Remove(sm.UnitId);
-                            _retiredLethalMonsterByUnit.Remove(sm.UnitId);
-                        }
+                        // Rebuild phase-liveness membership directly from the authoritative snapshot so removed or
+                        // confirmed-dead monsters cannot block same-drain closing-deployment classification!
+                        _rosterAliveMonsterIds.Clear();
                     }
-                }
-                // Classify genuinely new or changed-incarnation alive monsters first appearing in an already-frozen
-                // same-round snapshot in chronological order before they could bypass fallback via _expectedFullSnapshotMonsters.
-                if (wasAlreadyFrozenSameRound && previousKnownMonsterIds != null && previousKnownMonsterIds.Count > 0)
-                {
-                    List<SnapshotMonsterExpectation> newlyIntroduced = null;
                     for (int smi = 0; smi < snapshotMonsters.Count; smi++)
                     {
                         var sm = snapshotMonsters[smi];
-                        if (sm.UnitId <= 0 || (sm.HasHp && sm.Hp <= 0)) continue;
-                        if (sm.HasActionEnd && sm.ActionEnd) continue;
-                        if (sm.UnitId == _roundTracker.EffectiveActiveActorId) continue;
-                        if (_roundTracker.HasExplicitSpawnClassification(sm.UnitId)) continue;
-                        bool isNewOrReplaced = !previousKnownMonsterIds.Contains(sm.UnitId) ||
-                                               (changedIncarnationIds != null && changedIncarnationIds.Contains(sm.UnitId));
-                        if (!isNewOrReplaced) continue;
-                        if (newlyIntroduced == null) newlyIntroduced = new List<SnapshotMonsterExpectation>(4);
-                        newlyIntroduced.Add(sm);
+                        if (sm.UnitId > 0)
+                        {
+                            _expectedFullSnapshotMonsters[sm.UnitId] = sm;
+                            // D4-H3: Supersede pre-snapshot retirement markers for IDs explicitly listed alive!
+                            if (!sm.HasHp || sm.Hp > 0)
+                            {
+                                if (!isInferredReconnect)
+                                    _rosterAliveMonsterIds.Add(sm.UnitId);
+                                _retiredMonsterSec.Remove(sm.UnitId);
+                                _retiredZeroHpWardenIds.Remove(sm.UnitId);
+                                _retiredLethalMonsterByUnit.Remove(sm.UnitId);
+                            }
+                        }
                     }
-                    if (newlyIntroduced != null && newlyIntroduced.Count > 0)
+                    // Classify genuinely new or changed-incarnation alive monsters first appearing in an already-frozen
+                    // same-round snapshot in chronological order before they could bypass fallback via _expectedFullSnapshotMonsters.
+                    if (wasAlreadyFrozenSameRound && previousKnownMonsterIds != null &&
+                        (previousKnownMonsterIds.Count > 0 || hadPriorAuthoritativeBaseline))
                     {
-                        newlyIntroduced.Sort((a, b) =>
+                        List<SnapshotMonsterExpectation> newlyIntroduced = null;
+                        for (int smi = 0; smi < snapshotMonsters.Count; smi++)
                         {
-                            int am = a.MonsterIndex > 0 ? a.MonsterIndex : int.MaxValue;
-                            int bm = b.MonsterIndex > 0 ? b.MonsterIndex : int.MaxValue;
-                            int c = am.CompareTo(bm);
-                            if (c != 0) return c;
-                            int au = a.UniqueNum > 0 ? a.UniqueNum : int.MaxValue;
-                            int bu = b.UniqueNum > 0 ? b.UniqueNum : int.MaxValue;
-                            c = au.CompareTo(bu);
-                            return c != 0 ? c : a.UnitId.CompareTo(b.UnitId);
-                        });
-                        var batchNewIds = new HashSet<long>();
-                        for (int ni = 0; ni < newlyIntroduced.Count; ni++) batchNewIds.Add(newlyIntroduced[ni].UnitId);
-                        for (int ni = 0; ni < newlyIntroduced.Count; ni++)
+                            var sm = snapshotMonsters[smi];
+                            if (sm.UnitId <= 0 || (sm.HasHp && sm.Hp <= 0)) continue;
+                            if (sm.HasActionEnd && sm.ActionEnd) continue;
+                            if (sm.UnitId == _roundTracker.EffectiveActiveActorId) continue;
+                            if (_roundTracker.HasExplicitSpawnClassification(sm.UnitId)) continue;
+                            bool isNewOrReplaced = !previousKnownMonsterIds.Contains(sm.UnitId) ||
+                                                   (changedIncarnationIds != null && changedIncarnationIds.Contains(sm.UnitId));
+                            if (!isNewOrReplaced) continue;
+                            if (newlyIntroduced == null) newlyIntroduced = new List<SnapshotMonsterExpectation>(4);
+                            newlyIntroduced.Add(sm);
+                        }
+                        if (newlyIntroduced != null && newlyIntroduced.Count > 0)
                         {
-                            long nuid = newlyIntroduced[ni].UnitId;
-                            _roundTracker.RecordMonsterPhaseSpawn(nuid, IsMonsterPhaseClosingForNewSpawn(nuid, batchNewIds));
+                            newlyIntroduced.Sort((a, b) =>
+                            {
+                                int am = a.MonsterIndex > 0 ? a.MonsterIndex : int.MaxValue;
+                                int bm = b.MonsterIndex > 0 ? b.MonsterIndex : int.MaxValue;
+                                int c = am.CompareTo(bm);
+                                if (c != 0) return c;
+                                int au = a.UniqueNum > 0 ? a.UniqueNum : int.MaxValue;
+                                int bu = b.UniqueNum > 0 ? b.UniqueNum : int.MaxValue;
+                                c = au.CompareTo(bu);
+                                return c != 0 ? c : a.UnitId.CompareTo(b.UnitId);
+                            });
+                            var batchNewIds = new HashSet<long>();
+                            for (int ni = 0; ni < newlyIntroduced.Count; ni++) batchNewIds.Add(newlyIntroduced[ni].UnitId);
+                            for (int ni = 0; ni < newlyIntroduced.Count; ni++)
+                            {
+                                long nuid = newlyIntroduced[ni].UnitId;
+                                _roundTracker.RecordMonsterPhaseSpawn(nuid, IsMonsterPhaseClosingForNewSpawn(nuid, batchNewIds));
+                            }
                         }
                     }
                 }
-            }
-            else
-            {
-                // D4-M3: Never leave _hasExpectedFullSnapshotMonsters=true with an empty map on inferred reconnect!
-                _hasExpectedFullSnapshotMonsters = false;
+                else
+                {
+                    // D4-M3: Never leave _hasExpectedFullSnapshotMonsters=true with an empty map on inferred reconnect!
+                    _hasExpectedFullSnapshotMonsters = false;
+                }
             }
             // D3-H8 / D4-H6: Seed unified Pirate King 1004 receipt-sequence phase from verified full-snapshot PveBossActive.
             _bossPhaseByUnit.Clear();
@@ -422,7 +440,7 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
 
-            if (isReplaySnapshotSeek && !isContinuousSameRoundReplayCheckpoint)
+            if (isReplaySnapshotSeek && !isContinuousSameRoundReplayCheckpoint && !isLaggingConfirmedSnapshotDuringProvisional)
             {
                 // D4-M6: Seeking in a replay can jump backward or across turns in the same round; clear
                 // future-round monster memories, retirements, and reconciler bindings so the rebuilt room reseeds cleanly.
@@ -434,15 +452,22 @@ namespace MonsterPathPredictor.Runtime
             {
                 // Drop stale MonsterMemory entries for positively identified changed incarnations so selection
                 // SpawnSequence, cached ActionWeight, and Warden-specific state NEVER transfer to a different monster!
-                if (changedIncarnationIds != null)
+                if (!isLaggingConfirmedSnapshotDuringProvisional && changedIncarnationIds != null)
                 {
                     foreach (long cid in changedIncarnationIds)
                     {
                         _memories.Remove(cid);
                     }
                 }
-                foreach (var m in _memories.Values)
+                bool markAbsentFromAuthoritativeSnapshot =
+                    !isInferredReconnect && !isLaggingConfirmedSnapshotDuringProvisional && snapshotMonsters != null;
+                foreach (var kv in _memories)
                 {
+                    var m = kv.Value;
+                    if (markAbsentFromAuthoritativeSnapshot)
+                    {
+                        m.AbsentFromAuthoritativeSnapshot = !_rosterAliveMonsterIds.Contains(kv.Key);
+                    }
                     m.HasBeenObservedVisible = false;
                     m.VisibleHeroRef = null;
                     m.VisibleCharacterRef = null;

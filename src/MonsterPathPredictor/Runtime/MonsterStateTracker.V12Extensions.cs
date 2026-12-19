@@ -102,11 +102,73 @@ namespace MonsterPathPredictor.Runtime
                 MatchRoomId = roomId,
                 MatchStartTime = startTime,
                 MatchGeneration = matchGen,
-                LayoutGeneration = layoutGen,
-                MapTransitionVersion = AtomicRead(ref _mapIndexTransitionVersion)
+                LayoutGeneration = layoutGen
             };
             _delayedSite250001Buckets.Add(created);
             return created;
+        }
+
+        private void InvalidateDelayedSitesThroughSeqLocked(long cutoffSeq)
+        {
+            if (cutoffSeq <= 0)
+            {
+                _delayedSite250001Buckets.Clear();
+                return;
+            }
+            for (int bi = _delayedSite250001Buckets.Count - 1; bi >= 0; bi--)
+            {
+                var b = _delayedSite250001Buckets[bi];
+                if (b == null)
+                {
+                    _delayedSite250001Buckets.RemoveAt(bi);
+                    continue;
+                }
+                if (b.LastAuthoritativeSnapshotSeq <= cutoffSeq)
+                {
+                    b.LastAuthoritativeSnapshotSeq = 0;
+                }
+                List<int> staleNodes = null;
+                foreach (var kv in b.LastSeqByNode)
+                {
+                    if (kv.Value <= cutoffSeq)
+                    {
+                        if (staleNodes == null) staleNodes = new List<int>(4);
+                        staleNodes.Add(kv.Key);
+                    }
+                }
+                if (staleNodes != null)
+                {
+                    for (int i = 0; i < staleNodes.Count; i++)
+                    {
+                        int n = staleNodes[i];
+                        b.LastSeqByNode.Remove(n);
+                        b.UidsByNode.Remove(n);
+                        b.LastTransitionVerByNode.Remove(n);
+                    }
+                }
+                List<int> unsequencedUids = null;
+                foreach (var kv in b.UidsByNode)
+                {
+                    if (!b.LastSeqByNode.TryGetValue(kv.Key, out long nseq) || nseq <= cutoffSeq)
+                    {
+                        if (unsequencedUids == null) unsequencedUids = new List<int>(4);
+                        unsequencedUids.Add(kv.Key);
+                    }
+                }
+                if (unsequencedUids != null)
+                {
+                    for (int i = 0; i < unsequencedUids.Count; i++)
+                    {
+                        int n = unsequencedUids[i];
+                        b.UidsByNode.Remove(n);
+                        b.LastTransitionVerByNode.Remove(n);
+                    }
+                }
+                if (b.LastSeqByNode.Count == 0 && b.UidsByNode.Count == 0 && b.LastAuthoritativeSnapshotSeq == 0)
+                {
+                    _delayedSite250001Buckets.RemoveAt(bi);
+                }
+            }
         }
 
         private static bool BucketContainsUid(DelayedSite250001Bucket bucket, long uid)
@@ -134,13 +196,14 @@ namespace MonsterPathPredictor.Runtime
         {
             if (deltas == null || deltas.Count == 0) return;
             var bucket = FindOrCreateDelayedSiteBucketForWriteLocked(roomId, startTime, matchGen, layoutGen);
+            int curTransVer = AtomicRead(ref _mapIndexTransitionVersion);
             for (int i = 0; i < deltas.Count; i++)
             {
                 var d = deltas[i];
                 if (d.NodeId < 0) continue;
                 if (bucket.LastSeqByNode.TryGetValue(d.NodeId, out long prevSeq) && eventSeq > 0 && eventSeq < prevSeq)
                     continue;
-                bucket.MapTransitionVersion = AtomicRead(ref _mapIndexTransitionVersion);
+                bucket.LastTransitionVerByNode[d.NodeId] = curTransVer;
                 if (eventSeq > 0) bucket.LastSeqByNode[d.NodeId] = eventSeq;
                 if (d.DelayedSite250001Uids != null && d.DelayedSite250001Uids.Count > 0)
                     bucket.UidsByNode[d.NodeId] = new List<long>(d.DelayedSite250001Uids);
@@ -259,14 +322,14 @@ namespace MonsterPathPredictor.Runtime
             int matchGen,
             int targetLayoutGen,
             long baselineSeq,
-            int expectedTransitionVer)
+            int targetMapIndex,
+            int maxAckedTransitionVer)
         {
             var targetBucket = FindOrCreateDelayedSiteBucketForWriteLocked(roomId, startTime, matchGen, targetLayoutGen);
             for (int i = 0; i < _delayedSite250001Buckets.Count; i++)
             {
                 var src = _delayedSite250001Buckets[i];
                 if (src == null || src.LayoutGeneration >= targetLayoutGen) continue;
-                if (expectedTransitionVer >= 0 && src.MapTransitionVersion > expectedTransitionVer) continue;
                 bool sameMatch = (roomId != 0 || startTime != 0)
                     ? ((src.MatchRoomId == roomId && src.MatchStartTime == startTime) ||
                        (src.MatchRoomId == 0 && src.MatchStartTime == 0 && src.MatchGeneration == matchGen))
@@ -277,9 +340,24 @@ namespace MonsterPathPredictor.Runtime
                     int nodeId = seqKv.Key;
                     long nodeSeq = seqKv.Value;
                     if (nodeSeq <= baselineSeq) continue;
+                    if (src.LastTransitionVerByNode.TryGetValue(nodeId, out int nodeTransVer) && nodeTransVer >= 0)
+                    {
+                        if (_canceledMapTransitionVersions.Contains(nodeTransVer))
+                            continue;
+                        if (maxAckedTransitionVer >= 0 && nodeTransVer > maxAckedTransitionVer)
+                            continue;
+                        if (targetMapIndex >= 0 &&
+                            _mapTransitionTargetHistoryByVersion.TryGetValue(nodeTransVer, out int nodeTargetMap) &&
+                            nodeTargetMap >= 0 && nodeTargetMap != targetMapIndex)
+                        {
+                            continue;
+                        }
+                    }
                     if (targetBucket.LastSeqByNode.TryGetValue(nodeId, out long curTargetSeq) && curTargetSeq >= nodeSeq)
                         continue;
                     targetBucket.LastSeqByNode[nodeId] = nodeSeq;
+                    if (src.LastTransitionVerByNode.TryGetValue(nodeId, out int copyVer))
+                        targetBucket.LastTransitionVerByNode[nodeId] = copyVer;
                     if (src.UidsByNode.TryGetValue(nodeId, out var uids) && uids != null && uids.Count > 0)
                         targetBucket.UidsByNode[nodeId] = new List<long>(uids);
                     else
@@ -1231,12 +1309,18 @@ namespace MonsterPathPredictor.Runtime
                     });
                 }
                 int curMatchGen = AtomicRead(ref _matchGeneration);
+                int targetMapIndex = _protocolRoadblockPendingMapIndex >= 0 ? _protocolRoadblockPendingMapIndex : _capturedMapIndex;
                 lock (_eventOrderLock)
                 {
+                    int maxAckedVer = Math.Max(_ackedMapIndexTransitionVersion, _pendingSnapshotDelayedSite250001TransitionVer);
+                    if (!_pendingMapLayoutTransition)
+                    {
+                        maxAckedVer = Math.Max(maxAckedVer, AtomicRead(ref _mapIndexTransitionVersion));
+                    }
                     ReplaceDelayedSiteFromSnapshotLocked(_matchRoomId, _matchStartTime, curMatchGen, targetLayoutGen, _pendingSnapshotDelayedSite250001Seq, promotedNodes);
                     // Merge any newer post-snapshot 1013 deltas (both additions and per-node removals/tombstones)
-                    // received before board acknowledgement so promotion never resurrects cleared sites or drops new ones!
-                    MergeNewerDelayedSiteDeltasIntoTargetLayoutLocked(_matchRoomId, _matchStartTime, curMatchGen, targetLayoutGen, _pendingSnapshotDelayedSite250001Seq, _pendingSnapshotDelayedSite250001TransitionVer);
+                    // scoped to the acknowledged target map transition so promotion never resurrects cleared sites or drops new ones!
+                    MergeNewerDelayedSiteDeltasIntoTargetLayoutLocked(_matchRoomId, _matchStartTime, curMatchGen, targetLayoutGen, _pendingSnapshotDelayedSite250001Seq, targetMapIndex, maxAckedVer);
                 }
             }
             _pendingSnapshotRoadblockByLand.Clear();
@@ -1669,6 +1753,27 @@ namespace MonsterPathPredictor.Runtime
             return nodes;
         }
 
+        private static bool AreIncarnationIdentitiesCompatible(
+            (int HeroId, int MonsterIndex, int UniqueNum) prevInc,
+            int nextHeroId,
+            int nextMonsterIndex,
+            int nextUniqueNum)
+        {
+            if (prevInc.HeroId > 0 && nextHeroId > 0 && prevInc.HeroId != nextHeroId)
+                return false;
+            if (prevInc.UniqueNum > 0 && nextUniqueNum > 0)
+            {
+                if (prevInc.UniqueNum != nextUniqueNum)
+                    return false;
+                if (prevInc.MonsterIndex > 0 && nextMonsterIndex > 0 && prevInc.MonsterIndex != nextMonsterIndex)
+                    return false;
+                return true;
+            }
+            if (prevInc.MonsterIndex > 0 && nextMonsterIndex > 0 && prevInc.MonsterIndex != nextMonsterIndex)
+                return false;
+            return true;
+        }
+
         private HashSet<long> ComputeSnapshotChangedIncarnationIds(List<SnapshotMonsterExpectation> snapshotMonsters)
         {
             if (snapshotMonsters == null || snapshotMonsters.Count == 0 || _lastMonsterIncarnationByUnit.Count == 0)
@@ -1680,10 +1785,7 @@ namespace MonsterPathPredictor.Runtime
                 if (sm.UnitId <= 0) continue;
                 if (_lastMonsterIncarnationByUnit.TryGetValue(sm.UnitId, out var prevInc))
                 {
-                    bool heroMatches = prevInc.HeroId <= 0 || sm.HeroId <= 0 || prevInc.HeroId == sm.HeroId;
-                    bool uniqueMatches = (prevInc.UniqueNum <= 0 && sm.UniqueNum <= 0) || prevInc.UniqueNum == sm.UniqueNum;
-                    bool indexMatches = (prevInc.MonsterIndex <= 0 && sm.MonsterIndex <= 0) || prevInc.MonsterIndex == sm.MonsterIndex;
-                    if (!(heroMatches && uniqueMatches && indexMatches))
+                    if (!AreIncarnationIdentitiesCompatible(prevInc, sm.HeroId, sm.MonsterIndex, sm.UniqueNum))
                     {
                         if (changed == null) changed = new HashSet<long>();
                         changed.Add(sm.UnitId);
@@ -1729,10 +1831,7 @@ namespace MonsterPathPredictor.Runtime
                         {
                             if (_lastMonsterIncarnationByUnit.TryGetValue(sm.UnitId, out var prevInc))
                             {
-                                bool heroMatches = prevInc.HeroId <= 0 || sm.HeroId <= 0 || prevInc.HeroId == sm.HeroId;
-                                bool uniqueMatches = (prevInc.UniqueNum <= 0 && sm.UniqueNum <= 0) || prevInc.UniqueNum == sm.UniqueNum;
-                                bool indexMatches = (prevInc.MonsterIndex <= 0 && sm.MonsterIndex <= 0) || prevInc.MonsterIndex == sm.MonsterIndex;
-                                sameIncarnation = heroMatches && uniqueMatches && indexMatches;
+                                sameIncarnation = AreIncarnationIdentitiesCompatible(prevInc, sm.HeroId, sm.MonsterIndex, sm.UniqueNum);
                                 if (!sameIncarnation)
                                 {
                                     if (changedIncarnationUnitIds == null) changedIncarnationUnitIds = new HashSet<long>();
@@ -1740,7 +1839,17 @@ namespace MonsterPathPredictor.Runtime
                                 }
                             }
                             if (sm.HeroId > 0) _knownMonsterHeroIdByUnit[sm.UnitId] = sm.HeroId;
-                            nextIncarnations[sm.UnitId] = (sm.HeroId, sm.MonsterIndex, sm.UniqueNum);
+                            if (sameIncarnation && _lastMonsterIncarnationByUnit.TryGetValue(sm.UnitId, out var mergedPrev))
+                            {
+                                nextIncarnations[sm.UnitId] = (
+                                    sm.HeroId > 0 ? sm.HeroId : mergedPrev.HeroId,
+                                    sm.MonsterIndex > 0 ? sm.MonsterIndex : mergedPrev.MonsterIndex,
+                                    sm.UniqueNum > 0 ? sm.UniqueNum : mergedPrev.UniqueNum);
+                            }
+                            else
+                            {
+                                nextIncarnations[sm.UnitId] = (sm.HeroId, sm.MonsterIndex, sm.UniqueNum);
+                            }
                             _snapshotMonsterIdentityByUnit[sm.UnitId] = new SnapshotMonsterIdentity
                             {
                                 HeroId = sm.HeroId,

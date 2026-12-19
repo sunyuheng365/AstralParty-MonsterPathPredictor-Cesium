@@ -91,6 +91,7 @@ namespace MonsterPathPredictor.Runtime
             public bool PendingActionEndSeed;
             public bool PendingBossLockSeed;
             public bool AwaitingFreshSnapshotBaseline;
+            public bool AbsentFromAuthoritativeSnapshot;
             public bool SawZeroLiveHpDuringSuspension;
             public int StolenTurnSequence = -1;
             public SkillMoveKind SkillMoveKind = SkillMoveKind.None;
@@ -1046,10 +1047,10 @@ namespace MonsterPathPredictor.Runtime
             public long MatchStartTime;
             public int MatchGeneration;
             public int LayoutGeneration;
-            public int MapTransitionVersion;
             public long LastAuthoritativeSnapshotSeq;
             public readonly Dictionary<int, List<long>> UidsByNode = new Dictionary<int, List<long>>(4);
             public readonly Dictionary<int, long> LastSeqByNode = new Dictionary<int, long>(4);
+            public readonly Dictionary<int, int> LastTransitionVerByNode = new Dictionary<int, int>(4);
         }
         private readonly List<DelayedSite250001Bucket> _delayedSite250001Buckets = new List<DelayedSite250001Bucket>(4);
         private readonly Dictionary<int, List<long>> _pendingSnapshotDelayedSite250001ByNode = new Dictionary<int, List<long>>(4);

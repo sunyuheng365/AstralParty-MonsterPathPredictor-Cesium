@@ -382,8 +382,8 @@ namespace MonsterPathPredictor.Tests
             public static void UnregisterMod(string modId) => Calls.Add("unreg:" + modId);
             public static void RegisterToggle(string modId, string id, string label, Func<bool> get, Action<bool> set)
             {
-                if (id == "picker" && ThrowOnPicker) throw new InvalidOperationException("picker failed");
                 Calls.Add("toggle:" + id);
+                if (id == "picker" && ThrowOnPicker) throw new InvalidOperationException("picker failed after side effect");
             }
         }
 
@@ -395,8 +395,8 @@ namespace MonsterPathPredictor.Tests
             public static void RegisterMod(string modId, string displayName) => Calls.Add("mod:" + modId);
             public static void RegisterToggle(string modId, string id, string label, Func<bool> get, Action<bool> set)
             {
-                if (id == "picker" && ThrowOnPicker) throw new InvalidOperationException("picker failed");
                 Calls.Add("toggle:" + id);
+                if (id == "picker" && ThrowOnPicker) throw new InvalidOperationException("picker failed after side effect");
             }
         }
 
@@ -420,18 +420,20 @@ namespace MonsterPathPredictor.Tests
                 Assert.True(bUnreg.TryRegister(() => true, _ => { }, () => false, _ => { }, () => { }, () => true, _ => { }, () => { }));
                 Assert.True(bUnreg.HasRegisteredPickerControl);
 
-                // R2 #19 (without UnregisterMod): partial failure keeps already-registered flags so retry does NOT duplicate RegisterMod/enabled!
+                // R2 #19 + R3 M6 (without UnregisterMod): partial failure after external side effect latches
+                // indeterminate state so retry NEVER duplicates RegisterMod/enabled/picker AND keeps fallback visible!
                 FailingPickerNoUnregisterApi.Reset();
                 MobileOverlayBridge.TestApiTypeResolver = () => typeof(FailingPickerNoUnregisterApi);
                 var bNoUnreg = new MobileOverlayBridge();
                 Assert.False(bNoUnreg.TryRegister(() => true, _ => { }, () => false, _ => { }, () => { }, () => true, _ => { }, () => { }));
-                Assert.Equal(new[] { "mod:MonsterPathPredictor", "toggle:enabled" }, FailingPickerNoUnregisterApi.Calls);
+                Assert.Equal(new[] { "mod:MonsterPathPredictor", "toggle:enabled", "toggle:picker" }, FailingPickerNoUnregisterApi.Calls);
                 FailingPickerNoUnregisterApi.ThrowOnPicker = false;
-                Assert.True(bNoUnreg.TryRegister(() => true, _ => { }, () => false, _ => { }, () => { }, () => true, _ => { }, () => { }));
+                Assert.False(bNoUnreg.TryRegister(() => true, _ => { }, () => false, _ => { }, () => { }, () => true, _ => { }, () => { }));
                 Assert.Single(FailingPickerNoUnregisterApi.Calls.FindAll(c => c == "mod:MonsterPathPredictor"));
                 Assert.Single(FailingPickerNoUnregisterApi.Calls.FindAll(c => c == "toggle:enabled"));
-                Assert.Contains("toggle:picker", FailingPickerNoUnregisterApi.Calls);
-                Assert.True(bNoUnreg.HasRegisteredPickerControl);
+                Assert.Single(FailingPickerNoUnregisterApi.Calls.FindAll(c => c == "toggle:picker"));
+                Assert.False(bNoUnreg.HasRegisteredPickerControl);
+                Assert.False(bNoUnreg.IsOverlayUiAvailable);
 
                 // R2 #20: Same bridge instance retries and upgrades cleanly from RegisterMod-only partial API -> full API,
                 // AND without TestOverlayPresenceResolver (no live Initialized OverlayController in ModRegistry), IsOverlayUiAvailable stays false!
@@ -703,6 +705,86 @@ namespace MonsterPathPredictor.Tests
                 }
                 PredictorConfig.TestMobileForceFallbackMove = false;
 
+                // 3a-r3. R3 H1: Interrupted File.Replace between replace & CAS check (with .mpp.mobile.tx journal)
+                // MUST recover displaced external edit B on startup instead of deleting .mpp.rec.<token>!
+                string dirTxRec = Path.Combine(tempDir, "tx-rec");
+                Directory.CreateDirectory(dirTxRec);
+                string txLivePath = Path.Combine(dirTxRec, "config.json");
+                string oldA = "{\"configVersion\":3,\"previewSteps\":11}";
+                string extB = "{\"configVersion\":3,\"previewSteps\":28}";
+                string pluginW = "{\"configVersion\":3,\"previewSteps\":12}";
+                string tok = "deadbeef1234";
+                Func<string, string> shaHex = text =>
+                {
+                    using var sha = System.Security.Cryptography.SHA256.Create();
+                    byte[] h = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(text));
+                    return BitConverter.ToString(h).Replace("-", string.Empty).ToLowerInvariant();
+                };
+                File.WriteAllText(txLivePath, pluginW);
+                File.WriteAllText(txLivePath + ".mpp.rec." + tok, extB);
+                File.WriteAllText(txLivePath + ".mpp.mobile.tx", tok + "|" + shaHex(oldA) + "|" + shaHex(pluginW));
+                ModConfig.ClearCache();
+                var cfgTxRec = ModConfig.ForModId("MobTxRec_" + Guid.NewGuid().ToString("N"), dirTxRec);
+                var txRecSettings = PredictorConfig.Load(cfgTxRec, isInitial: true, out bool txRecOk);
+                Assert.True(txRecOk);
+                Assert.Equal(28, txRecSettings.PreviewSteps);
+                Assert.Single(Directory.GetFiles(dirTxRec));
+
+                // 3a-r3b. R3 H1: If B2 lands right before rollback replace AND B2 promotion throws while B2 is in
+                // .mpp.rb.<token>, MUST retain .mpp.rb.<token> + .mpp.mobile.tx, fail closed (SaveOk=false, ReloadFailed=true),
+                // AND recover B2 (previewSteps=37) cleanly on next Load!
+                string dirRbFail = Path.Combine(tempDir, "rb-b2-fail");
+                Directory.CreateDirectory(dirRbFail);
+                PredictorConfig.TestMobileForceFallbackMove = false;
+                var cfgRb = ModConfig.ForModId("MobRbB2_" + Guid.NewGuid().ToString("N"), dirRbFail);
+                var rbInit = PredictorConfig.Load(cfgRb, isInitial: true, out bool rbInitOk);
+                Assert.True(rbInitOk);
+                string rbLivePath = cfgRb.Path;
+                string rbBaseJson = File.ReadAllText(rbLivePath);
+                string curStepsToken = "\"previewSteps\": " + rbInit.PreviewSteps;
+                Assert.Contains(curStepsToken, rbBaseJson);
+                string rbB1 = rbBaseJson.Replace(curStepsToken, "\"previewSteps\": 21");
+                string rbB2 = rbBaseJson.Replace(curStepsToken, "\"previewSteps\": 29");
+                bool b2Injected = false;
+                bool b2ThrowFired = false;
+                PredictorConfig.TestMobileHookAfterPreCommitCheckBeforeReplace = livePath => File.WriteAllText(livePath, rbB1);
+                PredictorConfig.TestMobileHookBeforeRollbackReplace = livePath =>
+                {
+                    b2Injected = true;
+                    File.WriteAllText(livePath, rbB2);
+                };
+                PredictorConfig.TestMobileHookBeforeB2Promote = _ =>
+                {
+                    b2ThrowFired = true;
+                    throw new IOException("Simulated B2 promote failure");
+                };
+                var rbPatch = new StylePendingPatch();
+                var rbFailOutcome = PredictorConfig.ApplyStyleMutationAndPersist(cfgRb, rbInit, rbPatch, s => s.LineWidth = 6.5f, isFullReset: false);
+                PredictorConfig.TestMobileHookAfterPreCommitCheckBeforeReplace = null;
+                PredictorConfig.TestMobileHookBeforeRollbackReplace = null;
+                PredictorConfig.TestMobileHookBeforeB2Promote = null;
+                Assert.True(b2Injected);
+                Assert.True(b2ThrowFired);
+                Assert.False(rbFailOutcome.SaveOk);
+                Assert.True(rbFailOutcome.ReloadFailed);
+                Assert.True(File.Exists(rbLivePath + ".mpp.mobile.tx"));
+                Assert.Single(Directory.GetFiles(dirRbFail, "*.mpp.rb.*"));
+
+                ModConfig.ClearCache();
+                var cfgRbRecover = ModConfig.ForModId("MobRbRec_" + Guid.NewGuid().ToString("N"), dirRbFail);
+                var rbRecovered = PredictorConfig.Load(cfgRbRecover, isInitial: true, out bool rbRecOk);
+                Assert.True(rbRecOk);
+                Assert.Equal(29, rbRecovered.PreviewSteps);
+                Assert.Single(Directory.GetFiles(dirRbFail));
+
+                // Orphan .mpp.rb.* without journal fails closed and retains the file!
+                string orphanRb = rbLivePath + ".mpp.rb.orphan1";
+                File.WriteAllText(orphanRb, rbB2);
+                PredictorConfig.Load(cfgRbRecover, isInitial: false, out bool rbOrphanOk);
+                Assert.False(rbOrphanOk);
+                Assert.True(File.Exists(orphanRb));
+                File.Delete(orphanRb);
+
                 // 3b. R2 #2: Corrupt live file alongside valid .mpp.mobile.bak MUST fail closed and retain backup;
                 // missing live file alongside corrupt .mpp.mobile.bak MUST fail closed (NOT overwrite with defaults)!
                 string dirCorrupt = Path.Combine(tempDir, "corrupt-bak");
@@ -737,22 +819,22 @@ namespace MonsterPathPredictor.Tests
                 var sB = PredictorConfig.Load(cfgB, isInitial: false, out bool okB);
                 Assert.True(okA && okB);
                 Exception threadErr = null;
-                bool allASaved = true;
-                bool allBSaved = true;
+                bool anyReloadFailed = false;
+                var pA = new StylePendingPatch();
+                var pB = new StylePendingPatch();
                 using var raceGo = new System.Threading.ManualResetEventSlim(false);
                 var tA = new System.Threading.Thread(() =>
                 {
                     try
                     {
                         raceGo.Wait(2000);
-                        var pA = new StylePendingPatch();
                         var cur = sA;
                         for (int k = 0; k < 5; k++)
                         {
                             int target = 10 + k;
                             var outA = PredictorConfig.ApplyStyleMutationAndPersist(cfgA, cur, pA, s => s.PreviewSteps = target, isFullReset: false);
                             cur = outA.Settings;
-                            if (!outA.SaveOk) allASaved = false;
+                            if (outA.ReloadFailed) anyReloadFailed = true;
                         }
                     }
                     catch (Exception ex) { threadErr = ex; }
@@ -762,14 +844,13 @@ namespace MonsterPathPredictor.Tests
                     try
                     {
                         raceGo.Wait(2000);
-                        var pB = new StylePendingPatch();
                         var cur = sB;
                         for (int k = 0; k < 5; k++)
                         {
                             int target = 18 + k;
                             var outB = PredictorConfig.ApplyStyleMutationAndPersist(cfgB, cur, pB, s => s.FontSize = target, isFullReset: false);
                             cur = outB.Settings;
-                            if (!outB.SaveOk) allBSaved = false;
+                            if (outB.ReloadFailed) anyReloadFailed = true;
                         }
                     }
                     catch (Exception ex) { threadErr = ex; }
@@ -780,8 +861,10 @@ namespace MonsterPathPredictor.Tests
                 Assert.True(tA.Join(5000));
                 Assert.True(tB.Join(5000));
                 Assert.Null(threadErr);
-                Assert.True(allASaved);
-                Assert.True(allBSaved);
+                Assert.False(anyReloadFailed);
+                // Flush any pending patch deferred purely by >3 simultaneous CAS conflicts during tight contention:
+                if (pA.HasPending) Assert.True(PredictorConfig.SaveStylePatch(cfgA, pA, out _));
+                if (pB.HasPending) Assert.True(PredictorConfig.SaveStylePatch(cfgB, pB, out _));
                 Assert.Single(Directory.GetFiles(dirRace));
                 Assert.Equal("config.json", Path.GetFileName(Directory.GetFiles(dirRace)[0]));
                 ModConfig.ClearCache();

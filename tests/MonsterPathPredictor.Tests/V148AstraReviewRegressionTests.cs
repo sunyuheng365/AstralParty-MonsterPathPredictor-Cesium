@@ -659,6 +659,196 @@ namespace MonsterPathPredictor.Tests
             Assert.False((bool)popArgs[4]);
             Assert.Contains(950L, accounted);
         }
+
+        [Fact]
+        public void AstraR3_H3_M1_M2_M3_M4_M5_M8_AuthoritativeAbsence_Lagging1113_DelayedSiteSeqAndTrans_Incarnation_EmptyCohort_AndMemorylessDeferred()
+        {
+            var memType = typeof(MonsterStateTracker).GetNestedType("MonsterMemory", BindingFlags.NonPublic);
+            var fMemories = typeof(MonsterStateTracker).GetField("_memories", AnyInstance);
+            var fAbsent = memType.GetField("AbsentFromAuthoritativeSnapshot");
+
+            // R3 H3: Monster 1001 has a retained MonsterMemory, then an authoritative full snapshot omits 1001.
+            // AbsentFromAuthoritativeSnapshot MUST become true and 1001 MUST NOT stay in _rosterAliveMonsterIds!
+            var tH3 = CreateActiveTracker();
+            var sH3a = new party.model.Room { Id = 0, StartTime = 0, Round = 4 };
+            sH3a.Monsters.Add(MakeMonsterProto(1001, heroId: 1013, actionWeight: 40, actionEnd: false, monsterIndex: 1, uniqueNum: 1));
+            sH3a.Monsters.Add(MakeMonsterProto(1002, heroId: 1015, actionWeight: 50, actionEnd: false, monsterIndex: 2, uniqueNum: 2));
+            Invoke(tH3, "OnFullRoomSnapshotNotify", sH3a);
+            Invoke(tH3, "DrainLiveAttrAndRelocationQueues");
+            var memMapH3 = (System.Collections.IDictionary)fMemories.GetValue(tH3);
+            object mem1001 = Activator.CreateInstance(memType);
+            memMapH3[1001L] = mem1001;
+            var sH3b = new party.model.Room { Id = 0, StartTime = 0, Round = 4 };
+            sH3b.Monsters.Add(MakeMonsterProto(1002, heroId: 1015, actionWeight: 50, actionEnd: true, monsterIndex: 2, uniqueNum: 2));
+            Invoke(tH3, "OnFullRoomSnapshotNotify", sH3b);
+            Invoke(tH3, "DrainLiveAttrAndRelocationQueues");
+            Assert.True((bool)fAbsent.GetValue(memMapH3[1001L]));
+            var aliveH3 = (HashSet<long>)typeof(MonsterStateTracker).GetField("_rosterAliveMonsterIds", AnyInstance).GetValue(tH3);
+            Assert.DoesNotContain(1001L, aliveH3);
+
+            // R3 M1: Confirmed R5 + provisional R6 with active monster 1011, tail reinforcement 1012, and memory ->
+            // non-interactive lagging 1113 at R5 MUST preserve provisional R6, tail order, active actor, memories, and expected monsters!
+            var tM1 = CreateActiveTracker();
+            var rtM1 = GetRoundTracker(tM1);
+            var sM1R5 = new party.model.Room { Id = 0, StartTime = 0, Round = 5 };
+            sM1R5.Monsters.Add(MakeMonsterProto(1011, heroId: 1015, actionWeight: 50, actionEnd: false, monsterIndex: 1, uniqueNum: 1));
+            Invoke(tM1, "OnFullRoomSnapshotNotify", sM1R5);
+            Invoke(tM1, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 1011 });
+            Invoke(tM1, "DrainLiveAttrAndRelocationQueues");
+            var memMapM1 = (System.Collections.IDictionary)fMemories.GetValue(tM1);
+            memMapM1[1011L] = Activator.CreateInstance(memType);
+            Invoke(tM1, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 1 });
+            Invoke(tM1, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 1011 });
+            Invoke(tM1, "OnMonsterRefreshNotify", new MonsterRefreshS2C
+            {
+                Monster = MakeMonsterProto(1012, heroId: 1016, actionWeight: 45, actionEnd: false, monsterIndex: 2, uniqueNum: 2)
+            });
+            Invoke(tM1, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(rtM1.IsProvisionalNextRoundActive);
+            Assert.Equal(6, rtM1.EffectiveRoundNumber);
+            Assert.Equal(1, rtM1.GetTailAppendOrder(1012));
+
+            var lag1113R5 = new party.model.Room { Id = 0, StartTime = 0, Round = 5 };
+            lag1113R5.Monsters.Add(MakeMonsterProto(1011, heroId: 1015, actionWeight: 50, actionEnd: true, monsterIndex: 1, uniqueNum: 1));
+            lag1113R5.Monsters.Add(MakeMonsterProto(1019, heroId: 1013, actionWeight: 40, actionEnd: false, monsterIndex: 9, uniqueNum: 9));
+            Invoke(tM1, "OnReplaySnapshotNotify", lag1113R5);
+            Invoke(tM1, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(rtM1.IsProvisionalNextRoundActive);
+            Assert.Equal(6, rtM1.EffectiveRoundNumber);
+            Assert.Equal(1011L, rtM1.EffectiveActiveActorId);
+            Assert.Equal(1, rtM1.GetTailAppendOrder(1012));
+            Assert.True(memMapM1.Contains(1011L));
+            var expM1 = (System.Collections.IDictionary)typeof(MonsterStateTracker).GetField("_expectedFullSnapshotMonsters", AnyInstance).GetValue(tM1);
+            Assert.False(expM1.Contains(1019L));
+
+            // R3 M2: Backward replay snapshot (node 10 -> UID 123) followed BEFORE drain by newer 1013 clearing node 10
+            // and adding node 11 -> UID 456 -> after drain, UID 123 MUST NOT freeze and UID 456 MUST freeze!
+            var tM2 = CreateActiveTracker();
+            var rtM2 = GetRoundTracker(tM2);
+            var sM2Init = new party.model.Room { Id = 0, StartTime = 0, Round = 5 };
+            Invoke(tM2, "OnFullRoomSnapshotNotify", sM2Init);
+            Invoke(tM2, "DrainLiveAttrAndRelocationQueues");
+            var sM2Back = new party.model.Room { Id = 0, StartTime = 0, Round = 2 };
+            var arrM2 = new BuffArray();
+            arrM2.Buffs[123] = new Buff { UniqueId = 123, BuffId = 250001 };
+            sM2Back.LandBuffs[10] = arrM2;
+            Invoke(tM2, "OnReplaySnapshotNotify", sM2Back);
+            var lbM2 = new LandBuffsS2C();
+            lbM2.Buffs.Add(new LandBuffsS2C.Types.LandBuffsWrap { NodeId = 10, BuffArr = new BuffArray() });
+            var wM2Add = new LandBuffsS2C.Types.LandBuffsWrap { NodeId = 11, BuffArr = new BuffArray() };
+            wM2Add.BuffArr.Buffs[456] = new Buff { UniqueId = 456, BuffId = 250001 };
+            lbM2.Buffs.Add(wM2Add);
+            Invoke(tM2, "OnLandBuffsNotify", lbM2);
+            Invoke(tM2, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tM2, "OnHeroAttrUpdated", new UpdateHeroAttrS2C { PlayerId = 0, Cause = new CauseOrigin { S = CauseOrigin.Types.source.LandBuff, Id = 123 } });
+            Invoke(tM2, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(rtM2.IsMonsterPhaseFrozen);
+            Invoke(tM2, "OnHeroAttrUpdated", new UpdateHeroAttrS2C { PlayerId = 0, Cause = new CauseOrigin { S = CauseOrigin.Types.source.LandBuff, Id = 456 } });
+            Invoke(tM2, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(rtM2.IsMonsterPhaseFrozen);
+
+            // R3 M3: Pending map B snapshot arrives BEFORE 1086 (ver V -> V+1), then Map B 1013 arrives at V+1 ->
+            // promotion to new layoutGen MUST merge Map B 1013 deltas instead of rejecting V+1 > V!
+            var tM3 = CreateActiveTracker();
+            var rtM3 = GetRoundTracker(tM3);
+            var fLayoutM3 = typeof(MonsterStateTracker).GetField("_layoutGeneration", AnyInstance);
+            var fCapMapM3 = typeof(MonsterStateTracker).GetField("_capturedMapIndex", AnyInstance);
+            var fPendingTransM3 = typeof(MonsterStateTracker).GetField("_pendingMapLayoutTransition", AnyInstance);
+            var fAckedVerM3 = typeof(MonsterStateTracker).GetField("_ackedMapIndexTransitionVersion", AnyInstance);
+            var fTransVerM3 = typeof(MonsterStateTracker).GetField("_mapIndexTransitionVersion", AnyInstance);
+            fLayoutM3.SetValue(tM3, 1);
+            fCapMapM3.SetValue(tM3, 1);
+            typeof(MonsterStateTracker).GetField("_lastCapturedLandManager", AnyInstance).SetValue(tM3, new object());
+            var snapM3 = new party.model.Room { Id = 0, StartTime = 0, Round = 2, MapIndex = 2 };
+            var arrM3 = new BuffArray();
+            arrM3.Buffs[123] = new Buff { UniqueId = 123, BuffId = 250001 };
+            snapM3.LandBuffs[10] = arrM3;
+            Invoke(tM3, "OnFullRoomSnapshotNotify", snapM3);
+            Invoke(tM3, "DrainLiveAttrAndRelocationQueues"); // buffered at V=0 before 1086!
+            // Now 1086 arrives for MapIndex=2 -> increments transVer to V+1=1!
+            Invoke(tM3, "OnMapIndexChangedNotify", new MapIndexChangeS2C { NewIndex = 2 });
+            Assert.Equal(1, (int)fTransVerM3.GetValue(tM3));
+            var lbM3 = new LandBuffsS2C();
+            lbM3.Buffs.Add(new LandBuffsS2C.Types.LandBuffsWrap { NodeId = 10, BuffArr = new BuffArray() });
+            var wM3Add = new LandBuffsS2C.Types.LandBuffsWrap { NodeId = 11, BuffArr = new BuffArray() };
+            wM3Add.BuffArr.Buffs[456] = new Buff { UniqueId = 456, BuffId = 250001 };
+            lbM3.Buffs.Add(wM3Add);
+            Invoke(tM3, "OnLandBuffsNotify", lbM3);
+            // Acknowledge MapIndex=2 at layoutGen=2:
+            fCapMapM3.SetValue(tM3, 2);
+            fPendingTransM3.SetValue(tM3, false);
+            fAckedVerM3.SetValue(tM3, (int)fTransVerM3.GetValue(tM3));
+            fLayoutM3.SetValue(tM3, 2);
+            typeof(MonsterStateTracker).GetMethod("PromotePendingSnapshotRoadblocks", AnyInstance).Invoke(tM3, new object[] { 2 });
+            Invoke(tM3, "OnHeroAttrUpdated", new UpdateHeroAttrS2C { PlayerId = 0, Cause = new CauseOrigin { S = CauseOrigin.Types.source.LandBuff, Id = 123 } });
+            Invoke(tM3, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(rtM3.IsMonsterPhaseFrozen);
+            Invoke(tM3, "OnHeroAttrUpdated", new UpdateHeroAttrS2C { PlayerId = 0, Cause = new CauseOrigin { S = CauseOrigin.Types.source.LandBuff, Id = 456 } });
+            Invoke(tM3, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(rtM3.IsMonsterPhaseFrozen);
+
+            // R3 M4: Same HeroId + positive UniqueNum=42 with MonsterIndex transitioning 0 -> 3 MUST preserve memory & NOT assign tail!
+            var tM4 = CreateActiveTracker();
+            var rtM4 = GetRoundTracker(tM4);
+            var sM4a = new party.model.Room { Id = 0, StartTime = 0, Round = 3 };
+            sM4a.Monsters.Add(MakeMonsterProto(1041, heroId: 1015, actionWeight: 50, actionEnd: false, monsterIndex: 0, uniqueNum: 42));
+            Invoke(tM4, "OnFullRoomSnapshotNotify", sM4a);
+            Invoke(tM4, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 1041 });
+            Invoke(tM4, "DrainLiveAttrAndRelocationQueues");
+            var memMapM4 = (System.Collections.IDictionary)fMemories.GetValue(tM4);
+            object mem1041 = Activator.CreateInstance(memType);
+            memType.GetField("SpawnSequence").SetValue(mem1041, 77);
+            memMapM4[1041L] = mem1041;
+            var sM4b = new party.model.Room { Id = 0, StartTime = 0, Round = 3 };
+            sM4b.Monsters.Add(MakeMonsterProto(1041, heroId: 1015, actionWeight: 50, actionEnd: false, monsterIndex: 3, uniqueNum: 42));
+            Invoke(tM4, "OnFullRoomSnapshotNotify", sM4b);
+            Invoke(tM4, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(memMapM4.Contains(1041L));
+            Assert.Equal(77, (int)memType.GetField("SpawnSequence").GetValue(memMapM4[1041L]));
+            Assert.Equal(0, rtM4.GetTailAppendOrder(1041));
+
+            // R3 M5: Authoritative EMPTY snapshot establishes empty cohort + 250001 freezes phase ->
+            // subsequent same-round full snapshot introducing A (1051) and B (1052) classifies BOTH into tail order!
+            var tM5 = CreateActiveTracker();
+            var rtM5 = GetRoundTracker(tM5);
+            var sM5Empty = new party.model.Room { Id = 0, StartTime = 0, Round = 4 };
+            var arrM5 = new BuffArray();
+            arrM5.Buffs[700] = new Buff { UniqueId = 700, BuffId = 250001 };
+            sM5Empty.LandBuffs[5] = arrM5;
+            Invoke(tM5, "OnFullRoomSnapshotNotify", sM5Empty);
+            Invoke(tM5, "OnHeroAttrUpdated", new UpdateHeroAttrS2C { PlayerId = 0, Cause = new CauseOrigin { S = CauseOrigin.Types.source.LandBuff, Id = 700 } });
+            Invoke(tM5, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(rtM5.IsMonsterPhaseFrozen);
+            var sM5Add = new party.model.Room { Id = 0, StartTime = 0, Round = 4 };
+            sM5Add.Monsters.Add(MakeMonsterProto(1051, heroId: 1015, actionWeight: 50, actionEnd: false, monsterIndex: 1, uniqueNum: 1));
+            sM5Add.Monsters.Add(MakeMonsterProto(1052, heroId: 1013, actionWeight: 40, actionEnd: false, monsterIndex: 2, uniqueNum: 2));
+            Invoke(tM5, "OnFullRoomSnapshotNotify", sM5Add);
+            Invoke(tM5, "DrainLiveAttrAndRelocationQueues");
+            Assert.Equal(1, rtM5.GetTailAppendOrder(1051));
+            Assert.Equal(2, rtM5.GetTailAppendOrder(1052));
+
+            // R3 M8: Memoryless closing 1018 (DeferredToNextRound=true, no MonsterMemory) MUST NOT trigger HasUnaccountedExpectedSnapshotOrSpawnThreat!
+            var tM8 = CreateActiveTracker();
+            var rtM8 = GetRoundTracker(tM8);
+            var sM8 = new party.model.Room { Id = 0, StartTime = 0, Round = 5 };
+            sM8.Monsters.Add(MakeMonsterProto(1081, heroId: 1015, actionWeight: 50, actionEnd: false, monsterIndex: 1, uniqueNum: 1));
+            Invoke(tM8, "OnFullRoomSnapshotNotify", sM8);
+            Invoke(tM8, "OnActionStartNotify", new ActionStartNotifyS2C { PlayerId = 1081 });
+            Invoke(tM8, "DrainLiveAttrAndRelocationQueues");
+            tM8._testLiveActionEndReader = id => id == 1081 ? true : (bool?)null;
+            Invoke(tM8, "OnMonsterRefreshNotify", new MonsterRefreshS2C
+            {
+                Monster = MakeMonsterProto(1082, heroId: 1076, actionWeight: 45, actionEnd: false, monsterIndex: 2, uniqueNum: 2)
+            });
+            Invoke(tM8, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(rtM8.IsDeferredToNextRound(1082));
+            Assert.False(((System.Collections.IDictionary)fMemories.GetValue(tM8)).Contains(1082L));
+            bool unaccountedM8 = tM8.HasUnaccountedExpectedSnapshotOrSpawnThreat(
+                new HashSet<long> { 1081L },
+                new HashSet<long>(),
+                new HashSet<long>());
+            Assert.False(unaccountedM8);
+        }
     }
 }
 #endif

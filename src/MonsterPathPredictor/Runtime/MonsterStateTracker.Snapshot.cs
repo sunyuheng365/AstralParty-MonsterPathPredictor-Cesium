@@ -691,6 +691,7 @@ namespace MonsterPathPredictor.Runtime
                     mem.ZeroHpSuspendedSinceSec = -1.0;
                     mem.SawZeroLiveHpDuringSuspension = false;
                     mem.MissingAuthoritativeFrames = 0;
+                    mem.AbsentFromAuthoritativeSnapshot = false;
                     if (curHeroRef != null) mem.LastHeroRef = curHeroRef;
                     // For a delayed replacement ref arrival or previously unreadable ActionEnd, seed once at the
                     // unit's own replacement boundary (1018 spawn OR 1003 snapshot, honoring turnSeq == 0!).
@@ -1885,7 +1886,8 @@ namespace MonsterPathPredictor.Runtime
                 {
                     if (!quarantinedHiddenIds.Contains(kv.Key) &&
                         !_quarantinedMonsterIds.Contains(kv.Key) &&
-                        !_presenceLedger.IsMarkedDisappeared(kv.Key))
+                        !_presenceLedger.IsMarkedDisappeared(kv.Key) &&
+                        !kv.Value.AbsentFromAuthoritativeSnapshot)
                         _rosterAliveMonsterIds.Add(kv.Key);
                 }
 
@@ -1912,7 +1914,8 @@ namespace MonsterPathPredictor.Runtime
                 if (rosterAliveIds.Contains(mid) ||
                     quarantinedHiddenIds.Contains(mid) ||
                     _quarantinedMonsterIds.Contains(mid) ||
-                    _presenceLedger.IsMarkedDisappeared(mid))
+                    _presenceLedger.IsMarkedDisappeared(mid) ||
+                    kv.Value.AbsentFromAuthoritativeSnapshot)
                 {
                     continue;
                 }
@@ -2022,7 +2025,7 @@ namespace MonsterPathPredictor.Runtime
                         resolvedFresh.Add(fid);
                         continue;
                     }
-                    if (accountedOffBoardThreatIds.Contains(fid))
+                    if (accountedOffBoardThreatIds.Contains(fid) || _roundTracker.IsDeferredToNextRound(fid))
                     {
                         continue;
                     }
@@ -2759,6 +2762,7 @@ namespace MonsterPathPredictor.Runtime
                         continue;
                     }
                     if (exp.HasHp && exp.Hp <= 0) continue;
+                    if (_roundTracker.IsDeferredToNextRound(eid)) continue;
                     if (MonsterDiceModel.IsNonMovementCombatHero(exp.HeroId) && !MonsterDiceModel.HasModeledDirectDamageAbility(exp.HeroId)) continue;
                     if (MonsterClassifier.TryClassifyAggressive(exp.MonsterType) == false && !MonsterDiceModel.HasModeledDirectDamageAbility(exp.HeroId)) continue;
                     if (exp.HeroId == 1004 && IsBossKnownSleeping(eid)) continue;
@@ -2773,6 +2777,7 @@ namespace MonsterPathPredictor.Runtime
                     (explicitDeadMonsterIds != null && explicitDeadMonsterIds.Contains(sid)))
                     continue;
                 if (fp.HasHp && fp.Hp <= 0) continue;
+                if (_roundTracker.IsDeferredToNextRound(sid)) continue;
                 if (MonsterDiceModel.IsNonMovementCombatHero(fp.HeroId) && !MonsterDiceModel.HasModeledDirectDamageAbility(fp.HeroId)) continue;
                 if (MonsterClassifier.TryClassifyAggressive(fp.MonsterType) == false && !MonsterDiceModel.HasModeledDirectDamageAbility(fp.HeroId)) continue;
                 if (fp.HeroId == 1004 && IsBossKnownSleeping(sid)) continue;

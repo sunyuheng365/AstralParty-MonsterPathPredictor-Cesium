@@ -26,6 +26,8 @@ namespace MonsterPathPredictor.Config
         internal static Action<string> TestMobileHookBeforeCommit;
         internal static Action<string> TestMobileHookAfterStageWriteBeforeVerify;
         internal static Action<string> TestMobileHookAfterPreCommitCheckBeforeReplace;
+        internal static Action<string> TestMobileHookBeforeRollbackReplace;
+        internal static Action<string> TestMobileHookBeforeB2Promote;
         private sealed class WeakAdapterEntry
         {
             public readonly WeakReference ConfigRef;
@@ -676,6 +678,97 @@ namespace MonsterPathPredictor.Config
                 Failed
             }
 
+            private static bool TryWriteMobileCasJournalLocked(
+                string txPath,
+                string token,
+                string expectedOldHash,
+                string writtenHash,
+                string displacedHash = "")
+            {
+                try
+                {
+                    string payload = token + "|" + expectedOldHash + "|" + writtenHash + "|" + (displacedHash ?? string.Empty);
+                    string tmpTx = txPath + ".tmp";
+                    TryDeleteQuietly(tmpTx);
+                    File.WriteAllText(tmpTx, payload, Utf8NoBom);
+                    if (File.Exists(txPath))
+                    {
+                        TryDeleteQuietly(txPath);
+                    }
+                    File.Move(tmpTx, txPath);
+                    return File.Exists(txPath);
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+
+            private static bool TryParseMobileCasJournal(
+                string txPath,
+                out string token,
+                out string expectedOldHash,
+                out string writtenHash,
+                out string displacedHash)
+            {
+                token = null;
+                expectedOldHash = null;
+                writtenHash = null;
+                displacedHash = string.Empty;
+                if (!TryReadTextShared(txPath, out string text) || string.IsNullOrWhiteSpace(text))
+                    return false;
+                string[] parts = text.Trim().Split('|');
+                if ((parts.Length != 3 && parts.Length != 4) ||
+                    string.IsNullOrEmpty(parts[0]) ||
+                    string.IsNullOrEmpty(parts[1]) ||
+                    string.IsNullOrEmpty(parts[2]))
+                {
+                    return false;
+                }
+                token = parts[0];
+                expectedOldHash = parts[1];
+                writtenHash = parts[2];
+                displacedHash = parts.Length == 4 ? parts[3] : string.Empty;
+                return true;
+            }
+
+            private static bool TryPromoteMobileArtifactLocked(string srcPath, string destPath, string discardPath)
+            {
+                if (!File.Exists(srcPath)) return false;
+                try
+                {
+                    if (!File.Exists(destPath))
+                    {
+                        File.Move(srcPath, destPath);
+                        return File.Exists(destPath);
+                    }
+                    TryDeleteQuietly(discardPath);
+                    if (!TestMobileForceFallbackMove)
+                    {
+                        File.Replace(srcPath, destPath, discardPath, ignoreMetadataErrors: true);
+                    }
+                    else
+                    {
+                        File.Move(destPath, discardPath);
+                        File.Move(srcPath, destPath);
+                    }
+                    TryDeleteQuietly(discardPath);
+                    return File.Exists(destPath);
+                }
+                catch
+                {
+                    if (!File.Exists(destPath) && File.Exists(srcPath))
+                    {
+                        try { File.Move(srcPath, destPath); return File.Exists(destPath); } catch { }
+                    }
+                    if (!File.Exists(destPath) && File.Exists(discardPath))
+                    {
+                        try { File.Move(discardPath, destPath); } catch { }
+                    }
+                    return false;
+                }
+            }
+
             private static MobileRecoveryStatus TryRecoverMobileCommitIfPresentLocked(string path)
             {
                 if (string.IsNullOrEmpty(path)) return MobileRecoveryStatus.None;
@@ -684,12 +777,122 @@ namespace MonsterPathPredictor.Config
                 if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(fileName) || !Directory.Exists(dir))
                     return MobileRecoveryStatus.None;
 
+                string mobileTx = path + ".mpp.mobile.tx";
                 string mobileBak = path + ".mpp.mobile.bak";
                 string recPrefix = fileName + ".mpp.rec.";
+                string rbPrefix = fileName + ".mpp.rb.";
                 string stagePrefix = fileName + ".mpp.stage.";
 
                 try
                 {
+                    // Reconcile an interrupted primary File.Replace or B2 rollback journal BEFORE cleaning backups so
+                    // an external edit B (displaced into .mpp.rec.<token>) or B2 (.mpp.rb.<token>) is NEVER destroyed!
+                    if (File.Exists(mobileTx))
+                    {
+                        if (!TryParseMobileCasJournal(mobileTx, out string txToken, out string expectedOldHash, out string writtenHash, out string displacedHash))
+                            return MobileRecoveryStatus.Failed;
+
+                        string txBak = path + ".mpp.rec." + txToken;
+                        string txRb = path + ".mpp.rb." + txToken;
+                        string txDiscard = path + ".mpp.txd." + txToken;
+                        bool recoveredFromTx = false;
+
+                        if (File.Exists(txRb))
+                        {
+                            if (!TryReadTextShared(txRb, out string rbText))
+                                return MobileRecoveryStatus.Failed;
+                            string rbHash = ComputeSha256Hex(rbText);
+                            if (!string.Equals(rbHash, writtenHash, StringComparison.Ordinal))
+                            {
+                                bool liveIsNewerExternal = false;
+                                if (File.Exists(path) &&
+                                    TryReadTextShared(path, out string curLiveText) &&
+                                    TryDeserializeStrictJsonObject(curLiveText, out _, out _, out _, out _))
+                                {
+                                    string curLiveHash = ComputeSha256Hex(curLiveText);
+                                    bool isKnownOlderState =
+                                        string.Equals(curLiveHash, writtenHash, StringComparison.Ordinal) ||
+                                        string.Equals(curLiveHash, expectedOldHash, StringComparison.Ordinal) ||
+                                        (!string.IsNullOrEmpty(displacedHash) && string.Equals(curLiveHash, displacedHash, StringComparison.Ordinal));
+                                    liveIsNewerExternal = !isKnownOlderState;
+                                }
+                                if (!liveIsNewerExternal)
+                                {
+                                    if (!TryDeserializeStrictJsonObject(rbText, out _, out _, out _, out _) ||
+                                        !TryPromoteMobileArtifactLocked(txRb, path, txDiscard))
+                                    {
+                                        return MobileRecoveryStatus.Failed;
+                                    }
+                                    recoveredFromTx = true;
+                                }
+                            }
+                            TryDeleteQuietly(txRb);
+                        }
+                        else if (File.Exists(txBak))
+                        {
+                            if (!TryReadTextShared(txBak, out string bakText))
+                                return MobileRecoveryStatus.Failed;
+                            string bakHash = ComputeSha256Hex(bakText);
+                            if (!string.Equals(bakHash, expectedOldHash, StringComparison.Ordinal))
+                            {
+                                // Displaced backup holds an external edit B that raced right before File.Replace!
+                                bool liveAlreadyReplacedWritten =
+                                    File.Exists(path) &&
+                                    TryReadTextShared(path, out string curLiveText) &&
+                                    !string.Equals(ComputeSha256Hex(curLiveText), writtenHash, StringComparison.Ordinal) &&
+                                    TryDeserializeStrictJsonObject(curLiveText, out _, out _, out _, out _);
+                                if (!liveAlreadyReplacedWritten)
+                                {
+                                    if (!TryPromoteMobileArtifactLocked(txBak, path, txDiscard))
+                                        return MobileRecoveryStatus.Failed;
+                                    recoveredFromTx = true;
+                                }
+                                TryDeleteQuietly(txBak);
+                            }
+                            else
+                            {
+                                // CAS succeeded before crash: restore backup only if live path is missing.
+                                if (!File.Exists(path))
+                                {
+                                    if (!TryPromoteMobileArtifactLocked(txBak, path, txDiscard))
+                                        return MobileRecoveryStatus.Failed;
+                                    recoveredFromTx = true;
+                                }
+                                else if (!TryReadTextShared(path, out string curLiveText) ||
+                                         !TryDeserializeStrictJsonObject(curLiveText, out _, out _, out _, out _))
+                                {
+                                    return MobileRecoveryStatus.Failed;
+                                }
+                                TryDeleteQuietly(txBak);
+                            }
+                        }
+                        else if (File.Exists(path))
+                        {
+                            if (!TryReadTextShared(path, out string curLiveText) ||
+                                !TryDeserializeStrictJsonObject(curLiveText, out _, out _, out _, out _))
+                            {
+                                return MobileRecoveryStatus.Failed;
+                            }
+                        }
+
+                        TryDeleteQuietly(mobileTx);
+                        TryDeleteQuietly(txDiscard);
+                        if (recoveredFromTx)
+                        {
+                            TryDeleteQuietly(mobileBak);
+                            string[] stagesAfterTx = Directory.GetFiles(dir, stagePrefix + "*");
+                            for (int i = 0; i < stagesAfterTx.Length; i++) TryDeleteQuietly(stagesAfterTx[i]);
+                            return MobileRecoveryStatus.Recovered;
+                        }
+                    }
+
+                    // Retain any unresolved .mpp.rb.* rollback artifacts that lack a journal (fail closed instead of deleting!).
+                    string[] orphanRbFiles = Directory.GetFiles(dir, rbPrefix + "*");
+                    if (orphanRbFiles.Length > 0)
+                    {
+                        return MobileRecoveryStatus.Failed;
+                    }
+
                     bool hasMobileBak = File.Exists(mobileBak);
                     string[] recFiles = Directory.GetFiles(dir, recPrefix + "*");
                     bool hasAnyBackup = hasMobileBak || recFiles.Length > 0;
@@ -776,9 +979,13 @@ namespace MonsterPathPredictor.Config
             private bool RestoreDisplacedMobileBackupLocked(
                 ModConfig cfg,
                 string path,
+                string token,
+                string expectedOldHash,
+                string writtenHash,
                 string displacedBackupPath,
                 string writtenJson,
                 string rollbackTmpPath,
+                string mobileTxPath,
                 out bool revisionConflict,
                 out bool reloadFailed)
             {
@@ -792,15 +999,22 @@ namespace MonsterPathPredictor.Config
                     {
                         // An even newer external edit already replaced our writtenJson on disk: preserve it!
                         TryDeleteQuietly(displacedBackupPath);
+                        TryDeleteQuietly(mobileTxPath);
                     }
                     else if (File.Exists(displacedBackupPath))
                     {
                         if (!File.Exists(path))
                         {
                             File.Move(displacedBackupPath, path);
+                            TryDeleteQuietly(mobileTxPath);
                         }
                         else
                         {
+                            if (TryReadTextShared(displacedBackupPath, out string displacedB1Text))
+                            {
+                                TryWriteMobileCasJournalLocked(mobileTxPath, token, expectedOldHash, writtenHash, ComputeSha256Hex(displacedB1Text));
+                            }
+                            TestMobileHookBeforeRollbackReplace?.Invoke(path);
                             bool restoredByReplace = false;
                             if (!TestMobileForceFallbackMove)
                             {
@@ -827,15 +1041,28 @@ namespace MonsterPathPredictor.Config
                             }
 
                             // If an even newer external edit B2 landed right before rollback, promote B2!
+                            // Retain rollbackTmpPath + mobileTxPath and fail closed (reloadFailed=true) whenever B2
+                            // cannot be positively read or promoted onto path — NEVER delete an unpromoted external edit!
                             if (File.Exists(rollbackTmpPath))
                             {
-                                if (TryReadTextShared(rollbackTmpPath, out string rbText) &&
-                                    !string.Equals(rbText, writtenJson, StringComparison.Ordinal) &&
-                                    TryDeserializeStrictJsonObject(rbText, out _, out _, out _, out _))
+                                if (!TryReadTextShared(rollbackTmpPath, out string rbText))
                                 {
+                                    ClearValidatedSnapshotLocked();
+                                    reloadFailed = true;
+                                    return false;
+                                }
+                                if (string.Equals(rbText, writtenJson, StringComparison.Ordinal))
+                                {
+                                    TryDeleteQuietly(rollbackTmpPath);
+                                    TryDeleteQuietly(mobileTxPath);
+                                }
+                                else if (TryDeserializeStrictJsonObject(rbText, out _, out _, out _, out _))
+                                {
+                                    bool promotedB2 = false;
+                                    string tmpDiscard = rollbackTmpPath + ".old";
                                     try
                                     {
-                                        string tmpDiscard = rollbackTmpPath + ".old";
+                                        TestMobileHookBeforeB2Promote?.Invoke(rollbackTmpPath);
                                         TryDeleteQuietly(tmpDiscard);
                                         if (!TestMobileForceFallbackMove)
                                         {
@@ -847,14 +1074,41 @@ namespace MonsterPathPredictor.Config
                                             File.Move(rollbackTmpPath, path);
                                         }
                                         TryDeleteQuietly(tmpDiscard);
+                                        promotedB2 = File.Exists(path);
                                     }
                                     catch
                                     {
                                         if (!File.Exists(path) && File.Exists(rollbackTmpPath))
-                                            File.Move(rollbackTmpPath, path);
+                                        {
+                                            try
+                                            {
+                                                File.Move(rollbackTmpPath, path);
+                                                promotedB2 = File.Exists(path);
+                                            }
+                                            catch { }
+                                        }
                                     }
+                                    if (!promotedB2)
+                                    {
+                                        ClearValidatedSnapshotLocked();
+                                        reloadFailed = true;
+                                        return false;
+                                    }
+                                    TryDeleteQuietly(rollbackTmpPath);
+                                    TryDeleteQuietly(mobileTxPath);
                                 }
-                                TryDeleteQuietly(rollbackTmpPath);
+                                else
+                                {
+                                    // Unrecognized non-plugin external payload displaced into rollbackTmpPath:
+                                    // preserve it and fail closed instead of deleting!
+                                    ClearValidatedSnapshotLocked();
+                                    reloadFailed = true;
+                                    return false;
+                                }
+                            }
+                            else
+                            {
+                                TryDeleteQuietly(mobileTxPath);
                             }
                         }
                     }
@@ -908,7 +1162,9 @@ namespace MonsterPathPredictor.Config
                     string stagePath = path + ".mpp.stage." + token;
                     string backupPath = path + ".mpp.rec." + token;
                     string rollbackTmpPath = path + ".mpp.rb." + token;
+                    string mobileTxPath = path + ".mpp.mobile.tx";
                     string recoveryPath = path + ".mpp.mobile.bak";
+                    string writtenJsonForCleanup = null;
                     bool movedLiveToRecovery = false;
                     try
                     {
@@ -945,6 +1201,7 @@ namespace MonsterPathPredictor.Config
                         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
                         string writtenJson = BuildSerializedJson(cfg, existed ? _lastValidatedMap : null, _mergeDefaultDocsOnNextSave, out var writtenBusiness);
+                        writtenJsonForCleanup = writtenJson;
                         TryDeleteQuietly(stagePath);
                         File.WriteAllText(stagePath, writtenJson, Utf8NoBom);
                         TestMobileHookAfterStageWriteBeforeVerify?.Invoke(stagePath);
@@ -998,23 +1255,31 @@ namespace MonsterPathPredictor.Config
                             bool replaced = false;
                             if (!TestMobileForceFallbackMove)
                             {
-                                try
+                                string expectedOldHash = ComputeSha256Hex(_lastValidatedText);
+                                string writtenHash = ComputeSha256Hex(writtenJson);
+                                bool journalWritten = TryWriteMobileCasJournalLocked(mobileTxPath, token, expectedOldHash, writtenHash);
+                                if (journalWritten)
                                 {
-                                    TryDeleteQuietly(backupPath);
-                                    File.Replace(stagePath, path, backupPath, ignoreMetadataErrors: true);
-                                    replaced = true;
-                                }
-                                catch
-                                {
-                                    if (!File.Exists(path) && File.Exists(backupPath))
+                                    try
                                     {
-                                        try { File.Move(backupPath, path); } catch { }
-                                        TryDeleteQuietly(stagePath);
-                                        return false;
+                                        TryDeleteQuietly(backupPath);
+                                        File.Replace(stagePath, path, backupPath, ignoreMetadataErrors: true);
+                                        replaced = true;
                                     }
-                                    TryDeleteQuietly(backupPath);
-                                    if (!File.Exists(path) || !File.Exists(stagePath))
-                                        throw;
+                                    catch
+                                    {
+                                        if (!File.Exists(path) && File.Exists(backupPath))
+                                        {
+                                            try { File.Move(backupPath, path); } catch { }
+                                            TryDeleteQuietly(mobileTxPath);
+                                            TryDeleteQuietly(stagePath);
+                                            return false;
+                                        }
+                                        TryDeleteQuietly(backupPath);
+                                        TryDeleteQuietly(mobileTxPath);
+                                        if (!File.Exists(path) || !File.Exists(stagePath))
+                                            throw;
+                                    }
                                 }
 
                                 if (replaced)
@@ -1025,10 +1290,11 @@ namespace MonsterPathPredictor.Config
                                     if (!bakReadOk || !string.Equals(displacedText, _lastValidatedText, StringComparison.Ordinal))
                                     {
                                         return RestoreDisplacedMobileBackupLocked(
-                                            cfg, path, backupPath, writtenJson, rollbackTmpPath,
+                                            cfg, path, token, expectedOldHash, writtenHash, backupPath, writtenJson, rollbackTmpPath, mobileTxPath,
                                             out revisionConflict, out reloadFailed);
                                     }
                                     TryDeleteQuietly(backupPath);
+                                    TryDeleteQuietly(mobileTxPath);
                                 }
                             }
 
@@ -1084,13 +1350,20 @@ namespace MonsterPathPredictor.Config
                                 }
                             }
                             if (File.Exists(path) &&
+                                !File.Exists(mobileTxPath) &&
                                 TryReadTextShared(path, out string checkLive) &&
                                 TryDeserializeStrictJsonObject(checkLive, out _, out _, out _, out _))
                             {
                                 TryDeleteQuietly(recoveryPath);
                                 TryDeleteQuietly(backupPath);
                             }
-                            TryDeleteQuietly(rollbackTmpPath);
+                            if (File.Exists(rollbackTmpPath) &&
+                                writtenJsonForCleanup != null &&
+                                TryReadTextShared(rollbackTmpPath, out string rbCleanupText) &&
+                                string.Equals(rbCleanupText, writtenJsonForCleanup, StringComparison.Ordinal))
+                            {
+                                TryDeleteQuietly(rollbackTmpPath);
+                            }
                             TryDeleteQuietly(stagePath);
                         }
                         catch { }
@@ -2108,6 +2381,8 @@ namespace MonsterPathPredictor.Config
             TestMobileHookBeforeCommit = null;
             TestMobileHookAfterStageWriteBeforeVerify = null;
             TestMobileHookAfterPreCommitCheckBeforeReplace = null;
+            TestMobileHookBeforeRollbackReplace = null;
+            TestMobileHookBeforeB2Promote = null;
             lock (PathGatesLock) { PathGates.Clear(); }
         }
 

@@ -168,6 +168,8 @@ namespace MonsterPathPredictor.Runtime
             public long Seq;
             public long ClosureSeq;
             public bool FromDeferredEffect;
+            public long LinglingCaster;
+            public int HideSubIndex;
             public WeakReference ObservedHeroRefAtReceipt;
             public bool HasObservedHeroRefAtReceipt;
         }
@@ -190,6 +192,8 @@ namespace MonsterPathPredictor.Runtime
             public bool ClosesPriorIncarnation;
             public long ClosureSeq;
             public bool FromDeferredEffect;
+            public long LinglingCaster;
+            public int HideSubIndex;
             public int SpawnHeroId;
             public int SpawnMonsterType;
             public int SpawnNodeId;
@@ -267,6 +271,7 @@ namespace MonsterPathPredictor.Runtime
 
         private struct LethalIncarnationRecord
         {
+            public bool ExpiredPhaseOne;
             public long EventSeq;
             public WeakReference BoundHeroRef;
             public bool HasBoundHeroRef;
@@ -430,6 +435,8 @@ namespace MonsterPathPredictor.Runtime
             public long EffectiveOrderSeq => OrderSeq > 0 ? OrderSeq : EventSeq;
             public long PlaceSeq;
             public long TargetMonsterId;
+            public int RelocationSubIndex;
+            public long LinglingCaster;
             public long CasterPlayerId;
             public int SkillId;
             public int NewLandId;
@@ -575,6 +582,7 @@ namespace MonsterPathPredictor.Runtime
             public bool IsPursuit;
             public bool IsExitPursuit;
             public bool IsSpawn;
+            public long LinglingCaster;
             public long SpawnPresenceSeq;
             public bool DuringPendingTransition;
             public bool NeedsLayoutValidation;
@@ -771,6 +779,22 @@ namespace MonsterPathPredictor.Runtime
         }
 
         private readonly RpcProtocolHookBridge _rpcHooks = new RpcProtocolHookBridge();
+        // Absorb/FlashShow changes visibility and placement, never the unit incarnation.
+        private struct Absorption
+        {
+            public long Caster;
+            public long HideSeq, ReleaseSeq;
+            public int HideSubIndex, ReleaseSubIndex;
+
+            // Deferred effects in one 1096 share a receipt sequence. Their subindices
+            // preserve delivery order independently of the later flush sequence.
+            public bool AfterHide(long seq, int sub) =>
+                seq > HideSeq || (seq == HideSeq && sub > HideSubIndex);
+            public bool BeforeRelease(long seq, int sub) =>
+                seq < ReleaseSeq || (seq == ReleaseSeq && sub < ReleaseSubIndex);
+        }
+
+        private readonly Dictionary<long, Absorption> _linglingByUnit = new Dictionary<long, Absorption>();
         private readonly UnitPresenceLedger _presenceLedger = new UnitPresenceLedger();
         private readonly RosterReconnectReconciler _reconnectReconciler = new RosterReconnectReconciler();
         private readonly UnitIncarnationEventGate _incarnationGate = new UnitIncarnationEventGate();
@@ -929,6 +953,7 @@ namespace MonsterPathPredictor.Runtime
         public IReadOnlyList<MonsterState> LatestLogicalThreatMonsters => _latestLogicalThreatMonsters;
         public bool LatestThreatRosterIncomplete => _latestThreatRosterIncomplete;
         private readonly Dictionary<long, long> _eventHpOrderSeqByUnit = new Dictionary<long, long>();
+        private readonly Dictionary<long, long> _lastLethalEventHpOrderSeqByUnit = new Dictionary<long, long>();
         private readonly Dictionary<long, long> _eventGoldOrderSeqByUnit = new Dictionary<long, long>();
         private readonly Dictionary<long, long> _eventCrimeOrderSeqByUnit = new Dictionary<long, long>();
         private readonly Dictionary<long, long> _eventNotSelectOrderSeqByUnit = new Dictionary<long, long>();
@@ -976,7 +1001,9 @@ namespace MonsterPathPredictor.Runtime
         private bool _hasPveBossGlobalPhase;
         private bool _pveBossGlobalAwake;
         private long _pveBossGlobalPhaseSeq;
-        private const double WardenReviveGraceSec = 2.0;
+        // Phase-1 Warden 1067 (CharacterShowComponent_1067.Dead) stays in-place without Dispose and may revive
+        // across end-of-turn / turn-start / gold-popup / Resurrection() animations lasting well beyond 2.0s.
+        private const double WardenReviveGraceSec = 15.0;
         private long _nextEventSeq;
         private long _lastFullSnapshotResetSeq;
         private long _lastExplicitFullSnapshotResetSeq;
@@ -1211,7 +1238,7 @@ namespace MonsterPathPredictor.Runtime
             _rpcHooks.StopOrContinueReceived += OnStopOrContinueNotify;
             _rpcHooks.FullRoomSnapshotReceived += OnFullRoomSnapshotNotify;
             _rpcHooks.ReplaySnapshotReceived += OnReplaySnapshotNotify;
-            _rpcHooks.EnsureHooked();
+            _rpcHooks.EnsureHooked(force: true);
             GameEvents.StartAutoHook();
         }
 
@@ -1334,6 +1361,7 @@ namespace MonsterPathPredictor.Runtime
             _awaitingPostLayoutHeroConfirmation = false;
             _retiredMonsterSec.Clear();
             _presenceLedger.Reset();
+            _linglingByUnit.Clear();
             _reconnectReconciler.Reset();
             _incarnationGate.Reset();
             _lastFullSnapshotResetSeq = 0;
@@ -1467,6 +1495,7 @@ namespace MonsterPathPredictor.Runtime
             _latestLogicalThreatMonsters.Clear();
             _latestThreatRosterIncomplete = false;
             _eventHpOrderSeqByUnit.Clear();
+            _lastLethalEventHpOrderSeqByUnit.Clear();
             _eventGoldOrderSeqByUnit.Clear();
             _eventCrimeOrderSeqByUnit.Clear();
             _eventNotSelectOrderSeqByUnit.Clear();

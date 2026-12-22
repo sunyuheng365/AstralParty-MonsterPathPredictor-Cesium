@@ -2,13 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
-using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Threading;
 using CesiumLoader.SDK.Configuration;
-using CesiumLoader.SDK.Runtime;
 using MonsterPathPredictor.Core;
 using MonsterPathPredictor.Runtime;
 using UnityEngine;
@@ -18,16 +14,11 @@ namespace MonsterPathPredictor.Config
     internal static class PredictorConfig
     {
         private static readonly ConfigPersistenceCoordinator Coordinator = new ConfigPersistenceCoordinator();
-        internal static Action<string> TestHookAfterPrimaryReplaceBeforeRollback;
-        internal static Action<string, string, string> TestHookRollbackReplaceOverride;
-        internal static bool TestForceFileLockFallback;
-        internal static int TestConfigLockTimeoutMs = 2000;
-        internal static bool TestMobileForceFallbackMove;
-        internal static Action<string> TestMobileHookBeforeCommit;
-        internal static Action<string> TestMobileHookAfterStageWriteBeforeVerify;
-        internal static Action<string> TestMobileHookAfterPreCommitCheckBeforeReplace;
-        internal static Action<string> TestMobileHookBeforeRollbackReplace;
-        internal static Action<string> TestMobileHookBeforeB2Promote;
+        internal static Action<string> TestHookOnConflict;
+        internal static Action<string> TestBeforeCommit;
+        internal static Action<string> TestAfterStageWrite;
+        internal static Action<string> TestBeforeBackup;
+        internal static Action<string> TestBeforePublish;
         private sealed class WeakAdapterEntry
         {
             public readonly WeakReference ConfigRef;
@@ -284,27 +275,11 @@ namespace MonsterPathPredictor.Config
                 string path = cfg.Path;
                 if (string.IsNullOrEmpty(path)) return ConfigReloadStatus.Failed;
 
-                if (!PlatformProfile.IsDesktopWindows)
+                lock (GetCanonicalPathGate(path))
                 {
-                    var pathGate = GetCanonicalPathGate(path);
-                    lock (pathGate)
-                    {
-                        if (TryRecoverMobileCommitIfPresentLocked(path) == MobileRecoveryStatus.Failed)
-                        {
-                            return ConfigReloadStatus.Failed;
-                        }
-                        return ReloadIfChangedBodyLocked(cfg, path);
-                    }
+                    if (!RecoverConfig(path)) return ConfigReloadStatus.Failed;
+                    return ReloadIfChangedBodyLocked(cfg, path);
                 }
-
-                // R9-H9 + R10-H7: Reconcile any leftover .mpp.tx crash journal before inspecting disk state;
-                // fail closed if an existing journal is unreadable or cannot be reconciled!
-                if (TryReconcileCrashTransactionIfPresent(path) == CrashTxReconcileStatus.Failed)
-                {
-                    return ConfigReloadStatus.Failed;
-                }
-
-                return ReloadIfChangedBodyLocked(cfg, path);
             }
 
             private ConfigReloadStatus ReloadIfChangedBodyLocked(ModConfig cfg, string path)
@@ -425,77 +400,10 @@ namespace MonsterPathPredictor.Config
                             return false;
                         }
 
-                        if (onlyIfDirty && !cfg.IsDirty && File.Exists(path))
+                        lock (GetCanonicalPathGate(path))
                         {
-                            return true;
-                        }
-
-                        // Mobile (Android/iOS) runs single-process inside the app sandbox; serialize by canonical
-                        // destination path, stage to unique temp files, revalidate before commit, use atomic replace
-                        // with recoverable backup fallback, and leave zero sidecar clutter on success.
-                        if (!PlatformProfile.IsDesktopWindows)
-                        {
-                            return TrySaveSimpleMobileLocked(cfg, path, out revisionConflict, out reloadFailed, out externalReloadedAfterSave);
-                        }
-
-                        if (!File.Exists(path))
-                        {
-                            var preRec = TryReconcileCrashTransactionIfPresent(path);
-                            if (preRec == CrashTxReconcileStatus.Failed)
-                            {
-                                return false;
-                            }
-                            if (!File.Exists(path))
-                            {
-                                if (_hasObservedFileOnDisk)
-                                {
-                                    reloadFailed = true;
-                                    return false;
-                                }
-                                if (!TryAcquireCrossProcessConfigLock(path, out var createLock))
-                                {
-                                    // R9-H8: Contended or lock acquisition failed — fail retryably without saving unprotected!
-                                    return false;
-                                }
-                                using (createLock)
-                                {
-                                    var lockedRec = TryReconcileCrashTransactionLocked(path);
-                                    if (lockedRec == CrashTxReconcileStatus.Failed) return false;
-                                    if (File.Exists(path))
-                                    {
-                                        _hasObservedFileOnDisk = true;
-                                        var st = ReloadIfChangedLocked();
-                                        if (st == ConfigReloadStatus.Failed) reloadFailed = true;
-                                        else revisionConflict = true;
-                                        return false;
-                                    }
-                                    return TryCreateNewFileLocked(path, out revisionConflict, out reloadFailed, out externalReloadedAfterSave);
-                                }
-                            }
-                        }
-
-                        _hasObservedFileOnDisk = true;
-                        if (!TryAcquireCrossProcessConfigLock(path, out var replaceLock))
-                        {
-                            // R9-H8: Never run replace/rollback without holding the cross-process lock!
-                            return false;
-                        }
-                        using (replaceLock)
-                        {
-                            var recStatus = TryReconcileCrashTransactionLocked(path);
-                            if (recStatus == CrashTxReconcileStatus.Failed)
-                            {
-                                // R10-H7: Prior crash journal is unreadable/unresolved — fail retryably without overwriting!
-                                return false;
-                            }
-                            if (recStatus == CrashTxReconcileStatus.Recovered)
-                            {
-                                var st = ReloadIfChangedLocked();
-                                if (st == ConfigReloadStatus.Failed) reloadFailed = true;
-                                else revisionConflict = true;
-                                return false;
-                            }
-                            return TryReplaceExistingFileAtomicallyLocked(path, out revisionConflict, out reloadFailed, out externalReloadedAfterSave);
+                            if (onlyIfDirty && !cfg.IsDirty && File.Exists(path)) return true;
+                            return SaveVerified(cfg, path, out revisionConflict, out reloadFailed, out externalReloadedAfterSave);
                         }
                     }
                     finally
@@ -505,202 +413,157 @@ namespace MonsterPathPredictor.Config
                 }
             }
 
-            internal static string ComputeConfigMutexName(string path)
-            {
-                string norm = Path.GetFullPath(path).ToLowerInvariant();
-                using (var sha = SHA256.Create())
-                {
-                    byte[] digest = sha.ComputeHash(Utf8NoBom.GetBytes(norm));
-                    var sb = new StringBuilder(32);
-                    for (int i = 0; i < 16 && i < digest.Length; i++) sb.Append(digest[i].ToString("x2"));
-                    return "Local\\MPP_Cfg_" + sb;
-                }
-            }
 
-            // IL2CPP/HybridCLR strips Assembly.GetType and System.Threading.Mutex(bool, string).
-            // Never probe named mutexes on mobile; on desktop probe lazily via RuntimeAssemblyService.FindType
-            // so the compiled PE emits zero System.Reflection.Assembly::GetType MemberRefs!
-            private static bool _namedMutexProbed;
-            private static ConstructorInfo _namedMutexCtor;
-            private static MethodInfo _mutexReleaseMethod;
-
-            private static bool EnsureNamedMutexProbed()
-            {
-                if (_namedMutexProbed) return _namedMutexCtor != null && _mutexReleaseMethod != null;
-                if (!PlatformProfile.IsDesktopWindows)
-                {
-                    _namedMutexProbed = true;
-                    return false;
-                }
-                try
-                {
-                    var t = RuntimeAssemblyService.FindType("System.Threading.Mutex");
-                    if (t != null)
-                    {
-                        var ctor = t.GetConstructor(new[] { typeof(bool), typeof(string) });
-                        var rel = t.GetMethod("ReleaseMutex", Type.EmptyTypes);
-                        if (ctor != null && rel != null)
-                        {
-                            _namedMutexCtor = ctor;
-                            _mutexReleaseMethod = rel;
-                        }
-                    }
-                }
-                catch { }
-                _namedMutexProbed = true;
-                return _namedMutexCtor != null && _mutexReleaseMethod != null;
-            }
-
-            private static bool TryAcquireCrossProcessConfigLock(string path, out IDisposable scope)
-            {
-                scope = null;
-                int timeoutMs = Math.Max(0, TestConfigLockTimeoutMs);
-                if (!TestForceFileLockFallback && EnsureNamedMutexProbed())
-                {
-                    WaitHandle mutex = null;
-                    bool acquired = false;
-                    try
-                    {
-                        mutex = (WaitHandle)_namedMutexCtor.Invoke(new object[] { false, ComputeConfigMutexName(path) });
-                        try
-                        {
-                            acquired = mutex.WaitOne(timeoutMs);
-                        }
-                        catch (Exception ex) when (string.Equals(ex.GetType().Name, "AbandonedMutexException", StringComparison.Ordinal))
-                        {
-                            acquired = true;
-                        }
-
-                        if (!acquired)
-                        {
-                            mutex.Dispose();
-                            return false;
-                        }
-
-                        scope = new MutexScope(mutex);
-                        mutex = null;
-                        return true;
-                    }
-                    catch (TargetInvocationException tie) when (tie.InnerException is PlatformNotSupportedException)
-                    {
-                        ReleaseAndDisposeMutexQuietly(mutex, acquired);
-                        // Fall through to tested exclusive lock-file fallback on platforms lacking named mutexes.
-                    }
-                    catch (PlatformNotSupportedException)
-                    {
-                        ReleaseAndDisposeMutexQuietly(mutex, acquired);
-                        // Fall through to tested exclusive lock-file fallback on platforms lacking named mutexes.
-                    }
-                    catch
-                    {
-                        ReleaseAndDisposeMutexQuietly(mutex, acquired);
-                        return false;
-                    }
-                }
-
-                return TryAcquireFileLockFallback(path, timeoutMs, out scope);
-            }
-
-            private static void ReleaseAndDisposeMutexQuietly(WaitHandle mutex, bool acquired)
-            {
-                if (mutex == null) return;
-                if (acquired && _mutexReleaseMethod != null)
-                {
-                    try { _mutexReleaseMethod.Invoke(mutex, null); } catch { }
-                }
-                try { mutex.Dispose(); } catch { }
-            }
-
-            private static bool TryAcquireFileLockFallback(string path, int timeoutMs, out IDisposable scope)
-            {
-                scope = null;
-                string lockPath = path + ".mpp.lock";
-                string dir = Path.GetDirectoryName(lockPath);
-                if (!string.IsNullOrEmpty(dir))
-                {
-                    try { Directory.CreateDirectory(dir); } catch { return false; }
-                }
-
-                int deadline = Environment.TickCount + timeoutMs;
-                while (true)
-                {
-                    try
-                    {
-                        var fs = new FileStream(
-                            lockPath,
-                            FileMode.OpenOrCreate,
-                            FileAccess.ReadWrite,
-                            FileShare.None);
-                        scope = new FileLockScope(fs);
-                        return true;
-                    }
-                    catch (IOException)
-                    {
-                        if (timeoutMs <= 0 || unchecked(Environment.TickCount - deadline) >= 0)
-                            return false;
-                        Thread.Sleep(10);
-                    }
-                    catch
-                    {
-                        return false;
-                    }
-                }
-            }
-
-            private sealed class FileLockScope : IDisposable
-            {
-                private FileStream _stream;
-                public FileLockScope(FileStream stream) { _stream = stream; }
-                public void Dispose()
-                {
-                    var s = Interlocked.Exchange(ref _stream, null);
-                    if (s == null) return;
-                    try { s.Dispose(); } catch { }
-                }
-            }
-
-            private sealed class MutexScope : IDisposable
-            {
-                private WaitHandle _mutex;
-                public MutexScope(WaitHandle mutex) { _mutex = mutex; }
-                public void Dispose()
-                {
-                    var m = Interlocked.Exchange(ref _mutex, null);
-                    if (m == null) return;
-                    ReleaseAndDisposeMutexQuietly(m, acquired: true);
-                }
-            }
-
-            private enum MobileRecoveryStatus
-            {
-                None,
-                Recovered,
-                Failed
-            }
-
-            private static bool TryWriteMobileCasJournalLocked(
-                string txPath,
-                string token,
-                string expectedOldHash,
-                string writtenHash,
-                string displacedHash = "")
+            // A verified, same-directory move publishes complete JSON. If a process exits
+            // between moves, the backup is the last live file. Never publish a stray stage.
+            private static bool RecoverConfig(string path)
             {
                 try
                 {
-                    string payload = token + "|" + expectedOldHash + "|" + writtenHash + "|" + (displacedHash ?? string.Empty);
-                    string tmpTx = txPath + ".tmp";
-                    TryDeleteQuietly(tmpTx);
-                    File.WriteAllText(tmpTx, payload, Utf8NoBom);
-                    if (File.Exists(txPath))
+                    string backup = path + ".mpp.mobile.bak";
+                    if (File.Exists(backup))
                     {
-                        TryDeleteQuietly(txPath);
+                        if (File.Exists(path))
+                        {
+                            if (!ValidFile(path)) return false;
+                            File.Delete(backup);
+                        }
+                        else
+                        {
+                            if (!ValidFile(backup)) return false;
+                            File.Move(backup, path);
+                        }
                     }
-                    File.Move(tmpTx, txPath);
-                    return File.Exists(txPath);
+                    return RecoverLegacyMobile(path) &&
+                           TryReconcileCrashTransactionLocked(path) != CrashTxReconcileStatus.Failed;
+                }
+                catch { return false; }
+            }
+
+            private static bool ValidFile(string path) =>
+                TryReadTextShared(path, out string text) &&
+                TryDeserializeStrictJsonObject(text, out _, out _, out _, out _);
+
+            // Read old interrupted transactions on upgrade. New saves never create journals.
+            private static bool RecoverLegacyMobile(string path)
+            {
+                string journal = path + ".mpp.mobile.tx";
+                if (!File.Exists(journal)) return true;
+                if (!TryParseMobileCasJournal(journal, out string token, out string oldHash,
+                    out string writtenHash, out string displacedHash) || !IsLegacyToken(token)) return false;
+                string original = path + ".mpp.rec." + token;
+                string rollback = path + ".mpp.rb." + token;
+                string candidate = File.Exists(rollback) ? rollback : original;
+                if (File.Exists(path) && !ValidFile(path)) return false;
+                if (File.Exists(candidate))
+                {
+                    if (!ValidFile(candidate) || !TryReadHash(candidate, out string hash)) return false;
+                    bool missing = !File.Exists(path);
+                    if (!TryReadHash(path, out string live) && !missing) return false;
+                    if (missing || (hash != writtenHash && hash != oldHash &&
+                        (live == writtenHash || live == oldHash || live == displacedHash)))
+                        PromoteLegacyBackup(candidate, path, path + ".mpp.mobile.bak");
+                }
+                if (!ValidFile(path)) return false;
+                TryDeleteQuietly(rollback);
+                TryDeleteQuietly(original);
+                File.Delete(journal);
+                return true;
+            }
+
+            private static bool IsLegacyToken(string token)
+            {
+                if (string.IsNullOrEmpty(token) || token.Length > 64) return false;
+                foreach (char ch in token)
+                    if (!(ch >= '0' && ch <= '9' || ch >= 'a' && ch <= 'f' || ch >= 'A' && ch <= 'F')) return false;
+                return true;
+            }
+
+            private static void PromoteLegacyBackup(string source, string path, string backup)
+            {
+                if (!ValidFile(source)) throw new IOException();
+                if (File.Exists(path)) File.Move(path, backup);
+                try { File.Move(source, path); }
+                catch
+                {
+                    TryRestoreMissingPublicPath(path, backup, null);
+                    throw;
+                }
+                TryDeleteQuietly(backup);
+            }
+
+            private bool Conflict(ModConfig cfg, string path, out bool revisionConflict, out bool reloadFailed)
+            {
+                TestHookOnConflict?.Invoke(path);
+                reloadFailed = ReloadIfChangedBodyLocked(cfg, path) == ConfigReloadStatus.Failed;
+                revisionConflict = !reloadFailed;
+                return false;
+            }
+
+            private bool SaveVerified(ModConfig cfg, string path, out bool revisionConflict,
+                out bool reloadFailed, out bool externalReloadedAfterSave)
+            {
+                revisionConflict = reloadFailed = externalReloadedAfterSave = false;
+                string stage = path + ".mpp.stage." + Guid.NewGuid().ToString("N");
+                string backup = path + ".mpp.mobile.bak";
+                bool displaced = false;
+                try
+                {
+                    if (!RecoverConfig(path)) { reloadFailed = true; return false; }
+                    bool existed = File.Exists(path);
+                    if (!existed && _hasObservedFileOnDisk) { reloadFailed = true; return false; }
+                    string expected = _lastValidatedText;
+                    if (existed && (expected == null || File.ReadAllText(path) != expected))
+                        return Conflict(cfg, path, out revisionConflict, out reloadFailed);
+
+                    string dir = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir)) CesiumLoader.SDK.IO.Path.EnsureDirectoryExists(dir);
+                    string json = BuildSerializedJson(cfg, existed ? _lastValidatedMap : null,
+                        _mergeDefaultDocsOnNextSave, out var business);
+                    File.WriteAllText(stage, json);
+                    TestAfterStageWrite?.Invoke(stage);
+                    if (File.ReadAllText(stage) != json ||
+                        !TryDeserializeStrictJsonObject(json, out var parsed, out _, out _, out _) ||
+                        !BusinessMapsEqual(parsed, business)) return false;
+
+                    TestBeforeCommit?.Invoke(path);
+                    if (File.Exists(path) != existed || (existed && File.ReadAllText(path) != expected))
+                        return Conflict(cfg, path, out revisionConflict, out reloadFailed);
+
+                    if (existed)
+                    {
+                        TestBeforeBackup?.Invoke(path);
+                        File.Move(path, backup);
+                        displaced = true;
+                        // Check the actual displaced text as well as the preflight snapshot.
+                        if (File.ReadAllText(backup) != expected)
+                        {
+                            File.Move(backup, path);
+                            displaced = false;
+                            return Conflict(cfg, path, out revisionConflict, out reloadFailed);
+                        }
+                    }
+                    TestBeforePublish?.Invoke(path);
+                    File.Move(stage, path);
+                    if (File.ReadAllText(path) != json)
+                        return Conflict(cfg, path, out revisionConflict, out reloadFailed);
+                    _hasObservedFileOnDisk = true;
+                    _mergeDefaultDocsOnNextSave = false;
+                    SyncSdkAfterWriteLocked(cfg, json, business, out externalReloadedAfterSave);
+                    return true;
                 }
                 catch
                 {
+                    if (displaced && !File.Exists(path)) TryRestoreMissingPublicPath(path, backup, null);
+                    if (!File.Exists(stage) || (displaced && !File.Exists(path))) reloadFailed = true;
+                    else if (File.Exists(path) && TryReadTextShared(path, out string current) && current != _lastValidatedText)
+                        return Conflict(cfg, path, out revisionConflict, out reloadFailed);
                     return false;
+                }
+                finally
+                {
+                    TryDeleteQuietly(stage);
+                    if (displaced && File.Exists(path) && ValidFile(path)) TryDeleteQuietly(backup);
                 }
             }
 
@@ -732,931 +595,10 @@ namespace MonsterPathPredictor.Config
                 return true;
             }
 
-            private static bool TryPromoteMobileArtifactLocked(string srcPath, string destPath, string discardPath)
-            {
-                if (!File.Exists(srcPath)) return false;
-                try
-                {
-                    if (!File.Exists(destPath))
-                    {
-                        File.Move(srcPath, destPath);
-                        return File.Exists(destPath);
-                    }
-                    TryDeleteQuietly(discardPath);
-                    if (!TestMobileForceFallbackMove)
-                    {
-                        File.Replace(srcPath, destPath, discardPath, ignoreMetadataErrors: true);
-                    }
-                    else
-                    {
-                        File.Move(destPath, discardPath);
-                        File.Move(srcPath, destPath);
-                    }
-                    TryDeleteQuietly(discardPath);
-                    return File.Exists(destPath);
-                }
-                catch
-                {
-                    if (!File.Exists(destPath) && File.Exists(srcPath))
-                    {
-                        try { File.Move(srcPath, destPath); return File.Exists(destPath); } catch { }
-                    }
-                    if (!File.Exists(destPath) && File.Exists(discardPath))
-                    {
-                        try { File.Move(discardPath, destPath); } catch { }
-                    }
-                    return false;
-                }
-            }
-
-            private static MobileRecoveryStatus TryRecoverMobileCommitIfPresentLocked(string path)
-            {
-                if (string.IsNullOrEmpty(path)) return MobileRecoveryStatus.None;
-                string dir = Path.GetDirectoryName(path);
-                string fileName = Path.GetFileName(path);
-                if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(fileName) || !Directory.Exists(dir))
-                    return MobileRecoveryStatus.None;
-
-                string mobileTx = path + ".mpp.mobile.tx";
-                string mobileBak = path + ".mpp.mobile.bak";
-                string recPrefix = fileName + ".mpp.rec.";
-                string rbPrefix = fileName + ".mpp.rb.";
-                string stagePrefix = fileName + ".mpp.stage.";
-
-                try
-                {
-                    // Reconcile an interrupted primary File.Replace or B2 rollback journal BEFORE cleaning backups so
-                    // an external edit B (displaced into .mpp.rec.<token>) or B2 (.mpp.rb.<token>) is NEVER destroyed!
-                    if (File.Exists(mobileTx))
-                    {
-                        if (!TryParseMobileCasJournal(mobileTx, out string txToken, out string expectedOldHash, out string writtenHash, out string displacedHash))
-                            return MobileRecoveryStatus.Failed;
-
-                        string txBak = path + ".mpp.rec." + txToken;
-                        string txRb = path + ".mpp.rb." + txToken;
-                        string txDiscard = path + ".mpp.txd." + txToken;
-                        bool recoveredFromTx = false;
-
-                        if (File.Exists(txRb))
-                        {
-                            if (!TryReadTextShared(txRb, out string rbText))
-                                return MobileRecoveryStatus.Failed;
-                            string rbHash = ComputeSha256Hex(rbText);
-                            if (!string.Equals(rbHash, writtenHash, StringComparison.Ordinal))
-                            {
-                                bool liveIsNewerExternal = false;
-                                if (File.Exists(path) &&
-                                    TryReadTextShared(path, out string curLiveText) &&
-                                    TryDeserializeStrictJsonObject(curLiveText, out _, out _, out _, out _))
-                                {
-                                    string curLiveHash = ComputeSha256Hex(curLiveText);
-                                    bool isKnownOlderState =
-                                        string.Equals(curLiveHash, writtenHash, StringComparison.Ordinal) ||
-                                        string.Equals(curLiveHash, expectedOldHash, StringComparison.Ordinal) ||
-                                        (!string.IsNullOrEmpty(displacedHash) && string.Equals(curLiveHash, displacedHash, StringComparison.Ordinal));
-                                    liveIsNewerExternal = !isKnownOlderState;
-                                }
-                                if (!liveIsNewerExternal)
-                                {
-                                    if (!TryDeserializeStrictJsonObject(rbText, out _, out _, out _, out _) ||
-                                        !TryPromoteMobileArtifactLocked(txRb, path, txDiscard))
-                                    {
-                                        return MobileRecoveryStatus.Failed;
-                                    }
-                                    recoveredFromTx = true;
-                                }
-                            }
-                            TryDeleteQuietly(txRb);
-                        }
-                        else if (File.Exists(txBak))
-                        {
-                            if (!TryReadTextShared(txBak, out string bakText))
-                                return MobileRecoveryStatus.Failed;
-                            string bakHash = ComputeSha256Hex(bakText);
-                            if (!string.Equals(bakHash, expectedOldHash, StringComparison.Ordinal))
-                            {
-                                // Displaced backup holds an external edit B that raced right before File.Replace!
-                                bool liveAlreadyReplacedWritten =
-                                    File.Exists(path) &&
-                                    TryReadTextShared(path, out string curLiveText) &&
-                                    !string.Equals(ComputeSha256Hex(curLiveText), writtenHash, StringComparison.Ordinal) &&
-                                    TryDeserializeStrictJsonObject(curLiveText, out _, out _, out _, out _);
-                                if (!liveAlreadyReplacedWritten)
-                                {
-                                    if (!TryPromoteMobileArtifactLocked(txBak, path, txDiscard))
-                                        return MobileRecoveryStatus.Failed;
-                                    recoveredFromTx = true;
-                                }
-                                TryDeleteQuietly(txBak);
-                            }
-                            else
-                            {
-                                // CAS succeeded before crash: restore backup only if live path is missing.
-                                if (!File.Exists(path))
-                                {
-                                    if (!TryPromoteMobileArtifactLocked(txBak, path, txDiscard))
-                                        return MobileRecoveryStatus.Failed;
-                                    recoveredFromTx = true;
-                                }
-                                else if (!TryReadTextShared(path, out string curLiveText) ||
-                                         !TryDeserializeStrictJsonObject(curLiveText, out _, out _, out _, out _))
-                                {
-                                    return MobileRecoveryStatus.Failed;
-                                }
-                                TryDeleteQuietly(txBak);
-                            }
-                        }
-                        else if (File.Exists(path))
-                        {
-                            if (!TryReadTextShared(path, out string curLiveText) ||
-                                !TryDeserializeStrictJsonObject(curLiveText, out _, out _, out _, out _))
-                            {
-                                return MobileRecoveryStatus.Failed;
-                            }
-                        }
-
-                        TryDeleteQuietly(mobileTx);
-                        TryDeleteQuietly(txDiscard);
-                        if (recoveredFromTx)
-                        {
-                            TryDeleteQuietly(mobileBak);
-                            string[] stagesAfterTx = Directory.GetFiles(dir, stagePrefix + "*");
-                            for (int i = 0; i < stagesAfterTx.Length; i++) TryDeleteQuietly(stagesAfterTx[i]);
-                            return MobileRecoveryStatus.Recovered;
-                        }
-                    }
-
-                    // Retain any unresolved .mpp.rb.* rollback artifacts that lack a journal (fail closed instead of deleting!).
-                    string[] orphanRbFiles = Directory.GetFiles(dir, rbPrefix + "*");
-                    if (orphanRbFiles.Length > 0)
-                    {
-                        return MobileRecoveryStatus.Failed;
-                    }
-
-                    bool hasMobileBak = File.Exists(mobileBak);
-                    string[] recFiles = Directory.GetFiles(dir, recPrefix + "*");
-                    bool hasAnyBackup = hasMobileBak || recFiles.Length > 0;
-
-                    if (!File.Exists(path))
-                    {
-                        if (!hasAnyBackup)
-                        {
-                            string[] strayStages = Directory.GetFiles(dir, stagePrefix + "*");
-                            for (int i = 0; i < strayStages.Length; i++) TryDeleteQuietly(strayStages[i]);
-                            return MobileRecoveryStatus.None;
-                        }
-
-                        // Recover a verified live backup; never promote unverified .mpp.stage.* files.
-                        // Fail closed whenever backup artifacts exist but cannot be validated/restored!
-                        string chosenBackup = null;
-                        if (hasMobileBak && TryReadTextShared(mobileBak, out string bakText) &&
-                            TryDeserializeStrictJsonObject(bakText, out _, out _, out _, out _))
-                        {
-                            chosenBackup = mobileBak;
-                        }
-                        if (chosenBackup == null && recFiles.Length > 0)
-                        {
-                            Array.Sort(recFiles, (a, b) => File.GetLastWriteTimeUtc(b).CompareTo(File.GetLastWriteTimeUtc(a)));
-                            for (int i = 0; i < recFiles.Length; i++)
-                            {
-                                string rf = recFiles[i];
-                                if (TryReadTextShared(rf, out string recText) &&
-                                    TryDeserializeStrictJsonObject(recText, out _, out _, out _, out _))
-                                {
-                                    chosenBackup = rf;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if (chosenBackup == null)
-                        {
-                            return MobileRecoveryStatus.Failed;
-                        }
-
-                        File.Move(chosenBackup, path);
-                        if (!File.Exists(path) ||
-                            !TryReadTextShared(path, out string restoredText) ||
-                            !TryDeserializeStrictJsonObject(restoredText, out _, out _, out _, out _))
-                        {
-                            return MobileRecoveryStatus.Failed;
-                        }
-
-                        TryDeleteQuietly(mobileBak);
-                        for (int i = 0; i < recFiles.Length; i++) TryDeleteQuietly(recFiles[i]);
-                        string[] stageFilesAfterRec = Directory.GetFiles(dir, stagePrefix + "*");
-                        for (int i = 0; i < stageFilesAfterRec.Length; i++) TryDeleteQuietly(stageFilesAfterRec[i]);
-                        return MobileRecoveryStatus.Recovered;
-                    }
-
-                    if (!hasAnyBackup)
-                    {
-                        string[] strayStages = Directory.GetFiles(dir, stagePrefix + "*");
-                        for (int i = 0; i < strayStages.Length; i++) TryDeleteQuietly(strayStages[i]);
-                        return MobileRecoveryStatus.None;
-                    }
-
-                    // Destination exists alongside recovery backup(s): strictly validate destination JSON BEFORE
-                    // deleting any backup so a truncated/corrupt live file NEVER destroys the last valid backup!
-                    if (!TryReadTextShared(path, out string liveText) ||
-                        !TryDeserializeStrictJsonObject(liveText, out _, out _, out _, out _))
-                    {
-                        return MobileRecoveryStatus.Failed;
-                    }
-
-                    TryDeleteQuietly(mobileBak);
-                    for (int i = 0; i < recFiles.Length; i++) TryDeleteQuietly(recFiles[i]);
-                    string[] stageFiles = Directory.GetFiles(dir, stagePrefix + "*");
-                    for (int i = 0; i < stageFiles.Length; i++) TryDeleteQuietly(stageFiles[i]);
-                    return MobileRecoveryStatus.None;
-                }
-                catch
-                {
-                    return MobileRecoveryStatus.Failed;
-                }
-            }
-
-            private bool RestoreDisplacedMobileBackupLocked(
-                ModConfig cfg,
-                string path,
-                string token,
-                string expectedOldHash,
-                string writtenHash,
-                string displacedBackupPath,
-                string writtenJson,
-                string rollbackTmpPath,
-                string mobileTxPath,
-                out bool revisionConflict,
-                out bool reloadFailed)
-            {
-                revisionConflict = false;
-                reloadFailed = false;
-                try
-                {
-                    if (File.Exists(path) &&
-                        TryReadTextShared(path, out string currentLiveText) &&
-                        !string.Equals(currentLiveText, writtenJson, StringComparison.Ordinal))
-                    {
-                        // An even newer external edit already replaced our writtenJson on disk: preserve it!
-                        TryDeleteQuietly(displacedBackupPath);
-                        TryDeleteQuietly(mobileTxPath);
-                    }
-                    else if (File.Exists(displacedBackupPath))
-                    {
-                        if (!File.Exists(path))
-                        {
-                            File.Move(displacedBackupPath, path);
-                            TryDeleteQuietly(mobileTxPath);
-                        }
-                        else
-                        {
-                            if (TryReadTextShared(displacedBackupPath, out string displacedB1Text))
-                            {
-                                TryWriteMobileCasJournalLocked(mobileTxPath, token, expectedOldHash, writtenHash, ComputeSha256Hex(displacedB1Text));
-                            }
-                            TestMobileHookBeforeRollbackReplace?.Invoke(path);
-                            bool restoredByReplace = false;
-                            if (!TestMobileForceFallbackMove)
-                            {
-                                try
-                                {
-                                    TryDeleteQuietly(rollbackTmpPath);
-                                    File.Replace(displacedBackupPath, path, rollbackTmpPath, ignoreMetadataErrors: true);
-                                    restoredByReplace = true;
-                                }
-                                catch
-                                {
-                                    if (!File.Exists(path) && File.Exists(displacedBackupPath))
-                                    {
-                                        File.Move(displacedBackupPath, path);
-                                        restoredByReplace = true;
-                                    }
-                                }
-                            }
-                            if (!restoredByReplace)
-                            {
-                                TryDeleteQuietly(rollbackTmpPath);
-                                File.Move(path, rollbackTmpPath);
-                                File.Move(displacedBackupPath, path);
-                            }
-
-                            // If an even newer external edit B2 landed right before rollback, promote B2!
-                            // Retain rollbackTmpPath + mobileTxPath and fail closed (reloadFailed=true) whenever B2
-                            // cannot be positively read or promoted onto path — NEVER delete an unpromoted external edit!
-                            if (File.Exists(rollbackTmpPath))
-                            {
-                                if (!TryReadTextShared(rollbackTmpPath, out string rbText))
-                                {
-                                    ClearValidatedSnapshotLocked();
-                                    reloadFailed = true;
-                                    return false;
-                                }
-                                if (string.Equals(rbText, writtenJson, StringComparison.Ordinal))
-                                {
-                                    TryDeleteQuietly(rollbackTmpPath);
-                                    TryDeleteQuietly(mobileTxPath);
-                                }
-                                else if (TryDeserializeStrictJsonObject(rbText, out _, out _, out _, out _))
-                                {
-                                    bool promotedB2 = false;
-                                    string tmpDiscard = rollbackTmpPath + ".old";
-                                    try
-                                    {
-                                        TestMobileHookBeforeB2Promote?.Invoke(rollbackTmpPath);
-                                        TryDeleteQuietly(tmpDiscard);
-                                        if (!TestMobileForceFallbackMove)
-                                        {
-                                            File.Replace(rollbackTmpPath, path, tmpDiscard, ignoreMetadataErrors: true);
-                                        }
-                                        else
-                                        {
-                                            File.Move(path, tmpDiscard);
-                                            File.Move(rollbackTmpPath, path);
-                                        }
-                                        TryDeleteQuietly(tmpDiscard);
-                                        promotedB2 = File.Exists(path);
-                                    }
-                                    catch
-                                    {
-                                        if (!File.Exists(path) && File.Exists(rollbackTmpPath))
-                                        {
-                                            try
-                                            {
-                                                File.Move(rollbackTmpPath, path);
-                                                promotedB2 = File.Exists(path);
-                                            }
-                                            catch { }
-                                        }
-                                    }
-                                    if (!promotedB2)
-                                    {
-                                        ClearValidatedSnapshotLocked();
-                                        reloadFailed = true;
-                                        return false;
-                                    }
-                                    TryDeleteQuietly(rollbackTmpPath);
-                                    TryDeleteQuietly(mobileTxPath);
-                                }
-                                else
-                                {
-                                    // Unrecognized non-plugin external payload displaced into rollbackTmpPath:
-                                    // preserve it and fail closed instead of deleting!
-                                    ClearValidatedSnapshotLocked();
-                                    reloadFailed = true;
-                                    return false;
-                                }
-                            }
-                            else
-                            {
-                                TryDeleteQuietly(mobileTxPath);
-                            }
-                        }
-                    }
-
-                    var st = ReloadIfChangedBodyLocked(cfg, path);
-                    if (st == ConfigReloadStatus.Failed) reloadFailed = true;
-                    else revisionConflict = true;
-                    return false;
-                }
-                catch
-                {
-                    if (!File.Exists(path) && File.Exists(displacedBackupPath))
-                    {
-                        try { File.Move(displacedBackupPath, path); } catch { }
-                    }
-                    ClearValidatedSnapshotLocked();
-                    reloadFailed = true;
-                    return false;
-                }
-            }
-
-            private bool TrySaveSimpleMobileLocked(
-                ModConfig cfg,
-                string path,
-                out bool revisionConflict,
-                out bool reloadFailed,
-                out bool externalReloadedAfterSave)
-            {
-                revisionConflict = false;
-                reloadFailed = false;
-                externalReloadedAfterSave = false;
-
-                var pathGate = GetCanonicalPathGate(path);
-                lock (pathGate)
-                {
-                    var recStatus = TryRecoverMobileCommitIfPresentLocked(path);
-                    if (recStatus == MobileRecoveryStatus.Failed)
-                    {
-                        reloadFailed = true;
-                        return false;
-                    }
-                    if (recStatus == MobileRecoveryStatus.Recovered)
-                    {
-                        var recReload = ReloadIfChangedBodyLocked(cfg, path);
-                        if (recReload == ConfigReloadStatus.Failed) reloadFailed = true;
-                        else revisionConflict = true;
-                        return false;
-                    }
-
-                    string token = Guid.NewGuid().ToString("N");
-                    string stagePath = path + ".mpp.stage." + token;
-                    string backupPath = path + ".mpp.rec." + token;
-                    string rollbackTmpPath = path + ".mpp.rb." + token;
-                    string mobileTxPath = path + ".mpp.mobile.tx";
-                    string recoveryPath = path + ".mpp.mobile.bak";
-                    string writtenJsonForCleanup = null;
-                    bool movedLiveToRecovery = false;
-                    try
-                    {
-                        bool existed = File.Exists(path);
-                        if (!existed && _hasObservedFileOnDisk)
-                        {
-                            reloadFailed = true;
-                            return false;
-                        }
-                        if (existed)
-                        {
-                            if (_lastValidatedText == null || _lastValidatedMap == null)
-                            {
-                                var pre = ReloadIfChangedBodyLocked(cfg, path);
-                                if (pre == ConfigReloadStatus.Failed) { reloadFailed = true; return false; }
-                                if (pre == ConfigReloadStatus.Reloaded) { revisionConflict = true; return false; }
-                                if (_lastValidatedText == null || _lastValidatedMap == null) { reloadFailed = true; return false; }
-                            }
-                            if (!TryReadTextShared(path, out string currentDiskText))
-                            {
-                                reloadFailed = true;
-                                return false;
-                            }
-                            if (!string.Equals(currentDiskText, _lastValidatedText, StringComparison.Ordinal))
-                            {
-                                var st = ReloadIfChangedBodyLocked(cfg, path);
-                                if (st == ConfigReloadStatus.Failed) reloadFailed = true;
-                                else revisionConflict = true;
-                                return false;
-                            }
-                        }
-
-                        string dir = Path.GetDirectoryName(path);
-                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-                        string writtenJson = BuildSerializedJson(cfg, existed ? _lastValidatedMap : null, _mergeDefaultDocsOnNextSave, out var writtenBusiness);
-                        writtenJsonForCleanup = writtenJson;
-                        TryDeleteQuietly(stagePath);
-                        File.WriteAllText(stagePath, writtenJson, Utf8NoBom);
-                        TestMobileHookAfterStageWriteBeforeVerify?.Invoke(stagePath);
-
-                        // Verify staged file was completely flushed and readable before touching the live config.
-                        if (!File.Exists(stagePath) || !string.Equals(File.ReadAllText(stagePath, Encoding.UTF8), writtenJson, StringComparison.Ordinal))
-                        {
-                            TryDeleteQuietly(stagePath);
-                            return false;
-                        }
-
-                        TestMobileHookBeforeCommit?.Invoke(path);
-
-                        // Revalidate live destination immediately before commit so concurrent edits arriving
-                        // during serialization or staging are NEVER silently overwritten.
-                        if (existed)
-                        {
-                            if (!TryReadTextShared(path, out string preCommitDiskText))
-                            {
-                                TryDeleteQuietly(stagePath);
-                                reloadFailed = true;
-                                return false;
-                            }
-                            if (!string.Equals(preCommitDiskText, _lastValidatedText, StringComparison.Ordinal))
-                            {
-                                TryDeleteQuietly(stagePath);
-                                var st = ReloadIfChangedBodyLocked(cfg, path);
-                                if (st == ConfigReloadStatus.Failed) reloadFailed = true;
-                                else revisionConflict = true;
-                                return false;
-                            }
-                        }
-                        else if (File.Exists(path))
-                        {
-                            TryDeleteQuietly(stagePath);
-                            _hasObservedFileOnDisk = true;
-                            var st = ReloadIfChangedBodyLocked(cfg, path);
-                            if (st == ConfigReloadStatus.Failed) reloadFailed = true;
-                            else revisionConflict = true;
-                            return false;
-                        }
-
-                        TestMobileHookAfterPreCommitCheckBeforeReplace?.Invoke(path);
-
-                        if (!existed)
-                        {
-                            File.Move(stagePath, path);
-                        }
-                        else
-                        {
-                            bool replaced = false;
-                            if (!TestMobileForceFallbackMove)
-                            {
-                                string expectedOldHash = ComputeSha256Hex(_lastValidatedText);
-                                string writtenHash = ComputeSha256Hex(writtenJson);
-                                bool journalWritten = TryWriteMobileCasJournalLocked(mobileTxPath, token, expectedOldHash, writtenHash);
-                                if (journalWritten)
-                                {
-                                    try
-                                    {
-                                        TryDeleteQuietly(backupPath);
-                                        File.Replace(stagePath, path, backupPath, ignoreMetadataErrors: true);
-                                        replaced = true;
-                                    }
-                                    catch
-                                    {
-                                        if (!File.Exists(path) && File.Exists(backupPath))
-                                        {
-                                            try { File.Move(backupPath, path); } catch { }
-                                            TryDeleteQuietly(mobileTxPath);
-                                            TryDeleteQuietly(stagePath);
-                                            return false;
-                                        }
-                                        TryDeleteQuietly(backupPath);
-                                        TryDeleteQuietly(mobileTxPath);
-                                        if (!File.Exists(path) || !File.Exists(stagePath))
-                                            throw;
-                                    }
-                                }
-
-                                if (replaced)
-                                {
-                                    // CAS check on displaced backup: if an external edit landed after pre-commit read,
-                                    // restore the displaced external version instead of silently deleting it!
-                                    bool bakReadOk = TryReadTextShared(backupPath, out string displacedText);
-                                    if (!bakReadOk || !string.Equals(displacedText, _lastValidatedText, StringComparison.Ordinal))
-                                    {
-                                        return RestoreDisplacedMobileBackupLocked(
-                                            cfg, path, token, expectedOldHash, writtenHash, backupPath, writtenJson, rollbackTmpPath, mobileTxPath,
-                                            out revisionConflict, out reloadFailed);
-                                    }
-                                    TryDeleteQuietly(backupPath);
-                                    TryDeleteQuietly(mobileTxPath);
-                                }
-                            }
-
-                            if (!replaced)
-                            {
-                                // Explicit recoverable fallback when File.Replace is unavailable on mobile FUSE:
-                                // move live config to recoveryPath, CAS-verify its exact contents BEFORE publishing stagePath,
-                                // then promote verified stagePath and clean up recoveryPath.
-                                TryDeleteQuietly(recoveryPath);
-                                File.Move(path, recoveryPath);
-                                movedLiveToRecovery = true;
-
-                                bool recReadOk = TryReadTextShared(recoveryPath, out string displacedText);
-                                if (!recReadOk || !string.Equals(displacedText, _lastValidatedText, StringComparison.Ordinal))
-                                {
-                                    TryDeleteQuietly(stagePath);
-                                    if (!File.Exists(path))
-                                    {
-                                        File.Move(recoveryPath, path);
-                                        movedLiveToRecovery = false;
-                                    }
-                                    var st = ReloadIfChangedBodyLocked(cfg, path);
-                                    if (st == ConfigReloadStatus.Failed) reloadFailed = true;
-                                    else revisionConflict = true;
-                                    return false;
-                                }
-
-                                File.Move(stagePath, path);
-                                TryDeleteQuietly(recoveryPath);
-                                movedLiveToRecovery = false;
-                            }
-                        }
-
-                        _hasObservedFileOnDisk = true;
-                        _mergeDefaultDocsOnNextSave = false;
-                        SyncSdkAfterWriteLocked(cfg, writtenJson, writtenBusiness, out externalReloadedAfterSave);
-                        return true;
-                    }
-                    catch
-                    {
-                        try
-                        {
-                            // Never promote an unverified staging file; only restore the prior live config backup!
-                            if (!File.Exists(path))
-                            {
-                                if (movedLiveToRecovery && File.Exists(recoveryPath))
-                                {
-                                    File.Move(recoveryPath, path);
-                                }
-                                else if (File.Exists(backupPath))
-                                {
-                                    File.Move(backupPath, path);
-                                }
-                            }
-                            if (File.Exists(path) &&
-                                !File.Exists(mobileTxPath) &&
-                                TryReadTextShared(path, out string checkLive) &&
-                                TryDeserializeStrictJsonObject(checkLive, out _, out _, out _, out _))
-                            {
-                                TryDeleteQuietly(recoveryPath);
-                                TryDeleteQuietly(backupPath);
-                            }
-                            if (File.Exists(rollbackTmpPath) &&
-                                writtenJsonForCleanup != null &&
-                                TryReadTextShared(rollbackTmpPath, out string rbCleanupText) &&
-                                string.Equals(rbCleanupText, writtenJsonForCleanup, StringComparison.Ordinal))
-                            {
-                                TryDeleteQuietly(rollbackTmpPath);
-                            }
-                            TryDeleteQuietly(stagePath);
-                        }
-                        catch { }
-                        return false;
-                    }
-                }
-            }
-
-            private bool TryCreateNewFileLocked(
-                string path,
-                out bool revisionConflict,
-                out bool reloadFailed,
-                out bool externalReloadedAfterSave)
-            {
-                revisionConflict = false;
-                reloadFailed = false;
-                externalReloadedAfterSave = false;
-                string tmpPath = null;
-                try
-                {
-                    string dir = Path.GetDirectoryName(path);
-                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-
-                    string json = BuildSerializedJson(null, _mergeDefaultDocsOnNextSave, out var writtenBusiness);
-                    byte[] bytes = Utf8NoBom.GetBytes(json);
-
-                    // R8-L1: Stage and flush into a private temp file first, then atomically publish
-                    // via no-overwrite File.Move so readers never observe a half-written first-time file.
-                    tmpPath = path + ".mpp." + Guid.NewGuid().ToString("N") + ".tmp";
-                    using (var fs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    {
-                        fs.Write(bytes, 0, bytes.Length);
-                        fs.Flush();
-                    }
-
-                    File.Move(tmpPath, path);
-                    tmpPath = null;
-
-                    _hasObservedFileOnDisk = true;
-                    _mergeDefaultDocsOnNextSave = false;
-                    SyncSdkAfterWriteLocked(json, writtenBusiness, out externalReloadedAfterSave);
-                    return true;
-                }
-                catch (IOException)
-                {
-                    TryDeleteQuietly(tmpPath);
-                    if (File.Exists(path))
-                    {
-                        _hasObservedFileOnDisk = true;
-                        var status = ReloadIfChangedLocked();
-                        if (status == ConfigReloadStatus.Failed) reloadFailed = true;
-                        else revisionConflict = true;
-                        return false;
-                    }
-                    return false;
-                }
-                catch
-                {
-                    TryDeleteQuietly(tmpPath);
-                    return false;
-                }
-            }
-
             private static void TryDeleteQuietly(string filePath)
             {
                 if (string.IsNullOrEmpty(filePath)) return;
                 try { if (File.Exists(filePath)) File.Delete(filePath); } catch { }
-            }
-
-            private bool TryReplaceExistingFileAtomicallyLocked(
-                string path,
-                out bool revisionConflict,
-                out bool reloadFailed,
-                out bool externalReloadedAfterSave)
-            {
-                revisionConflict = false;
-                reloadFailed = false;
-                externalReloadedAfterSave = false;
-
-                if (_lastValidatedText == null || _lastValidatedMap == null)
-                {
-                    var pre = ReloadIfChangedLocked();
-                    if (pre == ConfigReloadStatus.Failed) { reloadFailed = true; return false; }
-                    if (pre == ConfigReloadStatus.Reloaded) { revisionConflict = true; return false; }
-                    if (_lastValidatedText == null || _lastValidatedMap == null) { reloadFailed = true; return false; }
-                }
-
-                string token = Guid.NewGuid().ToString("N");
-                string tmpPath = path + ".mpp." + token + ".tmp";
-                string bakPath = path + ".mpp." + token + ".bak";
-                string rbPath = path + ".mpp." + token + ".rb.bak";
-                string rb2Path = path + ".mpp." + token + ".rb2.bak";
-                string txPath = path + ".mpp.tx";
-                string writtenJson = BuildSerializedJson(_lastValidatedMap, _mergeDefaultDocsOnNextSave, out var writtenBusiness);
-                byte[] bytes = Utf8NoBom.GetBytes(writtenJson);
-                string expectedOldHash = ComputeSha256Hex(_lastValidatedText);
-                string writtenHash = ComputeSha256Hex(writtenJson);
-                bool txSettled = false;
-
-                try
-                {
-                    // Stage and flush the complete replacement file in the same directory first;
-                    // the live config.json is never truncated or overwritten in-place.
-                    using (var tmpFs = new FileStream(tmpPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    {
-                        tmpFs.Write(bytes, 0, bytes.Length);
-                        tmpFs.Flush();
-                    }
-
-                    // R10-H7: Require a flushed crash journal BEFORE executing the destructive File.Replace!
-                    if (!TryWriteCrashTxJournal(txPath, token, "primary", expectedOldHash, writtenHash, string.Empty, string.Empty))
-                    {
-                        TryDeleteQuietly(tmpPath);
-                        return false;
-                    }
-                    File.Replace(tmpPath, path, bakPath, ignoreMetadataErrors: true);
-                }
-                catch (FileNotFoundException)
-                {
-                    TryRecoverAfterReplaceFailure(path, tmpPath, bakPath);
-                    if (File.Exists(path) && !File.Exists(bakPath)) TryDeleteQuietly(txPath);
-                    reloadFailed = true;
-                    return false;
-                }
-                catch (IOException)
-                {
-                    TryRecoverAfterReplaceFailure(path, tmpPath, bakPath);
-                    if (File.Exists(path) && !File.Exists(bakPath)) TryDeleteQuietly(txPath);
-                    reloadFailed = true;
-                    return false;
-                }
-                catch (UnauthorizedAccessException)
-                {
-                    TryRecoverAfterReplaceFailure(path, tmpPath, bakPath);
-                    if (File.Exists(path) && !File.Exists(bakPath)) TryDeleteQuietly(txPath);
-                    reloadFailed = true;
-                    return false;
-                }
-                catch
-                {
-                    TryRecoverAfterReplaceFailure(path, tmpPath, bakPath);
-                    if (File.Exists(path) && !File.Exists(bakPath)) TryDeleteQuietly(txPath);
-                    return false;
-                }
-
-                // Atomic CAS verification: File.Replace atomically moved whatever occupied `path` at the
-                // exact moment of replacement into `bakPath`. Verify it matches `_lastValidatedText`!
-                var hook = TestHookAfterPrimaryReplaceBeforeRollback;
-                if (hook != null) hook(path);
-
-                bool bakReadOk = TryReadTextShared(bakPath, out string evictedText);
-                if (bakReadOk && string.Equals(evictedText, _lastValidatedText, StringComparison.Ordinal))
-                {
-                    TryDeleteQuietly(bakPath);
-                    TryDeleteQuietly(txPath);
-                    _mergeDefaultDocsOnNextSave = false;
-                    SyncSdkAfterWriteLocked(writtenJson, writtenBusiness, out externalReloadedAfterSave);
-                    return true;
-                }
-
-                // R8-H7 + R9-H9 + R10-H6: Non-destructive rollback recording each phase & backup hash in .mpp.tx
-                // so a crash at ANY point (including after phase 1 displaces E2 into .rb.bak) recovers the newest edit!
-                string evictedHash = bakReadOk ? ComputeSha256Hex(evictedText) : string.Empty;
-                string restoredText = evictedText;
-                bool restoredReadOk = bakReadOk;
-                if (File.Exists(bakPath))
-                {
-                    TryWriteCrashTxJournal(txPath, token, "rb1", expectedOldHash, writtenHash, evictedHash, string.Empty);
-                    // Phase 1: restore E1 (`bakPath`) onto `path`, capturing current `path` in `rbPath`.
-                    try
-                    {
-                        ExecuteRollbackReplace(bakPath, path, rbPath);
-                    }
-                    catch
-                    {
-                        // Phase 1 error-1177 recovery: NEVER restore our failed writtenJson before an external edit!
-                        bool rbIsNewerExternal =
-                            TryReadTextShared(rbPath, out string rbSnap) &&
-                            !string.Equals(rbSnap, writtenJson, StringComparison.Ordinal);
-                        TryRestoreMissingPublicPath(
-                            path,
-                            rbIsNewerExternal ? rbPath : bakPath,
-                            rbIsNewerExternal ? bakPath : rbPath);
-                        if (File.Exists(path) && !File.Exists(bakPath) && !File.Exists(rbPath))
-                            TryDeleteQuietly(txPath);
-                        reloadFailed = true;
-                        ClearValidatedSnapshotLocked();
-                        return false;
-                    }
-
-                    bool rbReadOk = TryReadTextShared(rbPath, out string displacedDuringRollback);
-                    if (rbReadOk && string.Equals(displacedDuringRollback, writtenJson, StringComparison.Ordinal))
-                    {
-                        // Clean rollback: our own writtenJson was displaced; E1 is now live at `path`.
-                        TryDeleteQuietly(rbPath);
-                        txSettled = true;
-                    }
-                    else if (File.Exists(rbPath))
-                    {
-                        string rbHash = rbReadOk ? ComputeSha256Hex(displacedDuringRollback) : string.Empty;
-                        TryWriteCrashTxJournal(txPath, token, "rb2", expectedOldHash, writtenHash, evictedHash, rbHash);
-                        // Phase 2: a newer external edit E2 arrived after primary replace! Restore E2 (`rbPath`)
-                        // onto `path`, preserving whatever is displaced in `rb2Path` with its own 1177 recovery.
-                        try
-                        {
-                            ExecuteRollbackReplace(rbPath, path, rb2Path);
-                        }
-                        catch
-                        {
-                            bool rb2IsNewerExternal =
-                                TryReadTextShared(rb2Path, out string rb2Snap) &&
-                                !string.Equals(rb2Snap, evictedText, StringComparison.Ordinal) &&
-                                !string.Equals(rb2Snap, writtenJson, StringComparison.Ordinal);
-                            TryRestoreMissingPublicPath(
-                                path,
-                                rb2IsNewerExternal ? rb2Path : rbPath,
-                                rb2IsNewerExternal ? rbPath : rb2Path);
-                            reloadFailed = true;
-                            ClearValidatedSnapshotLocked();
-                            return false;
-                        }
-
-                        bool rb2ReadOk = TryReadTextShared(rb2Path, out string displacedByE2);
-                        if (rb2ReadOk && string.Equals(displacedByE2, evictedText, StringComparison.Ordinal))
-                        {
-                            TryDeleteQuietly(rb2Path);
-                            restoredText = displacedDuringRollback;
-                            restoredReadOk = rbReadOk;
-                            txSettled = true;
-                        }
-                        else
-                        {
-                            // A third concurrent edit intervened; leave rb2Path & journal intact for recovery and fail closed.
-                            reloadFailed = true;
-                            ClearValidatedSnapshotLocked();
-                            return false;
-                        }
-                    }
-                    else
-                    {
-                        txSettled = true;
-                    }
-                }
-                else
-                {
-                    txSettled = File.Exists(path);
-                }
-
-                if (txSettled) TryDeleteQuietly(txPath);
-
-                if (!restoredReadOk || !TryDeserializeStrictJsonObject(
-                    restoredText,
-                    out var evictedMap,
-                    out bool evHasVer,
-                    out bool evVerValid,
-                    out int evVerVal))
-                {
-                    ClearValidatedSnapshotLocked();
-                    reloadFailed = true;
-                    return false;
-                }
-
-                var cfg = GetAliveConfig();
-                if (cfg == null)
-                {
-                    ClearValidatedSnapshotLocked();
-                    reloadFailed = true;
-                    return false;
-                }
-                cfg.ReloadIfChanged();
-                _lastSyncedSdkRev = cfg.Revision;
-                _adapterRev++;
-                if (BusinessMapsEqual(evictedMap, cfg.All))
-                {
-                    RecordValidatedSnapshotLocked(restoredText, evictedMap, evHasVer, evVerValid, evVerVal);
-                }
-                else
-                {
-                    ClearValidatedSnapshotLocked();
-                }
-                revisionConflict = true;
-                return false;
-            }
-
-            private static void ExecuteRollbackReplace(string sourcePath, string destPath, string backupPath)
-            {
-                var overrideHook = TestHookRollbackReplaceOverride;
-                if (overrideHook != null)
-                {
-                    overrideHook(sourcePath, destPath, backupPath);
-                    return;
-                }
-                File.Replace(sourcePath, destPath, backupPath, ignoreMetadataErrors: true);
             }
 
             private static void TryRestoreMissingPublicPath(string publicPath, string primaryCandidate, string fallbackCandidate)
@@ -1697,50 +639,6 @@ namespace MonsterPathPredictor.Config
                 Failed = 2
             }
 
-            private static bool TryWriteCrashTxJournal(
-                string txPath,
-                string token,
-                string phase,
-                string expectedOldHash,
-                string writtenHash,
-                string evictedHash,
-                string rbDisplacedHash)
-            {
-                try
-                {
-                    string payload =
-                        "v2\n" +
-                        (token ?? string.Empty) + "\n" +
-                        (phase ?? string.Empty) + "\n" +
-                        (expectedOldHash ?? string.Empty) + "\n" +
-                        (writtenHash ?? string.Empty) + "\n" +
-                        (evictedHash ?? string.Empty) + "\n" +
-                        (rbDisplacedHash ?? string.Empty) + "\n";
-                    byte[] data = Utf8NoBom.GetBytes(payload);
-                    using (var fs = new FileStream(txPath, FileMode.Create, FileAccess.Write, FileShare.None))
-                    {
-                        fs.Write(data, 0, data.Length);
-                        fs.Flush();
-                    }
-                    return true;
-                }
-                catch
-                {
-                    return false;
-                }
-            }
-
-            private static CrashTxReconcileStatus TryReconcileCrashTransactionIfPresent(string path)
-            {
-                string txPath = path + ".mpp.tx";
-                if (!File.Exists(txPath)) return CrashTxReconcileStatus.None;
-                if (!TryAcquireCrossProcessConfigLock(path, out var lockScope)) return CrashTxReconcileStatus.Failed;
-                using (lockScope)
-                {
-                    return TryReconcileCrashTransactionLocked(path);
-                }
-            }
-
             private static bool TryReadHash(string filePath, out string hash)
             {
                 hash = null;
@@ -1752,7 +650,7 @@ namespace MonsterPathPredictor.Config
 
             /// <summary>
             /// R9-H9 + R10-H6 + R10-H7: Reconciles a leftover <c>.mpp.tx</c> crash journal from a previous interrupted save
-            /// while holding the cross-process config lock. Reconciles ALL rollback backups by content hash so a newest
+            /// under the process-local path lock. Reconciles ALL rollback backups by content hash so a newest
             /// external edit (E2 in <c>.rb.bak</c>, E3 in <c>.rb2.bak</c>, or E1 in <c>.bak</c>) is ALWAYS preferred over
             /// the plugin's failed <c>writtenHash</c>, and fails closed if the journal is unreadable or cannot settle!
             /// </summary>
@@ -1783,7 +681,7 @@ namespace MonsterPathPredictor.Config
                     return CrashTxReconcileStatus.Failed;
                 }
 
-                if (string.IsNullOrEmpty(token) || token.IndexOfAny(new[] { '/', '\\', '.' }) >= 0)
+                if (!IsLegacyToken(token))
                 {
                     return CrashTxReconcileStatus.Failed;
                 }
@@ -1809,7 +707,7 @@ namespace MonsterPathPredictor.Config
                     for (int i = 0; i < probeOrder.Length; i++)
                     {
                         string cand = probeOrder[i];
-                        if (!TryReadHash(cand, out string h)) continue;
+                        if (!ValidFile(cand) || !TryReadHash(cand, out string h)) continue;
                         int prio;
                         if (!IsOwnFailedWrite(h) && !IsKnownEvicted(h) && !IsKnownPreConflict(h)) prio = 1;
                         else if (!IsOwnFailedWrite(h) && !IsKnownPreConflict(h)) prio = 2;
@@ -1853,7 +751,7 @@ namespace MonsterPathPredictor.Config
                     string recBak = path + ".mpp." + token + ".rec.rb.bak";
                     try
                     {
-                        File.Replace(preferredExternalBackup, path, recBak, ignoreMetadataErrors: true);
+                        PromoteLegacyBackup(preferredExternalBackup, path, recBak);
                         if (TryReadHash(recBak, out string dispHash) &&
                             (IsOwnFailedWrite(dispHash) || IsKnownEvicted(dispHash) || IsKnownPreConflict(dispHash)))
                         {
@@ -1903,36 +801,6 @@ namespace MonsterPathPredictor.Config
                 return modifiedPublic ? CrashTxReconcileStatus.Recovered : CrashTxReconcileStatus.None;
             }
 
-            private static void TryRecoverAfterReplaceFailure(string path, string tmpPath, string bakPath)
-            {
-                try
-                {
-                    // Handle Windows ReplaceFileW error 1177: destination missing while backup holds original!
-                    if (!File.Exists(path) && File.Exists(bakPath))
-                    {
-                        File.Move(bakPath, path);
-                    }
-                }
-                catch { }
-                try
-                {
-                    // Only delete staging temp if destination exists; otherwise keep staging as recovery copy.
-                    if (File.Exists(path) && File.Exists(tmpPath))
-                    {
-                        File.Delete(tmpPath);
-                    }
-                }
-                catch { }
-            }
-
-            private void SyncSdkAfterWriteLocked(
-                string writtenJson,
-                Dictionary<string, object> writtenBusiness,
-                out bool externalReloadedAfterSave)
-            {
-                SyncSdkAfterWriteLocked(GetAliveConfig(), writtenJson, writtenBusiness, out externalReloadedAfterSave);
-            }
-
             private void SyncSdkAfterWriteLocked(
                 ModConfig cfg,
                 string writtenJson,
@@ -1961,19 +829,11 @@ namespace MonsterPathPredictor.Config
                 }
                 else
                 {
-                    // An external edit landed after File.Replace and was already loaded by SDK's ReloadIfChanged()
+                    // An external edit landed after publishing the stage and was already loaded by SDK's ReloadIfChanged()
                     // while _savingSelfConfig suppressed OnConfigChanged: report it so caller immediately reconciles!
                     ClearValidatedSnapshotLocked();
                     externalReloadedAfterSave = true;
                 }
-            }
-
-            private string BuildSerializedJson(
-                Dictionary<string, object> diskMap,
-                bool mergeDefaultDocs,
-                out Dictionary<string, object> businessSnapshot)
-            {
-                return BuildSerializedJson(GetAliveConfig(), diskMap, mergeDefaultDocs, out businessSnapshot);
             }
 
             private string BuildSerializedJson(
@@ -2084,18 +944,9 @@ namespace MonsterPathPredictor.Config
             text = null;
             try
             {
-                if (!PlatformProfile.IsDesktopWindows)
-                {
-                    text = File.ReadAllText(path, Encoding.UTF8);
+                    text = File.ReadAllText(path);
                     return true;
                 }
-                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                using (var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true))
-                {
-                    text = reader.ReadToEnd();
-                    return true;
-                }
-            }
             catch
             {
                 return false;
@@ -2163,7 +1014,7 @@ namespace MonsterPathPredictor.Config
             }
             if (raw is float f)
             {
-                if (float.IsNaN(f) || float.IsInfinity(f) || f < int.MinValue || f > int.MaxValue || Math.Truncate(f) != f)
+                if (float.IsNaN(f) || float.IsInfinity(f) || f < int.MinValue || (double)f > int.MaxValue || Math.Truncate(f) != f)
                     return false;
                 value = (int)f;
                 return true;
@@ -2171,7 +1022,7 @@ namespace MonsterPathPredictor.Config
             if (raw is decimal m)
             {
                 if (m < int.MinValue || m > int.MaxValue || Math.Truncate(m) != m) return false;
-                value = (int)m;
+                value = (int)(long)m;
                 return true;
             }
             if (raw is string str)
@@ -2377,12 +1228,7 @@ namespace MonsterPathPredictor.Config
         internal static void ResetCoordinatorForTests()
         {
             Coordinator.ResetState();
-            TestMobileForceFallbackMove = false;
-            TestMobileHookBeforeCommit = null;
-            TestMobileHookAfterStageWriteBeforeVerify = null;
-            TestMobileHookAfterPreCommitCheckBeforeReplace = null;
-            TestMobileHookBeforeRollbackReplace = null;
-            TestMobileHookBeforeB2Promote = null;
+            TestHookOnConflict = TestBeforeCommit = TestAfterStageWrite = TestBeforeBackup = TestBeforePublish = null;
             lock (PathGatesLock) { PathGates.Clear(); }
         }
 
@@ -2431,6 +1277,7 @@ namespace MonsterPathPredictor.Config
                 GC.KeepAlive(config);
             }
         }
+
 
         public static ConfigPersistenceCoordinator.StylePersistOutcome ApplyStyleMutationAndPersist(
             ModConfig config,
@@ -2598,9 +1445,9 @@ namespace MonsterPathPredictor.Config
                 "Experimental landing attack-probability card style: default | frosted | gaussian | liquid | liquid_enhanced"));
 
             RegisterDefault(cfg, "landingCardGlassTone", PredictorSettings.FormatLandingCardGlassTone(PlatformDefaultGlassTone), ConfigDoc.Of(
-                "玻璃样式框的背景基色：white（白色基调，配深色文字）/ gray（灰色基调，配浅色文字；移动端默认）",
-                "玻璃樣式框的背景基色：white（白色基調，配深色文字）/ gray（灰色基調，配淺色文字；行動端預設）",
-                "Glass card background base tone: white (light glass) | gray (smoky dark glass; mobile default)"));
+                "玻璃样式框的背景基色：auto（桌面白色、移动端灰色）/ white（白色基调，配深色文字）/ gray（灰色基调，配浅色文字；移动端默认）",
+                "玻璃樣式框的背景基色：auto（桌面白色、行動端灰色）/ white（白色基調，配深色文字）/ gray（灰色基調，配淺色文字；行動端預設）",
+                "Glass card background base tone: auto (desktop white, mobile gray) | white (light glass) | gray (smoky dark glass; mobile default)"));
 
             RegisterDefault(cfg, "compactLandingCards", false, ConfigDoc.Of(
                 "使用更小的紧凑样式显示落点怪物攻击概率框（缩小字号、内边距、行距与最大宽高，保留完整信息）",

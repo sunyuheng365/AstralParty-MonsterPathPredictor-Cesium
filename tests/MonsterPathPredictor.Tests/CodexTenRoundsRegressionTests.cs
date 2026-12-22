@@ -1549,8 +1549,7 @@ namespace MonsterPathPredictor.Tests
         [Fact]
         public void R8_ConfigRollbackPreservesSecondConcurrentExternalEditAndComments()
         {
-            // R8-H7: External edit E1 arrives before primary File.Replace, AND external edit E2 (with custom _comments!)
-            // arrives BETWEEN primary File.Replace and rollback -> rollback MUST NOT overwrite E2!
+            // A second external edit during conflict resolution must survive with all comments.
             string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "mpp_r8_rb_" + System.Guid.NewGuid().ToString("N"));
             System.IO.Directory.CreateDirectory(tempDir);
             try
@@ -1566,10 +1565,8 @@ namespace MonsterPathPredictor.Tests
                 string e1Json = "{\"_comments\":{\"enabled\":{\"zh\":\"E1开关\"}},\"configVersion\":3,\"pickerHotkey\":\"F10\",\"clearHotkey\":\"Escape\",\"fontSize\":22,\"lineWidth\":4.5}";
                 string e2Json = "{\"_comments\":{\"enabled\":{\"zh\":\"E2最新注释\",\"en\":\"E2 latest comment\"}},\"configVersion\":3,\"pickerHotkey\":\"F10\",\"clearHotkey\":\"Escape\",\"fontSize\":28,\"lineWidth\":4.5,\"customE2\":\"must-survive\"}";
 
-                // Inject E1 directly into disk AFTER initial load (so adapter's _lastValidatedText is stale!),
-                // and hook between primary File.Replace and rollback to simulate E2 arriving mid-conflict!
                 bool injectedE2 = false;
-                MonsterPathPredictor.Config.PredictorConfig.TestHookAfterPrimaryReplaceBeforeRollback = p =>
+                MonsterPathPredictor.Config.PredictorConfig.TestHookOnConflict = p =>
                 {
                     if (!injectedE2)
                     {
@@ -1582,7 +1579,6 @@ namespace MonsterPathPredictor.Tests
                 var adapter = (IConfigStore)getAdapter.Invoke(null, new object[] { cfg });
                 long revBeforeE1 = adapter.StoreRevision;
                 adapter.Set("lineWidth", 6.5f);
-                // Now write E1 on disk (between preflight read and File.Replace!)
                 System.IO.File.WriteAllText(cfgPath, e1Json);
                 bool saved = adapter.TrySaveIfRevisionMatches(revBeforeE1, onlyIfDirty: false, out bool conflict, out bool reloadFailed, out _);
                 Assert.True(injectedE2);
@@ -1597,7 +1593,7 @@ namespace MonsterPathPredictor.Tests
             }
             finally
             {
-                MonsterPathPredictor.Config.PredictorConfig.TestHookAfterPrimaryReplaceBeforeRollback = null;
+                MonsterPathPredictor.Config.PredictorConfig.TestHookOnConflict = null;
                 CesiumLoader.SDK.Configuration.ModConfig.ClearCache();
                 MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
                 try { System.IO.Directory.Delete(tempDir, recursive: true); } catch { }
@@ -1747,7 +1743,7 @@ namespace MonsterPathPredictor.Tests
         }
 
         [Fact]
-        public void R9_ConfigFixes_NumericEquality_MandatoryLock_FileLockFallback_And_Rollback1177Recovery()
+        public void R9_ConfigFixes_NumericEquality_StageVerification_RollbackAndRestartRecovery()
         {
             // R9-M4: Exact 64-bit long comparison, nonfinite rejection, bounded finite float precision.
             Assert.False(MonsterPathPredictor.Config.PredictorConfig.JsonValuesEqual(9007199254740992L, 9007199254740993L));
@@ -1760,13 +1756,11 @@ namespace MonsterPathPredictor.Tests
 
             string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "mpp_r9_cfg_" + System.Guid.NewGuid().ToString("N"));
             System.IO.Directory.CreateDirectory(tempDir);
-            int savedTimeout = MonsterPathPredictor.Config.PredictorConfig.TestConfigLockTimeoutMs;
             try
             {
                 string cfgPath = System.IO.Path.Combine(tempDir, "config.json");
                 string modId = "TestMppR9_" + System.Guid.NewGuid().ToString("N");
                 MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
-                MonsterPathPredictor.Config.PredictorConfig.TestConfigLockTimeoutMs = 60;
 
                 var cfg = CesiumLoader.SDK.Configuration.ModConfig.ForModId(modId, tempDir);
                 MonsterPathPredictor.Config.PredictorConfig.Load(cfg, isInitial: true, out bool initOk);
@@ -1776,72 +1770,36 @@ namespace MonsterPathPredictor.Tests
                 var adapter = (IConfigStore)getAdapter.Invoke(null, new object[] { cfg });
                 string beforeLockText = System.IO.File.ReadAllText(cfgPath);
 
-                // R9-H8 (Part A): Named mutex held by another thread MUST abort save retryably (NOT run unprotected!).
-                var adapterType = adapter.GetType();
-                string mutexName = (string)adapterType.GetMethod("ComputeConfigMutexName", BindingFlags.Static | BindingFlags.NonPublic).Invoke(null, new object[] { cfgPath });
-                using (var acquiredEvt = new System.Threading.ManualResetEventSlim(false))
-                using (var releaseEvt = new System.Threading.ManualResetEventSlim(false))
+                var revision = adapter.StoreRevision;
+                adapter.Set("fontSize", 26);
+                MonsterPathPredictor.Config.PredictorConfig.TestAfterStageWrite = stage =>
+                    System.IO.File.WriteAllText(stage, "{");
+                Assert.False(adapter.TrySaveIfRevisionMatches(revision, false, out _, out _, out _));
+                Assert.Equal(beforeLockText, System.IO.File.ReadAllText(cfgPath));
+                MonsterPathPredictor.Config.PredictorConfig.TestAfterStageWrite = null;
+                bool betweenMoves = false;
+                MonsterPathPredictor.Config.PredictorConfig.TestBeforePublish = path =>
                 {
-                    var holder = new System.Threading.Thread(() =>
-                    {
-                        using (var m = new System.Threading.Mutex(false, mutexName))
-                        {
-                            m.WaitOne();
-                            acquiredEvt.Set();
-                            releaseEvt.Wait(3000);
-                            m.ReleaseMutex();
-                        }
-                    });
-                    holder.Start();
-                    Assert.True(acquiredEvt.Wait(2000));
-                    long rev1 = adapter.StoreRevision;
-                    adapter.Set("fontSize", 26);
-                    bool savedWhileLocked = adapter.TrySaveIfRevisionMatches(rev1, onlyIfDirty: false, out bool c1, out bool rf1, out _);
-                    Assert.False(savedWhileLocked);
-                    Assert.False(c1);
-                    Assert.False(rf1);
-                    Assert.Equal(beforeLockText, System.IO.File.ReadAllText(cfgPath));
-                    releaseEvt.Set();
-                    Assert.True(holder.Join(2000));
-                }
-
-                // R9-H8 (Part B): Tested file-lock fallback aborts when lock file is held and succeeds once released!
-                MonsterPathPredictor.Config.PredictorConfig.TestForceFileLockFallback = true;
-                using (var heldLockFs = new System.IO.FileStream(cfgPath + ".mpp.lock", System.IO.FileMode.OpenOrCreate, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None))
-                {
-                    long rev2 = adapter.StoreRevision;
-                    bool savedUnderFileLock = adapter.TrySaveIfRevisionMatches(rev2, onlyIfDirty: false, out _, out _, out _);
-                    Assert.False(savedUnderFileLock);
-                    Assert.Equal(beforeLockText, System.IO.File.ReadAllText(cfgPath));
-                }
-                long rev3 = adapter.StoreRevision;
-                Assert.True(adapter.TrySaveIfRevisionMatches(rev3, onlyIfDirty: false, out _, out _, out _));
-                MonsterPathPredictor.Config.PredictorConfig.TestForceFileLockFallback = false;
-
-                // R9-H9: Simulated Windows error-1177 failure during rollback MUST restore config.json (never leave it missing!).
-                string e1Json = "{\"configVersion\":3,\"pickerHotkey\":\"F10\",\"clearHotkey\":\"Escape\",\"fontSize\":21,\"lineWidth\":4.5}";
-                long revBeforeConflict = adapter.StoreRevision;
-                adapter.Set("lineWidth", 7.0f);
-                System.IO.File.WriteAllText(cfgPath, e1Json);
-                MonsterPathPredictor.Config.PredictorConfig.TestHookRollbackReplaceOverride = (src, dst, bak) =>
-                {
-                    // Simulate ReplaceFileW error 1177: destination moved to backup, leaving dst missing, then failure!
-                    if (System.IO.File.Exists(dst)) System.IO.File.Move(dst, bak);
-                    throw new System.IO.IOException("Simulated Windows ReplaceFileW error 1177");
+                    betweenMoves = !System.IO.File.Exists(path) && System.IO.File.Exists(path + ".mpp.mobile.bak");
+                    throw new System.IO.IOException("Interrupted before publication");
                 };
-                bool saved1177 = adapter.TrySaveIfRevisionMatches(revBeforeConflict, onlyIfDirty: false, out _, out bool rf1177, out _);
-                MonsterPathPredictor.Config.PredictorConfig.TestHookRollbackReplaceOverride = null;
-                Assert.False(saved1177);
-                Assert.True(rf1177);
-                Assert.True(System.IO.File.Exists(cfgPath)); // Public config.json MUST NOT be left missing!
-                Assert.Equal(e1Json, System.IO.File.ReadAllText(cfgPath)); // E1 restored intact!
+                Assert.False(adapter.TrySaveIfRevisionMatches(revision, false, out _, out _, out _));
+                Assert.True(betweenMoves);
+                Assert.Equal(beforeLockText, System.IO.File.ReadAllText(cfgPath));
+                MonsterPathPredictor.Config.PredictorConfig.TestBeforePublish = null;
+                Assert.True(adapter.TrySaveIfRevisionMatches(revision, false, out _, out _, out _));
+                Assert.Single(System.IO.Directory.GetFiles(tempDir));
+
+                // Startup after a process exit in the same interval.
+                string committed = System.IO.File.ReadAllText(cfgPath);
+                System.IO.File.Move(cfgPath, cfgPath + ".mpp.mobile.bak");
+                MonsterPathPredictor.Config.PredictorConfig.Load(cfg, false, out bool recovered);
+                Assert.True(recovered);
+                Assert.Equal(committed, System.IO.File.ReadAllText(cfgPath));
+                Assert.Single(System.IO.Directory.GetFiles(tempDir));
             }
             finally
             {
-                MonsterPathPredictor.Config.PredictorConfig.TestConfigLockTimeoutMs = savedTimeout;
-                MonsterPathPredictor.Config.PredictorConfig.TestForceFileLockFallback = false;
-                MonsterPathPredictor.Config.PredictorConfig.TestHookRollbackReplaceOverride = null;
-                MonsterPathPredictor.Config.PredictorConfig.TestHookAfterPrimaryReplaceBeforeRollback = null;
                 CesiumLoader.SDK.Configuration.ModConfig.ClearCache();
                 MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
                 try { System.IO.Directory.Delete(tempDir, recursive: true); } catch { }
@@ -2014,7 +1972,7 @@ namespace MonsterPathPredictor.Tests
         }
 
         [Fact]
-        public void R10_ConfigFixes_DecimalEquality_MandatoryJournal_And_CrashReconciliationV2()
+        public void R10_ConfigFixes_DecimalEquality_NoNewJournals_And_LegacyCrashReconciliationV2()
         {
             // R10-L1: Decimal vs long exact comparison MUST NOT lose precision through double!
             Assert.False(MonsterPathPredictor.Config.PredictorConfig.JsonValuesEqual(9007199254740992L, 9007199254740993m));
@@ -2025,13 +1983,11 @@ namespace MonsterPathPredictor.Tests
 
             string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "mpp_r10_cfg_" + System.Guid.NewGuid().ToString("N"));
             System.IO.Directory.CreateDirectory(tempDir);
-            int savedTimeout = MonsterPathPredictor.Config.PredictorConfig.TestConfigLockTimeoutMs;
             try
             {
                 string cfgPath = System.IO.Path.Combine(tempDir, "config.json");
                 string modId = "TestMppR10_" + System.Guid.NewGuid().ToString("N");
                 MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
-                MonsterPathPredictor.Config.PredictorConfig.TestConfigLockTimeoutMs = 120;
 
                 var cfg = CesiumLoader.SDK.Configuration.ModConfig.ForModId(modId, tempDir);
                 MonsterPathPredictor.Config.PredictorConfig.Load(cfg, isInitial: true, out bool initOk);
@@ -2042,20 +1998,9 @@ namespace MonsterPathPredictor.Tests
                 var mHash = adapterType.GetMethod("ComputeSha256Hex", BindingFlags.Static | BindingFlags.NonPublic);
                 var mReconcile = adapterType.GetMethod("TryReconcileCrashTransactionLocked", BindingFlags.Static | BindingFlags.NonPublic);
 
-                // R10-H7: If .mpp.tx cannot be written (exclusively locked), TrySaveIfRevisionMatches MUST abort
-                // retryably WITHOUT calling File.Replace on config.json!
-                string beforeJournalLock = System.IO.File.ReadAllText(cfgPath);
-                long revBeforeLock = adapter.StoreRevision;
                 adapter.Set("fontSize", 29);
-                using (var lockedTx = new System.IO.FileStream(cfgPath + ".mpp.tx", System.IO.FileMode.OpenOrCreate, System.IO.FileAccess.ReadWrite, System.IO.FileShare.None))
-                {
-                    bool savedBlocked = adapter.TrySaveIfRevisionMatches(revBeforeLock, onlyIfDirty: false, out bool cBlk, out bool rfBlk, out _);
-                    Assert.False(savedBlocked);
-                    Assert.False(cBlk);
-                    Assert.False(rfBlk);
-                    Assert.Equal(beforeJournalLock, System.IO.File.ReadAllText(cfgPath));
-                }
-                if (System.IO.File.Exists(cfgPath + ".mpp.tx")) System.IO.File.Delete(cfgPath + ".mpp.tx");
+                Assert.True(adapter.TrySaveIfRevisionMatches(adapter.StoreRevision, false, out _, out _, out _));
+                Assert.Single(System.IO.Directory.GetFiles(tempDir));
 
                 // R10-H6 (Case A — post-Phase-1 crash): Primary .bak already consumed (restored E1 to public),
                 // newer external edit E2 sitting in .rb.bak -> reconciler MUST promote E2 to public and retire .mpp.tx!
@@ -2090,7 +2035,6 @@ namespace MonsterPathPredictor.Tests
             }
             finally
             {
-                MonsterPathPredictor.Config.PredictorConfig.TestConfigLockTimeoutMs = savedTimeout;
                 CesiumLoader.SDK.Configuration.ModConfig.ClearCache();
                 MonsterPathPredictor.Config.PredictorConfig.ResetCoordinatorForTests();
                 try { System.IO.Directory.Delete(tempDir, recursive: true); } catch { }

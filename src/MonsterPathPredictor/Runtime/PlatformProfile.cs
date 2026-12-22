@@ -14,9 +14,9 @@ namespace MonsterPathPredictor.Runtime
     {
         private static readonly object ClockLock = new object();
         private static bool _clockInitialized;
-        private static uint _lastTickCount;
-        private static long _accumulatedMs;
-        internal static Func<int> TestTickCountProvider;
+        private static long _lastUtcTicks;
+        private static long _elapsedTicks;
+        internal static Func<long> TestUtcTicksProvider;
 
         private static bool _platformProbed;
         private static int _cachedRuntimePlatform = -1;
@@ -36,12 +36,12 @@ namespace MonsterPathPredictor.Runtime
             TestOverrideIsIos = null;
             TestOverrideIsMobile = null;
             TestOverrideIsTouchScreen = null;
-            TestTickCountProvider = null;
+            TestUtcTicksProvider = null;
             lock (ClockLock)
             {
                 _clockInitialized = false;
-                _lastTickCount = 0;
-                _accumulatedMs = 0;
+                _lastUtcTicks = 0;
+                _elapsedTicks = 0;
             }
         }
 
@@ -148,32 +148,19 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
-        /// <summary>
-        /// Monotonic wall-clock-independent seconds unaffected by Unity Time.timeScale or NTP adjustments.
-        /// Accumulates wrap-safe unsigned 32-bit Environment.TickCount deltas into a 64-bit millisecond counter
-        /// without touching System.Diagnostics.Stopwatch.
-        /// </summary>
+        // Rebase on every sample, including a backward clock correction. The next
+        // positive tick advances timers immediately, without waiting for UTC to catch up.
         public static double MonotonicSeconds()
         {
-            long totalMs;
             lock (ClockLock)
             {
-                uint now = unchecked((uint)(TestTickCountProvider != null ? TestTickCountProvider() : Environment.TickCount));
-                if (!_clockInitialized)
-                {
-                    _clockInitialized = true;
-                    _lastTickCount = now;
-                    _accumulatedMs = 0;
-                }
-                else
-                {
-                    uint delta = unchecked(now - _lastTickCount);
-                    _accumulatedMs += delta;
-                    _lastTickCount = now;
-                }
-                totalMs = _accumulatedMs;
+                long now = TestUtcTicksProvider != null ? TestUtcTicksProvider() : DateTime.UtcNow.Ticks;
+                if (_clockInitialized && now > _lastUtcTicks)
+                    _elapsedTicks += now - _lastUtcTicks;
+                _lastUtcTicks = now;
+                _clockInitialized = true;
+                return _elapsedTicks / (double)TimeSpan.TicksPerSecond;
             }
-            return totalMs / 1000.0;
         }
     }
 }

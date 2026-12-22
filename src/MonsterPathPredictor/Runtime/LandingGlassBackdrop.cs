@@ -253,7 +253,7 @@ namespace MonsterPathPredictor.Runtime
                 DisposeCachedNineSlice(cached);
             }
 
-            float now = float.IsNaN(currentTime) ? ReadUnscaledTimeSafe() : currentTime;
+            float now = float.IsNaN(currentTime) ? (float)PlatformProfile.MonotonicSeconds() : currentTime;
             if (_nineSliceUploadCooldownUntil.TryGetValue(key, out float retryAfter) && now < retryAfter)
             {
                 return null;
@@ -296,10 +296,6 @@ namespace MonsterPathPredictor.Runtime
             bool transferred = false;
             try
             {
-                tex = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: false);
-                tex.wrapMode = TextureWrapMode.Clamp;
-                tex.filterMode = FilterMode.Bilinear;
-
                 // Flip top-down Core RGBA buffer to Unity's bottom-up SetPixels32 convention
                 // so the bright iOS top specular rim sits at the TOP of the card and shadow at the BOTTOM.
                 var pixels = new Color32[w * h];
@@ -315,8 +311,7 @@ namespace MonsterPathPredictor.Runtime
                         pixels[dstRow + x] = new Color32(src[si], src[si + 1], src[si + 2], src[si + 3]);
                     }
                 }
-                tex.SetPixels32(pixels);
-                tex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
+                UploadTexture(ref tex, w, h, pixels);
 
                 ntex = new NTexture(tex);
                 ntex.destroyMethod = DestroyMethod.None;
@@ -379,8 +374,7 @@ namespace MonsterPathPredictor.Runtime
         public void SuspendLiveBackdrop(float cooldownSeconds)
         {
             ReleaseLiveBackdrop();
-            float now = 0f;
-            try { now = ReadUnscaledTimeSafe(); } catch { }
+            float now = (float)PlatformProfile.MonotonicSeconds();
             float until = now + Math.Max(1f, cooldownSeconds);
             if (until > _disabledUntilTime) _disabledUntilTime = until;
         }
@@ -409,73 +403,188 @@ namespace MonsterPathPredictor.Runtime
                 }
                 else
                 {
-                    try { _disabledUntilTime = ReadUnscaledTimeSafe() + 10f; } catch { _disabledUntilTime = float.PositiveInfinity; }
+                    _disabledUntilTime = (float)PlatformProfile.MonotonicSeconds() + 10f;
                 }
                 return false;
             }
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static float ReadUnscaledTimeSafe()
+        private static void UploadTexture(ref Texture2D tex, int w, int h, Color32[] pixels)
         {
-            try { return ReadUnscaledTimeCore(); } catch { return 0f; }
+            tex = new Texture2D(w, h, TextureFormat.RGBA32, mipChain: false);
+            tex.wrapMode = TextureWrapMode.Clamp;
+            tex.filterMode = FilterMode.Bilinear;
+            tex.SetPixels32(pixels);
+            tex.Apply(updateMipmaps: false, makeNoLongerReadable: true);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static float ReadUnscaledTimeCore() => Time.unscaledTime;
+        private static bool ReadUrpComposition(Camera mainCamera, int uiLayer)
+        {
+            var urpData = mainCamera.GetComponent("UniversalAdditionalCameraData");
+            if (ReferenceEquals(urpData, null) || urpData == null) return true;
+
+            var t = urpData.GetType();
+            // Overlay cameras (renderType != 0) cannot be independently replicated via Base Camera.CopyFrom.
+            var rtProp = t.GetProperty("renderType", BindingFlags.Public | BindingFlags.Instance);
+            if (rtProp != null)
+            {
+                object rtVal = rtProp.GetValue(urpData, null);
+                if (rtVal != null && Convert.ToInt32(rtVal) != 0) return false;
+            }
+
+            // Explicit URP renderer index (>= 0) only matches a fresh helper camera if it equals the URP asset's
+            // configured default renderer index (m_DefaultRendererIndex); -1 always uses the asset default.
+            var idxField = t.GetField("m_RendererIndex", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+            if (idxField != null)
+            {
+                object idxVal = idxField.GetValue(urpData);
+                if (idxVal != null)
+                {
+                    int camRendererIdx = Convert.ToInt32(idxVal);
+                    if (camRendererIdx >= 0)
+                    {
+                        var pipeline = GraphicsSettings.currentRenderPipeline;
+                        if (ReferenceEquals(pipeline, null) || pipeline == null) return false;
+                        var defField = pipeline.GetType().GetField("m_DefaultRendererIndex", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
+                        if (defField == null) return false;
+                        object defVal = defField.GetValue(pipeline);
+                        if (defVal == null || Convert.ToInt32(defVal) != camRendererIdx) return false;
+                    }
+                }
+            }
+
+            // If the base camera stacks non-UI overlay cameras, a single CopyFrom capture would miss their board output.
+            var stackProp = t.GetProperty("cameraStack", BindingFlags.Public | BindingFlags.Instance);
+            if (stackProp != null && stackProp.GetValue(urpData, null) is IEnumerable stack)
+            {
+                int uiMask = uiLayer >= 0 ? (1 << uiLayer) : 0;
+                foreach (object item in stack)
+                {
+                    if (HasNonUiOverlay(item as Camera, uiMask)) return false;
+                }
+            }
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool HasNonUiOverlay(Camera overlay, int uiMask) =>
+            overlay != null && overlay.enabled && (overlay.cullingMask & ~uiMask) != 0;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static int ReadUiLayer() => LayerMask.NameToLayer(StageCamera.LayerName);
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ReadCameraPose(Camera camera, out Vector3 position, out Quaternion rotation,
+            out float fov, out bool ortho, out float size, out float aspect)
+        {
+            var transform = camera.transform;
+            position = transform.position;
+            rotation = transform.rotation;
+            fov = camera.fieldOfView;
+            ortho = camera.orthographic;
+            size = camera.orthographicSize;
+            aspect = camera.aspect;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void CreateCaptureCamera(ref GameObject go)
+        {
+            go = new GameObject("MonsterPathPredictor.GlassBackdropCam");
+            go.hideFlags = HideFlags.HideAndDontSave;
+            var cam = go.AddComponent<Camera>();
+            cam.enabled = false;
+            _captureCamGo = go;
+            _captureCam = cam;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void ConfigureCaptureCamera(Camera mainCamera, float camAspect, int uiLayer)
+        {
+            _captureCam.CopyFrom(mainCamera);
+            _captureCam.enabled = false;
+            _captureCam.allowMSAA = false;
+            _captureCam.allowHDR = false;
+            _captureCam.rect = new Rect(0f, 0f, 1f, 1f);
+            // Preserve the source camera's actual projection aspect (including fixed-aspect cameras) (Astra R13 M3).
+            _captureCam.aspect = camAspect;
+            if (uiLayer >= 0) _captureCam.cullingMask &= ~(1 << uiLayer);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void RenderCapture()
+        {
+            _captureCam.targetTexture = _captureRt;
+            _captureCam.Render();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static RenderTexture ActiveTarget() => RenderTexture.active;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void SetActiveTarget(RenderTexture rt) => RenderTexture.active = rt;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void BlitCapture(bool isCrispPrism, bool isStrongBlur)
+        {
+            // Pure hardware bilinear blur pyramid: works identically on DX11/DX12/GLES3/Vulkan with
+            // zero custom shader uniform dependencies or shader-stripping risk.
+            if (isCrispPrism)
+            {
+                // Liquid Glass Enhanced: crisp unblurred board copy for clear lens refraction + dispersion.
+                Graphics.Blit(_captureRt, _finalRt);
+            }
+            else if (isStrongBlur)
+            {
+                // Frosted Glass & Gaussian Blur: strong smooth multi-pass blur pyramid.
+                Graphics.Blit(_captureRt, _pyr1Rt);
+                Graphics.Blit(_pyr1Rt, _pyr2Rt);
+                Graphics.Blit(_pyr2Rt, _finalRt);
+            }
+            else
+            {
+                // Liquid Glass: lighter optical softening (HTML `soft`) before edge refraction.
+                Graphics.Blit(_captureRt, _pyr1Rt);
+                Graphics.Blit(_pyr1Rt, _finalRt);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool AllocateTarget(ref RenderTexture created, int width, int height, int depthBits,
+            RenderTextureFormat requestedFormat, bool requireExactFormat, out bool formatSubstituted)
+        {
+            formatSubstituted = false;
+            created = new RenderTexture(width, height, depthBits, requestedFormat);
+            created.hideFlags = HideFlags.HideAndDontSave;
+            created.wrapMode = TextureWrapMode.Clamp;
+            created.filterMode = FilterMode.Bilinear;
+            if (!created.Create() || !created.IsCreated())
+            {
+                return false;
+            }
+            // Verify concrete GPU format AFTER Create() when an exact alpha-free format is required,
+            // because Unity's constructor can silently substitute an alpha-bearing compatible format (e.g. ARGB32)!
+            if (requireExactFormat && created.format != requestedFormat)
+            {
+                formatSubstituted = true;
+                return false;
+            }
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ReleaseTarget(RenderTexture rt)
+        {
+            if (rt != null && rt.IsCreated()) rt.Release();
+        }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static bool IsUrpCompositionSupported(Camera mainCamera, int uiLayer)
         {
             try
             {
-                var urpData = mainCamera.GetComponent("UniversalAdditionalCameraData");
-                if (ReferenceEquals(urpData, null) || urpData == null) return true;
-
-                var t = urpData.GetType();
-                // Overlay cameras (renderType != 0) cannot be independently replicated via Base Camera.CopyFrom.
-                var rtProp = t.GetProperty("renderType", BindingFlags.Public | BindingFlags.Instance);
-                if (rtProp != null)
-                {
-                    object rtVal = rtProp.GetValue(urpData, null);
-                    if (rtVal != null && Convert.ToInt32(rtVal) != 0) return false;
-                }
-
-                // Explicit URP renderer index (>= 0) only matches a fresh helper camera if it equals the URP asset's
-                // configured default renderer index (m_DefaultRendererIndex); -1 always uses the asset default.
-                var idxField = t.GetField("m_RendererIndex", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
-                if (idxField != null)
-                {
-                    object idxVal = idxField.GetValue(urpData);
-                    if (idxVal != null)
-                    {
-                        int camRendererIdx = Convert.ToInt32(idxVal);
-                        if (camRendererIdx >= 0)
-                        {
-                            var pipeline = GraphicsSettings.currentRenderPipeline;
-                            if (ReferenceEquals(pipeline, null) || pipeline == null) return false;
-                            var defField = pipeline.GetType().GetField("m_DefaultRendererIndex", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance);
-                            if (defField == null) return false;
-                            object defVal = defField.GetValue(pipeline);
-                            if (defVal == null || Convert.ToInt32(defVal) != camRendererIdx) return false;
-                        }
-                    }
-                }
-
-                // If the base camera stacks non-UI overlay cameras, a single CopyFrom capture would miss their board output.
-                var stackProp = t.GetProperty("cameraStack", BindingFlags.Public | BindingFlags.Instance);
-                if (stackProp != null && stackProp.GetValue(urpData, null) is IEnumerable stack)
-                {
-                    int uiMask = uiLayer >= 0 ? (1 << uiLayer) : 0;
-                    foreach (object item in stack)
-                    {
-                        if (item is Camera overlayCam && overlayCam != null && overlayCam.enabled)
-                        {
-                            if ((overlayCam.cullingMask & ~uiMask) != 0) return false;
-                        }
-                    }
-                }
-                return true;
+                return ReadUrpComposition(mainCamera, uiLayer);
             }
             catch (Exception ex)
             {
@@ -546,7 +655,7 @@ namespace MonsterPathPredictor.Runtime
         [MethodImpl(MethodImplOptions.NoInlining)]
         private bool TryUpdateLiveBackdropCore(Camera mainCamera, LandingCardVisualStyle norm, float stageW, float stageH)
         {
-            float now = ReadUnscaledTimeSafe();
+            float now = (float)PlatformProfile.MonotonicSeconds();
             if (now < _disabledUntilTime)
             {
                 return false;
@@ -581,12 +690,8 @@ namespace MonsterPathPredictor.Runtime
 
             try
             {
-                Vector3 camPos = mainCamera.transform.position;
-                Quaternion camRot = mainCamera.transform.rotation;
-                float camFov = mainCamera.fieldOfView;
-                bool camOrtho = mainCamera.orthographic;
-                float camOrthoSize = mainCamera.orthographicSize;
-                float rawCamAspect = mainCamera.aspect;
+                ReadCameraPose(mainCamera, out var camPos, out var camRot, out float camFov,
+                    out bool camOrtho, out float camOrthoSize, out float rawCamAspect);
                 float camAspect = (!float.IsNaN(rawCamAspect) && !float.IsInfinity(rawCamAspect) && rawCamAspect > 0.01f)
                     ? rawCamAspect
                     : (vpW / Math.Max(1f, vpH));
@@ -670,7 +775,7 @@ namespace MonsterPathPredictor.Runtime
                     return HasLiveBackdrop;
                 }
 
-                int uiLayer = LayerMask.NameToLayer(StageCamera.LayerName);
+                int uiLayer = ReadUiLayer();
                 bool needUrpRevalidate = camRefChanged || uiLayer != _cachedUrpCheckUiLayer || (now - _cachedUrpCheckTime) >= 1.0f;
                 if (needUrpRevalidate)
                 {
@@ -818,12 +923,7 @@ namespace MonsterPathPredictor.Runtime
                     bool attached = false;
                     try
                     {
-                        go = new GameObject("MonsterPathPredictor.GlassBackdropCam");
-                        go.hideFlags = HideFlags.HideAndDontSave;
-                        var cam = go.AddComponent<Camera>();
-                        cam.enabled = false;
-                        _captureCamGo = go;
-                        _captureCam = cam;
+                        CreateCaptureCamera(ref go);
                         attached = true;
                     }
                     finally
@@ -835,53 +935,19 @@ namespace MonsterPathPredictor.Runtime
                     }
                 }
 
-                _captureCam.CopyFrom(mainCamera);
-                _captureCam.enabled = false;
-                _captureCam.allowMSAA = false;
-                _captureCam.allowHDR = false;
-                _captureCam.rect = new Rect(0f, 0f, 1f, 1f);
-                // Preserve the source camera's actual projection aspect (including fixed-aspect cameras) (Astra R13 M3).
-                _captureCam.aspect = camAspect;
-                if (uiLayer >= 0) _captureCam.cullingMask &= ~(1 << uiLayer);
+                ConfigureCaptureCamera(mainCamera, camAspect, uiLayer);
 
                 // Save/restore RenderTexture.active across BOTH Camera.Render() and Graphics.Blit().
-                var prevActiveRt = RenderTexture.active;
+                var prevActiveRt = ActiveTarget();
                 try
                 {
-                    _captureCam.targetTexture = _captureRt;
-                    try
-                    {
-                        _captureCam.Render();
-                    }
-                    finally
-                    {
-                        _captureCam.targetTexture = null;
-                    }
-
-                    // Pure hardware bilinear blur pyramid: works identically on DX11/DX12/GLES3/Vulkan with
-                    // zero custom shader uniform dependencies or shader-stripping risk.
-                    if (isCrispPrism)
-                    {
-                        // Liquid Glass Enhanced: crisp unblurred board copy for clear lens refraction + dispersion.
-                        Graphics.Blit(_captureRt, _finalRt);
-                    }
-                    else if (isStrongBlur)
-                    {
-                        // Frosted Glass & Gaussian Blur: strong smooth multi-pass blur pyramid.
-                        Graphics.Blit(_captureRt, _pyr1Rt);
-                        Graphics.Blit(_pyr1Rt, _pyr2Rt);
-                        Graphics.Blit(_pyr2Rt, _finalRt);
-                    }
-                    else
-                    {
-                        // Liquid Glass: lighter optical softening (HTML `soft`) before edge refraction.
-                        Graphics.Blit(_captureRt, _pyr1Rt);
-                        Graphics.Blit(_pyr1Rt, _finalRt);
-                    }
+                    try { RenderCapture(); }
+                    finally { ClearCameraTargetCore(_captureCam); }
+                    BlitCapture(isCrispPrism, isStrongBlur);
                 }
                 finally
                 {
-                    RenderTexture.active = prevActiveRt;
+                    SetActiveTarget(prevActiveRt);
                 }
 
                 // Publish NTexture wrapper ONLY after render & blur passes succeeded cleanly.
@@ -1056,21 +1122,8 @@ namespace MonsterPathPredictor.Runtime
             bool published = false;
             try
             {
-                created = new RenderTexture(width, height, depthBits, requestedFormat);
-                created.hideFlags = HideFlags.HideAndDontSave;
-                created.wrapMode = TextureWrapMode.Clamp;
-                created.filterMode = FilterMode.Bilinear;
-                if (!created.Create() || !created.IsCreated())
-                {
-                    return false;
-                }
-                // Verify concrete GPU format AFTER Create() when an exact alpha-free format is required,
-                // because Unity's constructor can silently substitute an alpha-bearing compatible format (e.g. ARGB32)!
-                if (requireExactFormat && created.format != requestedFormat)
-                {
-                    formatSubstituted = true;
-                    return false;
-                }
+                if (!AllocateTarget(ref created, width, height, depthBits, requestedFormat,
+                    requireExactFormat, out formatSubstituted)) return false;
                 var previous = rt;
                 rt = created;
                 storedReqFormat = requestedFormat;
@@ -1192,11 +1245,11 @@ namespace MonsterPathPredictor.Runtime
         {
             try
             {
-                if (RenderTexture.active == rt) RenderTexture.active = null;
+                if (ActiveTarget() == rt) SetActiveTarget(null);
             }
             catch { }
-            try { if (rt != null && rt.IsCreated()) rt.Release(); } catch { }
-            try { if (rt != null) UnityEngine.Object.Destroy(rt); } catch { }
+            try { ReleaseTarget(rt); } catch { }
+            try { DestroyUnityObjectCore(rt); } catch { }
         }
     }
 

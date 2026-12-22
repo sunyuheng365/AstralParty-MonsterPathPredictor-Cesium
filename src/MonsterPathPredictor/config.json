@@ -19,6 +19,7 @@
   "clearHotkey": "Escape",
   "excludedPlayerBuffIds": "",
   "landingCardStyle": "default",
+  "landingCardGlassTone": "auto",
   "compactLandingCards": false,
   "dashLength": 12.0,
   "gapLength": 8.0,
@@ -33,136 +34,174 @@
   "guideRedColor": "#FF5252FA",
   "guideBlueColor": "#42ADFFFA",
   "_comments": {
+    "configVersion": {
+      "zh-Hans": "内部配置架构版本号（自动迁移用，请勿手动修改）",
+      "zh-Hant": "內部設定架構版本號（自動遷移用，請勿手動修改）",
+      "en": "Internal config schema version for one-time migrations"
+    },
     "enabled": {
       "zh-Hans": "是否启用怪物寻路预测模组",
+      "zh-Hant": "是否啟用怪物尋路預測模組",
       "en": "Enable the Monster Path Predictor mod"
     },
     "previewSteps": {
       "zh-Hans": "点击怪物后向前延伸预测的格数 X（范围 1-30，默认 12）",
+      "zh-Hant": "點擊怪物後向前延伸預測的格數 X（範圍 1-30，預設 12）",
       "en": "Number of tiles (X) to forecast ahead from the selected monster (1-30, default 12)"
     },
     "clickRadius": {
       "zh-Hans": "点击怪物模型外缘时的容差半径（像素，8-120；点在模型内部直接命中）",
+      "zh-Hant": "點擊怪物模型外緣時的容差半徑（像素，8-120；點在模型內部直接命中）",
       "en": "Near-miss tolerance radius outside monster sprite bounds in pixels (8-120)"
     },
     "clearOnEmptyClick": {
       "zh-Hans": "点击棋盘空白处时是否取消当前选中的怪物（默认 false：路线常驻跟踪，直到再次点击该怪/点击其他怪/怪物死亡或按清除键）",
+      "zh-Hant": "點擊棋盤空白處時是否取消目前選中的怪物（預設 false：路線常駐追蹤，直到再次點擊該怪/點擊其他怪/怪物死亡或按清除鍵）",
       "en": "Clear selected monster when clicking empty board space (default false: stay locked until re-clicked, switched, or dead)"
     },
     "showReasonTag": {
       "zh-Hans": "在岔路口旁显示简短判定依据（如 起步·红箭 / 追P1·距2 / 掉头平分）",
+      "zh-Hant": "在岔路口旁顯示簡短判定依據（如 起步·紅箭 / 追P1·距2 / 掉頭平分）",
       "en": "Show concise decision tags at forks"
     },
     "showStepNumbers": {
       "zh-Hans": "沿预测路径每格显示正计数步数（起点 0，依次递增至终点 X 格）",
+      "zh-Hant": "沿預測路徑每格顯示正計數步數（起點 0，依序遞增至終點 X 格）",
       "en": "Show forward step numbers (0 at start up to X at endpoint) on each predicted tile"
     },
     "showDeterministicPercent": {
       "zh-Hans": "岔路口只有唯一确定方向时是否也显示 100%（多分支时始终显示百分比）",
+      "zh-Hant": "岔路口只有唯一確定方向時是否也顯示 100%（多分支時始終顯示百分比）",
       "en": "Also show 100% at deterministic forks (multi-branch forks always show percentages)"
     },
     "showLandingThreatHints": {
       "zh-Hans": "己方掷完骰子选择落点时，在每个可选落点旁自动显示会被怪物追击攻击的概率提示",
+      "zh-Hant": "己方擲完骰子選擇落點時，在每個可選落點旁自動顯示會被怪物追擊攻擊的機率提示",
       "en": "Automatically display per-tile monster attack probability hints next to each selectable landing tile after rolling dice"
     },
     "hideDirectDamageHints": {
       "zh-Hans": "在怪物攻击概率框与简标中隐藏所有直伤明细与直伤合计（保留铜盏仙鹤传送提示及直伤对格子安全/低/中/高危等级的影响）",
+      "zh-Hant": "在怪物攻擊機率框與簡標中隱藏所有直傷明細與直傷合計（保留銅盞仙鶴傳送提示及直傷對格子安全/低/中/高危等級的影響）",
       "en": "Hide all direct-damage lines and totals in landing threat cards/badges while keeping Crane teleport hints and tile severity tiers"
     },
     "showIdleAllPlayerThreats": {
       "zh-Hans": "在玩家非移动时也显示怪物对所有玩家当前位置的攻击概率（默认 false）",
+      "zh-Hant": "在玩家非移動時也顯示怪物對所有玩家目前位置的攻擊機率（預設 false）",
       "en": "Show monster attack probabilities for all players' current tiles while idle (default false)"
     },
     "hideIdleThreatsOnTeammateMove": {
       "zh-Hans": "队友移动时是否关闭常驻全员受击率提示（默认 false）",
+      "zh-Hant": "隊友移動時是否關閉常駐全員受擊率提示（預設 false）",
       "en": "Hide standing all-player threat hints while a teammate is choosing a move (default false)"
     },
     "simulateCombatOnFork": {
       "zh-Hans": "路径经过站有存活玩家的岔路口时，离开该岔路口按战后续走（红蓝箭头）推演",
+      "zh-Hant": "路徑經過站有存活玩家的岔路口時，離開該岔路口按戰後續走（紅藍箭頭）推演",
       "en": "Apply post-combat Red>Blue priority when leaving a fork occupied by a living player"
     },
     "postCombatMode": {
       "zh-Hans": "路径遭遇存活玩家后的续行策略：continue（按攻略实测：标出交战点并以半透明虚线继续按站位预测后续岔路）/ stop（在首次遇敌格截断）/ redBlue（遇敌后后续岔路一律改按红蓝箭头）",
+      "zh-Hant": "路徑遭遇存活玩家後的續行策略：continue（按攻略實測：標出交戰點並以半透明虛線繼續按站位預測後續岔路）/ stop（在首次遇敵格截斷）/ redBlue（遇敵後後續岔路一律改按紅藍箭頭）",
       "en": "Behavior after encountering a living player: continue | stop | redBlue"
     },
     "allowNonAggressiveMonsters": {
       "zh-Hans": "允许点击小偷等非普通主动攻击怪（会在顶部提示非主动怪）",
+      "zh-Hant": "允許點擊小偷等非普通主動攻擊怪（會在頂部提示非主動怪）",
       "en": "Allow selecting non-aggressive monsters (with an informational banner note)"
     },
     "pickerHotkey": {
       "zh-Hans": "打开/关闭怪物寻路面板的热键（Unity KeyCode 名称，默认 F10）",
+      "zh-Hant": "開啟/關閉怪物尋路面板的熱鍵（Unity KeyCode 名稱，預設 F10）",
       "en": "Hotkey to toggle the monster path predictor popup (Unity KeyCode name, default F10)"
     },
     "closePickerOnSelect": {
       "zh-Hans": "在选怪弹窗中点击某个怪物后是否自动关闭弹窗（默认 false，方便连续切换对比不同怪物）",
+      "zh-Hant": "在選怪彈窗中點擊某個怪物後是否自動關閉彈窗（預設 false，方便連續切換對比不同怪物）",
       "en": "Auto-close the monster picker popup after selecting a monster"
     },
     "clearHotkey": {
       "zh-Hans": "快速关闭弹窗或取消当前预览的快捷键（Unity KeyCode 名称，默认 Escape）",
+      "zh-Hant": "快速關閉彈窗或取消目前預覽的快捷鍵（Unity KeyCode 名稱，預設 Escape）",
       "en": "Hotkey to close popup or clear active preview (Unity KeyCode name, default Escape)"
     },
     "excludedPlayerBuffIds": {
       "zh-Hans": "额外排除出怪物追踪名单的玩家 Buff ID（逗号分隔，例如隐身类特殊 Buff）",
+      "zh-Hant": "額外排除出怪物追蹤名單的玩家 Buff ID（逗號分隔，例如隱身類特殊 Buff）",
       "en": "Extra comma-separated player Buff IDs excluded from monster tracking"
     },
     "landingCardStyle": {
       "zh-Hans": "【实验性】怪物攻击概率样式框材质：default（默认）/ frosted（磨砂玻璃）/ gaussian（高斯模糊）/ liquid（液态玻璃）/ liquid_enhanced（液态玻璃增强）",
+      "zh-Hant": "【實驗性】怪物攻擊機率樣式框材質：default（預設）/ frosted（磨砂玻璃）/ gaussian（高斯模糊）/ liquid（液態玻璃）/ liquid_enhanced（液態玻璃增強）",
       "en": "Experimental landing attack-probability card style: default | frosted | gaussian | liquid | liquid_enhanced"
     },
     "landingCardGlassTone": {
-      "zh-Hans": "玻璃样式框的背景基色：white（白色基调，配深色文字）/ gray（灰色基调，配浅色文字）",
-      "en": "Glass card background base tone: white (light glass) | gray (smoky dark glass)"
+      "zh-Hans": "玻璃样式框的背景基色：auto（桌面白色、移动端灰色）/ white（白色基调，配深色文字）/ gray（灰色基调，配浅色文字；移动端默认）",
+      "zh-Hant": "玻璃樣式框的背景基色：auto（桌面白色、行動端灰色）/ white（白色基調，配深色文字）/ gray（灰色基調，配淺色文字；行動端預設）",
+      "en": "Glass card background base tone: auto (desktop white, mobile gray) | white (light glass) | gray (smoky dark glass; mobile default)"
     },
     "compactLandingCards": {
       "zh-Hans": "使用更小的紧凑样式显示落点怪物攻击概率框（缩小字号、内边距、行距与最大宽高，保留完整信息）",
+      "zh-Hant": "使用更小的緊湊樣式顯示落點怪物攻擊機率框（縮小字號、內邊距、行距與最大寬高，保留完整資訊）",
       "en": "Use a smaller compact style for landing threat cards (tighter font, padding, line spacing, and max bounds)"
     },
     "dashLength": {
       "zh-Hans": "虚线单段长度（像素，范围 4-40）",
+      "zh-Hant": "虛線單段長度（像素，範圍 4-40）",
       "en": "Length of each dash segment in UI pixels (4-40)"
     },
     "gapLength": {
       "zh-Hans": "虚线间隔长度（像素，范围 2-30）",
+      "zh-Hant": "虛線間隔長度（像素，範圍 2-30）",
       "en": "Gap length between dash segments in UI pixels (2-30)"
     },
     "dashSpeed": {
       "zh-Hans": "虚线缓慢向前流动的速度（像素/秒，范围 0-150，0 为静态虚线）",
+      "zh-Hant": "虛線緩慢向前流動的速度（像素/秒，範圍 0-150，0 為靜態虛線）",
       "en": "Forward marching animation speed of dashes in px/sec (0-150, 0 = static)"
     },
     "lineWidth": {
       "zh-Hans": "虚线线条粗细（像素，范围 1.5-14）",
+      "zh-Hant": "虛線線條粗細（像素，範圍 1.5-14）",
       "en": "Stroke thickness of dashed preview lines (1.5-14)"
     },
     "heightOffset": {
       "zh-Hans": "路线与标签相对地块的 3D 高度偏移（0-5）",
+      "zh-Hant": "路線與標籤相對地塊的 3D 高度偏移（0-5）",
       "en": "3D world Y height offset above tiles (0-5)"
     },
     "fontSize": {
       "zh-Hans": "岔路口概率百分比与说明标签字号（12-36）",
+      "zh-Hant": "岔路口機率百分比與說明標籤字號（12-36）",
       "en": "Font size for fork probability badges and tags (12-36)"
     },
     "deterministicColor": {
       "zh-Hans": "确定主路线颜色（#RRGGBB 或 #RRGGBBAA）",
+      "zh-Hant": "確定主路線顏色（#RRGGBB 或 #RRGGBBAA）",
       "en": "Deterministic route color (#RRGGBB or #RRGGBBAA)"
     },
     "majorBranchColor": {
       "zh-Hans": "高概率分支路线颜色（概率 ≥ 50%，#RRGGBB 或 #RRGGBBAA）",
+      "zh-Hant": "高機率分支路線顏色（機率 ≥ 50%，#RRGGBB 或 #RRGGBBAA）",
       "en": "Major branch color (probability >= 50%, #RRGGBB or #RRGGBBAA)"
     },
     "minorBranchColor": {
       "zh-Hans": "低概率分支路线颜色（概率 < 50%，#RRGGBB 或 #RRGGBBAA）",
+      "zh-Hant": "低機率分支路線顏色（機率 < 50%，#RRGGBB 或 #RRGGBBAA）",
       "en": "Minor branch color (probability < 50%, #RRGGBB or #RRGGBBAA)"
     },
     "postCombatColor": {
       "zh-Hans": "交战后续行路线颜色（#RRGGBB 或 #RRGGBBAA）",
+      "zh-Hant": "交戰後續行路線顏色（#RRGGBB 或 #RRGGBBAA）",
       "en": "Post-combat continuation route color (#RRGGBB or #RRGGBBAA)"
     },
     "guideRedColor": {
       "zh-Hans": "岔路红箭标记颜色（#RRGGBB 或 #RRGGBBAA）",
+      "zh-Hant": "岔路紅箭標記顏色（#RRGGBB 或 #RRGGBBAA）",
       "en": "Fork red-arrow highlight color (#RRGGBB or #RRGGBBAA)"
     },
     "guideBlueColor": {
       "zh-Hans": "岔路蓝箭标记颜色（#RRGGBB 或 #RRGGBBAA）",
+      "zh-Hant": "岔路藍箭標記顏色（#RRGGBB 或 #RRGGBBAA）",
       "en": "Fork blue-arrow highlight color (#RRGGBB or #RRGGBBAA)"
     }
   }

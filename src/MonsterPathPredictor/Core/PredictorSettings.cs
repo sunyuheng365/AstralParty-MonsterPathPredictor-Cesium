@@ -296,6 +296,7 @@ namespace MonsterPathPredictor.Core
             var fallback = NormalizeLandingCardGlassTone(defaultTone);
             if (string.IsNullOrWhiteSpace(raw)) return fallback;
             string s = raw.Trim().ToLowerInvariant();
+            if (s == "auto") return fallback;
             if (s == "gray" || s == "grey" || s == "dark" || s == "1" || s == "灰色" || s == "灰")
                 return LandingCardGlassTone.Gray;
             if (s == "white" || s == "light" || s == "0" || s == "白色" || s == "白")

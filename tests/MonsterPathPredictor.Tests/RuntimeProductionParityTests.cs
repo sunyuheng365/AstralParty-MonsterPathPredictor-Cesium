@@ -1107,8 +1107,11 @@ namespace MonsterPathPredictor.Tests
             Assert.True(keepSuspended);
             Assert.True(firstSighting.Contains(867L));
 
-            // After 2.5s timeout -> expires cleanly and retires!
-            bool keepExpired = (bool)evalMethod.Invoke(tracker, new object[] { 867L, null, 1067, 0, 12.5, true, true, false, 0L });
+            // Still suspended at +2.5s (covers end-of-turn / cross-turn death + Resurrection() animations).
+            Assert.True((bool)evalMethod.Invoke(tracker, new object[] { 867L, null, 1067, 0, 12.5, true, true, false, 0L }));
+
+            // After 15.0s timeout -> expires cleanly and retires!
+            bool keepExpired = (bool)evalMethod.Invoke(tracker, new object[] { 867L, null, 1067, 0, 25.5, true, true, false, 0L });
             Assert.False(keepExpired);
 
             // Control: Phase-two Warden (MaxHp=150 >= 100) is NOT an instant-revive candidate!
@@ -5315,18 +5318,7 @@ namespace MonsterPathPredictor.Tests
                 "deterministicColor", "majorBranchColor", "minorBranchColor",
                 "postCombatColor", "guideRedColor", "guideBlueColor"
             };
-            // Packaged universal seed config.json intentionally omits platform-dependent landingCardGlassTone
-            // so fresh mobile installs default to "gray" while desktop installs default to "white" on first load.
-            string[] expectedTrailingRoot =
-            {
-                "landingCardStyle", "compactLandingCards",
-                "dashLength", "gapLength", "dashSpeed", "lineWidth", "heightOffset", "fontSize",
-                "deterministicColor", "majorBranchColor", "minorBranchColor",
-                "postCombatColor", "guideRedColor", "guideBlueColor"
-            };
-
-            // 1) Repo default config.json has new toggles default false, omits platform-dependent landingCardGlassTone,
-            //    and keeps all trailing style keys right before _comments!
+            string[] expectedTrailingRoot = expectedTrailingComments;
             string repoRoot = System.IO.Path.GetFullPath(System.IO.Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
             string cfgPath = System.IO.Path.Combine(repoRoot, "src", "MonsterPathPredictor", "config.json");
             Assert.True(System.IO.File.Exists(cfgPath), $"Missing {cfgPath}");
@@ -5339,7 +5331,7 @@ namespace MonsterPathPredictor.Tests
                 var actualTrailing = rootKeys.GetRange(rootKeys.Count - 1 - expectedTrailingRoot.Length, expectedTrailingRoot.Length);
                 Assert.Equal(expectedTrailingRoot, actualTrailing);
                 Assert.Equal("default", doc.RootElement.GetProperty("landingCardStyle").GetString());
-                Assert.False(doc.RootElement.TryGetProperty("landingCardGlassTone", out _));
+                Assert.Equal("auto", doc.RootElement.GetProperty("landingCardGlassTone").GetString());
                 Assert.False(doc.RootElement.GetProperty("hideDirectDamageHints").GetBoolean());
                 Assert.False(doc.RootElement.GetProperty("compactLandingCards").GetBoolean());
                 Assert.False(doc.RootElement.GetProperty("showIdleAllPlayerThreats").GetBoolean());
@@ -5734,6 +5726,616 @@ namespace MonsterPathPredictor.Tests
 
             Assert.Empty(deadCards);
             Assert.Empty(zeroCards);
+        }
+
+        [Fact]
+        public void Production_Replay1797953664295335_R7_SykesKillWardenInPlaceRevival_DoesNotVanish()
+        {
+            // Exact reproduction of Replay 1797953664295335 Round 7 (Map 82016):
+            // Sykes 129 end-of-turn tentacle kills Phase-1 Warden 27451 (F2825: 5 -> 0/15), then P4 turn starts
+            // (F2833), then Warden passive 10671101 revives 27451 in-place (F2837: +15, +1 -> 16/16, atk=8) on the
+            // EXACT SAME Hero object (CharacterShowComponent_1067.Dead never calls BattlePlayerData.Dispose!).
+            GameLogic.BattlePlayerData MakeWardenPd(Hero hero, int propHp, int propMaxHp, global::Core.Unit.HealthState healthState)
+            {
+                var rp = (GameLogic.RoomPlayer)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.RoomPlayer));
+                SetField(rp, "serverPlayer", new Player { Id = 27451, Hero = hero });
+                var pd = (GameLogic.BattlePlayerData)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.BattlePlayerData));
+                pd.player = rp;
+                var prop = (global::Core.Unit.BattleProperty)RuntimeHelpers.GetUninitializedObject(typeof(global::Core.Unit.BattleProperty));
+                SetField(prop, "HP", new Tools.ReadOnlyReactiveProperty<int>(propHp));
+                SetField(prop, "maxHP", propMaxHp);
+                SetField(prop, "healthState", healthState);
+                rp.Property = prop;
+                return pd;
+            }
+
+            UpdateHeroAttrS2C MakeF2825Lethal()
+            {
+                var u = new UpdateHeroAttrS2C { PlayerId = 1236625 };
+                u.EffectDatas.Add(new HeroAttrEffect
+                {
+                    PlayerId = 27451,
+                    Hp = new HeroHpChangeS2C { PlayerId = 27451, ChangeHp = -6, OriHp = 5, RealChangeHp = -6, MaxHp = 15 }
+                });
+                return u;
+            }
+
+            UpdateHeroAttrS2C MakeF2837Revive()
+            {
+                var u = new UpdateHeroAttrS2C { PlayerId = 27451 };
+                u.EffectDatas.Add(new HeroAttrEffect
+                {
+                    PlayerId = 27451,
+                    Hp = new HeroHpChangeS2C { PlayerId = 27451, ChangeHp = 15, CurrHp = 15, RealChangeHp = 15, MaxHp = 15 }
+                });
+                u.EffectDatas.Add(new HeroAttrEffect
+                {
+                    PlayerId = 27451,
+                    Hp = new HeroHpChangeS2C { PlayerId = 27451, ChangeHp = 1, OriHp = 15, CurrHp = 16, RealChangeHp = 1, RealHp = 16, MaxHp = 16 }
+                });
+                u.EffectDatas.Add(new HeroAttrEffect
+                {
+                    PlayerId = 27451,
+                    Atk = new HeroAtkChangeS2C { PlayerId = 27451, CurrAtk = 8 }
+                });
+                return u;
+            }
+
+            var evalMethod = typeof(MonsterStateTracker).GetMethod("EvaluateZeroHpWardenRevive", AnyInstance);
+            var memType = typeof(MonsterStateTracker).GetNestedType("MonsterMemory", AnyInstance);
+
+            // 1. Cross-turn animation (>2.0s, e.g. 6.5s): stays suspended without retiring memory, then resumes cleanly!
+            var tr1 = CreateActiveTracker();
+            var sharedHero = new Hero { HeroId = 1067, Hp = 5, MaxHp = 15, NodeId = 16, MonsterType = Hero.Types.MonsterType.PveMonster };
+            var mem1 = Activator.CreateInstance(memType);
+            memType.GetField("LastHeroId").SetValue(mem1, 1067);
+            memType.GetField("LastMaxHp").SetValue(mem1, 15);
+            memType.GetField("LastHeroRef").SetValue(mem1, sharedHero);
+            GetField<System.Collections.IDictionary>(tr1, "_memories")[27451L] = mem1;
+            GetField<Dictionary<long, int>>(tr1, "_eventHpByUnit")[27451] = 5;
+            GetField<Dictionary<long, int>>(tr1, "_eventMaxHpByUnit")[27451] = 15;
+
+            Invoke(tr1, "OnHeroAttrUpdated", MakeF2825Lethal());
+            Invoke(tr1, "DrainLiveAttrAndRelocationQueues");
+            var pdDead = MakeWardenPd(sharedHero, propHp: 0, propMaxHp: 15, global::Core.Unit.HealthState.Dead);
+            Assert.True((bool)evalMethod.Invoke(tr1, new object[] { 27451L, pdDead, 1067, 15, 10.0, true, true, false, 0L }));
+            // 6.5s later (past old 2.0s grace, during P4 turn start & gold popups): MUST still be suspended!
+            Assert.True((bool)evalMethod.Invoke(tr1, new object[] { 27451L, pdDead, 1067, 15, 16.5, true, true, false, 0L }));
+
+            // F2837 arrives while Resurrection() still plays -> HP=16 stored, then live Property.HP transitions 0 -> 16 on SAME Hero!
+            Invoke(tr1, "OnHeroAttrUpdated", MakeF2837Revive());
+            Invoke(tr1, "DrainLiveAttrAndRelocationQueues");
+            Assert.Equal(16, GetField<Dictionary<long, int>>(tr1, "_eventHpByUnit")[27451]);
+            var pdRevived = MakeWardenPd(sharedHero, propHp: 16, propMaxHp: 16, global::Core.Unit.HealthState.Full);
+            Assert.False((bool)Invoke(tr1, "IsRetiredLethalMonsterStillSameObject", 27451L, pdRevived));
+            Assert.True((bool)Invoke(tr1, "HasFreshPositiveHpForRevival", pdRevived, 27451L, mem1));
+            Invoke(tr1, "ClearWardenSuspensionOnConfirmedPositiveHp", 27451L, mem1);
+            Assert.Equal(-1.0, (double)memType.GetField("ZeroHpSuspendedSinceSec").GetValue(mem1));
+
+            // 2. Extreme delay (>15.0s expiry while live Property.HP == 0): MUST NOT bind _retiredLethalMonsterByUnit
+            //    to sharedHero, so a subsequent live 0 -> 16 revival on the SAME Hero NEVER stays permanently hidden!
+            var tr2 = CreateActiveTracker();
+            var sharedHero2 = new Hero { HeroId = 1067, Hp = 5, MaxHp = 15, NodeId = 16, MonsterType = Hero.Types.MonsterType.PveMonster };
+            var pdDead2 = MakeWardenPd(sharedHero2, propHp: 0, propMaxHp: 15, global::Core.Unit.HealthState.Dead);
+            var mem2 = Activator.CreateInstance(memType);
+            memType.GetField("LastHeroId").SetValue(mem2, 1067);
+            memType.GetField("LastMaxHp").SetValue(mem2, 15);
+            memType.GetField("LastHeroRef").SetValue(mem2, sharedHero2);
+            GetField<System.Collections.IDictionary>(tr2, "_memories")[27451L] = mem2;
+            Assert.True((bool)evalMethod.Invoke(tr2, new object[] { 27451L, pdDead2, 1067, 15, 10.0, true, true, false, 0L }));
+            Assert.False((bool)evalMethod.Invoke(tr2, new object[] { 27451L, pdDead2, 1067, 15, 26.0, true, true, false, 0L }));
+
+            Invoke(tr2, "RecordExpiredWardenZeroHpRetirement", 27451L, pdDead2, 1067, false, true, true, 50L);
+            Assert.Contains(27451L, GetField<HashSet<long>>(tr2, "_retiredZeroHpWardenIds"));
+            Assert.False(GetField<System.Collections.IDictionary>(tr2, "_retiredLethalMonsterByUnit").Contains(27451L));
+
+            // Even WITHOUT a revival RPC, live Property.HP 0 -> 16 on SAME Hero is NOT blocked!
+            var pdRevived2 = MakeWardenPd(sharedHero2, propHp: 16, propMaxHp: 16, global::Core.Unit.HealthState.Full);
+            Assert.False((bool)Invoke(tr2, "IsRetiredLethalMonsterStillSameObject", 27451L, pdRevived2));
+
+            // And if post-retirement F2837 arrives while Resurrection() still shows HP=0, it clears _retiredZeroHpWardenIds
+            // and opens a fresh suspension window without erasing _eventHpByUnit[27451] == 16!
+            Invoke(tr2, "RetireMonster", 27451L, 26.0, false, 1L);
+            Invoke(tr2, "OnHeroAttrUpdated", MakeF2837Revive());
+            Invoke(tr2, "DrainLiveAttrAndRelocationQueues");
+            Assert.DoesNotContain(27451L, GetField<HashSet<long>>(tr2, "_retiredZeroHpWardenIds"));
+            Assert.True((bool)evalMethod.Invoke(tr2, new object[] { 27451L, pdDead2, 1067, 16, 30.0, true, true, false, 0L }));
+            Assert.Equal(16, GetField<Dictionary<long, int>>(tr2, "_eventHpByUnit")[27451]);
+
+            // 3. Burst arrival (F2825 lethal + F2837 revive drained BEFORE live Property.HP drops to 0):
+            //    EvaluateZeroHpWardenRevive MUST preserve strictly post-lethal _eventHpByUnit[27451] == 16!
+            var tr3 = CreateActiveTracker();
+            var mem3 = Activator.CreateInstance(memType);
+            memType.GetField("LastHeroId").SetValue(mem3, 1067);
+            memType.GetField("LastMaxHp").SetValue(mem3, 15);
+            GetField<System.Collections.IDictionary>(tr3, "_memories")[27451L] = mem3;
+            GetField<Dictionary<long, int>>(tr3, "_eventHpByUnit")[27451] = 5;
+            GetField<Dictionary<long, int>>(tr3, "_eventMaxHpByUnit")[27451] = 15;
+            Invoke(tr3, "OnHeroAttrUpdated", MakeF2825Lethal());
+            Invoke(tr3, "OnHeroAttrUpdated", MakeF2837Revive());
+            Invoke(tr3, "DrainLiveAttrAndRelocationQueues");
+            Assert.True((bool)evalMethod.Invoke(tr3, new object[] { 27451L, pdDead2, 1067, 15, 10.0, true, true, false, 0L }));
+            Assert.Equal(16, GetField<Dictionary<long, int>>(tr3, "_eventHpByUnit")[27451]);
+
+            // 4. Control (stale pre-death positive HP): expired suspension while live Property.HP REMAINED positive
+            //    (never observed 0/Dead) MUST still bind _retiredLethalMonsterByUnit and block the stale corpse!
+            var tr4 = CreateActiveTracker();
+            var staleHero = new Hero { HeroId = 1067, Hp = 5, MaxHp = 15, NodeId = 16, MonsterType = Hero.Types.MonsterType.PveMonster };
+            var pdStalePos = MakeWardenPd(staleHero, propHp: 5, propMaxHp: 15, global::Core.Unit.HealthState.Full);
+            Invoke(tr4, "RecordExpiredWardenZeroHpRetirement", 27451L, pdStalePos, 1067, true, true, false, 50L);
+            Assert.True((bool)Invoke(tr4, "IsRetiredLethalMonsterStillSameObject", 27451L, pdStalePos));
+            // Once live Property.HP actually transitions to Dead, the retirement record acknowledges and yields!
+            var pdAckDead = MakeWardenPd(staleHero, propHp: 0, propMaxHp: 15, global::Core.Unit.HealthState.Dead);
+            Assert.False((bool)Invoke(tr4, "IsRetiredLethalMonsterStillSameObject", 27451L, pdAckDead));
+        }
+
+        [Fact]
+        public void Production_Replay1797953664295335_R8_Lingling12802_DisappearThenPlace_ReopensPresenceWithout1018()
+        {
+            // Exact reproduction of Replay 1797953664295335 Round 8:
+            // F3257: Lingling 12802 sends Disappear(27451) (client runs BattlePlayerData.Absorb, no Dispose).
+            // F3303: Lingling 12802 ends and sends Place(27451, node=38, front=[37]) (client runs FlashShow, NO 1018!).
+            // F3326: Battle deals -17 HP to 27451 (150 -> 133/272).
+            UpdateHeroAttrS2C MakeDisappear(long uid)
+            {
+                var u = new UpdateHeroAttrS2C { PlayerId = 3076567, Cause = new CauseOrigin { S = CauseOrigin.Types.source.Skill, Id = 12802 } };
+                u.EffectDatas.Add(new HeroAttrEffect { PlayerId = uid, Disappear = new HeroDisappearS2C { PlayerId = uid } });
+                return u;
+            }
+
+            UpdateHeroAttrS2C MakePlace(long uid, int nodeId)
+            {
+                var place = new party.model.HeroPlace { NodeId = nodeId, BackNodeId = -1 };
+                place.FrontNodeIds.Add(37);
+                var u = new UpdateHeroAttrS2C { PlayerId = 3076567, Cause = new CauseOrigin { S = CauseOrigin.Types.source.Skill, Id = 12802 } };
+                u.EffectDatas.Add(new HeroAttrEffect { PlayerId = uid, Place = new HeroPlaceChangeS2C { PlayerId = uid, Place = place } });
+                return u;
+            }
+
+            UpdateHeroAttrS2C MakeHpHit(long uid, int delta, int maxHp)
+            {
+                var u = new UpdateHeroAttrS2C { PlayerId = uid };
+                u.EffectDatas.Add(new HeroAttrEffect
+                {
+                    PlayerId = uid,
+                    Hp = new HeroHpChangeS2C { PlayerId = uid, ChangeHp = delta, RealChangeHp = delta, MaxHp = maxHp }
+                });
+                return u;
+            }
+
+            // 1. Separate drains: Disappear -> drain -> Place(38) -> drain -> HP(-17) -> drain!
+            var trSep = CreateActiveTracker();
+            Invoke(trSep, "OnHeroAttrUpdated", MakeDisappear(27451));
+            Invoke(trSep, "DrainLiveAttrAndRelocationQueues");
+            var ledgerSep = GetField<UnitPresenceLedger>(trSep, "_presenceLedger");
+            Assert.True(ledgerSep.IsMarkedDisappeared(27451));
+
+            Invoke(trSep, "OnHeroAttrUpdated", MakePlace(27451, 38));
+            Invoke(trSep, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(ledgerSep.IsMarkedDisappeared(27451));
+            var latestSep = GetField<Dictionary<long, (int LandId, long Seq, int SubIndex, int LayoutGen)>>(trSep, "_latestLogicalLandByUnit");
+            Assert.Equal(38, latestSep[27451].LandId);
+
+            GetField<Dictionary<long, int>>(trSep, "_eventHpByUnit")[27451] = 150;
+            GetField<Dictionary<long, int>>(trSep, "_eventMaxHpByUnit")[27451] = 272;
+            Invoke(trSep, "OnHeroAttrUpdated", MakeHpHit(27451, -17, 272));
+            Invoke(trSep, "DrainLiveAttrAndRelocationQueues");
+            Assert.Equal(133, GetField<Dictionary<long, int>>(trSep, "_eventHpByUnit")[27451]);
+
+            // 2. Same drain: Disappear + Place(38) + HP(RealHp=133) before ONE drain!
+            var trOne = CreateActiveTracker();
+            Invoke(trOne, "OnHeroAttrUpdated", MakeDisappear(27451));
+            Invoke(trOne, "OnHeroAttrUpdated", MakePlace(27451, 38));
+            var hitAbs = new UpdateHeroAttrS2C { PlayerId = 27451 };
+            hitAbs.EffectDatas.Add(new HeroAttrEffect
+            {
+                PlayerId = 27451,
+                Hp = new HeroHpChangeS2C { PlayerId = 27451, RealHp = 133, RealChangeHp = -17, MaxHp = 272 }
+            });
+            Invoke(trOne, "OnHeroAttrUpdated", hitAbs);
+            Invoke(trOne, "DrainLiveAttrAndRelocationQueues");
+            Assert.False(GetField<UnitPresenceLedger>(trOne, "_presenceLedger").IsMarkedDisappeared(27451));
+            Assert.Equal(133, GetField<Dictionary<long, int>>(trOne, "_eventHpByUnit")[27451]);
+
+            // 3. Control A: Place BEFORE Disappear MUST stay disappeared!
+            var trCtrlA = CreateActiveTracker();
+            Invoke(trCtrlA, "OnHeroAttrUpdated", MakePlace(27451, 38));
+            Invoke(trCtrlA, "OnHeroAttrUpdated", MakeDisappear(27451));
+            Invoke(trCtrlA, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(GetField<UnitPresenceLedger>(trCtrlA, "_presenceLedger").IsMarkedDisappeared(27451));
+
+            // 4. Control B: Disappear -> Place -> Disappear in one drain MUST stay disappeared!
+            var trCtrlB = CreateActiveTracker();
+            Invoke(trCtrlB, "OnHeroAttrUpdated", MakeDisappear(27451));
+            Invoke(trCtrlB, "OnHeroAttrUpdated", MakePlace(27451, 38));
+            Invoke(trCtrlB, "OnHeroAttrUpdated", MakeDisappear(27451));
+            Invoke(trCtrlB, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(GetField<UnitPresenceLedger>(trCtrlB, "_presenceLedger").IsMarkedDisappeared(27451));
+
+            // 5. Control C: Single HeroAttrEffect carrying BOTH Place and Disappear MUST stay disappeared!
+            var trCtrlC = CreateActiveTracker();
+            var both = new UpdateHeroAttrS2C { PlayerId = 3076567 };
+            both.EffectDatas.Add(new HeroAttrEffect
+            {
+                PlayerId = 27451,
+                Place = new HeroPlaceChangeS2C { PlayerId = 27451, Place = new party.model.HeroPlace { NodeId = 38, BackNodeId = -1 } },
+                Disappear = new HeroDisappearS2C { PlayerId = 27451 }
+            });
+            Invoke(trCtrlC, "OnHeroAttrUpdated", both);
+            Invoke(trCtrlC, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(GetField<UnitPresenceLedger>(trCtrlC, "_presenceLedger").IsMarkedDisappeared(27451));
+        }
+
+        private static UpdateHeroAttrS2C MovementEffect(int cause, long id, bool hide, long caster = 3076567)
+        {
+            var attr = new UpdateHeroAttrS2C
+            {
+                PlayerId = caster, Cause = new CauseOrigin { S = CauseOrigin.Types.source.Skill, Id = cause }
+            };
+            var effect = new HeroAttrEffect { PlayerId = id };
+            if (hide) effect.Disappear = new HeroDisappearS2C { PlayerId = id };
+            else
+            {
+                var place = new HeroPlace { NodeId = 38, BackNodeId = -1 };
+                place.FrontNodeIds.Add(37);
+                effect.Place = new HeroPlaceChangeS2C { PlayerId = id, Place = place };
+            }
+            attr.EffectDatas.Add(effect);
+            return attr;
+        }
+
+        private static void ApplyDeferredMovement(MonsterStateTracker tracker, UpdateHeroAttrS2C attr, long seq, long order)
+        {
+            var batch = Activator.CreateInstance(typeof(MonsterStateTracker).GetNestedType("DeferredDrainBatch", BindingFlags.NonPublic));
+            Invoke(tracker, "IngestHeroAttrEffects", attr, false, seq, true, seq, order, batch, 777L, 888L, 0, 0, false, 0, -1);
+            Invoke(tracker, "ApplyDeferredDrainBatch", batch, 0, 0, 2.0, false);
+        }
+
+        [Theory]
+        [InlineData(12801, true, false)]
+        [InlineData(12802, false, false)]
+        [InlineData(12801, false, true)]
+        [InlineData(12802, true, true)]
+        public void Lingling_HideReleaseKeepsIdentityHpRoundCooldownAndPlayerState(int skill, bool player, bool deferred)
+        {
+            const long id = 27451;
+            var tr = CreateActiveTracker(compactionThreshold: 1);
+            var memories = GetField<System.Collections.IDictionary>(tr, "_memories");
+            var mem = Activator.CreateInstance(typeof(MonsterStateTracker).GetNestedType("MonsterMemory", BindingFlags.NonPublic));
+            var round = GetField<ActionRoundTracker>(tr, "_roundTracker");
+            var cooldown = GetField<MonsterSkillCooldownTracker>(tr, "_skillCooldownTracker");
+            var lonely = GetField<LonelyHasteTracker>(tr, "_lonelyHasteTracker");
+            var ordinals = GetField<Dictionary<string, int>>(tr, "_nextNameOrdinalByName");
+            var protocol = GetField<Dictionary<long, (int Value, long Seq)>>(tr, player ? "_protocolHandCardsByPlayer" : "_protocolLiveAtkByMonster");
+            protocol[id] = (8, 1);
+            var hp = GetField<Dictionary<long, int>>(tr, "_eventHpByUnit");
+            hp[id] = 150;
+            GetField<Dictionary<long, int>>(tr, "_eventMaxHpByUnit")[id] = 272;
+            if (player) GetField<HashSet<long>>(tr, "_knownPlayerIds").Add(id);
+            else
+            {
+                SetField(mem, "LastHeroId", 1067);
+                SetField(mem, "NameOrdinal", 2);
+                SetField(mem, "SpawnSequence", 11);
+                memories[id] = mem;
+                ordinals["Warden"] = 3;
+                GetField<Dictionary<long, int>>(tr, "_knownMonsterHeroIdByUnit")[id] = 1067;
+                round.MarkActedThisRound(id);
+                cooldown.RecordSpawnWithCooldown(id, 1067, 8, 1, 11, 2, true);
+                lonely.RecordSpawn(id, 45, true, 1);
+            }
+            var ledger = GetField<UnitPresenceLedger>(tr, "_presenceLedger");
+            var places = GetField<System.Collections.IDictionary>(tr, "_pendingPlaceByMonster");
+            var logical = GetField<System.Collections.IDictionary>(tr, "_pendingLogicalRelocByUnit");
+            var latest = GetField<Dictionary<long, (int LandId, long Seq, int SubIndex, int LayoutGen)>>(tr, "_latestLogicalLandByUnit");
+            Invoke(tr, "OnHeroAttrUpdated", MovementEffect(skill, id, true));
+            Invoke(tr, "DrainLiveAttrAndRelocationQueues");
+            Assert.True(ledger.IsMarkedDisappeared(id));
+            Assert.True((bool)Invoke(tr, "IsAbsorbed", id));
+            if (player)
+                Assert.Equal(UnitPresenceStatus.HiddenQuarantined, Invoke(tr, "EvaluateHeroPresence", id, null, null, false));
+            else
+                Assert.Equal(MonsterLifecycleVerdict.QuarantinedHidden, tr.CheckMonsterLifecycle(id, 11));
+
+            Invoke(tr, "OnHeroAttrUpdated", MovementEffect(13001, id, false));
+            Invoke(tr, "OnHeroAttrUpdated", MovementEffect(skill, id, false, caster: 9));
+            Invoke(tr, "OnHeroAttrUpdated", MovementEffect(skill, 99, false));
+            Invoke(tr, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tr, "DrainPlaceQueue");
+            Assert.True(ledger.IsMarkedDisappeared(id));
+            Assert.False(places.Contains(id));
+            Assert.False(logical.Contains(id));
+            Assert.False(latest.ContainsKey(id));
+
+            var release = MovementEffect(skill, id, false);
+            if (deferred) ApplyDeferredMovement(tr, release, 40, 41);
+            else
+            {
+                Invoke(tr, "OnHeroAttrUpdated", release);
+                Invoke(tr, "DrainLiveAttrAndRelocationQueues");
+                Invoke(tr, "DrainPlaceQueue");
+            }
+            Assert.False(ledger.IsMarkedDisappeared(id));
+            Assert.Equal(38, latest[id].LandId);
+            Assert.Equal(150, hp[id]);
+            Assert.Equal(8, protocol[id].Value);
+            Assert.Contains(id, GetField<HashSet<long>>(tr, "_freshSpawnVisibilityExemptIds"));
+            Assert.Equal(player, logical.Contains(id));
+            Assert.Equal(!player, places.Contains(id));
+            if (!player)
+            {
+                var place = Assert.Single((System.Collections.IList)places[id]);
+                Assert.Equal(new[] { 37 }, GetField<int[]>(place, "FrontNodeIds"));
+                Assert.Same(mem, memories[id]);
+                Assert.Equal(11, GetField<int>(mem, "SpawnSequence"));
+                Assert.Equal(2, GetField<int>(mem, "NameOrdinal"));
+                Assert.Equal(3, ordinals["Warden"]);
+                Assert.True(round.HasActedThisRound(id));
+                Assert.True(cooldown.TryGetRemaining(id, 8, out int cd));
+                Assert.Equal(2, cd);
+                lonely.Resolve(id, 2, out bool active, out bool known);
+                Assert.True(known && active);
+                Assert.Equal(1067, GetField<Dictionary<long, int>>(tr, "_knownMonsterHeroIdByUnit")[id]);
+            }
+        }
+
+        [Fact]
+        public void Lingling_CompactedCombineIsFinalAndLateDeferredPlacementCannotReopenIt()
+        {
+            const long id = 27451;
+            var tr = CreateActiveTracker(compactionThreshold: 1);
+            var ledger = GetField<UnitPresenceLedger>(tr, "_presenceLedger");
+            Invoke(tr, "OnHeroAttrUpdated", MovementEffect(12802, id, true));
+            Invoke(tr, "OnHeroAttrUpdated", MovementEffect(12802, id, false));
+            Invoke(tr, "OnHeroAttrUpdated", MovementEffect(104301, id, true));
+            Invoke(tr, "OnHeroAttrUpdated", MovementEffect(12802, id, true));
+            Invoke(tr, "OnHeroAttrUpdated", MovementEffect(12802, id, false));
+            Invoke(tr, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tr, "DrainPlaceQueue");
+            ApplyDeferredMovement(tr, MovementEffect(12802, id, false), 2, 99);
+            ApplyDeferredMovement(tr, MovementEffect(12802, id, false), 50, 100);
+            Assert.True(ledger.IsMarkedDisappeared(id));
+            Assert.False((bool)Invoke(tr, "IsAbsorbed", id));
+            Assert.Equal(MonsterLifecycleVerdict.ConfirmedDead, tr.CheckMonsterLifecycle(id));
+            Assert.False(GetField<System.Collections.IDictionary>(tr, "_latestLogicalLandByUnit").Contains(id));
+            Assert.False(GetField<System.Collections.IDictionary>(tr, "_pendingPlaceByMonster").Contains(id));
+        }
+
+        [Fact]
+        public void Lingling_DeferredReceiptOrderAndFullSnapshotFenceRelease()
+        {
+            const long id = 27451;
+            var tr = CreateActiveTracker();
+            ApplyDeferredMovement(tr, MovementEffect(12802, id, true), 15, 20);
+            ApplyDeferredMovement(tr, MovementEffect(12802, id, false), 14, 30);
+            Assert.True((bool)Invoke(tr, "IsAbsorbed", id));
+            Invoke(tr, "ResetOccurrenceScopedStateOnFullSnapshot", 50L, -1, 0L, -1, true, false, false, false, null);
+            Assert.False((bool)Invoke(tr, "IsAbsorbed", id));
+            ApplyDeferredMovement(tr, MovementEffect(12802, id, false), 25, 70);
+            Assert.False(GetField<System.Collections.IDictionary>(tr, "_latestLogicalLandByUnit").Contains(id));
+            Assert.False(GetField<System.Collections.IDictionary>(tr, "_pendingPlaceByMonster").Contains(id));
+        }
+
+        [Fact]
+        public void CompactedHp_ZeroPrefixSurvivesHealingAndAbsoluteResetOnlyForAffectedBaselines()
+        {
+            var hp = new LiveHpFormula.ClampedHpTransform();
+            hp.Compose(0, -6, 15);
+            hp.Compose(0, 15, 15);
+            hp.Compose(16, 1, 16);
+            Assert.True(hp.PassedZero(5));
+            Assert.True(hp.PassedZero(6));
+            Assert.False(hp.PassedZero(7));
+            Assert.Equal(16, hp.Evaluate(5, 15));
+        }
+
+        private static GameLogic.BattlePlayerData WithLiveHp(int heroId, int hp, int max)
+        {
+            var rp = (GameLogic.RoomPlayer)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.RoomPlayer));
+            SetField(rp, "serverPlayer", new Player { Id = 27451, Hero = new Hero { HeroId = heroId, Hp = 5, MaxHp = 15 } });
+            var pd = (GameLogic.BattlePlayerData)RuntimeHelpers.GetUninitializedObject(typeof(GameLogic.BattlePlayerData));
+            pd.player = rp;
+            var prop = (global::Core.Unit.BattleProperty)RuntimeHelpers.GetUninitializedObject(typeof(global::Core.Unit.BattleProperty));
+            SetField(prop, "HP", new Tools.ReadOnlyReactiveProperty<int>(hp));
+            SetField(prop, "maxHP", max);
+            SetField(prop, "healthState", global::Core.Unit.HealthState.Full);
+            rp.Property = prop;
+            return pd;
+        }
+
+        [Fact]
+        public void Hero_DeferredLethalThenLiveOnlyRevivalClearsZeroWithoutLosingOrdering()
+        {
+            const long id = 27451;
+            var tr = CreateActiveTracker();
+            var pd = WithLiveHp(128, 5, 15);
+            var hp = GetField<Dictionary<long, int>>(tr, "_eventHpByUnit");
+            var order = GetField<Dictionary<long, long>>(tr, "_eventHpOrderSeqByUnit");
+            GetField<HashSet<long>>(tr, "_knownPlayerIds").Add(id);
+            SetField(tr, "_lastDrainedPresenceSeq", 7L);
+            hp[id] = 0;
+            order[id] = 7;
+            GetField<Dictionary<long, long>>(tr, "_arrivalLethalHpSeqByUnit")[id] = 7;
+            Invoke(tr, "ResolveArrivalLethals", 5.0, new HashSet<long>(), new HashSet<long>());
+            Assert.True((bool)Invoke(tr, "IsHeroConfirmedLethalByEvent", id, pd));
+            SetField(pd.Property, "HP", new Tools.ReadOnlyReactiveProperty<int>(0));
+            Assert.False((bool)Invoke(tr, "IsHeroConfirmedLethalByEvent", id, pd));
+            Assert.Equal(0, hp[id]);
+            SetField(pd.Property, "HP", null);
+            Assert.True((bool)Invoke(tr, "IsHeroConfirmedLethalByEvent", id, pd));
+            SetField(pd.Property, "HP", new Tools.ReadOnlyReactiveProperty<int>(13));
+            Assert.False((bool)Invoke(tr, "IsHeroConfirmedLethalByEvent", id, pd));
+            Assert.False(hp.ContainsKey(id));
+            Assert.Equal(7, order[id]);
+        }
+
+        [Fact]
+        public void Warden_FirstSightingDeadlineDoesNotRestartAndSameObjectLiveHpRecovers()
+        {
+            const long id = 27451;
+            var tr = CreateActiveTracker();
+            var pd = WithLiveHp(1067, 0, 15);
+            var hp = GetField<Dictionary<long, int>>(tr, "_eventHpByUnit");
+            hp[id] = 0;
+            bool Probe(double now) => (bool)Invoke(tr, "EvaluateZeroHpWardenRevive", id, pd, 1067, 15, now, true, true, false, 0L);
+            Assert.True(Probe(1));
+            Assert.True(Probe(14));
+            Assert.False(Probe(17));
+            Assert.False(Probe(20));
+            SetField(pd.Property, "HP", new Tools.ReadOnlyReactiveProperty<int>(16));
+            SetField(pd.Property, "maxHP", 16);
+            Assert.True((bool)Invoke(tr, "HasFreshPositiveHpForRevival", pd, id, null));
+            Invoke(tr, "ClearWardenSuspensionOnConfirmedPositiveHp", id, null);
+            Assert.False(hp.ContainsKey(id));
+            Assert.False(GetField<System.Collections.IDictionary>(tr, "_firstSightingWardenReviveUntilSec").Contains(id));
+        }
+
+        [Fact]
+        public void Warden_PhaseTwoDamageUsesNewPoolWithout1018()
+        {
+            const long id = 27451;
+            var tr = CreateActiveTracker();
+            var pd = WithLiveHp(1067, 150, 272);
+            var hp = GetField<Dictionary<long, int>>(tr, "_eventHpByUnit");
+            hp[id] = 16;
+            GetField<Dictionary<long, int>>(tr, "_eventMaxHpByUnit")[id] = 16;
+            Invoke(tr, "ReconcileWardenPhaseTwoHp", id, pd);
+            var hit = new UpdateHeroAttrS2C { PlayerId = id };
+            hit.EffectDatas.Add(new HeroAttrEffect
+            {
+                PlayerId = id,
+                Hp = new HeroHpChangeS2C { PlayerId = id, ChangeHp = -17, RealChangeHp = -17, MaxHp = 272 }
+            });
+            Invoke(tr, "OnHeroAttrUpdated", hit);
+            Invoke(tr, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tr, "ReconcileWardenPhaseTwoHp", id, pd);
+            Assert.Equal(133, hp[id]);
+        }
+
+        [Fact]
+        public void Warden_PhaseTwoRevealAfterMissedZeroBreaksOnlyPhaseOneRetirement()
+        {
+            const long id = 27451;
+            var tr = CreateActiveTracker();
+            var pd = WithLiveHp(1067, 5, 15);
+            Assert.True((bool)Invoke(tr, "EvaluateZeroHpWardenRevive", id, pd, 1067, 15, 1.0, true, true, false, 5L));
+            Assert.False((bool)Invoke(tr, "HasFreshPositiveHpForRevival", pd, id, null));
+            Invoke(tr, "RecordExpiredWardenZeroHpRetirement", id, pd, 1067, true, true, false, 6L);
+            Assert.True((bool)Invoke(tr, "IsRetiredLethalMonsterStillSameObject", id, pd));
+            SetField(pd.Property, "HP", new Tools.ReadOnlyReactiveProperty<int>(150));
+            SetField(pd.Property, "maxHP", 272);
+            Assert.True((bool)Invoke(tr, "HasFreshPositiveHpForRevival", pd, id, null));
+            Assert.False((bool)Invoke(tr, "IsRetiredLethalMonsterStillSameObject", id, pd));
+            Invoke(tr, "ClearWardenSuspensionOnConfirmedPositiveHp", id, null);
+            Assert.False((bool)Invoke(tr, "EvaluateZeroHpWardenRevive", id, pd, 1067, 272, 30.0, true, true, false, 10L));
+            Invoke(tr, "RecordExpiredWardenZeroHpRetirement", id, pd, 1067, true, false, false, 11L);
+            Assert.True((bool)Invoke(tr, "IsRetiredLethalMonsterStillSameObject", id, pd));
+        }
+
+        [Fact]
+        public void DirtyTracker_SameReferencesStillDetectHpMaxHpPresenceAndLethalChanges()
+        {
+            const long id = 27451;
+            var tr = CreateActiveTracker();
+            var pd = WithLiveHp(1067, 5, 15);
+            var dirty = new UnitSyncDirtyTracker();
+            HeroSyncObservation HeroSample() => (HeroSyncObservation)Invoke(tr, "ReadRawHeroSyncObservation", id, pd);
+            MonsterSyncObservation MonsterSample() => (MonsterSyncObservation)Invoke(tr, "ReadRawMonsterSyncObservation", id, pd, false);
+            dirty.BeginSnapshot(0);
+            dirty.RecordHero(id, HeroSample());
+            dirty.RecordMonster(id, MonsterSample());
+            Assert.False(dirty.IsHeroChanged(id, HeroSample()));
+            Assert.False(dirty.IsMonsterChanged(id, MonsterSample()));
+            SetField(pd.Property, "HP", new Tools.ReadOnlyReactiveProperty<int>(6));
+            Assert.True(dirty.IsHeroChanged(id, HeroSample()));
+            Assert.True(dirty.IsMonsterChanged(id, MonsterSample()));
+            SetField(pd.Property, "HP", new Tools.ReadOnlyReactiveProperty<int>(5));
+            SetField(pd.Property, "maxHP", 16);
+            Assert.True(dirty.IsHeroChanged(id, HeroSample()));
+            Assert.True(dirty.IsMonsterChanged(id, MonsterSample()));
+            SetField(pd.Property, "maxHP", 15);
+            var ledger = GetField<UnitPresenceLedger>(tr, "_presenceLedger");
+            ledger.MarkDisappeared(id);
+            Assert.True(dirty.IsMonsterChanged(id, MonsterSample()));
+            Assert.True(dirty.IsHeroChanged(id, HeroSample()));
+            ledger.MarkPresent(id);
+            Invoke(tr, "RecordExpiredWardenZeroHpRetirement", id, pd, 1067, true, true, false, 6L);
+            GetField<HashSet<long>>(tr, "_retiredZeroHpWardenIds").Clear();
+            Assert.True(dirty.IsMonsterChanged(id, MonsterSample()));
+            GetField<Dictionary<long, long>>(tr, "_arrivalLethalHpSeqByUnit")[id] = 10;
+            Assert.True(dirty.IsHeroChanged(id, HeroSample()));
+        }
+
+        [Fact]
+        public void Lingling_TransitionKeepsExactFacingUntilLogicalReleaseIsApplied()
+        {
+            const long id = 27451;
+            var tr = CreateActiveTracker();
+            Invoke(tr, "OnHeroAttrUpdated", MovementEffect(12802, id, true));
+            Invoke(tr, "DrainLiveAttrAndRelocationQueues");
+            SetField(tr, "_mapIndexTransitionVersion", 1);
+            SetField(tr, "_pendingMapLayoutTransition", true);
+            Invoke(tr, "OnHeroAttrUpdated", MovementEffect(12802, id, false));
+            Invoke(tr, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tr, "DrainPlaceQueue");
+            Assert.True((bool)Invoke(tr, "IsAbsorbed", id));
+            Assert.Single(GetField<System.Collections.IList>(tr, "_heldTransitionPlaces"));
+            var board = new BoardGraph(new[]
+            {
+                new LandNodeSnapshot(37, new[] { 38 }, false, 0f, 0f, 0f),
+                new LandNodeSnapshot(38, new[] { 37 }, false, 1f, 0f, 0f)
+            });
+            SetField(tr, "_ackedMapIndexTransitionVersion", 1);
+            SetField(tr, "_pendingMapLayoutTransition", false);
+            tr.AcknowledgeBoardValidatedUpTo(board, 1, 1);
+            Invoke(tr, "DrainLiveAttrAndRelocationQueues");
+            Assert.False((bool)Invoke(tr, "IsAbsorbed", id));
+            var records = GetField<System.Collections.IDictionary>(tr, "_pendingPlaceByMonster");
+            var record = Assert.Single((System.Collections.IList)records[id]);
+            Assert.True(GetField<bool>(record, "ValidatedForCurrentLayout"));
+            Assert.Equal(new[] { 37 }, GetField<int[]>(record, "FrontNodeIds"));
+        }
+
+        [Fact]
+        public void Lingling_DeferredHideAndReleaseRespectEffectOrderAndOriginalReceipt()
+        {
+            const long id = 27451;
+            var tr = CreateActiveTracker();
+            var both = MovementEffect(12802, id, true);
+            both.EffectDatas.Add(MovementEffect(12802, id, false).EffectDatas[0]);
+            ApplyDeferredMovement(tr, both, 10, 50);
+            Assert.False((bool)Invoke(tr, "IsAbsorbed", id));
+            ApplyDeferredMovement(tr, MovementEffect(12802, id, true), 11, 55);
+            Assert.True((bool)Invoke(tr, "IsAbsorbed", id));
+            ApplyDeferredMovement(tr, MovementEffect(12802, id, false), 12, 58);
+            Assert.False((bool)Invoke(tr, "IsAbsorbed", id));
+            var other = CreateActiveTracker();
+            ApplyDeferredMovement(other, MovementEffect(12802, id, false), 13, 40);
+            ApplyDeferredMovement(other, MovementEffect(12802, id, true), 12, 60);
+            Assert.False((bool)Invoke(other, "IsAbsorbed", id));
+            Assert.True(GetField<System.Collections.IDictionary>(other, "_latestLogicalLandByUnit").Contains(id));
+        }
+
+        [Fact]
+        public void Lingling_RetransmittedSnapshotMonsterRemainsHiddenUntilReleaseOrRealReplacement()
+        {
+            const long id = 27451;
+            var tr = CreateActiveTracker();
+            var room = new Room { Id = 777, StartTime = 888, Round = 8, State = Room.Types.State.Running };
+            var player = new Player { Id = id, Hero = new Hero { HeroId = 1067, UniqueNum = 1, Hp = 150, MaxHp = 272, NodeId = 38 } };
+            room.Monsters.Add(player);
+            Invoke(tr, "OnReplaySnapshotNotify", room);
+            Invoke(tr, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tr, "OnHeroAttrUpdated", MovementEffect(12802, id, true));
+            Invoke(tr, "DrainLiveAttrAndRelocationQueues");
+            Invoke(tr, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = player });
+            Invoke(tr, "DrainLiveAttrAndRelocationQueues");
+            Assert.True((bool)Invoke(tr, "IsAbsorbed", id));
+            player.Hero.UniqueNum = 2;
+            Invoke(tr, "OnMonsterRefreshNotify", new MonsterRefreshS2C { Monster = player });
+            Invoke(tr, "DrainLiveAttrAndRelocationQueues");
+            Assert.False((bool)Invoke(tr, "IsAbsorbed", id));
+            Assert.False(GetField<UnitPresenceLedger>(tr, "_presenceLedger").IsMarkedDisappeared(id));
         }
     }
 }

@@ -254,6 +254,7 @@ namespace MonsterPathPredictor.Runtime
             int matchGen,
             long overrideSeq = 0,
             bool fromDeferredEffect = false,
+            long linglingCaster = 0,
             int spawnHeroId = 0,
             int spawnMonsterType = 0,
             int spawnNodeId = -1,
@@ -296,7 +297,7 @@ namespace MonsterPathPredictor.Runtime
                 _enqueuedFullSnapshotEpoch++;
                 _last1040RecordedCastByMonster.Clear();
             }
-            else if ((kind == PresenceEventKind.Disappear || kind == PresenceEventKind.Spawn) && unitId > 0)
+            else if (linglingCaster == 0 && (kind == PresenceEventKind.Disappear || kind == PresenceEventKind.Spawn) && unitId > 0)
             {
                 _enqueuedUnitIncarnationEpoch.TryGetValue(unitId, out long prevUnitEpoch);
                 _enqueuedUnitIncarnationEpoch[unitId] = prevUnitEpoch + 1L;
@@ -332,6 +333,7 @@ namespace MonsterPathPredictor.Runtime
                 ClosesPriorIncarnation = kind == PresenceEventKind.Disappear,
                 ClosureSeq = kind == PresenceEventKind.Disappear ? pSeq : 0,
                 FromDeferredEffect = fromDeferredEffect,
+                LinglingCaster = linglingCaster,
                 SpawnHeroId = spawnHeroId,
                 SpawnMonsterType = spawnMonsterType,
                 SpawnNodeId = spawnNodeId,
@@ -388,6 +390,13 @@ namespace MonsterPathPredictor.Runtime
                 {
                     var ev = _presenceEventQueue[i];
                     metaByKey[(ev.Seq, ev.UnitId)] = ev;
+                    // Never fold a temporary hide into a permanent closure or vice versa.
+                    if (ev.LinglingCaster > 0)
+                    {
+                        if (turnBarriers == null) turnBarriers = new List<long>();
+                        turnBarriers.Add(ev.Seq - 1);
+                        turnBarriers.Add(ev.Seq);
+                    }
                     if (ev.UnitId > 0 && (ev.Kind == PresenceEventKind.Spawn || ev.Kind == PresenceEventKind.Disappear))
                     {
                         var uKey = (ev.MatchRoomId, ev.MatchStartTime, ev.MatchGeneration, ev.UnitId);
@@ -482,6 +491,8 @@ namespace MonsterPathPredictor.Runtime
                                         Seq = rawEv.Seq,
                                         ClosureSeq = dSeq,
                                         FromDeferredEffect = rawEv.FromDeferredEffect,
+                                        LinglingCaster = rawEv.LinglingCaster,
+                                        HideSubIndex = rawEv.HideSubIndex,
                                         ObservedHeroRefAtReceipt = rawEv.ObservedHeroRefAtReceipt,
                                         HasObservedHeroRefAtReceipt = rawEv.HasObservedHeroRefAtReceipt
                                     });
@@ -495,6 +506,8 @@ namespace MonsterPathPredictor.Runtime
                                             Seq = rawEv.ClosureSeq,
                                             ClosureSeq = rawEv.ClosureSeq,
                                             FromDeferredEffect = rawEv.FromDeferredEffect,
+                                            LinglingCaster = rawEv.LinglingCaster,
+                                            HideSubIndex = rawEv.HideSubIndex,
                                             ObservedHeroRefAtReceipt = rawEv.ObservedHeroRefAtReceipt,
                                             HasObservedHeroRefAtReceipt = rawEv.HasObservedHeroRefAtReceipt
                                         });
@@ -1582,6 +1595,7 @@ namespace MonsterPathPredictor.Runtime
             long rawCauseId = attr.Cause != null ? attr.Cause.Id : 0L;
             bool causeIsSkill = attr.Cause != null && attr.Cause.S == CauseOrigin.Types.source.Skill;
             int causeId = (rawCauseId > 0 && rawCauseId <= int.MaxValue) ? (int)rawCauseId : 0;
+            long linglingCaster = causeIsSkill && (causeId == 12801 || causeId == 12802) ? ownerId : 0;
             long matchRoomId;
             long matchStartTime;
             if (overrideMatchGeneration >= 0)
@@ -1623,7 +1637,9 @@ namespace MonsterPathPredictor.Runtime
                     else if (ctxMatches && ctx.UnitLandIds.TryGetValue(ownerId, out int snapLand)) stealOwnerLand = snapLand;
                 }
 
-                bool hasPlace = eff.Place != null && eff.Place.Place != null && eff.Place.Place.NodeId >= 0 && eff.PlayerId != 0;
+                long placeId = eff.Place != null && eff.Place.PlayerId > 0 ? eff.Place.PlayerId : eff.PlayerId;
+                bool hasPlace = eff.Place != null && eff.Place.Place != null && eff.Place.Place.NodeId >= 0 && placeId > 0 &&
+                                (eff.PlayerId <= 0 || eff.PlayerId == placeId);
                 // Distinguish unavailable FrontNodeIds (null on read failure) from an explicitly empty list (Array.Empty<int>())
                 // so shipped UnitLand.GetNextLandId(emptyList) matches the first valid neighbor!
                 int[] placeFrontIds = null;
@@ -1648,8 +1664,8 @@ namespace MonsterPathPredictor.Runtime
                     }
                     catch { }
                     placeTargetIsHero = targetBatch != null
-                        ? TryIsUnitHero(eff.PlayerId)
-                        : (ctxMatches && ctx.HeroUnitIds.Contains(eff.PlayerId));
+                        ? TryIsUnitHero(placeId)
+                        : (ctxMatches && ctx.HeroUnitIds.Contains(placeId));
                 }
 
                 if (targetBatch != null)
@@ -1667,7 +1683,7 @@ namespace MonsterPathPredictor.Runtime
                         overrideOrderSeq,
                         nowSec,
                         targetBatch,
-                        rawCauseId);
+                        rawCauseId, linglingCaster);
 
                     if (hasPlace)
                     {
@@ -1679,10 +1695,11 @@ namespace MonsterPathPredictor.Runtime
                             Seq = relocSeq,
                             OrderSeq = relocOrderSeq,
                             SubIndex = relocSub,
-                            UnitId = eff.PlayerId,
+                            UnitId = placeId,
                             LandId = eff.Place.Place.NodeId,
                             BackLandId = eff.Place.Place.BackNodeId,
                             FrontNodeIds = placeFrontIds,
+                            LinglingCaster = eff.Disappear == null ? linglingCaster : 0,
                             DuringPendingTransition = duringTrans,
                             TimestampSec = nowSec,
                             MatchRoomId = matchRoomId,
@@ -1704,7 +1721,9 @@ namespace MonsterPathPredictor.Runtime
                                 EventSeq = relocSeq,
                                 OrderSeq = relocOrderSeq,
                                 PlaceSeq = placeSeq,
-                                TargetMonsterId = eff.PlayerId,
+                                TargetMonsterId = placeId,
+                                RelocationSubIndex = relocSub,
+                                LinglingCaster = eff.Disappear == null ? linglingCaster : 0,
                                 CasterPlayerId = ownerId,
                                 SkillId = causeId,
                                 NewLandId = eff.Place.Place.NodeId,
@@ -1739,7 +1758,7 @@ namespace MonsterPathPredictor.Runtime
                         fromDeferredEffect,
                         overrideBaselineCutoffSeq,
                         overrideOrderSeq,
-                        rawCauseId);
+                        rawCauseId, linglingCaster);
 
                     if (hasSteal)
                     {
@@ -1801,10 +1820,11 @@ namespace MonsterPathPredictor.Runtime
                             Seq = relocSeq,
                             OrderSeq = relocOrderSeq,
                             SubIndex = relocSub,
-                            UnitId = eff.PlayerId,
+                            UnitId = placeId,
                             LandId = eff.Place.Place.NodeId,
                             BackLandId = eff.Place.Place.BackNodeId,
                             FrontNodeIds = placeFrontIds,
+                            LinglingCaster = eff.Disappear == null ? linglingCaster : 0,
                             DuringPendingTransition = duringTrans,
                             TimestampSec = nowSec,
                             MatchRoomId = matchRoomId,
@@ -1827,7 +1847,9 @@ namespace MonsterPathPredictor.Runtime
                                     EventSeq = relocSeq,
                                     OrderSeq = relocOrderSeq,
                                     PlaceSeq = placeSeq,
-                                    TargetMonsterId = eff.PlayerId,
+                                    TargetMonsterId = placeId,
+                                    RelocationSubIndex = relocSub,
+                                    LinglingCaster = eff.Disappear == null ? linglingCaster : 0,
                                     CasterPlayerId = ownerId,
                                     SkillId = causeId,
                                     NewLandId = eff.Place.Place.NodeId,
@@ -1988,7 +2010,7 @@ namespace MonsterPathPredictor.Runtime
             return anyPrimary;
         }
 
-        private static void AppendDeferredAttrDeltas(
+        private void AppendDeferredAttrDeltas(
             HeroAttrEffect eff,
             long matchRoomId,
             long matchStartTime,
@@ -1999,7 +2021,8 @@ namespace MonsterPathPredictor.Runtime
             long overrideOrderSeq,
             double nowSec,
             DeferredDrainBatch targetBatch,
-            long attrCauseId = 0)
+            long attrCauseId = 0,
+            long linglingCaster = 0)
         {
             if (TryExtractLiveAttrEvents(eff, matchRoomId, matchStartTime, matchGen, out var rec, out bool hasSepBuff, out var buffRec))
             {
@@ -2021,7 +2044,8 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
 
-            if (eff.Disappear != null)
+            if (eff.Disappear != null && (linglingCaster <= 0 || eff.PlayerId <= 0 ||
+                eff.Disappear.PlayerId <= 0 || eff.Disappear.PlayerId == eff.PlayerId))
             {
                 long disUnitId = eff.Disappear.PlayerId > 0 ? eff.Disappear.PlayerId : eff.PlayerId;
                 long disOrderSeq = overrideOrderSeq > 0 ? overrideOrderSeq : overrideEventSeq;
@@ -2037,6 +2061,8 @@ namespace MonsterPathPredictor.Runtime
                         MatchStartTime = matchStartTime,
                         MatchGeneration = matchGen,
                         FromDeferredEffect = fromDeferredEffect,
+                        LinglingCaster = linglingCaster,
+                        HideSubIndex = linglingCaster > 0 ? Interlocked.Increment(ref _nextRelocSubIndex) : 0,
                         ClosureSeq = disOrderSeq,
                         TimestampSec = nowSec
                     });
@@ -2161,7 +2187,8 @@ namespace MonsterPathPredictor.Runtime
             bool fromDeferredEffect = false,
             long overrideBaselineCutoffSeq = 0,
             long overrideOrderSeq = 0,
-            long attrCauseId = 0)
+            long attrCauseId = 0,
+            long linglingCaster = 0)
         {
             // Caller MUST already hold _eventOrderLock so attr + Disappear publish atomically!
             long targetId = eff.PlayerId;
@@ -2198,7 +2225,8 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
 
-            if (eff.Disappear != null)
+            if (eff.Disappear != null && (linglingCaster <= 0 || eff.PlayerId <= 0 ||
+                eff.Disappear.PlayerId <= 0 || eff.Disappear.PlayerId == eff.PlayerId))
             {
                 long disUnitId = eff.Disappear.PlayerId > 0 ? eff.Disappear.PlayerId : targetId;
                 EnqueuePresenceEventLocked(
@@ -2208,7 +2236,8 @@ namespace MonsterPathPredictor.Runtime
                     matchStartTime,
                     matchGen,
                     overrideSeq: overrideEventSeq,
-                    fromDeferredEffect: fromDeferredEffect);
+                    fromDeferredEffect: fromDeferredEffect,
+                    linglingCaster: linglingCaster);
             }
         }
 

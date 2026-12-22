@@ -81,7 +81,7 @@ namespace MonsterPathPredictor.Runtime
         public override string Name => "怪物寻路预测";
         public override string Version => ModReleaseVersion.Value;
         public override string Author => "sunyuheng365";
-        public override string Description => "点击 PVE 怪物或按热键弹窗选择怪物，以动态虚线预览接下来 X 格的精确寻路规划，并在岔路口展示走向与多分支概率百分比。";
+        public override string Description => "点击 PVE 怪物以虚线预览接下来 X 格的精确寻路规划，在岔路口展示走向与多分支概率百分比。";
 
         public override void OnInitialize()
         {
@@ -168,13 +168,19 @@ namespace MonsterPathPredictor.Runtime
                      ", postCombatMode=" + PredictorSettings.FormatPostCombatMode(_settings.PostCombatMode));
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        private static int ReadBattleSceneHandle()
+        {
+            var sc = BattleSceneController.inst;
+            return sc != null && sc.gameObject != null ? sc.gameObject.scene.handle : -1;
+        }
+
         private void SyncActiveBattleSceneHandle()
         {
             try
             {
-                var sc = BattleSceneController.inst;
-                if (sc != null && sc.gameObject != null)
-                    _activeBattleSceneHandle = sc.gameObject.scene.handle;
+                int handle = ReadBattleSceneHandle();
+                if (handle >= 0) _activeBattleSceneHandle = handle;
             }
             catch { }
         }
@@ -203,13 +209,7 @@ namespace MonsterPathPredictor.Runtime
             // if a different live battle scene now owns the session, retain it; if the live owner itself
             // unloaded (even if ownership changed between LateUpdates), tear down immediately!
             int liveOwnerHandle = -1;
-            try
-            {
-                var sc = BattleSceneController.inst;
-                if (sc != null && sc.gameObject != null)
-                    liveOwnerHandle = sc.gameObject.scene.handle;
-            }
-            catch { }
+            try { liveOwnerHandle = ReadBattleSceneHandle(); } catch { }
 
             if (liveOwnerHandle >= 0)
             {
@@ -235,6 +235,7 @@ namespace MonsterPathPredictor.Runtime
 
         private bool TryRegisterMobileOverlayBridge(bool throttled)
         {
+            if (!PlatformProfile.IsMobile) return false;
             if (_stopped || _mobileOverlayBridge.HasRegisteredPickerControl)
                 return _mobileOverlayBridge.HasRegisteredPickerControl;
             bool ok = throttled

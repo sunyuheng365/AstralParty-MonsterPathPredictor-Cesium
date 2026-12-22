@@ -103,7 +103,7 @@ namespace MonsterPathPredictor.Runtime
 
         private bool IsKnownAliveMonsterId(long unitId)
         {
-            if (unitId <= 0) return false;
+            if (unitId <= 0 || _presenceLedger.IsMarkedDisappeared(unitId)) return false;
             if (_rosterAliveMonsterIds.Contains(unitId)) return true;
             if (TryIsUnitHero(unitId)) return false;
             if (_expectedFullSnapshotMonsters.TryGetValue(unitId, out var sm))
@@ -177,7 +177,7 @@ namespace MonsterPathPredictor.Runtime
             foreach (var kv in _expectedFullSnapshotMonsters)
             {
                 long id = kv.Key;
-                if (id == spawningUnitId || id == activeId || _rosterAliveMonsterIds.Contains(id)) continue;
+                if (id == spawningUnitId || id == activeId || _presenceLedger.IsMarkedDisappeared(id) || _rosterAliveMonsterIds.Contains(id)) continue;
                 if (batchExcludedIds != null && batchExcludedIds.Contains(id)) continue;
                 if (kv.Value.HasHp && kv.Value.Hp <= 0) continue;
                 if (!_roundTracker.HasActedThisRound(id) && !_roundTracker.IsDeferredToNextRound(id))
@@ -769,7 +769,7 @@ namespace MonsterPathPredictor.Runtime
                         pe.FromDeferredEffect,
                         pe.HasObservedHeroRefAtReceipt,
                         pe.ObservedHeroRefAtReceipt,
-                        nowSec);
+                        nowSec, pe.LinglingCaster, pe.HideSubIndex);
                 }
                 else if (pe.Kind == PresenceEventKind.Spawn && pe.UnitId > 0)
                 {
@@ -798,7 +798,7 @@ namespace MonsterPathPredictor.Runtime
             bool fromDeferredEffect,
             bool hasObservedHeroRefAtReceipt,
             WeakReference observedHeroRefAtReceipt,
-            double nowSec)
+            double nowSec, long linglingCaster, int hideSubIndex)
         {
             if (unitId <= 0) return;
             // Guard against a stale deferred 1096 Disappear arriving after the target unit already respawned!
@@ -819,10 +819,57 @@ namespace MonsterPathPredictor.Runtime
                     return;
                 }
             }
-            // Close the disappearing incarnation IMMEDIATELY at its actual Disappear sequence BEFORE any
-            // later Spawn so a same-batch Spawn -> Buff is NEVER discarded!
             long disCutoff = closureSeq > 0 ? closureSeq : seq;
+            if (linglingCaster > 0)
+            {
+                // Keep cooldowns, buffs, HP, action state, identity and the reconnect baseline.
+                // A delayed bundle must never mask a real combine or a later incarnation.
+                if (_incarnationGate.IsSupersededByClosure(unitId, seq) ||
+                    (_linglingByUnit.TryGetValue(unitId, out var old) &&
+                     (!old.AfterHide(seq, hideSubIndex) ||
+                      (old.Caster == linglingCaster && old.BeforeRelease(seq, hideSubIndex))))) return;
+                _ambiguousDuplicateSpawnByUnit.Remove(unitId);
+                _linglingByUnit[unitId] = new Absorption
+                {
+                    HideSeq = seq, HideSubIndex = hideSubIndex, Caster = linglingCaster
+                };
+                _presenceLedger.MarkDisappeared(unitId);
+                _rosterAliveMonsterIds.Remove(unitId);
+                _pendingLogicalRelocByUnit.Remove(unitId);
+                _pendingPlaceByMonster.Remove(unitId);
+                _pendingPursuitByMonster.Remove(unitId);
+                _latestLogicalLandByUnit.Remove(unitId);
+                return;
+            }
             ApplyPresenceDisappearCore(unitId, disCutoff, nowSec);
+        }
+
+        private bool IsAbsorbed(long id) =>
+            _linglingByUnit.TryGetValue(id, out var state) && state.ReleaseSeq == 0;
+
+        private bool AcceptPlacement(UnitRelocationEvent rel)
+        {
+            long id = rel.UnitId;
+            bool absorbed = _linglingByUnit.TryGetValue(id, out var state) && state.ReleaseSeq == 0;
+            if (state.BeforeRelease(rel.Seq, rel.SubIndex)) return false;
+            if (absorbed && (!state.AfterHide(rel.Seq, rel.SubIndex) ||
+                rel.LinglingCaster != state.Caster || !_presenceLedger.IsMarkedDisappeared(id))) return false;
+            if (rel.LinglingCaster <= 0) return true;
+
+            // Remember an already delivered release so an older deferred hide
+            // cannot subsequently swallow this unit again.
+            state.Caster = rel.LinglingCaster;
+            state.ReleaseSeq = rel.Seq;
+            state.ReleaseSubIndex = rel.SubIndex;
+            _linglingByUnit[id] = state;
+            if (!absorbed) return true;
+            _presenceLedger.MarkPresent(id);
+            _quarantinedMonsterIds.Remove(id);
+            _quarantinedMonsterMetaByUnit.Remove(id);
+            _quarantinedHeroIds.Remove(id);
+            _freshSpawnVisibilityExemptIds.Add(id);
+            if (_memories.ContainsKey(id)) _rosterAliveMonsterIds.Add(id);
+            return true;
         }
 
         private void ReplayCompactedPresenceHistory(
@@ -850,7 +897,7 @@ namespace MonsterPathPredictor.Runtime
                         dRec.FromDeferredEffect,
                         dRec.HasObservedHeroRefAtReceipt,
                         dRec.ObservedHeroRefAtReceipt,
-                        nowSec);
+                        nowSec, dRec.LinglingCaster, dRec.HideSubIndex);
                 }
                 else
                 {
@@ -900,14 +947,17 @@ namespace MonsterPathPredictor.Runtime
             CapturePreRetirementFlushedBundle(unitId, disCutoff);
             _incarnationGate.RecordIncarnationClosed(unitId, disCutoff);
             _presenceLedger.MarkDisappeared(unitId);
-            RecordV12MonsterDisappear(unitId, disCutoff);
+            _ambiguousDuplicateSpawnByUnit.Remove(unitId);
             _retiredLethalMonsterByUnit.Remove(unitId);
-            ClearUnitIncarnationState(unitId, preserveRetiredSpawnFingerprint: true, retirementCutoffSeq: disCutoff);
-            _expectedFullSnapshotMonsters.Remove(unitId);
-            _roundTracker.RemoveDeadMonster(unitId);
+            _retiredZeroHpWardenIds.Remove(unitId);
             if (_memories.ContainsKey(unitId) || _rosterAliveMonsterIds.Contains(unitId))
             {
                 RetireMonster(unitId, nowSec, preserveReconnectBaselineForSpawn: false, retirementCutoffSeq: disCutoff);
+            }
+            else
+            {
+                ClearUnitIncarnationState(unitId, preserveRetiredSpawnFingerprint: true, retirementCutoffSeq: disCutoff);
+                _roundTracker.RemoveDeadMonster(unitId);
             }
         }
 
@@ -916,6 +966,7 @@ namespace MonsterPathPredictor.Runtime
             bool isDuplicateSpawn = IsDuplicateExplicitSpawn(pe);
             if (isDuplicateSpawn)
             {
+                if (IsAbsorbed(pe.UnitId)) return;
                 if (!foldedAlreadyReplayed && pe.ClosesPriorIncarnation)
                 {
                     long disCutoff = pe.ClosureSeq > 0 ? pe.ClosureSeq : Math.Max(0, pe.Seq - 1);
@@ -960,7 +1011,7 @@ namespace MonsterPathPredictor.Runtime
             // R2-H4: Classify a retransmitted 1018 spawn against the snapshot incarnation BEFORE retiring
             // or calling ClearUnitIncarnationState (which deletes _snapshotMonsterIdentityByUnit and cooldowns)!
             if (!pe.ClosesPriorIncarnation &&
-                !_presenceLedger.IsMarkedDisappeared(pe.UnitId) &&
+                (!_presenceLedger.IsMarkedDisappeared(pe.UnitId) || IsAbsorbed(pe.UnitId)) &&
                 !_retiredMonsterSec.ContainsKey(pe.UnitId) &&
                 !_retiredLethalMonsterByUnit.ContainsKey(pe.UnitId) &&
                 !_retiredZeroHpWardenIds.Contains(pe.UnitId) &&
@@ -976,6 +1027,7 @@ namespace MonsterPathPredictor.Runtime
                     pe.SpawnActiveSkillCdKnown,
                     pe.SpawnSkillCdPayloadKind))
             {
+                if (IsAbsorbed(pe.UnitId)) return;
                 _presenceLedger.MarkPresent(pe.UnitId);
                 if (!pe.HasSpawnHp || pe.SpawnHp > 0)
                     _rosterAliveMonsterIds.Add(pe.UnitId);
@@ -987,6 +1039,7 @@ namespace MonsterPathPredictor.Runtime
             // _lastMonsterIncarnationByUnit) and retirement markers so a same-ID replacement after a room snapshot
             // ALWAYS opens a new incarnation and clears stale live ATK / cooldown / V13 state!
             bool hasExistingIncarnation = pe.ClosesPriorIncarnation ||
+                                          IsAbsorbed(pe.UnitId) ||
                                           _memories.ContainsKey(pe.UnitId) ||
                                           _rosterAliveMonsterIds.Contains(pe.UnitId) ||
                                           _lastExplicitSpawnByUnit.ContainsKey(pe.UnitId) ||
@@ -1005,12 +1058,14 @@ namespace MonsterPathPredictor.Runtime
                 CapturePreRetirementFlushedBundle(pe.UnitId, priorCloseSeq);
                 _reconnectReconciler.OnExplicitSpawn(pe.UnitId);
                 _incarnationGate.RecordIncarnationClosed(pe.UnitId, priorCloseSeq);
-                ClearUnitIncarnationState(pe.UnitId, preserveRetiredSpawnFingerprint: false, retirementCutoffSeq: priorCloseSeq);
-                _expectedFullSnapshotMonsters.Remove(pe.UnitId);
-                _roundTracker.RemoveDeadMonster(pe.UnitId);
                 if (_memories.ContainsKey(pe.UnitId) || _rosterAliveMonsterIds.Contains(pe.UnitId))
                 {
                     RetireMonster(pe.UnitId, nowSec, preserveReconnectBaselineForSpawn: true, retirementCutoffSeq: priorCloseSeq);
+                }
+                else
+                {
+                    ClearUnitIncarnationState(pe.UnitId, preserveRetiredSpawnFingerprint: false, retirementCutoffSeq: priorCloseSeq);
+                    _roundTracker.RemoveDeadMonster(pe.UnitId);
                 }
             }
             else
@@ -1051,6 +1106,12 @@ namespace MonsterPathPredictor.Runtime
                 pe.SpawnSkillCdPayloadKind,
                 pe.SpawnHasObservedAddMove,
                 pe.SpawnObservedAddMove);
+            _lastExplicitSpawnByUnit[pe.UnitId] = CreateFingerprintFromSpawnEvent(pe, nowSec);
+            RegisterSpawnWithRoster(pe);
+        }
+
+        private void RegisterSpawnWithRoster(QueuedPresenceEvent pe)
+        {
             if (!pe.HasSpawnHp || pe.SpawnHp > 0)
             {
                 _rosterAliveMonsterIds.Add(pe.UnitId);
@@ -1067,7 +1128,6 @@ namespace MonsterPathPredictor.Runtime
                     _roundTracker.RecordPreFreezeSpawn(pe.UnitId);
                 }
             }
-            _lastExplicitSpawnByUnit[pe.UnitId] = CreateFingerprintFromSpawnEvent(pe, nowSec);
             if (pe.HasSpawnHp && (pe.SpawnHp > 0 || pe.SpawnMaxHp > 0))
             {
                 _observedHpBaselineByUnit[pe.UnitId] = (pe.SpawnHp, pe.SpawnMaxHp, pe.Seq);
@@ -1563,6 +1623,7 @@ namespace MonsterPathPredictor.Runtime
                 {
                     var rel = _drainRelocsBuf[ri++];
                     long relOrder = rel.EffectiveOrderSeq;
+                    if (!AcceptPlacement(rel)) continue;
                     _appliedStateRevision++;
                     if (!_latestLogicalLandByUnit.TryGetValue(rel.UnitId, out var curLog) ||
                         curLog.LayoutGen != curLayoutGen ||
@@ -1866,13 +1927,55 @@ namespace MonsterPathPredictor.Runtime
                                 _arrivalLethalHpSeqByUnit.Remove(uid);
                                 _confirmedLethalHeroByUnit.Remove(uid);
                                 _retiredLethalMonsterByUnit.Remove(uid);
+                                // A post-retirement HP event or a compacted zero-to-positive
+                                // prefix is evidence only for this incarnation.
+                                bool revivedWarden = _retiredZeroHpWardenIds.Remove(uid);
+                                if (revivedWarden)
+                                {
+                                    _freshSpawnVisibilityExemptIds.Add(uid);
+                                    _quarantinedMonsterIds.Remove(uid);
+                                    _quarantinedMonsterMetaByUnit.Remove(uid);
+                                    _retiredMonsterSec.Remove(uid);
+                                }
+                                if (revivedWarden ||
+                                    (la.HasClampedHpTransform && la.HpTransform.PassedZero(
+                                        hasPriorEventHp ? priorEventHp :
+                                        hasObservedBaseline && obsHp.ObservedSeq < cutoffSeq ? obsHp.Hp : int.MaxValue)))
+                                    _lastLethalEventHpOrderSeqByUnit[uid] = orderSeq - 1;
+                                bool isPostLethalPositive =
+                                    !_lastLethalEventHpOrderSeqByUnit.TryGetValue(uid, out long lastLethalOrd) ||
+                                    orderSeq > lastLethalOrd;
+                                if (isPostLethalPositive)
+                                {
+                                    double reviveNowSec = MonotonicSeconds();
+                                    if (_memories.TryGetValue(uid, out var revMem) && revMem.IsZeroHpSuspended &&
+                                        reviveNowSec > revMem.ZeroHpSuspendedSinceSec)
+                                    {
+                                        revMem.ZeroHpSuspendedSinceSec = reviveNowSec;
+                                    }
+                                    if (_firstSightingWardenReviveUntilSec.TryGetValue(uid, out var fsRev) &&
+                                        (fsRev.LethalEventSeq <= 0 || orderSeq > fsRev.LethalEventSeq))
+                                    {
+                                        double nextUntil = reviveNowSec + WardenReviveGraceSec;
+                                        if (nextUntil > fsRev.UntilSec)
+                                        {
+                                            fsRev.UntilSec = nextUntil;
+                                            _firstSightingWardenReviveUntilSec[uid] = fsRev;
+                                        }
+                                    }
+                                }
                             }
-                            else if (la.FromDeferredEffect)
+                            else
                             {
-                                // Apply deferred lethal semantics strictly from the record itself regardless of which
-                                // drain collects it (never letting an unrelated ordinary HP delta piggyback!).
-                                if (!_arrivalLethalHpSeqByUnit.TryGetValue(uid, out long prevLethalSeq) || la.Seq > prevLethalSeq)
-                                    _arrivalLethalHpSeqByUnit[uid] = la.Seq;
+                                if (!_lastLethalEventHpOrderSeqByUnit.TryGetValue(uid, out long prevLethalOrd) || orderSeq > prevLethalOrd)
+                                    _lastLethalEventHpOrderSeqByUnit[uid] = orderSeq;
+                                if (la.FromDeferredEffect)
+                                {
+                                    // Apply deferred lethal semantics strictly from the record itself regardless of which
+                                    // drain collects it (never letting an unrelated ordinary HP delta piggyback!).
+                                    if (!_arrivalLethalHpSeqByUnit.TryGetValue(uid, out long prevLethalSeq) || la.Seq > prevLethalSeq)
+                                        _arrivalLethalHpSeqByUnit[uid] = la.Seq;
+                                }
                             }
                         }
                     }

@@ -670,6 +670,9 @@ namespace MonsterPathPredictor.Core
         public long AcknowledgedLogicalEventSeq { get; }
         public bool Alive { get; }
         public bool LivenessReadable { get; }
+        public int LiveHp { get; }
+        public int LiveMaxHp { get; }
+        public bool LethalBlocked { get; }
         public AnimatorVisibilityState Visibility { get; }
         public bool MarkedDisappeared { get; }
 
@@ -685,7 +688,7 @@ namespace MonsterPathPredictor.Core
             long acknowledgedLogicalEventSeq = 0,
             bool alive = true,
             object heroRef = null,
-            bool livenessReadable = true)
+            bool livenessReadable = true, int liveHp = -1, int liveMaxHp = -1, bool lethalBlocked = false)
         {
             CharacterRef = characterRef;
             HeroRef = heroRef;
@@ -697,6 +700,9 @@ namespace MonsterPathPredictor.Core
             AcknowledgedLogicalEventSeq = acknowledgedLogicalEventSeq;
             Alive = alive;
             LivenessReadable = livenessReadable;
+            LiveHp = liveHp;
+            LiveMaxHp = liveMaxHp;
+            LethalBlocked = lethalBlocked;
             Visibility = visibility;
             MarkedDisappeared = markedDisappeared;
         }
@@ -713,6 +719,8 @@ namespace MonsterPathPredictor.Core
                    AcknowledgedLogicalEventSeq == other.AcknowledgedLogicalEventSeq &&
                    Alive == other.Alive &&
                    LivenessReadable == other.LivenessReadable &&
+                   LiveHp == other.LiveHp && LiveMaxHp == other.LiveMaxHp &&
+                   LethalBlocked == other.LethalBlocked &&
                    Visibility == other.Visibility &&
                    MarkedDisappeared == other.MarkedDisappeared;
         }
@@ -737,6 +745,9 @@ namespace MonsterPathPredictor.Core
         public AnimatorVisibilityState Visibility { get; }
         public bool Alive { get; }
         public bool LivenessReadable { get; }
+        public int LiveHp { get; }
+        public int LiveMaxHp { get; }
+        public bool LethalBlocked { get; }
         public bool MarkedDisappeared { get; }
         public bool IsFreshSpawn { get; }
 
@@ -756,7 +767,7 @@ namespace MonsterPathPredictor.Core
             object heroRef = null,
             VisualArrowReadStatus arrowReadStatus = VisualArrowReadStatus.Empty,
             int firstEffectInstanceId = 0,
-            bool livenessReadable = true)
+            bool livenessReadable = true, int liveHp = -1, int liveMaxHp = -1, bool lethalBlocked = false)
         {
             CharacterRef = characterRef;
             HeroRef = heroRef;
@@ -772,6 +783,9 @@ namespace MonsterPathPredictor.Core
             Visibility = visibility;
             Alive = alive;
             LivenessReadable = livenessReadable;
+            LiveHp = liveHp;
+            LiveMaxHp = liveMaxHp;
+            LethalBlocked = lethalBlocked;
             MarkedDisappeared = markedDisappeared;
             IsFreshSpawn = isFreshSpawn;
         }
@@ -792,6 +806,8 @@ namespace MonsterPathPredictor.Core
                    Visibility == other.Visibility &&
                    Alive == other.Alive &&
                    LivenessReadable == other.LivenessReadable &&
+                   LiveHp == other.LiveHp && LiveMaxHp == other.LiveMaxHp &&
+                   LethalBlocked == other.LethalBlocked &&
                    MarkedDisappeared == other.MarkedDisappeared &&
                    IsFreshSpawn == other.IsFreshSpawn;
         }
@@ -1063,6 +1079,11 @@ namespace MonsterPathPredictor.Core
             public long MinOut;
             public long MaxOut;
             public int EffectiveMaxHp;
+            // Every prefix is monotone in the baseline. Retain the union of baselines
+            // for which some prefix hit zero, even when the final value is positive.
+            private long _zeroThrough;
+            public bool PassedZero(int baseline) => IsInitialized && baseline >= 0 && baseline <= _zeroThrough;
+
             public bool IsConstant => IsInitialized && MinOut == MaxOut;
 
             public void Compose(int realHp, int realChangeHp, int reportedMaxHp)
@@ -1070,6 +1091,7 @@ namespace MonsterPathPredictor.Core
                 if (!IsInitialized)
                 {
                     IsInitialized = true;
+                    _zeroThrough = -1;
                     HasAbsoluteReset = false;
                     Offset = 0;
                     MinOut = 0;
@@ -1087,6 +1109,7 @@ namespace MonsterPathPredictor.Core
                     Offset = 0;
                     MinOut = v;
                     MaxOut = v;
+                    if (v == 0) _zeroThrough = int.MaxValue;
                     return;
                 }
 
@@ -1094,6 +1117,9 @@ namespace MonsterPathPredictor.Core
                 Offset = SaturatingAdd(Offset, d);
                 MinOut = ClampLong(SaturatingAdd(MinOut, d), 0, upper);
                 MaxOut = ClampLong(SaturatingAdd(MaxOut, d), 0, upper);
+                if (MaxOut == 0) _zeroThrough = int.MaxValue;
+                else if (MinOut == 0 && Offset <= 0)
+                    _zeroThrough = Math.Max(_zeroThrough, Offset <= -2147483647L ? int.MaxValue : -Offset);
             }
 
             public int Evaluate(int priorHp, int priorMaxHp)
@@ -1596,6 +1622,7 @@ namespace MonsterPathPredictor.Core
             if (st.IsClosed && eventSeq >= st.ClosedSinceSeq) return true;
             return false;
         }
+
     }
 
     /// <summary>

@@ -830,7 +830,7 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(typeof(bool), rtParams[9].ParameterType);
             Assert.True(rtParams[11].IsOut && rtParams[11].ParameterType.GetElementType() == typeof(bool));
 
-            // Decode IL of EnsureRenderTarget and verify RenderTexture.Create() occurs BEFORE a post-Create get_format call!
+            // Follow the isolated GPU allocation to check both release and format verification order.
             var opcodes = new Dictionary<int, OpCode>();
             foreach (var f in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
             {
@@ -840,66 +840,51 @@ namespace MonsterPathPredictor.Tests
                     opcodes[(ushort)oc.Value] = oc;
                 }
             }
-            var il = ensureRtMi.GetMethodBody().GetILAsByteArray();
-            var module = ensureRtMi.Module;
-            int createOffset = -1;
-            int postCreateGetFormatOffset = -1;
-            int preCreateDestroyOffset = -1;
-            int postCreateDestroyOffset = -1;
-            bool ensureCallsTextureDimGetter = false;
-            int ip = 0;
-            while (ip < il.Length)
+            var allocate = typeof(LandingGlassBackdrop).GetMethod("AllocateTarget", AnyStatic);
+            Assert.NotNull(allocate);
+            Assert.True(allocate.MethodImplementationFlags.HasFlag(MethodImplAttributes.NoInlining));
+            var calls = new List<MethodBase>();
+            void RecordCalls(MethodInfo method)
             {
-                int opStart = ip;
-                int opId = il[ip] == 0xFE ? (0xFE00 + il[++ip]) : il[ip];
-                ip++;
-                Assert.True(opcodes.TryGetValue(opId, out var op), $"Unknown IL opcode 0x{opId:X}");
-                if (op.OperandType == OperandType.InlineMethod && ip + 4 <= il.Length)
+                var il = method.GetMethodBody().GetILAsByteArray();
+                int ip = 0;
+                while (ip < il.Length)
                 {
-                    int token = BitConverter.ToInt32(il, ip);
-                    try
+                    int opId = il[ip] == 0xFE ? (0xFE00 + il[++ip]) : il[ip];
+                    ip++;
+                    Assert.True(opcodes.TryGetValue(opId, out var op), $"Unknown IL opcode 0x{opId:X}");
+                    if (op.OperandType == OperandType.InlineMethod)
                     {
-                        var called = module.ResolveMethod(token);
-                        if (called != null && called.DeclaringType != null &&
-                            typeof(Texture).IsAssignableFrom(called.DeclaringType) &&
-                            (called.Name == "get_width" || called.Name == "get_height"))
-                        {
-                            ensureCallsTextureDimGetter = true;
-                        }
-                        if (called != null && called.DeclaringType == typeof(RenderTexture))
-                        {
-                            if (called.Name == "Create") createOffset = opStart;
-                            else if (called.Name == "get_format" && createOffset >= 0) postCreateGetFormatOffset = opStart;
-                        }
-                        else if (called != null && called.DeclaringType == typeof(LandingGlassBackdrop) && called.Name == "DestroyRenderTexture")
-                        {
-                            if (createOffset < 0) preCreateDestroyOffset = opStart;
-                            else postCreateDestroyOffset = opStart;
-                        }
+                        var called = method.Module.ResolveMethod(BitConverter.ToInt32(il, ip));
+                        if (called == allocate && method == ensureRtMi) RecordCalls(allocate);
+                        else calls.Add(called);
                     }
-                    catch { }
-                }
-                switch (op.OperandType)
-                {
-                    case OperandType.InlineNone: break;
-                    case OperandType.ShortInlineBrTarget:
-                    case OperandType.ShortInlineI:
-                    case OperandType.ShortInlineVar: ip += 1; break;
-                    case OperandType.InlineVar: ip += 2; break;
-                    case OperandType.InlineI8:
-                    case OperandType.InlineR: ip += 8; break;
-                    case OperandType.InlineSwitch:
-                        int n = BitConverter.ToInt32(il, ip);
-                        ip += 4 + n * 4;
-                        break;
-                    default: ip += 4; break;
+                    switch (op.OperandType)
+                    {
+                        case OperandType.InlineNone: break;
+                        case OperandType.ShortInlineBrTarget:
+                        case OperandType.ShortInlineI:
+                        case OperandType.ShortInlineVar: ip += 1; break;
+                        case OperandType.InlineVar: ip += 2; break;
+                        case OperandType.InlineI8:
+                        case OperandType.InlineR: ip += 8; break;
+                        case OperandType.InlineSwitch:
+                            int n = BitConverter.ToInt32(il, ip);
+                            ip += 4 + n * 4;
+                            break;
+                        default: ip += 4; break;
+                    }
                 }
             }
-            Assert.False(ensureCallsTextureDimGetter, "EnsureRenderTarget must use managed storedWidth/storedHeight instead of calling native Texture.get_width/get_height.");
-            Assert.True(createOffset >= 0, "EnsureRenderTarget must call RenderTexture.Create().");
-            Assert.True(preCreateDestroyOffset >= 0 && preCreateDestroyOffset < createOffset, "EnsureRenderTarget must reclaim old RT before Create() when preserveExistingOnFailure is false.");
-            Assert.True(postCreateGetFormatOffset > createOffset, "EnsureRenderTarget must read back created.format AFTER Create().");
-            Assert.True(postCreateDestroyOffset > postCreateGetFormatOffset, "EnsureRenderTarget must destroy previous RT AFTER Create() + format verification when preserveExistingOnFailure is true.");
+            RecordCalls(ensureRtMi);
+            Assert.DoesNotContain(calls, c => typeof(Texture).IsAssignableFrom(c.DeclaringType) &&
+                (c.Name == "get_width" || c.Name == "get_height"));
+            int create = calls.FindIndex(c => c.DeclaringType == typeof(RenderTexture) && c.Name == "Create");
+            int format = calls.FindIndex(create + 1, c => c.DeclaringType == typeof(RenderTexture) && c.Name == "get_format");
+            bool Destroys(MethodBase c) => c.DeclaringType == typeof(LandingGlassBackdrop) && c.Name == "DestroyRenderTexture";
+            Assert.True(create >= 0 && format > create, "Verify the concrete GPU format after Create.");
+            Assert.True(calls.FindIndex(Destroys) >= 0 && calls.FindIndex(Destroys) < create);
+            Assert.True(calls.FindLastIndex(Destroys) > format);
 
             // 3) Astra R3 MEDIUM (R1-7): Exact-key cache lookup + per-card retry backoff + 0 newobj in PrepareLandingCard!
             var prepMi = typeof(DashedOverlayRenderer).GetMethod("PrepareLandingCard", AnyInstance);
@@ -1379,8 +1364,14 @@ namespace MonsterPathPredictor.Tests
             var backdropType = typeof(LandingGlassBackdrop);
             var updateCore = backdropType.GetMethod("TryUpdateLiveBackdropCore", AnyInstance);
             Assert.NotNull(updateCore);
-            Assert.True(MethodCalls(updateCore, "get_aspect", "Camera"));
-            Assert.True(MethodCalls(updateCore, "set_aspect", "Camera"));
+            var readPose = backdropType.GetMethod("ReadCameraPose", BindingFlags.Static | BindingFlags.NonPublic);
+            var configure = backdropType.GetMethod("ConfigureCaptureCamera", AnyInstance);
+            Assert.True(MethodCalls(updateCore, "ReadCameraPose"));
+            Assert.True(MethodCalls(updateCore, "ConfigureCaptureCamera"));
+            Assert.True(readPose.MethodImplementationFlags.HasFlag(MethodImplAttributes.NoInlining));
+            Assert.True(configure.MethodImplementationFlags.HasFlag(MethodImplAttributes.NoInlining));
+            Assert.True(MethodCalls(readPose, "get_aspect", "Camera"));
+            Assert.True(MethodCalls(configure, "set_aspect", "Camera"));
 
             // R13-M4: GetOrCreateNineSlice removes and disposes stale/disposed cached nine-slice wrappers before replacing.
             var getOrCreate = backdropType.GetMethod("GetOrCreateNineSlice",

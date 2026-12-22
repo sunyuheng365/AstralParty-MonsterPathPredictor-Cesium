@@ -805,6 +805,7 @@ namespace MonsterPathPredictor.Runtime
                         {
                             _eventHpByUnit.Remove(uid);
                             _eventHpOrderSeqByUnit.Remove(uid);
+                            _lastLethalEventHpOrderSeqByUnit.Remove(uid);
                             _eventMaxHpByUnit.Remove(uid);
                             _observedHpBaselineByUnit.Remove(uid);
                             _inferredAmbiguousReseedUnits.Add(uid);

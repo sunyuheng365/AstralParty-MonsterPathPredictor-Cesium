@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
+using System.Reflection.Emit;
 using System.Reflection.PortableExecutable;
 using MonsterPathPredictor.Core;
 using Xunit;
@@ -161,6 +163,9 @@ namespace MonsterPathPredictor.Tests
             {
                 ("System.Runtime.CompilerServices", "ConditionalWeakTable`2"),
                 ("System.Diagnostics", "Stopwatch"),
+                ("System.IO", "FileStream"), ("System.IO", "StreamReader"), ("System.IO", "StreamWriter"),
+                ("System.IO", "FileInfo"), ("System.IO", "DirectoryInfo"), ("System.Threading", "Mutex"),
+                ("System.Runtime.InteropServices", "DllImportAttribute"),
                 ("System", "Action`5"),
                 ("System.Collections.Concurrent", "ConcurrentQueue`1"),
                 ("System.Collections.Concurrent", "ConcurrentDictionary`2")
@@ -195,6 +200,120 @@ namespace MonsterPathPredictor.Tests
         }
 
 #if HAS_GAME_REFS
+        [Fact]
+        public void CompiledAssembly_CesiumAndIosCompatibility()
+        {
+            using var file = File.OpenRead(typeof(MonsterPathEngine).Assembly.Location);
+            using var pe = new PEReader(file);
+            var md = pe.GetMetadataReader();
+            var failures = new List<string>();
+            var unity = new HashSet<string>
+            {
+                "UnityEngine.Time", "UnityEngine.Cursor", "UnityEngine.Screen", "UnityEngine.Camera",
+                "UnityEngine.Transform", "UnityEngine.GameObject", "UnityEngine.Resources", "UnityEngine.Application",
+                "UnityEngine.Debug", "UnityEngine.SceneManagement.SceneManager", "UnityEngine.SceneManagement.Scene"
+            };
+            var ecalls = new Dictionary<int, string>();
+            var rpc = new Dictionary<int, string>();
+            foreach (var handle in md.MemberReferences)
+            {
+                var mr = md.GetMemberReference(handle);
+                if (mr.Parent.Kind != HandleKind.TypeReference) continue;
+                var tr = md.GetTypeReference((TypeReferenceHandle)mr.Parent);
+                string type = md.GetString(tr.Namespace) + "." + md.GetString(tr.Name);
+                string name = md.GetString(mr.Name);
+                string member = type + "::" + name;
+                int count = -1;
+                SignatureTypeCode result = default;
+                if (mr.GetKind() == MemberReferenceKind.Method)
+                {
+                    var sig = md.GetBlobReader(mr.Signature);
+                    if (sig.ReadSignatureHeader().IsGeneric) sig.ReadCompressedInteger();
+                    count = sig.ReadCompressedInteger();
+                    result = sig.ReadSignatureTypeCode();
+                }
+                bool forbidden = type switch
+                {
+                    "System.Reflection.Assembly" => name is "GetExportedTypes" or "ReflectionOnlyLoad" or "ReflectionOnlyLoadFrom"
+                        or "get_ManifestModule" or "get_EscapedCodeBase" or "get_CodeBase" or "get_GlobalAssemblyCache"
+                        or "get_DefinedTypes" or "get_Location" || (name == "GetType" && count >= 2),
+                    "System.Type" => name == "GetType" && count >= 2,
+                    "System.Reflection.ReflectionTypeLoadException" => name == "get_Types",
+                    "System.AppDomain" or "System.AppContext" => name == "get_BaseDirectory",
+                    "System.DateTimeOffset" => name is "ToUnixTimeSeconds" or "ToUnixTimeMilliseconds",
+                    "System.Threading.ManualResetEventSlim" => name == "Wait",
+                    "System.Threading.Volatile" => name is "Read" or "Write",
+                    "System.Threading.Monitor" => name == "TryEnter",
+                    "System.Reflection.EventInfo" => name is "AddEventHandler" or "RemoveEventHandler",
+                    "System.Threading.Thread" => name == "Sleep",
+                    "System.IO.File" => name is "Replace" or "AppendText" || name.StartsWith("Open", StringComparison.Ordinal)
+                        || name.StartsWith("Create", StringComparison.Ordinal) || (name == "ReadAllText" && count != 1)
+                        || (name == "WriteAllText" && count != 2),
+                    "System.Decimal" => name == "op_Explicit" && count == 1 && result == SignatureTypeCode.Int32,
+                    "System.Environment" => name.StartsWith("get_TickCount", StringComparison.Ordinal),
+                    "UnityEngine.Time" => name is "get_unscaledTime" or "get_realtimeSinceStartup",
+                    _ => false
+                };
+                if (forbidden) failures.Add(member);
+                int token = MetadataTokens.GetToken(handle);
+                if (unity.Contains(type) || (type == "UnityEngine.Object" && name is "get_name" or "set_name"
+                    or "GetInstanceID" or "Destroy" or "DestroyImmediate" or "DontDestroyOnLoad") ||
+                    (type == "UnityEngine.Quaternion" && name is "Euler" or "LookRotation" or "get_eulerAngles" or "set_eulerAngles"))
+                    ecalls[token] = member;
+                if (type.StartsWith("Core.Net", StringComparison.Ordinal) &&
+                    (name.StartsWith("On", StringComparison.Ordinal) || name.StartsWith("set_On", StringComparison.Ordinal)) &&
+                    name.EndsWith("ServerCallBackAsync", StringComparison.Ordinal)) rpc[token] = member;
+            }
+
+            var codes = new Dictionary<ushort, OpCode>();
+            foreach (var field in typeof(OpCodes).GetFields(BindingFlags.Static | BindingFlags.Public))
+                if (field.GetValue(null) is OpCode op) codes[unchecked((ushort)op.Value)] = op;
+            foreach (var handle in md.MethodDefinitions)
+            {
+                var method = md.GetMethodDefinition(handle);
+                if ((method.Attributes & MethodAttributes.PinvokeImpl) != 0) failures.Add("P/Invoke " + md.GetString(method.Name));
+                if (method.RelativeVirtualAddress == 0) continue;
+                var body = pe.GetMethodBody(method.RelativeVirtualAddress);
+                var il = body.GetILReader();
+                while (il.RemainingBytes > 0)
+                {
+                    int offset = il.Offset;
+                    ushort code = il.ReadByte();
+                    if (code == 0xfe) code = (ushort)(0xfe00 | il.ReadByte());
+                    var op = codes[code];
+                    if (op.OperandType is OperandType.InlineField or OperandType.InlineMethod)
+                    {
+                        var entity = MetadataTokens.EntityHandle(il.ReadInt32());
+                        if (entity.Kind == HandleKind.MethodSpecification)
+                            entity = md.GetMethodSpecification((MethodSpecificationHandle)entity).Method;
+                        int token = MetadataTokens.GetToken(entity);
+                        if ((op == OpCodes.Stfld || op == OpCodes.Stsfld || op == OpCodes.Call || op == OpCodes.Callvirt) &&
+                            rpc.TryGetValue(token, out var slot)) failures.Add("RPC write " + slot);
+                        if (ecalls.TryGetValue(token, out var call))
+                        {
+                            foreach (var region in body.ExceptionRegions)
+                                if ((offset >= region.TryOffset && offset < region.TryOffset + region.TryLength) ||
+                                    (offset >= region.HandlerOffset && offset < region.HandlerOffset + region.HandlerLength) ||
+                                    (region.Kind == ExceptionRegionKind.Filter && offset >= region.FilterOffset && offset < region.HandlerOffset))
+                                    failures.Add(md.GetString(method.Name) + " calls " + call);
+                        }
+                        continue;
+                    }
+                    int size = op.OperandType switch
+                    {
+                        OperandType.InlineNone => 0,
+                        OperandType.ShortInlineI or OperandType.ShortInlineBrTarget or OperandType.ShortInlineVar => 1,
+                        OperandType.InlineVar => 2,
+                        OperandType.InlineI8 or OperandType.InlineR => 8,
+                        OperandType.InlineSwitch => 4 * il.ReadInt32(),
+                        _ => 4
+                    };
+                    il.Offset += size;
+                }
+            }
+            Assert.Empty(failures);
+        }
+
         [Fact]
         public void MobileConfigPersistence_SavesAndDetectsExternalConflictWithoutSidecarFiles()
         {

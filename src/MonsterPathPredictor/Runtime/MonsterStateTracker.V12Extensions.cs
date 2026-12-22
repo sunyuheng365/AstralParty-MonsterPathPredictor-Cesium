@@ -1975,7 +1975,7 @@ namespace MonsterPathPredictor.Runtime
             MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind activeSkillCdPayloadKind = MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind.NotModeled)
         {
             if (unitId <= 0) return false;
-            if (_presenceLedger.IsMarkedDisappeared(unitId)) return false;
+            if (_presenceLedger.IsMarkedDisappeared(unitId) && !IsAbsorbed(unitId)) return false;
             if (!_snapshotMonsterIdentityByUnit.TryGetValue(unitId, out var snapId)) return false;
             if (snapId.HeroId != heroId) return false;
             if (snapId.UniqueNum > 0 || uniqueNum > 0)

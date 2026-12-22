@@ -73,6 +73,7 @@ namespace MonsterPathPredictor.Tests
             }
             finally
             {
+                PlatformProfile.TestOverrideIsMobile = null;
                 MobileOverlayBridge.TestApiTypeResolver = null;
                 MobileOverlayBridge.TestOverlayPresenceResolver = null;
             }
@@ -133,6 +134,7 @@ namespace MonsterPathPredictor.Tests
             }
             finally
             {
+                PlatformProfile.TestOverrideIsMobile = null;
                 MobileOverlayBridge.TestApiTypeResolver = null;
                 MobileOverlayBridge.TestOverlayPresenceResolver = null;
             }
@@ -303,6 +305,7 @@ namespace MonsterPathPredictor.Tests
                 FakeAndroidApi.Reset();
                 bool apiAvailable = false;
                 MobileOverlayBridge.TestApiTypeResolver = () => apiAvailable ? typeof(FakeAndroidApi) : null;
+                PlatformProfile.TestOverrideIsMobile = true;
                 var retryBridge = new MobileOverlayBridge();
                 Assert.False(retryBridge.TryRegisterWithThrottle(1.0, () => true, _ => { }, () => false, _ => { }, () => { }, () => true, _ => { }, () => { }, retryIntervalSec: 2.0));
                 apiAvailable = true;
@@ -317,6 +320,7 @@ namespace MonsterPathPredictor.Tests
             }
             finally
             {
+                PlatformProfile.TestOverrideIsMobile = null;
                 MobileOverlayBridge.TestApiTypeResolver = null;
                 MobileOverlayBridge.TestOverlayPresenceResolver = null;
             }
@@ -368,6 +372,7 @@ namespace MonsterPathPredictor.Tests
             }
             finally
             {
+                PlatformProfile.TestOverrideIsMobile = null;
                 MobileOverlayBridge.TestApiTypeResolver = null;
                 MobileOverlayBridge.TestOverlayPresenceResolver = null;
             }
@@ -442,6 +447,7 @@ namespace MonsterPathPredictor.Tests
                 bool upgraded = false;
                 MobileOverlayBridge.TestApiTypeResolver = () => upgraded ? typeof(FakeAndroidApi) : typeof(PartialModOnlyAndroidApi);
                 MobileOverlayBridge.TestOverlayPresenceResolver = () => true;
+                PlatformProfile.TestOverrideIsMobile = true;
                 var bUpgrade = new MobileOverlayBridge();
                 Assert.True(bUpgrade.TryRegisterWithThrottle(1.0, () => true, _ => { }, () => false, _ => { }, () => { }, () => true, _ => { }, () => { }, retryIntervalSec: 2.0));
                 Assert.True(bUpgrade.IsRegistered);
@@ -458,6 +464,7 @@ namespace MonsterPathPredictor.Tests
             }
             finally
             {
+                PlatformProfile.TestOverrideIsMobile = null;
                 MobileOverlayBridge.TestApiTypeResolver = null;
                 MobileOverlayBridge.TestOverlayPresenceResolver = null;
             }
@@ -484,35 +491,24 @@ namespace MonsterPathPredictor.Tests
         }
 
         [Fact]
-        public void PlatformProfile_MonotonicSeconds_WrapsAcrossSignedAndUnsigned32BitTickBoundaries()
+        public void PlatformProfile_MonotonicSeconds_RebasesAfterBackwardClockJump()
         {
-            // Astra #14 + R2 #3: Wrap-safe unsigned 32-bit TickCount accumulation AND concurrent thread safety (no 49.7-day jump!).
             try
             {
                 PlatformProfile.ResetTestOverrides();
-                int fakeTick = int.MaxValue - 50;
-                PlatformProfile.TestTickCountProvider = () => fakeTick;
+                long ticks = DateTime.UtcNow.Ticks;
+                PlatformProfile.TestUtcTicksProvider = () => ticks;
+                Assert.Equal(0, PlatformProfile.MonotonicSeconds());
+                ticks += 101 * TimeSpan.TicksPerMillisecond;
+                Assert.Equal(0.101, PlatformProfile.MonotonicSeconds(), 6);
+                ticks -= TimeSpan.TicksPerDay;
+                Assert.Equal(0.101, PlatformProfile.MonotonicSeconds(), 6);
+                ticks += 32 * TimeSpan.TicksPerMillisecond;
+                Assert.Equal(0.133, PlatformProfile.MonotonicSeconds(), 6);
 
-                double t0 = PlatformProfile.MonotonicSeconds();
-                Assert.Equal(0.0, t0, 6);
-
-                fakeTick = unchecked(int.MinValue + 50); // +101 ms across signed 32-bit rollover
-                double t1 = PlatformProfile.MonotonicSeconds();
-                Assert.Equal(0.101, t1, 6);
-
-                fakeTick = unchecked((int)0xFFFFFFF0u);
-                double t2 = PlatformProfile.MonotonicSeconds();
-                Assert.True(t2 > t1);
-
-                fakeTick = 0x10; // +32 ms across unsigned 32-bit rollover
-                double t3 = PlatformProfile.MonotonicSeconds();
-                Assert.Equal(t2 + 0.032, t3, 6);
-
-                // R2 #3 forced concurrent interleaving: two threads racing on MonotonicSeconds() with incrementing ticks
-                // MUST NEVER experience a 49.7-day backward-subtraction jump!
                 PlatformProfile.ResetTestOverrides();
-                int concurrentTick = 1000;
-                PlatformProfile.TestTickCountProvider = () => System.Threading.Interlocked.Increment(ref concurrentTick);
+                long concurrentTick = 1000;
+                PlatformProfile.TestUtcTicksProvider = () => System.Threading.Interlocked.Increment(ref concurrentTick);
                 double maxObserved = 0.0;
                 object maxGate = new object();
                 using var go = new System.Threading.ManualResetEventSlim(false);
@@ -535,7 +531,7 @@ namespace MonsterPathPredictor.Tests
                 }
                 go.Set();
                 for (int w = 0; w < workers.Length; w++) Assert.True(workers[w].Join(3000));
-                Assert.True(maxObserved < 10.0, $"Expected < 10s elapsed, got {maxObserved}s (possible 49.7-day wrap jump!)");
+                Assert.Equal(1599.0 / TimeSpan.TicksPerSecond, maxObserved, 8);
 
                 // R2 #22: ConfigPersistenceCoordinator exception fallback preserves mobile Gray default!
                 var coord = new ConfigPersistenceCoordinator();
@@ -563,6 +559,8 @@ namespace MonsterPathPredictor.Tests
             Directory.CreateDirectory(desktopDir);
             try
             {
+                int stages = 0;
+                PredictorConfig.TestAfterStageWrite = _ => stages++;
                 File.Copy(seedConfigPath, Path.Combine(mobileDir, "config.json"));
                 File.Copy(seedConfigPath, Path.Combine(desktopDir, "config.json"));
 
@@ -573,7 +571,7 @@ namespace MonsterPathPredictor.Tests
                 var mobSettings = PredictorConfig.Load(mobCfg, isInitial: true, out bool mobOk);
                 Assert.True(mobOk);
                 Assert.Equal(LandingCardGlassTone.Gray, mobSettings.LandingCardGlassTone);
-                Assert.Contains("\"landingCardGlassTone\": \"gray\"", File.ReadAllText(mobCfg.Path));
+                Assert.Equal(File.ReadAllText(seedConfigPath), File.ReadAllText(mobCfg.Path));
 
                 PlatformProfile.ResetTestOverrides();
                 PlatformProfile.TestOverrideIsDesktopWindows = true;
@@ -582,10 +580,12 @@ namespace MonsterPathPredictor.Tests
                 var pcSettings = PredictorConfig.Load(pcCfg, isInitial: true, out bool pcOk);
                 Assert.True(pcOk);
                 Assert.Equal(LandingCardGlassTone.White, pcSettings.LandingCardGlassTone);
-                Assert.Contains("\"landingCardGlassTone\": \"white\"", File.ReadAllText(pcCfg.Path));
+                Assert.Equal(File.ReadAllText(seedConfigPath), File.ReadAllText(pcCfg.Path));
+                Assert.Equal(0, stages);
             }
             finally
             {
+                PredictorConfig.TestAfterStageWrite = null;
                 PlatformProfile.ResetTestOverrides();
                 ModConfig.ClearCache();
                 PredictorConfig.ResetCoordinatorForTests();
@@ -618,14 +618,14 @@ namespace MonsterPathPredictor.Tests
                 // 1. Astra #10 (Mode B): Partial stage write exception during first-file creation MUST NOT promote unverified stage!
                 string dirPartial = Path.Combine(tempDir, "partial");
                 Directory.CreateDirectory(dirPartial);
-                PredictorConfig.TestMobileHookAfterStageWriteBeforeVerify = st =>
+                PredictorConfig.TestAfterStageWrite = st =>
                 {
                     File.WriteAllText(st, "{\"truncated\":");
                     throw new IOException("Simulated write interruption");
                 };
                 var cfgPartial = ModConfig.ForModId("MobPartial_" + Guid.NewGuid().ToString("N"), dirPartial);
                 PredictorConfig.Load(cfgPartial, isInitial: true, out bool partialOk);
-                PredictorConfig.TestMobileHookAfterStageWriteBeforeVerify = null;
+                PredictorConfig.TestAfterStageWrite = null;
                 Assert.False(partialOk);
                 Assert.False(File.Exists(cfgPartial.Path));
                 Assert.Empty(Directory.GetFiles(dirPartial));
@@ -633,7 +633,6 @@ namespace MonsterPathPredictor.Tests
                 // 2. Astra #10 (Mode A): Fallback two-step move leaves zero sidecars AND startup recovers .mpp.mobile.bak!
                 string dirRec = Path.Combine(tempDir, "recovery");
                 Directory.CreateDirectory(dirRec);
-                PredictorConfig.TestMobileForceFallbackMove = true;
                 var cfgRec = ModConfig.ForModId("MobRec_" + Guid.NewGuid().ToString("N"), dirRec);
                 var s0 = PredictorConfig.Load(cfgRec, isInitial: true, out bool ok0);
                 Assert.True(ok0);
@@ -652,12 +651,14 @@ namespace MonsterPathPredictor.Tests
                 var recovered = PredictorConfig.Load(cfgRecovered, isInitial: true, out bool okRec);
                 Assert.True(okRec);
                 Assert.Equal(19, recovered.PreviewSteps);
+                // Unowned stages are never promoted or deleted by a different writer.
+                Assert.True(File.Exists(cfgRec.Path + ".mpp.stage.dead"));
+                File.Delete(cfgRec.Path + ".mpp.stage.dead");
                 Assert.Single(Directory.GetFiles(dirRec));
-                Assert.Equal("config.json", Path.GetFileName(Directory.GetFiles(dirRec)[0]));
 
                 // 3. Astra #11: External edit arriving during staging (after write/verify, before commit) MUST NOT be overwritten!
                 bool injectedC = false;
-                PredictorConfig.TestMobileHookBeforeCommit = livePath =>
+                PredictorConfig.TestBeforeCommit = livePath =>
                 {
                     if (!injectedC)
                     {
@@ -668,34 +669,34 @@ namespace MonsterPathPredictor.Tests
                 };
                 var patchC = new StylePendingPatch();
                 var mergedC = PredictorConfig.ApplyStyleMutationAndPersist(cfgRecovered, recovered, patchC, s => s.LineWidth = 7.25f, isFullReset: false);
-                PredictorConfig.TestMobileHookBeforeCommit = null;
+                PredictorConfig.TestBeforeCommit = null;
                 Assert.True(injectedC);
                 Assert.True(mergedC.SaveOk);
                 Assert.Equal(25, mergedC.Settings.PreviewSteps);
                 Assert.Equal(7.25f, mergedC.Settings.LineWidth, 3);
                 Assert.Single(Directory.GetFiles(dirRec));
 
-                // 3a. R2 #1: External edit arriving AFTER final pre-commit read (right before File.Replace AND fallback File.Move)
-                // MUST be detected on the displaced backup, restored, and merged — NEVER silently deleted!
+                // Inject external edits before the backup and in the gap before publication.
                 foreach (bool forceFallback in new[] { false, true })
                 {
-                    PredictorConfig.TestMobileForceFallbackMove = forceFallback;
                     int expectedSteps = forceFallback ? 27 : 26;
                     float expectedLine = forceFallback ? 8.25f : 7.75f;
                     bool injectedAfterPreCheck = false;
-                    PredictorConfig.TestMobileHookAfterPreCommitCheckBeforeReplace = livePath =>
+                    Action<string> inject = livePath =>
                     {
                         if (!injectedAfterPreCheck)
                         {
                             injectedAfterPreCheck = true;
-                            string cur = File.ReadAllText(livePath);
+                            string cur = File.ReadAllText(forceFallback ? livePath + ".mpp.mobile.bak" : livePath);
                             int curSteps = forceFallback ? 26 : 25;
                             File.WriteAllText(livePath, cur.Replace("\"previewSteps\": " + curSteps, "\"previewSteps\": " + expectedSteps));
                         }
                     };
+                    if (forceFallback) PredictorConfig.TestBeforePublish = inject;
+                    else PredictorConfig.TestBeforeBackup = inject;
                     var pCas = new StylePendingPatch();
                     var casRes = PredictorConfig.ApplyStyleMutationAndPersist(cfgRecovered, mergedC.Settings, pCas, s => s.LineWidth = expectedLine, isFullReset: false);
-                    PredictorConfig.TestMobileHookAfterPreCommitCheckBeforeReplace = null;
+                    PredictorConfig.TestBeforePublish = PredictorConfig.TestBeforeBackup = null;
                     Assert.True(injectedAfterPreCheck);
                     Assert.True(casRes.SaveOk);
                     Assert.Equal(expectedSteps, casRes.Settings.PreviewSteps);
@@ -703,7 +704,6 @@ namespace MonsterPathPredictor.Tests
                     Assert.Single(Directory.GetFiles(dirRec));
                     mergedC = casRes;
                 }
-                PredictorConfig.TestMobileForceFallbackMove = false;
 
                 // 3a-r3. R3 H1: Interrupted File.Replace between replace & CAS check (with .mpp.mobile.tx journal)
                 // MUST recover displaced external edit B on startup instead of deleting .mpp.rec.<token>!
@@ -730,12 +730,9 @@ namespace MonsterPathPredictor.Tests
                 Assert.Equal(28, txRecSettings.PreviewSteps);
                 Assert.Single(Directory.GetFiles(dirTxRec));
 
-                // 3a-r3b. R3 H1: If B2 lands right before rollback replace AND B2 promotion throws while B2 is in
-                // .mpp.rb.<token>, MUST retain .mpp.rb.<token> + .mpp.mobile.tx, fail closed (SaveOk=false, ReloadFailed=true),
-                // AND recover B2 (previewSteps=37) cleanly on next Load!
+                // Read old mobile rollback journals without generating new ones.
                 string dirRbFail = Path.Combine(tempDir, "rb-b2-fail");
                 Directory.CreateDirectory(dirRbFail);
-                PredictorConfig.TestMobileForceFallbackMove = false;
                 var cfgRb = ModConfig.ForModId("MobRbB2_" + Guid.NewGuid().ToString("N"), dirRbFail);
                 var rbInit = PredictorConfig.Load(cfgRb, isInitial: true, out bool rbInitOk);
                 Assert.True(rbInitOk);
@@ -745,30 +742,9 @@ namespace MonsterPathPredictor.Tests
                 Assert.Contains(curStepsToken, rbBaseJson);
                 string rbB1 = rbBaseJson.Replace(curStepsToken, "\"previewSteps\": 21");
                 string rbB2 = rbBaseJson.Replace(curStepsToken, "\"previewSteps\": 29");
-                bool b2Injected = false;
-                bool b2ThrowFired = false;
-                PredictorConfig.TestMobileHookAfterPreCommitCheckBeforeReplace = livePath => File.WriteAllText(livePath, rbB1);
-                PredictorConfig.TestMobileHookBeforeRollbackReplace = livePath =>
-                {
-                    b2Injected = true;
-                    File.WriteAllText(livePath, rbB2);
-                };
-                PredictorConfig.TestMobileHookBeforeB2Promote = _ =>
-                {
-                    b2ThrowFired = true;
-                    throw new IOException("Simulated B2 promote failure");
-                };
-                var rbPatch = new StylePendingPatch();
-                var rbFailOutcome = PredictorConfig.ApplyStyleMutationAndPersist(cfgRb, rbInit, rbPatch, s => s.LineWidth = 6.5f, isFullReset: false);
-                PredictorConfig.TestMobileHookAfterPreCommitCheckBeforeReplace = null;
-                PredictorConfig.TestMobileHookBeforeRollbackReplace = null;
-                PredictorConfig.TestMobileHookBeforeB2Promote = null;
-                Assert.True(b2Injected);
-                Assert.True(b2ThrowFired);
-                Assert.False(rbFailOutcome.SaveOk);
-                Assert.True(rbFailOutcome.ReloadFailed);
-                Assert.True(File.Exists(rbLivePath + ".mpp.mobile.tx"));
-                Assert.Single(Directory.GetFiles(dirRbFail, "*.mpp.rb.*"));
+                File.WriteAllText(rbLivePath + ".mpp.mobile.tx", tok + "|" + shaHex(rbBaseJson) + "|" + shaHex(pluginW) + "|" + shaHex(rbB1));
+                File.WriteAllText(rbLivePath + ".mpp.rb." + tok, rbB2);
+                File.WriteAllText(rbLivePath, rbB1);
 
                 ModConfig.ClearCache();
                 var cfgRbRecover = ModConfig.ForModId("MobRbRec_" + Guid.NewGuid().ToString("N"), dirRbFail);
@@ -777,13 +753,11 @@ namespace MonsterPathPredictor.Tests
                 Assert.Equal(29, rbRecovered.PreviewSteps);
                 Assert.Single(Directory.GetFiles(dirRbFail));
 
-                // Orphan .mpp.rb.* without journal fails closed and retains the file!
-                string orphanRb = rbLivePath + ".mpp.rb.orphan1";
-                File.WriteAllText(orphanRb, rbB2);
+                // Malformed legacy tokens must fail closed without touching live data.
+                File.WriteAllText(rbLivePath + ".mpp.mobile.tx", "../bad|old|new");
                 PredictorConfig.Load(cfgRbRecover, isInitial: false, out bool rbOrphanOk);
                 Assert.False(rbOrphanOk);
-                Assert.True(File.Exists(orphanRb));
-                File.Delete(orphanRb);
+                Assert.True(File.Exists(rbLivePath + ".mpp.mobile.tx"));
 
                 // 3b. R2 #2: Corrupt live file alongside valid .mpp.mobile.bak MUST fail closed and retain backup;
                 // missing live file alongside corrupt .mpp.mobile.bak MUST fail closed (NOT overwrite with defaults)!

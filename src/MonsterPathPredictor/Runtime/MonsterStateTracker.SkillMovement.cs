@@ -802,10 +802,22 @@ namespace MonsterPathPredictor.Runtime
             return true;
         }
 
+        private bool IsSuppressedPlace(SkillDisplacementRecord pl)
+        {
+            if (_knownPlayerIds.Contains(pl.TargetMonsterId) ||
+                _incarnationGate.IsSupersededByClosure(pl.TargetMonsterId, pl.EventSeq)) return true;
+            if (!_linglingByUnit.TryGetValue(pl.TargetMonsterId, out var state)) return false;
+            if (state.ReleaseSeq > 0) return state.HideSeq > 0 && state.BeforeRelease(pl.EventSeq, pl.RelocationSubIndex);
+            // Board adoption can validate the exact facing before the logical
+            // relocation runs. Only the matching release may wait in that queue.
+            return pl.LinglingCaster != state.Caster || !state.AfterHide(pl.EventSeq, pl.RelocationSubIndex);
+        }
+
         private void InsertPendingPlaceOrdered(SkillDisplacementRecord pl)
         {
             const int MaxPendingPlacesPerMonster = 16;
             if (pl == null || pl.TargetMonsterId == 0 || pl.NewLandId < 0) return;
+            if (IsSuppressedPlace(pl)) return;
             if (!_pendingPlaceByMonster.TryGetValue(pl.TargetMonsterId, out var list))
             {
                 list = new List<SkillDisplacementRecord>(4);
@@ -890,7 +902,7 @@ namespace MonsterPathPredictor.Runtime
                     if (pl.PlaceSeq > maxParkedOrDroppedPlaceSeq) maxParkedOrDroppedPlaceSeq = pl.PlaceSeq;
                     continue;
                 }
-                if (_incarnationGate.IsSupersededByClosure(pl.TargetMonsterId, pl.EventSeq))
+                if (IsSuppressedPlace(pl))
                 {
                     if (pl.PlaceSeq > maxParkedOrDroppedPlaceSeq) maxParkedOrDroppedPlaceSeq = pl.PlaceSeq;
                     continue;

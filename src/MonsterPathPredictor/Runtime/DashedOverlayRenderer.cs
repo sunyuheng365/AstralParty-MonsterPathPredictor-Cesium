@@ -1127,7 +1127,7 @@ namespace MonsterPathPredictor.Runtime
             _placedPillRects.Clear();
             _markerReservedRectsScratch.Clear();
             _forkTagNextTopY.Clear();
-            try { _activeRenderTime = Time.unscaledTime; } catch { _activeRenderTime = 0f; }
+            _activeRenderTime = (float)PlatformProfile.MonotonicSeconds();
 
             var palette = GetPalette(settings);
             var camTr = UnityObject.GetTransform(camera);
@@ -1137,20 +1137,11 @@ namespace MonsterPathPredictor.Runtime
 
             // Use the camera's actual [nearClipPlane, farClipPlane] depth interval consistently across
             // both 3D segment clipping and point projections so geometry behind near or beyond far never renders.
-            float nearClipDist = 0.01f;
-            float farClipDist = float.PositiveInfinity;
-            try
-            {
-                if (camera.nearClipPlane > 0f && !float.IsNaN(camera.nearClipPlane) && !float.IsInfinity(camera.nearClipPlane))
-                    nearClipDist = Math.Max(0.01f, camera.nearClipPlane);
-                if (camera.farClipPlane > nearClipDist && !float.IsNaN(camera.farClipPlane) && !float.IsInfinity(camera.farClipPlane))
-                    farClipDist = camera.farClipPlane;
-            }
-            catch { }
+            MonsterPicker.ReadCameraDepthRange(camera, out float nearClipDist, out float farClipDist);
 
             // Smooth forward-marching dash phase (px)
             float phaseOffset = settings.DashSpeed > 0.01f
-                ? UnityTime.RealtimeSinceStartup * settings.DashSpeed
+                ? _activeRenderTime * settings.DashSpeed
                 : 0f;
 
             _screenCache.Clear();

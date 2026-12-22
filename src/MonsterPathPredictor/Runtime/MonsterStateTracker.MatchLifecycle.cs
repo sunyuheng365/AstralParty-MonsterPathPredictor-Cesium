@@ -271,6 +271,7 @@ namespace MonsterPathPredictor.Runtime
                 : Interlocked.Increment(ref _bossOrderSeq);
             _hasSeenFreshFullSnapshot = true;
             _presenceLedger.Reset();
+            _linglingByUnit.Clear();
             _incarnationGate.ReopenAllClosedBeforeSnapshot(resetSeq);
             _observedVisibleHeroes.Clear();
             _observedVisibleMonsters.Clear();
@@ -408,6 +409,7 @@ namespace MonsterPathPredictor.Runtime
             _latestLogicalThreatMonsters.Clear();
             _latestThreatRosterIncomplete = true;
             _eventHpOrderSeqByUnit.Clear();
+            _lastLethalEventHpOrderSeqByUnit.Clear();
             _eventGoldOrderSeqByUnit.Clear();
             _eventCrimeOrderSeqByUnit.Clear();
             _eventNotSelectOrderSeqByUnit.Clear();
@@ -1072,6 +1074,7 @@ namespace MonsterPathPredictor.Runtime
         private void ClearUnitIncarnationState(long unitId, bool preserveRetiredSpawnFingerprint = false, long retirementCutoffSeq = -1)
         {
             if (unitId <= 0) return;
+            _linglingByUnit.Remove(unitId);
             _pendingPlaceByMonster.Remove(unitId);
             _pendingPursuitByMonster.Remove(unitId);
             _pendingCombatByMonster.Remove(unitId);
@@ -1086,6 +1089,7 @@ namespace MonsterPathPredictor.Runtime
             _eventAddMoveByUnit.Remove(unitId);
             _cachedLiveAddMoveByUnit.Remove(unitId);
             _eventHpOrderSeqByUnit.Remove(unitId);
+            _lastLethalEventHpOrderSeqByUnit.Remove(unitId);
             _eventGoldOrderSeqByUnit.Remove(unitId);
             _eventCrimeOrderSeqByUnit.Remove(unitId);
             _eventNotSelectOrderSeqByUnit.Remove(unitId);
@@ -1234,6 +1238,7 @@ namespace MonsterPathPredictor.Runtime
             _awaitingPostLayoutHeroConfirmation = false;
             _retiredMonsterSec.Clear();
             _presenceLedger.Reset();
+            _linglingByUnit.Clear();
             _appliedStateRevision = 0;
             _lastAbsenceStepFrame = -1;
             _pendingReplacedUnitIdsForSnapshot.Clear();
@@ -1286,6 +1291,7 @@ namespace MonsterPathPredictor.Runtime
             _latestLogicalThreatMonsters.Clear();
             _latestThreatRosterIncomplete = true;
             _eventHpOrderSeqByUnit.Clear();
+            _lastLethalEventHpOrderSeqByUnit.Clear();
             _eventGoldOrderSeqByUnit.Clear();
             _eventCrimeOrderSeqByUnit.Clear();
             _eventNotSelectOrderSeqByUnit.Clear();

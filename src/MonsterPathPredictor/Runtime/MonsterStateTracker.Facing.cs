@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using CesiumLoader.SDK.Engine;
 using CesiumLoader.SDK.Gameplay;
@@ -17,6 +18,9 @@ namespace MonsterPathPredictor.Runtime
 {
     internal sealed partial class MonsterStateTracker
     {
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static int ReadEffectInstanceId(UnityEngine.Object effect) => effect.GetInstanceID();
+
         private static readonly FieldInfo CharacterMoveField = typeof(Character).GetField(
             "move",
             BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
@@ -174,7 +178,7 @@ namespace MonsterPathPredictor.Runtime
                     }
                     if (i == 0)
                     {
-                        try { firstEffectInstanceId = uObj.GetInstanceID(); } catch { }
+                        try { firstEffectInstanceId = ReadEffectInstanceId(uObj); } catch { }
                     }
                     var tr = UnityObject.GetTransform(uObj);
                     if (tr == null)

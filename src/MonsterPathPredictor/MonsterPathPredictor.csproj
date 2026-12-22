@@ -5,7 +5,7 @@
     <Nullable>disable</Nullable>
     <AssemblyName>MonsterPathPredictor</AssemblyName>
     <RootNamespace>MonsterPathPredictor</RootNamespace>
-    <Version>1.4.9</Version>
+    <Version>1.5.0</Version>
     <ModSdkVersion>4.1.14</ModSdkVersion>
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild Condition="'$(Configuration)' == 'Release'">true</ContinuousIntegrationBuild>
@@ -34,6 +34,10 @@
       <HintPath>$(RefsDir)Google.Protobuf.Runtime.dll</HintPath>
       <Private>false</Private>
     </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Analyzer Include="$(RefsDir)CesiumLoader.Analyzers.dll" Condition="Exists('$(RefsDir)CesiumLoader.Analyzers.dll')" />
   </ItemGroup>
 
   <ItemGroup>

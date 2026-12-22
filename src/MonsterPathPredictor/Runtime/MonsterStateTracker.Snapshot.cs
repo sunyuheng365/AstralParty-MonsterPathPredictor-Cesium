@@ -280,6 +280,8 @@ namespace MonsterPathPredictor.Runtime
             for (int i = 0; i < _rosterEntriesBuf.Count; i++)
             {
                 var entry = _rosterEntriesBuf[i];
+                if (entry.CharType == CharacterType.Monster)
+                    ReconcileWardenPhaseTwoHp(entry.UnitId, entry.Pd);
                 if (entry.CharType != CharacterType.Hero) continue;
                 int visLand = ReadUnitLandIdVerified(entry.Pd, out bool fromVis);
                 if (fromVis && visLand >= 0 && board.Contains(visLand))
@@ -360,6 +362,15 @@ namespace MonsterPathPredictor.Runtime
             {
                 if (confirmedAbsentHeroIds == null) confirmedAbsentHeroIds = new List<long>(_presenceLedger.DisappearedCount);
                 _presenceLedger.CopyDisappearedUnitIdsInto(confirmedAbsentHeroIds);
+                // An absorbed player is untargetable but keeps life and virtual position.
+                for (int i = confirmedAbsentHeroIds.Count - 1; i >= 0; i--)
+                {
+                    long id = confirmedAbsentHeroIds[i];
+                    if (!IsAbsorbed(id)) continue;
+                    confirmedAbsentHeroIds.RemoveAt(i);
+                    if (suspendedReplacementHeroIds == null) suspendedReplacementHeroIds = new List<long>(4);
+                    if (!suspendedReplacementHeroIds.Contains(id)) suspendedReplacementHeroIds.Add(id);
+                }
             }
             if (_reconnectReconciler.HasAnyAwaitingReplacement)
             {
@@ -388,7 +399,7 @@ namespace MonsterPathPredictor.Runtime
                 List<long> departedHeroes = null;
                 foreach (long knownPid in _knownPlayerIds)
                 {
-                    if (seenPlayerIds.Contains(knownPid))
+                    if (seenPlayerIds.Contains(knownPid) || IsAbsorbed(knownPid))
                     {
                         _missingHeroAuthoritativeFrames.Remove(knownPid);
                     }
@@ -504,14 +515,11 @@ namespace MonsterPathPredictor.Runtime
                 {
                     continue;
                 }
-                // D5-H1: Resolve any pending identical-payload respawn against positive live Hero evidence
-                // BEFORE the disappeared, dead, and quarantine gates so a genuine replacement reopens cleanly!
-                TryResolvePendingAmbiguousSpawn(mid, pd, snapNowSec);
                 // Strict order: (1) explicit Disappear, (2) confirmed HP death (with non-destructive instant-revive
                 // suspension strictly for Library 82016 Phase-1 Warden 1067 passive 7809), (3) presence/quarantine.
                 if (_presenceLedger.IsMarkedDisappeared(mid))
                 {
-                    explicitDeadMonsterIds.Add(mid);
+                    // Permanent disappearances were retired at the protocol boundary.
                     continue;
                 }
                 if (IsRetiredLethalMonsterStillSameObject(mid, pd))
@@ -525,9 +533,12 @@ namespace MonsterPathPredictor.Runtime
                     hasUnresolvedSkippedMonsters = true;
                     continue;
                 }
-                bool isFirstSightingSuspendedWarden = _firstSightingWardenReviveUntilSec.ContainsKey(mid);
+                bool isFirstSightingSuspendedWarden = _firstSightingWardenReviveUntilSec.TryGetValue(mid, out var fsPreChk);
                 bool isCurrentlySuspendedWarden = (_memories.TryGetValue(mid, out var existingWardenMem) && existingWardenMem.IsZeroHpSuspended) ||
                                                   isFirstSightingSuspendedWarden;
+                bool sawZeroLiveHpBeforeCheck =
+                    (existingWardenMem != null && existingWardenMem.SawZeroLiveHpDuringSuspension) ||
+                    (isFirstSightingSuspendedWarden && fsPreChk.SawZeroLiveHpDuringSuspension);
                 if (!TryCheckRosterMonsterAlive(pd, out bool isAlive))
                 {
                     rosterAuthoritative = false;
@@ -535,13 +546,17 @@ namespace MonsterPathPredictor.Runtime
                 }
                 if (!isAlive || (isCurrentlySuspendedWarden && !HasFreshPositiveHpForRevival(pd, mid, existingWardenMem)))
                 {
-                    if (!isAlive && isCurrentlySuspendedWarden)
+                    if (!isAlive)
                     {
-                        if (existingWardenMem != null) existingWardenMem.SawZeroLiveHpDuringSuspension = true;
-                        if (_firstSightingWardenReviveUntilSec.TryGetValue(mid, out var fsUpd))
+                        sawZeroLiveHpBeforeCheck = true;
+                        if (isCurrentlySuspendedWarden)
                         {
-                            fsUpd.SawZeroLiveHpDuringSuspension = true;
-                            _firstSightingWardenReviveUntilSec[mid] = fsUpd;
+                            if (existingWardenMem != null) existingWardenMem.SawZeroLiveHpDuringSuspension = true;
+                            if (_firstSightingWardenReviveUntilSec.TryGetValue(mid, out var fsUpd))
+                            {
+                                fsUpd.SawZeroLiveHpDuringSuspension = true;
+                                _firstSightingWardenReviveUntilSec[mid] = fsUpd;
+                            }
                         }
                     }
                     // Do not retire a monster awaiting a 1003 replacement on lagging pre-1003 zero HP!
@@ -552,6 +567,7 @@ namespace MonsterPathPredictor.Runtime
                     }
                     int dyingHeroId = SafeHeroId(pd);
                     SafeHp(pd, out _, out int dyingMaxHp, out _, out _);
+                    if (_retiredZeroHpWardenIds.Contains(mid) && existingWardenMem == null) continue;
                     if (EvaluateZeroHpWardenRevive(
                         mid, pd, dyingHeroId, dyingMaxHp, snapNowSec,
                         allowStartTimer: true,
@@ -559,34 +575,19 @@ namespace MonsterPathPredictor.Runtime
                         anyPlayerHasTrueCulprit: anyPlayerHasTrueCulprit))
                     {
                         // Keep memory, SpawnSequence, NameOrdinal, WardenRevealedLatched, round acted state,
-                        // pending Place/Combat/Steal, and selection lock intact during the ~100ms passive-7809
+                        // pending Place/Combat/Steal, and selection lock intact during the passive-10671101
                         // revive window (including first sightings, D3-M2 / D4-H5) while hiding from rendering!
                         hasUnresolvedSkippedMonsters = true;
                         continue;
                     }
-                    if (dyingHeroId == 1067 || (_memories.TryGetValue(mid, out var expiredMem) && expiredMem.LastHeroId == 1067))
-                    {
-                        _retiredZeroHpWardenIds.Add(mid);
-                    }
-                    // Retain the retired Hero identity across expired Warden suspension (especially when deferred
-                    // lethal damage started suspension while live Property.HP remained positive) so the next sample
-                    // cannot clear _retiredZeroHpWardenIds and recreate the same corpse!
-                    if (isCurrentlySuspendedWarden || dyingHeroId == 1067)
-                    {
-                        object expiredHeroRef = null;
-                        try { expiredHeroRef = pd.player != null ? pd.player.Hero : null; } catch { }
-                        if (expiredHeroRef == null && _memories.TryGetValue(mid, out var expRefMem))
-                            expiredHeroRef = expRefMem.LastHeroRef;
-                        if (expiredHeroRef != null)
-                        {
-                            _retiredLethalMonsterByUnit[mid] = new LethalIncarnationRecord
-                            {
-                                EventSeq = hpBaselineObservedSeq,
-                                BoundHeroRef = new WeakReference(expiredHeroRef),
-                                HasBoundHeroRef = true
-                            };
-                        }
-                    }
+                    RecordExpiredWardenZeroHpRetirement(
+                        mid,
+                        pd,
+                        dyingHeroId,
+                        isAlive,
+                        isCurrentlySuspendedWarden,
+                        sawZeroLiveHpBeforeCheck,
+                        hpBaselineObservedSeq);
                     explicitDeadMonsterIds.Add(mid);
                     continue;
                 }
@@ -1787,7 +1788,15 @@ namespace MonsterPathPredictor.Runtime
             // recording the observation boundary (hpBaselineObservedSeq) rather than CurrentPublishedEventSeq()!
             foreach (long deadId in explicitDeadMonsterIds)
             {
+                // A late delta-only heal still needs the acknowledged zero as its
+                // baseline. The retirement cutoff rejects packets from before death.
+                bool acknowledgedWarden = _retiredZeroHpWardenIds.Contains(deadId) &&
+                                          !_retiredLethalMonsterByUnit.ContainsKey(deadId);
+                _eventMaxHpByUnit.TryGetValue(deadId, out int cap);
+                if (cap <= 0 && _memories.TryGetValue(deadId, out var dying)) cap = dying.LastMaxHp;
                 RetireMonster(deadId, nowSec, preserveReconnectBaselineForSpawn: false, retirementCutoffSeq: hpBaselineObservedSeq);
+                if (acknowledgedWarden && cap > 0)
+                    _observedHpBaselineByUnit[deadId] = (0, cap, hpBaselineObservedSeq);
             }
 
             // Reset absence counters for any known monster ID positively present in allUnits even if
@@ -1801,21 +1810,22 @@ namespace MonsterPathPredictor.Runtime
             }
 
             // Evaluate absent suspended Warden revive deadlines INDEPENDENTLY of rosterAuthoritative so an
-            // unrelated unreadable entry on a partial roster can NEVER extend a Warden's 2.0s deadline!
+            // unrelated unreadable entry on a partial roster can NEVER extend a Warden's revive deadline!
             List<long> expiredAbsentWardens = null;
             foreach (var kv in _memories)
             {
-                if (kv.Value.IsZeroHpSuspended &&
+                if (!IsAbsorbed(kv.Key) && kv.Value.IsZeroHpSuspended &&
                     !rosterAliveIds.Contains(kv.Key) &&
                     !presentUnitIds.Contains(kv.Key) &&
                     !MonsterClassifier.ShouldProtectSuspendedFromAbsence(kv.Value.IsZeroHpSuspended, kv.Value.ZeroHpSuspendedSinceSec, nowSec, WardenReviveGraceSec))
                 {
                     _retiredZeroHpWardenIds.Add(kv.Key);
-                    if (kv.Value.LastHeroRef != null)
+                    if (!kv.Value.SawZeroLiveHpDuringSuspension && kv.Value.LastHeroRef != null)
                     {
                         _retiredLethalMonsterByUnit[kv.Key] = new LethalIncarnationRecord
                         {
                             EventSeq = hpBaselineObservedSeq,
+                            ExpiredPhaseOne = true,
                             BoundHeroRef = new WeakReference(kv.Value.LastHeroRef),
                             HasBoundHeroRef = true
                         };
@@ -1837,18 +1847,18 @@ namespace MonsterPathPredictor.Runtime
                 List<long> stale = null;
                 foreach (var kv in _memories)
                 {
-                    if (!rosterAliveIds.Contains(kv.Key) && !presentUnitIds.Contains(kv.Key))
+                    if (!IsAbsorbed(kv.Key) && !rosterAliveIds.Contains(kv.Key) && !presentUnitIds.Contains(kv.Key))
                     {
                         if (kv.Value.IsZeroHpSuspended)
                         {
-                            // Protect suspended Warden memory from ordinary 2-frame absence until its 2.0s deadline;
+                            // Protect suspended Warden memory from ordinary 2-frame absence until its revive deadline;
                             // once expired while absent, retire and record zero-HP retirement immediately.
                             if (MonsterClassifier.ShouldProtectSuspendedFromAbsence(kv.Value.IsZeroHpSuspended, kv.Value.ZeroHpSuspendedSinceSec, nowSec, WardenReviveGraceSec))
                             {
                                 continue;
                             }
                             _retiredZeroHpWardenIds.Add(kv.Key);
-                            if (kv.Value.LastHeroRef != null)
+                            if (!kv.Value.SawZeroLiveHpDuringSuspension && kv.Value.LastHeroRef != null)
                             {
                                 _retiredLethalMonsterByUnit[kv.Key] = new LethalIncarnationRecord
                                 {
@@ -1885,6 +1895,8 @@ namespace MonsterPathPredictor.Runtime
                 foreach (var kv in _memories)
                 {
                     if (!quarantinedHiddenIds.Contains(kv.Key) &&
+                        !kv.Value.IsZeroHpSuspended &&
+                        !_retiredLethalMonsterByUnit.ContainsKey(kv.Key) &&
                         !_quarantinedMonsterIds.Contains(kv.Key) &&
                         !_presenceLedger.IsMarkedDisappeared(kv.Key) &&
                         !kv.Value.AbsentFromAuthoritativeSnapshot)
@@ -1902,16 +1914,20 @@ namespace MonsterPathPredictor.Runtime
                 // independent Warden revive deadlines, and keep persistently quarantined monsters out of alive roster!
                 foreach (var m in _memories.Values) m.MissingAuthoritativeFrames = 0;
                 _rosterAliveMonsterIds.ExceptWith(_quarantinedMonsterIds);
+                foreach (var kv in _memories)
+                    if (kv.Value.IsZeroHpSuspended || _retiredLethalMonsterByUnit.ContainsKey(kv.Key))
+                        _rosterAliveMonsterIds.Remove(kv.Key);
                 foreach (long id in rosterAliveIds) _rosterAliveMonsterIds.Add(id);
             }
 
-            // Include unrendered logical placeholders for still-alive monsters in the 1-frame absence confirmation
-            // window (or Warden instant-revive suspension), while strictly excluding explicitly disappeared and
-            // persistently quarantined hidden entries regardless of roster completeness!
+            // Bridge one frame of uncertain absence only for living monsters. Keep the
+            // identity of a suspended Warden without predicting attacks at zero HP.
             foreach (var kv in _memories)
             {
                 long mid = kv.Key;
                 if (rosterAliveIds.Contains(mid) ||
+                    kv.Value.IsZeroHpSuspended ||
+                    _retiredLethalMonsterByUnit.ContainsKey(mid) ||
                     quarantinedHiddenIds.Contains(mid) ||
                     _quarantinedMonsterIds.Contains(mid) ||
                     _presenceLedger.IsMarkedDisappeared(mid) ||
@@ -1982,8 +1998,13 @@ namespace MonsterPathPredictor.Runtime
                 foreach (var kv in _firstSightingWardenReviveUntilSec)
                 {
                     long wid = kv.Key;
-                    if (nowSec >= kv.Value.UntilSec ||
-                        exportedOnBoardThreatIds.Contains(wid) ||
+                    if (IsAbsorbed(wid)) continue;
+                    if (nowSec >= kv.Value.UntilSec && !presentUnitIds.Contains(wid))
+                    {
+                        // Retain the evidence until an authoritative sample can retire or revive it.
+                        continue;
+                    }
+                    if (exportedOnBoardThreatIds.Contains(wid) ||
                         _presenceLedger.IsMarkedDisappeared(wid) ||
                         explicitDeadMonsterIds.Contains(wid) ||
                         _retiredZeroHpWardenIds.Contains(wid))
@@ -2014,6 +2035,7 @@ namespace MonsterPathPredictor.Runtime
                 List<long> resolvedFresh = null;
                 foreach (long fid in _freshSpawnedMonsterIds)
                 {
+                    if (IsAbsorbed(fid)) continue;
                     if (exportedOnBoardThreatIds.Contains(fid) ||
                         _presenceLedger.IsMarkedDisappeared(fid) ||
                         explicitDeadMonsterIds.Contains(fid) ||
@@ -2196,6 +2218,24 @@ namespace MonsterPathPredictor.Runtime
                 _lastDrainedPresenceSeq));
         }
 
+        private void ReconcileWardenPhaseTwoHp(long id, BattlePlayerData pd)
+        {
+            // The reveal can replace the live pool without another 1018. A phase-one
+            // 1040 must not override the larger pool or seed a phase-two damage delta.
+            if (!_eventMaxHpByUnit.TryGetValue(id, out int oldMax) || oldMax <= 0 || oldMax >= 100 ||
+                _presenceLedger.IsMarkedDisappeared(id) || _reconnectReconciler.IsAwaitingReplacement(id) ||
+                _reconnectReconciler.IsAwaitingPendingSpawnReplacement(id) ||
+                !HasPositiveLiveHp(pd, requirePhaseTwo: true)) return;
+
+            _eventHpByUnit.Remove(id);
+            _eventMaxHpByUnit.Remove(id);
+            _arrivalLethalHpSeqByUnit.Remove(id);
+            _lastLethalEventHpOrderSeqByUnit.Remove(id);
+            SafeHp(pd, out int hp, out int cap, out _, out _);
+            _observedHpBaselineByUnit[id] = (hp, cap, _lastDrainedPresenceSeq);
+            _appliedStateRevision++;
+        }
+
         private void ResolveArrivalLethals(
             double snapNowSec,
             HashSet<long> explicitDeadMonsterIds,
@@ -2211,6 +2251,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 long lethalId = kvLethal.Key;
                 long lethalSeq = kvLethal.Value;
+                if (IsAbsorbed(lethalId)) continue;
                 if (_presenceLedger.IsMarkedDisappeared(lethalId) ||
                     _incarnationGate.IsSupersededByClosure(lethalId, lethalSeq) ||
                     !_eventHpByUnit.TryGetValue(lethalId, out int evHp) ||
@@ -2300,12 +2341,19 @@ namespace MonsterPathPredictor.Runtime
                     {
                         _retiredZeroHpWardenIds.Add(lethalId);
                     }
-                    _retiredLethalMonsterByUnit[lethalId] = new LethalIncarnationRecord
+                    if (!IsLivePropertyZeroOrDead(lethalPd))
                     {
-                        EventSeq = lethalSeq,
-                        BoundHeroRef = lethalHeroRef != null ? new WeakReference(lethalHeroRef) : null,
-                        HasBoundHeroRef = lethalHeroRef != null
-                    };
+                        _retiredLethalMonsterByUnit[lethalId] = new LethalIncarnationRecord
+                        {
+                            EventSeq = lethalSeq,
+                            BoundHeroRef = lethalHeroRef != null ? new WeakReference(lethalHeroRef) : null,
+                            HasBoundHeroRef = lethalHeroRef != null
+                        };
+                    }
+                    else
+                    {
+                        _retiredLethalMonsterByUnit.Remove(lethalId);
+                    }
                     explicitDeadMonsterIds.Add(lethalId);
                 }
             }
@@ -2371,6 +2419,7 @@ namespace MonsterPathPredictor.Runtime
                 var pd = entry.Pd;
                 long mid = entry.UnitId;
                 if (snapshotNameLookup.ContainsKey(mid)) continue;
+                TryResolvePendingAmbiguousSpawn(mid, pd, MonotonicSeconds());
                 if (explicitDeadMonsterIds.Contains(mid) || arrivalSuspendedWardenIds.Contains(mid)) continue;
                 // Strict order: (1) explicit Disappear, (2) pending same-ID 1018 spawn replacement / retired lethal object,
                 // (3) confirmed HP death (with instant-revive suspension), (4) presence/quarantine check.
@@ -2378,8 +2427,15 @@ namespace MonsterPathPredictor.Runtime
                 if (IsRetiredLethalMonsterStillSameObject(mid, pd)) continue;
                 if (_reconnectReconciler.IsAwaitingPendingSpawnReplacement(mid)) continue;
                 if (!TryCheckRosterMonsterAlive(pd, out bool alive) || !alive) continue;
-                if (_memories.TryGetValue(mid, out var nameSuspMem) && nameSuspMem.IsZeroHpSuspended && !HasFreshPositiveHpForRevival(pd, mid, nameSuspMem))
-                    continue;
+                bool suspended = (_memories.TryGetValue(mid, out var nameSuspMem) && nameSuspMem.IsZeroHpSuspended) ||
+                                 _firstSightingWardenReviveUntilSec.ContainsKey(mid);
+                if (suspended && !HasFreshPositiveHpForRevival(pd, mid, nameSuspMem)) continue;
+                if ((suspended || _retiredZeroHpWardenIds.Contains(mid)) && !_reconnectReconciler.IsAwaitingReplacement(mid))
+                {
+                    _quarantinedMonsterIds.Remove(mid);
+                    _quarantinedMonsterMetaByUnit.Remove(mid);
+                    _freshSpawnVisibilityExemptIds.Add(mid);
+                }
 
                 var vis = TryGetAnimatorVisibility(pd);
                 if (EvaluateMonsterPresence(mid, pd, board, vis, allowRecordQuarantine: true) != UnitPresenceStatus.Present)
@@ -2545,10 +2601,53 @@ namespace MonsterPathPredictor.Runtime
             return nextOrd;
         }
 
+        private void RecordExpiredWardenZeroHpRetirement(
+            long mid,
+            BattlePlayerData pd,
+            int dyingHeroId,
+            bool isAlive,
+            bool isCurrentlySuspendedWarden,
+            bool sawZeroLiveHpBeforeCheck,
+            long hpBaselineObservedSeq)
+        {
+            if (dyingHeroId == 1067 || (_memories.TryGetValue(mid, out var expiredMem) && expiredMem.LastHeroId == 1067))
+            {
+                _retiredZeroHpWardenIds.Add(mid);
+            }
+            // Retain the retired Hero identity ONLY when live Property.HP remained stale positive
+            // (never transitioned to 0/Dead yet) so the next sample cannot recreate the same corpse!
+            // Once live Property.HP IS 0/Dead, the live roster already acknowledges death — do NOT
+            // bind _retiredLethalMonsterByUnit, otherwise a later in-place 0 -> positive revival on
+            // the same Hero object (CharacterShowComponent_1067.Resurrection) is permanently hidden!
+            if (isAlive && !sawZeroLiveHpBeforeCheck && (isCurrentlySuspendedWarden || dyingHeroId == 1067))
+            {
+                object expiredHeroRef = null;
+                try { expiredHeroRef = pd != null && pd.player != null ? pd.player.Hero : null; } catch { }
+                if (expiredHeroRef == null && _memories.TryGetValue(mid, out var expRefMem))
+                    expiredHeroRef = expRefMem.LastHeroRef;
+                if (expiredHeroRef != null)
+                {
+                    _retiredLethalMonsterByUnit[mid] = new LethalIncarnationRecord
+                    {
+                        EventSeq = hpBaselineObservedSeq,
+                        ExpiredPhaseOne = isCurrentlySuspendedWarden,
+                        BoundHeroRef = new WeakReference(expiredHeroRef),
+                        HasBoundHeroRef = true
+                    };
+                }
+            }
+            else
+            {
+                _retiredLethalMonsterByUnit.Remove(mid);
+            }
+        }
+
         private void ClearWardenSuspensionOnConfirmedPositiveHp(long mid, MonsterMemory existingWardenMem)
         {
             // D6-H1: Clear first-sighting suspension independently and only mutate existingWardenMem when non-null.
-            _retiredZeroHpWardenIds.Remove(mid);
+            if (_retiredZeroHpWardenIds.Remove(mid) || _firstSightingWardenReviveUntilSec.ContainsKey(mid) ||
+                (existingWardenMem != null && existingWardenMem.IsZeroHpSuspended))
+                ForgetAcknowledgedLethalHp(mid);
             _firstSightingWardenReviveUntilSec.Remove(mid);
             if (existingWardenMem != null && existingWardenMem.IsZeroHpSuspended)
             {

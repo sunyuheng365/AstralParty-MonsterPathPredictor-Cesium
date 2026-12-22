@@ -1,4 +1,6 @@
 using System;
+using System.Runtime.CompilerServices;
+using CesiumLoader.SDK.Runtime;
 using System.Collections.Generic;
 using CesiumLoader.SDK.Engine;
 using CesiumLoader.SDK.Inputs;
@@ -425,19 +427,21 @@ namespace MonsterPathPredictor.Runtime
             return landId;
         }
 
-        private static void ReadCameraDepthRange(Camera camera, out float nearClip, out float farClip)
+        internal static void ReadCameraDepthRange(Camera camera, out float nearClip, out float farClip)
         {
             nearClip = 0.01f;
             farClip = float.PositiveInfinity;
+            try { ReadClipPlanes(camera, ref nearClip, ref farClip); } catch { }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ReadClipPlanes(Camera camera, ref float nearClip, ref float farClip)
+        {
             if (camera == null) return;
-            try
-            {
-                if (camera.nearClipPlane > 0f && !float.IsNaN(camera.nearClipPlane) && !float.IsInfinity(camera.nearClipPlane))
-                    nearClip = Math.Max(0.01f, camera.nearClipPlane);
-                if (camera.farClipPlane > nearClip && !float.IsNaN(camera.farClipPlane) && !float.IsInfinity(camera.farClipPlane))
-                    farClip = camera.farClipPlane;
-            }
-            catch { }
+            float near = camera.nearClipPlane;
+            if (near > 0 && !float.IsInfinity(near)) nearClip = Math.Max(0.01f, near);
+            float far = camera.farClipPlane;
+            if (far > nearClip && !float.IsInfinity(far)) farClip = far;
         }
 
         private static int ReadActiveTouchCount()
@@ -517,6 +521,34 @@ namespace MonsterPathPredictor.Runtime
             return false;
         }
 
+        private static readonly Func<bool> SdkFocus = ProbeFocus();
+
+        private static Func<bool> ProbeFocus()
+        {
+            try
+            {
+                var helper = RuntimeAssemblyService.FindType("CesiumLoader.SDK.UserInterface.FairyGuiHelper");
+                var method = helper?.GetMethod("IsAnyTextInputFocused", Type.EmptyTypes);
+                return method != null && method.IsStatic && method.ReturnType == typeof(bool)
+                    ? (Func<bool>)Delegate.CreateDelegate(typeof(Func<bool>), method) : null;
+            }
+            catch { return null; }
+        }
+
+        internal static bool TextInputFocused(Func<bool> sdk, Func<bool> fallback)
+        {
+            try { if (sdk != null && sdk()) return true; } catch { }
+            try { return fallback(); } catch { return false; }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool ReadTextFocus()
+        {
+            if (Stage.inst?.focus is InputTextField) return true;
+            var focus = GRoot.inst?.focus;
+            return focus is GTextInput || focus?.displayObject is InputTextField;
+        }
+
         private static bool IsCachedHotkeyDown(string keyName, ref string cachedName, ref bool cachedValid, ref KeyCode cachedCode)
         {
             if (!string.Equals(keyName, cachedName, StringComparison.Ordinal))
@@ -524,7 +556,7 @@ namespace MonsterPathPredictor.Runtime
                 cachedName = keyName;
                 cachedValid = PredictorConfig.TryParseValidKeyCode(keyName, out cachedCode);
             }
-            return cachedValid && InputService.IsKeyDown(cachedCode);
+            return cachedValid && InputService.IsKeyDown(cachedCode) && !TextInputFocused(SdkFocus, ReadTextFocus);
         }
 
         private static bool IsPointerOverBlockingUi()

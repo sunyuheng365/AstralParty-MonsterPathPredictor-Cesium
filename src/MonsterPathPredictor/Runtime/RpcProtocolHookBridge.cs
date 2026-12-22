@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using CesiumLoader.SDK.Runtime;
 using Core.Net;
 using Cysharp.Threading.Tasks;
 using party.protocol;
@@ -32,22 +35,164 @@ namespace MonsterPathPredictor.Runtime
         public event Action<party.model.Room> FullRoomSnapshotReceived;
         public event Action<party.model.Room> ReplaySnapshotReceived;
 
-        public object CurrentActionLogic => FindActionLogicTarget(_skillMoveEffect.Original);
+        private static readonly MethodInfo HubSubscribe = ProbeHub();
+        private readonly List<IDisposable> _subscriptions = new List<IDisposable>(17);
+        private bool _useLegacy;
+        private double _nextProbe;
+        private Delegate _lastMoveCallback;
+        private object _lastActionLogic;
+        private double _nextLogicCheck;
 
-        private static object FindActionLogicTarget(Delegate d)
+        private static MethodInfo ProbeHub()
         {
-            if (d == null) return null;
-            if (d.Target is GameLogic.ActionLogic) return d.Target;
-            var list = d.GetInvocationList();
-            if (list != null && list.Length > 1)
+            try { return BindHub(RuntimeAssemblyService.FindType("CesiumLoader.SDK.Networking.RpcCallbackHub")); }
+            catch { return null; }
+        }
+
+        internal static MethodInfo BindHub(Type type)
+        {
+            if (type == null) return null;
+            foreach (var method in type.GetMethods(BindingFlags.Public | BindingFlags.Static))
             {
-                for (int i = 0; i < list.Length; i++)
+                if (method.Name != "Subscribe" || !method.IsGenericMethodDefinition ||
+                    method.ReturnType != typeof(IDisposable)) continue;
+                var args = method.GetGenericArguments();
+                var ps = method.GetParameters();
+                if (args.Length != 2 || ps.Length != 2 || ps[1].ParameterType != typeof(string)) continue;
+                var observer = ps[0].ParameterType;
+                if (!observer.IsGenericType || observer.GetGenericTypeDefinition() != typeof(Action<,,>)) continue;
+                var types = observer.GetGenericArguments();
+                if (types[0] == args[1] && types[1] == typeof(int) && types[2] == typeof(bool))
+                    return method;
+            }
+            return null;
+        }
+
+        private void Subscribe<TRpc, TModel>(MethodInfo method, Action<TModel, int, bool> callback)
+        {
+            var closed = method.MakeGenericMethod(typeof(TRpc), typeof(TModel));
+            var subscription = closed.Invoke(null, new object[] { callback, "MonsterPathPredictor" }) as IDisposable;
+            if (subscription == null || subscription.GetType().Name == "NoopDisposable")
+                throw new InvalidOperationException("RPC subscription unavailable: " + typeof(TRpc).Name);
+            _subscriptions.Add(subscription);
+        }
+
+        internal bool TrySubscribeAll(MethodInfo method)
+        {
+            if (_subscriptions.Count != 0) return true;
+            if (method == null) return false;
+            try
+            {
+                Subscribe<ActionStartNotifyS2CRPC, ActionStartNotifyS2C>(method, ObserveActionStart);
+                Subscribe<RoundStartS2CRPC, RoundStartS2C>(method, ObserveRoundStart);
+                Subscribe<GameRoundChangeS2CRPC, GameRoundChangeS2C>(method, ObserveGameRoundChange);
+                Subscribe<ThrowDiceS2CRPC, ThrowDiceS2C>(method, ObserveThrowDice);
+                Subscribe<MonsterPursuitS2CRPC, MonsterPursuitS2C>(method, ObserveMonsterPursuit);
+                Subscribe<MapIndexChangeS2CRPC, MapIndexChangeS2C>(method, ObserveMapIndexChange);
+                Subscribe<MonsterRefreshS2CRPC, MonsterRefreshS2C>(method, ObserveMonsterRefresh);
+                Subscribe<HeroSkillMoveEffectS2CRPC, HeroSkillMoveEffectS2C>(method, ObserveSkillMoveEffect);
+                Subscribe<BossSleepS2CRPC, BossSleepS2C>(method, ObserveBossSleep);
+                Subscribe<MapEventS2CRPC, MapEventS2C>(method, ObserveMapEvent);
+                Subscribe<LandBuffsS2CRPC, LandBuffsS2C>(method, ObserveLandBuffs);
+                Subscribe<LandTypeChangeS2CRPC, LandTypeChangeS2C>(method, ObserveLandTypeChange);
+                Subscribe<StopOrContinueS2CRPC, StopOrContinueS2C>(method, ObserveStopOrContinue);
+                Subscribe<RunningGameS2CRPC, RunningGameS2C>(method, ObserveRunningGame);
+                Subscribe<SyncRoomS2CRPC, SyncRoomS2C>(method, ObserveSyncRoom);
+                Subscribe<WatchRefreshRoomStateS2CRPC, WatchRefreshRoomStateS2C>(method, ObserveWatchRefreshRoom);
+                Subscribe<ReplaySnapshotS2CRPC, ReplaySnapshotS2C>(method, ObserveReplaySnapshot);
+                return true;
+            }
+            catch
+            {
+                DisposeSubscriptions();
+                return false;
+            }
+        }
+
+        private void DisposeSubscriptions()
+        {
+            foreach (var sub in _subscriptions)
+            {
+                try { sub.Dispose(); } catch { }
+            }
+            _subscriptions.Clear();
+        }
+
+        public object CurrentActionLogic
+        {
+            get
+            {
+                try
                 {
-                    if (list[i] != null && list[i].Target is GameLogic.ActionLogic)
-                        return list[i].Target;
+                    Delegate callback = TryGetRpc()?.HeroSkillMoveEffectS2C?.OnHeroSkillMoveEffectS2CServerCallBackAsync;
+                    if (callback == null) callback = _skillMoveEffect.Original;
+                    double now = PlatformProfile.MonotonicSeconds();
+                    if (!ReferenceEquals(callback, _lastMoveCallback) || now >= _nextLogicCheck)
+                    {
+                        _lastActionLogic = FindActionLogicTarget(callback);
+                        _lastMoveCallback = callback;
+                        _nextLogicCheck = now + 1.0;
+                    }
+                    return _lastActionLogic;
+                }
+                catch { return null; }
+            }
+        }
+
+        internal static object FindActionLogicTarget(Delegate callback) => Search(callback, null);
+
+        // The SDK SlotWrapper holds Delegate Previous. Other mods capture their previous
+        // callback in display classes or use a delegate as the target of Invoke.
+        private static object Search(Delegate root, Delegate needle)
+        {
+            if (root == null) return null;
+            try { return Visit(root, needle, new HashSet<object>(Identity.Instance), 0); }
+            catch { return null; }
+        }
+
+        private sealed class Identity : IEqualityComparer<object>
+        {
+            public static readonly Identity Instance = new Identity();
+            bool IEqualityComparer<object>.Equals(object a, object b) => ReferenceEquals(a, b);
+            public int GetHashCode(object value) => RuntimeHelpers.GetHashCode(value);
+        }
+
+        private static object Visit(object value, Delegate needle, HashSet<object> visited, int depth)
+        {
+            if (value == null || depth > 24 || visited.Count >= 128 || !visited.Add(value)) return null;
+            if (value is GameLogic.ActionLogic) return needle == null ? value : null;
+            if (value is Delegate callback)
+            {
+                if (needle != null && callback.Equals(needle)) return callback;
+                var list = callback.GetInvocationList();
+                if (list.Length == 1) return Visit(callback.Target, needle, visited, depth + 1);
+                foreach (var item in list)
+                {
+                    var hit = Visit(item, needle, visited, depth + 1);
+                    if (hit != null) return hit;
+                }
+                return null;
+            }
+
+            const BindingFlags fields = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            for (Type type = value.GetType(); type != null && type != typeof(object); type = type.BaseType)
+            {
+                foreach (var field in type.GetFields(fields))
+                {
+                    try
+                    {
+                        Type ft = field.FieldType;
+                        if (ft.IsValueType || ft == typeof(string)) continue;
+                        object child = field.GetValue(value);
+                        if (!(child is Delegate) && !(child is GameLogic.ActionLogic) &&
+                            !ft.Name.Contains("DisplayClass") && !ft.Name.Contains("AnonStorey")) continue;
+                        var hit = Visit(child, needle, visited, depth + 1);
+                        if (hit != null) return hit;
+                    }
+                    catch { }
                 }
             }
-            return d.Target;
+            return null;
         }
 
         private sealed class Slot<TDelegate> where TDelegate : Delegate
@@ -57,7 +202,6 @@ namespace MonsterPathPredictor.Runtime
                 public object Owner;
                 public TDelegate Original;
                 public TDelegate Wrapped;
-                public TDelegate LastVerifiedCurrent;
                 public Func<TDelegate> Getter;
                 public Action<TDelegate> Setter;
             }
@@ -87,11 +231,10 @@ namespace MonsterPathPredictor.Runtime
                 var active = _active;
                 if (active != null && ReferenceEquals(active.Owner, owner) && active.Wrapped != null)
                 {
-                    if (ReferenceEquals(current, active.Wrapped) || ReferenceEquals(current, active.LastVerifiedCurrent))
+                    if (ReferenceEquals(current, active.Wrapped))
                         return true;
-                    if (ContainsDelegate(current, active.Wrapped))
+                    if (Search(current, active.Wrapped) != null)
                     {
-                        active.LastVerifiedCurrent = current;
                         return true;
                     }
                     return false;
@@ -101,9 +244,8 @@ namespace MonsterPathPredictor.Runtime
                     var b = _bindings[i];
                     if (ReferenceEquals(b.Owner, owner) && b.Wrapped != null)
                     {
-                        if (ReferenceEquals(current, b.Wrapped) || ReferenceEquals(current, b.LastVerifiedCurrent) || ContainsDelegate(current, b.Wrapped))
+                        if (ReferenceEquals(current, b.Wrapped) || Search(current, b.Wrapped) != null)
                         {
-                            b.LastVerifiedCurrent = current;
                             _active = b;
                             return true;
                         }
@@ -115,6 +257,19 @@ namespace MonsterPathPredictor.Runtime
             public void Ensure(object owner, TDelegate current, Func<TDelegate, TDelegate> wrap, Action<TDelegate> assign)
             {
                 EnsureCore(owner, current, wrap, assign, getter: null);
+            }
+
+            // SDK 4.1.14 only. Resolve the exact typed field once per installation.
+            // A wrapper captured inside another mod cannot safely be removed from its
+            // closure. Deactivate it when ownership changes or the bridge is unloaded.
+            public void InstallLegacy(object owner, string name, Func<TDelegate> getter,
+                Func<TDelegate, Func<bool>, TDelegate> wrap)
+            {
+                var field = owner.GetType().GetField(name, BindingFlags.Instance | BindingFlags.Public);
+                if (field == null || field.FieldType != typeof(TDelegate)) return;
+                TDelegate installed = null;
+                EnsureManaged(owner, getter, next => field.SetValue(owner, next),
+                    orig => installed = wrap(orig, () => ReferenceEquals(Wrapped, installed)));
             }
 
             public void EnsureManaged(object owner, Func<TDelegate> getter, Action<TDelegate> setter, Func<TDelegate, TDelegate> wrap)
@@ -186,7 +341,6 @@ namespace MonsterPathPredictor.Runtime
                     Owner = owner,
                     Original = current,
                     Wrapped = wrapped,
-                    LastVerifiedCurrent = wrapped,
                     Getter = getter,
                     Setter = getter != null ? assign : null
                 };
@@ -307,8 +461,23 @@ namespace MonsterPathPredictor.Runtime
             catch { return null; }
         }
 
-        public void EnsureHooked()
+        internal bool ShouldProbe(double now, bool force)
         {
+            if (!force && now < _nextProbe) return false;
+            _nextProbe = now + 1.0;
+            return true;
+        }
+
+        public void EnsureHooked(bool force = false)
+        {
+            // The SDK runs its own 1000 ms reapply loop even before NetManager is ready.
+            if (_subscriptions.Count != 0) return;
+            if (!_useLegacy)
+            {
+                if (TrySubscribeAll(HubSubscribe)) return;
+                _useLegacy = true;
+            }
+            if (!ShouldProbe(PlatformProfile.MonotonicSeconds(), force)) return;
             var rpc = TryGetRpc();
             if (rpc == null)
             {
@@ -433,76 +602,234 @@ namespace MonsterPathPredictor.Runtime
             _replaySnapshot.DetachAllManaged();
         }
 
+        private void ObserveActionStart(ActionStartNotifyS2C m, int err, bool dispatch)
+        {
+            if (err == 0 && m != null) SafeInvoke(ActionStarted, m);
+        }
+
         private void InstallActionStart(ActionStartNotifyS2CRPC owner) =>
-            _actionStart.EnsureManaged(owner, () => owner.OnActionStartNotifyS2CServerCallBackAsync, w => owner.OnActionStartNotifyS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(ActionStarted, m); return orig(m, err, d); });
+            _actionStart.InstallLegacy(owner, nameof(owner.OnActionStartNotifyS2CServerCallBackAsync), () => owner.OnActionStartNotifyS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveActionStart(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveRoundStart(RoundStartS2C m, int err, bool dispatch)
+        {
+            if (err == 0 && m != null) SafeInvoke(RoundStarted, m);
+        }
 
         private void InstallRoundStart(RoundStartS2CRPC owner) =>
-            _roundStart.EnsureManaged(owner, () => owner.OnRoundStartS2CServerCallBackAsync, w => owner.OnRoundStartS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(RoundStarted, m); return orig(m, err, d); });
+            _roundStart.InstallLegacy(owner, nameof(owner.OnRoundStartS2CServerCallBackAsync), () => owner.OnRoundStartS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveRoundStart(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveGameRoundChange(GameRoundChangeS2C m, int err, bool dispatch)
+        {
+            if (err == 0 && m != null) SafeInvoke(GameRoundChanged, m);
+        }
 
         private void InstallGameRoundChange(GameRoundChangeS2CRPC owner) =>
-            _gameRoundChange.EnsureManaged(owner, () => owner.OnGameRoundChangeS2CServerCallBackAsync, w => owner.OnGameRoundChangeS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(GameRoundChanged, m); return orig(m, err, d); });
+            _gameRoundChange.InstallLegacy(owner, nameof(owner.OnGameRoundChangeS2CServerCallBackAsync), () => owner.OnGameRoundChangeS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveGameRoundChange(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveThrowDice(ThrowDiceS2C m, int err, bool dispatch)
+        {
+            if (err == 0 && m != null) SafeInvoke(DiceThrown, m);
+        }
 
         private void InstallThrowDice(ThrowDiceS2CRPC owner) =>
-            _throwDice.EnsureManaged(owner, () => owner.OnThrowDiceS2CServerCallBackAsync, w => owner.OnThrowDiceS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(DiceThrown, m); return orig(m, err, d); });
+            _throwDice.InstallLegacy(owner, nameof(owner.OnThrowDiceS2CServerCallBackAsync), () => owner.OnThrowDiceS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveThrowDice(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveMonsterPursuit(MonsterPursuitS2C m, int err, bool dispatch)
+        {
+            if (err == 0 && m != null) SafeInvoke(MonsterPursuit, m);
+        }
 
         private void InstallMonsterPursuit(MonsterPursuitS2CRPC owner) =>
-            _monsterPursuit.EnsureManaged(owner, () => owner.OnMonsterPursuitS2CServerCallBackAsync, w => owner.OnMonsterPursuitS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(MonsterPursuit, m); return orig(m, err, d); });
+            _monsterPursuit.InstallLegacy(owner, nameof(owner.OnMonsterPursuitS2CServerCallBackAsync), () => owner.OnMonsterPursuitS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveMonsterPursuit(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveMapIndexChange(MapIndexChangeS2C m, int err, bool dispatch)
+        {
+            if (err == 0 && m != null) SafeInvoke(MapIndexChanged, m);
+        }
 
         private void InstallMapIndexChange(MapIndexChangeS2CRPC owner) =>
-            _mapIndexChange.EnsureManaged(owner, () => owner.OnMapIndexChangeS2CServerCallBackAsync, w => owner.OnMapIndexChangeS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(MapIndexChanged, m); return orig(m, err, d); });
+            _mapIndexChange.InstallLegacy(owner, nameof(owner.OnMapIndexChangeS2CServerCallBackAsync), () => owner.OnMapIndexChangeS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveMapIndexChange(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveMonsterRefresh(MonsterRefreshS2C m, int err, bool dispatch)
+        {
+            if (err == 0 && m != null) SafeInvoke(MonsterRefreshed, m);
+        }
 
         private void InstallMonsterRefresh(MonsterRefreshS2CRPC owner) =>
-            _monsterRefresh.EnsureManaged(owner, () => owner.OnMonsterRefreshS2CServerCallBackAsync, w => owner.OnMonsterRefreshS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(MonsterRefreshed, m); return orig(m, err, d); });
+            _monsterRefresh.InstallLegacy(owner, nameof(owner.OnMonsterRefreshS2CServerCallBackAsync), () => owner.OnMonsterRefreshS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveMonsterRefresh(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveSkillMoveEffect(HeroSkillMoveEffectS2C m, int err, bool dispatch)
+        {
+            if (err == 0 && m != null) SafeInvoke(SkillMoveEffectsQueued, m);
+        }
 
         private void InstallSkillMoveEffect(HeroSkillMoveEffectS2CRPC owner) =>
-            _skillMoveEffect.EnsureManaged(owner, () => owner.OnHeroSkillMoveEffectS2CServerCallBackAsync, w => owner.OnHeroSkillMoveEffectS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(SkillMoveEffectsQueued, m); return orig(m, err, d); });
+            _skillMoveEffect.InstallLegacy(owner, nameof(owner.OnHeroSkillMoveEffectS2CServerCallBackAsync), () => owner.OnHeroSkillMoveEffectS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveSkillMoveEffect(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveBossSleep(BossSleepS2C m, int err, bool dispatch)
+        {
+            if (err == 0 && m != null) SafeInvoke(BossSleepReceived, m);
+        }
 
         private void InstallBossSleep(BossSleepS2CRPC owner) =>
-            _bossSleep.EnsureManaged(owner, () => owner.OnBossSleepS2CServerCallBackAsync, w => owner.OnBossSleepS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(BossSleepReceived, m); return orig(m, err, d); });
+            _bossSleep.InstallLegacy(owner, nameof(owner.OnBossSleepS2CServerCallBackAsync), () => owner.OnBossSleepS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveBossSleep(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveMapEvent(MapEventS2C m, int err, bool dispatch)
+        {
+            if (err == 0 && m != null) SafeInvoke(MapEventReceived, m);
+        }
 
         private void InstallMapEvent(MapEventS2CRPC owner) =>
-            _mapEvent.EnsureManaged(owner, () => owner.OnMapEventS2CServerCallBackAsync, w => owner.OnMapEventS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(MapEventReceived, m); return orig(m, err, d); });
+            _mapEvent.InstallLegacy(owner, nameof(owner.OnMapEventS2CServerCallBackAsync), () => owner.OnMapEventS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveMapEvent(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveLandBuffs(LandBuffsS2C m, int err, bool dispatch)
+        {
+            if (err == 0 && m != null) SafeInvoke(LandBuffsReceived, m);
+        }
 
         private void InstallLandBuffs(LandBuffsS2CRPC owner) =>
-            _landBuffs.EnsureManaged(owner, () => owner.OnLandBuffsS2CServerCallBackAsync, w => owner.OnLandBuffsS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(LandBuffsReceived, m); return orig(m, err, d); });
+            _landBuffs.InstallLegacy(owner, nameof(owner.OnLandBuffsS2CServerCallBackAsync), () => owner.OnLandBuffsS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveLandBuffs(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveLandTypeChange(LandTypeChangeS2C m, int err, bool dispatch)
+        {
+            if (err == 0 && m != null) SafeInvoke(LandTypeChangeReceived, m);
+        }
 
         private void InstallLandTypeChange(LandTypeChangeS2CRPC owner) =>
-            _landTypeChange.EnsureManaged(owner, () => owner.OnLandTypeChangeS2CServerCallBackAsync, w => owner.OnLandTypeChangeS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(LandTypeChangeReceived, m); return orig(m, err, d); });
+            _landTypeChange.InstallLegacy(owner, nameof(owner.OnLandTypeChangeS2CServerCallBackAsync), () => owner.OnLandTypeChangeS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveLandTypeChange(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveStopOrContinue(StopOrContinueS2C m, int err, bool dispatch)
+        {
+            if (err == 0 && m != null) SafeInvoke(StopOrContinueReceived, m);
+        }
 
         private void InstallStopOrContinue(StopOrContinueS2CRPC owner) =>
-            _stopOrContinue.EnsureManaged(owner, () => owner.OnStopOrContinueS2CServerCallBackAsync, w => owner.OnStopOrContinueS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (err == 0 && m != null) SafeInvoke(StopOrContinueReceived, m); return orig(m, err, d); });
+            _stopOrContinue.InstallLegacy(owner, nameof(owner.OnStopOrContinueS2CServerCallBackAsync), () => owner.OnStopOrContinueS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveStopOrContinue(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveRunningGame(RunningGameS2C m, int err, bool dispatch)
+        {
+            if (TryExtractRunningRoom(m, err, out var room)) SafeInvoke(FullRoomSnapshotReceived, room);
+        }
 
         private void InstallRunningGame(RunningGameS2CRPC owner) =>
-            _runningGame.EnsureManaged(owner, () => owner.OnRunningGameS2CServerCallBackAsync, w => owner.OnRunningGameS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (TryExtractRunningRoom(m, err, out var room)) SafeInvoke(FullRoomSnapshotReceived, room); return orig(m, err, d); });
+            _runningGame.InstallLegacy(owner, nameof(owner.OnRunningGameS2CServerCallBackAsync), () => owner.OnRunningGameS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveRunningGame(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveSyncRoom(SyncRoomS2C m, int err, bool dispatch)
+        {
+            if (TryExtractSyncRoom(m, err, out var room)) SafeInvoke(FullRoomSnapshotReceived, room);
+        }
 
         private void InstallSyncRoom(SyncRoomS2CRPC owner) =>
-            _syncRoom.EnsureManaged(owner, () => owner.OnSyncRoomS2CServerCallBackAsync, w => owner.OnSyncRoomS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (TryExtractSyncRoom(m, err, out var room)) SafeInvoke(FullRoomSnapshotReceived, room); return orig(m, err, d); });
+            _syncRoom.InstallLegacy(owner, nameof(owner.OnSyncRoomS2CServerCallBackAsync), () => owner.OnSyncRoomS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveSyncRoom(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveWatchRefreshRoom(WatchRefreshRoomStateS2C m, int err, bool dispatch)
+        {
+            if (TryExtractWatchRoom(m, err, out var room)) SafeInvoke(FullRoomSnapshotReceived, room);
+        }
 
         private void InstallWatchRefreshRoom(WatchRefreshRoomStateS2CRPC owner) =>
-            _watchRefreshRoom.EnsureManaged(owner, () => owner.OnWatchRefreshRoomStateS2CServerCallBackAsync, w => owner.OnWatchRefreshRoomStateS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (TryExtractWatchRoom(m, err, out var room)) SafeInvoke(FullRoomSnapshotReceived, room); return orig(m, err, d); });
+            _watchRefreshRoom.InstallLegacy(owner, nameof(owner.OnWatchRefreshRoomStateS2CServerCallBackAsync), () => owner.OnWatchRefreshRoomStateS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveWatchRefreshRoom(m, err, d);
+                    return orig(m, err, d);
+                });
+
+        private void ObserveReplaySnapshot(ReplaySnapshotS2C m, int err, bool dispatch)
+        {
+            if (TryExtractReplaySnapshotRoom(m, err, out var room)) SafeInvoke(ReplaySnapshotReceived, room);
+        }
 
         private void InstallReplaySnapshot(ReplaySnapshotS2CRPC owner) =>
-            _replaySnapshot.EnsureManaged(owner, () => owner.OnReplaySnapshotS2CServerCallBackAsync, w => owner.OnReplaySnapshotS2CServerCallBackAsync = w,
-                orig => (m, err, d) => { if (TryExtractReplaySnapshotRoom(m, err, out var room)) SafeInvoke(ReplaySnapshotReceived, room); return orig(m, err, d); });
+            _replaySnapshot.InstallLegacy(owner, nameof(owner.OnReplaySnapshotS2CServerCallBackAsync), () => owner.OnReplaySnapshotS2CServerCallBackAsync,
+                (orig, active) => (m, err, d) =>
+                {
+                    if (active()) ObserveReplaySnapshot(m, err, d);
+                    return orig(m, err, d);
+                });
 
         public void Unhook()
         {
+            DisposeSubscriptions();
+            _lastActionLogic = null;
+            _lastMoveCallback = null;
+            _useLegacy = false;
+            _nextProbe = 0;
             try
             {
                 // Restore every tracked owner binding directly (even if NetManager.RPC already rotated or nulled out!).

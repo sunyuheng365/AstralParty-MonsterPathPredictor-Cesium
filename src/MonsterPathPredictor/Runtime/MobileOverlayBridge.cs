@@ -247,7 +247,7 @@ namespace MonsterPathPredictor.Runtime
         {
             if (IsFullyRegistered) return true;
             if (_disposed) return false;
-            if (nowSec < _nextRegisterRetrySec) return false;
+            if (!PlatformProfile.IsMobile || nowSec < _nextRegisterRetrySec) return false;
             _nextRegisterRetrySec = nowSec + Math.Max(0.25, retryIntervalSec);
             return TryRegister(getEnabled, setEnabled, getPopupOpen, setPopupOpen, togglePopup, getLandingHints, setLandingHints, clearPreview);
         }

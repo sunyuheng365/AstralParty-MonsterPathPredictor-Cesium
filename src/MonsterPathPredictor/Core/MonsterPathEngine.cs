@@ -172,6 +172,7 @@ namespace MonsterPathPredictor.Core
               .Append(m.IsThief ? '1' : '0')
               .Append(CanMonsterInitiateMovementCombat(m) ? '1' : '0')
               .Append(m.IsDormantSleeping ? '1' : '0')
+              .Append(MonsterDiceModel.IsImmovable(m) ? '1' : '0')
               .Append(m.ChasesProblemStudent ? '1' : '0')
               .Append(m.ChasesMandarinDuckMark ? '1' : '0').Append(':')
               .Append(m.CurrentLandId).Append(':')
@@ -182,6 +183,7 @@ namespace MonsterPathPredictor.Core
               .Append(m.BossLockInferenceReady ? '1' : '0')
               .Append(m.JustFoughtOnCurrentFork ? '1' : '0')
               .Append(m.HasLaunchedFightThisTurn ? '1' : '0')
+              .Append(m.EncounterOnCurrentLand.HasValue ? (m.EncounterOnCurrentLand.Value ? '1' : '0') : '?')
               .Append(m.JustSpawnedOnFork ? '1' : '0')
               .Append(m.IsTaunted ? '1' : '0').Append(':').Append(m.TauntTargetPlayerId).Append(':')
               .Append(m.RequiresCrimeTarget ? '1' : '0').Append(':')
@@ -205,6 +207,7 @@ namespace MonsterPathPredictor.Core
                       .Append((p.IsAlive && (!p.HasHp || p.Hp > 0)) ? '1' : '0')
                       .Append(p.IsConfirmedAbsent ? '1' : '0')
                       .Append(p.IsTargetable ? '1' : '0')
+                      .Append(p.IsSkillTargetable ? '1' : '0')
                       .Append(p.CanBeAttacked ? '1' : '0')
                       .Append(p.IsPresenceQuarantined ? '1' : '0')
                       .Append(p.HasProblemStudentMark ? '1' : '0')
@@ -250,6 +253,11 @@ namespace MonsterPathPredictor.Core
                 plan.HeadlineNote = "休眠中（不会移动）";
                 return plan;
             }
+            if (MonsterDiceModel.IsImmovable(monster))
+            {
+                plan.HeadlineNote = "无法移动";
+                return plan;
+            }
 
             var presentLivingPlayers = FilterPresentLivingPlayers(board, players);
             var trackablePlayers = FilterTrackablePlayers(board, players);
@@ -261,7 +269,7 @@ namespace MonsterPathPredictor.Core
             if (monster.IsThief)
             {
                 combatPlayersByLand = EmptyPlayersByLand;
-                stealPlayersByLand = BuildPlayersByLand(activePlayers, combatEligibleOnly: false);
+                stealPlayersByLand = BuildPlayersByLand(presentLivingPlayers, combatEligibleOnly: false);
             }
             else if (canInitiateCombat)
             {
@@ -293,13 +301,15 @@ namespace MonsterPathPredictor.Core
             bool hasEarlyTerminationOrPruning = false;
             bool hasPrunedBranch = false;
 
-            bool initialCombatState = monster.HasLaunchedFightThisTurn || monster.JustFoughtOnCurrentFork;
+            bool initialCombatState = monster.HasEncounteredThisTurn;
+            bool encounterHere = monster.JustFoughtOnCurrentFork ||
+                (monster.EncounterOnCurrentLand ?? monster.HasLaunchedFightThisTurn);
             long turnBossTargetId = ResolveTurnBossTargetId(board, monster, activePlayers, shortestPathCache, out bool freshMarkedAtTurnStart);
             bool initialBossTargetCleared = monster.BossTargetClearedThisTurn;
             RecordTileStep(tileStepMap, tileStepHasPreCombat, monster.CurrentLandId, step: 0, probability: 1.0, isAfterCombat: initialCombatState);
 
             var currentLayer = new Dictionary<WalkStateKey, (double Prob, double LogProb)>();
-            if (options.PostCombatMode == PostCombatMode.StopAtFirstCombat && monster.JustFoughtOnCurrentFork)
+            if (options.PostCombatMode == PostCombatMode.StopAtFirstCombat && encounterHere)
             {
                 // Finding #22: when refreshing a plan on the confirmed encounter tile in StopAtFirstCombat mode,
                 // emit a zero-step stopped endpoint instead of resuming movement past the encounter.
@@ -660,8 +670,9 @@ namespace MonsterPathPredictor.Core
             bool hasLinglingPushFrom = monster.SkillMoveKind == SkillMoveKind.LinglingPush &&
                                        monster.SkillMovePushFromLandId >= 0;
             int contextFrom = hasLinglingPushFrom ? monster.SkillMovePushFromLandId : monster.FromLandId;
-            bool arrivedFromEdge = monster.IsCurrentlyMovingMidTurn || monster.JustFoughtOnCurrentFork || hasLinglingPushFrom;
-            return board.IsForkForContext(cur, contextFrom, arrivedFromEdge);
+            // A stopped walk still has a predecessor. The board verifies the incoming edge
+            // and requires two forward exits, so an unknown facing on a road is not a fork.
+            return board.IsForkForContext(cur, contextFrom, arrivedFromIncomingEdge: true);
         }
 
         private static StepOutcome DecideFirstStep(
@@ -690,7 +701,7 @@ namespace MonsterPathPredictor.Core
                 freshMarkedAtTurnStart &&
                 !monster.JustFoughtOnCurrentFork &&
                 !bossTargetCleared &&
-                !(monster.HasLaunchedFightThisTurn && postCombatMode == PostCombatMode.RedBlueAfterCombat) &&
+                !(monster.HasEncounteredThisTurn && postCombatMode == PostCombatMode.RedBlueAfterCombat) &&
                 monster.SkillMoveKind == SkillMoveKind.None &&
                 (monster.ChasesProblemStudent || monster.ChasesMandarinDuckMark) &&
                 lockedBossTargetId != 0 &&
@@ -717,7 +728,7 @@ namespace MonsterPathPredictor.Core
             //     - Uses unfiltered trackablePlayers (NOT filtered by RequiresCrimeTarget) so 1067/1068
             //       still chase a CrimeNum == 0 taunter (1789211303827607 / 1789455248221734).
             if ((!monster.IsCurrentlyMovingMidTurn || (isFork && !monster.IsThief)) &&
-                !monster.JustFoughtOnCurrentFork && !monster.HasLaunchedFightThisTurn &&
+                !monster.JustFoughtOnCurrentFork && !monster.HasEncounteredThisTurn &&
                 monster.SkillMoveKind == SkillMoveKind.None &&
                 monster.IsTaunted && monster.TauntTargetPlayerId != 0 &&
                 TryDecideTauntStep(board, cur, isFork, monster.TauntTargetPlayerId, trackablePlayers, cache, out var tauntOutcome))
@@ -731,7 +742,7 @@ namespace MonsterPathPredictor.Core
             if (monster.IsCurrentlyMovingMidTurn && isFork &&
                 !monster.JustFoughtOnCurrentFork &&
                 !bossTargetCleared &&
-                !(monster.HasLaunchedFightThisTurn && postCombatMode == PostCombatMode.RedBlueAfterCombat) &&
+                !(monster.HasEncounteredThisTurn && postCombatMode == PostCombatMode.RedBlueAfterCombat) &&
                 monster.SkillMoveKind == SkillMoveKind.None &&
                 (monster.ChasesProblemStudent || monster.ChasesMandarinDuckMark) &&
                 lockedBossTargetId != 0 &&
@@ -802,7 +813,7 @@ namespace MonsterPathPredictor.Core
                     return EmptyOutcome();
                 }
 
-                if (monster.HasLaunchedFightThisTurn && postCombatMode == PostCombatMode.RedBlueAfterCombat)
+                if (monster.HasEncounteredThisTurn && postCombatMode == PostCombatMode.RedBlueAfterCombat)
                 {
                     if (board.TryGetPriorityForwardNeighbor(cur, from, out int nextId, out bool isGlobalRed))
                     {
@@ -824,7 +835,7 @@ namespace MonsterPathPredictor.Core
                     excludedTurnStartLandId: excludedTurnStartLand,
                     bossTargetCleared: bossTargetCleared,
                     cache: cache,
-                    isAfterCombat: monster.HasLaunchedFightThisTurn);
+                    isAfterCombat: monster.HasEncounteredThisTurn);
             }
 
             // 3. Normal tile (non-fork, at most 1 forward neighbor when moving mid-turn):
@@ -863,6 +874,19 @@ namespace MonsterPathPredictor.Core
                 return UniformSplit(all, ForkReasonKind.UnknownFacingSplit, "朝向未知");
             }
             return EmptyOutcome();
+        }
+
+        // With no player-dependent override, unknown teammate placement cannot
+        // change the first arrow. Reuse the actual turn-start decision here.
+        internal static int GetForcedFirstExit(BoardGraph board, MonsterState monster)
+        {
+            if (monster.IsCurrentlyMovingMidTurn || monster.IsTaunted ||
+                monster.ChasesProblemStudent || monster.ChasesMandarinDuckMark)
+                return -1;
+            var empty = new List<TrackedPlayer>();
+            var outcome = DecideFirstStep(board, monster, empty, empty, empty, 0, false, false,
+                new Dictionary<int, ShortestPathField>(), PostCombatMode.StopAtFirstCombat);
+            return outcome.Transitions.Count == 1 ? outcome.Transitions[0].NextLandId : -1;
         }
 
         private static StepOutcome DecideSkillDisplacedStep(BoardGraph board, MonsterState monster, bool isFork)
@@ -1606,7 +1630,7 @@ namespace MonsterPathPredictor.Core
             outcome = new StepOutcome
             {
                 Transitions = transitions,
-                IsForkDecision = isForkDecision,
+                IsForkDecision = isForkDecision || transitions.Count > 1,
                 Reason = ForkReasonKind.TauntChase,
                 SummaryLabel = "嘲讽·追" + target.SeatTag + "·距" + dist,
                 IsExactUniformSplit = isExactUniform
@@ -1619,7 +1643,7 @@ namespace MonsterPathPredictor.Core
             var result = new List<TrackedPlayer>(targetsHere.Count);
             for (int i = 0; i < targetsHere.Count; i++)
             {
-                if (targetsHere[i].Gold != 0) result.Add(targetsHere[i]);
+                if (targetsHere[i].IsSkillTargetable && targetsHere[i].Gold != 0) result.Add(targetsHere[i]);
             }
             return result;
         }
@@ -1911,7 +1935,7 @@ namespace MonsterPathPredictor.Core
             outcome = new StepOutcome
             {
                 Transitions = transitions,
-                IsForkDecision = isForkDecision,
+                IsForkDecision = isForkDecision || transitions.Count > 1,
                 Reason = ForkReasonKind.MarkedTargetChase,
                 SummaryLabel = labelPrefix + "·" + target.SeatTag + "·距" + bestDist,
                 IsExactUniformSplit = isExactUniform
@@ -2138,7 +2162,7 @@ namespace MonsterPathPredictor.Core
                 return FirstContactEvaluation.Empty;
             if (!CanMonsterInitiateMovementCombat(monster))
                 return FirstContactEvaluation.Empty;
-            if (monster.HasLaunchedFightThisTurn || monster.JustFoughtOnCurrentFork)
+            if (monster.HasEncounteredThisTurn)
                 return FirstContactEvaluation.Empty;
 
             var presentLivingPlayers = FilterPresentLivingPlayers(board, players);

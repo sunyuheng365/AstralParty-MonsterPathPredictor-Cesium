@@ -534,7 +534,7 @@ namespace MonsterPathPredictor.Core
                     // BEFORE skipping zero-base-move monsters!
                     if (!item.CanInitiateCombat || m.DiceMode == MonsterDiceMode.ImmovableZero) continue;
                     bool isTaunt = m.IsTaunted && m.TauntTargetPlayerId == tm.PlayerId;
-                    if (m.RequiresCrimeTarget && tm.CrimeNum <= 0 && !isTaunt) continue;
+                    if (m.RequiresCrimeTarget && tm.CrimeNum <= 0 && !isTaunt && !CanGainCrimeBefore(eligibleMonsters, mi)) continue;
 
                     long speedBonus = ComputeMaxPossibleSpeedBonusForMonster(eligibleMonsters, mi, difficulty);
                     long maxSteps = item.Distribution.MaxSteps + speedBonus;
@@ -1102,6 +1102,18 @@ namespace MonsterPathPredictor.Core
             return true;
         }
 
+        private static bool CanGainCrimeBefore(List<EligibleMonsterEval> monsters, int index)
+        {
+            for (int i = 0; i < index; i++)
+            {
+                var m = monsters[i].EvalState;
+                if (m != null && m.HeroId == MonsterDiceModel.HeroIdLibraryWarden_1067 &&
+                    (!m.RequiresCrimeTarget || !m.HasCompleteBuffInventory) && (!m.HasHp || m.Hp > 0))
+                    return true;
+            }
+            return false;
+        }
+
         private static int ComputeMinPlacedBlockerFreeSteps(
             BoardGraph board,
             MonsterState monster,
@@ -1113,7 +1125,8 @@ namespace MonsterPathPredictor.Core
         {
             if (board == null || monster == null || !board.Contains(originLandId) || !board.Contains(targetLandId) || maxSteps <= 0L)
                 return int.MaxValue;
-            int stepLimit = (int)Math.Min(maxSteps, Math.Max(64L, (long)board.Count));
+            int stepLimit = (int)Math.Min(maxSteps, int.MaxValue);
+            int forcedExit = MonsterPathEngine.GetForcedFirstExit(board, monster);
             HashSet<int> blockedTiles = null;
             if (baseEvalPlayers != null)
             {
@@ -1133,36 +1146,31 @@ namespace MonsterPathPredictor.Core
                     }
                 }
             }
-            var q = new Queue<(int Tile, int Depth)>();
-            var visited = new HashSet<int> { originLandId };
-            q.Enqueue((originLandId, 0));
+            // Directed arrival matters after a forced departure. Revisiting the
+            // start from another edge can be legal, an immediate U-turn cannot.
+            var q = new Queue<(int From, int Tile, int Depth)>();
+            var visited = new HashSet<(int From, int Tile)>();
+            q.Enqueue((-1, originLandId, 0));
             while (q.Count > 0)
             {
-                var (cur, depth) = q.Dequeue();
+                var (from, cur, depth) = q.Dequeue();
                 if (depth >= stepLimit) continue;
                 var nbs = board.GetValidNeighbors(cur);
                 if (nbs == null) continue;
                 for (int i = 0; i < nbs.Count; i++)
                 {
                     int nb = nbs[i];
+                    if (depth == 0 && forcedExit >= 0 && nb != forcedExit) continue;
+                    if (depth > 0 && nb == from && !monster.IsTaunted &&
+                        !monster.ChasesProblemStudent && !monster.ChasesMandarinDuckMark) continue;
                     if (nb == targetLandId) return depth + 1;
                     if (blockedTiles != null && blockedTiles.Contains(nb)) continue;
-                    if (visited.Add(nb))
-                        q.Enqueue((nb, depth + 1));
+                    if (visited.Add((cur, nb)))
+                        q.Enqueue((cur, nb, depth + 1));
                 }
             }
             return int.MaxValue;
         }
-
-        private static bool HasPlacedBlockerFreePath(
-            BoardGraph board,
-            MonsterState monster,
-            int originLandId,
-            int targetLandId,
-            long maxSteps,
-            List<TrackedPlayer> baseEvalPlayers,
-            long localPlayerId) =>
-            ComputeMinPlacedBlockerFreeSteps(board, monster, originLandId, targetLandId, maxSteps, baseEvalPlayers, localPlayerId) <= maxSteps;
 
         private static double ComputeMaxReachableRollProbability(
             BoardGraph board,
@@ -1170,10 +1178,12 @@ namespace MonsterPathPredictor.Core
             MonsterStepDistribution dist,
             List<TrackedPlayer> baseEvalPlayers,
             long localPlayerId,
-            int targetLandId)
+            int targetLandId,
+            out int minSteps)
         {
+            minSteps = int.MaxValue;
             if (board == null || monster == null || !dist.CanMove) return 0.0;
-            int minSteps = ComputeMinPlacedBlockerFreeSteps(
+            minSteps = ComputeMinPlacedBlockerFreeSteps(
                 board, monster, monster.CurrentLandId, targetLandId, dist.MaxSteps, baseEvalPlayers, localPlayerId);
             if (minSteps == int.MaxValue || (long)minSteps > dist.MaxSteps) return 0.0;
             return Math.Max(0.0, Math.Min(1.0, dist.ProbabilityAtLeast(minSteps)));
@@ -1183,6 +1193,7 @@ namespace MonsterPathPredictor.Core
             EligibleMonsterEval item,
             MonsterStepDistribution dist,
             LandingMonsterThreatEntry existing,
+            int minSteps,
             double conservativeUpperProb,
             double minProb,
             double minLog,
@@ -1194,44 +1205,15 @@ namespace MonsterPathPredictor.Core
             double lo = Math.Max(0.0, Math.Min(up, minProb));
             double upLog = up > 0.0 ? Math.Log(up) : double.NegativeInfinity;
             double loLog = lo > 0.0 ? (double.IsNegativeInfinity(minLog) ? Math.Log(lo) : Math.Min(upLog, minLog)) : double.NegativeInfinity;
-            if (existing != null)
-            {
-                return new LandingMonsterThreatEntry(
-                    existing.MonsterId,
-                    existing.MonsterName,
-                    existing.ActionOrderRank,
-                    existing.DistanceSteps,
-                    Math.Max(existing.PathProbability, up),
-                    Math.Max(existing.RollReachProbability, up),
-                    up,
-                    upLog,
-                    hasPositiveSupport: up > 0.0 || existing.HasPositiveSupport,
-                    isExactCertain: false,
-                    existing.HasEarlierStackedDefender,
-                    existing.DiceMode,
-                    existing.NetMoveModifier,
-                    existing.DistanceBreakdowns,
-                    minAttackProbabilityAcrossReachableStates: lo,
-                    hasEarlierCombatReduction: existing.HasEarlierCombatReduction,
-                    reductionConditionTeammatesLabel: existing.ReductionConditionTeammatesLabel,
-                    baselineIsExactCertain: false,
-                    minAttackLogProbabilityAcrossReachableStates: loLog,
-                    minAcrossReachableHasPositiveSupport: minPos && lo > 0.0,
-                    minAcrossReachableIsExactCertain: false,
-                    hasUnresolvedCombatState: true,
-                    unresolvedStateNote: !string.IsNullOrEmpty(existing.UnresolvedStateNote) ? existing.UnresolvedStateNote : unresolvedNote,
-                    skillProvenanceNote: existing.SkillProvenanceNote,
-                    evaluatesAfterCraneTeleport: existing.EvaluatesAfterCraneTeleport)
-                {
-                    SourceMonsterIndex = existing.SourceMonsterIndex
-                };
-            }
+            // This is the roll ceiling at the shortest feasible distance, with
+            // all path mass assigned there for the upper bound only.
+            var bound = new LandingThreatDistanceBreakdown(minSteps, 1.0, up, up, upLog, up > 0.0, false);
             return new LandingMonsterThreatEntry(
                 item.EvalState.MonsterId,
                 item.DisplayName,
                 item.EvalState.ActionOrderRank,
-                distanceSteps: 1,
-                pathProbability: up,
+                distanceSteps: minSteps,
+                pathProbability: 1.0,
                 rollReachProbability: up,
                 attackProbability: up,
                 logAttackProbability: upLog,
@@ -1240,7 +1222,7 @@ namespace MonsterPathPredictor.Core
                 hasEarlierStackedDefender: false,
                 diceMode: dist.Mode,
                 netMoveModifier: dist.NetModifier,
-                distanceBreakdowns: null,
+                distanceBreakdowns: new[] { bound },
                 minAttackProbabilityAcrossReachableStates: lo,
                 hasEarlierCombatReduction: false,
                 reductionConditionTeammatesLabel: null,
@@ -1250,7 +1232,7 @@ namespace MonsterPathPredictor.Core
                 minAcrossReachableIsExactCertain: false,
                 hasUnresolvedCombatState: true,
                 unresolvedStateNote: unresolvedNote,
-                skillProvenanceNote: string.Empty,
+                skillProvenanceNote: existing?.SkillProvenanceNote,
                 evaluatesAfterCraneTeleport: evaluatesAfterCraneTeleport)
             {
                 SourceMonsterIndex = item.SourceMonsterIndex
@@ -1604,7 +1586,7 @@ namespace MonsterPathPredictor.Core
                 if (ms == null) return false;
                 bool isTaunt = ms.IsTaunted && ms.TauntTargetPlayerId == tm.PlayerId;
                 bool isBoss = IsActiveBossTarget(ms, tm.PlayerId);
-                bool crimeOk = !ms.RequiresCrimeTarget || tm.CrimeNum > 0 || isTaunt;
+                bool crimeOk = !ms.RequiresCrimeTarget || tm.CrimeNum > 0 || isTaunt || CanGainCrimeBefore(eligibleMonsters, mIdx);
                 return isBoss || (crimeOk && (tm.CanBeAttacked || tm.IsTargetable));
             }
 

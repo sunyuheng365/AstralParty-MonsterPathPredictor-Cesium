@@ -429,7 +429,7 @@ namespace MonsterPathPredictor.Core
                 TileLandTypes = ctx != null ? ctx.TileLandTypes : null,
                 TileBrewHealTotals = ctx != null ? ctx.TileBrewHealTotals : null,
                 SuppressLandingTileEffects = true,
-                PreserveRosterIncompleteness = false
+                PreserveRosterIncompleteness = true
             };
             var altSummary = LandingThreatPredictor.EvaluateCandidate(
                 board, altMonsters, players, localPlayerId, target.CurrentLandId,

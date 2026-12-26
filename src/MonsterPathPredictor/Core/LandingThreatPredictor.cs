@@ -287,19 +287,21 @@ namespace MonsterPathPredictor.Core
             bool hasIncompleteTeammateBlocker = false;
             bool hasUnmarkedIncomplete1018 = has1018 && localP != null && !localP.HasProblemStudentMark && !localP.HasCompleteBuffInventory;
             bool hasUnmarkedIncomplete1047 = has1047 && localP != null && !localP.HasMandarinDuckMark && !localP.HasCompleteBuffInventory;
-            bool hasUnconfirmedZeroCrime = hasCrimeRestricted && localP != null && localP.CrimeNum <= 0 &&
-                                           (!localP.HasCrimeNum || !localP.HasCompleteBuffInventory);
+            var unknownCrime = new List<int>();
             for (int i = 0; i < players.Count; i++)
             {
                 var p = players[i];
-                if (p == null || i == localPlayerIdx || !p.IsAlive || (p.HasHp && p.Hp <= 0)) continue;
+                if (p == null || !p.IsAlive || (p.HasHp && p.Hp <= 0) || p.IsConfirmedAbsent || p.IsPresenceQuarantined) continue;
+                if (hasCrimeRestricted && p.CrimeNum <= 0 && (!p.HasCrimeNum || !p.HasCompleteBuffInventory))
+                    unknownCrime.Add(i);
+                if (i == localPlayerIdx) continue;
                 if (p.CanBeAttacked && !p.HasCompleteBuffInventory) hasIncompleteTeammateBlocker = true;
                 if (has1018 && !p.HasProblemStudentMark && !p.HasCompleteBuffInventory) hasUnmarkedIncomplete1018 = true;
                 if (has1047 && !p.HasMandarinDuckMark && !p.HasCompleteBuffInventory) hasUnmarkedIncomplete1047 = true;
             }
 
             if (!hasUnknownCdSkill && !hasUnknownPhoenixHp && !hasIncompleteTeammateBlocker &&
-                !hasUnmarkedIncomplete1018 && !hasUnmarkedIncomplete1047 && !hasUnconfirmedZeroCrime && !hasUnreadableFacing)
+                !hasUnmarkedIncomplete1018 && !hasUnmarkedIncomplete1047 && unknownCrime.Count == 0 && !hasUnreadableFacing)
             {
                 return null;
             }
@@ -416,40 +418,55 @@ namespace MonsterPathPredictor.Core
                 }
             }
 
-            // R6-3c: Unconfirmed zero CrimeNum cannot certify immunity against restricted 1067/1068 monsters.
-            if (hasUnconfirmedZeroCrime)
+            // Crime affects pursuit order as well as combat. Probe each feasible subset
+            // without changing tracking or blocking eligibility.
+            bool FacingRaisesThreat(List<EligibleMonsterEval> roster, IReadOnlyList<TrackedPlayer> party)
             {
-                factorCount++;
-                var altPlayers = ClonePlayersList(players);
-                altPlayers[localPlayerIdx].CrimeNum = 1;
-                altPlayers[localPlayerIdx].HasCrimeNum = true;
-                if (RaisesThreat(eligibleMonsters, altPlayers))
-                    return "待定（罪证状态未完整，受限怪物可能触发追击）";
-            }
-
-            // R6-5: Unreadable fork/corridor facing (empty FrontNodeIds and invalid FromLandId).
-            if (hasUnreadableFacing)
-            {
-                for (int i = 0; i < eligibleMonsters.Count; i++)
+                if (!hasUnreadableFacing) return false;
+                for (int i = 0; i < roster.Count; i++)
                 {
-                    var m = eligibleMonsters[i].EvalState;
-                    if (!eligibleMonsters[i].CanInitiateCombat ||
+                    var m = roster[i].EvalState;
+                    if (!roster[i].CanInitiateCombat ||
                         board.IsValidNeighbor(m.CurrentLandId, m.FromLandId) ||
                         HasValidFrontNeighbor(board, m.CurrentLandId, m.FrontNodeIds)) continue;
                     var neighbors = board.GetValidNeighbors(m.CurrentLandId);
                     if (neighbors.Count < 2) continue;
                     for (int ni = 0; ni < neighbors.Count; ni++)
                     {
-                        var altM = CloneForUpcomingTurn(m, eligibleMonsters[i].DisplayName, eligibleMonsters[i].CanInitiateCombat);
+                        var altM = CloneForUpcomingTurn(m, roster[i].DisplayName, roster[i].CanInitiateCombat);
                         altM.FrontNodeIds = new[] { neighbors[ni] };
-                        if (RaisesThreat(CloneEligibleListWithOverride(eligibleMonsters, i, altM), players))
-                            return "待定（怪物朝向未读取，其他可行方向可能提高风险）";
+                        if (RaisesThreat(CloneEligibleListWithOverride(roster, i, altM), party))
+                            return true;
                     }
                 }
+                return false;
             }
 
+            bool CrimeRaisesThreat(List<EligibleMonsterEval> roster, IReadOnlyList<TrackedPlayer> party)
+            {
+                if (unknownCrime.Count > 8) return true; // Beyond the routing mask budget.
+                for (int mask = 1; mask < (1 << unknownCrime.Count); mask++)
+                {
+                    var alt = ClonePlayersList(party);
+                    for (int bit = 0; bit < unknownCrime.Count; bit++)
+                    {
+                        if ((mask & (1 << bit)) == 0) continue;
+                        var p = alt[unknownCrime[bit]];
+                        p.CrimeNum = 1;
+                        p.HasCrimeNum = true;
+                    }
+                    if (RaisesThreat(roster, alt) || FacingRaisesThreat(roster, alt)) return true;
+                }
+                return false;
+            }
+
+            if (CrimeRaisesThreat(eligibleMonsters, players))
+                return "待定（罪证状态未完整，受限怪物可能触发追击）";
+            if (FacingRaisesThreat(eligibleMonsters, players))
+                return "待定（怪物朝向未读取，其他可行方向可能提高风险）";
+
             // Combined worst-case check when multiple epistemic unknowns co-occur.
-            if (factorCount >= 2)
+            if (factorCount >= 2 || (factorCount > 0 && (unknownCrime.Count > 0 || hasUnreadableFacing)))
             {
                 var combMonsters = new List<EligibleMonsterEval>(eligibleMonsters);
                 for (int i = 0; i < eligibleMonsters.Count; i++)
@@ -478,9 +495,9 @@ namespace MonsterPathPredictor.Core
                 {
                     if (has1018 && !clp.HasProblemStudentMark && !clp.HasCompleteBuffInventory) clp.HasProblemStudentMark = true;
                     if (has1047 && !clp.HasMandarinDuckMark && !clp.HasCompleteBuffInventory) clp.HasMandarinDuckMark = true;
-                    if (hasUnconfirmedZeroCrime) { clp.CrimeNum = 1; clp.HasCrimeNum = true; }
                 }
-                if (RaisesThreat(combMonsters, combPlayers))
+                if (RaisesThreat(combMonsters, combPlayers) || FacingRaisesThreat(combMonsters, combPlayers) ||
+                    CrimeRaisesThreat(combMonsters, combPlayers))
                     return "待定（存在多项未完整战斗状态，实际风险可能偏高）";
             }
 

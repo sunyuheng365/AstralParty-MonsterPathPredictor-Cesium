@@ -112,6 +112,10 @@ namespace MonsterPathPredictor.Core
         public int TurnStartLandId { get; set; } = -1;
         public bool JustFoughtOnCurrentFork { get; set; }
         public bool HasLaunchedFightThisTurn { get; set; }
+        /// <summary>Combat or theft on this tile. Null for snapshots with only turn-wide evidence.</summary>
+        public bool? EncounterOnCurrentLand { get; set; }
+        internal bool HasEncounteredThisTurn =>
+            HasLaunchedFightThisTurn || JustFoughtOnCurrentFork || EncounterOnCurrentLand == true;
         public bool JustSpawnedOnFork { get; set; }
 
         public bool IsTaunted { get; set; }

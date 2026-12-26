@@ -927,7 +927,7 @@ namespace MonsterPathPredictor.Core
         /// </summary>
         public static MonsterDiceMode ResolveDiceMode(int heroId, LiveBuffSummary buffs)
         {
-            if (heroId == 1031 || heroId == 1059 || buffs.HasImmovable1031Buff)
+            if (IsPermanentlyImmovable(heroId) || buffs.HasImmovable1031Buff)
                 return MonsterDiceMode.ImmovableZero;
 
             if (heroId == 1032)
@@ -948,6 +948,11 @@ namespace MonsterPathPredictor.Core
 
             return MonsterDiceMode.StandardUniform1To10;
         }
+
+        private static bool IsPermanentlyImmovable(int heroId) => heroId == 1031 || heroId == 1059;
+
+        internal static bool IsImmovable(MonsterState monster) =>
+            IsPermanentlyImmovable(monster.HeroId) || monster.DiceMode == MonsterDiceMode.ImmovableZero;
 
         /// <summary>
         /// Computes the exact step distribution preserving signed <paramref name="extraAddMove"/> and

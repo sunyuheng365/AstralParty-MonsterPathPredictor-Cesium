@@ -1273,7 +1273,7 @@ namespace MonsterPathPredictor.Core
             if (arr.Length >= needed) return;
             int cap = arr.Length == 0 ? 16 : arr.Length;
             while (cap < needed) cap *= 2;
-            arr = new LayoutRect[cap];
+            Array.Resize(ref arr, cap);
         }
 
         private static void EnsurePointCapacity(ref Point2[] arr, int needed)

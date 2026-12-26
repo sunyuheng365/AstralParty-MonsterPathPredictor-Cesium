@@ -88,6 +88,8 @@ namespace MonsterPathPredictor.Runtime
         private readonly LandingThreatCache _threatCache = new LandingThreatCache();
         private readonly LandingEvaluationContext _evalContext = new LandingEvaluationContext();
         private readonly Dictionary<UIButton_MonsterItem, BadgeSlot> _slots = new Dictionary<UIButton_MonsterItem, BadgeSlot>(8);
+        // Native list pools keep rows outside the visible list. Never keep discarded rows alive ourselves.
+        private List<WeakReference> _ownedBadges;
         private readonly List<UIButton_MonsterItem> _pruneBuf = new List<UIButton_MonsterItem>(4);
         private readonly List<UIButton_MonsterItem> _visibleItemsBuf = new List<UIButton_MonsterItem>(12);
         private readonly List<long> _monsterIdsBuf = new List<long>(12);
@@ -169,6 +171,12 @@ namespace MonsterPathPredictor.Runtime
                     DisposeBadgeSlot(kv.Value);
                 }
                 _slots.Clear();
+                if (_ownedBadges != null)
+                {
+                    for (int i = 0; i < _ownedBadges.Count; i++)
+                        DisposeBadgeComponent(_ownedBadges[i].Target as GComponent);
+                    _ownedBadges.Clear();
+                }
                 if (!UIManager.hasInstance) return;
                 var ui = UIManager.inst;
                 if (ui == null) return;
@@ -1068,6 +1076,22 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        private BadgeSlot TrackSlot(UIButton_MonsterItem item, GComponent box, GGraph bg, GTextField text)
+        {
+            if (_ownedBadges == null) _ownedBadges = new List<WeakReference>(8);
+            bool known = false;
+            for (int i = _ownedBadges.Count - 1; i >= 0; i--)
+            {
+                var target = _ownedBadges[i].Target as GComponent;
+                if (target == null || target.isDisposed) _ownedBadges.RemoveAt(i);
+                else if (ReferenceEquals(target, box)) known = true;
+            }
+            if (!known) _ownedBadges.Add(new WeakReference(box));
+            var slot = new BadgeSlot { Item = item, Box = box, Bg = bg, Text = text };
+            _slots[item] = slot;
+            return slot;
+        }
+
         private BadgeSlot GetOrCreateSlot(UIButton_MonsterItem btn)
         {
             if (_slots.TryGetValue(btn, out var existing))
@@ -1087,9 +1111,7 @@ namespace MonsterPathPredictor.Runtime
                 priorBox.GetChild(TextChildName) is GTextField priorText && !priorText.isDisposed &&
                 ReferenceEquals(priorText.parent, priorBox))
             {
-                var adopted = new BadgeSlot { Item = btn, Box = priorBox, Bg = priorBg, Text = priorText };
-                _slots[btn] = adopted;
-                return adopted;
+                return TrackSlot(btn, priorBox, priorBg, priorText);
             }
             if (prior != null) DisposeBadgeComponent(prior);
 
@@ -1113,9 +1135,7 @@ namespace MonsterPathPredictor.Runtime
             box.AddChild(text);
             btn.AddChild(box);
 
-            var created = new BadgeSlot { Item = btn, Box = box, Bg = bg, Text = text };
-            _slots[btn] = created;
-            return created;
+            return TrackSlot(btn, box, bg, text);
         }
 
         private static readonly FieldInfo MonsterItemCounterField = FindOptionalMonsterItemField("com_Counter");

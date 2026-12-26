@@ -172,13 +172,31 @@ namespace MonsterPathPredictor.Runtime
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static SpriteRenderer RawGetSpriteRenderer(Component comp)
         {
-            return comp != null ? comp.GetComponent(typeof(SpriteRenderer)) as SpriteRenderer : null;
+            var direct = comp != null ? comp.GetComponent(typeof(SpriteRenderer)) as SpriteRenderer : null;
+            return RawHasVisibleSprite(direct) ? direct : null;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static SpriteRenderer RawGetSpriteRendererInChildren(Component comp)
         {
-            return comp != null ? comp.GetComponentInChildren<SpriteRenderer>(true) : null;
+            if (comp == null) return null;
+            // Keep the common case allocation-free. An active object may still have a disabled or empty renderer.
+            var first = comp.GetComponentInChildren<SpriteRenderer>(false);
+            if (first == null || RawHasVisibleSprite(first)) return first;
+            return FirstVisibleRenderer(comp.GetComponentsInChildren<SpriteRenderer>(false), RawHasVisibleSprite);
+        }
+
+        internal static SpriteRenderer FirstVisibleRenderer(SpriteRenderer[] candidates, Predicate<SpriteRenderer> visible)
+        {
+            for (int i = 0; i < candidates.Length; i++)
+                if (visible(candidates[i])) return candidates[i];
+            return null;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool RawHasVisibleSprite(SpriteRenderer sr)
+        {
+            return sr != null && sr.enabled && sr.gameObject.activeInHierarchy && sr.sprite != null;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -191,7 +209,7 @@ namespace MonsterPathPredictor.Runtime
         {
             minX = maxX = minY = maxY = z = 0f;
             srTransform = null;
-            if (sr == null || !sr.enabled) return false;
+            if (sr == null || !sr.enabled || !sr.gameObject.activeInHierarchy) return false;
             var sprite = sr.sprite;
             if (sprite == null) return false;
             Bounds b = sprite.bounds;

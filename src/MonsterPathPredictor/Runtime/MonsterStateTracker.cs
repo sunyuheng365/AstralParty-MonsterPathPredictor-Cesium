@@ -82,8 +82,7 @@ namespace MonsterPathPredictor.Runtime
             public bool JustFoughtOnFork;
             public int CombatForkLandId = -1;
             public int CombatTurnSequence = -1;
-            public int LastEncounterLandId = -1;
-            public int LastEncounterTurnSequence = -1;
+            public EncounterLocation Encounter;
             public int LaunchedFightTurnSequence = -1;
             public LaunchFightTurnGuard LaunchFightGuard;
             public BossTargetLockState BossLock;
@@ -142,6 +141,16 @@ namespace MonsterPathPredictor.Runtime
             public double TimestampSec;
         }
 
+        private struct SnapshotPlayerExpectation
+        {
+            public int HeroId;
+            public int UniqueNum;
+            public int NodeId;
+            public int ProtocolNodeAtReceipt;
+            public int Hp;
+            public int MaxHp;
+        }
+
         private struct SnapshotMonsterExpectation
         {
             public long UnitId;
@@ -194,6 +203,7 @@ namespace MonsterPathPredictor.Runtime
             public long MatchStartTime;
             public int MatchGeneration;
             public bool ClosesPriorIncarnation;
+            public List<LiveAttrEvent> PendingSpawnAttributes;
             public long ClosureSeq;
             public bool FromDeferredEffect;
             public long LinglingCaster;
@@ -218,6 +228,7 @@ namespace MonsterPathPredictor.Runtime
             public MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind SpawnSkillCdPayloadKind;
             public int SnapshotRound;
             public int SnapshotMapIndex;
+            public int SnapshotTransitionVersion;
             public int SnapshotMapId;
             public int SnapshotDifficulty;
             public long SnapshotBossOrderSeq;
@@ -226,6 +237,7 @@ namespace MonsterPathPredictor.Runtime
             public bool IsReplaySnapshotSeek;
             public long SnapshotActorId;
             public HashSet<long> SnapshotUnitIds;
+            public Dictionary<long, SnapshotPlayerExpectation> SnapshotPlayers;
             public List<SnapshotMonsterExpectation> SnapshotMonsters;
             public List<LandBuffNodeDelta> SnapshotRoadblocks;
             public List<KeyValuePair<int, LandType>> SnapshotLandTypeOverrides;
@@ -384,6 +396,7 @@ namespace MonsterPathPredictor.Runtime
         private struct DiceRollRecord
         {
             public long OwnerId;
+            public long ActionStartSeq;
             public long MatchRoomId;
             public long MatchStartTime;
             public int MatchGeneration;
@@ -567,6 +580,7 @@ namespace MonsterPathPredictor.Runtime
         {
             public long Seq;
             public int Kind; // 1 = ActionStart(1026), 2 = RoundChange(1015/1117), 3 = FullSnapshot, 4 = Azusa, 5 = DelayedSite250001Freeze
+            public bool PreviousMoveEnded;
             public long ActorId;
             public int Round;
             public long MatchRoomId;
@@ -901,7 +915,7 @@ namespace MonsterPathPredictor.Runtime
         private long _lastAcceptedActionStartSeq;
         private readonly List<long> _acceptedActionStartSeqsThisDrain = new List<long>(4);
         // R10-H3: Latest queued 1026/1015/1117 metadata tracked under _eventOrderLock for combat receipt binding.
-        private bool _queuedActionMoveEnded;
+        private long _queuedMoveEndedActorId;
         private long _latestQueuedActionStartActorId;
         private long _latestQueuedActionStartSeq;
         private long _latestQueuedActionStartRoomId;
@@ -939,6 +953,7 @@ namespace MonsterPathPredictor.Runtime
         private int _consumedMigrationTransitionVersion;
         private int _advertisedMapIndex = -1;
         private int _capturedMapIndex = -1;
+        private bool _replayBoardAckPending;
         private int _pendingTargetMapIndex = -1;
         private readonly Dictionary<int, int> _pendingMapTransitionTargetByVersion = new Dictionary<int, int>(4);
         private readonly Dictionary<int, int> _mapTransitionTargetHistoryByVersion = new Dictionary<int, int>(8);
@@ -1005,6 +1020,8 @@ namespace MonsterPathPredictor.Runtime
         private readonly Dictionary<long, long> _buffOverflowPendingReseedByUnit = new Dictionary<long, long>(8);
         private readonly Dictionary<long, long> _lastFullBuffOpSeqByUnit = new Dictionary<long, long>(8);
         private readonly Dictionary<long, QueuedPresenceEvent> _ambiguousDuplicateSpawnByUnit = new Dictionary<long, QueuedPresenceEvent>(4);
+        private Dictionary<long, SnapshotPlayerExpectation> _snapshotPlayers;
+        private int _snapshotPlayerMapIndex = -1;
         private readonly Dictionary<long, SnapshotMonsterExpectation> _expectedFullSnapshotMonsters = new Dictionary<long, SnapshotMonsterExpectation>(16);
         private bool _hasExpectedFullSnapshotMonsters;
         private readonly List<SkillMoveQueueRecord> _heldTransitionSkillMoves = new List<SkillMoveQueueRecord>(4);
@@ -1103,7 +1120,8 @@ namespace MonsterPathPredictor.Runtime
         private readonly Dictionary<long, List<PendingThiefSteal>> _pendingStealByMonster = new Dictionary<long, List<PendingThiefSteal>>();
         private readonly Dictionary<int, long> _lastAcceptedHeroIdToPlayerId = new Dictionary<int, long>();
 
-        private bool _lastAcceptedAnyPlayerHasTrueCulprit;
+        private readonly HashSet<long> _lastAcceptedTrueCulpritIds = new HashSet<long>();
+        private readonly List<long> _snapTrueCulpritIds = new List<long>(4);
         private int _knownPlayerCount;
         private int _nextSpawnSequence = 1;
         private long _localPlayerId;
@@ -1439,6 +1457,7 @@ namespace MonsterPathPredictor.Runtime
                 _matchHandoffEpoch++;
                 _advertisedMapIndex = -1;
                 _capturedMapIndex = -1;
+                _replayBoardAckPending = false;
                 _pendingTargetMapIndex = -1;
                 _pendingMapLayoutTransition = false;
                 _pendingMapTransitionTargetByVersion.Clear();
@@ -1450,6 +1469,7 @@ namespace MonsterPathPredictor.Runtime
                 _presenceCompactionThreshold = MaxQueuedEvents;
                 AtomicWrite(ref _presenceOverflowDiscardSeq, 0L);
                 _presenceOverflowDiscardSeqByMatch.Clear();
+                _queuedMoveEndedActorId = 0;
                 _latestQueuedActionStartActorId = 0;
                 _latestQueuedActionStartSeq = 0;
                 _latestQueuedActionStartRoomId = 0;
@@ -1564,7 +1584,7 @@ namespace MonsterPathPredictor.Runtime
             _pendingCombatByMonster.Clear();
             _pendingStealByMonster.Clear();
             _lastAcceptedHeroIdToPlayerId.Clear();
-            _lastAcceptedAnyPlayerHasTrueCulprit = false;
+            _lastAcceptedTrueCulpritIds.Clear();
             _knownPlayerCount = 0;
             lock (_diceQueueLock)
             {
@@ -1587,6 +1607,8 @@ namespace MonsterPathPredictor.Runtime
             _activeActorLastSeenLandId = -1;
             _activeActorLastSeenFromVisual = false;
             _turnStartLayoutInvalidated = false;
+            _snapshotPlayers = null;
+            _snapshotPlayerMapIndex = -1;
             _continuousReplayActorId = 0;
             _activeActorSteppedThisTurn = false;
             _currentTurnOwnerStartDiceSeq = 0;

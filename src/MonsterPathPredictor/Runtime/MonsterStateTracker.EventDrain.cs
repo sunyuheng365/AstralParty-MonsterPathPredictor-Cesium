@@ -70,7 +70,7 @@ namespace MonsterPathPredictor.Runtime
                 // D4-H6: Record boss wake in unified receipt-sequence domain so drain order cannot invert Sleep vs Dice!
                 if (dr.EventSeq > 0) RecordBossUnitPhase(dr.OwnerId, isAwake: true, dr.EventSeq);
                 if (dr.EventSeq > 0 && dr.EventSeq < _lastAcceptedActionStartSeq &&
-                    dr.OwnerId != _roundTracker.EffectiveActiveActorId) continue;
+                    (dr.ActionStartSeq > 0 || dr.OwnerId != _roundTracker.EffectiveActiveActorId)) continue;
                 if (!_pendingDiceByOwner.TryGetValue(dr.OwnerId, out var seqs))
                 {
                     seqs = new List<DiceRollRecord>(4);
@@ -576,7 +576,8 @@ namespace MonsterPathPredictor.Runtime
             // R3-M8: Seed the drain timeline from EffectiveRoundNumber (not LastObservedRound) so a provisional
             // round established in an earlier drain is NOT re-aged when the next drain receives a cast + confirmation!
             _roundTimelineThisDrain.Add((0L, Math.Max(1, _roundTracker.EffectiveRoundNumber)));
-            int ti = 0, pi = 0;
+            int ti = 0, pi = 0, combatIndex = 0;
+            long reconciledReplayActor = 0;
             while (ti < _drainTurnsBuf.Count || pi < _drainPresenceBuf.Count)
             {
                 // Merge-walk protocol turn events and presence barriers in strict unified Seq order
@@ -610,6 +611,7 @@ namespace MonsterPathPredictor.Runtime
                         // R1-M11 + V13-R1-M17 + M19 + H10/M13: Clear move prompts/steps, advance Azusa turn boundary, and record round-advance seq!
                         if (_roundTracker.LastObservedRound != prevAcceptedRound && ev.Seq > _latestAcceptedTurnOrRoundBoundarySeq)
                         {
+                            reconciledReplayActor = 0;
                             _latestAcceptedTurnOrRoundBoundarySeq = ev.Seq;
                             _lastAcceptedRoundAdvanceRound = _roundTracker.LastObservedRound;
                             _lastAcceptedRoundAdvanceSeq = ev.Seq;
@@ -624,6 +626,13 @@ namespace MonsterPathPredictor.Runtime
                     }
                     else if (ev.Kind == 1 && ev.ActorId > 0)
                     {
+                        // A queued 1113 temporarily unbinds the receipt-side actor. Only the ordered
+                        // checkpoint can tell whether this 1026 repeats the ongoing action.
+                        if (!ev.PreviousMoveEnded && reconciledReplayActor == ev.ActorId &&
+                            _roundTracker.EffectiveActiveActorId == ev.ActorId)
+                            continue;
+                        reconciledReplayActor = 0;
+                        _continuousReplayActorId = 0;
                         long prevActor = _roundTracker.ActiveActorId;
                         bool earlier = IsEarlierMonsterPriority(ev.ActorId, _roundTracker.EffectiveActiveActorId);
                         var res = _roundTracker.ObserveExplicitActionStart(
@@ -654,7 +663,7 @@ namespace MonsterPathPredictor.Runtime
                                 RetireSkillMoveBundlesBeforeActionStart(ev.Seq, checkDrainSkillMovesForEarlierFlush: true);
                                 lock (_eventOrderLock)
                                 {
-                                    ClearV13MoveStepsBeforeSeqLocked(ev.Seq, keepActorId: ev.ActorId);
+                                    ClearV13MoveStepsBeforeSeqLocked(ev.Seq, keepActorId: ev.PreviousMoveEnded ? 0 : ev.ActorId);
                                     OnV13TurnTransitionLocked(ev.ActorId, ev.Seq, ev.MatchRoomId, ev.MatchStartTime, ev.MatchGeneration);
                                 }
                             }
@@ -667,6 +676,7 @@ namespace MonsterPathPredictor.Runtime
                     }
                     else if (ev.Kind == 4 && ev.ActorId > 0)
                     {
+                        if (ev.ActorId != reconciledReplayActor) reconciledReplayActor = 0;
                         bool actorChanged = _azusa1026ActiveTurnActorId > 0 && _azusa1026ActiveTurnActorId != ev.ActorId;
                         if (actorChanged)
                         {
@@ -711,6 +721,19 @@ namespace MonsterPathPredictor.Runtime
                 appliedAnyPresence = true;
                 if (pe.Kind == PresenceEventKind.FullSnapshotReset)
                 {
+                    // A snapshot supersedes earlier effects. Its rewind classification alone
+                    // determines whether battle IDs from this occurrence can be reused.
+                    lock (_eventOrderLock)
+                    {
+                        while (combatIndex < _drainCombatsForMarksBuf.Count &&
+                            _drainCombatsForMarksBuf[combatIndex].EventSeq < pe.Seq)
+                        {
+                            var receipt = _drainCombatsForMarksBuf[combatIndex++];
+                            if (receipt.RegisterAfterSnapshot && receipt.EventSeq > _lastFullSnapshotResetSeq)
+                                _battleRegistry.TryRegisterFirstReceipt(receipt.MatchRoomId, receipt.MatchStartTime,
+                                    receipt.MatchGeneration, receipt.BattleId);
+                        }
+                    }
                     // V13-R1-M13: Apply any matching-room queued skill casts strictly preceding this snapshot
                     // (EventSeq <= pe.Seq and > _lastFullSnapshotResetSeq) BEFORE ReplaceFromFullSnapshotDetailed
                     // so a same-round cast + explicit CD confirmation queued before a single drain inherits CastRound
@@ -740,7 +763,10 @@ namespace MonsterPathPredictor.Runtime
                         hasSnapshotPveBossActive: pe.HasSnapshotPveBossActive,
                         snapshotPveBossActive: pe.SnapshotPveBossActive,
                         snapshotMonsters: pe.SnapshotMonsters,
-                        snapshotActorId: pe.SnapshotActorId);
+                        snapshotActorId: pe.SnapshotActorId,
+                        snapshotPlayers: pe.SnapshotPlayers,
+                        snapshotTransitionVersion: pe.SnapshotTransitionVersion);
+                    reconciledReplayActor = pe.IsReplaySnapshotSeek ? _roundTracker.EffectiveActiveActorId : 0;
                     ApplySnapshotV12State(
                         pe.Seq,
                         pe.SnapshotRound,
@@ -1205,6 +1231,8 @@ namespace MonsterPathPredictor.Runtime
                 DetachV12StreamsLocked();
             }
 
+            if (_drainCombatsForMarksBuf.Count > 1)
+                _drainCombatsForMarksBuf.Sort((a, b) => a.EventSeq.CompareTo(b.EventSeq));
             // Apply ALL turn & presence barriers through seqWatermark in strict unified Seq order FIRST!
             ApplyDrainedTurnsAndPresenceMerged(nowSec);
             // Apply V12 streams bound to the SAME seqWatermark immediately after turns/presence (R1-H5, R1-H6, R2-M6, R2-M7, R2-M11, R2-M16)!
@@ -1810,24 +1838,28 @@ namespace MonsterPathPredictor.Runtime
                 _drainBuffOverflowsBuf.Clear();
             }
 
-            if (_drainCombatsForMarksBuf.Count > 1)
-            {
-                _drainCombatsForMarksBuf.Sort((a, b) => a.EventSeq.CompareTo(b.EventSeq));
-            }
+            ApplyOrderedAttributesAndCombats(_drainAttrsBuf, _drainCombatsForMarksBuf);
+            _drainAttrsBuf.Clear();
+            _drainCombatsForMarksBuf.Clear();
+        }
+
+        private void ApplyOrderedAttributesAndCombats(List<LiveAttrEvent> attrs, List<CombatRecord> combats)
+        {
+            int combatCount = combats != null ? combats.Count : 0;
             int ai = 0, ci = 0;
             long prevBuffAttrSeq = 0;
-            while (ai < _drainAttrsBuf.Count || ci < _drainCombatsForMarksBuf.Count)
+            while (ai < attrs.Count || ci < combatCount)
             {
-                long nextAttrSeq = ai < _drainAttrsBuf.Count
-                    ? (_drainAttrsBuf[ai].OrderSeq > 0 ? _drainAttrsBuf[ai].OrderSeq : _drainAttrsBuf[ai].Seq)
+                long nextAttrSeq = ai < attrs.Count
+                    ? (attrs[ai].OrderSeq > 0 ? attrs[ai].OrderSeq : attrs[ai].Seq)
                     : long.MaxValue;
-                long nextCombatSeq = ci < _drainCombatsForMarksBuf.Count
-                    ? _drainCombatsForMarksBuf[ci].EventSeq
+                long nextCombatSeq = ci < combatCount
+                    ? combats[ci].EventSeq
                     : long.MaxValue;
 
-                if (ci < _drainCombatsForMarksBuf.Count && nextCombatSeq < nextAttrSeq)
+                if (ci < combatCount && nextCombatSeq < nextAttrSeq)
                 {
-                    var c = _drainCombatsForMarksBuf[ci++];
+                    var c = combats[ci++];
                     if (!IsMatchingEventStamp(c.MatchRoomId, c.MatchStartTime, c.MatchGeneration))
                     {
                         if (IsIncomingOtherMatchStamp(c.MatchRoomId, c.MatchStartTime))
@@ -1862,7 +1894,7 @@ namespace MonsterPathPredictor.Runtime
                     continue;
                 }
 
-                var la = _drainAttrsBuf[ai++];
+                var la = attrs[ai++];
                 if (!IsMatchingEventStamp(la.MatchRoomId, la.MatchStartTime, la.MatchGeneration))
                 {
                     if (IsIncomingOtherMatchStamp(la.MatchRoomId, la.MatchStartTime))
@@ -1871,7 +1903,24 @@ namespace MonsterPathPredictor.Runtime
                 }
                 long uid = la.UnitId;
                 if (uid <= 0) continue;
-                if (_incarnationGate.IsSupersededByClosure(uid, la.Seq)) continue;
+                if (_incarnationGate.IsSupersededByClosure(uid, la.Seq))
+                {
+                    // Keep updates private to the unresolved 1018. Disappear, replacement and
+                    // snapshot resets already discard that candidate and its entire buffer.
+                    if (_ambiguousDuplicateSpawnByUnit.TryGetValue(uid, out var candidate) &&
+                        la.Seq > candidate.Seq && (la.OrderSeq <= 0 || la.OrderSeq > candidate.Seq))
+                    {
+                        if (candidate.PendingSpawnAttributes == null)
+                        {
+                            candidate.PendingSpawnAttributes = new List<LiveAttrEvent>(4);
+                            _ambiguousDuplicateSpawnByUnit[uid] = candidate;
+                        }
+                        var pending = candidate.PendingSpawnAttributes;
+                        if (pending.Count >= MaxQueuedEvents) pending.RemoveAt(0);
+                        pending.Add(la);
+                    }
+                    continue;
+                }
                 if (_lastExplicitFullSnapshotResetSeq > 0 && la.Seq <= _lastExplicitFullSnapshotResetSeq) continue;
                 if (_lastFullSnapshotResetWasInferred && _lastFullSnapshotResetSeq > 0 && la.Seq <= _lastFullSnapshotResetSeq)
                 {
@@ -2154,8 +2203,6 @@ namespace MonsterPathPredictor.Runtime
                     }
                 }
             }
-            _drainAttrsBuf.Clear();
-            _drainCombatsForMarksBuf.Clear();
         }
 
         private bool IsDemonstrablyForInferredReplacement(long unitId, bool hasHeroRef, WeakReference heroRef)

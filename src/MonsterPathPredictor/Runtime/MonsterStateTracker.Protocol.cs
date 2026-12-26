@@ -46,6 +46,7 @@ namespace MonsterPathPredictor.Runtime
                     _diceQueue.Enqueue(new DiceRollRecord
                     {
                         OwnerId = msg.PlayerId,
+                        ActionStartSeq = _latestQueuedActionStartActorId == msg.PlayerId ? _latestQueuedActionStartSeq : 0,
                         MatchRoomId = matchRoomId,
                         MatchStartTime = matchStartTime,
                         MatchGeneration = matchGen,
@@ -87,17 +88,19 @@ namespace MonsterPathPredictor.Runtime
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
-                if (_latestQueuedActionStartActorId == msg.PlayerId && !_queuedActionMoveEnded &&
+                bool previousMoveEnded = _queuedMoveEndedActorId == msg.PlayerId;
+                if (_latestQueuedActionStartActorId == msg.PlayerId && !previousMoveEnded &&
                     MatchesQueuedTurnIdentity(_latestQueuedActionStartRoomId, _latestQueuedActionStartTime, _latestQueuedActionStartGen,
                         matchRoomId, matchStartTime, matchGen)) return;
                 ProbeBeforeTurnLocked();
-                _queuedActionMoveEnded = false;
+                _queuedMoveEndedActorId = 0;
                 long seq = ++_nextEventSeq;
                 EnqueueProtocolTurnLocked(new ProtocolTurnEvent
                 {
                     Seq = seq,
                     Kind = 1,
                     ActorId = msg.PlayerId,
+                    PreviousMoveEnded = previousMoveEnded,
                     Round = -1,
                     MatchRoomId = matchRoomId,
                     MatchStartTime = matchStartTime,
@@ -110,7 +113,9 @@ namespace MonsterPathPredictor.Runtime
                 _latestQueuedActionStartRoomId = matchRoomId;
                 _latestQueuedActionStartTime = matchStartTime;
                 _latestQueuedActionStartGen = matchGen;
-                ClearV13MoveStepsForTurnChangeLocked(matchRoomId, matchStartTime, matchGen, boundarySeq: seq, keepActorId: msg.PlayerId);
+                // Retire the consumed roll before an identical 5022 can arrive for an extra turn.
+                ClearV13MoveStepsForTurnChangeLocked(matchRoomId, matchStartTime, matchGen, boundarySeq: seq,
+                    keepActorId: previousMoveEnded ? 0 : msg.PlayerId);
             }
         }
 
@@ -287,6 +292,7 @@ namespace MonsterPathPredictor.Runtime
             bool isReplaySnapshotSeek = false,
             long snapshotActorId = 0,
             HashSet<long> snapshotUnitIds = null,
+            Dictionary<long, SnapshotPlayerExpectation> snapshotPlayers = null,
             List<SnapshotMonsterExpectation> snapshotMonsters = null,
             List<LandBuffNodeDelta> snapshotRoadblocks = null,
             List<KeyValuePair<int, LandType>> snapshotLandTypeOverrides = null,
@@ -370,6 +376,7 @@ namespace MonsterPathPredictor.Runtime
                 SpawnSkillCdPayloadKind = spawnSkillCdPayloadKind,
                 SnapshotRound = snapshotRound,
                 SnapshotMapIndex = snapshotMapIndex,
+                SnapshotTransitionVersion = _mapIndexTransitionVersion,
                 SnapshotMapId = snapshotMapId,
                 SnapshotDifficulty = snapshotDifficulty,
                 SnapshotBossOrderSeq = snapshotBossOrderSeq,
@@ -378,6 +385,7 @@ namespace MonsterPathPredictor.Runtime
                 IsReplaySnapshotSeek = isReplaySnapshotSeek,
                 SnapshotActorId = snapshotActorId,
                 SnapshotUnitIds = snapshotUnitIds,
+                SnapshotPlayers = snapshotPlayers,
                 SnapshotMonsters = snapshotMonsters,
                 SnapshotRoadblocks = snapshotRoadblocks,
                 SnapshotLandTypeOverrides = snapshotLandTypeOverrides,
@@ -682,8 +690,23 @@ namespace MonsterPathPredictor.Runtime
             var snapshotHandCards = ExtractSnapshotHandCards(room);
             var snapshotModityNums = ExtractSnapshotModityNums(room);
             var snapshotUnitIds = new HashSet<long>();
+            var snapshotPlayers = new Dictionary<long, SnapshotPlayerExpectation>(room.Players.Count);
             foreach (var player in room.Players)
-                if (player != null && player.Id > 0) snapshotUnitIds.Add(player.Id);
+            {
+                if (player == null || player.Id <= 0) continue;
+                snapshotUnitIds.Add(player.Id);
+                var hero = player.Hero;
+                if (hero == null) continue;
+                snapshotPlayers[player.Id] = new SnapshotPlayerExpectation
+                {
+                    HeroId = hero.HeroId,
+                    UniqueNum = hero.UniqueNum,
+                    NodeId = hero.NodeId,
+                    ProtocolNodeAtReceipt = -1,
+                    Hp = hero.Hp,
+                    MaxHp = hero.MaxHp
+                };
+            }
             var snapshotMonsters = new List<SnapshotMonsterExpectation>(room.Monsters != null ? room.Monsters.Count : 0);
             if (room.Monsters != null)
             {
@@ -763,6 +786,13 @@ namespace MonsterPathPredictor.Runtime
             {
                 if (!CanPublishLocked(entryEpoch)) return;
                 ProbeConsumedSkillMoveTilesLocked();
+                // A later walk can update LastNodeId before this checkpoint is drained.
+                foreach (var kv in _protocolMoveStepsByPlayer)
+                {
+                    if (!snapshotPlayers.TryGetValue(kv.Key, out var player)) continue;
+                    player.ProtocolNodeAtReceipt = kv.Value.LastNodeId;
+                    snapshotPlayers[kv.Key] = player;
+                }
                 long snapSeq = EnqueuePresenceEventLocked(
                     PresenceEventKind.FullSnapshotReset,
                     0,
@@ -779,6 +809,7 @@ namespace MonsterPathPredictor.Runtime
                     isReplaySnapshotSeek: isReplaySnapshotSeek,
                     snapshotActorId: snapshotUnitIds.Contains(replayActorId) ? replayActorId : 0,
                     snapshotUnitIds: snapshotUnitIds,
+                    snapshotPlayers: snapshotPlayers,
                     snapshotMonsters: snapshotMonsters,
                     snapshotRoadblocks: snapshotRoadblocks,
                     snapshotLandTypeOverrides: snapshotLandTypeOverrides,
@@ -891,7 +922,8 @@ namespace MonsterPathPredictor.Runtime
             {
                 if (!CanPublishLocked(entryEpoch)) return;
                 ProbeConsumedSkillMoveTilesLocked();
-                if (isEnd && playerId == _latestQueuedActionStartActorId) _queuedActionMoveEnded = true;
+                if (isEnd && (_latestQueuedActionStartActorId == 0 || playerId == _latestQueuedActionStartActorId))
+                    _queuedMoveEndedActorId = playerId;
                 long seq = ++_nextEventSeq;
                 if (seq > AtomicRead(ref _latestQueuedMovementSeq)) AtomicWrite(ref _latestQueuedMovementSeq, seq);
                 if (_moveWalkQueue.Count >= MaxQueuedEvents) _moveWalkQueue.Dequeue();
@@ -1257,7 +1289,8 @@ namespace MonsterPathPredictor.Runtime
             {
                 if (CanPublishLocked(entryEpoch) && IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen))
                 {
-                    if (mv.End && mv.PlayerId == _latestQueuedActionStartActorId) _queuedActionMoveEnded = true;
+                    if (mv.End && (_latestQueuedActionStartActorId == 0 || mv.PlayerId == _latestQueuedActionStartActorId))
+                        _queuedMoveEndedActorId = mv.PlayerId;
                     AtomicWrite(ref _latestQueuedMovementSeq, ++_nextEventSeq);
                     RecordV13MoveS2CStepsLocked(mv, layoutGen, matchRoomId, matchStartTime, matchGen);
                 }

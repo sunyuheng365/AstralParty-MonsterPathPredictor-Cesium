@@ -85,10 +85,29 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
-        private void ResetReplayMapLocked(int snapshotMap)
+        private void ResetReplayMapLocked(int snapshotMap, int snapshotVersion)
         {
             _capturedMapIndex = -1;
             _advertisedMapIndex = snapshotMap;
+            _replayBoardAckPending = true;
+            _ackedTransitionSourceLayoutGen = _ackedTransitionTargetLayoutGen = -1;
+            // The version was sampled under this same lock at snapshot receipt. Never
+            // acknowledge a later 1086 or discard the manager needed to detect its replacement.
+            if (snapshotVersion >= 0 && snapshotVersion < _mapIndexTransitionVersion)
+            {
+                var stale = new List<int>();
+                foreach (int version in _mapTransitionTargetHistoryByVersion.Keys)
+                    if (version <= snapshotVersion) stale.Add(version);
+                foreach (int version in stale)
+                {
+                    _pendingMapTransitionTargetByVersion.Remove(version);
+                    _mapTransitionTargetHistoryByVersion.Remove(version);
+                    _canceledMapTransitionVersions.Remove(version);
+                }
+                _ackedMapIndexTransitionVersion = Math.Max(_ackedMapIndexTransitionVersion, snapshotVersion);
+                _prevAckedTransitionVersion = _ackedMapIndexTransitionVersion;
+                return;
+            }
             _pendingTargetMapIndex = -1;
             _pendingMapLayoutTransition = false;
             _pendingMapTransitionTargetByVersion.Clear();
@@ -96,9 +115,12 @@ namespace MonsterPathPredictor.Runtime
             _canceledMapTransitionVersions.Clear();
             _ackedMapIndexTransitionVersion = Interlocked.Increment(ref _mapIndexTransitionVersion);
             _prevAckedTransitionVersion = _ackedMapIndexTransitionVersion;
-            _ackedTransitionSourceLayoutGen = _ackedTransitionTargetLayoutGen = -1;
-            _lastCapturedLandManager = null;
-            _lastCapturedNodeDict = null;
+            // Only interactive jumps also invalidate the controller's cached board.
+            if (snapshotVersion < 0)
+            {
+                _lastCapturedLandManager = null;
+                _lastCapturedNodeDict = null;
+            }
         }
 
         public void MarkMapLayoutCaptured(LandManager manager, int capturedTransitionVersion = -1, bool boardReplaced = false)
@@ -112,8 +134,9 @@ namespace MonsterPathPredictor.Runtime
                 // Only acknowledge a pending 1086 transition on POSITIVE replacement evidence (initial capture,
                 // topology change, or replaced LandManager/NodeDict instance) — never clearing held post-1086
                 // events onto the still-live old board!
-                if (boardReplaced)
+                if (boardReplaced || (_replayBoardAckPending && !_pendingMapLayoutTransition))
                 {
+                    _replayBoardAckPending = false;
                     int currentVer = AtomicRead(ref _mapIndexTransitionVersion);
                     int ackVer = capturedTransitionVersion >= 0 ? capturedTransitionVersion : currentVer;
                     bool coversLatestTransition = currentVer <= ackVer;
@@ -607,8 +630,6 @@ namespace MonsterPathPredictor.Runtime
                 mem.JustSpawnedOnFork = false;
                 mem.JustFoughtOnFork = false;
                 mem.CombatForkLandId = -1;
-                mem.LastEncounterLandId = -1;
-                mem.LastEncounterTurnSequence = -1;
                 mem.SkillMoveKind = SkillMoveKind.None;
                 mem.SkillMoveFromHeuristic = false;
                 mem.HeuristicSkillCast = null;

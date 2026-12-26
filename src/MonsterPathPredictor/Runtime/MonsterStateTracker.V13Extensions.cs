@@ -658,7 +658,8 @@ namespace MonsterPathPredictor.Runtime
             long eventSeq,
             long matchRoomId,
             long matchStartTime,
-            int matchGen)
+            int matchGen,
+            bool newRound = false)
         {
             if (!IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen)) return;
             // V13-R1-M19: Enforce strict eventSeq monotonicity so an older queued ActionStart can NEVER
@@ -666,7 +667,7 @@ namespace MonsterPathPredictor.Runtime
             if (eventSeq > 0 && eventSeq <= _azusa1026LastTurnEventSeq) return;
 
             long nextId = nextActorId > 0 ? nextActorId : 0L;
-            if (_azusa1026ActiveTurnActorId > 0 && _azusa1026ActiveTurnActorId != nextId)
+            if (_azusa1026ActiveTurnActorId > 0 && (newRound || _azusa1026ActiveTurnActorId != nextId))
             {
                 // Empirical server ground truth (verified 89/89 across 1,800 replays, 0 exceptions):
                 // Passive 10261101 fires a 1040 BUFF Update at the END of every Azusa turn that unconditionally
@@ -691,7 +692,7 @@ namespace MonsterPathPredictor.Runtime
                         if (hitEntry.HpSamples[i].Seq <= eventSeq) hitEntry.HpSamples.RemoveAt(i);
                 }
             }
-            if (nextId != _azusa1026ActiveTurnActorId)
+            if (newRound || nextId != _azusa1026ActiveTurnActorId)
             {
                 _azusa1026ActiveTurnActorId = nextId;
                 _azusa1026ActiveTurnStartSeq = eventSeq;
@@ -699,6 +700,28 @@ namespace MonsterPathPredictor.Runtime
             if (eventSeq > _azusa1026LastTurnEventSeq)
             {
                 _azusa1026LastTurnEventSeq = eventSeq;
+            }
+        }
+
+        private void ReconcilePlayerRollAtCheckpoint(long id, SnapshotPlayerExpectation player, int mapIndex, long resetSeq)
+        {
+            lock (_eventOrderLock)
+            {
+                if (!_protocolMoveStepsByPlayer.TryGetValue(id, out var roll) || roll.RollEventSeq > resetSeq) return;
+                int lastNode = player.ProtocolNodeAtReceipt;
+                if (lastNode < 0 && _snapshotPlayers != null && _snapshotPlayers.TryGetValue(id, out var prior))
+                    lastNode = prior.NodeId;
+                if (roll.LayoutGeneration != _layoutGeneration || (_snapshotPlayerMapIndex >= 0 && mapIndex != _snapshotPlayerMapIndex) ||
+                    player.NodeId < 0 || (lastNode >= 0 && lastNode != player.NodeId))
+                {
+                    _protocolMoveStepsByPlayer.Remove(id);
+                    return;
+                }
+                if (roll.LastNodeId < 0)
+                {
+                    roll.LastNodeId = player.NodeId;
+                    _protocolMoveStepsByPlayer[id] = roll;
+                }
             }
         }
 
@@ -915,6 +938,10 @@ namespace MonsterPathPredictor.Runtime
             if (playerId <= 0) return false;
             lock (_eventOrderLock)
             {
+                // Collect moves immediately, but don't publish a queued 1026's budget
+                // against the previous action before ordered reduction.
+                if (_latestQueuedActionStartActorId == playerId && _latestQueuedActionStartSeq > _lastDrainedPresenceSeq)
+                    return false;
                 if (_protocolMoveStepsByPlayer.TryGetValue(playerId, out var st) &&
                     st.Valid && st.LayoutGeneration == curLayoutGen && st.RemainingSteps > 0)
                 {

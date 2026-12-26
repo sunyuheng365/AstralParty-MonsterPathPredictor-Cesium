@@ -148,15 +148,19 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
-        // Rebase on every sample, including a backward clock correction. The next
-        // positive tick advances timers immediately, without waiting for UTC to catch up.
+        // This clock is sampled every frame. Treat gaps over five seconds as
+        // discontinuities (including resume from sleep), so even a nearly expired
+        // revival window survives a UTC correction. Always rebase on the new sample.
+        private const long MaxContinuousDeltaTicks = 5 * TimeSpan.TicksPerSecond;
+
         public static double MonotonicSeconds()
         {
             lock (ClockLock)
             {
                 long now = TestUtcTicksProvider != null ? TestUtcTicksProvider() : DateTime.UtcNow.Ticks;
-                if (_clockInitialized && now > _lastUtcTicks)
-                    _elapsedTicks += now - _lastUtcTicks;
+                long delta = now - _lastUtcTicks;
+                if (_clockInitialized && delta > 0 && delta <= MaxContinuousDeltaTicks)
+                    _elapsedTicks += delta;
                 _lastUtcTicks = now;
                 _clockInitialized = true;
                 return _elapsedTicks / (double)TimeSpan.TicksPerSecond;

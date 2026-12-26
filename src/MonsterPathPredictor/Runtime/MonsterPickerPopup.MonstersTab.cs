@@ -8,24 +8,28 @@ namespace MonsterPathPredictor.Runtime
 {
     internal sealed partial class MonsterPickerPopup
     {
+        internal Action CreateIdleToggleClick(bool idleOn)
+        {
+            bool desired = !idleOn;
+            return () => StyleMutationRequested?.Invoke(s => s.ShowIdleAllPlayerThreats = desired);
+        }
+
         private float BuildOrUpdateMonstersTab(
             IReadOnlyList<LiveMonsterInfo> visible,
             int activeVirtualCount,
             VirtualPlayerSandbox sandbox,
             long selectedMonsterId,
             PredictorSettings settings,
-            CompactLayout layout,
+            MonsterPageLayout page,
             float rowW,
             float padX,
-            float contentY,
-            int rowsPerPage)
+            float contentY)
         {
+            var layout = page.Chrome;
             float y = 0f;
             bool idleOn = settings != null && settings.ShowIdleAllPlayerThreats;
-            float toggleH = rowW < 120f ? Math.Min(layout.MaxContentHeight, 22f) : (layout.RowH < 28f ? 22f : 26f);
-            float minForToggleAndOneRow = toggleH + layout.RowGap + (visible.Count > 0 ? layout.RowH : 22f);
-            bool showIdleToggle = layout.MaxContentHeight >= minForToggleAndOneRow;
-            if (showIdleToggle)
+            float toggleH = page.ToggleH;
+            if (toggleH > 0f)
             {
                 string toggleSig = (idleOn ? "1" : "0") + "|" + (int)Math.Round(rowW * 10f) + "|" + (int)Math.Round(toggleH * 10f);
                 if (_cachedIdleToggleBar == null || _cachedIdleToggleBar.isDisposed || _cachedIdleToggleSig != toggleSig)
@@ -46,7 +50,7 @@ namespace MonsterPathPredictor.Runtime
                             enabled: true,
                             rowW,
                             toggleH,
-                            () => StyleMutationRequested?.Invoke(s => s.ShowIdleAllPlayerThreats = !s.ShowIdleAllPlayerThreats));
+                            CreateIdleToggleClick(idleOn));
                     }
                     else
                     {
@@ -59,7 +63,7 @@ namespace MonsterPathPredictor.Runtime
                             idleOn ? AccentSoft : BtnBg,
                             idleOn ? WithAlpha(Accent, 0.55f) : HairlineStrong,
                             idleOn ? Accent : TextPrimary,
-                            () => StyleMutationRequested?.Invoke(s => s.ShowIdleAllPlayerThreats = !s.ShowIdleAllPlayerThreats),
+                            CreateIdleToggleClick(idleOn),
                             fontSize: btnFont, radius: RadiusCard);
                         var skin = GetSkin(_cachedIdleToggleBar);
                         if (skin != null && skin.Label != null) FitBestCandidate(skin.Label, cands, Math.Max(4f, rowW - 6f));
@@ -80,12 +84,8 @@ namespace MonsterPathPredictor.Runtime
                 _cachedIdleToggleSig = string.Empty;
             }
 
-            bool hasVirtual = activeVirtualCount > 0 && sandbox != null;
-            float bannerH = rowW < 120f ? Math.Min(layout.MaxContentHeight, 28f) : (layout.RowH < 28f ? 22f : 26f);
-            // Always reserve space for at least one selectable monster row FIRST before showing the virtual banner.
-            float minForBannerAndOneRow = y + bannerH + layout.RowGap + (visible.Count > 0 ? layout.RowH : 22f);
-            bool showBanner = hasVirtual && layout.MaxContentHeight >= minForBannerAndOneRow;
-            if (showBanner)
+            float bannerH = page.BannerH;
+            if (bannerH > 0f)
             {
                 int layoutGen = sandbox.LayoutGeneration;
                 string bannerSig = activeVirtualCount + "|" + (int)Math.Round(rowW * 10f) + "|" + (int)Math.Round(bannerH * 10f) + "|" + _currentMatchGen + "|" + layoutGen;
@@ -115,11 +115,10 @@ namespace MonsterPathPredictor.Runtime
                 _cachedVirtualBannerSig = string.Empty;
             }
 
-            float availListH = Math.Max(0f, layout.MaxContentHeight - y);
             if (visible.Count == 0)
             {
                 DisposeAllCachedMonsterRows();
-                float emptyH = Math.Min(42f, availListH);
+                float emptyH = Math.Min(42f, layout.MaxContentHeight - y);
                 PopupPagination.ClampChildVertical(Math.Max(1f, emptyH), (emptyH - 18f) * 0.5f, 20f, out float relY, out float lblH);
                 _emptyText.visible = emptyH >= 8f;
                 _emptyText.SetXY(padX, contentY + y + relY);
@@ -128,17 +127,9 @@ namespace MonsterPathPredictor.Runtime
             }
 
             _emptyText.visible = false;
-            int start = _monsterPageIndex * rowsPerPage;
-            int count = Math.Min(rowsPerPage, visible.Count - start);
+            int start = page.Rows.StartIndex;
+            int fitRows = page.Rows.Count;
             float rowStep = layout.RowH + layout.RowGap;
-            bool showRows = layout.RowH >= 10f && availListH >= layout.RowH;
-            if (!showRows)
-            {
-                DisposeAllCachedMonsterRows();
-                return y;
-            }
-
-            int fitRows = Math.Max(1, Math.Min(count, (int)((availListH + layout.RowGap) / rowStep)));
             _nextMonsterRowsBuf.Clear();
             for (int i = 0; i < fitRows; i++)
             {

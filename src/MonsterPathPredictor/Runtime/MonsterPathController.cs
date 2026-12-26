@@ -1660,12 +1660,14 @@ namespace MonsterPathPredictor.Runtime
                 _tracker.TileStopMap,
                 _tracker.TileStopRevision,
                 _activeLandingChoiceBuf,
-                protoRemainingSteps);
+                protoRemainingSteps,
+                out bool hasActiveTeammatePrompt);
 
             if (!hasActiveChoice)
             {
                 _landingThreatCache.Clear();
-                if (!_settings.ShowIdleAllPlayerThreats)
+                if (!_settings.ShowIdleAllPlayerThreats ||
+                    (hasActiveTeammatePrompt && _settings.HideIdleThreatsOnTeammateMove))
                 {
                     ClearIdlePlayerThreatCaches();
                     return null;

@@ -8,6 +8,12 @@ namespace MonsterPathPredictor.Runtime
 {
     internal sealed partial class MonsterPickerPopup
     {
+        internal Action CreateHideIdleOnTeammateMoveClick(bool hideOnTm)
+        {
+            bool desired = !hideOnTm;
+            return () => StyleMutationRequested?.Invoke(s => s.HideIdleThreatsOnTeammateMove = desired);
+        }
+
         private void GetOrComputeVirtualTabLayout(
             IReadOnlyList<TrackedPlayer> players,
             BoardGraph board,
@@ -292,7 +298,7 @@ namespace MonsterPathPredictor.Runtime
                                 enabled: true,
                                 contentW,
                                 item.Height,
-                                () => StyleMutationRequested?.Invoke(s => s.HideIdleThreatsOnTeammateMove = !s.HideIdleThreatsOnTeammateMove));
+                                CreateHideIdleOnTeammateMoveClick(hideOnTm));
                             swRow.SetXY(0f, y);
                             _contentHost.AddChild(swRow);
                         }
@@ -307,7 +313,7 @@ namespace MonsterPathPredictor.Runtime
                                 hideOnTm ? AccentSoft : BtnBg,
                                 hideOnTm ? WithAlpha(Accent, 0.55f) : HairlineStrong,
                                 hideOnTm ? Accent : TextPrimary,
-                                () => StyleMutationRequested?.Invoke(s => s.HideIdleThreatsOnTeammateMove = !s.HideIdleThreatsOnTeammateMove),
+                                CreateHideIdleOnTeammateMoveClick(hideOnTm),
                                 fontSize: btnFont, radius: RadiusCard);
                             var skin = GetSkin(btn);
                             if (skin != null && skin.Label != null) FitBestCandidate(skin.Label, cands, Math.Max(4f, contentW - 6f));

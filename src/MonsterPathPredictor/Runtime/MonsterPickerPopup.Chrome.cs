@@ -310,7 +310,7 @@ namespace MonsterPathPredictor.Runtime
             _root.SetXY(x, y);
         }
 
-        private readonly struct CompactLayout
+        internal readonly struct CompactLayout
         {
             public readonly float HeaderH;
             public readonly float TabH;
@@ -597,21 +597,44 @@ namespace MonsterPathPredictor.Runtime
             _clearBtn.SetXY(clearX, fBtnY);
         }
 
-        private static int ComputeRowsPerPage(float stageHeight, bool hasVirtualBanner)
+        internal readonly struct MonsterPageLayout
         {
-            const float PagerReserve = 28f;
-            const float MarginReserve = 28f;
-            const float IdleToggleReserve = 30f;
-            float bannerReserve = (hasVirtualBanner ? 30f : 0f) + IdleToggleReserve;
-            float chrome = HeaderHeight + TabBarHeight + Padding + PagerReserve + Padding + FooterHeight + MarginReserve;
-            float availList = stageHeight - chrome;
-            if (availList >= RowHeight + 4f + bannerReserve)
+            public readonly CompactLayout Chrome;
+            public readonly float ToggleH;
+            public readonly float BannerH;
+            public readonly int RowsPerPage;
+            public readonly int TotalPages;
+            public readonly int PageIndex;
+            public readonly PageSlice Rows;
+
+            public MonsterPageLayout(CompactLayout layout, float rowW, int count, bool hasVirtual, int pageIndex)
             {
-                availList -= bannerReserve;
+                Chrome = layout;
+                // Reserve one selectable row (or the empty label), then fit the toggle and banner in draw order.
+                float remaining = layout.MaxContentHeight;
+                float minList = count > 0 ? layout.RowH : 22f;
+                float toggle = rowW < 120f || layout.RowH < 28f ? 22f : 26f;
+                float banner = rowW < 120f ? 28f : (layout.RowH < 28f ? 22f : 26f);
+                ToggleH = remaining >= toggle + layout.RowGap + minList ? toggle : 0f;
+                if (ToggleH > 0f) remaining -= ToggleH + layout.RowGap;
+                BannerH = hasVirtual && remaining >= banner + layout.RowGap + minList ? banner : 0f;
+                if (BannerH > 0f) remaining -= BannerH + layout.RowGap;
+
+                int fit = (int)((remaining + layout.RowGap) / (layout.RowH + layout.RowGap));
+                RowsPerPage = Math.Max(1, Math.Min(MaxVisibleRows, fit));
+                TotalPages = Math.Max(1, (count + RowsPerPage - 1) / RowsPerPage);
+                PageIndex = ClampPage(pageIndex, TotalPages);
+                int start = PageIndex * RowsPerPage;
+                Rows = new PageSlice(start, Math.Min(RowsPerPage, count - start));
             }
-            if (availList <= RowHeight + 4f) return 1;
-            int rows = (int)((availList - 4f) / (RowHeight + 4f));
-            return Math.Max(1, Math.Min(MaxVisibleRows, rows));
+        }
+
+        internal static MonsterPageLayout ComputeMonsterPageLayout(
+            float stageHeight, float rowW, int count, bool hasVirtual, int pageIndex)
+        {
+            var single = new MonsterPageLayout(ComputeCompactLayout(stageHeight, false), rowW, count, hasVirtual, pageIndex);
+            return single.TotalPages == 1 ? single
+                : new MonsterPageLayout(ComputeCompactLayout(stageHeight, true), rowW, count, hasVirtual, pageIndex);
         }
 
         private string BuildSignature(

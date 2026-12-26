@@ -430,7 +430,8 @@ namespace MonsterPathPredictor.Core
             IReadOnlyList<StyleRowItem> rows,
             IReadOnlyList<PageSlice> pages,
             StyleRowKind anchorKind,
-            int fallbackPage)
+            int fallbackPage,
+            int anchorStartIndex = 0)
         {
             if (pages == null || pages.Count == 0) return 0;
             if (rows != null)
@@ -441,7 +442,7 @@ namespace MonsterPathPredictor.Core
                     int end = Math.Min(rows.Count, sl.StartIndex + sl.Count);
                     for (int i = sl.StartIndex; i < end; i++)
                     {
-                        if (rows[i].Kind == anchorKind) return p;
+                        if (rows[i].Kind == anchorKind && rows[i].StartIndex == anchorStartIndex) return p;
                     }
                 }
             }

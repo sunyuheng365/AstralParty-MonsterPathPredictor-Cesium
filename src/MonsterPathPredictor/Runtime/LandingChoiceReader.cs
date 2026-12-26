@@ -272,7 +272,8 @@ namespace MonsterPathPredictor.Runtime
                 tileStops,
                 tileStopRevision,
                 outChoice,
-                protocolRemainingSteps: -1);
+                protocolRemainingSteps: -1,
+                out _);
         }
 
         public static bool TryReadActiveLandingChoice(
@@ -285,8 +286,10 @@ namespace MonsterPathPredictor.Runtime
             IReadOnlyDictionary<int, TileStopFlags> tileStops,
             long tileStopRevision,
             ActiveLandingChoice outChoice,
-            int protocolRemainingSteps)
+            int protocolRemainingSteps,
+            out bool hasActiveTeammatePrompt)
         {
+            hasActiveTeammatePrompt = false;
             if (outChoice == null) return false;
             outChoice.Clear();
             if (board == null || battle == null)
@@ -326,6 +329,13 @@ namespace MonsterPathPredictor.Runtime
                     return false;
                 }
 
+                // A confirmed teammate prompt remains active even when the live character,
+                // road search or remaining steps are unavailable this frame.
+                bool hasMatchingPrompt = activePrompt.IsActive &&
+                                         activePrompt.ActorPlayerId == curPlayerId &&
+                                         activePrompt.LayoutGeneration == currentLayoutGen;
+                hasActiveTeammatePrompt = !isLocalActor && hasMatchingPrompt;
+
                 int actorBornLandId = actorPlayer != null ? actorPlayer.BornLandId : -1;
                 bool actorIgnoresRoadblocks = actorPlayer != null && actorPlayer.IgnoresRoadblocks;
                 string actorLabel = actorPlayer != null
@@ -344,10 +354,6 @@ namespace MonsterPathPredictor.Runtime
                     actorBornLandId = ResolveValidatedBornLandId(curPd, curPd.player, board, tileStops);
                 }
 
-                bool hasMatchingPrompt = activePrompt.IsActive &&
-                                         activePrompt.ActorPlayerId == curPlayerId &&
-                                         activePrompt.LayoutGeneration == currentLayoutGen;
-
                 // Branch B: Active StopOrContinue (5077) prompt for local OR teammate (Codex #1, #9).
                 if (hasMatchingPrompt && activePrompt.Kind == ActiveMovePromptKind.StopOrContinue)
                 {
@@ -361,9 +367,7 @@ namespace MonsterPathPredictor.Runtime
                                       SimpleSingletonProvider<MoveArrowManager>.hasInstance &&
                                       SimpleSingletonProvider<MoveArrowManager>.inst != null &&
                                       SimpleSingletonProvider<MoveArrowManager>.inst.IsSelectDir();
-                bool teammateMovePrompt = !isLocalActor &&
-                                          hasMatchingPrompt &&
-                                          activePrompt.Kind == ActiveMovePromptKind.Move;
+                bool teammateMovePrompt = hasActiveTeammatePrompt && activePrompt.Kind == ActiveMovePromptKind.Move;
 
                 if (!localSelectDir && !teammateMovePrompt)
                 {

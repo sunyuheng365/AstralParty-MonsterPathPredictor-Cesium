@@ -76,7 +76,7 @@ namespace MonsterPathPredictor.Runtime
         private bool _styleSaveFailed;
         private bool _lastLayoutStyleSaveFailed;
         private bool _hasLastStyleAnchor;
-        private PopupPagination.StyleRowKind _lastStyleAnchorKind;
+        private PopupPagination.StyleRowItem _lastStyleAnchor;
         private bool _anyMeasureFailed;
         private readonly HashSet<int> _activePopupTouchIds = new HashSet<int>();
         private readonly HashSet<int> _mouseOriginatedTouchIds = new HashSet<int>();
@@ -389,6 +389,20 @@ namespace MonsterPathPredictor.Runtime
             catch { }
         }
 
+        internal static void ComputeTouchVirtualPickLayout(float stageW, float stageH, out Rect bar, out Rect done, out float textW)
+        {
+            const float barH = 38f;
+            const float doneH = 26f;
+            float barW = Math.Min(stageW - 12f, Math.Min(340f, Math.Max(140f, stageW - 24f)));
+            bar = new Rect((stageW - barW) * 0.5f, Math.Min(stageH - barH - 6f, 44f), barW, barH);
+            // The button uses bar-local coordinates. Give it priority over the optional hint.
+            float doneW = Math.Min(barW - 12f, barW < 180f ? 48f : 62f);
+            done = new Rect(barW - doneW - 6f, (barH - doneH) * 0.5f, doneW, doneH);
+            textW = done.x >= 36f ? done.x - 16f : 0f;
+        }
+
+        internal void CompleteTouchVirtualPick() => _touchVirtualPickDoneCallback?.Invoke();
+
         public void SyncTouchVirtualPickBar(bool active, string seatLabel, Action onDone)
         {
             _touchVirtualPickDoneCallback = active ? onDone : null;
@@ -401,17 +415,9 @@ namespace MonsterPathPredictor.Runtime
                 return;
             }
 
-            float stageW = GRoot.inst.width;
-            float stageH = GRoot.inst.height;
-            float barW = Math.Min(340f, Math.Max(140f, stageW - 24f));
-            const float barH = 38f;
-            float bx = Math.Max(6f, (stageW - barW) * 0.5f);
-            float by = Math.Max(6f, Math.Min(stageH - barH - 6f, 44f));
-            float doneW = barW < 180f ? 48f : 62f;
-            const float doneH = 26f;
-            float doneX = Math.Max(8f, barW - doneW - 6f);
-            float doneY = (barH - doneH) * 0.5f;
-            float textW = Math.Max(20f, doneX - 16f);
+            ComputeTouchVirtualPickLayout(GRoot.inst.width, GRoot.inst.height, out var bar, out var done, out float textW);
+            float barW = bar.width;
+            float barH = bar.height;
             string seatPart = string.IsNullOrEmpty(seatLabel) ? string.Empty : (" · " + seatLabel);
             string labelText = barW < 220f
                 ? ("移位" + seatPart + " · 点棋盘格")
@@ -444,9 +450,9 @@ namespace MonsterPathPredictor.Runtime
                     _touchVirtualPickBar.AddChild(_touchVirtualPickText);
 
                     _touchVirtualPickDoneBtn = CreateStyledButton(
-                        "完成", doneW, doneH,
+                        "完成", done.width, done.height,
                         VioletSoft, WithAlpha(Violet, 0.75f), Violet,
-                        () => _touchVirtualPickDoneCallback?.Invoke(),
+                        CompleteTouchVirtualPick,
                         fontSize: 12,
                         radius: RadiusChip,
                         hoverFill: Lighten(VioletSoft, 0.08f),
@@ -465,18 +471,19 @@ namespace MonsterPathPredictor.Runtime
                     _touchVirtualPickBar.SetSize(barW, barH);
                     if (_touchVirtualPickBg != null)
                         DrawRound(_touchVirtualPickBg, barW, barH, 10f, WithAlpha(Surface0, 0.96f), WithAlpha(Violet, 0.85f));
-                    ResizeMiniButton(_touchVirtualPickDoneBtn, doneW, doneH);
-                    _touchVirtualPickDoneBtn.SetXY(doneX, doneY);
+                    ResizeMiniButton(_touchVirtualPickDoneBtn, done.width, done.height);
+                    _touchVirtualPickDoneBtn.SetXY(done.x, done.y);
+                    _touchVirtualPickText.visible = textW > 0f;
                     _touchVirtualPickText.SetXY(12f, 0f);
                     _touchVirtualPickText.SetSize(textW, barH);
                     _touchVirtualPickLastText = string.Empty;
                 }
-                if (_touchVirtualPickLastText != labelText)
+                if (textW > 0f && _touchVirtualPickLastText != labelText)
                 {
                     FitSingleLineText(_touchVirtualPickText, labelText, textW);
                     _touchVirtualPickLastText = labelText;
                 }
-                _touchVirtualPickBar.SetXY(bx, by);
+                _touchVirtualPickBar.SetXY(bar.x, bar.y);
                 _touchVirtualPickBar.visible = true;
             }
             catch { }
@@ -717,6 +724,7 @@ namespace MonsterPathPredictor.Runtime
             int totalPages;
             int activePageIndex;
             CompactLayout layout;
+            MonsterPageLayout monsterPage = default;
             List<PopupPagination.VirtualRowItem> virtualRows = null;
             List<PageSlice> virtualPages = null;
             IReadOnlyList<int> virtualNeighbors = Array.Empty<int>();
@@ -739,11 +747,12 @@ namespace MonsterPathPredictor.Runtime
                         _visibleMonstersBuf.Add(m);
                     }
                 }
-                rowsPerPage = ComputeRowsPerPage(stageHeight, hasVirtualOverrides);
-                totalPages = Math.Max(1, (_visibleMonstersBuf.Count + rowsPerPage - 1) / rowsPerPage);
-                _monsterPageIndex = ClampPage(_monsterPageIndex, totalPages);
+                monsterPage = ComputeMonsterPageLayout(stageHeight, contentW, _visibleMonstersBuf.Count, hasVirtualOverrides, _monsterPageIndex);
+                rowsPerPage = monsterPage.RowsPerPage;
+                totalPages = monsterPage.TotalPages;
+                _monsterPageIndex = monsterPage.PageIndex;
                 activePageIndex = _monsterPageIndex;
-                layout = ComputeCompactLayout(stageHeight, totalPages > 1);
+                layout = monsterPage.Chrome;
             }
             else if (_activeTab == PickerPopupTab.VirtualMove)
             {
@@ -765,7 +774,7 @@ namespace MonsterPathPredictor.Runtime
                 if (_hasLastStyleAnchor && _styleSaveFailed != _lastLayoutStyleSaveFailed && _stylePageIndex > 0)
                 {
                     _stylePageIndex = PopupPagination.ResolveStylePageIndexPreservingAnchor(
-                        styleRows, stylePages, _lastStyleAnchorKind, _stylePageIndex);
+                        styleRows, stylePages, _lastStyleAnchor.Kind, _stylePageIndex, _lastStyleAnchor.StartIndex);
                 }
                 _stylePageIndex = ClampPage(_stylePageIndex, totalPages);
                 activePageIndex = _stylePageIndex;
@@ -776,7 +785,7 @@ namespace MonsterPathPredictor.Runtime
                     int anchorIdx = curSlice.StartIndex;
                     if (styleRows[anchorIdx].Kind == PopupPagination.StyleRowKind.SaveWarning && curSlice.Count > 1)
                         anchorIdx++;
-                    _lastStyleAnchorKind = styleRows[anchorIdx].Kind;
+                    _lastStyleAnchor = styleRows[anchorIdx];
                     _hasLastStyleAnchor = true;
                 }
             }
@@ -817,7 +826,7 @@ namespace MonsterPathPredictor.Runtime
                     _contentHostTab = (int)PickerPopupTab.Monsters;
                 }
                 contentHeight = BuildOrUpdateMonstersTab(
-                    _visibleMonstersBuf, activeVirtualOverrides, sandbox, selectedMonsterId, settings, layout, contentW, padX, contentY, rowsPerPage);
+                    _visibleMonstersBuf, activeVirtualOverrides, sandbox, selectedMonsterId, settings, monsterPage, contentW, padX, contentY);
             }
             else if (_activeTab == PickerPopupTab.VirtualMove)
             {

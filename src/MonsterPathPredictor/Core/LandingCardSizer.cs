@@ -459,6 +459,14 @@ namespace MonsterPathPredictor.Core
                                 {
                                     adjustedChar = tokStart;
                                 }
+                                else if ((sub[tokStart] == '(' || sub[tokStart] == '（') &&
+                                         cutChar < tokEnd - 1 &&
+                                         FitsSingleRow(sub.Substring(tokStart + 1, tokEnd - tokStart - 2),
+                                             minFont, compact, availTextW, maxSingleRowH, measure))
+                                {
+                                    // Leave the opening delimiter on this row so the number and its unit stay together.
+                                    adjustedChar = tokStart + 1;
+                                }
                                 else
                                 {
                                     int tildePos = sub.IndexOf('~', tokStart, tokEnd - tokStart);

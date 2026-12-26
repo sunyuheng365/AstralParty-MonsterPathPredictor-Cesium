@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using CesiumLoader.SDK.Engine;
 using FairyGUI;
 using UnityEngine;
@@ -116,16 +117,27 @@ namespace MonsterPathPredictor.Runtime
             public float LastMaxWidth;
             public float LastMaxHeight;
             public bool LastClipped;
+            public int EffectiveFont;
             public float Width;
             public float Height;
             public float LastX;
             public float LastY;
             public bool HasContent;
             public bool HasPos;
+
+            public void CacheCardFit(CardFitResult fit)
+            {
+                Width = fit.Width;
+                Height = fit.Height;
+                EffectiveFont = fit.EffectiveFont;
+                LastClipped = fit.Clipped;
+                HasContent = fit.MeasureOk;
+            }
         }
 
         private GComponent _layer;
         private GComponent _lineLayer;
+        private Rect? _worldViewport;
         private GComponent _pillLayer;
         private readonly LandingGlassBackdrop _glassBackdrop = new LandingGlassBackdrop();
         private LandingCardVisualStyle _activeLandingCardVisualStyle = LandingCardVisualStyle.Default;
@@ -747,6 +759,9 @@ namespace MonsterPathPredictor.Runtime
             // children and ensure no GPU glass textures survive hide.
             if (!force && !_hasVisibleWidgets)
             {
+                // An open choice can have no widgets after all its candidates pan offscreen.
+                if (_lastInputPlacementKeys.Count != 0 || _hasLandingChoiceCycleOrigin)
+                    ClearLandingZoomPlacementState();
                 for (int i = 0; i < _pillPool.Count; i++)
                 {
                     var p = _pillPool[i];
@@ -1138,6 +1153,10 @@ namespace MonsterPathPredictor.Runtime
             // Use the camera's actual [nearClipPlane, farClipPlane] depth interval consistently across
             // both 3D segment clipping and point projections so geometry behind near or beyond far never renders.
             MonsterPicker.ReadCameraDepthRange(camera, out float nearClipDist, out float farClipDist);
+            SetWorldViewport(ReadCameraRect(camera), layer.width, layer.height);
+            // Clip the full stroke, including dot radii and arrow wings at a viewport edge.
+            if (_lineLayer.container != null) _lineLayer.container.clipRect = _worldViewport;
+            var routeClip = SegmentClipRect(layer.width, layer.height);
 
             // Smooth forward-marching dash phase (px)
             float phaseOffset = settings.DashSpeed > 0.01f
@@ -1162,7 +1181,7 @@ namespace MonsterPathPredictor.Runtime
             bool TryProjectTile(int landId, out Point2 pt)
             {
                 if (!TryProjectTileRaw(landId, out pt)) return false;
-                return pt.X >= -300f && pt.X <= layer.width + 300f && pt.Y >= -300f && pt.Y <= layer.height + 300f;
+                return IsAnchorNearViewport(pt, layer.width, layer.height, 300f);
             }
 
             // Precompute visible landing severity marker footprints BEFORE placing Step 0 monster header,
@@ -1255,7 +1274,7 @@ namespace MonsterPathPredictor.Runtime
                 }
 
                 if (!DashGeometry.TryClipSegmentToRect(
-                        pFrom, pTo, -40f, -40f, layer.width + 40f, layer.height + 40f,
+                        pFrom, pTo, routeClip.xMin, routeClip.yMin, routeClip.xMax, routeClip.yMax,
                         dashPeriod,
                         out var clipFrom, out var clipTo,
                         out double clippedFromStartPx, out double clippedStartModPeriod, out double clippedEndPx))
@@ -1291,7 +1310,7 @@ namespace MonsterPathPredictor.Runtime
                 // Draw directional chevron on the very first step out of the monster (only when visible)
                 if (edge.EarliestStep == 0 && !clippedNearStart && !clippedNearEnd &&
                     DashGeometry.TryBuildArrowHead(pFrom, pTo, Math.Max(12f, width * 3.1f), Math.Max(6f, width * 1.6f), out var head, 0.60f) &&
-                    head.P0.X >= -60f && head.P0.X <= layer.width + 60f && head.P0.Y >= -60f && head.P0.Y <= layer.height + 60f)
+                    IsAnchorNearViewport(head.P0, layer.width, layer.height, 60f))
                 {
                     DrawTriangle(head, color);
                 }
@@ -1311,8 +1330,7 @@ namespace MonsterPathPredictor.Runtime
                 // is onscreen still renders its visible 56% directional arrow and percentage badge!
                 if (!TryProjectTileRaw(fork.ForkLandId, out var forkPt)) continue;
 
-                bool forkOriginInMargin = forkPt.X >= -300f && forkPt.X <= layer.width + 300f &&
-                                          forkPt.Y >= -300f && forkPt.Y <= layer.height + 300f;
+                bool forkOriginInMargin = IsAnchorNearViewport(forkPt, layer.width, layer.height, 300f);
                 Color forkAccent = PickForkAccentColor(palette, fork);
                 if (forkOriginInMargin)
                 {
@@ -1328,8 +1346,7 @@ namespace MonsterPathPredictor.Runtime
                     float arrowLen = Math.Max(14f, settings.LineWidth * 3.5f);
                     float arrowHalfW = Math.Max(7f, settings.LineWidth * 1.8f);
                     if (DashGeometry.TryBuildArrowHead(forkPt, exitPt, arrowLen, arrowHalfW, out var arrow, 0.56f) &&
-                        arrow.P0.X >= -60f && arrow.P0.X <= layer.width + 60f &&
-                        arrow.P0.Y >= -60f && arrow.P0.Y <= layer.height + 60f)
+                        IsAnchorNearViewport(arrow.P0, layer.width, layer.height, 60f))
                     {
                         DrawTriangle(arrow, exitColor);
                     }
@@ -1341,8 +1358,7 @@ namespace MonsterPathPredictor.Runtime
                         // Fixed edge base anchor per (ForkLandId, NextLandId), independent of visit-local exit index,
                         // placed with unified viewport-clamped non-overlapping collision avoidance.
                         var baseAnchor = DashGeometry.ComputeEdgeLabelAnchor(forkPt, exitPt, alongRatio: 0.56f, lateralOffset: 0f);
-                        if (baseAnchor.X >= -60f && baseAnchor.X <= layer.width + 60f &&
-                            baseAnchor.Y >= -60f && baseAnchor.Y <= layer.height + 60f)
+                        if (IsAnchorNearViewport(baseAnchor, layer.width, layer.height, 60f))
                         {
                             bool hasPriorTop = _forkExitNextTopY.TryGetValue(exitKey, out float prevTopY);
                             if (DrawStackedPillLabel(baseAnchor, hasPriorTop, prevTopY, StackGapPx, pctText, OverlayTokens.PathForkPercentFont(settings.FontSize), exitColor, layer.width, layer.height, out float nextTopY))
@@ -1506,6 +1522,10 @@ namespace MonsterPathPredictor.Runtime
         {
             Vector3 basePos = selectedMonster.FeetWorldPos;
             var vb = selectedMonster.VisualBounds;
+
+            // Camera-aligned fallback corners already follow the live transform, including tile offsets.
+            if (vb.HasCorners && !vb.FromSprite)
+                return new Vector3(vb.TopWorld.x, vb.TopWorld.y + 0.18f, vb.TopWorld.z);
 
             // Keep horizontal anchor synced to sprite center (handles stacked lateral offsets on the same tile),
             // while locking vertical height against idle animation bobbing so the header pill stays rock-steady.
@@ -1896,7 +1916,7 @@ namespace MonsterPathPredictor.Runtime
                                         pc.PagePlan.EffectiveMaxW, pc.PagePlan.EffectiveMaxH, pc.Style, pc.Severity, pc.PagePlan.PagesHaveTitleRow, out _);
                                     float freshPrefY = (pc.Quiet || !pc.PagePlan.PagesHaveTitleRow)
                                         ? pc.TilePt.Y - 6f
-                                        : OverlayTokens.CardCenterYForTitleRow(pc.TilePt.Y, pc.Pill.Height, riskPadY, pc.PagePlan.EffectiveFont);
+                                        : OverlayTokens.CardCenterYForTitleRow(pc.TilePt.Y, pc.Pill.Height, riskPadY, pc.Pill.EffectiveFont);
                                     pc = (pc.Pill, pc.LandId, pc.TilePt, pc.Accent, pc.Quiet, pc.Severity, freshPrefY, pc.Style, pc.PagePlan, freshDetail);
                                     _preparedCardsScratch[pi] = pc;
                                     _groupCardSizesScratch[si] = new Point2(pc.Pill.Width, pc.Pill.Height);
@@ -2653,7 +2673,7 @@ namespace MonsterPathPredictor.Runtime
                                 pc.PagePlan.EffectiveMaxW, pc.PagePlan.EffectiveMaxH, pc.Style, pc.Severity, pc.PagePlan.PagesHaveTitleRow, out _);
                             float newPrefY = (pc.Quiet || !pc.PagePlan.PagesHaveTitleRow)
                                 ? pc.TilePt.Y - 6f
-                                : OverlayTokens.CardCenterYForTitleRow(pc.TilePt.Y, pc.Pill.Height, riskPadY, pc.PagePlan.EffectiveFont);
+                                : OverlayTokens.CardCenterYForTitleRow(pc.TilePt.Y, pc.Pill.Height, riskPadY, pc.Pill.EffectiveFont);
                             _preparedCardsScratch[pi] = (pc.Pill, pc.LandId, pc.TilePt, pc.Accent, pc.Quiet, pc.Severity, newPrefY, pc.Style, pc.PagePlan, desiredDetail);
                             _groupCardSizesScratch[gi] = new Point2(pc.Pill.Width, pc.Pill.Height);
                             _groupCardPrefYsScratch[gi] = newPrefY;
@@ -3732,7 +3752,6 @@ namespace MonsterPathPredictor.Runtime
             out LocalCardPageCacheEntry pagePlan,
             out int detailPageIdx)
         {
-            effectiveFont = fontSize;
             effectiveHasTitleRow = hasTitleRow;
             pagePlan = null;
             detailPageIdx = 0;
@@ -3748,14 +3767,15 @@ namespace MonsterPathPredictor.Runtime
                 if (cached != null && cached.Pages != null && cached.Pages.Count > 0)
                 {
                     int pageIdx = ComputeAutoCycleDetailPageIndex(cached.Pages.Count, stackPageCountHint, cycleNowSec);
-                    effectiveFont = cached.EffectiveFont;
                     effectiveHasTitleRow = cached.PagesHaveTitleRow;
                     pagePlan = cached;
                     detailPageIdx = pageIdx;
-                    return PrepareLandingCard(
+                    var cachedPill = PrepareLandingCard(
                         cached.Pages[pageIdx], cached.EffectiveFont, accentColor, isSafe,
                         cached.EffectiveMaxW, cached.EffectiveMaxH, out _,
                         style, severity, cached.PagesHaveTitleRow);
+                    effectiveFont = cachedPill.EffectiveFont;
+                    return cachedPill;
                 }
             }
 
@@ -3763,14 +3783,15 @@ namespace MonsterPathPredictor.Runtime
                 safeText, fontSize, accentColor, isSafe,
                 maxCardW, maxCardH, out bool cardClipped,
                 style, severity, hasTitleRow);
-            if (!pill.HasContent || !cardClipped)
-                return pill;
-
-            ResolveAndCacheLocalCardOverflow(
-                pill, safeText, fontSize, accentColor, isSafe,
-                maxCardW, maxCardH, viewW, viewH, style, severity, hasTitleRow, wantLight,
-                stackPageCountHint, cycleNowSec,
-                out effectiveFont, out effectiveHasTitleRow, out pagePlan, out detailPageIdx);
+            if (pill.HasContent && cardClipped)
+            {
+                ResolveAndCacheLocalCardOverflow(
+                    pill, safeText, fontSize, accentColor, isSafe,
+                    maxCardW, maxCardH, viewW, viewH, style, severity, hasTitleRow, wantLight,
+                    stackPageCountHint, cycleNowSec,
+                    out effectiveHasTitleRow, out pagePlan, out detailPageIdx);
+            }
+            effectiveFont = pill.EffectiveFont;
             return pill;
         }
 
@@ -3790,12 +3811,10 @@ namespace MonsterPathPredictor.Runtime
             bool wantLightGlassInk,
             int stackPageCountHint,
             double cycleNowSec,
-            out int effectiveFont,
             out bool effectiveHasTitleRow,
             out LocalCardPageCacheEntry cachedEntry,
             out int detailPageIdx)
         {
-            effectiveFont = fontSize;
             effectiveHasTitleRow = hasTitleRow;
             cachedEntry = null;
             detailPageIdx = 0;
@@ -3957,7 +3976,6 @@ namespace MonsterPathPredictor.Runtime
             _localCardPageCache.Add(cachedEntry);
 
             int pageIdx = ComputeAutoCycleDetailPageIndex(plan.Pages.Count, stackPageCountHint, cycleNowSec);
-            effectiveFont = plan.EffectiveFont;
             effectiveHasTitleRow = plan.PagesHaveTitleRow;
             detailPageIdx = pageIdx;
             RebuildLandingCardContent(
@@ -4065,14 +4083,14 @@ namespace MonsterPathPredictor.Runtime
             string renderedText = text;
 
             bool wantLightGlassInk = styled && OverlayTokens.IsLightGlassSurface(_activeLandingCardVisualStyle, _activeLandingCardGlassTone);
-            int lastEffFont = fontSize;
+            CardFitResult fit = default;
             bool lastSingleLine = isSafe;
 
             try
             {
                 SetPillTextClip(pill, clipped: false, w: 0f, h: 0f);
                 // Shared engine-neutral sizing loop (Core.LandingCardSizer) so the offline preview reproduces it.
-                var fit = LandingCardSizer.Fit(
+                fit = LandingCardSizer.Fit(
                     renderedText, fontSize, isSafe, padX, padY, maxCardW, maxCardH,
                     (string cand, int effFont, bool singleLine, out float mw, out float mh) =>
                     {
@@ -4080,7 +4098,6 @@ namespace MonsterPathPredictor.Runtime
                         mh = 0f;
                         try
                         {
-                            lastEffFont = effFont;
                             lastSingleLine = singleLine;
                             ApplyLandingCardTextFormat(pill, cand, effFont, singleLine, accentColor, isSafe, styled, style, severity, hasTitleRow, wantLightGlassInk);
                             mw = pill.Text.width;
@@ -4118,7 +4135,7 @@ namespace MonsterPathPredictor.Runtime
                     // immediately re-apply high-contrast light ink so dark text NEVER sits on a dark fallback card!
                     try
                     {
-                        ApplyLandingCardTextFormat(pill, renderedText, lastEffFont, lastSingleLine, accentColor, isSafe, styled, style, severity, hasTitleRow, lightSurface: false);
+                        ApplyLandingCardTextFormat(pill, renderedText, fit.EffectiveFont, lastSingleLine, accentColor, isSafe, styled, style, severity, hasTitleRow, lightSurface: false);
                     }
                     catch { }
                 }
@@ -4133,12 +4150,9 @@ namespace MonsterPathPredictor.Runtime
                 HidePillGlassLayers(pill);
                 try { pill.Text.text = string.Empty; } catch { }
                 try { pill.Root.visible = false; } catch { }
-                w = 0f;
-                h = 0f;
             }
 
-            pill.Width = w;
-            pill.Height = h;
+            pill.CacheCardFit(measureOk ? fit : default);
             pill.LastText = text;
             pill.LastFontSize = fontSize;
             pill.LastColor = accentColor;
@@ -4165,8 +4179,6 @@ namespace MonsterPathPredictor.Runtime
             pill.LastLegendVersion = style == LandingCardStyle.Legend ? _legendTagSeverityVersion : 0;
             pill.LastMaxWidth = maxCardW;
             pill.LastMaxHeight = maxCardH;
-            pill.LastClipped = clipped;
-            pill.HasContent = measureOk;
         }
 
         private static bool IsPillGlassBindingValid(PooledPill pill)
@@ -4553,6 +4565,7 @@ namespace MonsterPathPredictor.Runtime
             const float TetherDashLen = 8f;
             const float TetherGapLen = 6f;
             const double TetherPeriod = TetherDashLen + TetherGapLen;
+            var tetherClip = SegmentClipRect(layer.width, layer.height);
             const float StackGapPx = 4f;
             int labelFont = Math.Max(12, settings.FontSize - 3);
             _drawnGhostRingTiles.Clear();
@@ -4592,7 +4605,7 @@ namespace MonsterPathPredictor.Runtime
                         TryProjectWorldUnclipped(layer, camera, camPos, camForward, new Vector3(cax, cay, caz), out var pReal, nearClipDist, farClipDist, skipDepthCheck: true) &&
                         TryProjectWorldUnclipped(layer, camera, camPos, camForward, new Vector3(cbx, cby, cbz), out var pVirtClip, nearClipDist, farClipDist, skipDepthCheck: true) &&
                         DashGeometry.TryClipSegmentToRect(
-                            pReal, pVirtClip, -40f, -40f, layer.width + 40f, layer.height + 40f,
+                            pReal, pVirtClip, tetherClip.xMin, tetherClip.yMin, tetherClip.xMax, tetherClip.yMax,
                             TetherPeriod,
                             out var clipFrom, out var clipTo,
                             out double clippedFromStartPx, out double clippedStartModPeriod, out double clippedEndPx))
@@ -4716,7 +4729,7 @@ namespace MonsterPathPredictor.Runtime
             return true;
         }
 
-        private static bool TryProjectWorld(
+        private bool TryProjectWorld(
             GComponent layer,
             Camera camera,
             Vector3 camPos,
@@ -4727,9 +4740,7 @@ namespace MonsterPathPredictor.Runtime
             float maxDepth = float.PositiveInfinity)
         {
             if (!TryProjectWorldUnclipped(layer, camera, camPos, camForward, world, out pt, minDepth, maxDepth)) return false;
-            if (pt.X < -300f || pt.X > layer.width + 300f || pt.Y < -300f || pt.Y > layer.height + 300f)
-                return false;
-            return true;
+            return IsAnchorNearViewport(pt, layer.width, layer.height, 300f);
         }
 
         private void DrawQuad(DashQuad q, Color color)
@@ -5092,8 +5103,39 @@ namespace MonsterPathPredictor.Runtime
             _placedPillRects.Add(new Rect(left, top, pill.Width, pill.Height));
         }
 
-        private static bool IsAnchorNearViewport(Point2 pt, float viewW, float viewH, float margin = 48f)
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static Rect ReadCameraRectRaw(Camera camera) => camera.rect;
+
+        private static Rect ReadCameraRect(Camera camera)
         {
+            try { return ReadCameraRectRaw(camera); }
+            catch { return default; }
+        }
+
+        internal void SetWorldViewport(Rect cameraRect, float viewW, float viewH)
+        {
+            _worldViewport = null;
+            // EnsureLayer fills GRoot, so normalized screen coordinates already account for UI scaling.
+            // Unity measures y from the bottom, FairyGUI from the top.
+            float left = Math.Max(0f, cameraRect.xMin);
+            float right = Math.Min(1f, cameraRect.xMax);
+            float top = Math.Max(0f, 1f - cameraRect.yMax);
+            float bottom = Math.Min(1f, 1f - cameraRect.yMin);
+            if (!(left < right && top < bottom) || (left == 0f && right == 1f && top == 0f && bottom == 1f))
+                return;
+            _worldViewport = new Rect(left * viewW, top * viewH, (right - left) * viewW, (bottom - top) * viewH);
+        }
+
+        internal Rect SegmentClipRect(float viewW, float viewH)
+            => _worldViewport ?? new Rect(-40f, -40f, viewW + 80f, viewH + 80f);
+
+        private bool IsAnchorNearViewport(Point2 pt, float viewW, float viewH, float margin = 48f)
+        {
+            if (_worldViewport.HasValue)
+            {
+                var vp = _worldViewport.Value;
+                return pt.X >= vp.xMin && pt.X <= vp.xMax && pt.Y >= vp.yMin && pt.Y <= vp.yMax;
+            }
             return pt.X >= -margin && pt.X <= viewW + margin && pt.Y >= -margin && pt.Y <= viewH + margin;
         }
 
@@ -5422,6 +5464,7 @@ namespace MonsterPathPredictor.Runtime
             }
             _lineGraphPool.Clear();
             _pillPool.Clear();
+            _worldViewport = null;
             _glassBackdrop.Dispose();
             _activeLandingCardVisualStyle = LandingCardVisualStyle.Default;
             _activeLandingCardGlassTone = LandingCardGlassTone.White;

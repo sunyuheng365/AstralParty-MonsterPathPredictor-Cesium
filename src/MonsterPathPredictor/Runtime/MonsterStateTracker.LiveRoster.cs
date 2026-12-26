@@ -814,6 +814,8 @@ namespace MonsterPathPredictor.Runtime
                             }
                             int verifiedLand = ReadUnitLandIdVerified(pd, out bool fromVis);
                             if (fromVis && verifiedLand >= 0) return verifiedLand;
+                            if (_observedWalkSinceSnapshotIds.Contains(unitId))
+                                return ResolveMonsterLandAfterWalk(unitId, -1, curLayoutGen);
                             if (_latestLogicalLandByUnit.TryGetValue(unitId, out var logRec) && logRec.LayoutGen == curLayoutGen && logRec.LandId >= 0)
                                 return logRec.LandId;
                             if (_memories.TryGetValue(unitId, out var mem) && mem.LastLandId >= 0) return mem.LastLandId;
@@ -822,7 +824,7 @@ namespace MonsterPathPredictor.Runtime
                     }
                 }
                 if (_latestLogicalLandByUnit.TryGetValue(unitId, out var fallbackLog) && fallbackLog.LayoutGen == curLayoutGen && fallbackLog.LandId >= 0)
-                    return fallbackLog.LandId;
+                    return ResolveMonsterLandAfterWalk(unitId, fallbackLog.LandId, curLayoutGen);
             }
             catch { }
             return -1;
@@ -1807,6 +1809,25 @@ namespace MonsterPathPredictor.Runtime
         /// currently captured <see cref="LandManager"/> (rejecting stale pre-replacement standLand instances
         /// with overlapping tile IDs).
         /// </summary>
+        private bool IsOmittedOutgoingMonster(long id, object heroRef)
+        {
+            if (!_hasExpectedFullSnapshotMonsters || _expectedFullSnapshotMonsters.ContainsKey(id) ||
+                _freshSpawnedMonsterIds.Contains(id)) return false;
+            return _reconnectReconciler.IsRemovedReference(id, heroRef) ||
+                (_memories.TryGetValue(id, out var mem) && mem.AbsentFromAuthoritativeSnapshot &&
+                 (heroRef == null || ReferenceEquals(mem.LastHeroRef, heroRef)));
+        }
+
+        private int ResolveMonsterLandAfterWalk(long id, int fallback, int layout)
+        {
+            if (!_observedWalkSinceSnapshotIds.Contains(id)) return fallback;
+            if (_latestLogicalLandByUnit.TryGetValue(id, out var logical) && logical.LayoutGen == layout &&
+                _lastWalkSeqByUnit.TryGetValue(id, out long walk) && logical.Seq > walk)
+                return logical.LandId;
+            return _memories.TryGetValue(id, out var memory) && !memory.AwaitingFreshSnapshotBaseline
+                ? memory.LastVisualLandId : -1;
+        }
+
         private int ReadUnitLandIdVerified(BattlePlayerData pd, out bool fromVerifiedVisual)
         {
             fromVerifiedVisual = false;

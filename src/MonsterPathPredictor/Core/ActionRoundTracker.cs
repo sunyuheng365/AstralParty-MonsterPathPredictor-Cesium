@@ -60,6 +60,7 @@ namespace MonsterPathPredictor.Core
         private bool _activeActorSawServerActionEndTrue;
         private bool _activeActorIncarnationRetired;
         private bool _actorAwaitingFirstDice;
+        private long _outgoingActorAwaitingPoll;
         private bool _monsterPhaseFrozen;
         private int _nextTailAppendOrder;
         private bool _provisionalMonsterPhaseFrozen;
@@ -95,8 +96,12 @@ namespace MonsterPathPredictor.Core
         public void ReconcileContinuousReplayCheckpoint(
             int checkpointRound,
             HashSet<long> survivingSameIncarnationIds,
-            HashSet<long> changedIncarnationIds)
+            HashSet<long> changedIncarnationIds,
+            long checkpointActorId = 0)
         {
+            bool sameTurn = checkpointRound == EffectiveRoundNumber && EffectiveActiveActorId > 0 &&
+                (survivingSameIncarnationIds == null || survivingSameIncarnationIds.Contains(EffectiveActiveActorId)) &&
+                (changedIncarnationIds == null || !changedIncarnationIds.Contains(EffectiveActiveActorId));
             if (_hasProvisionalNextRound && checkpointRound == _provisionalNextRoundNumber)
             {
                 PromoteProvisionalRound(checkpointRound);
@@ -122,7 +127,13 @@ namespace MonsterPathPredictor.Core
                 RetainFrozenQueueUnitIds(survivingSameIncarnationIds);
             }
 
-            _turnSequence++;
+            if (checkpointActorId > 0 && checkpointActorId != EffectiveActiveActorId)
+            {
+                // The checkpoint already fixes the round. Do not infer a rollover from presentation order.
+                ObserveExplicitActionStart(checkpointActorId, checkpointRound,
+                    id => survivingSameIncarnationIds != null && survivingSameIncarnationIds.Contains(id), null);
+            }
+            else if (!sameTurn) _turnSequence++;
         }
 
         public void FreezeMonsterPhase()
@@ -293,6 +304,7 @@ namespace MonsterPathPredictor.Core
             _provisionalTailAppendOrderByMonster.Clear();
             _provisionalDeferredToNextRoundMonsters.Clear();
             _provisionalExplicitBaseCohortMonsters.Clear();
+            _outgoingActorAwaitingPoll = 0;
             _activeActorId = 0;
             _activeActorStartedRound = -1;
             _lastObservedRound = -1;
@@ -355,6 +367,7 @@ namespace MonsterPathPredictor.Core
             _provisionalTailAppendOrderByMonster.Clear();
             _provisionalDeferredToNextRoundMonsters.Clear();
             _provisionalExplicitBaseCohortMonsters.Clear();
+            _outgoingActorAwaitingPoll = 0;
             _activeActorId = 0;
             _activeActorStartedRound = -1;
             _lastObservedRound = targetRound >= 0 ? targetRound : -1;
@@ -723,6 +736,7 @@ namespace MonsterPathPredictor.Core
                 else _deferredToNextRoundMonsters.Remove(actorId);
             }
 
+            if (actorChanged) _outgoingActorAwaitingPoll = _activeActorId;
             _turnSequence++;
             _activeActorId = actorId;
             int nextActorRound = _hasProvisionalNextRound ? _provisionalNextRoundNumber : EffectiveRoundNumber;
@@ -972,6 +986,10 @@ namespace MonsterPathPredictor.Core
                 ? _provisionalNextRoundNumber
                 : (acceptedRound >= 0 ? acceptedRound : _lastObservedRound);
             int remainingRolls = hasCurrentActor ? Math.Max(0, ownedNewRollsForActor) : 0;
+            if (roundChanged || _staleActorRoundPending || _activeActorIncarnationRetired || remainingRolls > 0 || !actorChanged)
+                _outgoingActorAwaitingPoll = 0;
+            else if (curActorId > 0 && curActorId == _outgoingActorAwaitingPoll)
+                return new TurnBoundaryResult(false, false, false);
 
             // If an active monster's identity arrived AFTER its initial 1026/poll, resolve monster-phase
             // freezing BEFORE any same-actor early returns (including coalesced first owned dice!),
@@ -1104,6 +1122,7 @@ namespace MonsterPathPredictor.Core
                 else _deferredToNextRoundMonsters.Remove(curActorId);
             }
 
+            _outgoingActorAwaitingPoll = 0;
             _turnSequence += Math.Max(1, remainingRolls);
             _activeActorId = hasCurrentActor ? curActorId : 0;
             int nextActorRound = _hasProvisionalNextRound ? _provisionalNextRoundNumber : effectiveRound;

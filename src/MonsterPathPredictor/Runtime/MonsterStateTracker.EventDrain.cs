@@ -69,6 +69,8 @@ namespace MonsterPathPredictor.Runtime
                 if (_lastFullSnapshotResetSeq > 0 && dr.EventSeq > 0 && dr.EventSeq <= _lastFullSnapshotResetSeq) continue;
                 // D4-H6: Record boss wake in unified receipt-sequence domain so drain order cannot invert Sleep vs Dice!
                 if (dr.EventSeq > 0) RecordBossUnitPhase(dr.OwnerId, isAwake: true, dr.EventSeq);
+                if (dr.EventSeq > 0 && dr.EventSeq < _lastAcceptedActionStartSeq &&
+                    dr.OwnerId != _roundTracker.EffectiveActiveActorId) continue;
                 if (!_pendingDiceByOwner.TryGetValue(dr.OwnerId, out var seqs))
                 {
                     seqs = new List<DiceRollRecord>(4);
@@ -270,6 +272,7 @@ namespace MonsterPathPredictor.Runtime
         private bool IsKnownHeroRefForUnit(long unitId, object liveHeroRef, MonsterMemory existingMem)
         {
             if (liveHeroRef == null) return false;
+            if (_reconnectReconciler.IsRemovedReference(unitId, liveHeroRef)) return true;
             if (existingMem != null && existingMem.LastHeroRef != null && ReferenceEquals(existingMem.LastHeroRef, liveHeroRef))
                 return true;
             if (_lastExplicitSpawnByUnit.TryGetValue(unitId, out var activeFp) &&
@@ -367,7 +370,9 @@ namespace MonsterPathPredictor.Runtime
         {
             lock (_eventOrderLock)
             {
-                _enqueuedFullSnapshotEpoch++;
+                _battleRegistry.Reset();
+                _pendingCombatSnapshotSeq = 0;
+                _attrCoalescingEpoch++;
                 return ++_nextEventSeq;
             }
         }
@@ -666,6 +671,9 @@ namespace MonsterPathPredictor.Runtime
                         if (actorChanged)
                         {
                             if (ev.Seq > 0) _v13TurnOrRoundBoundarySeqsThisDrain.Add(ev.Seq);
+                            _acceptedActionStartSeqsThisDrain.Add(ev.Seq);
+                            _latestAcceptedTurnOrRoundBoundarySeq = Math.Max(_latestAcceptedTurnOrRoundBoundarySeq, ev.Seq);
+                            RetireSkillMoveBundlesBeforeActionStart(ev.Seq, checkDrainSkillMovesForEarlierFlush: true);
                             ExpirePendingAlanaShieldAttentionAllUnits();
                         }
                         lock (_eventOrderLock)
@@ -720,17 +728,19 @@ namespace MonsterPathPredictor.Runtime
                     int prevRoundBeforeSnap = _roundTracker.LastObservedRound;
                     bool isBackwardRoundSnap = pe.SnapshotRound > 0 && prevRoundBeforeSnap > 0 && pe.SnapshotRound < prevRoundBeforeSnap;
                     bool clearContinuousV13 = isBackwardRoundSnap;
-                    _reconnectReconciler.OnFullSnapshotRpcApplied();
-                    ResetOccurrenceScopedStateOnFullSnapshot(
+                    _reconnectReconciler.OnFullSnapshotRpcApplied(pe.SnapshotUnitIds);
+                    ResetOccurrenceScopedStateOnFullSnapshotCore(
                         pe.Seq,
                         pe.SnapshotRound,
                         pe.SnapshotBossOrderSeq,
                         pe.SnapshotMapIndex,
                         isInferredReconnect: false,
                         isReplaySnapshotSeek: pe.IsReplaySnapshotSeek,
+                        isInteractiveReplayJump: false,
                         hasSnapshotPveBossActive: pe.HasSnapshotPveBossActive,
                         snapshotPveBossActive: pe.SnapshotPveBossActive,
-                        snapshotMonsters: pe.SnapshotMonsters);
+                        snapshotMonsters: pe.SnapshotMonsters,
+                        snapshotActorId: pe.SnapshotActorId);
                     ApplySnapshotV12State(
                         pe.Seq,
                         pe.SnapshotRound,
@@ -826,12 +836,12 @@ namespace MonsterPathPredictor.Runtime
                 // A delayed bundle must never mask a real combine or a later incarnation.
                 if (_incarnationGate.IsSupersededByClosure(unitId, seq) ||
                     (_linglingByUnit.TryGetValue(unitId, out var old) &&
-                     (!old.AfterHide(seq, hideSubIndex) ||
-                      (old.Caster == linglingCaster && old.BeforeRelease(seq, hideSubIndex))))) return;
+                     (!old.AfterHide(seq, disCutoff, hideSubIndex) ||
+                      (old.Caster == linglingCaster && old.BeforeRelease(seq, disCutoff, hideSubIndex))))) return;
                 _ambiguousDuplicateSpawnByUnit.Remove(unitId);
                 _linglingByUnit[unitId] = new Absorption
                 {
-                    HideSeq = seq, HideSubIndex = hideSubIndex, Caster = linglingCaster
+                    HideSeq = seq, HideOrder = disCutoff, HideSubIndex = hideSubIndex, Caster = linglingCaster
                 };
                 _presenceLedger.MarkDisappeared(unitId);
                 _rosterAliveMonsterIds.Remove(unitId);
@@ -851,14 +861,15 @@ namespace MonsterPathPredictor.Runtime
         {
             long id = rel.UnitId;
             bool absorbed = _linglingByUnit.TryGetValue(id, out var state) && state.ReleaseSeq == 0;
-            if (state.BeforeRelease(rel.Seq, rel.SubIndex)) return false;
-            if (absorbed && (!state.AfterHide(rel.Seq, rel.SubIndex) ||
+            if (state.BeforeRelease(rel.Seq, rel.EffectiveOrderSeq, rel.SubIndex)) return false;
+            if (absorbed && (!state.AfterHide(rel.Seq, rel.EffectiveOrderSeq, rel.SubIndex) ||
                 rel.LinglingCaster != state.Caster || !_presenceLedger.IsMarkedDisappeared(id))) return false;
             if (rel.LinglingCaster <= 0) return true;
 
             // Remember an already delivered release so an older deferred hide
             // cannot subsequently swallow this unit again.
             state.Caster = rel.LinglingCaster;
+            state.ReleaseOrder = rel.EffectiveOrderSeq;
             state.ReleaseSeq = rel.Seq;
             state.ReleaseSubIndex = rel.SubIndex;
             _linglingByUnit[id] = state;
@@ -1031,7 +1042,7 @@ namespace MonsterPathPredictor.Runtime
                 _presenceLedger.MarkPresent(pe.UnitId);
                 if (!pe.HasSpawnHp || pe.SpawnHp > 0)
                     _rosterAliveMonsterIds.Add(pe.UnitId);
-                _lastExplicitSpawnByUnit[pe.UnitId] = CreateFingerprintFromSpawnEvent(pe, nowSec);
+                // A retransmission must not authorize its paired spawn relocation.
                 return;
             }
 
@@ -1088,6 +1099,13 @@ namespace MonsterPathPredictor.Runtime
             {
                 // D3-H8 / D4-H6: Pirate King 1004 spawns dormant unless PveBossActive is already true at this seq.
                 bool awakeAtSpawn = _hasPveBossGlobalPhase && _pveBossGlobalAwake;
+                foreach (var phase in _drainBossPhaseBuf)
+                {
+                    if (phase.IsMapWideWake && phase.Seq > _pveBossGlobalPhaseSeq && phase.Seq < pe.Seq &&
+                        phase.Seq > _lastFullSnapshotResetSeq &&
+                        IsMatchingEventStamp(phase.MatchRoomId, phase.MatchStartTime, phase.MatchGeneration))
+                        awakeAtSpawn = true;
+                }
                 RecordBossUnitPhase(pe.UnitId, awakeAtSpawn, pe.Seq);
             }
             RecordV12MonsterSpawnReady(
@@ -1161,6 +1179,7 @@ namespace MonsterPathPredictor.Runtime
             long seqWatermark;
             lock (_eventOrderLock)
             {
+                PruneMapTransitionHistoryLocked();
                 ProbeConsumedSkillMoveTilesLocked();
                 seqWatermark = _nextEventSeq;
                 if (seqWatermark > _lastDrainedPresenceSeq) _lastDrainedPresenceSeq = seqWatermark;
@@ -1189,6 +1208,23 @@ namespace MonsterPathPredictor.Runtime
             // Apply ALL turn & presence barriers through seqWatermark in strict unified Seq order FIRST!
             ApplyDrainedTurnsAndPresenceMerged(nowSec);
             // Apply V12 streams bound to the SAME seqWatermark immediately after turns/presence (R1-H5, R1-H6, R2-M6, R2-M7, R2-M11, R2-M16)!
+            lock (_eventOrderLock)
+            {
+                if (_pendingCombatSnapshotSeq <= seqWatermark) _pendingCombatSnapshotSeq = 0;
+                int kept = 0;
+                for (int i = 0; i < _drainCombatsForMarksBuf.Count; i++)
+                {
+                    var combat = _drainCombatsForMarksBuf[i];
+                    if (combat.RegisterAfterSnapshot &&
+                        (combat.EventSeq <= _lastFullSnapshotResetSeq || !_battleRegistry.TryRegisterFirstReceipt(
+                            combat.MatchRoomId, combat.MatchStartTime, combat.MatchGeneration, combat.BattleId))) continue;
+                    if (i != kept) _drainCombatsForMarksBuf[kept] = combat;
+                    kept++;
+                }
+                if (kept < _drainCombatsForMarksBuf.Count)
+                    _drainCombatsForMarksBuf.RemoveRange(kept, _drainCombatsForMarksBuf.Count - kept);
+            }
+
             ApplyDetachedV12StreamsAfterTurnsAndPresence(AtomicRead(ref _layoutGeneration));
             if (_drainBossPhaseBuf.Count > 0)
             {
@@ -1869,7 +1905,29 @@ namespace MonsterPathPredictor.Runtime
                         bool resolved;
                         int nextHp = 0;
                         int nextMaxHp = prevMax;
-                        if (la.HasClampedHpTransform)
+                        bool deltaOnly = la.HasClampedHpTransform ? !la.HpTransform.HasAbsoluteReset : la.RealHp == 0;
+                        int incomingMax = la.HasClampedHpTransform ? la.HpTransform.EffectiveMaxHp : la.MaxHp;
+                        int baselineMax = hasPriorEventHp ? prevMax : obsHp.MaxHp;
+                        if (deltaOnly && baselineMax > 0 && baselineMax < 100 && incomingMax >= 100 &&
+                            ResolveCachedMonsterHeroId(uid) == 1067)
+                        {
+                            // The reveal changes HP pools. The next live sample already includes this hit.
+                            _eventHpByUnit.Remove(uid);
+                            _eventMaxHpByUnit.Remove(uid);
+                            _observedHpBaselineByUnit.Remove(uid);
+                            _arrivalLethalHpSeqByUnit.Remove(uid);
+                            _lastLethalEventHpOrderSeqByUnit.Remove(uid);
+                            _eventHpOrderSeqByUnit[uid] = orderSeq;
+                            resolved = false;
+                        }
+                        else if (deltaOnly && hasPriorEventHp && priorEventHp == 0 && hasObservedBaseline &&
+                            obsHp.Hp == 0 && obsHp.ObservedSeq >= lastHpOrder &&
+                            (la.HasClampedHpTransform ? la.HpTransform.Evaluate(0, incomingMax) == 0 : la.RealChangeHp <= 0))
+                        {
+                            // Damage cannot confirm another death while the acknowledged zero may predate a revival.
+                            resolved = false;
+                        }
+                        else if (la.HasClampedHpTransform)
                         {
                             // D5-H8 / D6-H6 / D6-H7: Evaluate exact O(1) ClampedHpTransform monoid!
                             // Require an explicit RealHp > 0 reset in THIS epoch OR a valid pre-event baseline,

@@ -132,6 +132,7 @@ namespace MonsterPathPredictor.Runtime
             }
 
             _rosterEntriesBuf.Clear();
+            _reconcileBuf.Clear();
             for (int i = 0; i < allUnits.Count; i++)
             {
                 var pd = allUnits[i];
@@ -141,7 +142,12 @@ namespace MonsterPathPredictor.Runtime
                 catch { rosterAuthoritative = false; heroesReadable = false; continue; }
                 if (uid <= 0 || conflictingUnitIds.Contains(uid)) continue;
                 CharacterType cType;
-                try { cType = pd.characterType; }
+                object heroRef;
+                try
+                {
+                    cType = pd.characterType;
+                    heroRef = pd.player.Hero;
+                }
                 catch { rosterAuthoritative = false; heroesReadable = false; continue; }
                 if (cType == CharacterType.None)
                 {
@@ -149,20 +155,19 @@ namespace MonsterPathPredictor.Runtime
                     heroesReadable = false;
                     continue;
                 }
+                if (cType == CharacterType.Monster && IsOmittedOutgoingMonster(uid, heroRef))
+                {
+                    presentUnitIds.Remove(uid);
+                    continue;
+                }
                 _rosterEntriesBuf.Add((pd, uid, cType));
+            if (heroRef != null) _reconcileBuf.Add((uid, heroRef));
             }
 
             // Do NOT treat Round 1 as proof of a witnessed full snapshot (enabling mid-Round-1 after a move
             // must still use the unwitnessed late-enable fallback!).
-            _reconcileBuf.Clear();
-            for (int i = 0; i < _rosterEntriesBuf.Count; i++)
-            {
-                var entry = _rosterEntriesBuf[i];
-                object hRef = null;
-                try { hRef = entry.Pd.player.Hero; } catch { }
-                if (hRef != null) _reconcileBuf.Add((entry.UnitId, hRef));
-            }
             _reconnectReconciler.Reconcile(_reconcileBuf, _replacedUnitIdsBuf, _spawnReplacedUnitIdsBuf, out bool triggerReconnectReset, out bool shouldReseedRoundTracker);
+            if (_replacedUnitIdsBuf.Count > 0) ReconcileLiveIncarnations();
             if (triggerReconnectReset)
             {
                 // D4-H2: Establish the exact same published sequence boundary and replacement Hero map
@@ -528,7 +533,7 @@ namespace MonsterPathPredictor.Runtime
                 }
                 // Gate ALL incarnation-specific reads & death checks on the expected replacement reference for a
                 // same-ID 1018 respawn so the outgoing corpse can NEVER retire or initialize its replacement!
-                if (_reconnectReconciler.IsAwaitingPendingSpawnReplacement(mid))
+                if (_reconnectReconciler.IsAwaitingReplacement(mid))
                 {
                     hasUnresolvedSkippedMonsters = true;
                     continue;
@@ -560,11 +565,6 @@ namespace MonsterPathPredictor.Runtime
                         }
                     }
                     // Do not retire a monster awaiting a 1003 replacement on lagging pre-1003 zero HP!
-                    if (_reconnectReconciler.IsAwaitingReplacement(mid))
-                    {
-                        hasUnresolvedSkippedMonsters = true;
-                        continue;
-                    }
                     int dyingHeroId = SafeHeroId(pd);
                     SafeHp(pd, out _, out int dyingMaxHp, out _, out _);
                     if (_retiredZeroHpWardenIds.Contains(mid) && existingWardenMem == null) continue;
@@ -774,6 +774,7 @@ namespace MonsterPathPredictor.Runtime
                 string monsterName = !string.IsNullOrEmpty(mem.NameBucket) ? mem.NameBucket : resolvedName;
 
                 int landId = ReadUnitLandIdVerified(pd, out bool landFromVisual);
+                if (!landFromVisual) landId = ResolveMonsterLandAfterWalk(mid, landId, curLayoutGen);
                 int serverNodeId = SafeRoomPlayerNodeId(pd);
                 bool onBoard = board.Contains(landId);
                 var chForFacing = pd.CharacterInst;
@@ -1445,6 +1446,7 @@ namespace MonsterPathPredictor.Runtime
                 // anchor _activeActorStartLandId directly to the accepted replacement's tile; for non-replaced
                 // actors, require verified visual confirmation so a frozen pre-walk RoomPlayer.NodeId is never latched!
                 if (curActorId == mid && !awaitingHeroReplacement && onBoard && landId >= 0 && board.Contains(landId) &&
+                    _continuousReplayActorId != mid &&
                     (heroRefReplacedThisSample || (visualConfirmed && !_turnStartLayoutInvalidated && _activeActorStartLandId < 0)))
                 {
                     _activeActorStartLandId = landId;
@@ -2177,7 +2179,8 @@ namespace MonsterPathPredictor.Runtime
             {
                 if (kv.Value.LayoutGen == curLayoutGen && kv.Value.LandId >= 0 && !unitLands.ContainsKey(kv.Key))
                 {
-                    unitLands[kv.Key] = kv.Value.LandId;
+                    int resolvedLand = ResolveMonsterLandAfterWalk(kv.Key, kv.Value.LandId, curLayoutGen);
+                    if (resolvedLand >= 0) unitLands[kv.Key] = resolvedLand;
                 }
             }
 
@@ -2425,7 +2428,7 @@ namespace MonsterPathPredictor.Runtime
                 // (3) confirmed HP death (with instant-revive suspension), (4) presence/quarantine check.
                 if (_presenceLedger.IsMarkedDisappeared(mid)) continue;
                 if (IsRetiredLethalMonsterStillSameObject(mid, pd)) continue;
-                if (_reconnectReconciler.IsAwaitingPendingSpawnReplacement(mid)) continue;
+                if (_reconnectReconciler.IsAwaitingReplacement(mid)) continue;
                 if (!TryCheckRosterMonsterAlive(pd, out bool alive) || !alive) continue;
                 bool suspended = (_memories.TryGetValue(mid, out var nameSuspMem) && nameSuspMem.IsZeroHpSuspended) ||
                                  _firstSightingWardenReviveUntilSec.ContainsKey(mid);

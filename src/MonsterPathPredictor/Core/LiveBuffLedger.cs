@@ -280,6 +280,7 @@ namespace MonsterPathPredictor.Core
     public sealed class LiveBuffMap
     {
         private readonly Dictionary<long, LiveBuffEntry> _byUniqueId = new Dictionary<long, LiveBuffEntry>();
+        private int _attentionExpiredThrough;
         private readonly List<(int Op, List<LiveBuffEntry> Entries)> _pendingIncrementalOps = new List<(int, List<LiveBuffEntry>)>(8);
         private readonly HashSet<int> _explicitlyRemovedBuffIds = new HashSet<int>();
         private readonly HashSet<int> _explicitlyChangedBuffIds = new HashSet<int>();
@@ -302,6 +303,7 @@ namespace MonsterPathPredictor.Core
         public void ClearAll()
         {
             _byUniqueId.Clear();
+            _attentionExpiredThrough = 0;
             _pendingIncrementalOps.Clear();
             _explicitlyRemovedBuffIds.Clear();
             _explicitlyChangedBuffIds.Clear();
@@ -328,6 +330,7 @@ namespace MonsterPathPredictor.Core
             copy._hasCompleteInventory = _hasCompleteInventory;
             copy._wardenRevealedLatched = _wardenRevealedLatched;
             copy._hasObservedProtocolOps = _hasObservedProtocolOps;
+            copy._attentionExpiredThrough = _attentionExpiredThrough;
             copy._pendingAlanaShieldAttention = _pendingAlanaShieldAttention;
             return copy;
         }
@@ -335,6 +338,7 @@ namespace MonsterPathPredictor.Core
         public void ApplyFullReplace(IReadOnlyList<LiveBuffEntry> entries)
         {
             _byUniqueId.Clear();
+            _attentionExpiredThrough = 0;
             _pendingIncrementalOps.Clear();
             _explicitlyRemovedBuffIds.Clear();
             _explicitlyChangedBuffIds.Clear();
@@ -368,11 +372,14 @@ namespace MonsterPathPredictor.Core
                     if (baselineEntries[i].BuffId > 0) PutEntry(baselineEntries[i]);
                 }
             }
+            _pendingAlanaShieldAttention = null;
             for (int i = 0; i < _pendingIncrementalOps.Count; i++)
             {
                 var pending = _pendingIncrementalOps[i];
-                ApplyIncrementalEntries(pending.Op, pending.Entries, recordPending: false);
+                ApplyOperation(pending.Op, pending.Entries);
+                if (i + 1 == _attentionExpiredThrough) _pendingAlanaShieldAttention = null;
             }
+            _attentionExpiredThrough = 0;
             _pendingIncrementalOps.Clear();
             _explicitlyRemovedBuffIds.Clear();
             _explicitlyChangedBuffIds.Clear();
@@ -380,6 +387,9 @@ namespace MonsterPathPredictor.Core
 
         public void ExpirePendingAlanaShieldAttention()
         {
+            // A turn or unrelated effect can expire an insertion before the shield baseline arrives.
+            if (!_hasCompleteInventory && _pendingIncrementalOps.Count > 0)
+                _attentionExpiredThrough = _pendingIncrementalOps.Count;
             _pendingAlanaShieldAttention = null;
         }
 
@@ -424,6 +434,7 @@ namespace MonsterPathPredictor.Core
             if (entries == null) return;
             // V13-R1-M10: Any intervening buff operation that is NOT a fresh Bear 107301 insert under active 1071101
             // expires the pending single-frame shield-cleanup preservation latch so later cause=0 Op=0 never resurrects!
+            if (entries.Count == 0) ExpirePendingAlanaShieldAttention();
             LiveBuffEntry? newlyArmedAlanaAttn = null;
             if (op == 1 && ContainsBuff(MonsterDiceModel.BuffIdSkillDamageInvuln_107))
             {

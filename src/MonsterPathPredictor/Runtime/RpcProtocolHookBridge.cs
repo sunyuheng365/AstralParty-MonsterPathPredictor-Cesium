@@ -33,7 +33,7 @@ namespace MonsterPathPredictor.Runtime
         public event Action<LandTypeChangeS2C> LandTypeChangeReceived;
         public event Action<StopOrContinueS2C> StopOrContinueReceived;
         public event Action<party.model.Room> FullRoomSnapshotReceived;
-        public event Action<party.model.Room> ReplaySnapshotReceived;
+        public event Action<ReplaySnapshotS2C> ReplaySnapshotReceived;
 
         private static readonly MethodInfo HubSubscribe = ProbeHub();
         private readonly List<IDisposable> _subscriptions = new List<IDisposable>(17);
@@ -207,11 +207,11 @@ namespace MonsterPathPredictor.Runtime
             }
 
             private readonly List<Binding> _bindings = new List<Binding>(2);
-            private Binding _active;
+            private volatile Binding _active;
 
-            public object Owner => _active != null ? _active.Owner : null;
-            public TDelegate Original => _active != null ? _active.Original : null;
-            public TDelegate Wrapped => _active != null ? _active.Wrapped : null;
+            public object Owner => _active?.Owner;
+            public TDelegate Original => _active?.Original;
+            public TDelegate Wrapped => _active?.Wrapped;
 
             public bool IsAlreadyInstalled(object owner, TDelegate current)
             {
@@ -812,7 +812,7 @@ namespace MonsterPathPredictor.Runtime
 
         private void ObserveReplaySnapshot(ReplaySnapshotS2C m, int err, bool dispatch)
         {
-            if (TryExtractReplaySnapshotRoom(m, err, out var room)) SafeInvoke(ReplaySnapshotReceived, room);
+            if (TryExtractReplaySnapshotRoom(m, err, out _)) SafeInvoke(ReplaySnapshotReceived, m);
         }
 
         private void InstallReplaySnapshot(ReplaySnapshotS2CRPC owner) =>

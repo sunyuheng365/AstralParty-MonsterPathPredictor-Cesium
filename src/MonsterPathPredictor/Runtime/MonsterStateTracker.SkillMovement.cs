@@ -733,6 +733,12 @@ namespace MonsterPathPredictor.Runtime
             {
                 return false;
             }
+            if (_pendingPlaceByMonster.TryGetValue(monsterId, out var places))
+            {
+                for (int i = places.Count - 1; i >= 0; i--)
+                    if (places[i].EffectiveOrderSeq <= p.EventSeq) places.RemoveAt(i);
+                if (places.Count == 0) _pendingPlaceByMonster.Remove(monsterId);
+            }
             mem.LastAppliedFacingEventSeq = p.EventSeq;
             mem.ArrivedByNormalWalk = false;
             mem.JustSpawnedOnFork = false;
@@ -807,10 +813,10 @@ namespace MonsterPathPredictor.Runtime
             if (_knownPlayerIds.Contains(pl.TargetMonsterId) ||
                 _incarnationGate.IsSupersededByClosure(pl.TargetMonsterId, pl.EventSeq)) return true;
             if (!_linglingByUnit.TryGetValue(pl.TargetMonsterId, out var state)) return false;
-            if (state.ReleaseSeq > 0) return state.HideSeq > 0 && state.BeforeRelease(pl.EventSeq, pl.RelocationSubIndex);
+            if (state.ReleaseSeq > 0) return state.HideSeq > 0 && state.BeforeRelease(pl.EventSeq, pl.EffectiveOrderSeq, pl.RelocationSubIndex);
             // Board adoption can validate the exact facing before the logical
             // relocation runs. Only the matching release may wait in that queue.
-            return pl.LinglingCaster != state.Caster || !state.AfterHide(pl.EventSeq, pl.RelocationSubIndex);
+            return pl.LinglingCaster != state.Caster || !state.AfterHide(pl.EventSeq, pl.EffectiveOrderSeq, pl.RelocationSubIndex);
         }
 
         private void InsertPendingPlaceOrdered(SkillDisplacementRecord pl)

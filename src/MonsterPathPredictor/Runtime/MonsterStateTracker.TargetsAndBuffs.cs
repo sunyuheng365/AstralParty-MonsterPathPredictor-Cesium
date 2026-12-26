@@ -579,6 +579,7 @@ namespace MonsterPathPredictor.Runtime
                      hasNancyPvePassiveBuff ||
                      (hasWhetstoneLowHpBuff && (!playerHasHp || !playerHasMaxHp || playerMaxHp <= 0)));
 
+                if (confirmedAbsent) isTrueCulprit = false;
                 return new TrackedPlayer
                 {
                     PlayerId = p.Id,

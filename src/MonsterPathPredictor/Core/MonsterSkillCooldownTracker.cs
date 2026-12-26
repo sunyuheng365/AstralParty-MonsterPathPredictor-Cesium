@@ -34,7 +34,7 @@ namespace MonsterPathPredictor.Core
         }
 
         private readonly Dictionary<long, Entry> _entries = new Dictionary<long, Entry>(16);
-        private readonly HashSet<long> _overflowedUnknownUnits = new HashSet<long>();
+        private readonly Dictionary<long, long> _overflowedUnknownUnits = new Dictionary<long, long>();
         private long _lastFullSnapshotSeq;
         private long _wildcardOverflowMaxLostSeq;
 
@@ -43,7 +43,7 @@ namespace MonsterPathPredictor.Core
 
         public bool IsUnitOverflowedUnknown(long monsterId)
         {
-            if (monsterId > 0 && _overflowedUnknownUnits.Contains(monsterId)) return true;
+            if (monsterId > 0 && _overflowedUnknownUnits.ContainsKey(monsterId)) return true;
             if (_wildcardOverflowMaxLostSeq <= 0) return false;
             if (_wildcardOverflowMaxLostSeq == long.MaxValue) return true;
             if (monsterId > 0 && _entries.TryGetValue(monsterId, out var e))
@@ -144,7 +144,9 @@ namespace MonsterPathPredictor.Core
             {
                 return;
             }
-            _overflowedUnknownUnits.Add(monsterId);
+            long lostThrough = maxLostSeq > 0 ? maxLostSeq : long.MaxValue;
+            if (!_overflowedUnknownUnits.TryGetValue(monsterId, out long prior) || lostThrough > prior)
+                _overflowedUnknownUnits[monsterId] = lostThrough;
             if (_entries.TryGetValue(monsterId, out var e))
             {
                 e.Known = false;
@@ -231,7 +233,7 @@ namespace MonsterPathPredictor.Core
                         int expectedAtSnap = prev.Known
                             ? Math.Max(0, prev.BaseRemaining - Math.Max(0, normRound - prev.BaseRound))
                             : -1;
-                        if ((prev.Known && expectedAtSnap > 0) || (!prev.Known && prev.LastCastExplicitPayload))
+                        if ((prev.Known && expectedAtSnap > 0) || (!prev.Known && (prev.LastCastExplicitPayload || prev.CastRound == normRound)))
                         {
                             prevCastStateByMonster[kv.Key] = (prev.CastRound, prev.Known, expectedAtSnap, prev.LastCastExplicitPayload);
                         }
@@ -437,6 +439,8 @@ namespace MonsterPathPredictor.Core
             }
             if (resolvedCd <= 0 || resolvedCd > MaxPlausibleCooldown) return false;
 
+            bool recoversOverflow = isExplicitPayload && appliedCd > 0 && appliedCd <= MaxPlausibleCooldown &&
+                _overflowedUnknownUnits.TryGetValue(monsterId, out long lostThrough) && eventSeq > lostThrough;
             int castNormRound = NormalizeRound(round);
             if (_entries.TryGetValue(monsterId, out var existing))
             {
@@ -456,6 +460,7 @@ namespace MonsterPathPredictor.Core
                 existing.LastAppliedSeq = eventSeq;
                 existing.Known = true;
                 existing.LastCastExplicitPayload = isExplicitPayload;
+                if (recoversOverflow) _overflowedUnknownUnits.Remove(monsterId);
                 return true;
             }
 
@@ -471,6 +476,7 @@ namespace MonsterPathPredictor.Core
                 Known = true,
                 LastCastExplicitPayload = isExplicitPayload
             };
+            if (recoversOverflow) _overflowedUnknownUnits.Remove(monsterId);
             return true;
         }
 

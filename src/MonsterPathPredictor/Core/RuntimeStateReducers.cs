@@ -308,10 +308,13 @@ namespace MonsterPathPredictor.Core
         /// Match-partitioned lossless presence compaction preserving exact ordering across
         /// <paramref name="barrierSequences"/> (e.g. queued protocol turn events) so compaction never
         /// folds a <c>Disappear</c> past an intervening <c>ActionStart</c>/<c>RoundStart</c>!
+        /// Runtime callers with live reference evidence can retain a same-payload spawn after closure
+        /// for identity reconciliation. Without that evidence the previous absence remains authoritative.
         /// </summary>
         public static List<SequencedPresenceEvent> CompactSequencedEvents(
             IReadOnlyList<SequencedPresenceEvent> events,
-            IReadOnlyList<long> barrierSequences)
+            IReadOnlyList<long> barrierSequences,
+            bool retainAmbiguousRespawns = false)
         {
             if (events == null || events.Count == 0) return new List<SequencedPresenceEvent>();
 
@@ -377,7 +380,9 @@ namespace MonsterPathPredictor.Core
                         if (ev.SpawnPayloadHash != 0 &&
                             retiredSpawnHashes != null &&
                             retiredSpawnHashes.TryGetValue(ev.UnitId, out var rSet) &&
-                            rSet.Contains(ev.SpawnPayloadHash))
+                            rSet.Contains(ev.SpawnPayloadHash) &&
+                            !(retainAmbiguousRespawns && latestByUnit.TryGetValue(ev.UnitId, out var last) &&
+                              last.Kind == PresenceEventKind.Disappear))
                         {
                             // Replay of an incarnation already closed/superseded earlier in this segment.
                             continue;
@@ -1349,7 +1354,11 @@ namespace MonsterPathPredictor.Core
             _pendingRpcOldRef.Remove(unitId);
         }
 
-        public void OnFullSnapshotRpcApplied()
+        public bool IsRemovedReference(long unitId, object heroRef) =>
+            heroRef != null && _recentlyRemovedRef.TryGetValue(unitId, out var weak) &&
+            ReferenceEquals(weak.Target, heroRef);
+
+        public void OnFullSnapshotRpcApplied(HashSet<long> snapshotUnitIds = null)
         {
             PruneDeadRemovedRefs();
             _pendingRpcUnitIds.Clear();
@@ -1368,17 +1377,27 @@ namespace MonsterPathPredictor.Core
 
             // Carry still-live recently-removed Hero references into snapshot reconciliation so a lagging
             // pre-Disappear outgoing Hero visible after 1003 is rejected instead of triggering a spurious second reset!
+            if (snapshotUnitIds != null)
+            {
+                // Omitted references still fence stale live objects, but must not block completeness.
+                var knownIds = new HashSet<long>(_baselines.Keys);
+                knownIds.UnionWith(_pendingRpcOldRef.Keys);
+                foreach (long id in knownIds)
+                    if (!snapshotUnitIds.Contains(id)) OnUnitRemoved(id);
+            }
             if (_recentlyRemovedRef.Count > 0)
             {
                 foreach (var kv in _recentlyRemovedRef)
                 {
+                    if (snapshotUnitIds != null && !snapshotUnitIds.Contains(kv.Key)) continue;
                     object target = kv.Value?.Target;
                     if (target != null && !_baselines.ContainsKey(kv.Key))
                     {
                         _pendingRpcOldRef[kv.Key] = target;
                     }
                 }
-                _recentlyRemovedRef.Clear();
+                if (snapshotUnitIds == null) _recentlyRemovedRef.Clear();
+                else foreach (long id in _pendingRpcOldRef.Keys) _recentlyRemovedRef.Remove(id);
             }
 
             if (_baselines.Count == 0 && _pendingRpcOldRef.Count == 0)
@@ -1436,6 +1455,8 @@ namespace MonsterPathPredictor.Core
             {
                 var item = nonConflictingUnits[i];
                 if (item.UnitId <= 0 || item.HeroRef == null) continue;
+                if (IsRemovedReference(item.UnitId, item.HeroRef)) continue;
+                _recentlyRemovedRef.Remove(item.UnitId);
                 anyObserved = true;
 
                 if (_pendingSpawnOldRef.TryGetValue(item.UnitId, out var outgoingRef))
@@ -1487,9 +1508,11 @@ namespace MonsterPathPredictor.Core
                         shouldReseedRoundTracker = true;
                     }
                 }
-                else if (_awaitingInitialBaselineAfterRpc && !_baselines.ContainsKey(item.UnitId))
+                else if (prevRef == null)
                 {
-                    snapshotReplacedUnitIdsOut?.Add(item.UnitId);
+                    // A first observation has no outgoing reference to wait for.
+                    swappedThisBatch.Add(item.UnitId);
+                    if (_awaitingInitialBaselineAfterRpc) snapshotReplacedUnitIdsOut?.Add(item.UnitId);
                 }
                 _baselines[item.UnitId] = item.HeroRef;
             }

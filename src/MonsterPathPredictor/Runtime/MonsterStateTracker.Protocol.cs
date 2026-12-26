@@ -30,7 +30,13 @@ namespace MonsterPathPredictor.Runtime
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
+                if (IsDuplicateV13RollLocked(msg.PlayerId, msg.MovePoint, layoutGen, matchRoomId, matchStartTime, matchGen)) return;
+                ProbeBeforeTurnLocked();
                 long eventSeq = ++_nextEventSeq;
+                if (_latestQueuedActionStartActorId != msg.PlayerId &&
+                    MatchesQueuedTurnIdentity(_latestQueuedActionStartRoomId, _latestQueuedActionStartTime, _latestQueuedActionStartGen,
+                        matchRoomId, matchStartTime, matchGen))
+                    _latestQueuedActionStartActorId = 0;
                 RecordV13ThrowDiceMovePointLocked(
                     msg.PlayerId, msg.MovePoint, eventSeq, layoutGen, matchRoomId, matchStartTime, matchGen);
                 lock (_diceQueueLock)
@@ -81,6 +87,11 @@ namespace MonsterPathPredictor.Runtime
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
+                if (_latestQueuedActionStartActorId == msg.PlayerId && !_queuedActionMoveEnded &&
+                    MatchesQueuedTurnIdentity(_latestQueuedActionStartRoomId, _latestQueuedActionStartTime, _latestQueuedActionStartGen,
+                        matchRoomId, matchStartTime, matchGen)) return;
+                ProbeBeforeTurnLocked();
+                _queuedActionMoveEnded = false;
                 long seq = ++_nextEventSeq;
                 EnqueueProtocolTurnLocked(new ProtocolTurnEvent
                 {
@@ -274,6 +285,8 @@ namespace MonsterPathPredictor.Runtime
             bool hasSnapshotPveBossActive = false,
             bool snapshotPveBossActive = false,
             bool isReplaySnapshotSeek = false,
+            long snapshotActorId = 0,
+            HashSet<long> snapshotUnitIds = null,
             List<SnapshotMonsterExpectation> snapshotMonsters = null,
             List<LandBuffNodeDelta> snapshotRoadblocks = null,
             List<KeyValuePair<int, LandType>> snapshotLandTypeOverrides = null,
@@ -292,15 +305,17 @@ namespace MonsterPathPredictor.Runtime
             // D6-H6 + R4-M5: Advance overflow-coalescing epoch barriers AND clear enqueue-time 1040 cast dedup
             // strictly at snapshot and unit-incarnation boundaries so replacement monsters' 1040 receipts are
             // NEVER swallowed regardless of queue-drain timing!
+            long presenceEpoch = 0;
             if (kind == PresenceEventKind.FullSnapshotReset)
             {
-                _enqueuedFullSnapshotEpoch++;
+                _attrCoalescingEpoch++;
                 _last1040RecordedCastByMonster.Clear();
             }
             else if (linglingCaster == 0 && (kind == PresenceEventKind.Disappear || kind == PresenceEventKind.Spawn) && unitId > 0)
             {
                 _enqueuedUnitIncarnationEpoch.TryGetValue(unitId, out long prevUnitEpoch);
-                _enqueuedUnitIncarnationEpoch[unitId] = prevUnitEpoch + 1L;
+                presenceEpoch = prevUnitEpoch + 1L;
+                _enqueuedUnitIncarnationEpoch[unitId] = presenceEpoch;
                 _last1040RecordedCastByMonster.Remove(unitId);
             }
             long payloadHash = kind == PresenceEventKind.Spawn
@@ -327,6 +342,7 @@ namespace MonsterPathPredictor.Runtime
                 Seq = pSeq,
                 Kind = kind,
                 UnitId = unitId,
+                UnitIncarnationEpoch = presenceEpoch,
                 MatchRoomId = matchRoomId,
                 MatchStartTime = matchStartTime,
                 MatchGeneration = matchGen,
@@ -360,6 +376,8 @@ namespace MonsterPathPredictor.Runtime
                 HasSnapshotPveBossActive = hasSnapshotPveBossActive,
                 SnapshotPveBossActive = snapshotPveBossActive,
                 IsReplaySnapshotSeek = isReplaySnapshotSeek,
+                SnapshotActorId = snapshotActorId,
+                SnapshotUnitIds = snapshotUnitIds,
                 SnapshotMonsters = snapshotMonsters,
                 SnapshotRoadblocks = snapshotRoadblocks,
                 SnapshotLandTypeOverrides = snapshotLandTypeOverrides,
@@ -418,7 +436,7 @@ namespace MonsterPathPredictor.Runtime
                         ev.ClosureSeq,
                         ev.SpawnPayloadHash));
                 }
-                var compacted = UnitPresenceLedger.CompactSequencedEvents(seqEvents, turnBarriers);
+                var compacted = UnitPresenceLedger.CompactSequencedEvents(seqEvents, turnBarriers, retainAmbiguousRespawns: true);
                 var survivingSeqsByUnit = new Dictionary<(long RoomId, long StartTime, int MatchGen, long UnitId), List<long>>();
                 for (int i = 0; i < compacted.Count; i++)
                 {
@@ -626,12 +644,20 @@ namespace MonsterPathPredictor.Runtime
             OnFullRoomSnapshotNotifyCore(room, isReplaySnapshotSeek: false);
         }
 
+        private void OnReplaySnapshotPacket(ReplaySnapshotS2C packet)
+        {
+            if (packet.PlayerId > 0)
+                OnFullRoomSnapshotNotifyCore(packet.Room, isReplaySnapshotSeek: true, packet.PlayerId);
+            else
+                OnReplaySnapshotNotify(packet.Room);
+        }
+
         private void OnReplaySnapshotNotify(party.model.Room room)
         {
             OnFullRoomSnapshotNotifyCore(room, isReplaySnapshotSeek: true);
         }
 
-        private void OnFullRoomSnapshotNotifyCore(party.model.Room room, bool isReplaySnapshotSeek)
+        private void OnFullRoomSnapshotNotifyCore(party.model.Room room, bool isReplaySnapshotSeek, long replayActorId = 0)
         {
             int entryEpoch = AtomicRead(ref _collectionEpoch);
             if (!_acceptEvents || room == null) return;
@@ -655,6 +681,9 @@ namespace MonsterPathPredictor.Runtime
             var snapshotLandTypeOverrides = ExtractSnapshotLandTypeOverrides(room);
             var snapshotHandCards = ExtractSnapshotHandCards(room);
             var snapshotModityNums = ExtractSnapshotModityNums(room);
+            var snapshotUnitIds = new HashSet<long>();
+            foreach (var player in room.Players)
+                if (player != null && player.Id > 0) snapshotUnitIds.Add(player.Id);
             var snapshotMonsters = new List<SnapshotMonsterExpectation>(room.Monsters != null ? room.Monsters.Count : 0);
             if (room.Monsters != null)
             {
@@ -702,6 +731,7 @@ namespace MonsterPathPredictor.Runtime
                         snapshotAtk = Math.Max(0, hero.Attack + sumAtkAdd);
                         hasSnapshotAtk = true;
                     }
+                    snapshotUnitIds.Add(m.Id);
                     snapshotMonsters.Add(new SnapshotMonsterExpectation
                     {
                         UnitId = m.Id,
@@ -709,6 +739,7 @@ namespace MonsterPathPredictor.Runtime
                         MonsterType = hero != null ? (int)hero.MonsterType : 0,
                         NodeId = hero != null ? hero.NodeId : -1,
                         Hp = hero != null ? hero.Hp : 0,
+                        MaxHp = hero != null ? hero.MaxHp : 0,
                         // D5-H10: Match live HP-evidence rule (Hp > 0 || MaxHp > 0) so a sparse snapshot with
                         // unset Hp=0/MaxHp=0 never masks an alive listed attacker as dead!
                         HasHp = hero != null && (hero.Hp > 0 || hero.MaxHp > 0),
@@ -746,14 +777,20 @@ namespace MonsterPathPredictor.Runtime
                     hasSnapshotPveBossActive: true,
                     snapshotPveBossActive: snapshotPveBossActive,
                     isReplaySnapshotSeek: isReplaySnapshotSeek,
+                    snapshotActorId: snapshotUnitIds.Contains(replayActorId) ? replayActorId : 0,
+                    snapshotUnitIds: snapshotUnitIds,
                     snapshotMonsters: snapshotMonsters,
                     snapshotRoadblocks: snapshotRoadblocks,
                     snapshotLandTypeOverrides: snapshotLandTypeOverrides,
                     snapshotHandCards: snapshotHandCards,
                     snapshotModityNums: snapshotModityNums);
+                if (isReplaySnapshotSeek || (snapshotRound > 0 && snapshotRound < Math.Max(_latestQueuedRound, _roundTracker.LastObservedRound)))
+                    _pendingCombatSnapshotSeq = snapSeq;
                 if (room.LandBuffs != null)
                 {
                     int snapLayoutGen = AtomicRead(ref _layoutGeneration);
+                    var bucket = FindOrCreateDelayedSiteBucketForWriteLocked(matchRoomId, matchStartTime, matchGen, snapLayoutGen);
+                    bucket.SnapshotMapIndex = snapshotMapIndex;
                     ReplaceDelayedSiteFromSnapshotLocked(matchRoomId, matchStartTime, matchGen, snapLayoutGen, snapSeq, snapshotRoadblocks);
                 }
                 if (snapshotRound >= 0)
@@ -854,6 +891,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 if (!CanPublishLocked(entryEpoch)) return;
                 ProbeConsumedSkillMoveTilesLocked();
+                if (isEnd && playerId == _latestQueuedActionStartActorId) _queuedActionMoveEnded = true;
                 long seq = ++_nextEventSeq;
                 if (seq > AtomicRead(ref _latestQueuedMovementSeq)) AtomicWrite(ref _latestQueuedMovementSeq, seq);
                 if (_moveWalkQueue.Count >= MaxQueuedEvents) _moveWalkQueue.Dequeue();
@@ -1217,8 +1255,10 @@ namespace MonsterPathPredictor.Runtime
             int layoutGen = AtomicRead(ref _layoutGeneration);
             lock (_eventOrderLock)
             {
-                if (CanPublishLocked(entryEpoch))
+                if (CanPublishLocked(entryEpoch) && IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen))
                 {
+                    if (mv.End && mv.PlayerId == _latestQueuedActionStartActorId) _queuedActionMoveEnded = true;
+                    AtomicWrite(ref _latestQueuedMovementSeq, ++_nextEventSeq);
                     RecordV13MoveS2CStepsLocked(mv, layoutGen, matchRoomId, matchStartTime, matchGen);
                 }
             }
@@ -1257,6 +1297,23 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        private void ProbeBeforeTurnLocked()
+        {
+            if (IsMainThreadOrUnbound())
+            {
+                ProbeConsumedSkillMoveTilesLocked();
+                return;
+            }
+            // Only the main thread may read the mutable client map. Reserve its ordering slots now.
+            foreach (var watch in _activeSkillMoveWatches)
+            {
+                if (watch.ReservedConsumptionSeq > 0 || watch.RemainingLandIds.Count == 0) continue;
+                watch.ReservedConsumptionSeq = _nextEventSeq + 1;
+                _attrCoalescingEpoch++;
+                _nextEventSeq += watch.RemainingLandIds.Count;
+            }
+        }
+
         private void ProbeConsumedSkillMoveTilesLocked()
         {
             // R10-M1: Never reflect or read mutable client ActionLogic._MoveAttrDict / EffectData off main thread.
@@ -1267,6 +1324,8 @@ namespace MonsterPathPredictor.Runtime
             {
                 var w = _activeSkillMoveWatches[wi];
                 if (w == null || w.RemainingLandIds.Count == 0 || w.RawMsgRef == null) continue;
+                long reservedSeq = w.ReservedConsumptionSeq;
+                w.ReservedConsumptionSeq = 0;
                 bool removedFromClientDict = false;
                 if (w.ObservedInstalledInClient)
                 {
@@ -1333,7 +1392,8 @@ namespace MonsterPathPredictor.Runtime
                     }
                     for (int ni = 0; ni < newlyMissing.Count; ni++)
                     {
-                        long consumedSeq = ++_nextEventSeq;
+                        long consumedSeq = reservedSeq > 0 ? reservedSeq + ni : ++_nextEventSeq;
+                        _attrCoalescingEpoch++;
                         w.ConsumedStampsByLand[newlyMissing[ni].LandId] = new ConsumedTileStamp
                         {
                             OrderSeq = consumedSeq,
@@ -1480,6 +1540,7 @@ namespace MonsterPathPredictor.Runtime
                 ProbeConsumedSkillMoveTilesLocked();
                 bool duringTransLocked = _pendingMapLayoutTransition;
                 int transVerLocked = AtomicRead(ref _mapIndexTransitionVersion);
+                _attrCoalescingEpoch++;
                 long seq = ++_nextEventSeq;
                 if (msg.PlayerId > 0 && entriesByLand.Count > 0)
                 {
@@ -1569,6 +1630,14 @@ namespace MonsterPathPredictor.Runtime
             IngestHeroAttrEffects(attr, allowThiefSteal: true, requireCollectionEpoch: entryEpoch);
         }
 
+        private static long ResolvePlaceRecipient(HeroAttrEffect effect)
+        {
+            var change = effect.Place;
+            if (change == null || change.Place == null || change.Place.NodeId < 0) return 0;
+            long id = change.PlayerId > 0 ? change.PlayerId : effect.PlayerId;
+            return effect.PlayerId <= 0 || id == effect.PlayerId ? id : 0;
+        }
+
         private void IngestHeroAttrEffects(
             UpdateHeroAttrS2C attr,
             bool allowThiefSteal,
@@ -1637,9 +1706,8 @@ namespace MonsterPathPredictor.Runtime
                     else if (ctxMatches && ctx.UnitLandIds.TryGetValue(ownerId, out int snapLand)) stealOwnerLand = snapLand;
                 }
 
-                long placeId = eff.Place != null && eff.Place.PlayerId > 0 ? eff.Place.PlayerId : eff.PlayerId;
-                bool hasPlace = eff.Place != null && eff.Place.Place != null && eff.Place.Place.NodeId >= 0 && placeId > 0 &&
-                                (eff.PlayerId <= 0 || eff.PlayerId == placeId);
+                long placeId = ResolvePlaceRecipient(eff);
+                bool hasPlace = placeId > 0;
                 // Distinguish unavailable FrontNodeIds (null on read failure) from an explicitly empty list (Array.Empty<int>())
                 // so shipped UnitLand.GetNextLandId(emptyList) matches the first valid neighbor!
                 int[] placeFrontIds = null;
@@ -2204,7 +2272,7 @@ namespace MonsterPathPredictor.Runtime
                     item.OrderSeq = overrideOrderSeq > 0 ? overrideOrderSeq : applySeq;
                     item.BaselineCutoffSeq = overrideBaselineCutoffSeq > 0 ? overrideBaselineCutoffSeq : item.Seq;
                     item.FromDeferredEffect = fromDeferredEffect;
-                    item.SnapshotEpoch = _enqueuedFullSnapshotEpoch;
+                    item.SnapshotEpoch = _attrCoalescingEpoch;
                     item.UnitIncarnationEpoch = _enqueuedUnitIncarnationEpoch.TryGetValue(item.UnitId, out long uEp) ? uEp : 0L;
                     if (TryCaptureObservedHeroRefOnMainThread(item.UnitId, out var heroRef))
                     {
@@ -2244,17 +2312,19 @@ namespace MonsterPathPredictor.Runtime
         private void OnFightResolved(FightSnapshot snap)
         {
             int entryEpoch = AtomicRead(ref _collectionEpoch);
+            int handoffEpoch = AtomicRead(ref _matchHandoffEpoch);
             if (!_acceptEvents) return;
-            PublishCombatEvent(snap.BattleId, snap.AttackerPlayerId, snap.DefenderPlayerId, entryEpoch);
+            PublishCombatEvent(snap.BattleId, snap.AttackerPlayerId, snap.DefenderPlayerId, entryEpoch, handoffEpoch);
         }
 
         private void OnBattleUpdate(Battle b)
         {
             int entryEpoch = AtomicRead(ref _collectionEpoch);
+            int handoffEpoch = AtomicRead(ref _matchHandoffEpoch);
             if (!_acceptEvents || b == null) return;
             long atk = b.Attacker != null ? b.Attacker.PlayerId : 0;
             long def = b.Defender != null ? b.Defender.PlayerId : 0;
-            PublishCombatEvent(b.BattleId, atk, def, entryEpoch);
+            PublishCombatEvent(b.BattleId, atk, def, entryEpoch, handoffEpoch);
         }
 
         /// <summary>
@@ -2263,7 +2333,7 @@ namespace MonsterPathPredictor.Runtime
         /// no client dictionary probe), binds match identity + sequenced action/round state + BattleId registration
         /// + queue insertion atomically under <see cref="_eventOrderLock"/>.
         /// </summary>
-        private void PublishCombatEvent(long battleId, long atk, long def, int entryEpoch)
+        private void PublishCombatEvent(long battleId, long atk, long def, int entryEpoch, int handoffEpoch)
         {
             if (!ReplayBoundaryRules.HasValidCombatParticipant(atk, def)) return;
             int layoutGen = AtomicRead(ref _layoutGeneration);
@@ -2275,7 +2345,7 @@ namespace MonsterPathPredictor.Runtime
 
             lock (_eventOrderLock)
             {
-                if (!CanPublishLocked(entryEpoch)) return;
+                if (!CanPublishUnstampedLocked(entryEpoch, handoffEpoch)) return;
                 // R10-M1: Read main-thread published match identity atomically under _eventOrderLock (zero client reads!).
                 long matchRoomId = AtomicRead(ref _matchRoomId);
                 long matchStartTime = AtomicRead(ref _matchStartTime);
@@ -2345,12 +2415,15 @@ namespace MonsterPathPredictor.Runtime
 
                 // R10-M1 + R10-M2: Register generation/match-scoped BattleId and enqueue immediately with ZERO
                 // client reflection/dictionary probes in between so no probe exception can swallow a registered fight!
-                if (!_battleRegistry.TryRegisterFirstReceipt(matchRoomId, matchStartTime, matchGen, battleId)) return;
+                // Snapshot continuity is decided by the ordered drain. Defer registration across that boundary.
+                bool registerAfterSnapshot = _pendingCombatSnapshotSeq > 0;
+                if (!registerAfterSnapshot && !_battleRegistry.TryRegisterFirstReceipt(matchRoomId, matchStartTime, matchGen, battleId)) return;
                 long seq = ++_nextEventSeq;
                 if (_combatQueue.Count >= MaxQueuedEvents) _combatQueue.Dequeue();
                 _combatQueue.Enqueue(new CombatRecord
                 {
                     EventSeq = seq,
+                    RegisterAfterSnapshot = registerAfterSnapshot,
                     BattleId = battleId,
                     CombatOrderSeq = orderSeq,
                     AttackerId = atk,

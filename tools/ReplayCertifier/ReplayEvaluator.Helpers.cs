@@ -572,23 +572,18 @@ namespace MonsterPathPredictor.ReplayCertifier
             try { oriHp = (int)hpObj.OriHp; } catch { }
             try { changeHp = (int)hpObj.ChangeHp; } catch { }
 
-            // R7-F1: Never synthesize a fake cap into nextMaxHp when both currentMaxHp and hpObj.MaxHp are omitted (0);
-            // compute formulaMax locally only for LiveHpFormula.Apply clamping so unknown MaxHp stays 0!
-            if (maxHp > 0) nextMaxHp = maxHp;
-            int formulaMax = maxHp > 0
-                ? maxHp
-                : (nextMaxHp > 0
-                    ? nextMaxHp
-                    : Math.Max(Math.Max(Math.Max(0, currentHp), Math.Max(0, currentHp + Math.Max(0, realChangeHp))), Math.Max(realHp, currHp)));
             if (hasRealFields)
             {
-                nextHp = LiveHpFormula.Apply(currentHp, nextMaxHp, realHp, realChangeHp, formulaMax);
+                // BattleProperty.OnLifeChanged stores the reported cap even when it is zero.
+                nextMaxHp = Math.Max(0, maxHp);
+                nextHp = LiveHpFormula.Apply(currentHp, currentMaxHp, realHp, realChangeHp, maxHp);
                 // Any non-healing eff.Hp payload from a damage cause (including 0-damage shield/Hospital absorption)
                 // is an authentic damage receipt (verified on 1789998148868925 R7 F2047).
                 isDamageReceipt = changeHp <= 0 && realChangeHp <= 0;
             }
             else if (maxHp > 0 || oriHp > 0 || changeHp != 0 || currHp > 0)
             {
+                if (maxHp > 0) nextMaxHp = maxHp;
                 if (maxHp > 0 && oriHp == 0 && changeHp == 0 && currHp == 0)
                 {
                     nextHp = Math.Min(Math.Max(0, currentHp), nextMaxHp);
@@ -629,8 +624,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                     Slot = p.Slot,
                     LandId = p.NodeId,
                     IsAlive = p.Hp > 0,
-                    IsConfirmedAbsent = p.IsConfirmedAbsent,
-                    IsPresenceQuarantined = staleLayout,
+                    IsConfirmedAbsent = p.IsPermanentlyAbsent,
+                    IsPresenceQuarantined = staleLayout || p.AbsorbedByCasterId > 0,
                     IsTargetable = !p.NotSelect && !p.IsConfirmedAbsent && !staleLayout,
                     CanBeAttacked = !p.BuffIds.Contains(1270202) && !p.IsConfirmedAbsent && !staleLayout,
                     Gold = p.Gold,
@@ -733,7 +728,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             return !TryExtractCapOnlyMaxHp(hpObjRaw, out _) && currHp > 0;
         }
 
-        private static bool ApplyAttr(dynamic attr, BoardGraph board, Dictionary<long, UnitSim> players, Dictionary<long, UnitSim> monsters, bool fromSkillMove, long curTurnActor, int curLayoutGen, CertificationSummary summary, out bool curActorLeftTile, Dictionary<int, int> curLandTypes = null, int curRound = 0, Dictionary<long, List<int>> intermediatePriorAtksByMonster = null, HashSet<int> skipHpEffIndices = null, HashSet<int> skipBuffEffIndices = null, int currentFrameIdx = -1)
+        internal static bool ApplyAttr(dynamic attr, BoardGraph board, Dictionary<long, UnitSim> players, Dictionary<long, UnitSim> monsters, bool fromSkillMove, long curTurnActor, int curLayoutGen, CertificationSummary summary, out bool curActorLeftTile, Dictionary<int, int> curLandTypes = null, int curRound = 0, Dictionary<long, List<int>> intermediatePriorAtksByMonster = null, HashSet<int> skipHpEffIndices = null, HashSet<int> skipBuffEffIndices = null, int currentFrameIdx = -1)
         {
             bool thiefStole = false;
             curActorLeftTile = false;
@@ -743,6 +738,11 @@ namespace MonsterPathPredictor.ReplayCertifier
             try { if (attr.Cause != null) rawCauseId = (long)attr.Cause.Id; } catch { }
             int causeSkillId = (rawCauseId >= int.MinValue && rawCauseId <= int.MaxValue) ? (int)rawCauseId : 0;
             SkillMoveKind displacementKind = SkillMoveClassifier.IdentifyActiveDisplacementSkill(causeSkillId);
+            long linglingCaster = 0;
+            if (attrOwner > 0 && (causeSkillId == 12801 || causeSkillId == 12802))
+            {
+                try { if (Convert.ToInt32(attr.Cause.S) == CraneCauseSourceSkill) linglingCaster = attrOwner; } catch { }
+            }
 
             bool actorIsThief = curTurnActor != 0 && attrOwner == curTurnActor &&
                 monsters.TryGetValue(curTurnActor, out var curM) && MonsterClassifier.TryClassifyThief(curM.MonsterType) == true;
@@ -828,43 +828,31 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 catch { }
 
-                if (eff.Hp != null && (skipHpEffIndices == null || !skipHpEffIndices.Contains(effIdx)))
+                // HP and AddMove dispatch to the outer effect recipient, like Gold and CrimeNum.
+                if (target != null && eff.Hp != null && (skipHpEffIndices == null || !skipHpEffIndices.Contains(effIdx)))
                 {
-                    // R7-H1 + R8-H6: Honor positive nested Hp.PlayerId and select LiveHpFormula by schema
-                    // availability (RealHp/RealChangeHp properties exist) so max-HP-only updates (RealHp=0,
-                    // RealChangeHp=0, MaxHp=8, CurrHp=0) never fall through to legacy CurrHp=0 and kill living units!
-                    long hpPid = pid;
-                    try { long nested = (long)eff.Hp.PlayerId; if (nested > 0) hpPid = nested; } catch { }
-                    UnitSim hpTarget = target;
-                    if (hpPid != pid)
+                    int preHpForAzusa = target.Hp;
+                    TryComputeNextHpFromEffect(target.Hp, target.MaxHp, (object)eff.Hp, out int computedHp, out int computedMaxHp, out _);
+                    if (target.IsMonster && target.HeroId == MonsterDiceModel.HeroIdDreamAzusa_1026)
                     {
-                        if (!players.TryGetValue(hpPid, out hpTarget)) monsters.TryGetValue(hpPid, out hpTarget);
+                        int chgVal = 0, rChgVal = 0;
+                        try { chgVal = (int)eff.Hp.ChangeHp; } catch { }
+                        try { rChgVal = (int)eff.Hp.RealChangeHp; } catch { }
+                        int singleHit = Math.Max(Math.Max(-chgVal, -rChgVal), preHpForAzusa - computedHp);
+                        if (singleHit > MonsterDiceModel.DreamSingleHitDisableThreshold)
+                        {
+                            target.AzusaNextTurnDisabled = true;
+                        }
                     }
-                    if (hpTarget != null)
+                    target.MaxHp = computedMaxHp;
+                    target.Hp = computedHp;
+                    if (target.HasAmbiguousHp &&
+                        (computedHp <= 0 ||
+                         (currentFrameIdx > target.AmbiguousHpMinClearAfterFrameIdx &&
+                          IsAuthoritativeAbsoluteHpEffect((object)eff.Hp))))
                     {
-                        int preHpForAzusa = hpTarget.Hp;
-                        TryComputeNextHpFromEffect(hpTarget.Hp, hpTarget.MaxHp, (object)eff.Hp, out int computedHp, out int computedMaxHp, out _);
-                        if (hpTarget.IsMonster && hpTarget.HeroId == MonsterDiceModel.HeroIdDreamAzusa_1026)
-                        {
-                            int chgVal = 0, rChgVal = 0;
-                            try { chgVal = (int)eff.Hp.ChangeHp; } catch { }
-                            try { rChgVal = (int)eff.Hp.RealChangeHp; } catch { }
-                            int singleHit = Math.Max(Math.Max(-chgVal, -rChgVal), preHpForAzusa - computedHp);
-                            if (singleHit > MonsterDiceModel.DreamSingleHitDisableThreshold)
-                            {
-                                hpTarget.AzusaNextTurnDisabled = true;
-                            }
-                        }
-                        hpTarget.MaxHp = computedMaxHp;
-                        hpTarget.Hp = computedHp;
-                        if (hpTarget.HasAmbiguousHp &&
-                            (computedHp <= 0 ||
-                             (currentFrameIdx > hpTarget.AmbiguousHpMinClearAfterFrameIdx &&
-                              IsAuthoritativeAbsoluteHpEffect((object)eff.Hp))))
-                        {
-                            hpTarget.HasAmbiguousHp = false;
-                            hpTarget.AmbiguousHpMinClearAfterFrameIdx = -1;
-                        }
+                        target.HasAmbiguousHp = false;
+                        target.AmbiguousHpMinClearAfterFrameIdx = -1;
                     }
                 }
                 if (target != null && eff.Gold != null)
@@ -877,34 +865,32 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (target != null && eff.NotSelect != null) target.NotSelect = (bool)eff.NotSelect.NotSelect;
                 try
                 {
-                    if (eff.AddMove != null)
-                    {
-                        long amPid = pid;
-                        try { long nested = (long)eff.AddMove.PlayerId; if (nested > 0) amPid = nested; } catch { }
-                        if (players.TryGetValue(amPid, out var amTarget) || monsters.TryGetValue(amPid, out amTarget))
-                        {
-                            amTarget.ExtraAddMove = (int)eff.AddMove.CurrAddMove;
-                        }
-                    }
+                    if (target != null && eff.AddMove != null)
+                        target.ExtraAddMove = (int)eff.AddMove.CurrAddMove;
                 }
                 catch { }
                 if (eff.Disappear != null)
                 {
                     long disPid = pid;
                     try { long nested = (long)eff.Disappear.PlayerId; if (nested > 0) disPid = nested; } catch { }
-                    if (monsters.TryGetValue(disPid, out var disMonster))
+                    if ((linglingCaster == 0 || pid <= 0 || pid == disPid) &&
+                        (monsters.TryGetValue(disPid, out var hidden) || players.TryGetValue(disPid, out hidden)))
                     {
-                        disMonster.Hp = 0;
-                        disMonster.HasAmbiguousHp = false;
-                        disMonster.AmbiguousHpMinClearAfterFrameIdx = -1;
-                        disMonster.IsConfirmedAbsent = true;
-                    }
-                    else if (players.TryGetValue(disPid, out var disPlayer))
-                    {
-                        disPlayer.Hp = 0;
-                        disPlayer.HasAmbiguousHp = false;
-                        disPlayer.AmbiguousHpMinClearAfterFrameIdx = -1;
-                        disPlayer.IsConfirmedAbsent = true;
+                        // Absorption temporarily hides this incarnation. A real despawn is irreversible.
+                        if (!hidden.IsPermanentlyAbsent)
+                            hidden.AbsorbedByCasterId = linglingCaster;
+                        hidden.IsConfirmedAbsent = true;
+                        if (linglingCaster == 0)
+                        {
+                            hidden.Hp = 0;
+                            hidden.HasAmbiguousHp = false;
+                            hidden.AmbiguousHpMinClearAfterFrameIdx = -1;
+                        }
+                        else
+                        {
+                            hidden.PendingDisplacementHops.Clear();
+                            hidden.PendingSkillMoveKind = SkillMoveKind.None;
+                        }
                     }
                 }
 
@@ -970,6 +956,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                     {
                         summary?.RecordIllegalMoveEdge($"{summary.RequestedReplayId} ApplyAttr.Place(fromSkillMove={fromSkillMove},cause={rawCauseId}) unit={placeTarget.Id}(m={placeTarget.IsMonster},h={placeTarget.HeroId}) {oldNode}->{newNode}");
                         continue;
+                    }
+
+                    if (placeTarget.AbsorbedByCasterId > 0)
+                    {
+                        if (newNode < 0 || eff.Disappear != null || linglingCaster != placeTarget.AbsorbedByCasterId ||
+                            (pid > 0 && pid != placePid)) continue;
+                        placeTarget.AbsorbedByCasterId = 0;
+                        placeTarget.IsConfirmedAbsent = false;
                     }
 
                     bool layoutChangedForTarget = newNode >= 0 && placeTarget.LayoutGeneration != curLayoutGen;
@@ -1046,20 +1040,22 @@ namespace MonsterPathPredictor.ReplayCertifier
                             placeTarget.PendingSkillMovePushFromId = -1;
                             if (displacementKind == SkillMoveKind.LinglingPush)
                             {
-                                // Unified predecessor priority matching Runtime MonsterStateTracker:
-                                // (1) existing confirmed Lingling direction on duplicate same-tile Place,
-                                // (2) previous tile when tileChanged on same layout,
-                                // (3) valid in-board protocol BackNodeId != newNode,
-                                // (4) fallback to caster position.
-                                int pushOrigin = (tileChanged && !layoutChangedForTarget)
-                                    ? oldNode
-                                    : (newBack >= 0 && newBack != newNode && board != null && board.Contains(newBack) ? newBack : -1);
-                                int casterLand = players.TryGetValue(attrOwner, out var casterUnit) && casterUnit.LayoutGeneration == curLayoutGen
-                                    ? casterUnit.NodeId
-                                    : -1;
-                                SkillMoveClassifier.InferLinglingPushDirection(board, pushOrigin, newNode, casterLand, out int pushDir, out int pushFrom);
-                                placeTarget.PendingSkillMovePushDirId = pushDir;
-                                placeTarget.PendingSkillMovePushFromId = pushFrom;
+                                // Match the runtime's direct incoming edge before inferring from a possibly multi-hop origin.
+                                bool validBack = newBack >= 0 && newBack != newNode && board != null && board.Contains(newBack);
+                                if (validBack && board.IsValidNeighbor(newBack, newNode))
+                                {
+                                    placeTarget.PendingSkillMovePushFromId = newBack;
+                                    var forward = board.GetForwardNeighbors(newNode, newBack);
+                                    if (forward.Count == 1) placeTarget.PendingSkillMovePushDirId = forward[0];
+                                }
+                                else
+                                {
+                                    int origin = tileChanged && !layoutChangedForTarget && oldNode >= 0 ? oldNode : validBack ? newBack : -1;
+                                    int casterLand = players.TryGetValue(attrOwner, out var casterUnit) && casterUnit.LayoutGeneration == curLayoutGen
+                                        ? casterUnit.NodeId : -1;
+                                    SkillMoveClassifier.InferLinglingPushDirection(board, origin, newNode, casterLand,
+                                        out placeTarget.PendingSkillMovePushDirId, out placeTarget.PendingSkillMovePushFromId);
+                                }
                             }
                         }
                     }
@@ -1406,7 +1402,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                     {
                         dynamic hp = hpRaw;
                         long hpPid = effPid;
-                        try { long nested = (long)hp.PlayerId; if (nested > 0) hpPid = nested; } catch { }
                         int oriHp = 0, currHp = 0, chg = 0, rChg = 0, realHp = 0, maxHp = 0;
                         bool hasReal = HasRealHpSchema(hpRaw);
                         try { oriHp = (int)hp.OriHp; } catch { }
@@ -1940,7 +1935,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (hpRaw == null) continue;
 
                 long hpPid = (long)eff.PlayerId;
-                try { long nested = (long)((dynamic)hpRaw).PlayerId; if (nested > 0) hpPid = nested; } catch { }
                 int baseHp, baseMax;
                 int craneMax = 0;
                 List<(int FrameIdx, int EffIdx, int CapMaxHp)> pendCaps = null;
@@ -2156,7 +2150,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (hpRaw != null)
                 {
                     long hpPid = (long)eff.PlayerId;
-                    try { long nested = (long)((dynamic)hpRaw).PlayerId; if (nested > 0) hpPid = nested; } catch { }
                     frameHpByVictim ??= new Dictionary<long, List<(int, int, object)>>(4);
                     if (!frameHpByVictim.TryGetValue(hpPid, out var hList))
                     {
@@ -2281,7 +2274,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                     {
                         dynamic hp = hpRaw;
                         long hpPid = (long)eff.PlayerId;
-                        try { long nested = (long)hp.PlayerId; if (nested > 0) hpPid = nested; } catch { }
                         if (stagedByVictim != null && stagedByVictim.TryGetValue(hpPid, out var dupSt))
                         {
                             dupSt.Blocked = true;

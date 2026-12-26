@@ -222,7 +222,7 @@ namespace MonsterPathPredictor.ReplayCertifier
 
             if (!opts.SelfTest && ReportWriter.HaveConflictingOutputPaths(opts.JsonOut, opts.MdOut))
             {
-                error = "ERROR: --json-out and --md-out must not resolve to the same path or ancestor/descendant paths.";
+                error = "ERROR: --json-out, --md-out and report journal paths must be distinct and cannot be ancestors of each other.";
                 return false;
             }
 
@@ -1185,15 +1185,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                             ? Directory.GetLastWriteTimeUtc(pinnedRoot).Ticks
                             : -1;
 
-                        // R9-M6 + R10-M4: Full directory scan runs on first check, lock-gen/mtime change, or nested subdirs;
-                        // even when skipped, re-stat tracked paths (including 0-byte placeholders!) and revalidate digests
-                        // for known-bad recovery destinations under the publish lock!
+                        // Generation and root mtime can avoid directory enumeration, but never prove file contents unchanged.
                         bool needsFullScan = !invState.HasScanned ||
                                              invState.HasNestedSubdirs ||
                                              diskGen < 0 ||
                                              diskGen != invState.LastLockGen ||
                                              curRootTicks != invState.LastRootWriteTicks;
-                        RefreshDiskCacheInventoryLocked(pinnedRoot, decoder, invState, needsFullScan, knownBadRecoverySigs);
+                        RefreshDiskCacheInventoryLocked(pinnedRoot, decoder, invState, needsFullScan);
                         if (!crossProcLock.VerifyPinnedRootUnchanged())
                         {
                             writeFailed = true;
@@ -1347,6 +1345,17 @@ namespace MonsterPathPredictor.ReplayCertifier
             // metadata and SHA-256 digest come from the exact same file revision!
             using var fs = new FileStream(canonPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             long ticks = File.GetLastWriteTimeUtc(fs.SafeFileHandle).Ticks;
+            // Stream the common unchanged case without allocating a replay-sized buffer.
+            if (fs.CanSeek && previousIfUnchanged is { IsValid: true } && fs.Length == previousIfUnchanged.Length)
+            {
+                string digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(fs));
+                if (string.Equals(digest, previousIfUnchanged.RawSha256, StringComparison.Ordinal))
+                {
+                    previousIfUnchanged.LastWriteTicks = ticks;
+                    return previousIfUnchanged;
+                }
+                fs.Position = 0;
+            }
             using var ms = new MemoryStream(fs.CanSeek && fs.Length > 0 && fs.Length <= int.MaxValue ? (int)fs.Length : 0);
             fs.CopyTo(ms);
             byte[] extBytes = ms.ToArray();
@@ -1361,17 +1370,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                     : string.Empty
             };
             if (extBytes.Length == 0) return entry;
-            if (previousIfUnchanged != null &&
-                previousIfUnchanged.IsValid &&
-                previousIfUnchanged.Length == entry.Length &&
-                string.Equals(previousIfUnchanged.RawSha256, entry.RawSha256, StringComparison.Ordinal))
-            {
-                entry.IsValid = true;
-                entry.CanonicalStreamSha256 = previousIfUnchanged.CanonicalStreamSha256;
-                entry.VerifiedReplayId = previousIfUnchanged.VerifiedReplayId;
-                entry.LegacyMatchIdentity = previousIfUnchanged.LegacyMatchIdentity;
-                return entry;
-            }
             string extVerifiedId = null, extLegacyId = null, extCanonSha = null;
             if (decoder != null && !ReplayEvaluator.HasValidFrameStream(extBytes, decoder, replayId, out extVerifiedId, out extLegacyId, out extCanonSha))
             {
@@ -1388,8 +1386,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             string cacheRootDir,
             IProtocolDecoder decoder,
             PublishDiskInventoryState invState,
-            bool fullScan,
-            IReadOnlyDictionary<string, (long Length, long LastWriteTicks, string RawSha256)> knownBadRecoverySigs = null)
+            bool fullScan)
         {
             if (string.IsNullOrWhiteSpace(cacheRootDir) || !Directory.Exists(cacheRootDir))
             {
@@ -1399,48 +1396,14 @@ namespace MonsterPathPredictor.ReplayCertifier
 
             if (!fullScan)
             {
-                // Fast path: re-stat tracked entries (including 0-byte placeholders!) without enumerating directory
-                // so in-place fills, rewrites, and deletions immediately update/retire per-path disk identities!
-                List<string> removedPaths = null;
-                List<(string Path, string ReplayId, DiskCacheFileEntry Prev)> changedPaths = null;
-                foreach (var kv in invState.EntriesByPath)
+                // External writers may preserve both length and timestamps. Verify each tracked digest
+                // under the publication lock, reusing decoded identities only on a byte-for-byte match.
+                foreach (var path in invState.EntriesByPath.Keys.ToArray())
                 {
-                    try
-                    {
-                        var fi = new FileInfo(kv.Key);
-                        if (!fi.Exists)
-                        {
-                            removedPaths ??= new List<string>();
-                            removedPaths.Add(kv.Key);
-                            continue;
-                        }
-                        bool isKnownBadCandidate = knownBadRecoverySigs != null && knownBadRecoverySigs.ContainsKey(kv.Key);
-                        if (fi.Length != kv.Value.Length ||
-                            fi.LastWriteTimeUtc.Ticks != kv.Value.LastWriteTicks ||
-                            isKnownBadCandidate)
-                        {
-                            changedPaths ??= new List<(string, string, DiskCacheFileEntry)>();
-                            changedPaths.Add((kv.Key, kv.Value.ReplayId, kv.Value));
-                        }
-                    }
-                    catch
-                    {
-                        removedPaths ??= new List<string>();
-                        removedPaths.Add(kv.Key);
-                    }
-                }
-                if (removedPaths != null)
-                {
-                    for (int i = 0; i < removedPaths.Count; i++) invState.EntriesByPath.Remove(removedPaths[i]);
-                }
-                if (changedPaths != null)
-                {
-                    for (int i = 0; i < changedPaths.Count; i++)
-                    {
-                        var (p, rid, prev) = changedPaths[i];
-                        try { invState.EntriesByPath[p] = ComputeDiskCacheFileEntry(p, rid, decoder, prev); }
-                        catch { invState.EntriesByPath.Remove(p); }
-                    }
+                    var previous = invState.EntriesByPath[path];
+                    try { invState.EntriesByPath[path] = ComputeDiskCacheFileEntry(path, previous.ReplayId, decoder, previous); }
+                    catch (FileNotFoundException) { invState.EntriesByPath.Remove(path); }
+                    catch (DirectoryNotFoundException) { invState.EntriesByPath.Remove(path); }
                 }
                 return;
             }
@@ -1482,10 +1445,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         invState.EntriesByPath.Remove(canonExt);
                         continue;
                     }
-                    // R10-M4: Retain 0-byte placeholders in EntriesByPath so filling them in place without
-                    // bumping parent directory mtime is caught on subsequent fast-path re-stats!
-                    // On fullScan, verify content SHA-256 (reusing decoded metadata if raw SHA-256 matches)
-                    // so same-length, same-mtime replacements NEVER reuse stale identity data!
+                    // Track empty placeholders too, so subsequent in-place fills are detected.
                     invState.EntriesByPath.TryGetValue(canonExt, out var prevEntry);
                     invState.EntriesByPath[canonExt] = ComputeDiskCacheFileEntry(canonExt, extId, decoder, prevEntry);
                 }

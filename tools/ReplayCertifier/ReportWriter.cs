@@ -483,9 +483,12 @@ namespace MonsterPathPredictor.ReplayCertifier
             var conflictCmp = (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
                 ? StringComparison.OrdinalIgnoreCase
                 : StringComparison.Ordinal;
-            return AreSameOutputPath(pathA, pathB) ||
-                   IsPathInsideDirectory(pathA, pathB, conflictCmp) ||
-                   IsPathInsideDirectory(pathB, pathA, conflictCmp);
+            bool Conflicts(string a, string b) => AreSameOutputPath(a, b) ||
+                IsPathInsideDirectory(a, b, conflictCmp) || IsPathInsideDirectory(b, a, conflictCmp);
+
+            // Recovery probes both output names for journals before the next publication.
+            return Conflicts(pathA, pathB) || Conflicts(GetReportPairJournalPath(pathA), pathB) ||
+                Conflicts(GetReportPairJournalPath(pathB), pathA);
         }
 
         public static void ValidateWritableReportPath(string path, string label)
@@ -527,10 +530,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                 string actualSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(actual));
                 return string.Equals(actualSha, expectedSha256, StringComparison.Ordinal);
             }
-            catch
-            {
-                return false;
-            }
+            // Absence is a non-match. An unreadable file has unknown ownership and must be retried.
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
         }
 
         private sealed class ReportPublishTarget
@@ -595,7 +597,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
         }
 
-        private static void RollBackSingleTarget(
+        private static bool RollBackSingleTarget(
             string finalPath,
             string bakPath,
             long expectedLength,
@@ -614,14 +616,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (!File.Exists(finalPath))
                     {
                         Console.Error.WriteLine($"WARN: Report rollback preserved external deletion of {finalPath} (prior backup kept at {bakPath}).");
-                        return;
+                        return true;
                     }
 
                     // R10-L2: Identify our own output by exact staged byte length + SHA-256 (not decoded string!).
                     if (!MatchesStagedBytesExact(finalPath, expectedLength, expectedSha256))
                     {
                         Console.Error.WriteLine($"WARN: Report rollback preserved external update at {finalPath} (prior backup kept at {bakPath}).");
-                        return;
+                        return true;
                     }
 
                     try
@@ -635,7 +637,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         if (!File.Exists(finalPath) && File.Exists(bakPath))
                             try { File.Move(bakPath, finalPath, overwrite: false); } catch { }
                         Console.Error.WriteLine($"WARN: Report rollback replace failed for {finalPath}: {rbEx.Message}");
-                        return;
+                        return false;
                     }
 
                     if (MatchesStagedBytesExact(rbBak, expectedLength, expectedSha256))
@@ -660,6 +662,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             if (!File.Exists(finalPath) && File.Exists(rbBak))
                                 try { File.Move(rbBak, finalPath, overwrite: false); } catch { }
                             Console.Error.WriteLine($"WARN: Failed to restore external report at {finalPath}: {restoreEx.Message} (copies: {rbBak}, {rb2Bak})");
+                            return false;
                         }
                     }
                 }
@@ -669,7 +672,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (!MatchesStagedBytesExact(finalPath, expectedLength, expectedSha256))
                     {
                         Console.Error.WriteLine($"WARN: Report rollback did not delete externally updated {finalPath}.");
-                        return;
+                        return true;
                     }
                     File.Move(finalPath, rbBak, overwrite: false);
                     if (MatchesStagedBytesExact(rbBak, expectedLength, expectedSha256))
@@ -679,13 +682,19 @@ namespace MonsterPathPredictor.ReplayCertifier
                     else if (File.Exists(rbBak))
                     {
                         try { File.Move(rbBak, finalPath, overwrite: false); }
-                        catch { Console.Error.WriteLine($"WARN: Preserved external report copy at {rbBak}."); }
+                        catch
+                        {
+                            Console.Error.WriteLine($"WARN: Preserved external report copy at {rbBak}.");
+                            return false;
+                        }
                     }
                 }
+                return true;
             }
             catch (Exception ex)
             {
                 Console.Error.WriteLine($"WARN: Report rollback error for {finalPath}: {ex.Message}");
+                return false;
             }
         }
 
@@ -728,7 +737,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 catch (Exception ex)
                 {
                     Console.Error.WriteLine($"WARN: Failed to read interrupted report pair journal {jPath}: {ex.Message}");
-                    continue;
+                    throw;
                 }
                 if (journal == null || journal.Version != 1 || journal.Targets == null || journal.Targets.Count == 0)
                 {
@@ -772,19 +781,21 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (hasBak && hasTmp && !File.Exists(e.FinalPath))
                     {
                         // Interrupted File.Replace (1177) on this exact target: restore prior report from backup.
-                        try { File.Move(e.BakPath, e.FinalPath, overwrite: false); } catch { }
+                        File.Move(e.BakPath, e.FinalPath, overwrite: false);
                     }
                     else if (hasBak)
                     {
-                        RollBackSingleTarget(e.FinalPath, e.BakPath, e.ContentLength, e.ContentSha256, replacedExisting: true);
+                        if (!RollBackSingleTarget(e.FinalPath, e.BakPath, e.ContentLength, e.ContentSha256, replacedExisting: true))
+                            throw new IOException($"Report rollback incomplete for {e.FinalPath}. Retry with journal {jPath}.");
                     }
                     else if (!e.ExistedBeforeCommit && File.Exists(e.FinalPath))
                     {
-                        RollBackSingleTarget(e.FinalPath, null, e.ContentLength, e.ContentSha256, replacedExisting: false);
+                        if (!RollBackSingleTarget(e.FinalPath, null, e.ContentLength, e.ContentSha256, replacedExisting: false))
+                            throw new IOException($"Report rollback incomplete for {e.FinalPath}. Retry with journal {jPath}.");
                     }
                     try { if (hasTmp && File.Exists(e.TmpPath)) File.Delete(e.TmpPath); } catch { }
                 }
-                try { File.Delete(jPath); } catch { }
+                File.Delete(jPath);
                 reconciledAny = true;
             }
             return reconciledAny;
@@ -883,6 +894,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             int committedCount = 0;
             string pairJournalPath = targets.Count >= 2 ? GetReportPairJournalPath(targets[0].FinalPath) : null;
             bool wroteJournal = false;
+            bool rollbackComplete = true;
             try
             {
                 ReconcileInterruptedReportPairTxLocked(targets);
@@ -943,7 +955,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 for (int i = committedCount - 1; i >= 0; i--)
                 {
                     var item = targets[i];
-                    RollBackSingleTarget(item.FinalPath, item.BakPath, item.ContentBytes.Length, item.ContentSha256, item.ReplacedExisting);
+                    rollbackComplete &= RollBackSingleTarget(item.FinalPath, item.BakPath, item.ContentBytes.Length, item.ContentSha256, item.ReplacedExisting);
                 }
                 // Restrict missing-path restoration STRICTLY to the particular replacement known to have failed!
                 if (committedCount < targets.Count)
@@ -954,9 +966,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                         if (!File.Exists(failed.FinalPath) && File.Exists(failed.BakPath))
                             File.Move(failed.BakPath, failed.FinalPath, overwrite: false);
                     }
-                    catch { }
+                    catch { rollbackComplete = false; }
                 }
-                if (wroteJournal)
+                if (wroteJournal && rollbackComplete)
                 {
                     try { if (File.Exists(pairJournalPath)) File.Delete(pairJournalPath); } catch { }
                 }
@@ -964,7 +976,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
             finally
             {
-                for (int i = 0; i < targets.Count; i++)
+                for (int i = 0; rollbackComplete && i < targets.Count; i++)
                 {
                     try { if (File.Exists(targets[i].TmpPath)) File.Delete(targets[i].TmpPath); } catch { }
                 }
@@ -982,7 +994,7 @@ namespace MonsterPathPredictor.ReplayCertifier
         {
             if (HaveConflictingOutputPaths(jsonOut, mdOut))
             {
-                throw new ArgumentException("JSON and Markdown output paths must not resolve to the same file or ancestor/descendant paths.");
+                throw new ArgumentException("JSON, Markdown and report journal paths must be distinct and cannot be ancestors of each other.");
             }
             ValidateWritableReportPath(jsonOut, "JSON");
             ValidateWritableReportPath(mdOut, "Markdown");

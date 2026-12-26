@@ -52,7 +52,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             public List<int> AtkHistory;
         }
 
-        private sealed class UnitSim
+        internal sealed class UnitSim
         {
             public long Id;
             public int Slot;
@@ -90,6 +90,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             public int CrimeBuffProgress;
             public bool NotSelect;
             public bool IsConfirmedAbsent;
+            public long AbsorbedByCasterId;
+            public bool IsPermanentlyAbsent => IsConfirmedAbsent && AbsorbedByCasterId == 0;
             public int LayoutGeneration;
             public int Incarnation;
             public List<(int From, int To)> PendingDisplacementHops = new();
@@ -480,10 +482,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                             ValidateUnitPlacement(u, "SyncRoom.Monster");
                             if (sameInc)
                             {
-                                // R7-H4 + R8-H2 + R8-H4 + R10-H1 + v1.3 + V13-R1-H10: Preserve Warden reveal, BossTargetLockState,
-                                // original spawn fingerprint/fields, same-HeroId displacement/skill tags, and (strictly on
-                                // continuous forward snapshots!) round-scaled LiveAttack and 1026 next-turn disable!
-                                if (mm.WardenRevealed) u.WardenRevealed = true;
+                                // A rewind takes Warden reveal from the incoming buff snapshot alone.
+                                if (preserveLiveRuntimeHints && mm.WardenRevealed) u.WardenRevealed = true;
                                 bool allowHintsForThisMonster = preserveLiveRuntimeHints &&
                                     (excludedLiveHintMonsterIds == null || !excludedLiveHintMonsterIds.Contains(mid));
                                 if (allowHintsForThisMonster && mm.HasLiveAttack)
@@ -944,6 +944,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                          (snapRound == curRound && actedActorsThisRound.Contains(snapActor)));
                     bool isSameRoundRewind = isDifferentEarlierActorRewind || isSameActorStateRewind;
                     bool isAnySeek = isBackwardSeek || isSameRoundRewind;
+                    if (isAnySeek) battleRegistry.Reset();
                     bool preserveLiveHints = !isAnySeek && snapRound >= lastSnapshotRound;
                     HashSet<long> excludedHintIds =
                         (preserveLiveHints && sameActorSnap && regressedHintIds != null && regressedHintIds.Count > 0)

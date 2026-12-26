@@ -477,6 +477,16 @@ namespace MonsterPathPredictor.ReplayCertifier
             return 0;
         }
 
+        private static (bool IsTaunted, long TargetId) ResolveTaunt(UnitSim m, Dictionary<long, UnitSim> players, int curLayoutGen)
+        {
+            if (!m.BuffIds.Contains(10011)) return (false, 0);
+            if (m.TauntSkillId < 10000) return (true, 0);
+            int casterHeroId = m.TauntSkillId / 100;
+            var caster = players.Values.FirstOrDefault(p => p.Hp > 0 && !p.IsConfirmedAbsent &&
+                p.LayoutGeneration == curLayoutGen && p.HeroId == casterHeroId);
+            return (true, caster?.Id ?? 0);
+        }
+
         private static void ScoreForkDecision(
             UnitSim m, bool isNormalAggro, bool isThief, int curTile, int fromTile, int nextTile,
             string replayId, int mapId, int curRound, int fi, BoardGraph board, int curLayoutGen, int turnSeq,
@@ -508,16 +518,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
             }
 
-            bool isTaunted = m.BuffIds.Contains(10011);
-            long tauntTargetId = 0;
-            if (isTaunted && m.TauntSkillId >= 10000)
-            {
-                int casterHeroId = m.TauntSkillId / 100;
-                var caster = players.Values.FirstOrDefault(p => p.Hp > 0 && !p.IsConfirmedAbsent && p.LayoutGeneration == curLayoutGen && p.HeroId == casterHeroId);
-                if (caster != null) tauntTargetId = caster.Id;
-            }
+            var (isTaunted, tauntTargetId) = ResolveTaunt(m, players, curLayoutGen);
 
-            bool anyPlayerHasTrueCulprit = players.Values.Any(p => !p.IsConfirmedAbsent && p.BuffIds.Contains(10671302));
+            bool anyPlayerHasTrueCulprit = players.Values.Any(p => !p.IsPermanentlyAbsent && p.BuffIds.Contains(10671302));
             bool requiresCrimeTarget = MonsterProjectionRules.RequiresCrimeTarget(
                 m.HeroId,
                 m.WardenRevealed,

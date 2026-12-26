@@ -434,7 +434,8 @@ namespace MonsterPathPredictor.Core
             var altSummary = LandingThreatPredictor.EvaluateCandidate(
                 board, altMonsters, players, localPlayerId, target.CurrentLandId,
                 LandingThreatPredictor.DefaultMaxDisplayEntries, threatRosterIncomplete: false, altCtx);
-            if (LandingThreatPredictor.IsStrictlyHigherCandidateThreat(altSummary, summary))
+            if (altSummary?.HasUnresolvedThreats == true ||
+                LandingThreatPredictor.IsStrictlyHigherCandidateThreat(altSummary, summary))
             {
                 return summary.WithUnresolvedQualification(
                     LandingThreatPredictor.DefaultMaxDisplayEntries,

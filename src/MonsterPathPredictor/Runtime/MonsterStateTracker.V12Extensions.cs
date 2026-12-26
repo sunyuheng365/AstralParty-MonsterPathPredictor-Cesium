@@ -14,6 +14,10 @@ namespace MonsterPathPredictor.Runtime
     {
         private struct LandBuffNodeDelta
         {
+            public int SourceMapIndex;
+            public int TransitionVersion;
+            public bool DuringTransition;
+            public long EventSeq;
             public int NodeId;
             public TileStopFlags ForcedStopFlags;
             public int BrewHealTotal;
@@ -143,7 +147,7 @@ namespace MonsterPathPredictor.Runtime
                         int n = staleNodes[i];
                         b.LastSeqByNode.Remove(n);
                         b.UidsByNode.Remove(n);
-                        b.LastTransitionVerByNode.Remove(n);
+                        b.LatestDeltaByNode.Remove(n);
                     }
                 }
                 List<int> unsequencedUids = null;
@@ -161,7 +165,7 @@ namespace MonsterPathPredictor.Runtime
                     {
                         int n = unsequencedUids[i];
                         b.UidsByNode.Remove(n);
-                        b.LastTransitionVerByNode.Remove(n);
+                        b.LatestDeltaByNode.Remove(n);
                     }
                 }
                 if (b.LastSeqByNode.Count == 0 && b.UidsByNode.Count == 0 && b.LastAuthoritativeSnapshotSeq == 0)
@@ -203,7 +207,13 @@ namespace MonsterPathPredictor.Runtime
                 if (d.NodeId < 0) continue;
                 if (bucket.LastSeqByNode.TryGetValue(d.NodeId, out long prevSeq) && eventSeq > 0 && eventSeq < prevSeq)
                     continue;
-                bucket.LastTransitionVerByNode[d.NodeId] = curTransVer;
+                d.TransitionVersion = curTransVer;
+                d.DuringTransition = _pendingMapLayoutTransition;
+                d.SourceMapIndex = d.DuringTransition && _pendingTargetMapIndex >= 0
+                    ? _pendingTargetMapIndex
+                    : (!d.DuringTransition && _capturedMapIndex >= 0 ? _capturedMapIndex : bucket.SnapshotMapIndex);
+                d.EventSeq = eventSeq;
+                bucket.LatestDeltaByNode[d.NodeId] = d;
                 if (eventSeq > 0) bucket.LastSeqByNode[d.NodeId] = eventSeq;
                 if (d.DelayedSite250001Uids != null && d.DelayedSite250001Uids.Count > 0)
                     bucket.UidsByNode[d.NodeId] = new List<long>(d.DelayedSite250001Uids);
@@ -316,6 +326,13 @@ namespace MonsterPathPredictor.Runtime
             return false;
         }
 
+        private bool CanPromoteLandDeltaLocked(LandBuffNodeDelta delta, int mapIndex, int ackVersion)
+        {
+            if (mapIndex >= 0 && delta.SourceMapIndex != mapIndex) return false;
+            return !delta.DuringTransition || (delta.TransitionVersion <= ackVersion &&
+                !_canceledMapTransitionVersions.Contains(delta.TransitionVersion));
+        }
+
         private void MergeNewerDelayedSiteDeltasIntoTargetLayoutLocked(
             long roomId,
             long startTime,
@@ -340,24 +357,12 @@ namespace MonsterPathPredictor.Runtime
                     int nodeId = seqKv.Key;
                     long nodeSeq = seqKv.Value;
                     if (nodeSeq <= baselineSeq) continue;
-                    if (src.LastTransitionVerByNode.TryGetValue(nodeId, out int nodeTransVer) && nodeTransVer >= 0)
-                    {
-                        if (_canceledMapTransitionVersions.Contains(nodeTransVer))
-                            continue;
-                        if (maxAckedTransitionVer >= 0 && nodeTransVer > maxAckedTransitionVer)
-                            continue;
-                        if (targetMapIndex >= 0 &&
-                            _mapTransitionTargetHistoryByVersion.TryGetValue(nodeTransVer, out int nodeTargetMap) &&
-                            nodeTargetMap >= 0 && nodeTargetMap != targetMapIndex)
-                        {
-                            continue;
-                        }
-                    }
+                    if (!src.LatestDeltaByNode.TryGetValue(nodeId, out var delta) || delta.EventSeq != nodeSeq ||
+                        !CanPromoteLandDeltaLocked(delta, targetMapIndex, maxAckedTransitionVer)) continue;
                     if (targetBucket.LastSeqByNode.TryGetValue(nodeId, out long curTargetSeq) && curTargetSeq >= nodeSeq)
                         continue;
                     targetBucket.LastSeqByNode[nodeId] = nodeSeq;
-                    if (src.LastTransitionVerByNode.TryGetValue(nodeId, out int copyVer))
-                        targetBucket.LastTransitionVerByNode[nodeId] = copyVer;
+                    targetBucket.LatestDeltaByNode[nodeId] = delta;
                     if (src.UidsByNode.TryGetValue(nodeId, out var uids) && uids != null && uids.Count > 0)
                         targetBucket.UidsByNode[nodeId] = new List<long>(uids);
                     else
@@ -397,6 +402,8 @@ namespace MonsterPathPredictor.Runtime
                     if (!promoted.LastSeqByNode.TryGetValue(nodeId, out long curSeq) || seq >= curSeq)
                     {
                         promoted.LastSeqByNode[nodeId] = seq;
+                        if (b.LatestDeltaByNode.TryGetValue(nodeId, out var delta))
+                            promoted.LatestDeltaByNode[nodeId] = delta;
                         if (b.UidsByNode.TryGetValue(nodeId, out var uids) && uids != null && uids.Count > 0)
                             promoted.UidsByNode[nodeId] = new List<long>(uids);
                         else
@@ -800,7 +807,7 @@ namespace MonsterPathPredictor.Runtime
             if (!preserveCdForFollowingFullSnapshot)
             {
                 _skillCooldownTracker.Reset();
-                _lastMonsterIncarnationByUnit.Clear();
+                if (!isInferredReconnect) _lastMonsterIncarnationByUnit.Clear();
             }
             else if (isReplaySnapshotSeek && snapshotRound > 0)
             {
@@ -1321,6 +1328,15 @@ namespace MonsterPathPredictor.Runtime
                     // Merge any newer post-snapshot 1013 deltas (both additions and per-node removals/tombstones)
                     // scoped to the acknowledged target map transition so promotion never resurrects cleared sites or drops new ones!
                     MergeNewerDelayedSiteDeltasIntoTargetLayoutLocked(_matchRoomId, _matchStartTime, curMatchGen, targetLayoutGen, _pendingSnapshotDelayedSite250001Seq, targetMapIndex, maxAckedVer);
+                    var promoted = FindOrCreateDelayedSiteBucketForWriteLocked(_matchRoomId, _matchStartTime, curMatchGen, targetLayoutGen);
+                    foreach (var delta in promoted.LatestDeltaByNode.Values)
+                    {
+                        if (delta.EventSeq <= _pendingSnapshotDelayedSite250001Seq ||
+                            !CanPromoteLandDeltaLocked(delta, targetMapIndex, maxAckedVer)) continue;
+                        // Zero values are authoritative removals too.
+                        _protocolRoadblockByLand[delta.NodeId] = delta.ForcedStopFlags;
+                        _protocolBrewHealByLand[delta.NodeId] = delta.BrewHealTotal;
+                    }
                 }
             }
             _pendingSnapshotRoadblockByLand.Clear();
@@ -1873,6 +1889,12 @@ namespace MonsterPathPredictor.Runtime
                             lonelyRows.Add((sm.UnitId, sm.LonelyPassiveBuffUid, sm.HasLonelyHasteBuff));
                         }
                     }
+                }
+                foreach (var previous in _lastMonsterIncarnationByUnit)
+                {
+                    if (!nextIncarnations.ContainsKey(previous.Key) &&
+                        _memories.TryGetValue(previous.Key, out var omitted) && omitted.AbsentFromAuthoritativeSnapshot)
+                        nextIncarnations[previous.Key] = previous.Value;
                 }
                 _lastMonsterIncarnationByUnit.Clear();
                 foreach (var kv in nextIncarnations) _lastMonsterIncarnationByUnit[kv.Key] = kv.Value;

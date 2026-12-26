@@ -48,11 +48,65 @@ namespace MonsterPathPredictor.Runtime
             return IsLandManagerInstanceReplaced(manager);
         }
 
+        // Called on the main thread before detaching the drain queues, under _eventOrderLock.
+        private void PruneMapTransitionHistoryLocked()
+        {
+            if (_mapTransitionTargetHistoryByVersion.Count <= 1 && _canceledMapTransitionVersions.Count == 0) return;
+            var keep = new HashSet<int>(_pendingMapTransitionTargetByVersion.Keys)
+            {
+                _mapIndexTransitionVersion, _ackedMapIndexTransitionVersion, _pendingSnapshotDelayedSite250001TransitionVer
+            };
+            foreach (var rel in _relocationQueue) keep.Add(rel.MapTransitionVersion);
+            foreach (var rel in _heldTransitionRelocations) keep.Add(rel.MapTransitionVersion);
+            foreach (var move in _skillMoveQueue) keep.Add(move.MapTransitionVersion);
+            foreach (var move in _heldTransitionSkillMoves) keep.Add(move.MapTransitionVersion);
+            foreach (var place in _heldTransitionPlaces) keep.Add(place.MapTransitionVersion);
+            lock (_placeQueueLock)
+            {
+                foreach (var place in _placeQueue) keep.Add(place.MapTransitionVersion);
+            }
+            foreach (var bundle in _skillMoveBundles.ActiveBundles) keep.Add(bundle.MapTransitionVersion);
+            foreach (var watch in _activeSkillMoveWatches)
+            {
+                keep.Add(watch.MapTransitionVersion);
+                foreach (var stamp in watch.ConsumedStampsByLand.Values) keep.Add(stamp.MapTransitionVersion);
+            }
+            foreach (var bucket in _delayedSite250001Buckets)
+                foreach (var delta in bucket.LatestDeltaByNode.Values)
+                    if (delta.DuringTransition) keep.Add(delta.TransitionVersion);
+
+            var obsolete = new List<int>();
+            foreach (int version in _mapTransitionTargetHistoryByVersion.Keys)
+                if (!keep.Contains(version)) obsolete.Add(version);
+            foreach (int version in obsolete)
+            {
+                _mapTransitionTargetHistoryByVersion.Remove(version);
+                _canceledMapTransitionVersions.Remove(version);
+            }
+        }
+
+        private void ResetReplayMapLocked(int snapshotMap)
+        {
+            _capturedMapIndex = -1;
+            _advertisedMapIndex = snapshotMap;
+            _pendingTargetMapIndex = -1;
+            _pendingMapLayoutTransition = false;
+            _pendingMapTransitionTargetByVersion.Clear();
+            _mapTransitionTargetHistoryByVersion.Clear();
+            _canceledMapTransitionVersions.Clear();
+            _ackedMapIndexTransitionVersion = Interlocked.Increment(ref _mapIndexTransitionVersion);
+            _prevAckedTransitionVersion = _ackedMapIndexTransitionVersion;
+            _ackedTransitionSourceLayoutGen = _ackedTransitionTargetLayoutGen = -1;
+            _lastCapturedLandManager = null;
+            _lastCapturedNodeDict = null;
+        }
+
         public void MarkMapLayoutCaptured(LandManager manager, int capturedTransitionVersion = -1, bool boardReplaced = false)
         {
             int liveMapIdx = boardReplaced ? TryReadCurrentMapIndex() : -1;
             lock (_eventOrderLock)
             {
+                if (capturedTransitionVersion >= 0 && capturedTransitionVersion < _ackedMapIndexTransitionVersion) return;
                 _lastCapturedLandManager = manager;
                 _lastCapturedNodeDict = manager != null ? manager.NodeDict : null;
                 // Only acknowledge a pending 1086 transition on POSITIVE replacement evidence (initial capture,
@@ -762,13 +816,12 @@ namespace MonsterPathPredictor.Runtime
                     long uid = eff.PlayerId;
                     if (eff.AddMove != null)
                     {
-                        long t = eff.AddMove.PlayerId > 0 ? eff.AddMove.PlayerId : uid;
-                        if (t > 0 && (!_eventAddMoveOrderSeqByUnit.TryGetValue(t, out long ord) || ord <= eventSeq))
+                        if (uid > 0 && (!_eventAddMoveOrderSeqByUnit.TryGetValue(uid, out long ord) || ord <= eventSeq))
                         {
-                            _eventAddMoveByUnit.Remove(t);
-                            _eventAddMoveOrderSeqByUnit.Remove(t);
-                            _cachedLiveAddMoveByUnit.Remove(t);
-                            _inferredAmbiguousReseedUnits.Add(t);
+                            _eventAddMoveByUnit.Remove(uid);
+                            _eventAddMoveOrderSeqByUnit.Remove(uid);
+                            _cachedLiveAddMoveByUnit.Remove(uid);
+                            _inferredAmbiguousReseedUnits.Add(uid);
                         }
                     }
                     if (eff.NotSelect != null && uid > 0 &&

@@ -147,6 +147,7 @@ namespace MonsterPathPredictor.Runtime
             public int MonsterType;
             public int NodeId;
             public int Hp;
+            public int MaxHp;
             public bool HasHp;
             public int Attack;
             public bool HasAttack;
@@ -186,6 +187,7 @@ namespace MonsterPathPredictor.Runtime
             public long Seq;
             public PresenceEventKind Kind;
             public long UnitId;
+            public long UnitIncarnationEpoch;
             public long MatchRoomId;
             public long MatchStartTime;
             public int MatchGeneration;
@@ -220,6 +222,8 @@ namespace MonsterPathPredictor.Runtime
             public bool HasSnapshotPveBossActive;
             public bool SnapshotPveBossActive;
             public bool IsReplaySnapshotSeek;
+            public long SnapshotActorId;
+            public HashSet<long> SnapshotUnitIds;
             public List<SnapshotMonsterExpectation> SnapshotMonsters;
             public List<LandBuffNodeDelta> SnapshotRoadblocks;
             public List<KeyValuePair<int, LandType>> SnapshotLandTypeOverrides;
@@ -457,6 +461,7 @@ namespace MonsterPathPredictor.Runtime
         private struct CombatRecord
         {
             public long EventSeq;
+            public bool RegisterAfterSnapshot;
             public long BattleId;
             public long CombatOrderSeq;
             public long AttackerId;
@@ -757,6 +762,7 @@ namespace MonsterPathPredictor.Runtime
             public int MapTransitionVersion;
             public HeroSkillMoveEffectS2C RawMsgRef;
             public bool ObservedInstalledInClient;
+            public long ReservedConsumptionSeq;
             public readonly List<int> RemainingLandIds = new List<int>(4);
             public readonly List<int> ObservedArrivalOrder = new List<int>(8);
             public readonly List<int> PlannedMoveNodeOrder = new List<int>(8);
@@ -786,12 +792,13 @@ namespace MonsterPathPredictor.Runtime
             public long HideSeq, ReleaseSeq;
             public int HideSubIndex, ReleaseSubIndex;
 
-            // Deferred effects in one 1096 share a receipt sequence. Their subindices
-            // preserve delivery order independently of the later flush sequence.
-            public bool AfterHide(long seq, int sub) =>
-                seq > HideSeq || (seq == HideSeq && sub > HideSubIndex);
-            public bool BeforeRelease(long seq, int sub) =>
-                seq < ReleaseSeq || (seq == ReleaseSeq && sub < ReleaseSubIndex);
+            public long HideOrder, ReleaseOrder;
+
+            // Receipt fences incarnations. Within a bundle, consumption precedes packet order.
+            public bool AfterHide(long seq, long order, int sub) =>
+                seq > HideSeq || (seq == HideSeq && (order > HideOrder || (order == HideOrder && sub > HideSubIndex)));
+            public bool BeforeRelease(long seq, long order, int sub) =>
+                seq < ReleaseSeq || (seq == ReleaseSeq && (order < ReleaseOrder || (order == ReleaseOrder && sub < ReleaseSubIndex)));
         }
 
         private readonly Dictionary<long, Absorption> _linglingByUnit = new Dictionary<long, Absorption>();
@@ -812,11 +819,13 @@ namespace MonsterPathPredictor.Runtime
         // D3-H1 / D6-H6: Lossless per-(unit, match, snapshotEpoch, incarnationEpoch) scalar & HP monoid coalescing.
         private readonly Dictionary<(long UnitId, long MatchRoomId, long MatchStartTime, int MatchGen, long SnapshotEpoch, long UnitIncarnationEpoch), OverflowAttrBucket> _overflowAttrBuckets =
             new Dictionary<(long, long, long, int, long, long), OverflowAttrBucket>(16);
-        private long _enqueuedFullSnapshotEpoch;
+        // HP transforms cannot span a snapshot, a consumed skill tile, or a global bundle flush.
+        private long _attrCoalescingEpoch;
         private readonly Dictionary<long, long> _enqueuedUnitIncarnationEpoch = new Dictionary<long, long>(16);
         private readonly Queue<BossPhaseEvent> _bossPhaseQueue = new Queue<BossPhaseEvent>(8);
         private readonly Queue<MoveWalkRecord> _moveWalkQueue = new Queue<MoveWalkRecord>(16);
         private readonly Queue<SkillMoveQueueRecord> _skillMoveQueue = new Queue<SkillMoveQueueRecord>(16);
+        private long _pendingCombatSnapshotSeq;
         private readonly Queue<CombatRecord> _combatQueue = new Queue<CombatRecord>(16);
         private readonly Queue<ThiefStealRecord> _thiefStealQueue = new Queue<ThiefStealRecord>(16);
         // Parked positively-stamped incoming-match records (isolated from active capacity limits and dirty probes!).
@@ -890,6 +899,7 @@ namespace MonsterPathPredictor.Runtime
         private long _lastAcceptedActionStartSeq;
         private readonly List<long> _acceptedActionStartSeqsThisDrain = new List<long>(4);
         // R10-H3: Latest queued 1026/1015/1117 metadata tracked under _eventOrderLock for combat receipt binding.
+        private bool _queuedActionMoveEnded;
         private long _latestQueuedActionStartActorId;
         private long _latestQueuedActionStartSeq;
         private long _latestQueuedActionStartRoomId;
@@ -1077,7 +1087,8 @@ namespace MonsterPathPredictor.Runtime
             public long LastAuthoritativeSnapshotSeq;
             public readonly Dictionary<int, List<long>> UidsByNode = new Dictionary<int, List<long>>(4);
             public readonly Dictionary<int, long> LastSeqByNode = new Dictionary<int, long>(4);
-            public readonly Dictionary<int, int> LastTransitionVerByNode = new Dictionary<int, int>(4);
+            public int SnapshotMapIndex = -1;
+            public readonly Dictionary<int, LandBuffNodeDelta> LatestDeltaByNode = new Dictionary<int, LandBuffNodeDelta>(4);
         }
         private readonly List<DelayedSite250001Bucket> _delayedSite250001Buckets = new List<DelayedSite250001Bucket>(4);
         private readonly Dictionary<int, List<long>> _pendingSnapshotDelayedSite250001ByNode = new Dictionary<int, List<long>>(4);
@@ -1099,6 +1110,7 @@ namespace MonsterPathPredictor.Runtime
         private int _activeActorLastSeenLandId = -1;
         private bool _activeActorLastSeenFromVisual;
         private bool _turnStartLayoutInvalidated;
+        private long _continuousReplayActorId;
         private bool _activeActorSteppedThisTurn;
         private TurnStamp _publishedTurn = new TurnStamp(0, 0, 0, -1, false);
         private int _totalDiceSeq;
@@ -1237,7 +1249,7 @@ namespace MonsterPathPredictor.Runtime
             _rpcHooks.LandTypeChangeReceived += OnLandTypeChangeNotify;
             _rpcHooks.StopOrContinueReceived += OnStopOrContinueNotify;
             _rpcHooks.FullRoomSnapshotReceived += OnFullRoomSnapshotNotify;
-            _rpcHooks.ReplaySnapshotReceived += OnReplaySnapshotNotify;
+            _rpcHooks.ReplaySnapshotReceived += OnReplaySnapshotPacket;
             _rpcHooks.EnsureHooked(force: true);
             GameEvents.StartAutoHook();
         }
@@ -1274,7 +1286,7 @@ namespace MonsterPathPredictor.Runtime
             _rpcHooks.LandTypeChangeReceived -= OnLandTypeChangeNotify;
             _rpcHooks.StopOrContinueReceived -= OnStopOrContinueNotify;
             _rpcHooks.FullRoomSnapshotReceived -= OnFullRoomSnapshotNotify;
-            _rpcHooks.ReplaySnapshotReceived -= OnReplaySnapshotNotify;
+            _rpcHooks.ReplaySnapshotReceived -= OnReplaySnapshotPacket;
             _rpcHooks.Unhook();
             Reset();
         }
@@ -1454,13 +1466,14 @@ namespace MonsterPathPredictor.Runtime
                 _relocationQueue.Clear();
                 _liveAttrQueue.Clear();
                 _overflowAttrBuckets.Clear();
-                _enqueuedFullSnapshotEpoch = 0;
+                _attrCoalescingEpoch = 0;
                 _enqueuedUnitIncarnationEpoch.Clear();
                 _bossPhaseQueue.Clear();
                 _moveWalkQueue.Clear();
                 _skillMoveQueue.Clear();
                 _combatQueue.Clear();
                 _thiefStealQueue.Clear();
+                _pendingCombatSnapshotSeq = 0;
                 _battleRegistry.Reset();
             }
             _lastAcceptedActionStartSeq = 0;
@@ -1572,6 +1585,7 @@ namespace MonsterPathPredictor.Runtime
             _activeActorLastSeenLandId = -1;
             _activeActorLastSeenFromVisual = false;
             _turnStartLayoutInvalidated = false;
+            _continuousReplayActorId = 0;
             _activeActorSteppedThisTurn = false;
             _currentTurnOwnerStartDiceSeq = 0;
             _roundTracker.Reset(0);

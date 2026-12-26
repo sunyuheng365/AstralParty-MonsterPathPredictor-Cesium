@@ -18,7 +18,6 @@ namespace MonsterPathPredictor.Runtime
             public int LastNodeId;
             public int[] LastPacketNodeIds;
             public long RollEventSeq;
-            public bool ConsumedAnyEdge;
             public bool Valid;
         }
 
@@ -106,6 +105,7 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        private readonly Dictionary<long, long> _lastEndedTurnByUnit = new Dictionary<long, long>();
         private readonly Dictionary<long, AzusaDisableLatch> _azusa1026DisabledNextTurnSeqByMonster = new Dictionary<long, AzusaDisableLatch>(4);
         private long _azusa1026ActiveTurnActorId;
         private long _azusa1026ActiveTurnStartSeq;
@@ -141,6 +141,7 @@ namespace MonsterPathPredictor.Runtime
                 _protocolLiveAtkByMonster.Clear();
                 _protocolHandCardsByPlayer.Clear();
                 _protocolModityNumByPlayer.Clear();
+                _lastEndedTurnByUnit.Clear();
                 _azusa1026DisabledNextTurnSeqByMonster.Clear();
                 _azusa1026ActiveTurnActorId = 0;
                 _azusa1026ActiveTurnStartSeq = 0;
@@ -204,13 +205,14 @@ namespace MonsterPathPredictor.Runtime
                 PruneSequencedDictLocked(_protocolHandCardsByPlayer, resetSeq);
                 PruneSequencedDictLocked(_protocolModityNumByPlayer, resetSeq);
                 _last1040RecordedCastByMonster.Clear();
-                ClearV13MoveStepsBeforeSeqLocked(resetSeq);
+                ClearV13MoveStepsBeforeSeqLocked(resetSeq, _continuousReplayActorId);
 
                 if (clearContinuousIncarnationState)
                 {
                     // Backward seek / inferred reconnect must clear pre-cutoff live ATK & Azusa disable latch
                     // while preserving any post-cutoff deltas (Seq > resetSeq).
                     PruneSequencedDictLocked(_protocolLiveAtkByMonster, resetSeq);
+                    _lastEndedTurnByUnit.Clear();
                     PruneAzusaLatchDictLocked(_azusa1026DisabledNextTurnSeqByMonster, resetSeq);
                     if (resetSeq <= 0 || _azusa1026LastTurnEventSeq <= resetSeq)
                     {
@@ -305,6 +307,8 @@ namespace MonsterPathPredictor.Runtime
                     _protocolHandCardsByPlayer.Remove(unitId);
                 if (cutoffSeq <= 0 || (_protocolModityNumByPlayer.TryGetValue(unitId, out var mn) && mn.Seq <= cutoffSeq))
                     _protocolModityNumByPlayer.Remove(unitId);
+                if (cutoffSeq <= 0 || (_lastEndedTurnByUnit.TryGetValue(unitId, out long end) && end <= cutoffSeq))
+                    _lastEndedTurnByUnit.Remove(unitId);
                 if (cutoffSeq <= 0 || (_azusa1026DisabledNextTurnSeqByMonster.TryGetValue(unitId, out var azs) && (azs == null || azs.HitSeq <= cutoffSeq)))
                     _azusa1026DisabledNextTurnSeqByMonster.Remove(unitId);
                 if (_azusa1026ActiveTurnActorId == unitId && (cutoffSeq <= 0 || _azusa1026ActiveTurnStartSeq <= cutoffSeq))
@@ -587,7 +591,7 @@ namespace MonsterPathPredictor.Runtime
                 // V13-R1-H9: Always prune ONLY pre-snapshot records (Seq <= snapshotSeq), preserving newer packets!
                 PruneSequencedDictLocked(_protocolHandCardsByPlayer, snapshotSeq);
                 PruneSequencedDictLocked(_protocolModityNumByPlayer, snapshotSeq);
-                ClearV13MoveStepsBeforeSeqLocked(snapshotSeq);
+                ClearV13MoveStepsBeforeSeqLocked(snapshotSeq, _continuousReplayActorId);
 
                 if (clearContinuousIncarnationState)
                 {
@@ -673,10 +677,18 @@ namespace MonsterPathPredictor.Runtime
                 // 1789560680503339, 1790873539300593, 1794505407295182, 1795108010119700) persists across
                 // 1015 RoundStart and disables her next turn (86/86 = 100%).
                 // Preserve only hits with hitSeq > eventSeq (arrived AFTER the ending turn transition).
+                _lastEndedTurnByUnit[_azusa1026ActiveTurnActorId] = eventSeq;
                 if (_azusa1026DisabledNextTurnSeqByMonster.TryGetValue(_azusa1026ActiveTurnActorId, out var hitEntry) &&
                     (hitEntry == null || hitEntry.HitSeq <= 0 || eventSeq <= 0 || hitEntry.HitSeq <= eventSeq))
                 {
                     _azusa1026DisabledNextTurnSeqByMonster.Remove(_azusa1026ActiveTurnActorId);
+                }
+                else if (hitEntry != null)
+                {
+                    for (int i = hitEntry.DisablingHits.Count - 1; i >= 0; i--)
+                        if (hitEntry.DisablingHits[i].Seq <= eventSeq) hitEntry.DisablingHits.RemoveAt(i);
+                    for (int i = hitEntry.HpSamples.Count - 1; i >= 0; i--)
+                        if (hitEntry.HpSamples[i].Seq <= eventSeq) hitEntry.HpSamples.RemoveAt(i);
                 }
             }
             if (nextId != _azusa1026ActiveTurnActorId)
@@ -688,6 +700,13 @@ namespace MonsterPathPredictor.Runtime
             {
                 _azusa1026LastTurnEventSeq = eventSeq;
             }
+        }
+
+        private bool IsDuplicateV13RollLocked(long playerId, int movePoint, int layoutGen, long room, long start, int generation)
+        {
+            return IsMatchingEventStamp(room, start, generation) &&
+                _protocolMoveStepsByPlayer.TryGetValue(playerId, out var roll) &&
+                roll.LayoutGeneration == layoutGen && roll.InitialMovePoint == movePoint;
         }
 
         private void RecordV13ThrowDiceMovePointLocked(
@@ -716,16 +735,6 @@ namespace MonsterPathPredictor.Runtime
             // V13-R1-M17: Any dice-only turn by another player (even MovePoint == 0!) clears prior turns'
             // consumed-roll tombstones (e.g. P20) so P20's next genuine roll of the same value is never dropped!
             ClearV13MoveStepsBeforeSeqLocked(eventSeq, keepActorId: playerId);
-            if (movePoint <= 0) return;
-            // V13-R1-M17: Ignore duplicate 5022 retransmission after movement has already consumed edges
-            // (including after End=true or step exhaustion!) until a turn/round/snapshot boundary clears the marker.
-            if (_protocolMoveStepsByPlayer.TryGetValue(playerId, out var existing) &&
-                existing.LayoutGeneration == layoutGen &&
-                existing.InitialMovePoint == movePoint &&
-                existing.ConsumedAnyEdge)
-            {
-                return;
-            }
             int standLand = -1;
             var ctx = AtomicRead(ref _combatCaptureContext);
             if (ctx != null && ctx.LayoutGeneration == layoutGen && ctx.UnitLandIds != null)
@@ -741,8 +750,7 @@ namespace MonsterPathPredictor.Runtime
                 LastNodeId = standLand,
                 LastPacketNodeIds = null,
                 RollEventSeq = eventSeq,
-                ConsumedAnyEdge = false,
-                Valid = true
+                Valid = movePoint > 0
             };
         }
 
@@ -761,7 +769,6 @@ namespace MonsterPathPredictor.Runtime
             {
                 // V13-R1-M17: Keep consumed-roll tombstone (Valid=false, ConsumedAnyEdge=true) through end of turn!
                 st.RemainingSteps = 0;
-                st.ConsumedAnyEdge = true;
                 st.Valid = false;
                 _protocolMoveStepsByPlayer[mv.PlayerId] = st;
                 return;
@@ -789,7 +796,6 @@ namespace MonsterPathPredictor.Runtime
                 {
                     // Ambiguous single-node packet without known starting node: keep invalidated marker so duplicate 5022 cannot reinstate!
                     st.RemainingSteps = 0;
-                    st.ConsumedAnyEdge = true;
                     st.Valid = false;
                     _protocolMoveStepsByPlayer[mv.PlayerId] = st;
                     return;
@@ -821,7 +827,6 @@ namespace MonsterPathPredictor.Runtime
             {
                 st.RemainingSteps = Math.Max(0, st.RemainingSteps - consumed);
                 st.LastNodeId = prev;
-                st.ConsumedAnyEdge = true;
                 if (st.RemainingSteps <= 0) st.Valid = false;
                 _protocolMoveStepsByPlayer[mv.PlayerId] = st;
             }
@@ -837,13 +842,12 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
-        private void InvalidateV13MoveStepsForUnitLocked(long playerId)
+        private void InvalidateV13MoveStepsForUnitLocked(long playerId, long orderSeq)
         {
             if (playerId <= 0) return;
-            if (_protocolMoveStepsByPlayer.TryGetValue(playerId, out var st))
+            if (_protocolMoveStepsByPlayer.TryGetValue(playerId, out var st) && st.RollEventSeq <= orderSeq)
             {
                 st.RemainingSteps = 0;
-                st.ConsumedAnyEdge = true;
                 st.Valid = false;
                 _protocolMoveStepsByPlayer[playerId] = st;
             }
@@ -873,6 +877,36 @@ namespace MonsterPathPredictor.Runtime
             if (_protocolMoveStepsByPlayer.Count == 0) return;
             if (!IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen)) return;
             ClearV13MoveStepsBeforeSeqLocked(boundarySeq, keepActorId);
+        }
+
+        // Main-thread prompt reduction and callback-side movement updates meet here. A queued
+        // prompt or boundary must be drained before its budget can be paired with a prompt.
+        internal bool TryGetAtomicProtocolMovePromptSnapshot(int layoutGeneration, out ActiveMovePrompt prompt,
+            out int remainingSteps, out int protocolNodeId, out long movementSequence)
+        {
+            lock (_eventOrderLock)
+            {
+                prompt = default;
+                remainingSteps = protocolNodeId = -1;
+                movementSequence = _latestQueuedMovementSeq;
+                if (!IsMainThreadOrUnbound() || layoutGeneration != _layoutGeneration ||
+                    _pendingMapLayoutTransition || _movePromptQueue.Count != 0 || _protocolTurnQueue.Count != 0 ||
+                    _v13DiceTurnQueue.Count != 0 || _presenceEventQueue.Count != 0 || !_activeMovePrompt.IsActive)
+                    return false;
+                prompt = _activeMovePrompt;
+                movementSequence = Math.Max(movementSequence, prompt.EventSeq);
+                if (_protocolMoveStepsByPlayer.TryGetValue(prompt.ActorPlayerId, out var roll) &&
+                    roll.LayoutGeneration == layoutGeneration)
+                {
+                    movementSequence = Math.Max(movementSequence, roll.RollEventSeq);
+                    if (roll.Valid)
+                    {
+                        remainingSteps = roll.RemainingSteps;
+                        protocolNodeId = roll.LastNodeId;
+                    }
+                }
+                return true;
+            }
         }
 
         public bool TryGetProtocolRemainingSteps(long playerId, int curLayoutGen, out int remainingSteps)
@@ -928,6 +962,8 @@ namespace MonsterPathPredictor.Runtime
                 long attrSeq = overrideOrderSeq > 0
                     ? overrideOrderSeq
                     : (overrideEventSeq > 0 ? overrideEventSeq : ++_nextEventSeq);
+                bool AcceptRecipient(long id) => id > 0 && (overrideEventSeq <= 0 ||
+                    !_incarnationGate.IsSupersededByClosure(id, overrideEventSeq));
                 for (int i = 0; i < attr.EffectDatas.Count; i++)
                 {
                     var eff = attr.EffectDatas[i];
@@ -938,16 +974,13 @@ namespace MonsterPathPredictor.Runtime
                         ApplyProtocolLandTypeLocked(eff.LandTypeChange.NodeId, (LandType)eff.LandTypeChange.NewLandType, layoutGen, attrSeq);
                     }
 
-                    if (eff.Place != null && eff.Place.Place != null && eff.PlayerId > 0)
-                    {
-                        // Displacement invalidates any cached roll remaining-step counter for that unit (Codex #9).
-                        InvalidateV13MoveStepsForUnitLocked(eff.PlayerId);
-                    }
+                    long placeId = ResolvePlaceRecipient(eff);
+                    if (AcceptRecipient(placeId)) InvalidateV13MoveStepsForUnitLocked(placeId, attrSeq);
 
                     if (eff.Atk != null)
                     {
                         long atkId = eff.Atk.PlayerId > 0 ? eff.Atk.PlayerId : eff.PlayerId;
-                        if (atkId > 0 && (!_protocolLiveAtkByMonster.TryGetValue(atkId, out var prevAtk) || attrSeq >= prevAtk.Seq))
+                        if (AcceptRecipient(atkId) && (!_protocolLiveAtkByMonster.TryGetValue(atkId, out var prevAtk) || attrSeq >= prevAtk.Seq))
                         {
                             _protocolLiveAtkByMonster[atkId] = (eff.Atk.CurrAtk, attrSeq);
                         }
@@ -957,7 +990,7 @@ namespace MonsterPathPredictor.Runtime
                     {
                         // V13-R1-M18: Prefer HeroCardChangeS2C.PlayerId (>0) over outer fallbacks so targeted discards update the victim!
                         long cardPid = eff.Card.PlayerId > 0 ? eff.Card.PlayerId : (eff.PlayerId > 0 ? eff.PlayerId : ownerId);
-                        if (cardPid > 0 && (!_protocolHandCardsByPlayer.TryGetValue(cardPid, out var prevCards) || attrSeq >= prevCards.Seq))
+                        if (AcceptRecipient(cardPid) && (!_protocolHandCardsByPlayer.TryGetValue(cardPid, out var prevCards) || attrSeq >= prevCards.Seq))
                         {
                             _protocolHandCardsByPlayer[cardPid] = (eff.Card.Cards.Count, attrSeq);
                         }
@@ -966,7 +999,7 @@ namespace MonsterPathPredictor.Runtime
                     if (eff.ModifyNum != null)
                     {
                         long modPid = eff.ModifyNum.PlayerId > 0 ? eff.ModifyNum.PlayerId : eff.PlayerId;
-                        if (modPid > 0 && (!_protocolModityNumByPlayer.TryGetValue(modPid, out var prevMod) || attrSeq >= prevMod.Seq))
+                        if (AcceptRecipient(modPid) && (!_protocolModityNumByPlayer.TryGetValue(modPid, out var prevMod) || attrSeq >= prevMod.Seq))
                         {
                             _protocolModityNumByPlayer[modPid] = (eff.ModifyNum.CurrNum, attrSeq);
                         }
@@ -974,30 +1007,29 @@ namespace MonsterPathPredictor.Runtime
 
                     if (eff.Hp != null)
                     {
-                        long victimId = eff.Hp.PlayerId > 0 ? eff.Hp.PlayerId : eff.PlayerId;
+                        long victimId = eff.PlayerId;
+                        if (!AcceptRecipient(victimId) ||
+                            (_lastEndedTurnByUnit.TryGetValue(victimId, out long ended) && attrSeq <= ended)) continue;
                         int dmg = Math.Max(-eff.Hp.ChangeHp, -eff.Hp.RealChangeHp);
                         int obsPostHp = eff.Hp.RealHp > 0 ? eff.Hp.RealHp : eff.Hp.CurrHp;
                         if (dmg > MonsterDiceModel.DreamSingleHitDisableThreshold)
                         {
-                            if (victimId > 0)
+                            if (!_azusa1026DisabledNextTurnSeqByMonster.TryGetValue(victimId, out var latch) || latch == null)
                             {
-                                if (!_azusa1026DisabledNextTurnSeqByMonster.TryGetValue(victimId, out var latch) || latch == null)
-                                {
-                                    latch = new AzusaDisableLatch { HitSeq = attrSeq };
-                                    _azusa1026DisabledNextTurnSeqByMonster[victimId] = latch;
-                                }
-                                else if (attrSeq >= latch.HitSeq)
-                                {
-                                    latch.HitSeq = attrSeq;
-                                }
-                                if (obsPostHp > 0)
-                                {
-                                    latch.RecordDisablingHit(attrSeq, obsPostHp);
-                                    latch.RecordHpSample(attrSeq, obsPostHp);
-                                }
+                                latch = new AzusaDisableLatch { HitSeq = attrSeq };
+                                _azusa1026DisabledNextTurnSeqByMonster[victimId] = latch;
+                            }
+                            else if (attrSeq >= latch.HitSeq)
+                            {
+                                latch.HitSeq = attrSeq;
+                            }
+                            if (obsPostHp > 0)
+                            {
+                                latch.RecordDisablingHit(attrSeq, obsPostHp);
+                                latch.RecordHpSample(attrSeq, obsPostHp);
                             }
                         }
-                        else if (victimId > 0 && obsPostHp > 0 &&
+                        else if (obsPostHp > 0 &&
                                  _azusa1026DisabledNextTurnSeqByMonster.TryGetValue(victimId, out var existingLatch) &&
                                  existingLatch != null && attrSeq >= existingLatch.HitSeq)
                         {
@@ -1012,7 +1044,7 @@ namespace MonsterPathPredictor.Runtime
                 // V13-R1-M15 + M16 + R3-H3: Require Cause.S == Skill and full-width 64-bit ID in int range (never accept
                 // Battle/HeroBuff or truncated 64-bit IDs), resolve unique skill without unsynchronized _memories reads,
                 // use the overflow-aware enqueue path, and record deduplication ONLY after enqueue succeeds!
-                if (ownerId > 0 && causeIsSkill && rawCauseId > 0 && rawCauseId <= int.MaxValue &&
+                if (AcceptRecipient(ownerId) && causeIsSkill && rawCauseId > 0 && rawCauseId <= int.MaxValue &&
                     MonsterDiceModel.IsModeledActiveSkillId((int)rawCauseId))
                 {
                     int causeId = (int)rawCauseId;

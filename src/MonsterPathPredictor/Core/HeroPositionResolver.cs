@@ -130,9 +130,11 @@ namespace MonsterPathPredictor.Core
 
             // 2. Verified current-manager visual standLand is authoritative for normal movement.
             //    Never acknowledge an unreflected RoomPlayer.NodeId change while standLand still shows another tile!
+            bool supersededByWalk = observedWalkSinceSnapshot && pendingLogicalEventSeq > 0 &&
+                pendingLogicalEventSeq <= acknowledgedLogicalEventSeq && pendingLogicalLandId == protoNodeId;
             if (hasUsableVisual)
             {
-                bool protoChangedUnreflected =
+                bool protoChangedUnreflected = !supersededByWalk &&
                     lastSeenProtoNodeId.HasValue &&
                     protoNodeId >= 0 &&
                     protoNodeId != lastSeenProtoNodeId.Value &&
@@ -157,7 +159,7 @@ namespace MonsterPathPredictor.Core
             //    RoomPlayer.NodeId is frozen across normal walking; accept it ONLY if it genuinely changed.
             if (visualConfirmedOnCurrentLayout || observedWalkSinceSnapshot)
             {
-                if (lastSeenProtoNodeId.HasValue && protoNodeId != lastSeenProtoNodeId.Value)
+                if (!supersededByWalk && lastSeenProtoNodeId.HasValue && protoNodeId != lastSeenProtoNodeId.Value)
                 {
                     return new Result
                     {

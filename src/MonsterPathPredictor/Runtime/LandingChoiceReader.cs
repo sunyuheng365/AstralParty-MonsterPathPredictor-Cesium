@@ -287,7 +287,8 @@ namespace MonsterPathPredictor.Runtime
             long tileStopRevision,
             ActiveLandingChoice outChoice,
             int protocolRemainingSteps,
-            out bool hasActiveTeammatePrompt)
+            out bool hasActiveTeammatePrompt,
+            int protocolNodeId = -1)
         {
             hasActiveTeammatePrompt = false;
             if (outChoice == null) return false;
@@ -397,7 +398,7 @@ namespace MonsterPathPredictor.Runtime
                     return TryReadTeammateMoveGraphFallback(
                         board, liveChar, curPlayerId, actorLabel,
                         activePrompt, tileStops, tileStopRevision,
-                        actorBornLandId, actorIgnoresRoadblocks, protocolRemainingSteps, outChoice);
+                        actorBornLandId, actorIgnoresRoadblocks, protocolRemainingSteps, protocolNodeId, outChoice);
                 }
 
                 if (roadMgr == null || !ReferenceEquals(runningChar, liveChar)) { ClearResolvedCacheOnly(); return false; }
@@ -460,7 +461,7 @@ namespace MonsterPathPredictor.Runtime
                         return TryReadTeammateMoveGraphFallback(
                             board, liveChar, curPlayerId, actorLabel,
                             activePrompt, tileStops, tileStopRevision,
-                            actorBornLandId, actorIgnoresRoadblocks, protocolRemainingSteps, outChoice);
+                            actorBornLandId, actorIgnoresRoadblocks, protocolRemainingSteps, protocolNodeId, outChoice);
                     }
                     ClearResolvedCacheOnly();
                     return false;
@@ -539,6 +540,17 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        internal static bool IsProtocolOriginConsistentWithVisual(
+            BoardGraph board,
+            int visualStandId,
+            int protocolRemainingSteps,
+            int protocolNodeId)
+        {
+            if (protocolRemainingSteps <= 0 || protocolNodeId < 0 || board == null || !board.Contains(protocolNodeId))
+                return true;
+            return protocolNodeId == visualStandId;
+        }
+
         private static bool TryReadTeammateMoveGraphFallback(
             BoardGraph board,
             Character liveChar,
@@ -550,6 +562,7 @@ namespace MonsterPathPredictor.Runtime
             int actorBornLandId,
             bool actorIgnoresRoadblocks,
             int protocolRemainingSteps,
+            int protocolNodeId,
             ActiveLandingChoice outChoice)
         {
             const ulong TeammateGraphFallbackFingerprint = 0x5445414D47524150UL;
@@ -560,8 +573,13 @@ namespace MonsterPathPredictor.Runtime
             int standId = (standLand != null && UnityObject.IsAlive(standLand)) ? standLand.Id : -1;
             if (!board.Contains(standId)) { ClearResolvedCacheOnly(); return false; }
 
-            // Codex #9: Prefer exact protocol-tracked remaining steps (5022.MovePoint minus 5028 edges);
-            // fall back to liveChar.canStep only when protocol tracking is unavailable (-1).
+            // Codex #9 / S09-2: Prefer exact protocol-tracked remaining steps (5022.MovePoint minus 5028 edges),
+            // but reject mixing a newer protocol step budget with a lagging visual standLand.
+            if (!IsProtocolOriginConsistentWithVisual(board, standId, protocolRemainingSteps, protocolNodeId))
+            {
+                ClearResolvedCacheOnly();
+                return false;
+            }
             int effCanStep = protocolRemainingSteps > 0 ? protocolRemainingSteps : liveChar.canStep;
             if (effCanStep <= 0 || effCanStep > 40) { ClearResolvedCacheOnly(); return false; }
 

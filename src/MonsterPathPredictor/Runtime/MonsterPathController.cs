@@ -1645,12 +1645,28 @@ namespace MonsterPathPredictor.Runtime
             var curPrompt = _tracker.CurrentMovePrompt;
             int curLayoutGen = _tracker.CurrentLayoutGeneration;
             int protoRemainingSteps = -1;
-            if (curPrompt.IsActive && curPrompt.ActorPlayerId > 0 &&
-                _tracker.TryGetProtocolRemainingSteps(curPrompt.ActorPlayerId, curLayoutGen, out int remSteps))
+            int protoNodeId = -1;
+            bool rejectTeammatePromptForPendingMove = false;
+            if (_tracker.TryGetAtomicProtocolMovePromptSnapshot(
+                    curLayoutGen,
+                    out var atomicPrompt,
+                    out int atomicRemSteps,
+                    out int atomicProtoNodeId,
+                    out _))
             {
-                protoRemainingSteps = remSteps;
+                curPrompt = atomicPrompt;
+                protoRemainingSteps = atomicRemSteps;
+                protoNodeId = atomicProtoNodeId;
             }
-            bool hasActiveChoice = LandingChoiceReader.TryReadActiveLandingChoice(
+            else if (curPrompt.IsActive &&
+                     curPrompt.ActorPlayerId > 0 &&
+                     curPrompt.ActorPlayerId != _tracker.LocalPlayerId)
+            {
+                // Undrained movement/prompt update is pending for this teammate; do not mix generations.
+                rejectTeammatePromptForPendingMove = true;
+            }
+            bool hasActiveTeammatePrompt = rejectTeammatePromptForPendingMove;
+            bool hasActiveChoice = !rejectTeammatePromptForPendingMove && LandingChoiceReader.TryReadActiveLandingChoice(
                 _board,
                 battle,
                 _tracker.LocalPlayerId,
@@ -1661,7 +1677,8 @@ namespace MonsterPathPredictor.Runtime
                 _tracker.TileStopRevision,
                 _activeLandingChoiceBuf,
                 protoRemainingSteps,
-                out bool hasActiveTeammatePrompt);
+                out hasActiveTeammatePrompt,
+                protoNodeId);
 
             if (!hasActiveChoice)
             {

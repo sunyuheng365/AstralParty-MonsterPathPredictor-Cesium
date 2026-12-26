@@ -82,6 +82,8 @@ namespace MonsterPathPredictor.Runtime
             public bool JustFoughtOnFork;
             public int CombatForkLandId = -1;
             public int CombatTurnSequence = -1;
+            public int LastEncounterLandId = -1;
+            public int LastEncounterTurnSequence = -1;
             public int LaunchedFightTurnSequence = -1;
             public LaunchFightTurnGuard LaunchFightGuard;
             public BossTargetLockState BossLock;

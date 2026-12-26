@@ -607,6 +607,8 @@ namespace MonsterPathPredictor.Runtime
                 mem.JustSpawnedOnFork = false;
                 mem.JustFoughtOnFork = false;
                 mem.CombatForkLandId = -1;
+                mem.LastEncounterLandId = -1;
+                mem.LastEncounterTurnSequence = -1;
                 mem.SkillMoveKind = SkillMoveKind.None;
                 mem.SkillMoveFromHeuristic = false;
                 mem.HeuristicSkillCast = null;

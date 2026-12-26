@@ -1091,6 +1091,11 @@ namespace MonsterPathPredictor.Runtime
                             mem.JustFoughtOnFork = false;
                             mem.CombatForkLandId = -1;
                         }
+                        if (mem.LastEncounterLandId >= 0 && mem.LastEncounterTurnSequence != turnSeq)
+                        {
+                            mem.LastEncounterLandId = -1;
+                            mem.LastEncounterTurnSequence = -1;
+                        }
                         if (mem.StolenTurnSequence != -1 && mem.StolenTurnSequence != turnSeq)
                         {
                             mem.StolenTurnSequence = -1;
@@ -1362,6 +1367,11 @@ namespace MonsterPathPredictor.Runtime
                         if (turnMatch == EventTurnMatch.Matched && combatEvt.IsAttacker)
                         {
                             mem.LaunchedFightTurnSequence = turnSeq;
+                            if (combatEvt.LandId >= 0)
+                            {
+                                mem.LastEncounterLandId = combatEvt.LandId;
+                                mem.LastEncounterTurnSequence = turnSeq;
+                            }
                         }
 
                         int fightTurnSeq = combatEvt.BoundTurnSequence >= 0 ? combatEvt.BoundTurnSequence : combatEvt.PublishedTurnSequenceAtEvent;
@@ -1427,6 +1437,11 @@ namespace MonsterPathPredictor.Runtime
                         int actualCombatTile = combatEvt.LandId >= 0 ? combatEvt.LandId : landId;
                         if (actualCombatTile == landId)
                         {
+                            if (combatEvt.IsAttacker)
+                            {
+                                mem.LastEncounterLandId = landId;
+                                mem.LastEncounterTurnSequence = turnSeq;
+                            }
                             if (board.IsForkForContext(landId, fromLandId, arrivedFromIncomingEdge: true))
                             {
                                 mem.JustFoughtOnFork = true;
@@ -1536,6 +1551,11 @@ namespace MonsterPathPredictor.Runtime
 
                         // Turn-level steal flag applies immediately regardless of layout or visual lag.
                         mem.StolenTurnSequence = turnSeq;
+                        if (stealEvt.LandId >= 0)
+                        {
+                            mem.LastEncounterLandId = stealEvt.LandId;
+                            mem.LastEncounterTurnSequence = turnSeq;
+                        }
 
                         if (stealEvt.LayoutGeneration != curLayoutGen)
                         {
@@ -1567,6 +1587,8 @@ namespace MonsterPathPredictor.Runtime
                         int actualStealTile = stealEvt.LandId >= 0 ? stealEvt.LandId : landId;
                         if (actualStealTile == landId)
                         {
+                            mem.LastEncounterLandId = landId;
+                            mem.LastEncounterTurnSequence = turnSeq;
                             if (board.IsForkForContext(landId, fromLandId, arrivedFromIncomingEdge: true))
                             {
                                 mem.JustFoughtOnFork = true;
@@ -1696,6 +1718,11 @@ namespace MonsterPathPredictor.Runtime
                     }
                     catch { }
                 }
+                bool? encounterOnCurrentLand = null;
+                if (curActorId == mid && onBoard && mem.LastEncounterTurnSequence == turnSeq && mem.LastEncounterLandId >= 0)
+                {
+                    encounterOnCurrentLand = (mem.LastEncounterLandId == landId);
+                }
                 var state = new MonsterState
                 {
                     MonsterId = mid,
@@ -1739,6 +1766,7 @@ namespace MonsterPathPredictor.Runtime
                     TurnStartLandId = (curActorId == mid) ? _activeActorStartLandId : (onBoard ? landId : -1),
                     JustFoughtOnCurrentFork = justFought,
                     HasLaunchedFightThisTurn = launchedFightThisTurn,
+                    EncounterOnCurrentLand = encounterOnCurrentLand,
                     JustSpawnedOnFork = onBoard && mem.JustSpawnedOnFork && board.IsFork(landId),
                     IsTaunted = isTaunted,
                     TauntTargetPlayerId = tauntTargetId,

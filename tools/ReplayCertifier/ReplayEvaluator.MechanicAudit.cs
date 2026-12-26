@@ -1069,7 +1069,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     foreach (var p in players.Values)
                     {
-                        if (p == null || p.Hp <= 0 || p.IsConfirmedAbsent || p.LayoutGeneration != curLayoutGen || !board.Contains(p.NodeId))
+                        if (!IsDirectDamageSkillTargetable(p, board, curLayoutGen))
                             continue;
                         int d = board.ComputeShortestPathsTo(p.NodeId).GetDistance(m.NodeId);
                         if (d <= MonsterDiceModel.CraneTeleportRange)
@@ -1306,11 +1306,32 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 int skillId = (int)rawSkillId;
 
+                // A cast by the pending actor invalidates no-cast evidence even when it belongs to another hero.
+                bool modeledActive = MonsterDiceModel.IsModeledActiveSkillId(skillId);
+                if (casterId == _turnActorId && modeledActive)
+                {
+                    if (_turnSkillAuditPending)
+                    {
+                        if (skillId == _turnExpectedSkillId)
+                            _turnActiveSkillCastObserved = true;
+                        else
+                            _turnWrongModeledSkillCast = true;
+                    }
+                    else if (_turnPendingNoCastFinalization)
+                    {
+                        // R6-H4: Active modeled skill cast arriving AFTER ThrowDice invalidates pending noCastGate!
+                        _turnPendingNoCastFinalization = false;
+                        string key = _turnPendingNoCastHeroId == MonsterDiceModel.HeroIdSwallow_1043 ? "swallow1043" : "crane1045";
+                        _summary.MechanicAudit.Mechanics[key].RecordMismatch(
+                            $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={_turnPendingNoCastHeroId} observed post-roll 5056 cast ({skillId}) after no-cast roll");
+                    }
+                }
+
                 // R2-H9: Check contradictory modeled 5056 skill casts (including shared 103701 and Gawu 107111/107113
                 // which may not resolve against an unrelated active caster!) BEFORE early-return filters!
                 if (_ddTurn != null && !_ddTurn.Finalized && _ddTurn.ActorId == casterId &&
                     _ddTurn.SkillId > 0 && skillId != _ddTurn.SkillId &&
-                    (MonsterDiceModel.IsModeledActiveSkillId(skillId) ||
+                    (modeledActive ||
                      skillId == MonsterDiceModel.SkillIdGawuLowDiff_107111 ||
                      skillId == MonsterDiceModel.SkillIdGawuHighDiff_107113 ||
                      skillId == MonsterDiceModel.SkillIdPinataPass_104011))
@@ -1319,36 +1340,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return;
                 }
 
-                if (!MonsterDiceModel.IsModeledActiveSkillId(skillId)) return;
+                if (!modeledActive) return;
                 int casterHeroHint = (monsters != null && monsters.TryGetValue(casterId, out var casterUnit)) ? casterUnit.HeroId : 0;
                 int skillHeroId = MonsterDiceModel.ResolveHeroIdForActiveSkill(skillId, casterHeroHint);
                 if (skillHeroId <= 0) return;
 
-                if (MonsterDiceModel.IsV12SwallowOrCraneHero(skillHeroId))
-                {
-                    if (casterId == _turnActorId && _turnSkillAuditPending)
-                    {
-                        if (skillId == _turnExpectedSkillId)
-                            _turnActiveSkillCastObserved = true;
-                        else
-                            _turnWrongModeledSkillCast = true;
-                    }
-                    else if (casterId == _turnActorId && _turnPendingNoCastFinalization)
-                    {
-                        // R6-H4: Active modeled skill cast arriving AFTER ThrowDice invalidates pending noCastGate!
-                        _turnPendingNoCastFinalization = false;
-                        string key = _turnPendingNoCastHeroId == MonsterDiceModel.HeroIdSwallow_1043 ? "swallow1043" : "crane1045";
-                        _summary.MechanicAudit.Mechanics[key].RecordMismatch(
-                            $"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={_turnPendingNoCastHeroId} observed post-roll 5056 cast ({skillId}) after no-cast roll");
-                    }
-                    // R2-H9: If a direct-damage turn is open for this caster, a contradictory Swallow/Crane 5056
-                    // MUST still be reported to the direct-damage auditor as a mismatch!
-                    if (_ddTurn != null && !_ddTurn.Finalized && _ddTurn.ActorId == casterId)
-                    {
-                        OnDirectDamageUseEffectCardS2C(casterId, skillId, skillHeroId, monsters);
-                    }
-                }
-                else
+                if (!MonsterDiceModel.IsV12SwallowOrCraneHero(skillHeroId) ||
+                    (_ddTurn != null && !_ddTurn.Finalized && _ddTurn.ActorId == casterId))
                 {
                     OnDirectDamageUseEffectCardS2C(casterId, skillId, skillHeroId, monsters);
                 }
@@ -1509,7 +1507,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return false;
                 }
                 nextHp = hasRealFields
-                    ? LiveHpFormula.Apply(baseVictimHp, auditMaxHp, realHp, realChangeHp, auditMaxHp)
+                    ? LiveHpFormula.Apply(baseVictimHp, baseVictimMaxHp, realHp, realChangeHp, maxHp)
                     : (maxHp > 0 || oriHp > 0 || changeHp != 0 || currHp > 0 ? Math.Max(0, currHp) : baseVictimHp);
                 if (hasRealFields && realHp > 0 && currHp > 0 && realHp != currHp)
                 {
@@ -1722,26 +1720,19 @@ namespace MonsterPathPredictor.ReplayCertifier
                 var preBatchAddMove = new Dictionary<long, int>();
                 var preBatchSwallowActiveUids = new Dictionary<long, HashSet<long>>();
                 var batchRemovedSwallowTargets = new HashSet<long>();
+                // Buff removal runs before AddMove even when the wire order is reversed.
+                HashSet<long> preBatchLonelyExpiryTargets = null;
                 foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
                 {
                     if (eff == null) continue;
                     long pid = (long)eff.PlayerId;
+                    if (isHeroBuffCauseSource && rawCauseId > 0 &&
+                        _lonelyHasteUidByMonster.TryGetValue(pid, out long hasteUid) && hasteUid == rawCauseId)
+                        (preBatchLonelyExpiryTargets ??= new HashSet<long>()).Add(pid);
                     if (!preBatchAddMove.ContainsKey(pid) && monsters.TryGetValue(pid, out var mon0))
                     {
                         preBatchAddMove[pid] = _lastAddMoveByMonster.TryGetValue(pid, out int pa) ? pa : mon0.ExtraAddMove;
                     }
-                    try
-                    {
-                        if (eff.AddMove != null)
-                        {
-                            long nestedAmPid = (long)eff.AddMove.PlayerId;
-                            if (nestedAmPid > 0 && !preBatchAddMove.ContainsKey(nestedAmPid) && monsters.TryGetValue(nestedAmPid, out var monNestedAm))
-                            {
-                                preBatchAddMove[nestedAmPid] = _lastAddMoveByMonster.TryGetValue(nestedAmPid, out int npa) ? npa : monNestedAm.ExtraAddMove;
-                            }
-                        }
-                    }
-                    catch { }
                     if (!preBatchSwallowActiveUids.ContainsKey(pid) &&
                         _swallowActiveUidsByMonster.TryGetValue(pid, out var existingSw) &&
                         existingSw.Count > 0)
@@ -1865,23 +1856,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                             }
                         }
 
-                        if (eff.Buff.Buff != null)
-                        {
-                            ApplyReplacedBuffEntry(bid, buid);
-                        }
-                        else if (eff.Buff.Buffs != null)
-                        {
-                            foreach (dynamic bkv in (IEnumerable)eff.Buff.Buffs)
-                            {
-                                dynamic bv = bkv?.Value;
-                                if (bv == null) continue;
-                                int rBid = (int)bv.BuffId;
-                                long rUid = 0;
-                                try { rUid = (long)bv.UniqueId; } catch { }
-                                if (rUid == 0) { try { rUid = Convert.ToInt64(bkv.Key); } catch { } }
-                                ApplyReplacedBuffEntry(rBid, rUid);
-                            }
-                        }
+                        foreach (var entry in ExtractBuffEntriesFromEffect((object)eff.Buff, op))
+                            ApplyReplacedBuffEntry(entry.BuffId, entry.UniqueId);
 
                         bool stillHasSw0 = _swallowActiveUidsByMonster.TryGetValue(buffPid, out var newSw0) && newSw0.Count > 0;
                         if (hadPrevSw0 && !stillHasSw0)
@@ -2012,9 +1988,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     try { hpObj = eff.Hp; } catch { }
                     if (hpObj == null) continue;
 
-                    // R6-H7: Resolve nested Hp.PlayerId BEFORE looking up the target monster (matching ApplyAttr)!
                     long hpPid = (long)eff.PlayerId;
-                    try { long nested = (long)hpObj.PlayerId; if (nested > 0) hpPid = nested; } catch { }
 
                     bool isTargetLivingOnLayoutPhoenix =
                         monsters.TryGetValue(hpPid, out var mon) &&
@@ -2025,7 +1999,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     // - Populated casterId disagrees with the passive 10531101 UID's owner (R6-H6), OR
                     // - A Phoenix receives a Skill/105311 or HeroBuff/passive burn attributed to a different unit/owner.
                     // Note: Phoenix's passive 10531101 legitimately deals AoE burn HP damage to non-Phoenix units with
-                    // casterId == phCauseOwner; resolving nested Hp.PlayerId first ensures non-Phoenix targets never credit self-burn!
+                    // casterId == phCauseOwner. Only the Phoenix recipient can earn self-burn credit.
                     bool hasBurnIdentityConflict =
                         (phCauseOwner > 0 && casterId > 0 && casterId != phCauseOwner) ||
                         (isTargetLivingOnLayoutPhoenix &&
@@ -2092,12 +2066,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                     try { addMoveObj = eff.AddMove; } catch { }
                     if (addMoveObj == null) continue;
 
-                    // R6-H7: Resolve nested AddMove.PlayerId BEFORE looking up the target monster (matching ApplyAttr)!
-                    long pid = (long)eff.PlayerId;
-                    long amPid = pid;
-                    try { long nested = (long)addMoveObj.PlayerId; if (nested > 0) amPid = nested; } catch { }
+                    long amPid = (long)eff.PlayerId;
 
-                    // R6-H6 + R6-H7 + R4-M1: Reject cross-unit Phoenix bonus identity conflicts even when outer/nested target is non-Phoenix!
+                    // R6-H6 + R6-H7 + R4-M1: Reject cross-unit Phoenix bonus identity conflicts even when recipient is non-Phoenix!
                     bool hasPhoenixAmConflict =
                         (isPhoenixSkillCause && casterId > 0 && casterId != amPid) ||
                         (phCauseOwner > 0 && (phCauseOwner != amPid || (casterId > 0 && casterId != amPid)));
@@ -2220,7 +2191,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                             rawCauseId == puid;
                         bool hasKnownHasteUid = _lonelyHasteUidByMonster.TryGetValue(amPid, out long huid) && huid > 0;
                         // R3-H7 + R4-M1: NEVER accept an arbitrary unknown high UID or non-HeroBuff cause as 10481102 expiry!
-                        bool isHasteExpiryCause = isHeroBuffCauseSource && hasKnownHasteUid && rawCauseId == huid;
+                        bool isHasteExpiryCause = preBatchLonelyExpiryTargets?.Contains(amPid) == true ||
+                            (isHeroBuffCauseSource && hasKnownHasteUid && rawCauseId == huid);
                         bool isKnownVisibleUnrelated = isHeroBuffCauseSource && rawCauseId > 0 && !isPassiveCause && mon.BuffMap.ContainsUniqueId(rawCauseId);
                         bool prevHeld = _lonelyHeldByMonster.TryGetValue(amPid, out bool lph) && lph;
 
@@ -2231,7 +2203,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         else if (isHasteExpiryCause && delta == -MonsterDiceModel.LonelyMoveBonus)
                         {
                             _lonelyExpiryObservedBeforeAction.Add(amPid);
-                            _lonelyHasteUidByMonster.Remove(amPid);
+                            if (hasKnownHasteUid && huid == rawCauseId) _lonelyHasteUidByMonster.Remove(amPid);
                         }
                         else if (!hasKnownHasteUid && prevHeld && !isKnownVisibleUnrelated && !isPassiveCause &&
                                  delta == -MonsterDiceModel.LonelyMoveBonus)
@@ -2455,7 +2427,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                         if (hpObj != null)
                         {
                             long hpPid = pid;
-                            try { long nested = (long)hpObj.PlayerId; if (nested > 0) hpPid = nested; } catch { }
                             if (casterId == _turnActorId && _turnSkillAuditPending &&
                                 _turnExpectedSkillId == MonsterDiceModel.SkillIdCraneTeleport_104501)
                             {
@@ -2905,37 +2876,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (nodeIds == null) return;
                 OnDirectDamageMove(actorId, nodeIds, isEnd, players, monsters, curLayoutGen);
 
-                // 1. Non-attacking & friendly (MonsterType=30) monsters: require an actual encounter with a living, combat-eligible player tile (R1-M19 / R2-M14 / R6-H10 / R3 Known #1)
-                if (actorId == _turnActorId && monsters.TryGetValue(actorId, out var m) &&
-                    IsNonPlayerAttackingMonster(m) &&
-                    m.LayoutGeneration == curLayoutGen &&
-                    nodeIds.Length > 0)
-                {
-                    // R3 Known #1: Track actual tile transitions starting from m.NodeId (retaining preceding tile across
-                    // packet boundaries) so stationary repeats like [1,1,1] earn 0 encounters while genuine returns [1,2,1] count!
-                    int prevTile = m.NodeId >= 0 ? m.NodeId : nodeIds[0];
-                    int startIdx = m.NodeId >= 0 ? 0 : 1;
-                    for (int i = startIdx; i < nodeIds.Length; i++)
-                    {
-                        int tile = nodeIds[i];
-                        if (tile == prevTile) continue;
-                        prevTile = tile;
-                        foreach (var pv in players.Values)
-                        {
-                            if (pv != null && pv.Hp > 0 && !pv.IsConfirmedAbsent && !pv.NotSelect &&
-                                !pv.BuffIds.Contains(1270202) && !pv.BuffMap.ContainsBuff(1270202) &&
-                                pv.LayoutGeneration == curLayoutGen && pv.NodeId == tile)
-                            {
-                                _turnNonAttackMonsterEncounteredPlayer = true;
-                                break;
-                            }
-                        }
-                        if (_turnNonAttackMonsterEncounteredPlayer) break;
-                    }
-                    return;
-                }
-
-                // 2. Player movement across roadblocks (reconstruct from actual prior tile & honor End across split packets, R1-M19 / R3-M6)
+                // Player movement across roadblocks (reconstruct from actual prior tile & honor End across split packets).
                 if (!players.TryGetValue(actorId, out var p) || p.PendingDisplacementHops.Count > 0 || p.LayoutGeneration != curLayoutGen)
                     return;
 

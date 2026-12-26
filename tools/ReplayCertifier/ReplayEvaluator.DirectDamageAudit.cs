@@ -229,6 +229,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (cmdId == 1043 || cmdId == 1055)
                 {
                     _boss1004GlobalKnown = false;
+                    if (cmdId == 1055) _boss1004SleepingByMonster.Clear();
                 }
                 else if (cmdId == 5056)
                 {
@@ -280,6 +281,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 else
                 {
+                    if (isBackwardSeek) _gawuPreTurnAuditedByMonster.Clear();
                     if (!sameOngoingTurn || layoutChanged || replacedSameActorId || isBackwardSeek)
                     {
                         bool aborted = layoutChanged || replacedSameActorId || isBackwardSeek;
@@ -1213,7 +1215,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (eff == null || eff.Hp == null) continue;
                     long pid = 0;
                     try { pid = (long)eff.PlayerId; } catch { }
-                    try { long nested = (long)eff.Hp.PlayerId; if (nested > 0) pid = nested; } catch { }
                     if (pid <= 0 || !players.ContainsKey(pid)) continue;
                     int dmgType = 0;
                     try { dmgType = Convert.ToInt32(eff.Hp.DamageType); } catch { }
@@ -1399,7 +1400,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (eff == null || eff.Hp == null) continue;
                     long pid = 0;
                     try { pid = (long)eff.PlayerId; } catch { }
-                    try { long nested = (long)eff.Hp.PlayerId; if (nested > 0) pid = nested; } catch { }
                     if (pid <= 0 || !players.TryGetValue(pid, out var victim)) continue;
 
                     shadowHpByPlayer ??= new Dictionary<long, (int Hp, int MaxHp, bool Ambiguous)>(4);
@@ -1780,10 +1780,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                 // V13-R1-H13: Freeze production MonsterPathEngine.ComputePassThroughForLanding routes BEFORE Piñata moves!
                 if (board != null && players != null && board.Contains(m.NodeId))
                 {
+                    var (isTaunted, tauntTargetId) = ResolveTaunt(m, players, curLayoutGen);
                     var mState = new MonsterState
                     {
                         MonsterId = m.Id,
                         HeroId = m.HeroId,
+                        IsTaunted = isTaunted,
+                        TauntTargetPlayerId = tauntTargetId,
                         IsNormalAggressive = false,
                         InitiatesMovementCombat = false,
                         DiceMode = MonsterDiceMode.FixedFourIgnoreModifiers,
@@ -1869,6 +1872,21 @@ namespace MonsterPathPredictor.ReplayCertifier
                 Dictionary<long, UnitSim> monsters,
                 int curLayoutGen)
             {
+                if (mover != null && mover.IsMonster && mover.Id == _turnActorId && mover.LayoutGeneration == curLayoutGen &&
+                    !_turnNonAttackMonsterEncounteredPlayer && IsNonPlayerAttackingMonster(mover))
+                {
+                    // Only accepted walk edges reach this callback. Place echoes and repeated nodes have been stripped.
+                    foreach (var player in players.Values)
+                    {
+                        if (IsDirectDamageSkillTargetable(player, board, curLayoutGen) && player.NodeId == tileId &&
+                            !player.BuffIds.Contains(1270202) && !player.BuffMap.ContainsBuff(1270202))
+                        {
+                            _turnNonAttackMonsterEncounteredPlayer = true;
+                            break;
+                        }
+                    }
+                }
+
                 if (!_pinataTurnActive || mover == null || !mover.IsMonster ||
                     mover.Id != _pinataActorId || mover.Incarnation != _pinataIncarnation)
                     return;
@@ -1971,7 +1989,6 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (eff == null || eff.Hp == null) continue;
                     long pid = 0;
                     try { pid = (long)eff.PlayerId; } catch { }
-                    try { long nested = (long)eff.Hp.PlayerId; if (nested > 0) pid = nested; } catch { }
                     if (pid <= 0 || !players.TryGetValue(pid, out var victim)) continue;
 
                     pinataShadowHpByPlayer ??= new Dictionary<long, (int Hp, int MaxHp, bool Ambiguous)>(4);

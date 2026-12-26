@@ -46,6 +46,11 @@ if ($hasExpectedCommitSha) {
     Assert-GateTrue ($null -ne $ExpectedCommitSha -and $ExpectedCommitSha -cmatch '\A[0-9a-fA-F]{40}\z') "ExpectedCommitSha must be a strict 40-character hexadecimal git commit SHA with no whitespace or trailing newline (got '$ExpectedCommitSha')"
     $expectedCommitShaNormalized = $ExpectedCommitSha.ToLowerInvariant()
 }
+$paths = $ExecutionContext.SessionState.Path
+$ZipPath = $paths.GetUnresolvedProviderPathFromPSPath($ZipPath)
+$RefsDir = $paths.GetUnresolvedProviderPathFromPSPath($RefsDir)
+if (-not [string]::IsNullOrWhiteSpace($CsprojPath)) { $CsprojPath = $paths.GetUnresolvedProviderPathFromPSPath($CsprojPath) }
+if (-not [string]::IsNullOrWhiteSpace($SourceManifestPath)) { $SourceManifestPath = $paths.GetUnresolvedProviderPathFromPSPath($SourceManifestPath) }
 Assert-GateTrue (Test-Path -LiteralPath $ZipPath -PathType Leaf) "Package ZIP not found: $ZipPath"
 Assert-GateTrue (Test-Path -LiteralPath $RefsDir -PathType Container) "Refs directory not found: $RefsDir"
 
@@ -157,7 +162,7 @@ public static class MppZipCrcVerifier
         var seen = new HashSet<string>(StringComparer.Ordinal);
         for (long idx = 0; idx < cdCount; idx++)
         {
-            if (pos + 46 > end || BitConverter.ToUInt32(zipBytes, pos) != 0x02014B50u)
+            if (end - pos < 46 || BitConverter.ToUInt32(zipBytes, pos) != 0x02014B50u)
                 return "Malformed ZIP central directory header at index " + idx;
             ushort flags = BitConverter.ToUInt16(zipBytes, pos + 8);
             uint cdCrc = BitConverter.ToUInt32(zipBytes, pos + 16);
@@ -167,7 +172,7 @@ public static class MppZipCrcVerifier
             int extraLen = BitConverter.ToUInt16(zipBytes, pos + 30);
             int cmtLen = BitConverter.ToUInt16(zipBytes, pos + 32);
             long lfhOff = BitConverter.ToUInt32(zipBytes, pos + 42);
-            if (pos + 46 + nameLen + extraLen + cmtLen > end)
+            if (46 + nameLen + extraLen + cmtLen > end - pos)
                 return "Truncated ZIP central directory entry at index " + idx;
             bool isZip64Entry = false;
             if (cdUncompSize == 0xFFFFFFFFL || cdCompSize == 0xFFFFFFFFL || lfhOff == 0xFFFFFFFFL)
@@ -203,11 +208,22 @@ public static class MppZipCrcVerifier
             uint actualCrc = ComputeCrc32(payload);
             if (actualCrc != cdCrc)
                 return string.Format("Central directory CRC-32 mismatch for {0} (header=0x{1:X8}, actual=0x{2:X8})", name, cdCrc, actualCrc);
-            if (lfhOff < 0 || lfhOff + 30 > zipBytes.Length || BitConverter.ToUInt32(zipBytes, (int)lfhOff) != 0x04034B50u)
+            if (lfhOff < 0 || lfhOff > cdOff - 30 || BitConverter.ToUInt32(zipBytes, (int)lfhOff) != 0x04034B50u)
                 return "Malformed local file header for " + name;
             ushort lfhFlags = BitConverter.ToUInt16(zipBytes, (int)lfhOff + 6);
             int lfhNameLen = BitConverter.ToUInt16(zipBytes, (int)lfhOff + 26);
             int lfhExtraLen = BitConverter.ToUInt16(zipBytes, (int)lfhOff + 28);
+            long dataStart = lfhOff + 30 + lfhNameLen + lfhExtraLen;
+            if (dataStart > cdOff || cdCompSize < 0 || cdCompSize > cdOff - dataStart)
+                return "Truncated ZIP local entry for " + name;
+            if (lfhFlags != flags)
+                return "Local file header flags mismatch for " + name;
+            if (BitConverter.ToUInt16(zipBytes, (int)lfhOff + 8) != BitConverter.ToUInt16(zipBytes, pos + 10))
+                return "Local file header compression method mismatch for " + name;
+            if (lfhNameLen != nameLen) return "Local file header name length mismatch for " + name;
+            for (int j = 0; j < nameLen; j++)
+                if (zipBytes[(int)lfhOff + 30 + j] != zipBytes[pos + 46 + j])
+                    return "Local file header name mismatch for " + name;
             if ((lfhFlags & 0x0008) == 0)
             {
                 uint lfhCrc = BitConverter.ToUInt32(zipBytes, (int)lfhOff + 14);
@@ -216,11 +232,11 @@ public static class MppZipCrcVerifier
             }
             else
             {
-                long ddPos = lfhOff + 30 + lfhNameLen + lfhExtraLen + cdCompSize;
+                long ddPos = dataStart + cdCompSize;
                 int ddMinLen = isZip64Entry ? 20 : 12;
-                if (ddPos < 0 || ddPos + ddMinLen > zipBytes.Length) return "Truncated data descriptor for " + name;
+                if (ddPos + ddMinLen > cdOff) return "Truncated data descriptor for " + name;
                 int sigOff = BitConverter.ToUInt32(zipBytes, (int)ddPos) == 0x08074B50u ? 4 : 0;
-                if (ddPos + sigOff + ddMinLen > zipBytes.Length) return "Truncated data descriptor for " + name;
+                if (ddPos + sigOff + ddMinLen > cdOff) return "Truncated data descriptor for " + name;
                 uint ddCrc = BitConverter.ToUInt32(zipBytes, (int)ddPos + sigOff);
                 if (actualCrc != ddCrc)
                     return string.Format("Data descriptor CRC-32 mismatch for {0} (header=0x{1:X8}, actual=0x{2:X8})", name, ddCrc, actualCrc);
@@ -244,7 +260,7 @@ public static class MppZipCrcVerifier
 
     $extDll = Join-Path $extractDir "$ExpectedModId\$ExpectedModId.dll"
     $extManifest = Join-Path $extractDir "$ExpectedModId\$ExpectedModId.json"
-    $extConfig = Join-Path $extractDir "$ExpectedModId\config.json"
+    $configBytes = $extractedBytesByName["$ExpectedModId/config.json"]
 
     # 1. Verify packaged JSON manifest and config
     $manifestObj = [System.IO.File]::ReadAllText($extManifest, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
@@ -256,8 +272,9 @@ public static class MppZipCrcVerifier
     Assert-ThreePartVersion $pkgJsonSdkVer "Packaged JSON sdkVersion"
     Assert-GateEqual $ExpectedSdkVersion $pkgJsonSdkVer "Packaged JSON sdkVersion"
 
-    $configObj = [System.IO.File]::ReadAllText($extConfig, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-    Assert-GateTrue ($null -ne $configObj -and ($configObj -is [System.Management.Automation.PSCustomObject])) "Packaged config.json must parse as a JSON object root"
+    # Inspect the original token before PowerShell can enumerate a one-element array.
+    $configText = [System.Text.UTF8Encoding]::new($false, $true).GetString($configBytes)
+    Assert-GateTrue ($configText -cmatch '\A\uFEFF?[ \t\r\n]*\{') "Packaged config.json must have a JSON object root"
 
     # 2. Verify packaged DLL PE header, AssemblyVersion, FileVersion, and ProductVersion
     $dllBytes = [System.IO.File]::ReadAllBytes($extDll)
@@ -271,7 +288,9 @@ public static class MppZipCrcVerifier
     }
 
     $expectedAsmVersion = [version]"$ExpectedVersion.0"
-    $asmVersion = [System.Reflection.AssemblyName]::GetAssemblyName($extDll).Version
+    $asmName = [System.Reflection.AssemblyName]::GetAssemblyName($extDll)
+    Assert-GateEqual $ExpectedModId $asmName.Name "Packaged DLL assembly name"
+    $asmVersion = $asmName.Version
     Assert-GateEqual ($expectedAsmVersion.ToString()) ($asmVersion.ToString()) "Packaged DLL AssemblyVersion"
 
     $dllFileVer = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($extDll)
@@ -290,7 +309,7 @@ public static class MppZipCrcVerifier
     }
 
     # 3. Load packaged DLL & SDK from memory (no file locks) and inspect actual [ModManifest] + MonsterPathController.Version
-    $resolvedRefsDir = [System.IO.Path]::GetFullPath($RefsDir)
+    $resolvedRefsDir = $RefsDir
     $loadedByName = @{}
     $resolveScript = {
         param($resolveSender, $resolveArgs)
@@ -311,12 +330,17 @@ public static class MppZipCrcVerifier
     $loadedByName["CesiumLoader.SDK"] = $sdkAsm
     $extModAsm = [System.Reflection.Assembly]::Load($dllBytes)
 
+    # Use the same full-input grammar and depth limit as the runtime adapter.
+    $validator = $extModAsm.GetType("MonsterPathPredictor.Core.ConfigMigrationLogic", $true).GetMethod("ValidateStrictJsonObject")
+    $validConfig = $validator.Invoke($null, [object[]]@($configText, $false, $false, 0))
+    Assert-GateTrue $validConfig "Packaged config.json must be a single strict JSON object"
+
     $modManifestAttrType = $sdkAsm.GetType("CesiumLoader.SDK.Manifests.ModManifestAttribute", $true)
     $sdkManifestType = $sdkAsm.GetType("CesiumLoader.SDK.Manifests.SdkManifest", $true)
     $modAttrs = $extModAsm.GetCustomAttributes($modManifestAttrType, $false)
     Assert-GateTrue ($null -ne $modAttrs -and $modAttrs.Length -eq 1) "Packaged DLL must carry exactly one [ModManifest] attribute"
 
-    $sdkSerializedJson = [string]$sdkManifestType.GetMethod("Serialize").Invoke($null, [object[]]@($modAttrs[0], $ExpectedModId))
+    $sdkSerializedJson = [string]$sdkManifestType.GetMethod("Serialize").Invoke($null, [object[]]@($modAttrs[0], $asmName.Name))
     $sdkManifestObj = $sdkSerializedJson | ConvertFrom-Json
     $sdkVer = [string]$sdkManifestObj.version
     $sdkCompatVer = [string]$sdkManifestObj.sdkVersion
@@ -329,6 +353,16 @@ public static class MppZipCrcVerifier
     Assert-GateEqual ([string]$manifestObj.author) ([string]$sdkManifestObj.author) "SDK-serialized ModManifest author vs packaged JSON"
     Assert-GateEqual ([string]$manifestObj.description) ([string]$sdkManifestObj.description) "SDK-serialized ModManifest description vs packaged JSON"
     Assert-GateEqual ([string]$manifestObj.permissions) ([string]$sdkManifestObj.permissions) "SDK-serialized ModManifest permissions vs packaged JSON"
+    $pkgDeps = $manifestObj.PSObject.Properties['dependencies']
+    $sdkDeps = $sdkManifestObj.dependencies
+    Assert-GateTrue ($null -ne $pkgDeps -and $pkgDeps.Value -is [array]) "Packaged JSON dependencies must be an array"
+    Assert-GateTrue ($sdkDeps -is [array] -and $pkgDeps.Value.Length -eq $sdkDeps.Length) "Packaged JSON dependencies count mismatch"
+    for ($di = 0; $di -lt $sdkDeps.Length; $di++) {
+        $dep = $pkgDeps.Value[$di]
+        Assert-GateTrue ($dep -is [PSCustomObject] -and $dep.id -is [string] -and $dep.minVersion -is [string]) "Invalid packaged JSON dependency at index $di"
+        Assert-GateEqual $sdkDeps[$di].id $dep.id "Packaged JSON dependencies[$di].id"
+        Assert-GateEqual $sdkDeps[$di].minVersion $dep.minVersion "Packaged JSON dependencies[$di].minVersion"
+    }
     $pkgPlatformsProp = $manifestObj.PSObject.Properties['platforms']
     $sdkPlatformsProp = $sdkManifestObj.PSObject.Properties['platforms']
     $pkgPlatformsRaw = $null
@@ -390,6 +424,10 @@ public static class MppZipCrcVerifier
         Assert-ThreePartVersion ([string]$srcManifestObj.version) "Source MonsterPathPredictor.json version"
         Assert-GateEqual $ExpectedVersion ([string]$srcManifestObj.version) "Source MonsterPathPredictor.json version"
         Assert-GateEqual $ExpectedSdkVersion ([string]$srcManifestObj.sdkVersion) "Source MonsterPathPredictor.json sdkVersion"
+        $sourceConfig = Join-Path (Split-Path -Parent $SourceManifestPath) 'config.json'
+        Assert-GateTrue (Test-Path -LiteralPath $sourceConfig -PathType Leaf) "Source config.json not found: '$sourceConfig'"
+        $canonical = [System.IO.File]::ReadAllBytes($sourceConfig)
+        Assert-GateTrue ([System.Linq.Enumerable]::SequenceEqual($canonical, $configBytes)) "Packaged config.json differs from source config.json"
     }
 
     $refSdkInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($sdkDllPath)

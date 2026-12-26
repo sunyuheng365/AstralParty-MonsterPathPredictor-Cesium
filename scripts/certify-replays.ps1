@@ -37,7 +37,7 @@ if ([string]::IsNullOrWhiteSpace($CertifierExe)) {
         if ($LASTEXITCODE -ne 0) { throw "ReplayCertifier build failed." }
     }
 } else {
-    $Exe = [System.IO.Path]::GetFullPath($CertifierExe)
+    $Exe = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CertifierExe)
     if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
         throw "Specified -CertifierExe not found: $Exe"
     }
@@ -46,7 +46,7 @@ if ([string]::IsNullOrWhiteSpace($CertifierExe)) {
 function Normalize-NativePathArg {
     param([string]$Value)
     if ([string]::IsNullOrWhiteSpace($Value)) { return $Value }
-    $trimmed = $Value.Trim()
+    $trimmed = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Value.Trim())
     if ($trimmed -match '^[A-Za-z]:[\\/]+$') { return $trimmed.Substring(0, 2) + '\' }
     if ($trimmed -match '^[\\/]+$') { return $trimmed }
     return $trimmed.TrimEnd('\', '/')

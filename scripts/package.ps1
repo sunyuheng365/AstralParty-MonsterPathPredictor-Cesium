@@ -65,7 +65,7 @@ $binDir = Join-Path $root "src\MonsterPathPredictor\bin\$Configuration\netstanda
 $distDir = if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     Join-Path $root "dist"
 } else {
-    [System.IO.Path]::GetFullPath($OutputDir)
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
 }
 [System.IO.Directory]::CreateDirectory($distDir) | Out-Null
 
@@ -84,7 +84,8 @@ try {
 
     $requiredFiles = @("$modId.dll", "$modId.json", "config.json")
     foreach ($rf in $requiredFiles) {
-        $src = Join-Path $binDir $rf
+        # A newer local config in bin can survive an incremental build.
+        $src = if ($rf -ceq "config.json") { Join-Path (Split-Path -Parent $manifestPath) $rf } else { Join-Path $binDir $rf }
         if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { throw "Required package file missing: $src" }
         Copy-Item -LiteralPath $src -Destination (Join-Path $stageModDir $rf) -Force
     }

@@ -19,6 +19,7 @@ namespace MonsterPathPredictor.Config
         internal static Action<string> TestAfterStageWrite;
         internal static Action<string> TestBeforeBackup;
         internal static Action<string> TestBeforePublish;
+        internal static Action<string> TestBeforePostWriteReload;
         private sealed class WeakAdapterEntry
         {
             public readonly WeakReference ConfigRef;
@@ -282,7 +283,7 @@ namespace MonsterPathPredictor.Config
                 }
             }
 
-            private ConfigReloadStatus ReloadIfChangedBodyLocked(ModConfig cfg, string path)
+            private ConfigReloadStatus ReloadIfChangedBodyLocked(ModConfig cfg, string path, bool afterWrite = false)
             {
                 if (!File.Exists(path))
                 {
@@ -298,7 +299,7 @@ namespace MonsterPathPredictor.Config
                     return ConfigReloadStatus.Failed;
                 }
 
-                if (_lastValidatedText != null && string.Equals(diskText, _lastValidatedText, StringComparison.Ordinal))
+                if (!afterWrite && _lastValidatedText != null && string.Equals(diskText, _lastValidatedText, StringComparison.Ordinal))
                 {
                     long sdkRev = cfg.Revision;
                     if (sdkRev != _lastSyncedSdkRev)
@@ -348,9 +349,10 @@ namespace MonsterPathPredictor.Config
 
                     bool sdkReloaded = cfg.ReloadIfChanged();
                     long revAfter = cfg.Revision;
+                    if (!TryReadTextShared(path, out string confirmed) || confirmed != diskText) continue;
                     if (BusinessMapsEqual(diskMap, cfg.All))
                     {
-                        if (sdkReloaded || revAfter != _lastSyncedSdkRev)
+                        if (afterWrite || sdkReloaded || revAfter != _lastSyncedSdkRev)
                         {
                             _lastSyncedSdkRev = revAfter;
                             _adapterRev++;
@@ -453,18 +455,29 @@ namespace MonsterPathPredictor.Config
                     out string writtenHash, out string displacedHash) || !IsLegacyToken(token)) return false;
                 string original = path + ".mpp.rec." + token;
                 string rollback = path + ".mpp.rb." + token;
-                string candidate = File.Exists(rollback) ? rollback : original;
-                if (File.Exists(path) && !ValidFile(path)) return false;
-                if (File.Exists(candidate))
+                // Rollback may contain the failed write itself. A later external edit
+                // takes precedence over the displaced edit, then the old config.
+                int Priority(string hash) => hash == writtenHash ? 0 : hash == oldHash ? 1 :
+                    hash == displacedHash ? 2 : 3;
+                string selectedHash = null;
+                if (File.Exists(path) && !TryReadValidHash(path, out selectedHash)) return false;
+                // Only an external edit can supersede an existing public file.
+                int best = selectedHash == null ? -1 : Math.Max(1, Priority(selectedHash));
+                string candidate = null;
+                foreach (string file in new[] { rollback, original })
                 {
-                    if (!ValidFile(candidate) || !TryReadHash(candidate, out string hash)) return false;
-                    bool missing = !File.Exists(path);
-                    if (!TryReadHash(path, out string live) && !missing) return false;
-                    if (missing || (hash != writtenHash && hash != oldHash &&
-                        (live == writtenHash || live == oldHash || live == displacedHash)))
-                        PromoteLegacyBackup(candidate, path, path + ".mpp.mobile.bak");
+                    if (!File.Exists(file)) continue;
+                    if (!TryReadValidHash(file, out string hash)) return false;
+                    int priority = Priority(hash);
+                    if (priority <= best) continue;
+                    best = priority;
+                    candidate = file;
+                    selectedHash = hash;
                 }
-                if (!ValidFile(path)) return false;
+                string backup = path + ".mpp.mobile.bak";
+                if (candidate != null) PromoteLegacyBackup(candidate, path, backup);
+                if (!TryReadValidHash(path, out string live) || live != selectedHash) return false;
+                TryDeleteQuietly(backup);
                 TryDeleteQuietly(rollback);
                 TryDeleteQuietly(original);
                 File.Delete(journal);
@@ -489,7 +502,6 @@ namespace MonsterPathPredictor.Config
                     TryRestoreMissingPublicPath(path, backup, null);
                     throw;
                 }
-                TryDeleteQuietly(backup);
             }
 
             private bool Conflict(ModConfig cfg, string path, out bool revisionConflict, out bool reloadFailed)
@@ -549,7 +561,13 @@ namespace MonsterPathPredictor.Config
                         return Conflict(cfg, path, out revisionConflict, out reloadFailed);
                     _hasObservedFileOnDisk = true;
                     _mergeDefaultDocsOnNextSave = false;
-                    SyncSdkAfterWriteLocked(cfg, json, business, out externalReloadedAfterSave);
+                    TestBeforePostWriteReload?.Invoke(path);
+                    if (ReloadIfChangedBodyLocked(cfg, path, afterWrite: true) == ConfigReloadStatus.Failed)
+                    {
+                        reloadFailed = true;
+                        return false;
+                    }
+                    externalReloadedAfterSave = !BusinessMapsEqual(business, _lastValidatedMap);
                     return true;
                 }
                 catch
@@ -639,11 +657,15 @@ namespace MonsterPathPredictor.Config
                 Failed = 2
             }
 
-            private static bool TryReadHash(string filePath, out string hash)
+            private static bool TryReadValidHash(string filePath, out string hash) =>
+                TryReadHash(filePath, out hash, requireValid: true);
+
+            private static bool TryReadHash(string filePath, out string hash, bool requireValid = false)
             {
                 hash = null;
                 if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return false;
                 if (!TryReadTextShared(filePath, out string txt)) return false;
+                if (requireValid && !TryDeserializeStrictJsonObject(txt, out _, out _, out _, out _)) return false;
                 hash = ComputeSha256Hex(txt);
                 return true;
             }
@@ -707,7 +729,7 @@ namespace MonsterPathPredictor.Config
                     for (int i = 0; i < probeOrder.Length; i++)
                     {
                         string cand = probeOrder[i];
-                        if (!ValidFile(cand) || !TryReadHash(cand, out string h)) continue;
+                        if (!TryReadValidHash(cand, out string h)) continue;
                         int prio;
                         if (!IsOwnFailedWrite(h) && !IsKnownEvicted(h) && !IsKnownPreConflict(h)) prio = 1;
                         else if (!IsOwnFailedWrite(h) && !IsKnownPreConflict(h)) prio = 2;
@@ -725,7 +747,7 @@ namespace MonsterPathPredictor.Config
                 }
 
                 // Case 2: Public `path` exists — reconcile ALL surviving backups (bak, rb, rb2) by content hash!
-                if (!TryReadHash(path, out string liveHash)) return CrashTxReconcileStatus.Failed;
+                if (!TryReadValidHash(path, out string liveHash)) return CrashTxReconcileStatus.Failed;
 
                 // 2a: If our uncommitted writtenHash is still live at `path` while an external backup (!= expectedOldHash, != writtenHash)
                 // exists in rbPath or bakPath, restore that external edit atomically!
@@ -752,13 +774,13 @@ namespace MonsterPathPredictor.Config
                     try
                     {
                         PromoteLegacyBackup(preferredExternalBackup, path, recBak);
+                        if (!TryReadValidHash(path, out liveHash)) return CrashTxReconcileStatus.Failed;
                         if (TryReadHash(recBak, out string dispHash) &&
                             (IsOwnFailedWrite(dispHash) || IsKnownEvicted(dispHash) || IsKnownPreConflict(dispHash)))
                         {
                             TryDeleteQuietly(recBak);
                         }
                         modifiedPublic = true;
-                        if (!TryReadHash(path, out liveHash)) return CrashTxReconcileStatus.Failed;
                     }
                     catch
                     {
@@ -801,41 +823,6 @@ namespace MonsterPathPredictor.Config
                 return modifiedPublic ? CrashTxReconcileStatus.Recovered : CrashTxReconcileStatus.None;
             }
 
-            private void SyncSdkAfterWriteLocked(
-                ModConfig cfg,
-                string writtenJson,
-                Dictionary<string, object> writtenBusiness,
-                out bool externalReloadedAfterSave)
-            {
-                externalReloadedAfterSave = false;
-                if (cfg == null)
-                {
-                    ClearValidatedSnapshotLocked();
-                    return;
-                }
-                cfg.ReloadIfChanged();
-                _lastSyncedSdkRev = cfg.Revision;
-                _adapterRev++;
-                if (BusinessMapsEqual(writtenBusiness, cfg.All))
-                {
-                    if (TryDeserializeStrictJsonObject(writtenJson, out var parsedWritten, out bool hv, out bool vv, out int v))
-                    {
-                        RecordValidatedSnapshotLocked(writtenJson, parsedWritten, hv, vv, v);
-                    }
-                    else
-                    {
-                        ClearValidatedSnapshotLocked();
-                    }
-                }
-                else
-                {
-                    // An external edit landed after publishing the stage and was already loaded by SDK's ReloadIfChanged()
-                    // while _savingSelfConfig suppressed OnConfigChanged: report it so caller immediately reconciles!
-                    ClearValidatedSnapshotLocked();
-                    externalReloadedAfterSave = true;
-                }
-            }
-
             private string BuildSerializedJson(
                 ModConfig cfg,
                 Dictionary<string, object> diskMap,
@@ -874,6 +861,7 @@ namespace MonsterPathPredictor.Config
                             serialized,
                             rawNumbers,
                             k => !_locallyModifiedKeys.Contains(k) &&
+                                  !(mergeDefaultDocs && k == ModConfig.CommentsKey) &&
                                  diskMap.TryGetValue(k, out object diskVal) &&
                                  merged.TryGetValue(k, out object curVal) &&
                                  JsonValuesEqual(diskVal, curVal));
@@ -1228,7 +1216,7 @@ namespace MonsterPathPredictor.Config
         internal static void ResetCoordinatorForTests()
         {
             Coordinator.ResetState();
-            TestHookOnConflict = TestBeforeCommit = TestAfterStageWrite = TestBeforeBackup = TestBeforePublish = null;
+            TestHookOnConflict = TestBeforeCommit = TestAfterStageWrite = TestBeforeBackup = TestBeforePublish = TestBeforePostWriteReload = null;
             lock (PathGatesLock) { PathGates.Clear(); }
         }
 

@@ -276,9 +276,7 @@ namespace MonsterPathPredictor.Core
         }
 
         /// <summary>
-        /// Extracts verbatim JSON number literals for top-level object members so saving an unrelated key
-        /// never truncates untouched high-precision numeric tokens such as <c>configVersion=1.00000000000000001</c>
-        /// or 64-bit unsigned values like <c>18446744073709551615</c> (Astra R11 M1).
+        /// Preserve numbers and entire composite values so nested numbers never round-trip through double.
         /// </summary>
         internal static Dictionary<string, string> ExtractTopLevelRawNumberTokens(string json)
         {
@@ -301,16 +299,12 @@ namespace MonsterPathPredictor.Core
                 SkipWs(json, ref pos);
                 if (pos >= json.Length) return null;
                 char vc = json[pos];
-                if (vc == '-' || (vc >= '0' && vc <= '9'))
+                int start = pos;
+                if (!ParseValue(json, ref pos, depth: 1, out _, out _)) return null;
+                if (vc == '{' || vc == '[' || vc == '-' || (vc >= '0' && vc <= '9'))
                 {
-                    int numStart = pos;
-                    if (!ParseNumber(json, ref pos)) return null;
                     (tokens ??= new Dictionary<string, string>(StringComparer.Ordinal))[key] =
-                        json.Substring(numStart, pos - numStart);
-                }
-                else if (!ParseValue(json, ref pos, depth: 1, out _, out _))
-                {
-                    return null;
+                        json.Substring(start, pos - start);
                 }
                 SkipWs(json, ref pos);
                 if (pos >= json.Length) return null;
@@ -323,7 +317,7 @@ namespace MonsterPathPredictor.Core
         }
 
         /// <summary>
-        /// Replaces re-serialized top-level JSON number literals in <paramref name="serializedJson"/> with their
+        /// Replaces re-serialized numbers, objects and arrays in <paramref name="serializedJson"/> with their
         /// original verbatim tokens from <paramref name="rawNumberTokens"/> whenever <paramref name="shouldPreserveKey"/>
         /// returns true for that key (Astra R11 M1).
         /// </summary>
@@ -351,28 +345,19 @@ namespace MonsterPathPredictor.Core
                 pos++;
                 SkipWs(serializedJson, ref pos);
                 if (pos >= serializedJson.Length) return serializedJson;
-                char vc = serializedJson[pos];
-                if (vc == '-' || (vc >= '0' && vc <= '9'))
+                int start = pos;
+                if (!ParseValue(serializedJson, ref pos, depth: 1, out _, out _)) return serializedJson;
+                if (rawNumberTokens.TryGetValue(key, out string rawTok) &&
+                    !string.IsNullOrEmpty(rawTok) && shouldPreserveKey(key))
                 {
-                    int numStart = pos;
-                    if (!ParseNumber(serializedJson, ref pos)) return serializedJson;
-                    if (rawNumberTokens.TryGetValue(key, out string rawTok) &&
-                        !string.IsNullOrEmpty(rawTok) &&
-                        shouldPreserveKey(key))
+                    int curLen = pos - start;
+                    if (curLen != rawTok.Length || string.CompareOrdinal(serializedJson, start, rawTok, 0, curLen) != 0)
                     {
-                        int curLen = pos - numStart;
-                        if (curLen != rawTok.Length || string.CompareOrdinal(serializedJson, numStart, rawTok, 0, curLen) != 0)
-                        {
-                            sb ??= new System.Text.StringBuilder(serializedJson.Length + 32);
-                            sb.Append(serializedJson, lastEmit, numStart - lastEmit);
-                            sb.Append(rawTok);
-                            lastEmit = pos;
-                        }
+                        sb ??= new System.Text.StringBuilder(serializedJson.Length + 32);
+                        sb.Append(serializedJson, lastEmit, start - lastEmit);
+                        sb.Append(rawTok);
+                        lastEmit = pos;
                     }
-                }
-                else if (!ParseValue(serializedJson, ref pos, depth: 1, out _, out _))
-                {
-                    return serializedJson;
                 }
                 SkipWs(serializedJson, ref pos);
                 if (pos >= serializedJson.Length) return serializedJson;
@@ -879,7 +864,9 @@ namespace MonsterPathPredictor.Core
             const int MaxCommitAttempts = 3;
             try
             {
-                for (int attempt = 0; attempt < MaxCommitAttempts; attempt++)
+                // One final read after the last conflict picks up any revision already
+                // acknowledged by the adapter. Never issue a fourth commit.
+                for (int attempt = 0; attempt <= MaxCommitAttempts; attempt++)
                 {
                     if (!skipInitialReload || attempt > 0)
                     {
@@ -898,6 +885,7 @@ namespace MonsterPathPredictor.Core
                         }
                     }
 
+                    if (attempt == MaxCommitAttempts) return false;
                     long expectedRev = store.StoreRevision;
                     bool dirty = false;
                     if (patch != null && patch.HasPending)
@@ -966,7 +954,7 @@ namespace MonsterPathPredictor.Core
             const int MaxCommitAttempts = 3;
             try
             {
-                for (int attempt = 0; attempt < MaxCommitAttempts; attempt++)
+                for (int attempt = 0; attempt <= MaxCommitAttempts; attempt++)
                 {
                     var status = store.ReloadIfChanged();
                     if (status == ConfigReloadStatus.Failed) return false;
@@ -974,6 +962,14 @@ namespace MonsterPathPredictor.Core
                     bool migrated = ApplyMigrationsIfNeeded(store, normalizeHotkeyOrNull);
                     if (migrated) _pendingMigrationSave = true;
 
+                    // The reload is already acknowledged even if staging or publication fails.
+                    if (status == ConfigReloadStatus.Reloaded || attempt > 0)
+                    {
+                        mergedFromDisk = ReadSettingsOnly(store, normalizeHotkeyOrNull, defaultGlassTone);
+                        mergedFromDisk.Enabled = enabled;
+                        pendingPatch?.ApplyTo(mergedFromDisk);
+                    }
+                    if (attempt == MaxCommitAttempts) return false;
                     long expectedRev = store.StoreRevision;
                     store.Set("enabled", enabled);
 
@@ -986,10 +982,9 @@ namespace MonsterPathPredictor.Core
                     if (ok)
                     {
                         _pendingMigrationSave = false;
-                        if (status == ConfigReloadStatus.Reloaded || externalReloadedAfterSave || attempt > 0)
+                        if (externalReloadedAfterSave)
                         {
                             mergedFromDisk = ReadSettingsOnly(store, normalizeHotkeyOrNull, defaultGlassTone);
-                            if (!externalReloadedAfterSave) mergedFromDisk.Enabled = enabled;
                             pendingPatch?.ApplyTo(mergedFromDisk);
                         }
                         return true;

@@ -298,6 +298,7 @@ namespace MonsterPathPredictor.Core
                   .Append(baseKey.L4).Append(',').Append(baseKey.L5).Append(',').Append(baseKey.L6).Append(',').Append(baseKey.L7).Append('|')
                   .Append(ddKey.L0).Append(',').Append(ddKey.L1).Append(',').Append(ddKey.L2).Append(',').Append(ddKey.L3).Append(',')
                   .Append(ddKey.L4).Append(',').Append(ddKey.L5).Append(',').Append(ddKey.L6).Append(',').Append(ddKey.L7).Append('|')
+                    .Append(baseKey.CrimePosMask).Append('|').Append(ddKey.CrimePosMask).Append('|')
                   .Append(postState.AliveTeammatesMask).Append('|')
                   .Append(postState.TeleportedPlayersBits).Append('|')
                   .Append(postState.UnknownTeleportTeammatesBits).Append('|');

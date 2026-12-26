@@ -115,56 +115,38 @@ namespace MonsterPathPredictor.Core
                     (!monster.RequiresCrimeTarget || !monster.HasCompleteBuffInventory) &&
                     !(monster.HasHp && monster.Hp <= 0))
                 {
-                    if (ctx.Frontier.Count * 2 <= DirectDamageSimulationContext.MaxFrontierHistories)
+                    int crimeForkId = ++ctx.NextEpistemicForkId;
+                    var forked = new List<DirectDamageHistory>(ctx.Frontier.Count * 2);
+                    for (int hi = 0; hi < ctx.Frontier.Count; hi++)
                     {
-                        int crimeForkId = ++ctx.NextEpistemicForkId;
-                        var forked = new List<DirectDamageHistory>(ctx.Frontier.Count * 2);
-                        for (int hi = 0; hi < ctx.Frontier.Count; hi++)
+                        var hBase = ctx.Frontier[hi];
+                        var hNoCast = hBase.Clone();
+                        hNoCast.ProbabilityWeight = hBase.ProbabilityWeight * 0.5;
+                        hNoCast.StochasticProb = hBase.StochasticProb;
+                        hNoCast.EpistemicPath = AppendEpistemicStep(hBase.EpistemicPath, crimeForkId, 0);
+                        hNoCast.HasWorldUncertainty = true;
+                        for (int pi = 0; pi < hNoCast.Players.Length; pi++)
                         {
-                            var hBase = ctx.Frontier[hi];
-                            var hNoCast = hBase.Clone();
-                            hNoCast.ProbabilityWeight = hBase.ProbabilityWeight * 0.5;
-                            hNoCast.StochasticProb = hBase.StochasticProb;
-                            hNoCast.EpistemicPath = AppendEpistemicStep(hBase.EpistemicPath, crimeForkId, 0);
-                            hNoCast.HasWorldUncertainty = true;
-                            for (int pi = 0; pi < hNoCast.Players.Length; pi++)
-                            {
-                                if (hNoCast.Players[pi].CanBeAlive) hNoCast.Players[pi].CrimeMutated = true;
-                            }
-                            forked.Add(hNoCast);
+                            if (hNoCast.Players[pi].CanBeAlive) hNoCast.Players[pi].CrimeMutated = true;
+                        }
+                        forked.Add(hNoCast);
 
-                            var hCast = hBase.Clone();
-                            hCast.ProbabilityWeight = hBase.ProbabilityWeight * 0.5;
-                            hCast.StochasticProb = hBase.StochasticProb;
-                            hCast.EpistemicPath = AppendEpistemicStep(hBase.EpistemicPath, crimeForkId, 1);
-                            hCast.HasWorldUncertainty = true;
-                            for (int pi = 0; pi < hCast.Players.Length; pi++)
-                            {
-                                ref var fps = ref hCast.Players[pi];
-                                if (!fps.CanBeAlive) continue;
-                                if (fps.CrimeMin < int.MaxValue) fps.CrimeMin++;
-                                if (fps.CrimeMax < int.MaxValue) fps.CrimeMax++;
-                                fps.CrimeMutated = true;
-                            }
-                            forked.Add(hCast);
-                        }
-                        CompressFrontier(ctx, forked);
-                    }
-                    else
-                    {
-                        for (int hi = 0; hi < ctx.Frontier.Count; hi++)
+                        var hCast = hBase.Clone();
+                        hCast.ProbabilityWeight = hBase.ProbabilityWeight * 0.5;
+                        hCast.StochasticProb = hBase.StochasticProb;
+                        hCast.EpistemicPath = AppendEpistemicStep(hBase.EpistemicPath, crimeForkId, 1);
+                        hCast.HasWorldUncertainty = true;
+                        for (int pi = 0; pi < hCast.Players.Length; pi++)
                         {
-                            var fpl = ctx.Frontier[hi].Players;
-                            for (int pi = 0; pi < fpl.Length; pi++)
-                            {
-                                if (fpl[pi].CanBeAlive && fpl[pi].CrimeMax < int.MaxValue)
-                                {
-                                    fpl[pi].CrimeMax++;
-                                    fpl[pi].CrimeMutated = true;
-                                }
-                            }
+                            ref var fps = ref hCast.Players[pi];
+                            if (!fps.CanBeAlive) continue;
+                            if (fps.CrimeMin < int.MaxValue) fps.CrimeMin++;
+                            if (fps.CrimeMax < int.MaxValue) fps.CrimeMax++;
+                            fps.CrimeMutated = true;
                         }
+                        forked.Add(hCast);
                     }
+                    CompressFrontier(ctx, forked);
                 }
                 return BuildStepFeedback(ctx, stepUncertain: false, includeTeammateDirectKo: false, preMaxHp, preHasHp, preMayShield, preBoundsByLand);
             }
@@ -625,6 +607,57 @@ namespace MonsterPathPredictor.Core
             }
         }
 
+        // Split only the selected victim. Crime at or above the damage floor is
+        // one class until a theft makes lower values distinguishable again.
+        private static void EmitMageHit(
+            DirectDamageSimulationContext ctx, MonsterState monster, DirectDamageHistory winner,
+            int victim, int distance, bool uncertain, DirectDamagePerMonsterAccum acc,
+            List<DirectDamageHistory> nextFrontier, ref bool stepUncertain)
+        {
+            var player = winner.Players[victim];
+            int floor = MonsterDiceModel.ShadowMissileBaseDamage - MonsterDiceModel.ShadowMissileMinBaseDamage;
+            int count = 1 + Math.Min(player.CrimeMax, floor) - Math.Min(player.CrimeMin, floor);
+            int fork = count > 1 ? ++ctx.NextEpistemicForkId : 0;
+            if (count > 1 && victim == 0)
+            {
+                stepUncertain = true;
+                acc.AnyUncertain = true;
+            }
+            for (int i = 0; i < count; i++)
+            {
+                var branch = count == 1 ? winner : winner.Clone();
+                if (count > 1)
+                {
+                    branch.ProbabilityWeight /= count;
+                    branch.EpistemicPath = AppendEpistemicStep(winner.EpistemicPath, fork, i);
+                    branch.HasWorldUncertainty = true;
+                    branch.Players[victim].CrimeMin = player.CrimeMin + i;
+                    if (i + 1 < count) branch.Players[victim].CrimeMax = player.CrimeMin + i;
+                }
+                branch.HasUncertainty |= uncertain;
+                int damage = MonsterDiceModel.GetTrendyMageBaseDamage(branch.Players[victim].CrimeMin);
+                ResolvePartner306ReduceBounds(ctx, branch, victim, out int rMin, out int rMax, monster);
+                ApplySingleHitToPlayer(ctx.PlayerMeta[victim], ref branch.Players[victim], damage, distance, ctx.MapId,
+                    out int minD, out int maxD, out long minLong, rMin, rMax, assumeSurvivesRound: true);
+                if (victim == 0)
+                {
+                    branch.ActorCumMinDmg = SaturatingAdd(branch.ActorCumMinDmg, minD);
+                    branch.ActorCumMinDmgLong = SaturatingAddLong(branch.ActorCumMinDmgLong, minLong);
+                    branch.ActorCumMaxDmg = SaturatingAdd(branch.ActorCumMaxDmg, maxD);
+                    branch.ActorAnyHit = branch.HitByCurrentMonster = true;
+                    RecordActorHitSample(acc, distance, minD, maxD, branch.ProbabilityWeight,
+                        isUncertain: uncertain || count > 1 || minD != maxD,
+                        teleportsToBorn: false, appliesAttention: false, isUncondGawu: false, isPassThrough: false,
+                        fromUncertainHistory: branch.HasAnyUncertainty, minDLong: minLong);
+                    bool crimeUncertain = count > 1 || (player.CrimeMutated && acc.MinDmgWhenHit < acc.MaxDmgWhenHit);
+                    if (string.IsNullOrEmpty(acc.ConditionNote) || crimeUncertain)
+                        acc.ConditionNote = GetDefaultSkillConditionNote(monster, crimeUncertain, uncertain);
+                }
+                else acc.AnyMiss = true;
+                nextFrontier.Add(branch);
+            }
+        }
+
         private static void AdvanceHighestHpSkill(
             DirectDamageSimulationContext ctx,
             MonsterState monster,
@@ -871,45 +904,8 @@ namespace MonsterPathPredictor.Core
                                     }
                                 }
 
-                                var wSim = branch.Players[w.Idx];
-                                int wBaseMin = MonsterDiceModel.GetTrendyMageBaseDamage(wSim.CrimeMax);
-                                int wBaseMax = MonsterDiceModel.GetTrendyMageBaseDamage(wSim.CrimeMin);
-                                bool wBaseUncertain = baseUncertain || wBaseMin != wBaseMax;
-                                if (wBaseUncertain && w.Idx == 0)
-                                {
-                                    stepUncertain = true;
-                                    acc.AnyUncertain = true;
-                                }
-                                if (isUncCast || hasSetAmbiguity || wBaseUncertain || canHaveNoHitBranch)
-                                    branch.HasUncertainty = true;
-                                ResolvePartner306ReduceBounds(ctx, branch, w.Idx, out int p306Min, out int p306Max, monster);
-                                ApplySingleHitToPlayerBounds(ctx.PlayerMeta[w.Idx], ref branch.Players[w.Idx], wBaseMin, wBaseMax, w.Dist, ctx.MapId,
-                                    out int minD, out int maxD, out long minDLong, p306Min, p306Max, unboundedUpper, assumeSurvivesRound: true);
-                                if (w.Idx == 0)
-                                {
-                                    branch.ActorCumMinDmg = SaturatingAdd(branch.ActorCumMinDmg, minD);
-                                    branch.ActorCumMinDmgLong = SaturatingAddLong(branch.ActorCumMinDmgLong, minDLong);
-                                    branch.ActorCumMaxDmg = SaturatingAdd(branch.ActorCumMaxDmg, maxD);
-                                    branch.ActorAnyHit = true;
-                                    branch.HitByCurrentMonster = true;
-                                    RecordActorHitSample(acc, w.Dist, minD, maxD, memberW,
-                                        isUncertain: isUncCast || hasSetAmbiguity || wBaseUncertain || canHaveNoHitBranch || minD != maxD,
-                                        teleportsToBorn: false, appliesAttention: false, isUncondGawu: false, isPassThrough: false,
-                                        fromUncertainHistory: branch.HasAnyUncertainty,
-                                        minDLong: minDLong);
-                                    bool noteCrimeUncertain = wBaseUncertain || (branch.Players[0].CrimeMutated && acc.MinDmgWhenHit < acc.MaxDmgWhenHit);
-                                    string effNote = GetDefaultSkillConditionNote(monster, noteCrimeUncertain, isUncCast);
-                                    if (string.IsNullOrEmpty(acc.ConditionNote) ||
-                                        (noteCrimeUncertain && acc.ConditionNote == "6格外最高血(罪证减伤)"))
-                                    {
-                                        acc.ConditionNote = effNote;
-                                    }
-                                }
-                                else
-                                {
-                                    acc.AnyMiss = true;
-                                }
-                                nextFrontier.Add(branch);
+                                EmitMageHit(ctx, monster, branch, w.Idx, w.Dist,
+                                    isUncCast || hasSetAmbiguity || canHaveNoHitBranch, acc, nextFrontier, ref stepUncertain);
                             }
                         }
                         continue;
@@ -1130,24 +1126,16 @@ namespace MonsterPathPredictor.Core
                     if (exactUniformTie) branch.StochasticProb = h.StochasticProb / winners.Count;
                     branch.EpistemicPath = winPath;
                     TightenHighestHpBranchCondition(branch, w.Idx);
+                    if (randomHpTieBreak)
+                    {
+                        if (!exactUniformTie) RecordStochasticWorldProb(acc, w.Idx == 0 ? 1.0 : 0.0);
+                        EmitMageHit(ctx, monster, branch, w.Idx, w.Dist,
+                            isUncCast || ambiguousWinner || canHaveNoHitBranch, acc, nextFrontier, ref stepUncertain);
+                        continue;
+                    }
                     int wBaseMin = baseMin;
                     int wBaseMax = baseMax;
                     bool wBaseUncertain = baseUncertain;
-                    if (monster.HeroId == MonsterDiceModel.HeroIdTrendyMage_1076)
-                    {
-                        var wSim = branch.Players[w.Idx];
-                        wBaseMin = MonsterDiceModel.GetTrendyMageBaseDamage(wSim.CrimeMax);
-                        wBaseMax = MonsterDiceModel.GetTrendyMageBaseDamage(wSim.CrimeMin);
-                        if (wBaseMin != wBaseMax)
-                        {
-                            wBaseUncertain = true;
-                            if (w.Idx == 0)
-                            {
-                                stepUncertain = true;
-                                acc.AnyUncertain = true;
-                            }
-                        }
-                    }
                     if (isUncCast || ambiguousWinner || wBaseUncertain || canHaveNoHitBranch) branch.HasUncertainty = true;
                     int minD = 0, maxD = 0;
                     long minDLong = 0L;
@@ -1177,16 +1165,7 @@ namespace MonsterPathPredictor.Core
                             teleportsToBorn: false, appliesAttention: false, isUncondGawu: false, isPassThrough: false,
                             fromUncertainHistory: branch.HasAnyUncertainty,
                             minDLong: minDLong);
-                        bool noteCrimeUncertain = monster.HeroId == MonsterDiceModel.HeroIdTrendyMage_1076 &&
-                            (wBaseUncertain || (branch.Players[0].CrimeMutated && acc.MinDmgWhenHit < acc.MaxDmgWhenHit));
-                        string effNote = monster.HeroId == MonsterDiceModel.HeroIdTrendyMage_1076
-                            ? GetDefaultSkillConditionNote(monster, noteCrimeUncertain, isUncCast)
-                            : condNote;
-                        if (string.IsNullOrEmpty(acc.ConditionNote) ||
-                            (noteCrimeUncertain && acc.ConditionNote == "6格外最高血(罪证减伤)"))
-                        {
-                            acc.ConditionNote = effNote;
-                        }
+                        if (string.IsNullOrEmpty(acc.ConditionNote)) acc.ConditionNote = condNote;
                     }
                     else
                     {
@@ -1485,6 +1464,10 @@ namespace MonsterPathPredictor.Core
                                 {
                                     missH.Players[pi].FeasibleUnknownTiles = gawuOutOfRangeTiles;
                                 }
+                                else if (!playerMayAlreadyBeDead && guarInRange && !useUnconditional && attnUnc)
+                                {
+                                    missH.Players[pi].GawuAttentionUncertain = false;
+                                }
                                 nextSubs.Add((missH, sb.ActorHit, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, sb.ActorMinDLong, true, sb.ActorUncond));
 
                                 hitH.ProbabilityWeight = splitW;
@@ -1586,6 +1569,57 @@ namespace MonsterPathPredictor.Core
             }
         }
 
+        // Simulation index zero changes with the selected actor. No victim-order
+        // packet is available here. Preserve both sides of a Partner 306 teleport
+        // for each holder whose reduction can depend on that order.
+        private static List<int[]> CraneVictimOrders(DirectDamageSimulationContext ctx)
+        {
+            var seats = new List<int>();
+            var relevant = new List<int>();
+            bool partner = false, holder = false;
+            for (int i = 0; i < ctx.PlayerMeta.Length; i++)
+            {
+                var p = ctx.PlayerMeta[i];
+                seats.Add(i);
+                if (!p.IsSkillTargetable) continue;
+                bool isPartner = p.HeroId == MonsterDiceModel.HeroIdPartner306;
+                partner |= isPartner;
+                holder |= p.HasPartner306ReduceBuff;
+                if (isPartner || p.HasPartner306ReduceBuff) relevant.Add(i);
+            }
+            seats.Sort((i, j) =>
+            {
+                var a = ctx.PlayerMeta[i];
+                var b = ctx.PlayerMeta[j];
+                return a.Slot != b.Slot ? a.Slot.CompareTo(b.Slot) : a.PlayerId.CompareTo(b.PlayerId);
+            });
+            var orders = new List<int[]> { seats.ToArray() };
+            if (!partner || !holder || relevant.Count < 2) return orders;
+            // Only the relative order among the affected victims matters.
+            var positions = new List<int>();
+            for (int i = 0; i < seats.Count; i++)
+                if (relevant.Contains(seats[i])) positions.Add(i);
+            for (int i = 1; i < positions.Count; i++)
+            {
+                int prior = orders.Count;
+                for (int j = 0; j < prior; j++)
+                    for (int k = 0; k < i; k++)
+                    {
+                        if (orders.Count >= DirectDamageSimulationContext.MaxFrontierHistories)
+                        {
+                            ctx.FrontierOverflowUnresolved = true;
+                            return orders;
+                        }
+                        var order = (int[])orders[j].Clone();
+                        int other = order[positions[k]];
+                        order[positions[k]] = order[positions[i]];
+                        order[positions[i]] = other;
+                        orders.Add(order);
+                    }
+            }
+            return orders;
+        }
+
         private static void AdvanceMultiTargetSkill(
             DirectDamageSimulationContext ctx,
             MonsterState monster,
@@ -1599,10 +1633,21 @@ namespace MonsterPathPredictor.Core
             bool isCrane = monster.HeroId == MonsterDiceModel.HeroIdCrane_1045;
             bool isAzusa = monster.HeroId == MonsterDiceModel.HeroIdDreamAzusa_1026;
             bool isRemold = monster.HeroId == MonsterDiceModel.HeroIdOmen_1038 || monster.HeroId == MonsterDiceModel.HeroIdChaos_1039;
+            var orders = isCrane ? CraneVictimOrders(ctx) : null;
+            int orderCount = orders == null ? 1 : orders.Count;
+            int orderFork = orderCount > 1 ? ++ctx.NextEpistemicForkId : 0;
 
             for (int hi = 0; hi < ctx.Frontier.Count; hi++)
+            for (int oi = 0; oi < orderCount; oi++)
             {
                 var h = ctx.Frontier[hi];
+                if (orderCount > 1)
+                {
+                    h = h.Clone();
+                    h.ProbabilityWeight /= orderCount;
+                    h.HasWorldUncertainty = true;
+                    h.EpistemicPath = AppendEpistemicStep(h.EpistemicPath, orderFork, oi);
+                }
                 acc.TotalWeightMass += h.ProbabilityWeight;
 
                 double castWeight = isUncCast ? (h.ProbabilityWeight * 0.5) : h.ProbabilityWeight;
@@ -1630,8 +1675,9 @@ namespace MonsterPathPredictor.Core
                 }
                 subBranches.Add((seed, false, -1, 0, 0, 0L, isUncCast));
 
-                for (int pi = 0; pi < h.Players.Length; pi++)
+                for (int vi = 0; vi < h.Players.Length; vi++)
                 {
+                    int pi = isCrane ? orders[oi][vi] : vi;
                     var nextSubs = new List<(DirectDamageHistory Hist, bool ActorHit, int ActorDist, int ActorMinD, int ActorMaxD, long ActorMinDLong, bool ActorUnc)>(subBranches.Count * 2);
                     for (int si = 0; si < subBranches.Count; si++)
                     {
@@ -1934,6 +1980,22 @@ namespace MonsterPathPredictor.Core
             };
         }
 
+        private static bool HasFixedPinataRoute(BoardGraph board, MonsterState monster)
+        {
+            int from = monster.CurrentLandId;
+            int tile = MonsterPathEngine.GetForcedFirstExit(board, monster);
+            if (tile < 0) return false;
+            for (int step = 1; step < 4; step++)
+            {
+                var exits = board.GetForwardNeighbors(tile, from);
+                if (exits.Count == 0) return true;
+                if (exits.Count > 1) return false;
+                from = tile;
+                tile = exits[0];
+            }
+            return true;
+        }
+
         private static void AdvancePinata1040(
             DirectDamageSimulationContext ctx,
             MonsterState monster,
@@ -1944,6 +2006,7 @@ namespace MonsterPathPredictor.Core
         {
             int playerCount = ctx.PlayerMeta.Length;
             int tmCount = Math.Max(0, playerCount - 1);
+            bool fixedRoute = HasFixedPinataRoute(ctx.Board, monster);
 
             for (int hi = 0; hi < ctx.Frontier.Count; hi++)
             {
@@ -1959,15 +2022,11 @@ namespace MonsterPathPredictor.Core
                 for (int pi = 0; pi < playerCount; pi++)
                 {
                     var ps = h.Players[pi];
-                    // V13-R1-H2 + H7: Separate unknown-position players into:
-                    // (a) pursuit-capable (pi == 0 or IsTargetable), expanded before ComputePassThroughForLanding because
-                    //     their tile can steer Piñata's forks;
-                    // (b) skill-damage-only teammates (!IsTargetable && IsSkillTargetable), who CANNOT steer Piñata's
-                    //     pursuit at all — evaluate their pass-through hit subsets EXACTLY on each concrete StepTiles
-                    //     route after ComputePassThroughForLanding so joint placements NEVER hit the 24-variant cap!
+                    // On a forced route even targetable teammates can be partitioned
+                    // exactly by pass count, without enumerating their tile product.
                     if (ps.HasPositionUnknown && ps.CanBeAlive)
                     {
-                        if (pi == 0 || ctx.PlayerMeta[pi].IsTargetable)
+                        if (pi == 0 || (!fixedRoute && ctx.PlayerMeta[pi].IsTargetable))
                         {
                             stepUncertain = true;
                             unkPosPlayers.Add((pi, ps.BornUnknown && !ps.UnknownCurrentTile));
@@ -2083,17 +2142,17 @@ namespace MonsterPathPredictor.Core
                             cands = boardFallbackCands;
                         }
                         if (cands == null || cands.Count == 0) continue;
-                        int maxB = Math.Min(cands.Count, 12);
+                        // Keep complete groups so each incoming history distributes
+                        // exactly its own weight across its sampled children.
+                        int maxB = Math.Min(Math.Min(cands.Count, 12), 24 / variants.Count);
                         if (cands.Count > maxB)
                         {
                             ctx.FrontierOverflowUnresolved = true;
                             pinataExpansionTruncated = true;
                         }
-                        // Round-robin across (bi, vi) so all candidate tiles of the current player are sampled even
-                        // before hitting the 24-variant cap!
                         int posForkId = maxB > 1 ? ++ctx.NextEpistemicForkId : 0;
-                        var expanded = new List<DirectDamageHistory>(Math.Min(24, variants.Count * maxB));
-                        for (int bi = 0; bi < maxB && expanded.Count < 24; bi++)
+                        var expanded = new List<DirectDamageHistory>(variants.Count * maxB);
+                        for (int bi = 0; bi < maxB; bi++)
                         {
                             for (int vi = 0; vi < variants.Count; vi++)
                             {
@@ -2108,33 +2167,39 @@ namespace MonsterPathPredictor.Core
                                 bv.Players[pi].UnknownCurrentTile = false;
                                 bv.Players[pi].FeasibleUnknownTiles = null;
                                 expanded.Add(bv);
-                                if (expanded.Count >= 24)
-                                {
-                                    ctx.FrontierOverflowUnresolved = true;
-                                    pinataExpansionTruncated = true;
-                                    break;
-                                }
                             }
-                        }
-                        if (variants.Count * maxB > 24)
-                        {
-                            ctx.FrontierOverflowUnresolved = true;
-                            pinataExpansionTruncated = true;
                         }
                         if (expanded.Count > 0) variants = expanded;
                     }
                 }
                 if (pinataExpansionTruncated)
                 {
-                    // V13-R1-H2 + H7 + R2-H1: When unknown-position combinations exceed the variant cap, an unexpanded
-                    // legal teammate placement can divert Piñata either away from OR toward the actor; preserve BOTH
-                    // a conservative miss history (min=0) AND a conservative overflow-hit history (max/lethalRisk)!
-                    var truncMiss = h.Clone();
-                    truncMiss.HasUncertainty = true;
-                    nextFrontier.Add(truncMiss);
-                    acc.AnyMiss = true;
-                    RecordStochasticWorldProb(acc, 0.0);
-                    EmitConservativePinataOverflowHitForHistory(ctx, h, acc, nextFrontier, omittedOrigins: null, fixedCasterLandId: monster.CurrentLandId);
+                    int firstOverflow = nextFrontier.Count;
+                    EmitConservativePinataOverflowHitForHistory(ctx, h, acc, nextFrontier,
+                        omittedOrigins: null, fixedCasterLandId: monster.CurrentLandId);
+                    if (nextFrontier.Count == firstOverflow)
+                    {
+                        // The actor cannot be hit, but teammate damage can still
+                        // affect the next skill's highest-HP target.
+                        var miss = h.Clone();
+                        miss.HasUncertainty = true;
+                        nextFrontier.Add(miss);
+                        acc.AnyMiss = true;
+                        RecordStochasticWorldProb(acc, 0.0);
+                    }
+
+                    // These are alternative possible worlds. Split bookkeeping
+                    // mass without changing the stochastic probability in a world.
+                    int count = nextFrontier.Count - firstOverflow;
+                    int fork = ++ctx.NextEpistemicForkId;
+                    foreach (var variant in variants)
+                        variant.ProbabilityWeight /= count + 1;
+                    for (int i = firstOverflow; i < nextFrontier.Count; i++)
+                    {
+                        nextFrontier[i].ProbabilityWeight = h.ProbabilityWeight / (count + 1);
+                        nextFrontier[i].EpistemicPath = AppendEpistemicStep(h.EpistemicPath, fork, i - firstOverflow);
+                    }
+                    IncludePinataTeammateOutcomes(ctx, monster, h, nextFrontier, firstOverflow);
                 }
 
                 for (int vi = 0; vi < variants.Count; vi++)
@@ -2645,6 +2710,78 @@ namespace MonsterPathPredictor.Core
             if (buckets.Count > 1)
                 buckets.Sort((a, b) => a.Hits.CompareTo(b.Hits));
             return buckets;
+        }
+
+        // A missed placement can consume a shield or change the next highest-HP
+        // victim even when the actor is out of range. Keep discrete pass counts on
+        // the overflow histories. These are bounds, not sampled probabilities.
+        private static void IncludePinataTeammateOutcomes(
+            DirectDamageSimulationContext ctx, MonsterState monster, DirectDamageHistory source,
+            List<DirectDamageHistory> output, int start)
+        {
+            var visits = new Dictionary<int, int>();
+            int forced = MonsterPathEngine.GetForcedFirstExit(ctx.Board, monster);
+            var seen = new HashSet<(int First, int From, int Tile, int Step)>();
+            void Walk(int from, int tile, int first, int step)
+            {
+                if (step == 4) return;
+                foreach (int next in ctx.Board.GetValidNeighbors(tile))
+                {
+                    if (step == 0 && forced >= 0 && next != forced) continue;
+                    if (next == from && !monster.IsTaunted) continue;
+                    int initial = step == 0 ? next : first;
+                    if (!seen.Add((initial, tile, next, step))) continue;
+                    // With no self-loops a four-step walk visits a tile at most twice.
+                    int count = (step > 0 && next == initial) || monster.IsTaunted ? 2 : 1;
+                    if (!visits.TryGetValue(next, out int old) || old < count) visits[next] = count;
+                    Walk(tile, next, initial, step + 1);
+                }
+            }
+            Walk(-1, monster.CurrentLandId, -1, 0);
+            for (int pi = 1; pi < source.Players.Length; pi++)
+            {
+                var ps = source.Players[pi];
+                if (!ps.CanBeAlive || !ctx.PlayerMeta[pi].IsSkillTargetable) continue;
+                var allowed = ps.HasPositionUnknown ? ps.FeasibleUnknownTiles : new HashSet<int> { ps.EffectiveLandId };
+                var buckets = BuildSortedPinataHitCountBuckets(visits, allowed, ps.BornUnknown && !ps.UnknownCurrentTile,
+                    ctx.KnownBornTiles, ctx.Board);
+                var once = new HashSet<int>();
+                var twice = new HashSet<int>();
+                foreach (var bucket in buckets)
+                {
+                    if (bucket.Hits >= 1) once.UnionWith(bucket.Tiles);
+                    if (bucket.Hits >= 2) twice.UnionWith(bucket.Tiles);
+                }
+                if (once.Count == 0) continue;
+                int end = output.Count;
+                int fork = ++ctx.NextEpistemicForkId;
+                int maxHits = twice.Count == 0 ? 1 : 2;
+                for (int i = start; i < end; i++)
+                {
+                    var miss = output[i];
+                    var path = miss.EpistemicPath;
+                    miss.ProbabilityWeight /= maxHits + 1;
+                    miss.EpistemicPath = AppendEpistemicStep(path, fork, 0);
+                    for (int hits = 1; hits <= maxHits; hits++)
+                    {
+                        var hit = miss.Clone();
+                        hit.EpistemicPath = AppendEpistemicStep(path, fork, hits);
+                        if (ps.HasPositionUnknown) hit.Players[pi].FeasibleUnknownTiles = hits == 1 ? once : twice;
+                        ResolvePartner306ReduceBounds(ctx, hit, pi, out int rMin, out int rMax);
+                        for (int pass = 0; pass < hits; pass++)
+                            ApplySingleHitToPlayer(ctx.PlayerMeta[pi], ref hit.Players[pi],
+                                MonsterDiceModel.PinataPassDamage, 0, ctx.MapId, out _, out _, rMin, rMax);
+                        output.Add(hit);
+                    }
+                }
+                if (output.Count - start > DirectDamageSimulationContext.MaxFrontierHistories)
+                {
+                    var bounded = new DirectDamageSimulationContext();
+                    CompressFrontier(bounded, output.GetRange(start, output.Count - start));
+                    output.RemoveRange(start, output.Count - start);
+                    output.AddRange(bounded.Frontier);
+                }
+            }
         }
 
         private static void EmitConservativePinataOverflowHits(
@@ -3830,8 +3967,8 @@ namespace MonsterPathPredictor.Core
             out bool maxPos,
             out bool minExact,
             out bool maxExact,
-            out bool anyMaskTruncated,
-            out Dictionary<uint, double> exactSingleWorldMaskWeights)
+            out Dictionary<uint, double> exactSingleWorldMaskWeights,
+            bool conservative = false)
         {
             minProb = 0.0;
             maxProb = 0.0;
@@ -3839,7 +3976,6 @@ namespace MonsterPathPredictor.Core
             maxPos = false;
             minExact = false;
             maxExact = false;
-            anyMaskTruncated = false;
             exactSingleWorldMaskWeights = null;
             if (frontier == null || frontier.Count == 0 || ddIdxByBit == null || evalMask == null)
                 return false;
@@ -3847,79 +3983,92 @@ namespace MonsterPathPredictor.Core
             bool singleWorldExact = true;
             double totalExactStochastic = 0.0;
             var rawWeights = new Dictionary<uint, double>(4);
-            bool truncatedLocal = false;
 
-            bool ok = ReduceEpistemicValueBounds(
-                frontier,
-                h =>
+            (double Lo, double Hi, bool LoPos, bool HiPos, bool LoExact, bool HiExact) EvaluateHistory(DirectDamageHistory h)
+            {
+                if (h.EpistemicPath != null && h.EpistemicPath.Length > 0) singleWorldExact = false;
+                uint fixedPosMask = 0u;
+                int ambigCount = 0;
+                int[] ambigBits = null;
+                int pCount = Math.Min(ddIdxByBit.Length, 8);
+                for (int bit = 0; bit < pCount; bit++)
                 {
-                    if (h.EpistemicPath != null && h.EpistemicPath.Length > 0) singleWorldExact = false;
-                    uint fixedPosMask = 0u;
-                    int ambigCount = 0;
-                    int[] ambigBits = null;
-                    int pCount = Math.Min(ddIdxByBit.Length, 8);
-                    for (int bit = 0; bit < pCount; bit++)
+                    int ddIdx = ddIdxByBit[bit];
+                    if (ddIdx < 0 || ddIdx >= h.Players.Length)
                     {
-                        int ddIdx = ddIdxByBit[bit];
-                        if (ddIdx < 0 || ddIdx >= h.Players.Length)
-                        {
-                            if ((origCrimeMask & (1u << bit)) != 0u) fixedPosMask |= (1u << bit);
-                            continue;
-                        }
-                        var dps = h.Players[ddIdx];
-                        if (!dps.CanBeAlive) continue;
-                        if (!dps.CrimeMutated)
-                        {
-                            if ((origCrimeMask & (1u << bit)) != 0u) fixedPosMask |= (1u << bit);
-                            continue;
-                        }
-                        bool canZ = dps.CrimeMin <= 0;
-                        bool canP = dps.CrimeMax > 0;
-                        if (canP && !canZ)
-                        {
-                            fixedPosMask |= (1u << bit);
-                        }
-                        else if (canP && canZ)
-                        {
-                            ambigBits ??= new int[8];
-                            ambigBits[ambigCount++] = bit;
-                        }
+                        if ((origCrimeMask & (1u << bit)) != 0u) fixedPosMask |= (1u << bit);
+                        continue;
                     }
+                    var dps = h.Players[ddIdx];
+                    if (!dps.CanBeAlive) continue;
+                    if (!dps.CrimeMutated)
+                    {
+                        if ((origCrimeMask & (1u << bit)) != 0u) fixedPosMask |= (1u << bit);
+                        continue;
+                    }
+                    bool canZ = dps.CrimeMin <= 0;
+                    bool canP = dps.CrimeMax > 0;
+                    if (canP && !canZ)
+                    {
+                        fixedPosMask |= (1u << bit);
+                    }
+                    else if (canP && canZ)
+                    {
+                        ambigBits ??= new int[8];
+                        ambigBits[ambigCount++] = bit;
+                    }
+                }
 
-                    if (ambigCount == 0)
+                if (ambigCount == 0)
+                {
+                    var r = evalMask(fixedPosMask);
+                    if (singleWorldExact && h.StochasticProb > 0.0)
                     {
-                        var r = evalMask(fixedPosMask);
-                        if (singleWorldExact && h.StochasticProb > 0.0)
-                        {
-                            totalExactStochastic += h.StochasticProb;
-                            rawWeights[fixedPosMask] = (rawWeights.TryGetValue(fixedPosMask, out double curW) ? curW : 0.0) + h.StochasticProb;
-                        }
-                        return (r.MinP, r.MaxP, r.MinPos, r.MaxPos, r.MinExact, r.MaxExact);
+                        totalExactStochastic += h.StochasticProb;
+                        rawWeights[fixedPosMask] = (rawWeights.TryGetValue(fixedPosMask, out double curW) ? curW : 0.0) + h.StochasticProb;
                     }
+                    return (r.MinP, r.MaxP, r.MinPos, r.MaxPos, r.MinExact, r.MaxExact);
+                }
 
-                    singleWorldExact = false;
-                    int comb = ambigCount <= 4 ? (1 << ambigCount) : 16;
-                    if (ambigCount > 4) truncatedLocal = true;
-                    double loP = 1.0, hiP = 0.0;
-                    bool loPos = true, hiPos = false, loExact = true, hiExact = false;
-                    for (int cm = 0; cm < comb; cm++)
-                    {
-                        uint m = fixedPosMask;
-                        for (int ai = 0; ai < ambigCount && ai < 4; ai++)
-                            if ((cm & (1 << ai)) != 0) m |= (1u << ambigBits[ai]);
-                        var r = evalMask(m);
-                        if (r.MinP < loP) loP = r.MinP;
-                        if (r.MaxP > hiP) hiP = r.MaxP;
-                        loPos &= r.MinPos;
-                        hiPos |= r.MaxPos;
-                        loExact &= r.MinExact;
-                        hiExact |= r.MaxExact;
-                    }
-                    return (loP, hiP, loPos, hiPos, loExact, hiExact);
-                },
+                singleWorldExact = false;
+                int comb = 1 << ambigCount;
+                double loP = 1.0, hiP = 0.0;
+                bool loPos = true, hiPos = false, loExact = true, hiExact = false;
+                for (int cm = 0; cm < comb; cm++)
+                {
+                    uint m = fixedPosMask;
+                    for (int ai = 0; ai < ambigCount; ai++)
+                        if ((cm & (1 << ai)) != 0) m |= (1u << ambigBits[ai]);
+                    var r = evalMask(m);
+                    if (r.MinP < loP) loP = r.MinP;
+                    if (r.MaxP > hiP) hiP = r.MaxP;
+                    loPos &= r.MinPos;
+                    hiPos |= r.MaxPos;
+                    loExact &= r.MinExact;
+                    hiExact |= r.MaxExact;
+                }
+                return (loP, hiP, loPos, hiPos, loExact, hiExact);
+            }
+
+            // After compression stochastic weights are no longer exact. Take
+            // extrema across feasible histories, never their Cartesian product.
+            if (conservative)
+            {
+                minProb = 1.0;
+                minPos = true;
+                for (int i = 0; i < frontier.Count; i++)
+                {
+                    var r = EvaluateHistory(frontier[i]);
+                    minProb = Math.Min(minProb, r.Lo);
+                    maxProb = Math.Max(maxProb, r.Hi);
+                    minPos &= r.LoPos;
+                    maxPos |= r.HiPos;
+                }
+                return true;
+            }
+            bool ok = ReduceEpistemicValueBounds(frontier, EvaluateHistory,
                 out minProb, out maxProb, out minPos, out maxPos, out minExact, out maxExact);
 
-            anyMaskTruncated = truncatedLocal;
             if (ok && singleWorldExact && totalExactStochastic > 1e-15 && rawWeights.Count > 0)
             {
                 exactSingleWorldMaskWeights = new Dictionary<uint, double>(rawWeights.Count);

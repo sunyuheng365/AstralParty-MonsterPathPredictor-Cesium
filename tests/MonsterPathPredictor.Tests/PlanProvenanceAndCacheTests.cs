@@ -656,13 +656,13 @@ namespace MonsterPathPredictor.Tests
                 Name = "史莱姆",
                 DisplayName = "史莱姆",
                 CurrentLandId = 1,
-                FromLandId = 0,
+                FromLandId = -1, // Unknown predecessor keeps the upstream split uncertain.
                 FrontNodeIds = new[] { 2, 9 },
                 IsNormalAggressive = true
             };
             var pSinglePlayers = new List<TrackedPlayer>
             {
-                // Equal distance 3 from fork 1 along BOTH branch 2 (->4) and branch 9 (->11): 50/50 split at fork 1!
+                // Both facing arrows remain possible until an incoming edge is known.
                 new TrackedPlayer { PlayerId = 1, Slot = 0, Name = "P1", LandId = 4, IsAlive = true, IsTargetable = true, CanBeAttacked = true },
                 new TrackedPlayer { PlayerId = 2, Slot = 1, Name = "P2", LandId = 11, IsAlive = true, IsTargetable = true, CanBeAttacked = true }
             };

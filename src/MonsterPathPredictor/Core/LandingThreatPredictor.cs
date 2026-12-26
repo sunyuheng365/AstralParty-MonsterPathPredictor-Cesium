@@ -256,6 +256,15 @@ namespace MonsterPathPredictor.Core
             if (eligibleMonsters == null || eligibleMonsters.Count == 0 || players == null || localPlayerIdx < 0 || localPlayerIdx >= players.Count)
                 return null;
 
+            bool HasUnreadableFacing(EligibleMonsterEval item)
+            {
+                var m = item.EvalState;
+                return HasRouteDependentThreat(m.HeroId, item.CanInitiateCombat) &&
+                    !board.IsValidNeighbor(m.CurrentLandId, m.FromLandId) &&
+                    !HasValidFrontNeighbor(board, m.CurrentLandId, m.FrontNodeIds) &&
+                    board.GetValidNeighbors(m.CurrentLandId).Count >= 2;
+            }
+
             bool hasUnknownCdSkill = false;
             bool hasUnknownPhoenixHp = false;
             bool has1018 = false;
@@ -276,11 +285,7 @@ namespace MonsterPathPredictor.Core
                 if (m.ChasesProblemStudent || m.HeroId == 1018) has1018 = true;
                 if (m.ChasesMandarinDuckMark || m.HeroId == 1047) has1047 = true;
                 if (m.RequiresCrimeTarget) hasCrimeRestricted = true;
-                if (eligibleMonsters[i].CanInitiateCombat &&
-                    !board.IsValidNeighbor(m.CurrentLandId, m.FromLandId) &&
-                    !HasValidFrontNeighbor(board, m.CurrentLandId, m.FrontNodeIds) &&
-                    board.GetValidNeighbors(m.CurrentLandId).Count >= 2)
-                    hasUnreadableFacing = true;
+                if (HasUnreadableFacing(eligibleMonsters[i])) hasUnreadableFacing = true;
             }
 
             var localP = players[localPlayerIdx];
@@ -426,11 +431,8 @@ namespace MonsterPathPredictor.Core
                 for (int i = 0; i < roster.Count; i++)
                 {
                     var m = roster[i].EvalState;
-                    if (!roster[i].CanInitiateCombat ||
-                        board.IsValidNeighbor(m.CurrentLandId, m.FromLandId) ||
-                        HasValidFrontNeighbor(board, m.CurrentLandId, m.FrontNodeIds)) continue;
+                    if (!HasUnreadableFacing(roster[i])) continue;
                     var neighbors = board.GetValidNeighbors(m.CurrentLandId);
-                    if (neighbors.Count < 2) continue;
                     for (int ni = 0; ni < neighbors.Count; ni++)
                     {
                         var altM = CloneForUpcomingTurn(m, roster[i].DisplayName, roster[i].CanInitiateCombat);
@@ -590,6 +592,10 @@ namespace MonsterPathPredictor.Core
             }
             return -1;
         }
+
+        // Piñata deals damage along its route without initiating combat.
+        private static bool HasRouteDependentThreat(int heroId, bool canInitiateCombat) =>
+            canInitiateCombat || heroId == MonsterDiceModel.HeroIdPinata_1040;
 
         internal readonly struct EligibleMonsterEval
         {

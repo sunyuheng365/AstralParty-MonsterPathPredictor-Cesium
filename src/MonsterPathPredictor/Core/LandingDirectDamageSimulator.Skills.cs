@@ -1572,20 +1572,24 @@ namespace MonsterPathPredictor.Core
         // Simulation index zero changes with the selected actor. No victim-order
         // packet is available here. Preserve both sides of a Partner 306 teleport
         // for each holder whose reduction can depend on that order.
-        private static List<int[]> CraneVictimOrders(DirectDamageSimulationContext ctx)
+        private static List<int[]> CraneVictimOrders(DirectDamageSimulationContext ctx, MonsterState crane, DirectDamageHistory history)
         {
             var seats = new List<int>();
-            var relevant = new List<int>();
-            bool partner = false, holder = false;
+            var partners = new List<int>();
+            var holders = new List<int>();
             for (int i = 0; i < ctx.PlayerMeta.Length; i++)
             {
                 var p = ctx.PlayerMeta[i];
                 seats.Add(i);
-                if (!p.IsSkillTargetable) continue;
+                if (!p.IsSkillTargetable || !history.Players[i].CanBeAlive) continue;
                 bool isPartner = p.HeroId == MonsterDiceModel.HeroIdPartner306;
-                partner |= isPartner;
-                holder |= p.HasPartner306ReduceBuff;
-                if (isPartner || p.HasPartner306ReduceBuff) relevant.Add(i);
+                bool isHolder = p.HasPartner306ReduceBuff && !history.Players[i].ShieldActive;
+                if (!isPartner && !isHolder) continue;
+                EvaluateSkillRangeForPlayer(ctx.Board, crane, history.Players[i], ctx.KnownBornTiles,
+                    out bool canHit, out _, out _, out _, out _, out _);
+                if (!canHit) continue;
+                if (isPartner) partners.Add(i);
+                if (isHolder) holders.Add(i);
             }
             seats.Sort((i, j) =>
             {
@@ -1594,28 +1598,55 @@ namespace MonsterPathPredictor.Core
                 return a.Slot != b.Slot ? a.Slot.CompareTo(b.Slot) : a.PlayerId.CompareTo(b.PlayerId);
             });
             var orders = new List<int[]> { seats.ToArray() };
-            if (!partner || !holder || relevant.Count < 2) return orders;
-            // Only the relative order among the affected victims matters.
-            var positions = new List<int>();
-            for (int i = 0; i < seats.Count; i++)
-                if (relevant.Contains(seats[i])) positions.Add(i);
-            for (int i = 1; i < positions.Count; i++)
+            if (partners.Count == 0 || holders.Count == 0) return orders;
+            var dependencies = new HashSet<(int, int)>();
+            foreach (int partner in partners)
+            foreach (int holder in holders)
             {
+                if (partner == holder) continue;
+                // Damage is applied at the holder's Born tile. Only the partner's
+                // location at that instant can depend on which victim went first.
+                int tile = ctx.PlayerMeta[holder].BornLandId;
+                int before = history.Players[partner].EffectiveLandId;
+                int after = ctx.PlayerMeta[partner].BornLandId;
+                if (history.Players[partner].IsGuaranteedAlive && !history.Players[partner].HasPositionUnknown && ctx.Board.Contains(tile) &&
+                    ctx.Board.Contains(before) && ctx.Board.Contains(after) &&
+                    InPartnerRange(ctx.Board, tile, before) == InPartnerRange(ctx.Board, tile, after)) continue;
+                // Keep one representative per relative order of the relevant pairs.
+                // To reverse this pair, move the later victim and its predecessors
+                // together. A dependency on the earlier victim makes reversal impossible.
                 int prior = orders.Count;
-                for (int j = 0; j < prior; j++)
-                    for (int k = 0; k < i; k++)
+                for (int oi = 0; oi < prior; oi++)
+                {
+                    var order = orders[oi];
+                    int a = Array.IndexOf(order, partner);
+                    int b = Array.IndexOf(order, holder);
+                    int first = Math.Min(a, b), last = Math.Max(a, b);
+                    var move = new bool[order.Length];
+                    move[last] = true;
+                    for (int i = last - 1; i >= first; i--)
                     {
-                        if (orders.Count >= DirectDamageSimulationContext.MaxFrontierHistories)
+                        for (int j = i + 1; j <= last; j++)
                         {
-                            ctx.FrontierOverflowUnresolved = true;
-                            return orders;
+                            if (!move[j] || !dependencies.Contains((order[i], order[j]))) continue;
+                            move[i] = true;
+                            break;
                         }
-                        var order = (int[])orders[j].Clone();
-                        int other = order[positions[k]];
-                        order[positions[k]] = order[positions[i]];
-                        order[positions[i]] = other;
-                        orders.Add(order);
                     }
+                    if (move[first]) continue;
+                    if (orders.Count >= DirectDamageSimulationContext.MaxFrontierHistories)
+                    {
+                        ctx.FrontierOverflowUnresolved = true;
+                        return orders;
+                    }
+                    var reversed = (int[])order.Clone();
+                    int index = first;
+                    for (int i = first; i <= last; i++) if (move[i]) reversed[index++] = order[i];
+                    for (int i = first; i <= last; i++) if (!move[i]) reversed[index++] = order[i];
+                    orders.Add(reversed);
+                }
+                dependencies.Add((partner, holder));
+                dependencies.Add((holder, partner));
             }
             return orders;
         }
@@ -1633,21 +1664,9 @@ namespace MonsterPathPredictor.Core
             bool isCrane = monster.HeroId == MonsterDiceModel.HeroIdCrane_1045;
             bool isAzusa = monster.HeroId == MonsterDiceModel.HeroIdDreamAzusa_1026;
             bool isRemold = monster.HeroId == MonsterDiceModel.HeroIdOmen_1038 || monster.HeroId == MonsterDiceModel.HeroIdChaos_1039;
-            var orders = isCrane ? CraneVictimOrders(ctx) : null;
-            int orderCount = orders == null ? 1 : orders.Count;
-            int orderFork = orderCount > 1 ? ++ctx.NextEpistemicForkId : 0;
-
             for (int hi = 0; hi < ctx.Frontier.Count; hi++)
-            for (int oi = 0; oi < orderCount; oi++)
             {
                 var h = ctx.Frontier[hi];
-                if (orderCount > 1)
-                {
-                    h = h.Clone();
-                    h.ProbabilityWeight /= orderCount;
-                    h.HasWorldUncertainty = true;
-                    h.EpistemicPath = AppendEpistemicStep(h.EpistemicPath, orderFork, oi);
-                }
                 acc.TotalWeightMass += h.ProbabilityWeight;
 
                 double castWeight = isUncCast ? (h.ProbabilityWeight * 0.5) : h.ProbabilityWeight;
@@ -1664,20 +1683,79 @@ namespace MonsterPathPredictor.Core
                     RecordStochasticWorldProb(acc, 0.0);
                 }
 
+                var orders = isCrane ? CraneVictimOrders(ctx, monster, h) : null;
+                int orderCount = orders?.Count ?? 1;
+                var castPath = isUncCast ? AppendEpistemicStep(h.EpistemicPath, castForkId, 1) : h.EpistemicPath;
+                var outcomes = ApplyOrder(h, orders?[0], castWeight / orderCount, castPath, ref stepUncertain);
+                if (orderCount > 1)
+                {
+                    for (int oi = 1; oi < orderCount; oi++)
+                        outcomes.AddRange(ApplyOrder(h, orders[oi], castWeight / orderCount, castPath, ref stepUncertain));
+
+                    // All choices within this Crane cast are epistemic. Merge identical
+                    // results before assigning paths, retaining the incoming roll mass once.
+                    for (int i = 0; i < outcomes.Count; i++)
+                    {
+                        var candidate = outcomes[i];
+                        candidate.Hist.EpistemicPath = castPath;
+                        for (int j = 0; j < i; j++)
+                        {
+                            var prior = outcomes[j];
+                            if (prior.ActorHit != candidate.ActorHit || prior.ActorMinDLong != candidate.ActorMinDLong ||
+                                prior.ActorMaxD != candidate.ActorMaxD || !AreHistoriesEqual(prior.Hist, candidate.Hist)) continue;
+                            prior.Hist.ProbabilityWeight += candidate.Hist.ProbabilityWeight;
+                            outcomes.RemoveAt(i);
+                            i--;
+                            break;
+                        }
+                    }
+                    if (outcomes.Count > 1)
+                    {
+                        int orderFork = ++ctx.NextEpistemicForkId;
+                        for (int i = 0; i < outcomes.Count; i++)
+                        {
+                            outcomes[i].Hist.HasWorldUncertainty = true;
+                            outcomes[i].Hist.EpistemicPath = AppendEpistemicStep(castPath, orderFork, i);
+                        }
+                    }
+                }
+
+                foreach (var sb in outcomes)
+                {
+                    if (sb.ActorHit)
+                    {
+                        RecordStochasticWorldProb(acc, 1.0);
+                        RecordActorHitSample(acc, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, sb.Hist.ProbabilityWeight,
+                            isUncertain: sb.ActorUnc, teleportsToBorn: isCrane, appliesAttention: false,
+                            isUncondGawu: false, isPassThrough: false,
+                            fromUncertainHistory: sb.Hist.HasAnyUncertainty,
+                            minDLong: sb.ActorMinDLong);
+                        if (string.IsNullOrEmpty(acc.ConditionNote))
+                            acc.ConditionNote = GetDefaultSkillConditionNote(monster, baseUncertain: false, isUncertain: sb.ActorUnc);
+                    }
+                    else
+                    {
+                        acc.AnyMiss = true;
+                        RecordStochasticWorldProb(acc, 0.0);
+                    }
+                    nextFrontier.Add(sb.Hist);
+                }
+            }
+
+            List<(DirectDamageHistory Hist, bool ActorHit, int ActorDist, int ActorMinD, int ActorMaxD, long ActorMinDLong, bool ActorUnc)>
+                ApplyOrder(DirectDamageHistory h, int[] order, double weight, EpistemicStep[] castPath, ref bool uncertain)
+            {
                 // V13-R1-H4 + M5 + M9: Preserve BOTH miss (with tightened hand bounds + discard for Azusa!) and hit states!
                 var subBranches = new List<(DirectDamageHistory Hist, bool ActorHit, int ActorDist, int ActorMinD, int ActorMaxD, long ActorMinDLong, bool ActorUnc)>(4);
                 var seed = h.Clone();
-                seed.ProbabilityWeight = castWeight;
-                if (isUncCast)
-                {
-                    seed.HasUncertainty = true;
-                    seed.EpistemicPath = AppendEpistemicStep(h.EpistemicPath, castForkId, 1);
-                }
+                seed.ProbabilityWeight = weight;
+                seed.HasUncertainty |= isUncCast;
+                seed.EpistemicPath = castPath;
                 subBranches.Add((seed, false, -1, 0, 0, 0L, isUncCast));
 
                 for (int vi = 0; vi < h.Players.Length; vi++)
                 {
-                    int pi = isCrane ? orders[oi][vi] : vi;
+                    int pi = isCrane ? order[vi] : vi;
                     var nextSubs = new List<(DirectDamageHistory Hist, bool ActorHit, int ActorDist, int ActorMinD, int ActorMaxD, long ActorMinDLong, bool ActorUnc)>(subBranches.Count * 2);
                     for (int si = 0; si < subBranches.Count; si++)
                     {
@@ -1741,7 +1819,7 @@ namespace MonsterPathPredictor.Core
                         }
 
                         bool splitThisPlayer = condUnc && nextSubs.Count + (subBranches.Count - si) < 16;
-                        if (condUnc) stepUncertain = true;
+                        if (condUnc) uncertain = true;
 
                         void ApplyMultiHit(DirectDamageHistory targetHist, bool tightenAzusaHitHand, out int outMinD, out int outMaxD, out long outMinDLong)
                         {
@@ -1930,27 +2008,7 @@ namespace MonsterPathPredictor.Core
                     subBranches = nextSubs;
                 }
 
-                for (int si = 0; si < subBranches.Count; si++)
-                {
-                    var sb = subBranches[si];
-                    if (sb.ActorHit)
-                    {
-                        RecordStochasticWorldProb(acc, 1.0);
-                        RecordActorHitSample(acc, sb.ActorDist, sb.ActorMinD, sb.ActorMaxD, sb.Hist.ProbabilityWeight,
-                            isUncertain: sb.ActorUnc, teleportsToBorn: isCrane, appliesAttention: false,
-                            isUncondGawu: false, isPassThrough: false,
-                            fromUncertainHistory: sb.Hist.HasAnyUncertainty,
-                            minDLong: sb.ActorMinDLong);
-                        if (string.IsNullOrEmpty(acc.ConditionNote))
-                            acc.ConditionNote = GetDefaultSkillConditionNote(monster, baseUncertain: false, isUncertain: sb.ActorUnc);
-                    }
-                    else
-                    {
-                        acc.AnyMiss = true;
-                        RecordStochasticWorldProb(acc, 0.0);
-                    }
-                    nextFrontier.Add(sb.Hist);
-                }
+                return subBranches;
             }
         }
 

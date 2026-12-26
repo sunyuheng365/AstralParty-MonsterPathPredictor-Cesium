@@ -626,6 +626,46 @@ namespace MonsterPathPredictor.Core
         }
     }
 
+    // A fight can affect the rest of the turn, but its stop belongs to just one visit.
+    internal struct EncounterLocation
+    {
+        private bool _recorded;
+        private long _eventSeq;
+        private int _turn;
+        private int _layout;
+        private int _move;
+        private int _land;
+
+        public void Record(int turn, long eventSeq, int layout, int move, int land, bool departed)
+        {
+            // Pending combat and theft receipts are reduced in separate passes.
+            if (_recorded && _turn == turn && (_eventSeq > eventSeq ||
+                (_eventSeq == eventSeq && (_move < 0 || eventSeq == 0)))) return;
+            _recorded = true;
+            _eventSeq = eventSeq;
+            _turn = turn;
+            _layout = layout;
+            _move = departed ? -1 : move;
+            _land = land;
+        }
+
+        public bool? OnCurrentLand(int turn, int layout, int move, int land)
+        {
+            if (!_recorded || _turn != turn) return null;
+            if (_layout != layout || _move != move) return false;
+            return _land >= 0 && land >= 0 ? (bool?)(_land == land) : null;
+        }
+
+        public static bool HasMovedPast(int land, int createdLand, int createdMove, int move,
+            bool movedSinceLastSnapshot, long placeAtEvent, long appliedPlace)
+        {
+            if (placeAtEvent >= 0 && appliedPlace > placeAtEvent) return true;
+            if (land < 0) return movedSinceLastSnapshot || (createdMove >= 0 && move > createdMove);
+            // A receipt ahead of the visual may still be waiting for arrival on its tile.
+            return createdMove >= 0 && move > createdMove && (createdLand == land || move - createdMove > 1);
+        }
+    }
+
     /// <summary>
     /// Seeds frozen <c>Hero.IsLaunchFight</c> strictly for the active action of a fresh reconnect/full snapshot
     /// so it expires at the next action boundary and never suppresses encounters on later turns.
@@ -1224,14 +1264,14 @@ namespace MonsterPathPredictor.Core
         private readonly Dictionary<long, WeakReference> _recentlyRemovedRef = new Dictionary<long, WeakReference>(8);
         private bool _awaitingInitialBaselineAfterRpc;
 
-        public void Reset()
+        public void Reset(bool preserveRemovedReferences = false)
         {
             _baselines.Clear();
             _pendingRpcUnitIds.Clear();
             _pendingInferredReconnectIds.Clear();
             _pendingRpcOldRef.Clear();
             _pendingSpawnOldRef.Clear();
-            _recentlyRemovedRef.Clear();
+            if (!preserveRemovedReferences) _recentlyRemovedRef.Clear();
             _awaitingInitialBaselineAfterRpc = false;
         }
 

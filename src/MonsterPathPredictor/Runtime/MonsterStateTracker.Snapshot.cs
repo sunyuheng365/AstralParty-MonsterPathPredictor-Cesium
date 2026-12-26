@@ -114,7 +114,7 @@ namespace MonsterPathPredictor.Runtime
             var presentUnitIds = _snapPresentUnitIdsBuf; presentUnitIds.Clear();
             var rosterAliveIds = _snapRosterAliveIdsBuf; rosterAliveIds.Clear();
             var explicitDeadMonsterIds = _snapExplicitDeadMonsterIdsBuf; explicitDeadMonsterIds.Clear();
-            bool anyPlayerHasTrueCulprit = false;
+            _snapTrueCulpritIds.Clear();
             bool rosterAuthoritative = true;
             bool heroesReadable = true;
             bool allLivingHeroPositionsConfirmed = true;
@@ -155,13 +155,7 @@ namespace MonsterPathPredictor.Runtime
                     heroesReadable = false;
                     continue;
                 }
-                if (cType == CharacterType.Monster && IsOmittedOutgoingMonster(uid, heroRef))
-                {
-                    presentUnitIds.Remove(uid);
-                    continue;
-                }
-                _rosterEntriesBuf.Add((pd, uid, cType));
-            if (heroRef != null) _reconcileBuf.Add((uid, heroRef));
+                AddRosterEntry(pd, uid, cType, heroRef, presentUnitIds, ref confirmedAbsentHeroIds);
             }
 
             // Do NOT treat Round 1 as proof of a witnessed full snapshot (enabling mid-Round-1 after a move
@@ -333,7 +327,7 @@ namespace MonsterPathPredictor.Runtime
                     }
 
                     var tp = BuildTrackedPlayer(pd, board, settings, out bool isTrueCulprit, out bool livenessConfirmed, out bool posConfirmedOnLayout);
-                    if (isTrueCulprit) anyPlayerHasTrueCulprit = true;
+                    if (isTrueCulprit) _snapTrueCulpritIds.Add(uid);
                     if (!livenessConfirmed)
                     {
                         heroesReadable = false;
@@ -467,7 +461,7 @@ namespace MonsterPathPredictor.Runtime
                     _missingHeroAuthoritativeFrames.Remove(pid);
                 }
                 _knownPlayerCount = _knownPlayerIds.Count;
-                _lastAcceptedAnyPlayerHasTrueCulprit = anyPlayerHasTrueCulprit;
+                _lastAcceptedTrueCulpritIds.Clear();
                 _lastAcceptedHeroIdToPlayerId.Clear();
                 foreach (var kv in heroIdToPlayerId) _lastAcceptedHeroIdToPlayerId[kv.Key] = kv.Value;
 
@@ -480,10 +474,6 @@ namespace MonsterPathPredictor.Runtime
             else
             {
                 if (_knownPlayerCount > 0) rosterAuthoritative = false;
-                // Preserve any newly confirmed true-culprit sighting on this partial frame while also retaining
-                // the previously accepted roster-wide flag and missing heroId->playerId taunt mappings.
-                anyPlayerHasTrueCulprit |= _lastAcceptedAnyPlayerHasTrueCulprit;
-                if (anyPlayerHasTrueCulprit) _lastAcceptedAnyPlayerHasTrueCulprit = true;
                 if (_lastAcceptedHeroIdToPlayerId.Count > 0)
                 {
                     foreach (var kv in _lastAcceptedHeroIdToPlayerId)
@@ -494,6 +484,9 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
 
+            // Keep partial-frame evidence per player so omitting one hero cannot erase another's mark.
+            foreach (long id in _snapTrueCulpritIds) _lastAcceptedTrueCulpritIds.Add(id);
+            bool anyPlayerHasTrueCulprit = _lastAcceptedTrueCulpritIds.Count > 0;
             PrepareMonsterNames(
                 board,
                 explicitDeadMonsterIds,
@@ -739,6 +732,8 @@ namespace MonsterPathPredictor.Runtime
                         (!_lastExplicitSpawnByUnit.TryGetValue(mid, out var lfSpFp) || lfSpFp.Retired))
                         lfBoundaryTurn = turnSeq;
                     mem.LaunchFightGuard.SeedFromFreshSnapshot(curSnapshotGen, lfBoundaryTurn, SafeIsLaunchFight(pd), curActorId == mid && lfBoundaryTurn == turnSeq);
+                    if (mem.LaunchFightGuard.IsSeededLaunchFightActive(turnSeq))
+                        mem.Encounter.Record(turnSeq, 0, curLayoutGen, mem.MoveSequence, -1, false);
                 }
 
                 int heroId = rawHeroId > 0 ? rawHeroId : mem.LastHeroId;
@@ -1091,11 +1086,6 @@ namespace MonsterPathPredictor.Runtime
                             mem.JustFoughtOnFork = false;
                             mem.CombatForkLandId = -1;
                         }
-                        if (mem.LastEncounterLandId >= 0 && mem.LastEncounterTurnSequence != turnSeq)
-                        {
-                            mem.LastEncounterLandId = -1;
-                            mem.LastEncounterTurnSequence = -1;
-                        }
                         if (mem.StolenTurnSequence != -1 && mem.StolenTurnSequence != turnSeq)
                         {
                             mem.StolenTurnSequence = -1;
@@ -1367,11 +1357,6 @@ namespace MonsterPathPredictor.Runtime
                         if (turnMatch == EventTurnMatch.Matched && combatEvt.IsAttacker)
                         {
                             mem.LaunchedFightTurnSequence = turnSeq;
-                            if (combatEvt.LandId >= 0)
-                            {
-                                mem.LastEncounterLandId = combatEvt.LandId;
-                                mem.LastEncounterTurnSequence = turnSeq;
-                            }
                         }
 
                         int fightTurnSeq = combatEvt.BoundTurnSequence >= 0 ? combatEvt.BoundTurnSequence : combatEvt.PublishedTurnSequenceAtEvent;
@@ -1406,7 +1391,13 @@ namespace MonsterPathPredictor.Runtime
                             continue;
                         }
 
-                        if (combatEvt.LayoutGeneration != curLayoutGen)
+                        bool movedPastCombat = EncounterLocation.HasMovedPast(combatEvt.LandId,
+                            combatEvt.CreatedLandId, combatEvt.CreatedMoveSeq, mem.MoveSequence,
+                            movedSinceLastSnapshot, combatEvt.PlaceSeqAtEvent, mem.LastAppliedPlaceSeq);
+                        if (combatEvt.IsAttacker)
+                            mem.Encounter.Record(turnSeq, combatEvt.EventSeq, combatEvt.LayoutGeneration,
+                                mem.MoveSequence, combatEvt.LandId, movedPastCombat);
+                        if (combatEvt.LayoutGeneration != curLayoutGen || movedPastCombat)
                         {
                             combatList.RemoveAt(ci);
                             continue;
@@ -1418,17 +1409,7 @@ namespace MonsterPathPredictor.Runtime
                             continue;
                         }
 
-                        // Validate movement-occurrence and Place watermarks BEFORE accepting tile equality
-                        // (0 is a valid initial PlaceSeq watermark; < 0 is unknown) so revisits to the same fork
-                        // can never attach a stale combat marker.
-                        bool movedPastCombat =
-                            (combatEvt.PlaceSeqAtEvent >= 0 && mem.LastAppliedPlaceSeq > combatEvt.PlaceSeqAtEvent) ||
-                            (combatEvt.LandId >= 0 && combatEvt.CreatedMoveSeq >= 0 &&
-                             ((mem.MoveSequence > combatEvt.CreatedMoveSeq && combatEvt.CreatedLandId == combatEvt.LandId) ||
-                              (mem.MoveSequence - combatEvt.CreatedMoveSeq) > 1)) ||
-                            (combatEvt.LandId < 0 &&
-                             (isNew || movedSinceLastSnapshot || (combatEvt.CreatedMoveSeq >= 0 && mem.MoveSequence > combatEvt.CreatedMoveSeq)));
-                        if (movedPastCombat)
+                        if (isNew && combatEvt.LandId < 0)
                         {
                             combatList.RemoveAt(ci);
                             continue;
@@ -1439,8 +1420,7 @@ namespace MonsterPathPredictor.Runtime
                         {
                             if (combatEvt.IsAttacker)
                             {
-                                mem.LastEncounterLandId = landId;
-                                mem.LastEncounterTurnSequence = turnSeq;
+                                mem.Encounter.Record(turnSeq, combatEvt.EventSeq, curLayoutGen, mem.MoveSequence, landId, false);
                             }
                             if (board.IsForkForContext(landId, fromLandId, arrivedFromIncomingEdge: true))
                             {
@@ -1551,13 +1531,12 @@ namespace MonsterPathPredictor.Runtime
 
                         // Turn-level steal flag applies immediately regardless of layout or visual lag.
                         mem.StolenTurnSequence = turnSeq;
-                        if (stealEvt.LandId >= 0)
-                        {
-                            mem.LastEncounterLandId = stealEvt.LandId;
-                            mem.LastEncounterTurnSequence = turnSeq;
-                        }
-
-                        if (stealEvt.LayoutGeneration != curLayoutGen)
+                        bool movedPastSteal = EncounterLocation.HasMovedPast(stealEvt.LandId,
+                            stealEvt.CreatedLandId, stealEvt.CreatedMoveSeq, mem.MoveSequence,
+                            movedSinceLastSnapshot, stealEvt.PlaceSeqAtEvent, mem.LastAppliedPlaceSeq);
+                        mem.Encounter.Record(turnSeq, stealEvt.EventSeq, stealEvt.LayoutGeneration,
+                            mem.MoveSequence, stealEvt.LandId, movedPastSteal);
+                        if (stealEvt.LayoutGeneration != curLayoutGen || movedPastSteal)
                         {
                             stealList.RemoveAt(si);
                             continue;
@@ -1569,16 +1548,7 @@ namespace MonsterPathPredictor.Runtime
                             continue;
                         }
 
-                        // Validate movement-occurrence and Place watermarks BEFORE accepting tile equality
-                        // (0 is a valid initial PlaceSeq watermark; < 0 is unknown).
-                        bool movedPastSteal =
-                            (stealEvt.PlaceSeqAtEvent >= 0 && mem.LastAppliedPlaceSeq > stealEvt.PlaceSeqAtEvent) ||
-                            (stealEvt.LandId >= 0 && stealEvt.CreatedMoveSeq >= 0 &&
-                             ((mem.MoveSequence > stealEvt.CreatedMoveSeq && stealEvt.CreatedLandId == stealEvt.LandId) ||
-                              (mem.MoveSequence - stealEvt.CreatedMoveSeq) > 1)) ||
-                            (stealEvt.LandId < 0 &&
-                             (isNew || movedSinceLastSnapshot || (stealEvt.CreatedMoveSeq >= 0 && mem.MoveSequence > stealEvt.CreatedMoveSeq)));
-                        if (movedPastSteal)
+                        if (isNew && stealEvt.LandId < 0)
                         {
                             stealList.RemoveAt(si);
                             continue;
@@ -1587,8 +1557,7 @@ namespace MonsterPathPredictor.Runtime
                         int actualStealTile = stealEvt.LandId >= 0 ? stealEvt.LandId : landId;
                         if (actualStealTile == landId)
                         {
-                            mem.LastEncounterLandId = landId;
-                            mem.LastEncounterTurnSequence = turnSeq;
+                            mem.Encounter.Record(turnSeq, stealEvt.EventSeq, curLayoutGen, mem.MoveSequence, landId, false);
                             if (board.IsForkForContext(landId, fromLandId, arrivedFromIncomingEdge: true))
                             {
                                 mem.JustFoughtOnFork = true;
@@ -1718,11 +1687,9 @@ namespace MonsterPathPredictor.Runtime
                     }
                     catch { }
                 }
-                bool? encounterOnCurrentLand = null;
-                if (curActorId == mid && onBoard && mem.LastEncounterTurnSequence == turnSeq && mem.LastEncounterLandId >= 0)
-                {
-                    encounterOnCurrentLand = (mem.LastEncounterLandId == landId);
-                }
+                bool? encounterOnCurrentLand = curActorId == mid
+                    ? mem.Encounter.OnCurrentLand(turnSeq, curLayoutGen, mem.MoveSequence, onBoard ? landId : -1)
+                    : null;
                 var state = new MonsterState
                 {
                     MonsterId = mid,
@@ -2361,7 +2328,7 @@ namespace MonsterPathPredictor.Runtime
                     lethalId, lethalPd, dyingHeroId, dyingMaxHp, snapNowSec,
                     allowStartTimer: true,
                     allowFirstSighting: true,
-                    anyPlayerHasTrueCulprit: _lastAcceptedAnyPlayerHasTrueCulprit,
+                    anyPlayerHasTrueCulprit: _lastAcceptedTrueCulpritIds.Count > 0,
                     lethalEventSeq: lethalSeq))
                 {
                     arrivalSuspendedWardenIds.Add(lethalId);
@@ -2424,6 +2391,35 @@ namespace MonsterPathPredictor.Runtime
                     return true;
             }
             return false;
+        }
+
+        private void AddRosterEntry(BattlePlayerData pd, long uid, CharacterType type, object heroRef,
+            HashSet<long> presentUnitIds, ref List<long> confirmedAbsentHeroIds)
+        {
+            if (type == CharacterType.Monster ? IsOmittedOutgoingMonster(uid, heroRef) :
+                _reconnectReconciler.IsRemovedReference(uid, heroRef))
+            {
+                presentUnitIds.Remove(uid);
+                if (type == CharacterType.Hero)
+                {
+                    // Partial samples merge into the controller's previous roster. Explicitly
+                    // retire its cached target even if other replacements are still pending.
+                    if (confirmedAbsentHeroIds == null) confirmedAbsentHeroIds = new List<long>(4);
+                    confirmedAbsentHeroIds.Add(uid);
+                    _knownPlayerIds.Remove(uid);
+                    _knownPlayerCount = _knownPlayerIds.Count;
+                    _missingHeroAuthoritativeFrames.Remove(uid);
+                    _lastKnownPlayerAlive.Remove(uid);
+                    _confirmedHeroFields.Remove(uid);
+                    _lastAcceptedTrueCulpritIds.Remove(uid);
+                    if (heroRef is party.model.Hero hero &&
+                        _lastAcceptedHeroIdToPlayerId.TryGetValue(hero.HeroId, out long cached) && cached == uid)
+                        _lastAcceptedHeroIdToPlayerId.Remove(hero.HeroId);
+                }
+                return;
+            }
+            _rosterEntriesBuf.Add((pd, uid, type));
+            if (heroRef != null) _reconcileBuf.Add((uid, heroRef));
         }
 
         private void PrepareMonsterNames(

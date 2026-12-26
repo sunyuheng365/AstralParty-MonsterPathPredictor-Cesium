@@ -52,7 +52,9 @@ namespace MonsterPathPredictor.Runtime
             bool hasSnapshotPveBossActive,
             bool snapshotPveBossActive,
             List<SnapshotMonsterExpectation> snapshotMonsters,
-            long snapshotActorId = 0)
+            long snapshotActorId = 0,
+            Dictionary<long, SnapshotPlayerExpectation> snapshotPlayers = null,
+            int snapshotTransitionVersion = -1)
         {
             _rosterSnapshotGeneration++;
             if (resetSeq > _lastFullSnapshotResetSeq) _lastFullSnapshotResetSeq = resetSeq;
@@ -152,6 +154,12 @@ namespace MonsterPathPredictor.Runtime
                 _roundTracker.IsMonsterPhaseFrozen &&
                 (snapshotRound <= 0 || prevEffectiveRoundBeforeSnapshot <= 0 || snapshotRound == prevEffectiveRoundBeforeSnapshot);
             bool isContinuousSameRoundReplayCheckpoint = false;
+            long previousActor = _roundTracker.EffectiveActiveActorId;
+            bool activePlayerSurvives = previousActor > 0 && snapshotPlayers != null &&
+                snapshotPlayers.TryGetValue(previousActor, out var player) &&
+                (_snapshotPlayers == null || (_snapshotPlayers.TryGetValue(previousActor, out var priorPlayer) &&
+                    priorPlayer.HeroId == player.HeroId &&
+                    (priorPlayer.UniqueNum <= 0 || player.UniqueNum <= 0 || priorPlayer.UniqueNum == player.UniqueNum)));
             int previousTurnSequence = _roundTracker.TurnSequence;
             if (isReplaySnapshotSeek)
             {
@@ -194,7 +202,8 @@ namespace MonsterPathPredictor.Runtime
                             snapshotRound,
                             sameIncarnationSnapshotIds,
                             changedIncarnationIds,
-                            snapshotActorId);
+                            snapshotActorId,
+                            activePlayerSurvives);
                     }
                     else
                     {
@@ -202,8 +211,12 @@ namespace MonsterPathPredictor.Runtime
                     }
                     lock (_eventOrderLock)
                     {
-                        if (isContinuousSameRoundReplayCheckpoint && snapshotActorId > 0 && previousTurnSequence != _roundTracker.TurnSequence)
-                            OnV13TurnTransitionLocked(snapshotActorId, resetSeq, _matchRoomId, _matchStartTime, AtomicRead(ref _matchGeneration));
+                        bool forwardRound = !isInteractiveReplayJump && prevEffectiveRoundBeforeSnapshot > 0 &&
+                            snapshotRound > prevEffectiveRoundBeforeSnapshot;
+                        if (forwardRound || (isContinuousSameRoundReplayCheckpoint && snapshotActorId > 0 &&
+                            previousTurnSequence != _roundTracker.TurnSequence))
+                            OnV13TurnTransitionLocked(snapshotActorId, resetSeq, _matchRoomId, _matchStartTime,
+                                AtomicRead(ref _matchGeneration), newRound: forwardRound);
                         if (resetSeq <= 0 || resetSeq >= _latestQueuedRoundSeq)
                         {
                             _latestQueuedRound = snapshotRound >= 0 ? snapshotRound : -1;
@@ -221,7 +234,7 @@ namespace MonsterPathPredictor.Runtime
                                 _latestQueuedActionStartRoomId = _matchRoomId;
                                 _latestQueuedActionStartTime = _matchStartTime;
                                 _latestQueuedActionStartGen = AtomicRead(ref _matchGeneration);
-                                if (previousTurnSequence != _roundTracker.TurnSequence) _queuedActionMoveEnded = false;
+                                if (previousTurnSequence != _roundTracker.TurnSequence) _queuedMoveEndedActorId = 0;
                             }
                             if (resetSeq > 0) _latestQueuedActionStartSeq = resetSeq;
                         }
@@ -258,7 +271,7 @@ namespace MonsterPathPredictor.Runtime
                 lock (_eventOrderLock)
                 {
                     if (!isInteractiveReplayJump) _battleRegistry.Reset();
-                    ResetReplayMapLocked(snapshotMapIndex);
+                    ResetReplayMapLocked(snapshotMapIndex, snapshotTransitionVersion);
                     InvalidateDelayedSitesThroughSeqLocked(resetSeq);
                 }
                 _heldTransitionRelocations.Clear();
@@ -273,8 +286,15 @@ namespace MonsterPathPredictor.Runtime
             }
             _continuousReplayActorId = isContinuousSameRoundReplayCheckpoint &&
                 previousTurnSequence == _roundTracker.TurnSequence &&
-                sameIncarnationSnapshotIds.Contains(_roundTracker.EffectiveActiveActorId)
+                (activePlayerSurvives || sameIncarnationSnapshotIds.Contains(_roundTracker.EffectiveActiveActorId))
                 ? _roundTracker.EffectiveActiveActorId : 0;
+            if (activePlayerSurvives && _continuousReplayActorId == previousActor)
+                ReconcilePlayerRollAtCheckpoint(previousActor, snapshotPlayers[previousActor], snapshotMapIndex, resetSeq);
+            if (!isLaggingConfirmedSnapshotDuringProvisional)
+            {
+                _snapshotPlayers = snapshotPlayers;
+                _snapshotPlayerMapIndex = snapshotMapIndex;
+            }
             if (_continuousReplayActorId == 0)
             {
                 _activeActorStartLandId = -1;
@@ -428,6 +448,12 @@ namespace MonsterPathPredictor.Runtime
             _lastExplicitSpawnByUnit.Clear();
             _retiredSpawnFingerprintsByUnit.Clear();
             _observedHpBaselineByUnit.Clear();
+            if (snapshotPlayers != null && !isLaggingConfirmedSnapshotDuringProvisional)
+            {
+                foreach (var kv in snapshotPlayers)
+                    if (kv.Value.Hp > 0 || kv.Value.MaxHp > 0)
+                        _observedHpBaselineByUnit[kv.Key] = (kv.Value.Hp, kv.Value.MaxHp, resetSeq);
+            }
             if (snapshotMonsters != null && !isLaggingConfirmedSnapshotDuringProvisional)
             {
                 foreach (var sm in snapshotMonsters)
@@ -492,7 +518,8 @@ namespace MonsterPathPredictor.Runtime
                 _disambiguatedNames.Clear();
                 _memories.Clear();
                 _retiredMonsterSec.Clear();
-                _reconnectReconciler.Reset();
+                // The outgoing references just excluded by this RPC may still be in Players.All().
+                _reconnectReconciler.Reset(preserveRemovedReferences: snapshotPlayers != null);
             }
             else
             {
@@ -1105,10 +1132,16 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
 
-            // Keep immutable combat capture snapshot's active actor & round fresh on main thread between 120ms syncs.
+            RefreshCombatCaptureAfterPoll(curRound);
+            return matchSync;
+        }
+
+        private void RefreshCombatCaptureAfterPoll(int curRound)
+        {
+            // A rejected outgoing poll must never advance the capture watermark with a stale actor.
             var existingCtx = AtomicRead(ref _combatCaptureContext);
             int curLayout = AtomicRead(ref _layoutGeneration);
-            long liveActorForCtx = curActorId > 0 ? curActorId : _roundTracker.ActiveActorId;
+            long liveActorForCtx = _roundTracker.ActiveActorId;
             int liveRoundForCtx = curRound >= 0 ? curRound : _roundTracker.LastObservedRound;
             long drainedSeq = _lastDrainedPresenceSeq;
             if (existingCtx.ActiveActorId != liveActorForCtx ||
@@ -1133,8 +1166,6 @@ namespace MonsterPathPredictor.Runtime
                     keepMaps ? existingCtx.HeroUnitIds : new HashSet<long>(),
                     drainedSeq));
             }
-
-            return matchSync;
         }
 
 
@@ -1390,7 +1421,7 @@ namespace MonsterPathPredictor.Runtime
             _rosterSnapshotGeneration++;
             _recentExactDisplacements.Clear();
             _lastAcceptedHeroIdToPlayerId.Clear();
-            _lastAcceptedAnyPlayerHasTrueCulprit = false;
+            _lastAcceptedTrueCulpritIds.Clear();
             _knownPlayerCount = 0;
             _nextSpawnSequence = 1;
             _localPlayerId = 0;
@@ -1399,6 +1430,8 @@ namespace MonsterPathPredictor.Runtime
             _activeActorLastSeenLandId = -1;
             _activeActorLastSeenFromVisual = false;
             _turnStartLayoutInvalidated = false;
+            _snapshotPlayers = null;
+            _snapshotPlayerMapIndex = -1;
             _continuousReplayActorId = 0;
             _activeActorSteppedThisTurn = false;
             _currentTurnOwnerStartDiceSeq = 0;
@@ -1433,6 +1466,7 @@ namespace MonsterPathPredictor.Runtime
                 }
                 _advertisedMapIndex = -1;
                 _capturedMapIndex = -1;
+                _replayBoardAckPending = false;
                 _pendingTargetMapIndex = -1;
                 _pendingMapTransitionTargetByVersion.Clear();
                 _mapTransitionTargetHistoryByVersion.Clear();
@@ -1442,6 +1476,7 @@ namespace MonsterPathPredictor.Runtime
                 _prevAckedTransitionVersion = _ackedMapIndexTransitionVersion;
                 _lastCapturedLandManager = null;
                 _lastCapturedNodeDict = null;
+                _queuedMoveEndedActorId = 0;
                 _latestQueuedActionStartActorId = 0;
                 _latestQueuedActionStartSeq = 0;
                 _latestQueuedActionStartRoomId = 0;

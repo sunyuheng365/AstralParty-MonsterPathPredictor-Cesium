@@ -251,6 +251,8 @@ namespace MonsterPathPredictor.Runtime
 
         private UnitPresenceStatus EvaluateHeroPresence(long playerId, BattlePlayerData pd, BoardGraph board, bool allowRecordVisible)
         {
+            if (pd != null && pd.player != null && _reconnectReconciler.IsRemovedReference(playerId, pd.player.Hero))
+                return UnitPresenceStatus.ConfirmedAbsent;
             if (IsAbsorbed(playerId)) return UnitPresenceStatus.HiddenQuarantined;
             var vis = TryGetAnimatorVisibility(pd);
             Character ch = null;
@@ -488,6 +490,7 @@ namespace MonsterPathPredictor.Runtime
                     CharacterType cType = pd.characterType;
                     if (cType == CharacterType.Hero)
                     {
+                        if (_reconnectReconciler.IsRemovedReference(uid, pd.player.Hero)) continue;
                         if (!_dirtySeenHeroIds.Add(uid)) continue;
                         var obs = ReadRawHeroSyncObservation(uid, pd);
                         if (_syncDirtyTracker.IsHeroChanged(uid, obs)) return true;
@@ -1409,6 +1412,8 @@ namespace MonsterPathPredictor.Runtime
             _retiredMonsterSec.Remove(mid);
             _retiredZeroHpWardenIds.Remove(mid);
             _retiredLethalMonsterByUnit.Remove(mid);
+            if (ambigDupSpawn.PendingSpawnAttributes != null)
+                ApplyOrderedAttributesAndCombats(ambigDupSpawn.PendingSpawnAttributes, null);
             return true;
         }
 
@@ -1707,7 +1712,9 @@ namespace MonsterPathPredictor.Runtime
                         int heroId = SafeHeroId(matchedMonster);
                         SafeHp(matchedMonster, out _, out int maxHp, out _, out _);
                         double nowSec = MonotonicSeconds();
-                        if (EvaluateZeroHpWardenRevive(monsterId, matchedMonster, heroId, maxHp, nowSec, allowStartTimer: true, allowFirstSighting: true, anyPlayerHasTrueCulprit: _lastAcceptedAnyPlayerHasTrueCulprit, lethalEventSeq: lethalSeq))
+                        if (EvaluateZeroHpWardenRevive(monsterId, matchedMonster, heroId, maxHp, nowSec,
+                            allowStartTimer: true, allowFirstSighting: true,
+                            anyPlayerHasTrueCulprit: _lastAcceptedTrueCulpritIds.Count > 0, lethalEventSeq: lethalSeq))
                             return MonsterLifecycleVerdict.SuspendedReviving;
                         return MonsterLifecycleVerdict.ConfirmedDead;
                     }

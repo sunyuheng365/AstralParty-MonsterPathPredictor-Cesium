@@ -361,7 +361,7 @@ namespace MonsterPathPredictor.Runtime
                     return TryReadStopOrContinueChoice(
                         board, liveChar, curPlayerId, !isLocalActor, actorLabel,
                         activePrompt.ActionSn, tileStops, tileStopRevision,
-                        actorBornLandId, actorIgnoresRoadblocks, protocolRemainingSteps, outChoice);
+                        actorBornLandId, actorIgnoresRoadblocks, protocolRemainingSteps, protocolNodeId, outChoice);
                 }
 
                 bool localSelectDir = isLocalActor &&
@@ -408,7 +408,8 @@ namespace MonsterPathPredictor.Runtime
 
                 var standLand = runningChar.standLand;
                 int standId = (standLand != null && UnityObject.IsAlive(standLand)) ? standLand.Id : -1;
-                if (!board.Contains(standId)) { ClearResolvedCacheOnly(); return false; }
+                if (!ValidatePromptOrigin(board, standId, teammateMovePrompt, protocolRemainingSteps, protocolNodeId))
+                    return false;
 
                 _firstEdgesScratch.Clear();
                 long choiceActionSn = 0;
@@ -540,6 +541,17 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        // Validate before reading either a cached road search or a resolved choice.
+        internal static bool ValidatePromptOrigin(BoardGraph board, int standId, bool isTeammate,
+            int protocolRemainingSteps, int protocolNodeId)
+        {
+            if (board.Contains(standId) && (!isTeammate ||
+                IsProtocolOriginConsistentWithVisual(board, standId, protocolRemainingSteps, protocolNodeId)))
+                return true;
+            ClearResolvedCacheOnly();
+            return false;
+        }
+
         internal static bool IsProtocolOriginConsistentWithVisual(
             BoardGraph board,
             int visualStandId,
@@ -571,15 +583,8 @@ namespace MonsterPathPredictor.Runtime
 
             var standLand = liveChar.standLand;
             int standId = (standLand != null && UnityObject.IsAlive(standLand)) ? standLand.Id : -1;
-            if (!board.Contains(standId)) { ClearResolvedCacheOnly(); return false; }
-
-            // Codex #9 / S09-2: Prefer exact protocol-tracked remaining steps (5022.MovePoint minus 5028 edges),
-            // but reject mixing a newer protocol step budget with a lagging visual standLand.
-            if (!IsProtocolOriginConsistentWithVisual(board, standId, protocolRemainingSteps, protocolNodeId))
-            {
-                ClearResolvedCacheOnly();
+            if (!ValidatePromptOrigin(board, standId, true, protocolRemainingSteps, protocolNodeId))
                 return false;
-            }
             int effCanStep = protocolRemainingSteps > 0 ? protocolRemainingSteps : liveChar.canStep;
             if (effCanStep <= 0 || effCanStep > 40) { ClearResolvedCacheOnly(); return false; }
 
@@ -635,11 +640,13 @@ namespace MonsterPathPredictor.Runtime
             int actorBornLandId,
             bool actorIgnoresRoadblocks,
             int protocolRemainingSteps,
+            int protocolNodeId,
             ActiveLandingChoice outChoice)
         {
             var standLand = liveChar.standLand;
             int standId = (standLand != null && UnityObject.IsAlive(standLand)) ? standLand.Id : -1;
-            if (!board.Contains(standId)) { ClearResolvedCacheOnly(); return false; }
+            if (!ValidatePromptOrigin(board, standId, isTeammate, protocolRemainingSteps, protocolNodeId))
+                return false;
 
             int canStep = (isTeammate && protocolRemainingSteps > 0) ? protocolRemainingSteps : liveChar.canStep;
             _firstEdgesScratch.Clear();

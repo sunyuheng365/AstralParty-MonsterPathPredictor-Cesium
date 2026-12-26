@@ -306,6 +306,11 @@ namespace MonsterPathPredictor.Core
                     (tokens ??= new Dictionary<string, string>(StringComparer.Ordinal))[key] =
                         json.Substring(start, pos - start);
                 }
+                else
+                {
+                    // The SDK keeps the last occurrence, even when it no longer needs a raw token.
+                    tokens?.Remove(key);
+                }
                 SkipWs(json, ref pos);
                 if (pos >= json.Length) return null;
                 if (json[pos] == '}') return tokens;

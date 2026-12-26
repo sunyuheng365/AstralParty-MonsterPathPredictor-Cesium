@@ -1751,6 +1751,28 @@ namespace MonsterPathPredictor.ReplayCertifier
             CheckRegression("S08-10 direct Back=2 beats previous tile 3", fromThree.Buckets.Values.Sum(b => b.DetHits) == 1 &&
                 fromThree.Buckets.Values.Sum(b => b.ProbTotal) == 0);
 
+            int pushFromThree = dec50e.Register(new StubAttr { PlayerId = 1, Cause = new StubCause { Id = 12801 },
+                EffectDatas = { new StubEffect { PlayerId = 751, Place = new StubPlace {
+                    Place = new StubPlaceInner { NodeId = 1, BackNodeId = 3 } } } } });
+            int exitTwo = dec50e.Register(new StubMove { PlayerId = 751, NodeIds = new[] { 1, 2 } });
+            var corrected = ReplayEvaluator.EvaluateBytes("ling-corrected", ConcatFrames(MakeFrame(1003, run50e),
+                MakeFrame(1040, push50e), MakeFrame(1040, pushFromThree), MakeFrame(5022, roll50e),
+                MakeFrame(5028, exitTwo), MakeFrame(1016, fin50e)), dec50e, cat50e);
+            CheckRegression("R3-7 corrected same-tile predecessor", corrected.Buckets["SpawnFork"].DetHits == 1);
+
+            int forkSnapshot = dec50e.Register(new StubSnap { PlayerId = 751, Room = new StubRoom { Round = 1,
+                Players = { new StubUnit { Id = 1, Hero = new StubHero { HeroId = 128, NodeId = 4 } } },
+                Monsters = { new StubUnit { Id = 751, Hero = new StubHero { HeroId = 1002, MonsterType = 11, NodeId = 1, BackNodeId = -1 } } } } });
+            // Ordinary fork start uses the red exit (2). A retained push from 2 selects 3.
+            foreach (bool rewind in new[] { false, true })
+            {
+                int round = dec50e.Register(new StubRoundNotify { Round = rewind ? 2 : 1 });
+                var afterSnap = ReplayEvaluator.EvaluateBytes("ling-snapshot", ConcatFrames(MakeFrame(1003, run50e),
+                    MakeFrame(1015, round), MakeFrame(1040, push50e), MakeFrame(1113, forkSnapshot),
+                    MakeFrame(5022, roll50e), MakeFrame(5028, rewind ? exitTwo : mv50e), MakeFrame(1016, fin50e)), dec50e, cat50e);
+                CheckRegression($"R3-8 same-tile push rewind={rewind}", afterSnap.Buckets.Values.Sum(b => b.DetHits) == 1);
+            }
+
             // Test 51 (Round 9 #1 & #5):
             //   51a (#1): Out-of-board non-negative unit placement in 1003, 1113, and 1018 MUST increment IllegalMoveEdges!
             //   51b (#5): Unregistered 5022 dice roller (PlayerId=999) MUST fail verification as TruncatedOrCorrupt!
@@ -3242,7 +3264,20 @@ namespace MonsterPathPredictor.ReplayCertifier
                 var seenVid85 = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
                 var lock85 = new object();
 
-                // First publish populates disk inventory (capturing ext85A AND 0-byte zero85 placeholder!)
+                string duplicate = Path.Combine(tmpRoot85, "1000008507");
+                var copy85 = ReplayEvaluator.EvaluateBytes("1000008507", b85A, dec85, cat49a);
+                using (File.Open(ext85A, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    bool published = Program.TryPublishCacheIfUnique(duplicate, tmpRoot85, true, b85A, copy85,
+                        seenSha85, seenVid85, lock85, dec85, out bool failed);
+                    CheckRegression("R3-3 locked first scan aborts publication",
+                        !published && failed && !File.Exists(duplicate) && seenSha85.IsEmpty && seenVid85.IsEmpty);
+                }
+                bool retried = Program.TryPublishCacheIfUnique(duplicate, tmpRoot85, true, b85A, copy85,
+                    seenSha85, seenVid85, lock85, dec85, out bool retryFailed);
+                CheckRegression("R3-3 retry detects duplicate", !retried && !retryFailed && !File.Exists(duplicate));
+
+                // Publish with ext85A and the 0-byte zero85 placeholder in the inventory.
                 var evalC85 = ReplayEvaluator.EvaluateBytes("1000008503", b85C, dec85, cat49a);
                 bool pubC85 = Program.TryPublishCacheIfUnique(Path.Combine(tmpRoot85, "1000008503"), tmpRoot85, true, b85C, evalC85, seenSha85, seenVid85, lock85, dec85, out bool wfC85);
                 if (!pubC85 || wfC85)
@@ -3363,6 +3398,20 @@ namespace MonsterPathPredictor.ReplayCertifier
                     "--json-out", collision, "--md-out", collision + ".pair.tx" };
                 CheckRegression("S13-12 reserved report journal", !Program.TryParseArgs(collisionArgs, out _, out _) &&
                     Program.Main(collisionArgs).GetAwaiter().GetResult() == 1 && !Directory.EnumerateFileSystemEntries(tmpRoot87).Any());
+                string mapJournal = collision + ".pair.tx";
+                const string mapText = """{"id":82016,"nodes":[{"id":0,"neighbors":[1]},{"id":1,"neighbors":[0]}]}""";
+                File.WriteAllText(mapJournal, mapText);
+                foreach (string flag in new[] { "--json-out", "--md-out" })
+                {
+                    string[] args = { "--protocol-dir", "p", "--maps", mapJournal, "--corpus", "ids.txt", flag, collision };
+                    CheckRegression($"R3-1 protect {flag} journal input", !Program.TryParseArgs(args, out _, out string err) &&
+                        err.Contains("--maps") && File.ReadAllText(mapJournal) == mapText);
+                }
+                bool refused = false;
+                try { ReportWriter.ReconcileReportPairJournalIfPresent(collision, null); }
+                catch (InvalidDataException) { refused = true; }
+                CheckRegression("R3-1 preserve unrecognized journal", refused && File.ReadAllText(mapJournal) == mapText &&
+                    new BoardCatalog().LoadJsonFile(mapJournal) == 1);
 
                 var sum87 = new CertificationSummary { ReplaysAttempted = 1, ReplaysVerified = 1 };
                 var thr87 = new GateThresholds();
@@ -7177,6 +7226,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 int place153 = dec143.Register(new StubAttr { PlayerId = 48, EffectDatas = {
                     new StubEffect { PlayerId = 48, Place = new StubPlace { Place = new StubPlaceInner { NodeId = 2 } } } } });
+                int rollThree = dec143.Register(new StubThrowDice { PlayerId = 48, MovePoint = 3 });
+                int illegalReturn = dec143.Register(new StubMove { PlayerId = 48, NodeIds = new[] { 1, 2, 3, 1 }, End = true });
+                var illegalEncounter = ReplayEvaluator.EvaluateBytes("ally-illegal-return", ConcatFrames(MakeFrame(1003, runAlly153),
+                    MakeFrame(1026, actAlly153), MakeFrame(5022, rollThree), MakeFrame(5028, illegalReturn), MakeFrame(1016, fin143)),
+                    dec143, cat143);
+                CheckRegression("R3-6 illegal arrival earns no encounter", illegalEncounter.IllegalMoveEdges == 1 &&
+                    illegalEncounter.MechanicAudit.Mechanics["nonAttackingMonsters"].Matches == 0);
                 foreach (bool walkBack in new[] { false, true })
                 {
                     int echo = dec143.Register(new StubMove { PlayerId = 48, NodeIds = walkBack ? new[] { 1, 2, 1 } : new[] { 1, 2 }, End = true });

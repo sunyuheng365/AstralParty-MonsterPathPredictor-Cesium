@@ -518,7 +518,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                                 {
                                     u.PendingDisplacementHops.AddRange(mm.Hops);
                                 }
-                                if (mm.Kind != SkillMoveKind.None && u.NodeId == mm.Land)
+                                if (preserveLiveRuntimeHints && mm.Kind != SkillMoveKind.None && u.NodeId == mm.Land)
                                 {
                                     u.PendingSkillMoveKind = mm.Kind;
                                     u.PendingSkillMoveLandId = mm.Land;

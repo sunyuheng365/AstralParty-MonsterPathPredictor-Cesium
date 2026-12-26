@@ -563,7 +563,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             public List<ReportPairJournalEntry> Targets { get; set; }
         }
 
-        private static string GetReportPairJournalPath(string firstFinalPath)
+        internal static string GetReportPairJournalPath(string firstFinalPath)
         {
             return string.IsNullOrWhiteSpace(firstFinalPath) ? null : firstFinalPath + ".pair.tx";
         }
@@ -739,10 +739,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                     Console.Error.WriteLine($"WARN: Failed to read interrupted report pair journal {jPath}: {ex.Message}");
                     throw;
                 }
-                if (journal == null || journal.Version != 1 || journal.Targets == null || journal.Targets.Count == 0)
+                if (journal?.Version != 1 || journal.Targets?.Count != 2 ||
+                    journal.Targets.Any(e => string.IsNullOrEmpty(e?.FinalPath) || e.ContentSha256?.Length != 64) ||
+                    !AreSameOutputPath(journal.Targets[0].FinalPath, targets[ti].FinalPath))
                 {
-                    try { File.Delete(jPath); } catch { }
-                    continue;
+                    // Continuing could overwrite this unrelated file when publishing a new pair.
+                    throw new InvalidDataException($"Unrecognized report pair journal at {jPath}. File preserved.");
                 }
 
                 // Check whether ALL targets already hold the crashed transaction's exact staged bytes

@@ -1025,12 +1025,15 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                     if (placeTarget.IsMonster && displacementKind != SkillMoveKind.None && newNode >= 0)
                     {
+                        bool validBack = newBack >= 0 && newBack != newNode && board != null && board.Contains(newBack);
+                        bool directIncoming = validBack && board.IsValidNeighbor(newBack, newNode);
                         bool sameTileDuplicateLingling =
                             !tileChanged &&
                             displacementKind == SkillMoveKind.LinglingPush &&
                             placeTarget.PendingSkillMoveKind == SkillMoveKind.LinglingPush &&
                             placeTarget.PendingSkillMoveLandId == newNode &&
-                            placeTarget.PendingSkillMovePushFromId >= 0;
+                            placeTarget.PendingSkillMovePushFromId >= 0 &&
+                            (!directIncoming || newBack == placeTarget.PendingSkillMovePushFromId);
 
                         placeTarget.PendingSkillMoveKind = displacementKind;
                         placeTarget.PendingSkillMoveLandId = newNode;
@@ -1041,8 +1044,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             if (displacementKind == SkillMoveKind.LinglingPush)
                             {
                                 // Match the runtime's direct incoming edge before inferring from a possibly multi-hop origin.
-                                bool validBack = newBack >= 0 && newBack != newNode && board != null && board.Contains(newBack);
-                                if (validBack && board.IsValidNeighbor(newBack, newNode))
+                                if (directIncoming)
                                 {
                                     placeTarget.PendingSkillMovePushFromId = newBack;
                                     var forward = board.GetForwardNeighbors(newNode, newBack);

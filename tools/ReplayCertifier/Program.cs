@@ -238,33 +238,36 @@ namespace MonsterPathPredictor.ReplayCertifier
         private static bool HasInputOutputPathConflict(CliOptions opts, out string error)
         {
             error = null;
-            string[] outputs = { opts.JsonOut, opts.MdOut };
-            string[] outputFlags = { "--json-out", "--md-out" };
-            for (int i = 0; i < outputs.Length; i++)
+            var outputs = new[]
             {
-                string outPath = outputs[i];
+                (opts.JsonOut, "--json-out"), (opts.MdOut, "--md-out"),
+                (ReportWriter.GetReportPairJournalPath(opts.JsonOut), "--json-out journal"),
+                (ReportWriter.GetReportPairJournalPath(opts.MdOut), "--md-out journal")
+            };
+            foreach (var (outPath, flag) in outputs)
+            {
                 if (string.IsNullOrWhiteSpace(outPath)) continue;
                 if (ReportWriter.AreSameOutputPath(outPath, opts.CorpusFile))
                 {
-                    error = $"ERROR: {outputFlags[i]} must not overwrite --corpus file \"{opts.CorpusFile}\".";
+                    error = $"ERROR: {flag} must not overwrite --corpus file \"{opts.CorpusFile}\".";
                     return true;
                 }
                 for (int m = 0; m < opts.MapFiles.Count; m++)
                 {
                     if (ReportWriter.AreSameOutputPath(outPath, opts.MapFiles[m]))
                     {
-                        error = $"ERROR: {outputFlags[i]} must not overwrite --maps file \"{opts.MapFiles[m]}\".";
+                        error = $"ERROR: {flag} must not overwrite --maps file \"{opts.MapFiles[m]}\".";
                         return true;
                     }
                 }
                 if (ReportWriter.IsPathInsideDirectory(outPath, opts.ProtocolDir))
                 {
-                    error = $"ERROR: {outputFlags[i]} must not write into --protocol-dir \"{opts.ProtocolDir}\".";
+                    error = $"ERROR: {flag} must not write into --protocol-dir \"{opts.ProtocolDir}\".";
                     return true;
                 }
                 if (ReportWriter.IsPathInsideDirectory(outPath, opts.CacheDir))
                 {
-                    error = $"ERROR: {outputFlags[i]} must not write into --cache-dir \"{opts.CacheDir}\".";
+                    error = $"ERROR: {flag} must not write into --cache-dir \"{opts.CacheDir}\".";
                     return true;
                 }
             }
@@ -1388,10 +1391,13 @@ namespace MonsterPathPredictor.ReplayCertifier
             PublishDiskInventoryState invState,
             bool fullScan)
         {
-            if (string.IsNullOrWhiteSpace(cacheRootDir) || !Directory.Exists(cacheRootDir))
+            void RefreshEntry(string path, string replayId)
             {
-                invState.EntriesByPath.Clear();
-                return;
+                // Open the file directly. Exists also returns false on access errors.
+                invState.EntriesByPath.TryGetValue(path, out var previous);
+                try { invState.EntriesByPath[path] = ComputeDiskCacheFileEntry(path, replayId, decoder, previous); }
+                catch (FileNotFoundException) { invState.EntriesByPath.Remove(path); }
+                catch (DirectoryNotFoundException) { invState.EntriesByPath.Remove(path); }
             }
 
             if (!fullScan)
@@ -1400,56 +1406,36 @@ namespace MonsterPathPredictor.ReplayCertifier
                 // under the publication lock, reusing decoded identities only on a byte-for-byte match.
                 foreach (var path in invState.EntriesByPath.Keys.ToArray())
                 {
-                    var previous = invState.EntriesByPath[path];
-                    try { invState.EntriesByPath[path] = ComputeDiskCacheFileEntry(path, previous.ReplayId, decoder, previous); }
-                    catch (FileNotFoundException) { invState.EntriesByPath.Remove(path); }
-                    catch (DirectoryNotFoundException) { invState.EntriesByPath.Remove(path); }
+                    RefreshEntry(path, invState.EntriesByPath[path].ReplayId);
                 }
                 return;
             }
 
-            string canonRoot = ReportWriter.ResolveCanonicalPath(cacheRootDir);
-            bool foundNested = false;
-            try
-            {
-                foreach (string subDir in Directory.GetDirectories(cacheRootDir))
-                {
-                    if (IsValidReplayId(Path.GetFileName(subDir))) { foundNested = true; break; }
-                }
-            }
-            catch { }
-            invState.HasNestedSubdirs = foundNested;
-
-            var diskIds = DiscoverCachedReplayIds(cacheRootDir);
+            // A failed enumeration or read must force a complete retry before publication.
+            invState.HasScanned = false;
+            invState.HasNestedSubdirs = false;
             var presentCanonPaths = new HashSet<string>(StringComparer.Ordinal);
-            for (int i = 0; i < diskIds.Count; i++)
+            void ScanCandidate(string path, string id)
             {
-                string extId = diskIds[i];
-                string extPath = ResolveCachedReplayPath(cacheRootDir, extId);
-                if (extPath == null) continue;
-                string canonExt = ReportWriter.ResolveCanonicalPath(extPath);
-                if (string.IsNullOrEmpty(canonExt)) continue;
-                presentCanonPaths.Add(canonExt);
-                if (!string.IsNullOrEmpty(canonRoot))
-                {
-                    string parent = Path.GetDirectoryName(canonExt);
-                    if (!string.IsNullOrEmpty(parent) && !string.Equals(parent, canonRoot, StringComparison.OrdinalIgnoreCase))
-                        invState.HasNestedSubdirs = true;
-                }
+                if (!IsCacheTargetInsideCacheRoot(path, cacheRootDir)) return;
+                string canonical = ReportWriter.ResolveCanonicalPath(path);
+                presentCanonPaths.Add(canonical);
+                if (!string.Equals(Path.GetDirectoryName(canonical), cacheRootDir, StringComparison.OrdinalIgnoreCase))
+                    invState.HasNestedSubdirs = true;
+                RefreshEntry(canonical, id);
+            }
 
-                try
-                {
-                    var fi = new FileInfo(canonExt);
-                    if (!fi.Exists)
-                    {
-                        invState.EntriesByPath.Remove(canonExt);
-                        continue;
-                    }
-                    // Track empty placeholders too, so subsequent in-place fills are detected.
-                    invState.EntriesByPath.TryGetValue(canonExt, out var prevEntry);
-                    invState.EntriesByPath[canonExt] = ComputeDiskCacheFileEntry(canonExt, extId, decoder, prevEntry);
-                }
-                catch { }
+            foreach (string file in Directory.EnumerateFiles(cacheRootDir))
+            {
+                string id = Path.GetFileName(file);
+                if (IsValidReplayId(id)) ScanCandidate(file, id);
+            }
+            foreach (string dir in Directory.EnumerateDirectories(cacheRootDir))
+            {
+                string id = Path.GetFileName(dir);
+                if (!IsValidReplayId(id)) continue;
+                invState.HasNestedSubdirs = true;
+                ScanCandidate(Path.Combine(dir, id), id);
             }
 
             // Retire any paths that disappeared from disk since the previous scan!

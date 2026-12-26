@@ -1869,13 +1869,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                 int tileId,
                 BoardGraph board,
                 Dictionary<long, UnitSim> players,
-                Dictionary<long, UnitSim> monsters,
+                bool validEdge,
                 int curLayoutGen)
             {
-                if (mover != null && mover.IsMonster && mover.Id == _turnActorId && mover.LayoutGeneration == curLayoutGen &&
+                // Invalid steps still participate in the Pinata route diagnostics below.
+                if (validEdge && mover != null && mover.IsMonster && mover.Id == _turnActorId && mover.LayoutGeneration == curLayoutGen &&
                     !_turnNonAttackMonsterEncounteredPlayer && IsNonPlayerAttackingMonster(mover))
                 {
-                    // Only accepted walk edges reach this callback. Place echoes and repeated nodes have been stripped.
                     foreach (var player in players.Values)
                     {
                         if (IsDirectDamageSkillTargetable(player, board, curLayoutGen) && player.NodeId == tileId &&

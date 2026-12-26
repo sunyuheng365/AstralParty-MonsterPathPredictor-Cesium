@@ -119,6 +119,38 @@ public static class MppZipCrcVerifier
         return crc ^ 0xFFFFFFFFu;
     }
 
+    // ZIP64 fields appear in this order, only for the corresponding 32-bit sentinels.
+    private static bool ReadZip64Fields(byte[] bytes, int pos, int length,
+        ref long uncompressed, ref long compressed, ref long offset)
+    {
+        int end = pos + length;
+        while (end - pos >= 4)
+        {
+            int id = BitConverter.ToUInt16(bytes, pos);
+            int size = BitConverter.ToUInt16(bytes, pos + 2);
+            pos += 4;
+            if (size > end - pos) return false;
+            if (id == 1)
+            {
+                int limit = pos + size;
+                return ReadZip64Value(bytes, ref pos, limit, ref uncompressed) &&
+                    ReadZip64Value(bytes, ref pos, limit, ref compressed) &&
+                    ReadZip64Value(bytes, ref pos, limit, ref offset);
+            }
+            pos += size;
+        }
+        return false;
+    }
+
+    private static bool ReadZip64Value(byte[] bytes, ref int pos, int limit, ref long value)
+    {
+        if (value != uint.MaxValue) return true;
+        if (limit - pos < 8) return false;
+        value = BitConverter.ToInt64(bytes, pos);
+        pos += 8;
+        return value >= 0;
+    }
+
     public static string VerifyArchiveCrcs(byte[] zipBytes, IDictionary<string, byte[]> extractedByName)
     {
         int eocd = -1;
@@ -174,29 +206,10 @@ public static class MppZipCrcVerifier
             long lfhOff = BitConverter.ToUInt32(zipBytes, pos + 42);
             if (46 + nameLen + extraLen + cmtLen > end - pos)
                 return "Truncated ZIP central directory entry at index " + idx;
-            bool isZip64Entry = false;
-            if (cdUncompSize == 0xFFFFFFFFL || cdCompSize == 0xFFFFFFFFL || lfhOff == 0xFFFFFFFFL)
-            {
-                int exPos = pos + 46 + nameLen;
-                int exEnd = exPos + extraLen;
-                while (exPos + 4 <= exEnd)
-                {
-                    ushort hdrId = BitConverter.ToUInt16(zipBytes, exPos);
-                    ushort dataSz = BitConverter.ToUInt16(zipBytes, exPos + 2);
-                    int fPos = exPos + 4;
-                    int fEnd = fPos + dataSz;
-                    if (fEnd > exEnd) break;
-                    if (hdrId == 0x0001)
-                    {
-                        isZip64Entry = true;
-                        if (cdUncompSize == 0xFFFFFFFFL && fPos + 8 <= fEnd) { cdUncompSize = (long)BitConverter.ToUInt64(zipBytes, fPos); fPos += 8; }
-                        if (cdCompSize == 0xFFFFFFFFL && fPos + 8 <= fEnd) { cdCompSize = (long)BitConverter.ToUInt64(zipBytes, fPos); fPos += 8; }
-                        if (lfhOff == 0xFFFFFFFFL && fPos + 8 <= fEnd) { lfhOff = (long)BitConverter.ToUInt64(zipBytes, fPos); fPos += 8; }
-                        break;
-                    }
-                    exPos = fEnd;
-                }
-            }
+            bool zip64Sizes = cdUncompSize == uint.MaxValue || cdCompSize == uint.MaxValue;
+            if ((zip64Sizes || lfhOff == uint.MaxValue) &&
+                !ReadZip64Fields(zipBytes, pos + 46 + nameLen, extraLen, ref cdUncompSize, ref cdCompSize, ref lfhOff))
+                return "Missing or invalid ZIP64 central directory fields at index " + idx;
             var enc = (flags & 0x0800) != 0 ? Encoding.UTF8 : Encoding.ASCII;
             string name = enc.GetString(zipBytes, pos + 46, nameLen);
             if (!seen.Add(name)) return "Duplicate ZIP central directory entry: " + name;
@@ -224,8 +237,17 @@ public static class MppZipCrcVerifier
             for (int j = 0; j < nameLen; j++)
                 if (zipBytes[(int)lfhOff + 30 + j] != zipBytes[pos + 46 + j])
                     return "Local file header name mismatch for " + name;
+            long localComp = BitConverter.ToUInt32(zipBytes, (int)lfhOff + 18);
+            long localUncomp = BitConverter.ToUInt32(zipBytes, (int)lfhOff + 22);
+            bool localZip64 = localComp == uint.MaxValue || localUncomp == uint.MaxValue;
             if ((lfhFlags & 0x0008) == 0)
             {
+                long unusedOffset = 0;
+                if (localZip64 && !ReadZip64Fields(zipBytes, (int)dataStart - lfhExtraLen, lfhExtraLen,
+                    ref localUncomp, ref localComp, ref unusedOffset))
+                    return "Missing or invalid ZIP64 local sizes for " + name;
+                if (localComp != cdCompSize || localUncomp != cdUncompSize)
+                    return "Local file header size mismatch for " + name;
                 uint lfhCrc = BitConverter.ToUInt32(zipBytes, (int)lfhOff + 14);
                 if (actualCrc != lfhCrc)
                     return string.Format("Local file header CRC-32 mismatch for {0} (header=0x{1:X8}, actual=0x{2:X8})", name, lfhCrc, actualCrc);
@@ -233,13 +255,20 @@ public static class MppZipCrcVerifier
             else
             {
                 long ddPos = dataStart + cdCompSize;
-                int ddMinLen = isZip64Entry ? 20 : 12;
+                // A streaming writer may reserve ZIP64 sizes locally yet emit a classic central directory.
+                int width = zip64Sizes || localZip64 ? 8 : 4;
+                int ddMinLen = 4 + 2 * width;
                 if (ddPos + ddMinLen > cdOff) return "Truncated data descriptor for " + name;
                 int sigOff = BitConverter.ToUInt32(zipBytes, (int)ddPos) == 0x08074B50u ? 4 : 0;
                 if (ddPos + sigOff + ddMinLen > cdOff) return "Truncated data descriptor for " + name;
                 uint ddCrc = BitConverter.ToUInt32(zipBytes, (int)ddPos + sigOff);
                 if (actualCrc != ddCrc)
                     return string.Format("Data descriptor CRC-32 mismatch for {0} (header=0x{1:X8}, actual=0x{2:X8})", name, ddCrc, actualCrc);
+                int sizes = (int)ddPos + sigOff + 4;
+                long ddComp = width == 8 ? BitConverter.ToInt64(zipBytes, sizes) : BitConverter.ToUInt32(zipBytes, sizes);
+                long ddUncomp = width == 8 ? BitConverter.ToInt64(zipBytes, sizes + width) : BitConverter.ToUInt32(zipBytes, sizes + width);
+                if (ddComp != cdCompSize || ddUncomp != cdUncompSize)
+                    return "Data descriptor size mismatch for " + name;
             }
             pos += 46 + nameLen + extraLen + cmtLen;
         }
@@ -330,9 +359,10 @@ public static class MppZipCrcVerifier
     $loadedByName["CesiumLoader.SDK"] = $sdkAsm
     $extModAsm = [System.Reflection.Assembly]::Load($dllBytes)
 
-    # Use the same full-input grammar and depth limit as the runtime adapter.
-    $validator = $extModAsm.GetType("MonsterPathPredictor.Core.ConfigMigrationLogic", $true).GetMethod("ValidateStrictJsonObject")
-    $validConfig = $validator.Invoke($null, [object[]]@($configText, $false, $false, 0))
+    # Run both the strict grammar check and the SDK deserializer used for live settings.
+    $configType = $extModAsm.GetType("MonsterPathPredictor.Config.PredictorConfig", $true)
+    $validator = $configType.GetMethod("TryDeserializeStrictJsonObject", [System.Reflection.BindingFlags]'Static, NonPublic')
+    $validConfig = $validator.Invoke($null, [object[]]@($configText, $null, $false, $false, 0))
     Assert-GateTrue $validConfig "Packaged config.json must be a single strict JSON object"
 
     $modManifestAttrType = $sdkAsm.GetType("CesiumLoader.SDK.Manifests.ModManifestAttribute", $true)

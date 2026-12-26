@@ -362,7 +362,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (spawnedAtTile.TryGetValue(m.Id, out int spt) && spt != nextTile) spawnedAtTile.Remove(m.Id);
                 }
 
-                auditor?.OnUnitSteppedOntoTile(mover, nextTile, board, players, monsters, curLayoutGen);
+                auditor?.OnUnitSteppedOntoTile(mover, nextTile, board, players, validEdge, curLayoutGen);
                 idx++;
                 ConsumeAndSkipInlineDisplacements(mover, moverId, nodeIds, ref idx, board, pendingMoveEffects, players, monsters, effectiveTurnActor, curLayoutGen, ref foughtOnTile, ref thiefStoleOnTile, summary, auditor, curLandTypes, curRound, fi);
             }

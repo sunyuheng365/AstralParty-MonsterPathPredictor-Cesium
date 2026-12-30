@@ -36,7 +36,10 @@ namespace MonsterPathPredictor.Runtime
         private readonly Dictionary<long, LandingThreatCache> _idlePlayerThreatCaches = new Dictionary<long, LandingThreatCache>(4);
         private readonly List<LandingTileThreatSummary> _combinedLandingThreatsBuf = new List<LandingTileThreatSummary>(12);
         private readonly List<TrackedPlayer> _idleSortedPlayersBuf = new List<TrackedPlayer>(4);
+        private readonly List<TrackedPlayer> _midWalkProjectedPlayersBuf = new List<TrackedPlayer>(4);
         private readonly int[] _idleSingleLandBuf = new int[1];
+        private long _lastMidWalkProjectionActorId;
+        private int _lastMidWalkProjectionLandId = -1;
         private readonly LandingEvaluationContext _idleEvalContext = new LandingEvaluationContext();
         private readonly List<VirtualPlayerGhost> _ghostBuf = new List<VirtualPlayerGhost>(4);
         private readonly List<int> _landingCandidateBuf = new List<int>(8);
@@ -1578,13 +1581,64 @@ namespace MonsterPathPredictor.Runtime
             return results;
         }
 
-        private void AppendIdleAllPlayerThreatsInto(List<LandingTileThreatSummary> target, long excludePlayerId)
+        private IReadOnlyList<TrackedPlayer> ResolveMidWalkEffectivePlayers(long movingHeroId, int projectedLandId)
         {
-            if (_board == null || _players == null || _players.Count == 0) return;
-            _idleSortedPlayersBuf.Clear();
+            if (movingHeroId <= 0 || projectedLandId < 0 || _board == null || !_board.Contains(projectedLandId) || _players == null || _players.Count == 0)
+            {
+                if (_lastMidWalkProjectionActorId != 0L || _lastMidWalkProjectionLandId != -1)
+                {
+                    _lastMidWalkProjectionActorId = 0L;
+                    _lastMidWalkProjectionLandId = -1;
+                    _landingThreatSemanticRevision++;
+                }
+                return _players;
+            }
+
+            if (_lastMidWalkProjectionActorId != movingHeroId || _lastMidWalkProjectionLandId != projectedLandId)
+            {
+                _lastMidWalkProjectionActorId = movingHeroId;
+                _lastMidWalkProjectionLandId = projectedLandId;
+                _landingThreatSemanticRevision++;
+            }
+
+            _midWalkProjectedPlayersBuf.Clear();
+            bool replaced = false;
             for (int i = 0; i < _players.Count; i++)
             {
                 var p = _players[i];
+                if (p != null && p.PlayerId == movingHeroId)
+                {
+                    if (p.LandId == projectedLandId)
+                    {
+                        _midWalkProjectedPlayersBuf.Add(p);
+                    }
+                    else
+                    {
+                        var projected = p.Clone();
+                        projected.LandId = projectedLandId;
+                        _midWalkProjectedPlayersBuf.Add(projected);
+                    }
+                    replaced = true;
+                }
+                else
+                {
+                    _midWalkProjectedPlayersBuf.Add(p);
+                }
+            }
+            return replaced ? (IReadOnlyList<TrackedPlayer>)_midWalkProjectedPlayersBuf : _players;
+        }
+
+        private void AppendIdleAllPlayerThreatsInto(
+            List<LandingTileThreatSummary> target,
+            long excludePlayerId,
+            IReadOnlyList<TrackedPlayer> playersSource = null)
+        {
+            var sourcePlayers = playersSource ?? _players;
+            if (_board == null || sourcePlayers == null || sourcePlayers.Count == 0) return;
+            _idleSortedPlayersBuf.Clear();
+            for (int i = 0; i < sourcePlayers.Count; i++)
+            {
+                var p = sourcePlayers[i];
                 if (p == null || p.PlayerId == 0 || p.PlayerId == excludePlayerId) continue;
                 if (!p.IsAlive || p.IsConfirmedAbsent || p.IsPresenceQuarantined || (p.HasHp && p.Hp <= 0)) continue;
                 if (!_board.Contains(p.LandId)) continue;
@@ -1619,7 +1673,7 @@ namespace MonsterPathPredictor.Runtime
                 var list = cache.GetOrComputeWithRevision(
                     _board,
                     _tracker.LatestLogicalThreatMonsters,
-                    _players,
+                    sourcePlayers,
                     p.PlayerId,
                     _idleSingleLandBuf,
                     _virtualSandbox.LayoutGeneration,
@@ -1634,6 +1688,30 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        private int ResolveSolePortalExitForIdle(int landId, TrackedPlayer actor)
+        {
+            var landTypes = _tracker?.TileLandTypeMap;
+            if (_board == null || landTypes == null || landId < 0 || !_board.Contains(landId))
+                return landId;
+            if (!landTypes.TryGetValue(landId, out int lt) || lt != LandingEvaluationContext.LandTypePortal)
+                return landId;
+            if (actor != null && !actor.IgnoresRoadblocks && _tracker.TileStopMap != null &&
+                _tracker.TileStopMap.TryGetValue(landId, out var stopFlags) &&
+                (stopFlags & (TileStopFlags.ForcedRoadblock | TileStopFlags.ForcedReinforcedRoadblock)) != 0)
+            {
+                return landId;
+            }
+            int soleExit = -1;
+            foreach (var kv in landTypes)
+            {
+                if (kv.Value != LandingEvaluationContext.LandTypePortal || kv.Key == landId || !_board.Contains(kv.Key))
+                    continue;
+                if (soleExit >= 0) return landId; // Multiple portal exits -> ambiguous, keep entrance.
+                soleExit = kv.Key;
+            }
+            return soleExit >= 0 ? soleExit : landId;
+        }
+
         private IReadOnlyList<LandingTileThreatSummary> ComputeActiveLandingThreats(BattleLogic battle)
         {
             if ((!_settings.ShowLandingThreatHints && !_settings.ShowIdleAllPlayerThreats) || _board == null || battle == null)
@@ -1642,57 +1720,259 @@ namespace MonsterPathPredictor.Runtime
                 ClearIdlePlayerThreatCaches();
                 return null;
             }
-            var curPrompt = _tracker.CurrentMovePrompt;
             int curLayoutGen = _tracker.CurrentLayoutGeneration;
-            int protoRemainingSteps = -1;
-            int protoNodeId = -1;
-            bool rejectTeammatePromptForPendingMove = false;
-            if (_tracker.TryGetAtomicProtocolMovePromptSnapshot(
-                    curLayoutGen,
-                    out var atomicPrompt,
-                    out int atomicRemSteps,
-                    out int atomicProtoNodeId,
-                    out _))
+            long curHeroId = 0L;
+            int curHeroVisualStandId = -1;
+            int curHeroVisualFromId = -1;
+            bool curHeroVisuallyMoving = false;
+            if (!LandingChoiceReader.TryReadCurrentTurnHeroMoveState(
+                    battle, out curHeroId, out curHeroVisualStandId, out curHeroVisualFromId, out curHeroVisuallyMoving) &&
+                curHeroId > 0 && curHeroId != _tracker.LocalPlayerId)
             {
-                curPrompt = atomicPrompt;
-                protoRemainingSteps = atomicRemSteps;
-                protoNodeId = atomicProtoNodeId;
-            }
-            else if (curPrompt.IsActive &&
-                     curPrompt.ActorPlayerId > 0 &&
-                     curPrompt.ActorPlayerId != _tracker.LocalPlayerId)
-            {
-                // Undrained movement/prompt update is pending for this teammate; do not mix generations.
-                rejectTeammatePromptForPendingMove = true;
-            }
-            bool hasActiveTeammatePrompt = rejectTeammatePromptForPendingMove;
-            bool hasActiveChoice = !rejectTeammatePromptForPendingMove && LandingChoiceReader.TryReadActiveLandingChoice(
-                _board,
-                battle,
-                _tracker.LocalPlayerId,
-                _players,
-                curPrompt,
-                curLayoutGen,
-                _tracker.TileStopMap,
-                _tracker.TileStopRevision,
-                _activeLandingChoiceBuf,
-                protoRemainingSteps,
-                out hasActiveTeammatePrompt,
-                protoNodeId);
-
-            if (!hasActiveChoice)
-            {
-                _landingThreatCache.Clear();
-                if (!_settings.ShowIdleAllPlayerThreats ||
-                    (hasActiveTeammatePrompt && _settings.HideIdleThreatsOnTeammateMove))
+                // A missing visual binding may be a monster turn. Only tracked heroes suppress idle cards.
+                bool trackedHero = false;
+                for (int i = 0; i < _players.Count; i++)
                 {
+                    if (_players[i]?.PlayerId == curHeroId) { trackedHero = true; break; }
+                }
+                if (!trackedHero) curHeroId = 0L;
+            }
+
+            // Read prompt snapshot and in-flight 5028 walk state under ONE lock acquisition so a newly
+            // arrived 5028 never mixes with an obsolete fork/stop prompt from the previous segment.
+            _tracker.ReadAtomicLandingProtocolState(
+                curLayoutGen,
+                curHeroId,
+                out var curPrompt,
+                out bool hasAtomicPromptSnapshot,
+                out bool rejectTeammatePromptForPendingMove,
+                out int protoRemainingSteps,
+                out int protoNodeId,
+                out int protoFromNodeId,
+                out bool hasProtoWalk,
+                out int protoWalkTarget,
+                out int protoWalkFrom,
+                out bool protoWalkIsEnd,
+                curHeroVisuallyMoving, out bool pendingLoop);
+
+            bool curHeroProtocolWalkInFlight = !curHeroVisuallyMoving && hasProtoWalk &&
+                (pendingLoop || curHeroVisualStandId < 0 || MidWalkLandingGuard.IsProtocolWalkInFlight(_board, curHeroVisualStandId, protoWalkTarget));
+            bool curHeroMidWalk = curHeroVisuallyMoving || curHeroProtocolWalkInFlight;
+            bool hasProjectedDestination = curHeroMidWalk && hasProtoWalk && _board.Contains(protoWalkTarget);
+
+            bool hasActiveTeammatePrompt = rejectTeammatePromptForPendingMove;
+            bool hasActiveChoice = false;
+            bool awaitingPrompt = hasProtoWalk && !protoWalkIsEnd && !hasAtomicPromptSnapshot &&
+                protoRemainingSteps > 0 && protoNodeId == protoWalkTarget;
+            if (curHeroMidWalk || awaitingPrompt)
+            {
+                if (awaitingPrompt || (!rejectTeammatePromptForPendingMove && hasAtomicPromptSnapshot))
+                {
+                    int effProtoNodeId = protoNodeId >= 0 ? protoNodeId : protoWalkTarget;
+                    int effProtoFromId = protoFromNodeId >= 0 ? protoFromNodeId : protoWalkFrom;
+                    hasActiveChoice = LandingChoiceReader.TryReadMidWalkProtocolChoice(
+                        _board,
+                        battle,
+                        _tracker.LocalPlayerId,
+                        _players,
+                        curPrompt,
+                        curLayoutGen,
+                        _tracker.TileStopMap,
+                        _tracker.TileStopRevision,
+                        curHeroVisualStandId,
+                        curHeroVisualFromId,
+                        protoRemainingSteps,
+                        effProtoNodeId,
+                        effProtoFromId,
+                        _activeLandingChoiceBuf,
+                        out hasActiveTeammatePrompt, awaitingPrompt);
+                }
+                else
+                {
+                    LandingChoiceReader.ClearResolvedCacheForMidWalk();
+                }
+            }
+            else if (!rejectTeammatePromptForPendingMove)
+            {
+                int effProtoFromId = protoFromNodeId >= 0 ? protoFromNodeId : protoWalkFrom;
+                hasActiveChoice = LandingChoiceReader.TryReadActiveLandingChoice(
+                    _board,
+                    battle,
+                    _tracker.LocalPlayerId,
+                    _players,
+                    curPrompt,
+                    curLayoutGen,
+                    _tracker.TileStopMap,
+                    _tracker.TileStopRevision,
+                    _activeLandingChoiceBuf,
+                    protoRemainingSteps,
+                    out hasActiveTeammatePrompt,
+                    protoNodeId,
+                    effProtoFromId);
+                // R2-18: While local fork arrows are still loading asynchronously after arrival on a fork with an
+                // active matching 5027/5077 prompt, retain the protocol choice so landing cards never flicker off!
+                if (!hasActiveChoice && hasAtomicPromptSnapshot && curPrompt.IsActive &&
+                    (protoNodeId < 0 || protoNodeId == curHeroVisualStandId) &&
+                    (!hasProtoWalk || protoWalkTarget == curHeroVisualStandId))
+                {
+                    int effProtoNodeId = protoNodeId >= 0 ? protoNodeId : (hasProtoWalk ? protoWalkTarget : curHeroVisualStandId);
+                    hasActiveChoice = LandingChoiceReader.TryReadMidWalkProtocolChoice(
+                        _board,
+                        battle,
+                        _tracker.LocalPlayerId,
+                        _players,
+                        curPrompt,
+                        curLayoutGen,
+                        _tracker.TileStopMap,
+                        _tracker.TileStopRevision,
+                        curHeroVisualStandId,
+                        curHeroVisualFromId,
+                        protoRemainingSteps,
+                        effProtoNodeId,
+                        effProtoFromId,
+                        _activeLandingChoiceBuf,
+                        out bool fallbackTeammate);
+                    hasActiveTeammatePrompt |= fallbackTeammate;
+                }
+            }
+
+            // A protocol walk can precede Character binding. Use the tracked hero and graph
+            // until live selectable edges are available. Never infer a terminal stop at a fork.
+            if (!hasActiveChoice && hasProtoWalk && !protoWalkIsEnd && _board.Contains(protoWalkTarget) &&
+                (awaitingPrompt || (hasAtomicPromptSnapshot && curPrompt.ActorPlayerId == curHeroId)))
+            {
+                for (int i = 0; i < _players.Count; i++)
+                {
+                    var p = _players[i];
+                    if (p == null || p.PlayerId != curHeroId || !p.IsAlive || p.IsConfirmedAbsent || p.IsPresenceQuarantined) continue;
+                    bool stop = curPrompt.Kind == ActiveMovePromptKind.StopOrContinue ||
+                        (awaitingPrompt && LandingChoiceResolver.IsOptionalStop(_tracker.TileStopMap, protoWalkTarget, p.BornLandId));
+                    var edges = curPrompt.ForceDir ? _board.GetValidNeighbors(protoWalkTarget)
+                        : _board.GetForwardNeighbors(protoWalkTarget, protoWalkFrom);
+                    int steps = protoRemainingSteps > 0 && protoRemainingSteps <= 40 ? protoRemainingSteps : 0;
+                    var specs = stop
+                        ? LandingChoiceResolver.ResolveStopPromptCandidates(_board, protoWalkTarget, steps, edges,
+                            _tracker.TileStopMap, p.BornLandId, p.IgnoresRoadblocks)
+                        : LandingChoiceResolver.ResolveTeammateMoveCandidates(_board, protoWalkTarget, steps, edges,
+                            _tracker.TileStopMap, p.BornLandId, p.IgnoresRoadblocks);
+                    if (specs.Count == 0) break;
+                    _activeLandingChoiceBuf.Clear();
+                    _activeLandingChoiceBuf.ActorPlayerId = curHeroId;
+                    _activeLandingChoiceBuf.ActorDisplayLabel = p.SeatTag;
+                    _activeLandingChoiceBuf.IsTeammate = curHeroId != _tracker.LocalPlayerId;
+                    _activeLandingChoiceBuf.CandidateSpecs.AddRange(specs);
+                    hasActiveChoice = true;
+                    break;
+                }
+            }
+            if (!hasActiveChoice || (awaitingPrompt && !_settings.ShowLandingThreatHints))
+            {
+                // Whenever ShowLandingThreatHints is ON and the active hero is walking straight to a confirmed
+                // final landing tile (End=true), ALWAYS evaluate that exact destination through the full landing
+                // context (SuppressLandingTileEffects=false so portals, brew heals, and BloodLoss tiles match
+                // identically whether idle cards are ON or OFF, and regardless of HideIdleThreatsOnTeammateMove).
+                if (MidWalkLandingGuard.ResolveConfirmedWalkDestinationPolicy(
+                        _settings.ShowLandingThreatHints,
+                        _settings.ShowIdleAllPlayerThreats,
+                        _settings.HideIdleThreatsOnTeammateMove,
+                        _tracker.LocalPlayerId,
+                        curHeroId,
+                        hasProjectedDestination,
+                        protoWalkIsEnd,
+                        out bool appendOtherIdleCards))
+                {
+                    TrackedPlayer walkingHero = null;
+                    for (int i = 0; i < _players.Count; i++)
+                    {
+                        if (_players[i] != null && _players[i].PlayerId == curHeroId) { walkingHero = _players[i]; break; }
+                    }
+                    if (walkingHero != null && walkingHero.IsAlive && !walkingHero.IsConfirmedAbsent && !walkingHero.IsPresenceQuarantined)
+                    {
+                        // R2-21: When the moving hero lands on a sole-exit Portal (without forced roadblock),
+                        // project them onto that resolved exit tile once for both revision stability and other
+                        // stationary players' idle cards (landing evaluation overrides actor LandId to candidateLandId).
+                        int resolvedIdleActorLand = ResolveSolePortalExitForIdle(protoWalkTarget, walkingHero);
+                        var effectivePlayers = ResolveMidWalkEffectivePlayers(curHeroId, resolvedIdleActorLand);
+                        bool isTeammateActor = curHeroId != _tracker.LocalPlayerId;
+                        _activeLandingChoiceBuf.Clear();
+                        _activeLandingChoiceBuf.ActorPlayerId = curHeroId;
+                        _activeLandingChoiceBuf.IsTeammate = isTeammateActor;
+                        _activeLandingChoiceBuf.ActorDisplayLabel = !string.IsNullOrEmpty(walkingHero.SeatTag)
+                            ? walkingHero.SeatTag
+                            : ("P" + (walkingHero.Slot + 1));
+                        _activeLandingChoiceBuf.CandidateSpecs.Add(
+                            new LandingCandidateSpec(protoWalkTarget, LandingCandidateKind.Terminal));
+                        _landingCandidateBuf.Clear();
+                        _landingCandidateBuf.Add(protoWalkTarget);
+                        _landingEvalContext.Difficulty = _tracker.CurrentDifficulty;
+                        _landingEvalContext.MapId = _tracker.CurrentMapId;
+                        _landingEvalContext.IsTeammateActor = isTeammateActor;
+                        _landingEvalContext.ActorDisplayLabel = _activeLandingChoiceBuf.ActorDisplayLabel;
+                        _landingEvalContext.CandidateSpecs = _activeLandingChoiceBuf.CandidateSpecs;
+                        _landingEvalContext.TileStops = _tracker.TileStopMap;
+                        _landingEvalContext.TileLandTypes = _tracker.TileLandTypeMap;
+                        _landingEvalContext.TileBrewHealTotals = _tracker.TileBrewHealMap;
+                        _landingEvalContext.SuppressLandingTileEffects = false;
+
+                        var destThreats = _landingThreatCache.GetOrComputeWithRevision(
+                            _board,
+                            _tracker.LatestLogicalThreatMonsters,
+                            effectivePlayers,
+                            curHeroId,
+                            _landingCandidateBuf,
+                            _virtualSandbox.LayoutGeneration,
+                            _landingThreatSemanticRevision,
+                            LandingThreatPredictor.DefaultMaxDisplayEntries,
+                            threatRosterIncomplete: false,
+                            _landingEvalContext);
+
+                        if (appendOtherIdleCards)
+                        {
+                            _combinedLandingThreatsBuf.Clear();
+                            if (destThreats != null)
+                            {
+                                for (int i = 0; i < destThreats.Count; i++)
+                                    _combinedLandingThreatsBuf.Add(destThreats[i]);
+                            }
+                            AppendIdleAllPlayerThreatsInto(
+                                _combinedLandingThreatsBuf,
+                                excludePlayerId: curHeroId,
+                                playersSource: effectivePlayers);
+                            return _combinedLandingThreatsBuf.Count > 0 ? _combinedLandingThreatsBuf : null;
+                        }
+
+                        ClearIdlePlayerThreatCaches();
+                        return destThreats;
+                    }
+                }
+
+                _landingThreatCache.Clear();
+                if (!MidWalkLandingGuard.ResolveIdleFallbackPolicy(
+                        _settings.ShowIdleAllPlayerThreats,
+                        _settings.HideIdleThreatsOnTeammateMove,
+                        _tracker.LocalPlayerId,
+                        curHeroId,
+                        curHeroMidWalk,
+                        hasActiveTeammatePrompt,
+                        hasProjectedDestination,
+                        out long excludeIdlePlayerId,
+                        out bool useProjectedDest))
+                {
+                    ResolveMidWalkEffectivePlayers(0L, -1);
                     ClearIdlePlayerThreatCaches();
                     return null;
                 }
+                var idlePlayers = useProjectedDest
+                    ? ResolveMidWalkEffectivePlayers(curHeroId, protoWalkTarget)
+                    : ResolveMidWalkEffectivePlayers(0L, -1);
                 _combinedLandingThreatsBuf.Clear();
-                AppendIdleAllPlayerThreatsInto(_combinedLandingThreatsBuf, excludePlayerId: 0L);
+                AppendIdleAllPlayerThreatsInto(_combinedLandingThreatsBuf, excludePlayerId: excludeIdlePlayerId, playersSource: idlePlayers);
                 return _combinedLandingThreatsBuf.Count > 0 ? _combinedLandingThreatsBuf : null;
             }
+
+            var choiceEffectivePlayers = hasProjectedDestination
+                ? ResolveMidWalkEffectivePlayers(curHeroId, protoWalkTarget)
+                : ResolveMidWalkEffectivePlayers(0L, -1);
 
             IReadOnlyList<LandingTileThreatSummary> choiceThreats = null;
             if (_settings.ShowLandingThreatHints)
@@ -1715,7 +1995,7 @@ namespace MonsterPathPredictor.Runtime
                 choiceThreats = _landingThreatCache.GetOrComputeWithRevision(
                     _board,
                     _tracker.LatestLogicalThreatMonsters,
-                    _players,
+                    choiceEffectivePlayers,
                     _activeLandingChoiceBuf.ActorPlayerId,
                     _landingCandidateBuf,
                     _virtualSandbox.LayoutGeneration,
@@ -1745,7 +2025,10 @@ namespace MonsterPathPredictor.Runtime
                     for (int i = 0; i < choiceThreats.Count; i++)
                         _combinedLandingThreatsBuf.Add(choiceThreats[i]);
                 }
-                AppendIdleAllPlayerThreatsInto(_combinedLandingThreatsBuf, excludePlayerId: _activeLandingChoiceBuf.ActorPlayerId);
+                AppendIdleAllPlayerThreatsInto(
+                    _combinedLandingThreatsBuf,
+                    excludePlayerId: _activeLandingChoiceBuf.ActorPlayerId,
+                    playersSource: choiceEffectivePlayers);
                 return _combinedLandingThreatsBuf.Count > 0 ? _combinedLandingThreatsBuf : null;
             }
 
@@ -1949,7 +2232,10 @@ namespace MonsterPathPredictor.Runtime
                     foreach (var popup in ui.propUpWindows)
                     {
                         if (popup == null || !popup.isShowing) continue;
-                        if (popup is FightWindow || popup is SettingInBattleWindow || popup is SinglePlayerSettingInBattleWindow)
+                        if (popup is FightWindow ||
+                            popup is SettingInBattleWindow ||
+                            popup is SinglePlayerSettingInBattleWindow ||
+                            string.Equals(popup.GetType().Name, "ElectionWindow", StringComparison.Ordinal))
                             return true;
                     }
                 }
@@ -1983,6 +2269,8 @@ namespace MonsterPathPredictor.Runtime
             _landingCandidateBuf.Clear();
             _landingThreatCache.Clear();
             ClearIdlePlayerThreatCaches();
+            _lastMidWalkProjectionActorId = 0L;
+            _lastMidWalkProjectionLandId = -1;
             try { _pursuitRiskOverlay.ResetMatchState(); } catch { }
             LandingChoiceReader.ClearCache();
             _landingThreatSemanticRevision++;
@@ -2019,6 +2307,8 @@ namespace MonsterPathPredictor.Runtime
             _landingCandidateBuf.Clear();
             _landingThreatCache.Clear();
             ClearIdlePlayerThreatCaches();
+            _lastMidWalkProjectionActorId = 0L;
+            _lastMidWalkProjectionLandId = -1;
             try { _pursuitRiskOverlay.ResetMatchState(); } catch { }
             LandingChoiceReader.ClearCache();
             _landingThreatSemanticRevision++;

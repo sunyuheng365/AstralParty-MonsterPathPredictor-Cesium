@@ -258,7 +258,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                    HasDirectDamageSubMatch(audit, "bear1073", "negCd") &&
                    HasDirectDamageSubMatch(audit, "trendy1076", "hitMatch") &&
                    HasDirectDamageSubMatch(audit, "trendy1076", "hitTieMatch") &&
-                   HasDirectDamageSubMatch(audit, "trendy1076", "negInRange6Safe");
+                   HasDirectDamageSubMatch(audit, "trendy1076", "negInRange6Safe") &&
+                   HasDirectDamageSubMatch(audit, "duelist1077", "hitMatch") &&
+                   HasDirectDamageSubMatch(audit, "duelist1077", "negOutOfRange") &&
+                   HasDirectDamageSubMatch(audit, "archmage1078", "hitMatch") &&
+                   HasDirectDamageSubMatch(audit, "dean1019", "hitMatch") &&
+                   HasDirectDamageSubMatch(audit, "dean1019", "negNonExtreme");
         }
 
         private static bool HasSubMatch(MechanicAuditSummary audit, string mechanicKey, string subKey)

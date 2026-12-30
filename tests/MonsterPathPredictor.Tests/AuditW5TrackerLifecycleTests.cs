@@ -1110,7 +1110,14 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(3, steps);
             Assert.Equal(2, node);
             Walk(t, 20, false, 2, 3);
-            Assert.True(t.TryGetAtomicProtocolMovePromptSnapshot(0, out _, out steps, out node, out long later));
+            // A genuinely newer 5028 walk supersedes the earlier prompt (Sn=42) until the next prompt arrives.
+            Assert.False(t.TryGetAtomicProtocolMovePromptSnapshot(0, out _, out _, out _, out long supersededSeq));
+            Assert.True(supersededSeq > seq);
+            Call(t, "HandleRawActionMovePrompt", new CesiumLoader.SDK.Gameplay.RawActionEvent
+            { Id = 5027, PlayerId = 20, Sn = 43, Data = Array.Empty<byte>() }, Get<int>(t, "_collectionEpoch"));
+            Drain(t);
+            Assert.True(t.TryGetAtomicProtocolMovePromptSnapshot(0, out var prompt2, out steps, out node, out long later));
+            Assert.Equal(43, prompt2.ActionSn);
             Assert.Equal(2, steps);
             Assert.Equal(3, node);
             Assert.True(later > seq);

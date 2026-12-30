@@ -675,6 +675,37 @@ namespace MonsterPathPredictor.Core
             return board.IsForkForContext(cur, contextFrom, arrivedFromIncomingEdge: true);
         }
 
+        internal static List<int> ResolveFirstStepNeighborsForDirectDamage(
+            BoardGraph board,
+            MonsterState monster,
+            IReadOnlyList<TrackedPlayer> players,
+            int landId = -1, int fromLandId = -1)
+        {
+            var result = new List<int>(4);
+            if (board == null || monster == null || !board.Contains(monster.CurrentLandId))
+                return result;
+            var safePlayers = players ?? Array.Empty<TrackedPlayer>();
+            var trackablePlayers = FilterTrackablePlayers(board, safePlayers);
+            var activePlayers = FilterEffectivePlayers(monster, trackablePlayers);
+            var shortestPathCache = new Dictionary<int, ShortestPathField>();
+            var outcome = landId < 0
+                ? DecideFirstStep(board, monster, safePlayers, trackablePlayers, activePlayers,
+                    0L, false, false, shortestPathCache, PostCombatMode.StopAtFirstCombat)
+                : DecideMidWalkStep(board, monster, landId, fromLandId, safePlayers, trackablePlayers,
+                    activePlayers, false, false, -1, 0L, false, shortestPathCache,
+                    new PlanOptions { PostCombatMode = PostCombatMode.StopAtFirstCombat });
+            if (outcome.Transitions != null)
+            {
+                for (int i = 0; i < outcome.Transitions.Count; i++)
+                {
+                    var tr = outcome.Transitions[i];
+                    if (tr.Prob > 0.0 && !result.Contains(tr.NextLandId))
+                        result.Add(tr.NextLandId);
+                }
+            }
+            return result;
+        }
+
         private static StepOutcome DecideFirstStep(
             BoardGraph board,
             MonsterState monster,

@@ -1235,6 +1235,7 @@ namespace MonsterPathPredictor.Runtime
                 _drainCombatsForMarksBuf.Sort((a, b) => a.EventSeq.CompareTo(b.EventSeq));
             // Apply ALL turn & presence barriers through seqWatermark in strict unified Seq order FIRST!
             ApplyDrainedTurnsAndPresenceMerged(nowSec);
+            PublishCompletedMonsterIdentities();
             // Apply V12 streams bound to the SAME seqWatermark immediately after turns/presence (R1-H5, R1-H6, R2-M6, R2-M7, R2-M11, R2-M16)!
             lock (_eventOrderLock)
             {

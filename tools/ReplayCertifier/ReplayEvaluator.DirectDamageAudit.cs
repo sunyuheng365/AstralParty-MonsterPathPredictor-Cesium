@@ -26,6 +26,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 public bool VictimDiedFromHit;
                 public string MatchSubKey;
                 public int ReceiptCount;
+                public int MaxReceipts = 1;
                 public bool Matched;
                 public bool Mismatched;
                 public bool Unresolved;
@@ -33,6 +34,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 // R2-M1: Snapshot of damage-bound inputs so intra-packet HP changes (e.g. dmgType=7 heal crossing
                 // Whetstone <=50% threshold!) recompute exact feasible bounds at the stepped shadow HP!
                 public int BaseDamage;
+                public int BaseDamageMin = -1;
                 public bool HasCompleteBuffInventory;
                 public bool HasMapMinusTwo;
                 public bool HasWhetstone50082;
@@ -48,8 +50,9 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                 public void ComputeBoundsForHp(int effPreHp, int effMaxHp, out int minDmg, out int maxDmg, int effPreHpMax = -1)
                 {
+                    int minBase = (BaseDamageMin >= 0 && BaseDamageMin < BaseDamage) ? BaseDamageMin : BaseDamage;
                     MonsterDiceModel.GetFeasibleSkillDamageBounds(
-                        baseDamage: BaseDamage,
+                        baseDamage: minBase,
                         hasCompleteBuffInventory: HasCompleteBuffInventory,
                         hasActiveShield1071101: HasShield1071101,
                         hasMapMinusTwo8000001: HasMapMinusTwo,
@@ -70,7 +73,84 @@ namespace MonsterPathPredictor.ReplayCertifier
                         vulnPlusOneStacks: VulnStacks,
                         out minDmg,
                         out maxDmg);
+                    if (minBase < BaseDamage)
+                    {
+                        MonsterDiceModel.GetFeasibleSkillDamageBounds(
+                            baseDamage: BaseDamage,
+                            hasCompleteBuffInventory: HasCompleteBuffInventory,
+                            hasActiveShield1071101: HasShield1071101,
+                            hasMapMinusTwo8000001: HasMapMinusTwo,
+                            hasUnconditionalMinusOne: false,
+                            hasWhetstone50082: HasWhetstone50082,
+                            hasWhetstoneActive5008202: HasWhetstoneActive5008202,
+                            preHpMin: effPreHp,
+                            preHpMax: effPreHpMax >= effPreHp ? effPreHpMax : effPreHp,
+                            maxHp: effMaxHp,
+                            hasNancyFirewall1201202: HasNancyFw,
+                            hasNancyPassive1201301: HasNancyPas,
+                            distanceSteps: Dist >= 0 && Dist < int.MaxValue ? Dist : -1,
+                            hasVulnPlusOne2000801: HasVuln,
+                            hasTrueCulpritPlusTwo10671302: HasTrueCulprit,
+                            allowUnobservedTrueCulprit: AllowUnobsTc,
+                            allowUnobservedMapMinusTwo: AllowUnobsMap,
+                            extraFlatReduction: ExtraFlatRed,
+                            vulnPlusOneStacks: VulnStacks,
+                            out _,
+                            out maxDmg);
+                    }
                 }
+            }
+
+            private sealed class ObservedDdReceipt
+            {
+                public long VictimId;
+                public object RawHpObj;
+                public int ShadowPreHp;
+                public int ShadowMaxHp;
+                public bool ShadowAmbiguous;
+                public int SteppedHp;
+                public int SteppedMaxHp;
+                public bool SteppedAmbiguous;
+                public UnitSim VictimRef;
+                public Dictionary<long, (int Hp, int MaxHp, bool Ambiguous)> PartyBefore;
+            }
+
+            private sealed class ArchmageVictimSnapshot
+            {
+                public long VictimId;
+                public int HeroId;
+                public UnitSim VictimRef;
+                public int Hp;
+                public int MaxHp;
+                public bool HasAmbiguousHp;
+                public int NodeId;
+                public int BornNodeId;
+                public int ShieldCount;
+                public bool HasCompleteBuffInventory;
+                public bool HasMapMinusTwo;
+                public bool HasWhetstone50082;
+                public bool HasWhetstoneActive5008202;
+                public bool HasNancyFw;
+                public bool HasNancyPas;
+                public bool HasVuln;
+                public bool HasTrueCulprit;
+                public bool AllowUnobsTc;
+                public bool AllowUnobsMap;
+                public int BaseSkillDamageFlatReduction;
+                public bool HasPartner306ReduceBuff;
+                public int VulnStacks;
+
+                public ArchmageVictimSnapshot Clone() => (ArchmageVictimSnapshot)MemberwiseClone();
+            }
+
+            private sealed class ArchmageRoomPlayerSnapshot
+            {
+                public long PlayerId;
+                public int HeroId;
+                public int NodeId;
+                public bool Alive;
+
+                public ArchmageRoomPlayerSnapshot Clone() => (ArchmageRoomPlayerSnapshot)MemberwiseClone();
             }
 
             private sealed class DirectDamageTurnExpectation
@@ -88,6 +168,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 public bool MidTurnDecodeCorrupt;
                 public bool Cast5056Observed;
                 public bool SawPostSkillPhase;
+                public bool SawTerminalMoveEnd;
                 public bool AnyPlayerDamageObserved;
                 public bool Contradictory5056Observed;
                 public string Contradictory5056Detail;
@@ -97,6 +178,27 @@ namespace MonsterPathPredictor.ReplayCertifier
                 public readonly Dictionary<long, ExpectedDdVictim> AmbiguousVictims = new();
                 public bool OpenedBySeekReseed;
                 public bool Finalized;
+
+                // #09: Post-move, pre-trigger end-of-turn Critical Counter (101912)
+                public bool DeferredEndOfTurnDean1019;
+                public bool Dean1019TriggerFrozen;
+                public bool Dean1019HpAmbiguous;
+                public UnitSim DeanActorRef;
+                public BoardGraph BoardRef;
+                public Dictionary<long, UnitSim> PlayersRef;
+                public int LayoutGen;
+
+                // #10 & #11: Complete feasible outcome sets (tied AoE centers) and ordered Archmage substep audit
+                public bool UseFeasibleOutcomeSets;
+                public List<Dictionary<long, ExpectedDdVictim>> FeasibleOutcomeSets;
+                public bool UseArchmageSubstepAudit;
+                public int ArchmageCasterNodeId = -1;
+                public int ArchmageMinTier;
+                public int ArchmageMaxTier;
+                public List<ArchmageVictimSnapshot> ArchmageInitialPlayers;
+                public List<ArchmageRoomPlayerSnapshot> ArchmageAllRoomPlayers;
+                public List<ObservedDdReceipt> OrderedReceipts;
+                public (long PlayerId, int Node, int ReceiptIndex)? ExilePlace;
             }
 
             public bool HasObservedDirectDamageProgressForActor(long actorId)
@@ -158,6 +260,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                     MonsterDiceModel.HeroIdToyDino_1072 => "dino1072",
                     MonsterDiceModel.HeroIdCollectorBear_1073 => "bear1073",
                     MonsterDiceModel.HeroIdTrendyMage_1076 => "trendy1076",
+                    MonsterDiceModel.HeroIdJellyDuelist_1077 => "duelist1077",
+                    MonsterDiceModel.HeroIdJellyArchmage_1078 => "archmage1078",
+                    MonsterDiceModel.HeroIdActingDean_1019 => "dean1019",
                     _ => null
                 };
             }
@@ -187,6 +292,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                     MonsterDiceModel.SkillIdToyDino_107201 => true,
                     MonsterDiceModel.SkillIdCollectorBear_107301 => true,
                     MonsterDiceModel.SkillIdShadowMissile_107601 => true,
+                    MonsterDiceModel.SkillIdDuelMissile_107701 => true,
+                    MonsterDiceModel.SkillIdTierMagic_107801 => true,
+                    MonsterDiceModel.SkillIdCriticalCounter_101912 => true,
                     _ => false
                 };
             }
@@ -288,6 +396,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                         FinalizeActiveDirectDamageTurn(asUnresolved: true, isNormalTurnBoundary: !aborted);
                         FinalizePinataTurn(asUnresolved: aborted);
                     }
+                    else if (_ddTurn != null && _ddTurn.DeferredEndOfTurnDean1019 && _ddTurn.ActorId == effectiveActorId &&
+                             monsters != null && monsters.TryGetValue(effectiveActorId, out var dean) &&
+                             dean.Incarnation == _ddTurn.Incarnation)
+                    {
+                        // SyncRoom rebuilt the objects while retaining this turn.
+                        _ddTurn.DeanActorRef = dean;
+                        _ddTurn.BoardRef = board;
+                        _ddTurn.PlayersRef = players;
+                    }
                     // V13-R1-M14: Reconcile authoritative PveBossActive on EVERY 1113 snapshot (not just when unknown!),
                     // clearing stale per-monster sleeping overrides whenever snapshot reports awake!
                     try
@@ -339,7 +456,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             {
                 if (_ddTurn != null && _ddTurn.ActorId == unitId)
                 {
-                    bool finishedSkillWindow = _ddTurn.SawPostSkillPhase;
+                    bool finishedSkillWindow = _ddTurn.SawPostSkillPhase &&
+                        !(_ddTurn.DeferredEndOfTurnDean1019 && !_ddTurn.Dean1019TriggerFrozen && !_ddTurn.AnyPlayerDamageObserved);
                     FinalizeActiveDirectDamageTurn(asUnresolved: !finishedSkillWindow, isNormalTurnBoundary: finishedSkillWindow);
                 }
                 if (_pinataTurnActive && _pinataActorId == unitId)
@@ -364,7 +482,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
                 else if (isReplayEnd)
                 {
-                    bool ddPassedSkillWindow = _ddTurn != null && _ddTurn.SawPostSkillPhase;
+                    bool ddPassedSkillWindow = _ddTurn != null &&
+                        (_ddTurn.DeferredEndOfTurnDean1019
+                            ? (_ddTurn.AnyPlayerDamageObserved || _ddTurn.SawTerminalMoveEnd || _ddTurn.ExpectsZeroPlayerDamage)
+                            : _ddTurn.SawPostSkillPhase);
                     FinalizeActiveDirectDamageTurn(asUnresolved: !ddPassedSkillWindow, isNormalTurnBoundary: ddPassedSkillWindow);
                     bool pinataIncompleteAtReplayEnd = _pinataStepsTaken <= 0 ||
                         (!_pinataRouteSupportUnknown && !PinataObservedMatchesCompletePredictedRoute());
@@ -403,10 +524,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                 FinalizeActiveDirectDamageTurn(asUnresolved: true, isNormalTurnBoundary: true);
                 FinalizePinataTurn(asUnresolved: false);
                 if (actorId != 0 && monsters != null && monsters.TryGetValue(actorId, out var m) &&
-                    m.HeroId == MonsterDiceModel.HeroIdPinata_1040 &&
+                    (m.HeroId == MonsterDiceModel.HeroIdPinata_1040 || m.HeroId == MonsterDiceModel.HeroIdActingDean_1019) &&
                     m.Hp > 0 && !m.IsConfirmedAbsent && m.LayoutGeneration == curLayoutGen && board != null && board.Contains(m.NodeId))
                 {
-                    BeginPinataTurn(m, board, players, curLayoutGen);
+                    if (m.HeroId == MonsterDiceModel.HeroIdActingDean_1019)
+                        _ddTurn = BuildFrozenDirectDamageExpectation(m, board, players, curLayoutGen);
+                    else
+                        BeginPinataTurn(m, board, players, curLayoutGen);
                 }
             }
 
@@ -791,7 +915,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                     ? (m.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdGawuHighDiffPassive_10711301)
                         ? MonsterDiceModel.SkillIdGawuHighDiff_107113
                         : MonsterDiceModel.SkillIdGawuLowDiff_107111)
-                    : MonsterDiceModel.GetModeledActiveSkillId(m.HeroId);
+                    : (m.HeroId == MonsterDiceModel.HeroIdActingDean_1019
+                        ? MonsterDiceModel.SkillIdCriticalCounter_101912
+                        : MonsterDiceModel.GetModeledActiveSkillId(m.HeroId));
 
                 var exp = new DirectDamageTurnExpectation
                 {
@@ -887,6 +1013,31 @@ namespace MonsterPathPredictor.ReplayCertifier
                         return exp;
                     }
                     exp.ExpectedCast = true;
+                }
+                else if (m.HeroId == MonsterDiceModel.HeroIdActingDean_1019)
+                {
+                    bool has10191201 = m.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdCriticalCounterPassive_10191201);
+                    if (!has10191201 && _difficulty >= 0 && _difficulty < MonsterDiceModel.MagicAcademyExtremeDifficulty)
+                    {
+                        exp.ExpectedCast = false;
+                        exp.ExpectsZeroPlayerDamage = true;
+                        exp.NegativeSubKey = "negNonExtreme";
+                        return exp;
+                    }
+                    if (!has10191201 && _difficulty < 0)
+                    {
+                        exp.AmbiguousPreState = true;
+                        return exp;
+                    }
+                    // #09: Defer 101912 Critical Counter expectation to post-move, pre-trigger state
+                    // (live HP <50% strict, live post-move NodeId distance >5, highest-HP center(s), radius-4 AoE).
+                    exp.DeferredEndOfTurnDean1019 = true;
+                    exp.DeanActorRef = m;
+                    exp.BoardRef = board;
+                    exp.PlayersRef = players;
+                    exp.LayoutGen = curLayoutGen;
+                    exp.ExpectedCast = null;
+                    return exp;
                 }
                 else if (m.HeroId != MonsterDiceModel.HeroIdGawuKid_1071)
                 {
@@ -1175,6 +1326,147 @@ namespace MonsterPathPredictor.ReplayCertifier
                         }
                         break;
                     }
+                    case MonsterDiceModel.HeroIdJellyDuelist_1077:
+                    {
+                        var tiedNearest = new List<(UnitSim Player, int Dist)>(4);
+                        int bestDist = int.MaxValue;
+                        for (int i = 0; i < eligible.Count; i++)
+                        {
+                            var (p, d) = eligible[i];
+                            if (d < 0 || d > MonsterDiceModel.DuelMissileRange) continue;
+                            if (d < bestDist)
+                            {
+                                bestDist = d;
+                                tiedNearest.Clear();
+                                tiedNearest.Add((p, d));
+                            }
+                            else if (d == bestDist)
+                            {
+                                tiedNearest.Add((p, d));
+                            }
+                        }
+                        if (tiedNearest.Count == 0)
+                        {
+                            exp.ExpectsZeroPlayerDamage = true;
+                            exp.NegativeSubKey = eligible.Exists(p => p.Dist > MonsterDiceModel.DuelMissileRange && p.Dist < int.MaxValue)
+                                ? "negOutOfRange" : "negNoEligibleTarget";
+                        }
+                        else if (tiedNearest.Count == 1)
+                        {
+                            var (bp, bd) = tiedNearest[0];
+                            exp.ExpectedVictims[bp.Id] = CreateExpectedDdVictim(bp, MonsterDiceModel.DuelMissileDamage, bd, "hitMatch", players, board, curLayoutGen);
+                        }
+                        else
+                        {
+                            exp.ExpectsExactlyOneVictim = true;
+                            for (int ti = 0; ti < tiedNearest.Count; ti++)
+                            {
+                                var (tp, td) = tiedNearest[ti];
+                                exp.ExpectedVictims[tp.Id] = CreateExpectedDdVictim(tp, MonsterDiceModel.DuelMissileDamage, td, "hitTieMatch", players, board, curLayoutGen);
+                            }
+                        }
+                        break;
+                    }
+
+                    case MonsterDiceModel.HeroIdJellyArchmage_1078:
+                    {
+                        int stacks = m.BuffMap.BuildSummary().EnhancedMagic1078Stacks;
+                        int minTier = stacks >= MonsterDiceModel.TierMagicExileMinStacks
+                            ? 3
+                            : (stacks >= MonsterDiceModel.TierMagicLightningMinStacks ? 2 : 1);
+                        int maxTier = (!m.BuffMap.HasCompleteInventory || stacks >= MonsterDiceModel.TierMagicExileMinStacks)
+                            ? 3
+                            : (stacks >= MonsterDiceModel.TierMagicLightningMinStacks ? 2 : 1);
+
+                        if (eligible.Count == 0)
+                        {
+                            exp.ExpectsZeroPlayerDamage = true;
+                            exp.NegativeSubKey = "negNoEligibleTarget";
+                            break;
+                        }
+
+                        if (minTier == 1 && maxTier == 1)
+                        {
+                            bool anyGt5 = false;
+                            bool anyInRange5 = false;
+                            for (int i = 0; i < eligible.Count; i++)
+                            {
+                                int d = eligible[i].Dist;
+                                if (d >= 0 && d <= MonsterDiceModel.TierMagicMinExclusiveRange) anyInRange5 = true;
+                                if (d > MonsterDiceModel.TierMagicMinExclusiveRange && d < int.MaxValue) anyGt5 = true;
+                            }
+                            if (!anyGt5)
+                            {
+                                exp.ExpectsZeroPlayerDamage = true;
+                                exp.NegativeSubKey = anyInRange5 ? "negInRange5Safe" : "negNoEligibleTarget";
+                                break;
+                            }
+                        }
+
+                        // #10 & #11: Snapshot full mutable player states for exact ordered Tier 1..3 substep
+                        // validation (mutable HP, consumed 1071101 shield, post-Tier-3 teleport, Partner 306,
+                        // and complete per-center AoE victim sets).
+                        exp.UseArchmageSubstepAudit = true;
+                        exp.ArchmageCasterNodeId = m.NodeId;
+                        exp.ArchmageMinTier = minTier;
+                        exp.ArchmageMaxTier = maxTier;
+                        exp.BoardRef = board;
+                        exp.PlayersRef = players;
+                        exp.LayoutGen = curLayoutGen;
+                        exp.ArchmageInitialPlayers = new List<ArchmageVictimSnapshot>(eligible.Count);
+                        for (int i = 0; i < eligible.Count; i++)
+                        {
+                            var p = eligible[i].Player;
+                            var bsum = p.BuffMap.BuildSummary();
+                            int shieldCount = p.BuffMap.CountBuffInstances(MonsterDiceModel.BuffIdSkillDamageInvuln_107);
+                            if (shieldCount == 0 && (p.BuffIds.Contains(MonsterDiceModel.BuffIdSkillDamageInvuln_107) || bsum.HasSkillDamageInvuln))
+                                shieldCount = 1;
+                            exp.ArchmageInitialPlayers.Add(new ArchmageVictimSnapshot
+                            {
+                                VictimId = p.Id,
+                                HeroId = p.HeroId,
+                                VictimRef = p,
+                                Hp = p.Hp,
+                                MaxHp = p.MaxHp,
+                                HasAmbiguousHp = p.HasAmbiguousHp,
+                                NodeId = p.NodeId,
+                                BornNodeId = p.BornNodeId,
+                                ShieldCount = shieldCount,
+                                HasCompleteBuffInventory = p.BuffMap.HasCompleteInventory,
+                                HasMapMinusTwo = bsum.HasMapDamageMinusTwoBuff,
+                                HasWhetstone50082 = bsum.HasWhetstoneLowHpBuff,
+                                HasWhetstoneActive5008202 = bsum.HasWhetstoneActiveBuff,
+                                HasNancyFw = bsum.HasNancyFirewallBuff,
+                                HasNancyPas = bsum.HasNancyPvePassiveBuff,
+                                HasVuln = bsum.HasSkillDamageVuln,
+                                HasTrueCulprit = p.BuffIds.Contains(MonsterDiceModel.BuffIdTrueCulpritVulnPlusTwo_1067) || bsum.IsTrueCulprit,
+                                AllowUnobsTc = _mapId == 82016 && !p.BuffMap.HasCompleteInventory,
+                                AllowUnobsMap = _mapId == 82017 && !p.BuffMap.HasCompleteInventory,
+                                BaseSkillDamageFlatReduction = bsum.SkillDamageFlatReduction,
+                                HasPartner306ReduceBuff = bsum.HasPartner306ReduceBuff,
+                                VulnStacks = bsum.SkillDamageVulnStacks
+                            });
+                        }
+                        exp.ArchmageAllRoomPlayers = new List<ArchmageRoomPlayerSnapshot>(players.Count);
+                        foreach (var rp in players.Values)
+                        {
+                            if (rp == null || rp.LayoutGeneration != curLayoutGen) continue;
+                            exp.ArchmageAllRoomPlayers.Add(new ArchmageRoomPlayerSnapshot
+                            {
+                                PlayerId = rp.Id,
+                                HeroId = rp.HeroId,
+                                NodeId = rp.NodeId,
+                                Alive = rp.Hp > 0 && !rp.IsConfirmedAbsent
+                            });
+                        }
+                        break;
+                    }
+
+                    case MonsterDiceModel.HeroIdActingDean_1019:
+                    {
+                        // Non-Extreme already returned above; Extreme returns early with DeferredEndOfTurnDean1019.
+                        break;
+                    }
                 }
 
                 return exp;
@@ -1189,7 +1481,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                 // NEVER Battle (12), Unknown (0), Card (2), etc. Passives (Gawu 1071 / Pinata 1011) may originate
                 // from Skill (1) or HeroBuff (7).
                 if (rawCauseSource == CauseSourceSkill) return true;
-                if ((heroId == MonsterDiceModel.HeroIdGawuKid_1071 || heroId == MonsterDiceModel.HeroIdPinata_1040) &&
+                if ((heroId == MonsterDiceModel.HeroIdGawuKid_1071 ||
+                     heroId == MonsterDiceModel.HeroIdPinata_1040 ||
+                     heroId == MonsterDiceModel.HeroIdActingDean_1019) &&
                     rawCauseSource == CauseSourceHeroBuff)
                 {
                     return true;
@@ -1204,7 +1498,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 return MonsterDiceModel.IsModeledActiveSkillId(cid) ||
                        cid == MonsterDiceModel.SkillIdGawuLowDiff_107111 ||
                        cid == MonsterDiceModel.SkillIdGawuHighDiff_107113 ||
-                       cid == MonsterDiceModel.SkillIdPinataPass_104011;
+                       cid == MonsterDiceModel.SkillIdPinataPass_104011 ||
+                       cid == MonsterDiceModel.SkillIdCriticalCounter_101912;
             }
 
             private static bool HasAnyNonHealPlayerHpEffect(dynamic attr, Dictionary<long, UnitSim> players)
@@ -1244,6 +1539,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                     MonsterDiceModel.HeroIdToyDino_1072 => cid == MonsterDiceModel.SkillIdToyDino_107201,
                     MonsterDiceModel.HeroIdCollectorBear_1073 => cid == MonsterDiceModel.SkillIdCollectorBear_107301,
                     MonsterDiceModel.HeroIdTrendyMage_1076 => cid == MonsterDiceModel.SkillIdShadowMissile_107601,
+                    MonsterDiceModel.HeroIdJellyDuelist_1077 => cid == MonsterDiceModel.SkillIdDuelMissile_107701,
+                    MonsterDiceModel.HeroIdJellyArchmage_1078 => cid == MonsterDiceModel.SkillIdTierMagic_107801,
+                    MonsterDiceModel.HeroIdActingDean_1019 => cid == MonsterDiceModel.SkillIdCriticalCounter_101912,
                     _ => false
                 };
             }
@@ -1397,7 +1695,31 @@ namespace MonsterPathPredictor.ReplayCertifier
                 Dictionary<long, (int Hp, int MaxHp, bool Ambiguous)> shadowHpByPlayer = null;
                 foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
                 {
-                    if (eff == null || eff.Hp == null) continue;
+                    if (eff == null) continue;
+                    if (exp.HeroId == MonsterDiceModel.HeroIdJellyArchmage_1078 && eff.Place?.Place != null)
+                    {
+                        long placePid = 0;
+                        try { placePid = (long)eff.PlayerId; } catch { }
+                        try { long nestedPid = (long)eff.Place.PlayerId; if (nestedPid > 0) placePid = nestedPid; } catch { }
+                        int placedNode = -1;
+                        try { placedNode = (int)eff.Place.Place.NodeId; } catch { }
+                        if (!exp.UseArchmageSubstepAudit || placePid <= 0 || placedNode < 0 || !players.ContainsKey(placePid) ||
+                            exp.BoardRef == null || !exp.BoardRef.Contains(placedNode))
+                        {
+                            exp.UnexpectedVictimObserved = true;
+                            exp.UnexpectedDetail = $"unexpected 107801 Place player={placePid} tile={placedNode}";
+                        }
+                        else
+                        {
+                            if (exp.ExilePlace.HasValue)
+                            {
+                                exp.UnexpectedVictimObserved = true;
+                                exp.UnexpectedDetail = "multiple Place effects for one Exile";
+                            }
+                            exp.ExilePlace = (placePid, placedNode, exp.OrderedReceipts?.Count ?? 0);
+                        }
+                    }
+                    if (eff.Hp == null) continue;
                     long pid = 0;
                     try { pid = (long)eff.PlayerId; } catch { }
                     if (pid <= 0 || !players.TryGetValue(pid, out var victim)) continue;
@@ -1420,6 +1742,36 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
 
                     exp.AnyPlayerDamageObserved = true;
+                    if (exp.UseArchmageSubstepAudit || exp.UseFeasibleOutcomeSets)
+                    {
+                        exp.OrderedReceipts ??= new List<ObservedDdReceipt>(8);
+                        // Retarget each tier from the entire party's pre-hit HP, including heals
+                        // and other effects between receipts in the same packet.
+                        Dictionary<long, (int Hp, int MaxHp, bool Ambiguous)> partyBefore = null;
+                        if (exp.UseArchmageSubstepAudit)
+                        {
+                            partyBefore = new Dictionary<long, (int, int, bool)>(players.Count);
+                            foreach (var p in players.Values)
+                                partyBefore[p.Id] = shadowHpByPlayer.TryGetValue(p.Id, out var hp)
+                                    ? hp : (p.Hp, p.MaxHp, p.HasAmbiguousHp);
+                        }
+                        exp.OrderedReceipts.Add(new ObservedDdReceipt
+                        {
+                            PartyBefore = partyBefore,
+                            VictimId = pid,
+                            RawHpObj = (object)eff.Hp,
+                            ShadowPreHp = curShadow.Hp,
+                            ShadowMaxHp = curShadow.MaxHp,
+                            ShadowAmbiguous = curShadow.Ambiguous,
+                            SteppedHp = steppedHp,
+                            SteppedMaxHp = steppedMaxHp,
+                            SteppedAmbiguous = nextAmbiguous,
+                            VictimRef = victim
+                        });
+                        shadowHpByPlayer[pid] = (steppedHp, steppedMaxHp, nextAmbiguous);
+                        continue;
+                    }
+
                     if (exp.ExpectedVictims.TryGetValue(pid, out var vExp))
                     {
                         vExp.ReceiptCount++;
@@ -1436,7 +1788,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                         vAmb.ReceiptCount++;
                         var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vAmb, out string detail, out bool victimDied, curShadow.Hp, curShadow.MaxHp, curShadow.Ambiguous);
                         if (victimDied) vAmb.VictimDiedFromHit = true;
-                        if (outcome == CraneDamageAuditOutcome.Mismatch) { vAmb.Mismatched = true; vAmb.Detail = detail; }
+                        if (outcome == CraneDamageAuditOutcome.Match) vAmb.Matched = true;
+                        else if (outcome == CraneDamageAuditOutcome.Mismatch) { vAmb.Mismatched = true; vAmb.Detail = detail; }
+                        else { vAmb.Unresolved = true; vAmb.Detail = detail; }
                     }
                     else if (!exp.AmbiguousPreState)
                     {
@@ -1540,6 +1894,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                         }
                         else if (IsMatchingDirectDamageCause(rawCauseId, rawCauseSource, _ddTurn))
                         {
+                            if (_ddTurn.DeferredEndOfTurnDean1019 && !_ddTurn.Dean1019TriggerFrozen &&
+                                HasAnyNonHealPlayerHpEffect(attr, players))
+                            {
+                                UnitSim liveDean = (monsters != null && monsters.TryGetValue(_ddTurn.ActorId, out var dm))
+                                    ? dm
+                                    : _ddTurn.DeanActorRef;
+                                FreezeDean1019EndOfTurnExpectation(_ddTurn, liveDean, board, players, curLayoutGen, triggerObserved: true);
+                            }
                             ApplyDirectDamageAttrToExpectation(attr, rawCauseId, rawCauseSource, casterId, _ddTurn, players, currentFrameIdx);
                         }
                         else if (rawCauseSource == CauseSourceSkill &&
@@ -1580,11 +1942,150 @@ namespace MonsterPathPredictor.ReplayCertifier
                 // V13-R1-H11: Keep _ddTurn open past 5028 until the actor's turn occurrence closes!
                 if (_ddTurn != null && !_ddTurn.Finalized && _ddTurn.ActorId == actorId)
                 {
+                    if (_ddTurn.DeferredEndOfTurnDean1019 && _ddTurn.Dean1019TriggerFrozen &&
+                        nodeIds != null && monsters.TryGetValue(actorId, out var dean))
+                    {
+                        for (int i = 0; i < nodeIds.Length; i++)
+                        {
+                            if (nodeIds[i] == dean.NodeId) continue;
+                            _ddTurn.UnexpectedVictimObserved = true;
+                            _ddTurn.UnexpectedDetail = "101912 damage preceded movement in the same turn";
+                            break;
+                        }
+                    }
                     _ddTurn.SawPostSkillPhase = true;
+                    if (isEnd) _ddTurn.SawTerminalMoveEnd = true;
                 }
                 if (_pinataTurnActive && actorId == _pinataActorId)
                 {
                     _pinataSawMovePacket = true;
+                }
+            }
+
+            private void FreezeDean1019EndOfTurnExpectation(
+                DirectDamageTurnExpectation exp,
+                UnitSim m,
+                BoardGraph board,
+                Dictionary<long, UnitSim> players,
+                int curLayoutGen,
+                bool triggerObserved)
+            {
+                if (exp == null || exp.Dean1019TriggerFrozen) return;
+                exp.Dean1019TriggerFrozen = true;
+
+                if (m == null || m.Incarnation != exp.Incarnation || m.LayoutGeneration != curLayoutGen ||
+                    board == null || players == null || m.Hp <= 0 || m.IsConfirmedAbsent || !board.Contains(m.NodeId))
+                {
+                    if (triggerObserved)
+                    {
+                        exp.ExpectedCast = false;
+                        exp.ExpectsZeroPlayerDamage = true;
+                        exp.NegativeSubKey = "negDeadOrOffBoard";
+                    }
+                    else
+                    {
+                        exp.AmbiguousPreState = true;
+                    }
+                    return;
+                }
+
+                bool has10191201 = m.BuffMap.ContainsBuff(MonsterDiceModel.BuffIdCriticalCounterPassive_10191201);
+                if (!has10191201 && _difficulty >= 0 && _difficulty < MonsterDiceModel.MagicAcademyExtremeDifficulty)
+                {
+                    exp.ExpectedCast = false;
+                    exp.ExpectsZeroPlayerDamage = true;
+                    exp.NegativeSubKey = "negNonExtreme";
+                    return;
+                }
+                if (!has10191201 && _difficulty < 0)
+                {
+                    exp.AmbiguousPreState = true;
+                    return;
+                }
+
+                if (m.HasAmbiguousHp || m.MaxHp <= 0)
+                {
+                    if (!triggerObserved)
+                    {
+                        exp.AmbiguousPreState = true;
+                        return;
+                    }
+                    exp.Dean1019HpAmbiguous = true;
+                }
+                else if (!MonsterDiceModel.IsBelowHalfHpStrict(m.Hp, m.MaxHp))
+                {
+                    exp.ExpectedCast = false;
+                    exp.ExpectsZeroPlayerDamage = true;
+                    exp.NegativeSubKey = "negHighHp";
+                    return;
+                }
+
+                var eligible = new List<(UnitSim Player, int Dist)>(4);
+                var gt5 = new List<(UnitSim Player, int Dist)>(4);
+                bool anyInRange5 = false;
+                foreach (var p in players.Values)
+                {
+                    if (!IsDirectDamageSkillTargetable(p, board, curLayoutGen)) continue;
+                    int d = board.ComputeShortestPathsTo(p.NodeId).GetDistance(m.NodeId);
+                    eligible.Add((p, d));
+                    if (d >= 0 && d <= MonsterDiceModel.CriticalCounterMinExclusiveRange) anyInRange5 = true;
+                    if (d > MonsterDiceModel.CriticalCounterMinExclusiveRange && d < int.MaxValue) gt5.Add((p, d));
+                }
+
+                if (gt5.Count == 0)
+                {
+                    exp.ExpectedCast = false;
+                    exp.ExpectsZeroPlayerDamage = true;
+                    exp.NegativeSubKey = anyInRange5 ? "negInRange5Safe" : "negNoEligibleTarget";
+                    return;
+                }
+
+                bool anyGt5AmbiguousHp = false;
+                int maxNonAmbHp = int.MinValue;
+                for (int i = 0; i < gt5.Count; i++)
+                {
+                    if (gt5[i].Player.HasAmbiguousHp) anyGt5AmbiguousHp = true;
+                    else if (gt5[i].Player.Hp > maxNonAmbHp) maxNonAmbHp = gt5[i].Player.Hp;
+                }
+
+                var centers = new List<UnitSim>(4);
+                if (anyGt5AmbiguousHp)
+                {
+                    exp.Dean1019HpAmbiguous = true;
+                    for (int i = 0; i < gt5.Count; i++)
+                    {
+                        var p = gt5[i].Player;
+                        if (p.HasAmbiguousHp || p.Hp >= maxNonAmbHp)
+                            centers.Add(p);
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < gt5.Count; i++)
+                    {
+                        if (gt5[i].Player.Hp == maxNonAmbHp)
+                            centers.Add(gt5[i].Player);
+                    }
+                }
+
+                exp.ExpectedCast = true;
+                exp.UseFeasibleOutcomeSets = true;
+                exp.FeasibleOutcomeSets = new List<Dictionary<long, ExpectedDdVictim>>(centers.Count);
+                for (int ci = 0; ci < centers.Count; ci++)
+                {
+                    var c = centers[ci];
+                    var outcome = new Dictionary<long, ExpectedDdVictim>(4);
+                    for (int i = 0; i < eligible.Count; i++)
+                    {
+                        var (p, d) = eligible[i];
+                        int aoeD = board.ComputeShortestPathsTo(p.NodeId).GetDistance(c.NodeId);
+                        if (aoeD >= 0 && aoeD <= MonsterDiceModel.CriticalCounterAoeRadius)
+                        {
+                            outcome[p.Id] = CreateExpectedDdVictim(
+                                p, MonsterDiceModel.CriticalCounterDamage, d, "hitMatch", players, board, curLayoutGen);
+                        }
+                    }
+                    exp.FeasibleOutcomeSets.Add(outcome);
                 }
             }
 
@@ -1593,6 +2094,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                 if (_ddTurn == null) return;
                 var exp = _ddTurn;
                 _ddTurn = null;
+                if (exp.DeferredEndOfTurnDean1019 && !exp.Dean1019TriggerFrozen && isNormalTurnBoundary)
+                {
+                    FreezeDean1019EndOfTurnExpectation(exp, exp.DeanActorRef, exp.BoardRef, exp.PlayersRef, exp.LayoutGen, triggerObserved: false);
+                }
                 bool effUnresolved = asUnresolved;
                 // V13-R1-H11: Only genuine normal turn/round boundaries (NEVER aborted layout/EOF/replacement)
                 // promote a completed turn (SawPostSkillPhase, immovable 1031, or clean no-cast) out of unresolved!
@@ -1600,7 +2105,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     if (exp.SawPostSkillPhase ||
                         exp.HeroId == MonsterDiceModel.HeroIdLoudmouth_1031 ||
-                        (exp.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 && (exp.AnyPlayerDamageObserved || exp.ExpectsZeroPlayerDamage)) ||
+                        ((exp.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 || exp.HeroId == MonsterDiceModel.HeroIdActingDean_1019) &&
+                         (exp.AnyPlayerDamageObserved || exp.ExpectsZeroPlayerDamage)) ||
                         (exp.ExpectedCast == false && exp.ExpectsZeroPlayerDamage && !exp.Cast5056Observed && !exp.AnyPlayerDamageObserved))
                     {
                         effUnresolved = false;
@@ -1634,6 +2140,17 @@ namespace MonsterPathPredictor.ReplayCertifier
                     return;
                 }
 
+                if (exp.UseFeasibleOutcomeSets)
+                {
+                    FinalizeFeasibleOutcomeSetsExpectation(exp, counter, asUnresolved);
+                    return;
+                }
+                if (exp.UseArchmageSubstepAudit)
+                {
+                    FinalizeArchmageSubstepExpectation(exp, counter, asUnresolved);
+                    return;
+                }
+
                 // V13-R1-M21 + M20 + H11: Pass 1 checks ALL definite AND ambiguous victims for already-established
                 // contradictions (bad damage amount or duplicate receipt) BEFORE unresolved flags!
                 int expectedVictimReceiptSum = 0;
@@ -1644,9 +2161,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                         counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} victim={v.VictimId} {v.Detail}");
                         return;
                     }
-                    if (v.ReceiptCount > 1)
+                    if (v.ReceiptCount > v.MaxReceipts)
                     {
-                        counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} duplicate damage receipts ({v.ReceiptCount}) on victim={v.VictimId}");
+                        counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} duplicate damage receipts ({v.ReceiptCount} > {v.MaxReceipts}) on victim={v.VictimId}");
                         return;
                     }
                     expectedVictimReceiptSum += v.ReceiptCount;
@@ -1663,9 +2180,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                         counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} ambiguous victim={v.VictimId} {v.Detail}");
                         return;
                     }
-                    if (v.ReceiptCount > 1)
+                    if (v.ReceiptCount > v.MaxReceipts)
                     {
-                        counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} duplicate damage receipts ({v.ReceiptCount}) on ambiguous victim={v.VictimId}");
+                        counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} duplicate damage receipts ({v.ReceiptCount} > {v.MaxReceipts}) on ambiguous victim={v.VictimId}");
                         return;
                     }
                 }
@@ -1756,6 +2273,603 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     counter.RecordMatch(v.MatchSubKey ?? "hitMatch");
                 }
+            }
+
+            private void FinalizeFeasibleOutcomeSetsExpectation(
+                DirectDamageTurnExpectation exp,
+                MechanicAuditCounter counter,
+                bool asUnresolved)
+            {
+                var receipts = exp.OrderedReceipts;
+                int count = receipts?.Count ?? 0;
+                var outcomes = exp.FeasibleOutcomeSets;
+                bool incompleteAllowed = exp.MidTurnDecodeCorrupt || asUnresolved;
+
+                if (outcomes == null || outcomes.Count == 0)
+                {
+                    if (count == 0)
+                    {
+                        if (incompleteAllowed) counter.RecordUnresolved();
+                        else counter.RecordMatch(exp.NegativeSubKey ?? "negZeroDamage");
+                    }
+                    else
+                    {
+                        counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} observed {count} receipts when no feasible outcome exists");
+                    }
+                    return;
+                }
+
+                if (count == 0)
+                {
+                    if (incompleteAllowed)
+                    {
+                        counter.RecordUnresolved();
+                        return;
+                    }
+                    for (int oi = 0; oi < outcomes.Count; oi++)
+                    {
+                        if (outcomes[oi].Count == 0)
+                        {
+                            counter.RecordMatch(exp.NegativeSubKey ?? "negZeroDamage");
+                            return;
+                        }
+                    }
+                    counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} missing expected AoE damage receipts (outcomes={outcomes.Count})");
+                    return;
+                }
+
+                bool anyPlausible = false;
+                bool anyCleanMatch = false;
+                string lastDetail = null;
+                var seen = new HashSet<long>();
+                for (int oi = 0; oi < outcomes.Count; oi++)
+                {
+                    var outcome = outcomes[oi];
+                    if (!incompleteAllowed && outcome.Count != count)
+                    {
+                        lastDetail = $"outcome[{oi}] expected {outcome.Count} victims, observed {count} receipts";
+                        continue;
+                    }
+                    if (incompleteAllowed && count > outcome.Count)
+                    {
+                        lastDetail = $"outcome[{oi}] expected at most {outcome.Count} victims, observed {count} receipts";
+                        continue;
+                    }
+
+                    seen.Clear();
+                    bool ok = true;
+                    bool hasUnres = false;
+                    for (int ri = 0; ri < count; ri++)
+                    {
+                        var r = receipts[ri];
+                        if (!outcome.TryGetValue(r.VictimId, out var vExp))
+                        {
+                            lastDetail = $"victim={r.VictimId} not in outcome[{oi}]";
+                            ok = false;
+                            break;
+                        }
+                        if (!seen.Add(r.VictimId))
+                        {
+                            lastDetail = $"duplicate receipt on victim={r.VictimId}";
+                            ok = false;
+                            break;
+                        }
+                        var evalRes = EvaluateDirectDamageHpReceipt(
+                            r.RawHpObj, r.VictimRef, vExp, out string dtl, out _,
+                            r.ShadowPreHp, r.ShadowMaxHp, r.ShadowAmbiguous);
+                        if (evalRes == CraneDamageAuditOutcome.Mismatch)
+                        {
+                            lastDetail = $"victim={r.VictimId} {dtl}";
+                            ok = false;
+                            break;
+                        }
+                        if (evalRes == CraneDamageAuditOutcome.Unresolved)
+                            hasUnres = true;
+                    }
+                    if (ok)
+                    {
+                        anyPlausible = true;
+                        if (!hasUnres && !incompleteAllowed && !exp.Dean1019HpAmbiguous)
+                            anyCleanMatch = true;
+                    }
+                }
+
+                if (!anyPlausible)
+                {
+                    counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h={exp.HeroId} observed {count} receipts failed all {outcomes.Count} feasible outcome sets ({lastDetail})");
+                    return;
+                }
+                if (incompleteAllowed || exp.Dean1019HpAmbiguous || !anyCleanMatch)
+                {
+                    counter.RecordUnresolved();
+                    return;
+                }
+                for (int i = 0; i < count; i++)
+                    counter.RecordMatch("hitMatch");
+            }
+
+            private static void ComputeArchmageSubstepModifiers(
+                ArchmageVictimSnapshot victim,
+                List<ArchmageRoomPlayerSnapshot> roomPlayers,
+                BoardGraph board,
+                out int extraFlatReduction,
+                out int vulnStacks)
+            {
+                extraFlatReduction = victim.BaseSkillDamageFlatReduction;
+                vulnStacks = victim.VulnStacks;
+                if (victim.HasPartner306ReduceBuff &&
+                    roomPlayers != null &&
+                    board != null &&
+                    victim.NodeId >= 0 &&
+                    board.Contains(victim.NodeId))
+                {
+                    for (int i = 0; i < roomPlayers.Count; i++)
+                    {
+                        var rp = roomPlayers[i];
+                        if (rp.PlayerId == victim.VictimId || rp.HeroId != MonsterDiceModel.HeroIdPartner306 || !rp.Alive)
+                            continue;
+                        if (rp.NodeId < 0 || !board.Contains(rp.NodeId)) continue;
+                        int d1 = board.ComputeShortestPathsTo(rp.NodeId).GetDistance(victim.NodeId);
+                        int d2 = board.ComputeShortestPathsTo(victim.NodeId).GetDistance(rp.NodeId);
+                        int minD = Math.Min(d1, d2);
+                        if (minD >= 0 && minD <= MonsterDiceModel.Partner306ReduceMaxRange)
+                        {
+                            extraFlatReduction += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            private static CraneDamageAuditOutcome ValidateArchmageSingleReceipt(
+                ArchmageVictimSnapshot v,
+                ObservedDdReceipt r,
+                int baseDamage,
+                int casterToVictimDist,
+                int extraFlatRed,
+                int vulnStacks,
+                out bool victimDied,
+                out string detail)
+            {
+                var vExp = new ExpectedDdVictim
+                {
+                    VictimId = v.VictimId,
+                    PreHp = v.Hp,
+                    PreMaxHp = v.MaxHp,
+                    Dist = casterToVictimDist,
+                    MustHit = true,
+                    HasShield1071101 = v.ShieldCount > 0,
+                    MatchSubKey = "hitMatch",
+                    BaseDamage = baseDamage,
+                    HasCompleteBuffInventory = v.HasCompleteBuffInventory,
+                    HasMapMinusTwo = v.HasMapMinusTwo,
+                    HasWhetstone50082 = v.HasWhetstone50082,
+                    HasWhetstoneActive5008202 = v.HasWhetstoneActive5008202,
+                    HasNancyFw = v.HasNancyFw,
+                    HasNancyPas = v.HasNancyPas,
+                    HasVuln = v.HasVuln,
+                    HasTrueCulprit = v.HasTrueCulprit,
+                    AllowUnobsTc = v.AllowUnobsTc,
+                    AllowUnobsMap = v.AllowUnobsMap,
+                    ExtraFlatRed = extraFlatRed,
+                    VulnStacks = vulnStacks
+                };
+                vExp.ComputeBoundsForHp(v.Hp, v.MaxHp, out vExp.MinDmg, out vExp.MaxDmg);
+                return EvaluateDirectDamageHpReceipt(
+                    r.RawHpObj, v.VictimRef, vExp, out detail, out victimDied,
+                    r.ShadowPreHp, r.ShadowMaxHp, r.ShadowAmbiguous);
+            }
+
+            private static List<ArchmageVictimSnapshot> CloneArchmageState(List<ArchmageVictimSnapshot> src)
+            {
+                var dst = new List<ArchmageVictimSnapshot>(src.Count);
+                for (int i = 0; i < src.Count; i++) dst.Add(src[i].Clone());
+                return dst;
+            }
+
+            private static List<ArchmageRoomPlayerSnapshot> CloneArchmageRoom(List<ArchmageRoomPlayerSnapshot> src)
+            {
+                if (src == null) return null;
+                var dst = new List<ArchmageRoomPlayerSnapshot>(src.Count);
+                for (int i = 0; i < src.Count; i++) dst.Add(src[i].Clone());
+                return dst;
+            }
+
+            private static void SyncArchmageRoomPlayer(List<ArchmageRoomPlayerSnapshot> room, long playerId, int nodeId, bool alive)
+            {
+                if (room == null) return;
+                for (int i = 0; i < room.Count; i++)
+                {
+                    if (room[i].PlayerId == playerId)
+                    {
+                        room[i].NodeId = nodeId;
+                        room[i].Alive = alive;
+                        return;
+                    }
+                }
+            }
+
+            private void TryMatchArchmageStep(
+                DirectDamageTurnExpectation exp,
+                int stepNo,
+                int maxTier,
+                List<ArchmageVictimSnapshot> state,
+                List<ArchmageRoomPlayerSnapshot> roomPlayers,
+                int idx,
+                List<ObservedDdReceipt> receipts,
+                bool incompleteAllowed,
+                bool curUnresolved,
+                ref bool anyPlausible,
+                ref bool anyCleanMatch,
+                ref string lastFailDetail)
+            {
+                int count = receipts?.Count ?? 0;
+                if (stepNo > maxTier)
+                {
+                    if (idx == count)
+                    {
+                        if (maxTier < 3 && exp.ExilePlace.HasValue)
+                        {
+                            lastFailDetail = $"unexpected 107801 Exile Place observed for tier {maxTier}";
+                            return;
+                        }
+                        anyPlausible = true;
+                        if (!curUnresolved && !incompleteAllowed)
+                            anyCleanMatch = true;
+                    }
+                    else
+                    {
+                        lastFailDetail ??= $"extra {count - idx} unexpected 107801 receipt(s) after tier {maxTier}";
+                    }
+                    return;
+                }
+
+                if (incompleteAllowed && idx == count)
+                {
+                    anyPlausible = true;
+                    return;
+                }
+
+                if (idx < count && receipts[idx].PartyBefore != null)
+                {
+                    state = CloneArchmageState(state);
+                    roomPlayers = CloneArchmageRoom(roomPlayers);
+                    foreach (var p in state)
+                    {
+                        if (!receipts[idx].PartyBefore.TryGetValue(p.VictimId, out var hp)) continue;
+                        p.Hp = hp.Hp;
+                        p.MaxHp = hp.MaxHp;
+                        p.HasAmbiguousHp = hp.Ambiguous;
+                        SyncArchmageRoomPlayer(roomPlayers, p.VictimId, p.NodeId, p.Hp > 0);
+                    }
+                }
+                var board = exp.BoardRef;
+                int casterNode = exp.ArchmageCasterNodeId;
+
+                if (stepNo == 1 || stepNo == 2)
+                {
+                    int aoeRadius = stepNo == 1
+                        ? MonsterDiceModel.TierMagicSummonAoeRadius
+                        : MonsterDiceModel.TierMagicLightningAoeRadius;
+                    int baseDmg = stepNo == 1
+                        ? MonsterDiceModel.TierMagicSummonDamage
+                        : MonsterDiceModel.TierMagicLightningDamage;
+
+                    var gt5 = new List<ArchmageVictimSnapshot>(state.Count);
+                    bool anyGt5Amb = false;
+                    int maxNonAmbHp = int.MinValue;
+                    for (int i = 0; i < state.Count; i++)
+                    {
+                        var p = state[i];
+                        if (p.Hp <= 0 || !board.Contains(p.NodeId)) continue;
+                        int d = board.ComputeShortestPathsTo(p.NodeId).GetDistance(casterNode);
+                        if (d > MonsterDiceModel.TierMagicMinExclusiveRange && d < int.MaxValue)
+                        {
+                            gt5.Add(p);
+                            if (p.HasAmbiguousHp) anyGt5Amb = true;
+                            else if (p.Hp > maxNonAmbHp) maxNonAmbHp = p.Hp;
+                        }
+                    }
+
+                    if (gt5.Count == 0)
+                    {
+                        TryMatchArchmageStep(exp, stepNo + 1, maxTier, state, roomPlayers, idx, receipts, incompleteAllowed, curUnresolved,
+                            ref anyPlausible, ref anyCleanMatch, ref lastFailDetail);
+                        return;
+                    }
+
+                    var centers = new List<ArchmageVictimSnapshot>(gt5.Count);
+                    if (anyGt5Amb)
+                    {
+                        for (int i = 0; i < gt5.Count; i++)
+                        {
+                            if (gt5[i].HasAmbiguousHp || gt5[i].Hp >= maxNonAmbHp)
+                                centers.Add(gt5[i]);
+                        }
+                    }
+                    else
+                    {
+                        for (int i = 0; i < gt5.Count; i++)
+                        {
+                            if (gt5[i].Hp == maxNonAmbHp)
+                                centers.Add(gt5[i]);
+                        }
+                    }
+
+                    var victimMap = new Dictionary<long, int>(state.Count);
+                    var seenSlice = new HashSet<long>();
+                    for (int ci = 0; ci < centers.Count; ci++)
+                    {
+                        var center = centers[ci];
+                        victimMap.Clear();
+                        for (int si = 0; si < state.Count; si++)
+                        {
+                            var p = state[si];
+                            if (p.Hp <= 0 || !board.Contains(p.NodeId)) continue;
+                            int aoeD = board.ComputeShortestPathsTo(p.NodeId).GetDistance(center.NodeId);
+                            if (aoeD >= 0 && aoeD <= aoeRadius)
+                                victimMap[p.VictimId] = si;
+                        }
+
+                        int rem = count - idx;
+                        if (rem < victimMap.Count)
+                        {
+                            if (!incompleteAllowed)
+                            {
+                                lastFailDetail = $"tier {stepNo} center={center.VictimId} expected {victimMap.Count} AoE victims, only {rem} receipt(s) remaining";
+                                continue;
+                            }
+                            seenSlice.Clear();
+                            bool prefixOk = true;
+                            for (int ri = 0; ri < rem; ri++)
+                            {
+                                var r = receipts[idx + ri];
+                                if (!victimMap.TryGetValue(r.VictimId, out int sIdx) || !seenSlice.Add(r.VictimId))
+                                {
+                                    lastFailDetail = $"tier {stepNo} prefix receipt victim={r.VictimId} invalid for center={center.VictimId}";
+                                    prefixOk = false;
+                                    break;
+                                }
+                                var v = state[sIdx];
+                                int d = board.ComputeShortestPathsTo(v.NodeId).GetDistance(casterNode);
+                                if (d >= int.MaxValue) d = -1;
+                                ComputeArchmageSubstepModifiers(v, roomPlayers, board, out int flatRed, out int vulnS);
+                                var evalRes = ValidateArchmageSingleReceipt(v, r, baseDmg, d, flatRed, vulnS, out _, out string dtl);
+                                if (evalRes == CraneDamageAuditOutcome.Mismatch)
+                                {
+                                    lastFailDetail = $"tier {stepNo} victim={v.VictimId}: {dtl}";
+                                    prefixOk = false;
+                                    break;
+                                }
+                            }
+                            if (prefixOk) anyPlausible = true;
+                            continue;
+                        }
+
+                        seenSlice.Clear();
+                        bool sliceMembersOk = true;
+                        for (int ri = 0; ri < victimMap.Count; ri++)
+                        {
+                            var r = receipts[idx + ri];
+                            if (!victimMap.ContainsKey(r.VictimId) || !seenSlice.Add(r.VictimId))
+                            {
+                                lastFailDetail = $"tier {stepNo} receipt[{idx + ri}] victim={r.VictimId} not in complete AoE set for center={center.VictimId}";
+                                sliceMembersOk = false;
+                                break;
+                            }
+                        }
+                        if (!sliceMembersOk) continue;
+
+                        var nextState = CloneArchmageState(state);
+                        var nextRoom = CloneArchmageRoom(roomPlayers);
+                        bool nextUnres = curUnresolved || anyGt5Amb;
+                        bool allValid = true;
+                        for (int ri = 0; ri < victimMap.Count; ri++)
+                        {
+                            var r = receipts[idx + ri];
+                            int sIdx = victimMap[r.VictimId];
+                            var v = state[sIdx];
+                            int d = board.ComputeShortestPathsTo(v.NodeId).GetDistance(casterNode);
+                            if (d >= int.MaxValue) d = -1;
+                            ComputeArchmageSubstepModifiers(v, roomPlayers, board, out int flatRed, out int vulnS);
+                            var evalRes = ValidateArchmageSingleReceipt(v, r, baseDmg, d, flatRed, vulnS, out bool victimDied, out string dtl);
+                            if (evalRes == CraneDamageAuditOutcome.Mismatch)
+                            {
+                                lastFailDetail = $"tier {stepNo} victim={v.VictimId}: {dtl}";
+                                allValid = false;
+                                break;
+                            }
+                            if (evalRes == CraneDamageAuditOutcome.Unresolved)
+                                nextUnres = true;
+
+                            var nv = nextState[sIdx];
+                            if (nv.ShieldCount > 0) nv.ShieldCount--;
+                            nv.Hp = victimDied ? 0 : Math.Max(0, r.SteppedHp);
+                            if (r.SteppedMaxHp > 0) nv.MaxHp = r.SteppedMaxHp;
+                            nv.HasAmbiguousHp = r.SteppedAmbiguous;
+                            SyncArchmageRoomPlayer(nextRoom, nv.VictimId, nv.NodeId, nv.Hp > 0);
+                        }
+
+                        if (allValid)
+                        {
+                            TryMatchArchmageStep(exp, stepNo + 1, maxTier, nextState, nextRoom, idx + victimMap.Count, receipts, incompleteAllowed, nextUnres,
+                                ref anyPlausible, ref anyCleanMatch, ref lastFailDetail);
+                        }
+                    }
+                    return;
+                }
+
+                // stepNo == 3: Global nearest target -> teleport to BornNodeId FIRST, then 3 damage.
+                int bestDist = int.MaxValue;
+                var nearestIndices = new List<int>(state.Count);
+                for (int i = 0; i < state.Count; i++)
+                {
+                    var p = state[i];
+                    if (p.Hp <= 0 || !board.Contains(p.NodeId)) continue;
+                    int d = board.ComputeShortestPathsTo(p.NodeId).GetDistance(casterNode);
+                    if (d < 0 || d >= int.MaxValue) continue;
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        nearestIndices.Clear();
+                        nearestIndices.Add(i);
+                    }
+                    else if (d == bestDist)
+                    {
+                        nearestIndices.Add(i);
+                    }
+                }
+
+                if (nearestIndices.Count == 0)
+                {
+                    if (exp.ExilePlace.HasValue)
+                    {
+                        lastFailDetail = "Exile Place without a reachable target";
+                        return;
+                    }
+                    TryMatchArchmageStep(exp, stepNo + 1, maxTier, state, roomPlayers, idx, receipts, incompleteAllowed, curUnresolved,
+                        ref anyPlausible, ref anyCleanMatch, ref lastFailDetail);
+                    return;
+                }
+
+                if (idx >= count)
+                {
+                    if (incompleteAllowed) anyPlausible = true;
+                    else lastFailDetail = "missing tier 3 Exile receipt";
+                    return;
+                }
+
+                var r3 = receipts[idx];
+                for (int ni = 0; ni < nearestIndices.Count; ni++)
+                {
+                    int sIdx = nearestIndices[ni];
+                    var v = state[sIdx];
+                    if (v.VictimId != r3.VictimId)
+                    {
+                        lastFailDetail ??= $"tier 3 Exile victim={r3.VictimId} is not nearest (expected {v.VictimId} at dist={bestDist})";
+                        continue;
+                    }
+
+                    if (exp.ExilePlace is { } place &&
+                        (place.PlayerId != v.VictimId || place.ReceiptIndex != idx ||
+                         (board.Contains(v.BornNodeId) && place.Node != v.BornNodeId)))
+                    {
+                        lastFailDetail = $"invalid Exile Place player={place.PlayerId} tile={place.Node} after {place.ReceiptIndex} hits";
+                        continue;
+                    }
+
+                    var nextState = CloneArchmageState(state);
+                    var nextRoom = CloneArchmageRoom(roomPlayers);
+                    var nv = nextState[sIdx];
+                    bool nextUnres = curUnresolved || !exp.ExilePlace.HasValue;
+
+                    int postNode = -1;
+                    if (nv.BornNodeId >= 0 && board.Contains(nv.BornNodeId))
+                    {
+                        postNode = nv.BornNodeId;
+                    }
+                    else if (exp.ExilePlace is { } observed && board.Contains(observed.Node))
+                    {
+                        postNode = observed.Node;
+                        nextUnres = true;
+                    }
+                    else
+                    {
+                        nextUnres = true;
+                    }
+
+                    // Tier 3 is last. Without a Born or a Place, accept a plausible
+                    // post-teleport modifier combination only as unresolved evidence.
+                    var evalRes = CraneDamageAuditOutcome.Mismatch;
+                    bool victimDied = false;
+                    string dtl = "no feasible Exile tile";
+                    foreach (var node in board.ActiveNodes())
+                    {
+                        if (postNode >= 0 && node.Id != postNode) continue;
+                        nv.NodeId = node.Id;
+                        int postDist = board.ComputeShortestPathsTo(node.Id).GetDistance(casterNode);
+                        if (postDist >= int.MaxValue) postDist = -1;
+                        ComputeArchmageSubstepModifiers(nv, nextRoom, board, out int flatRed, out int vulnS);
+                        evalRes = ValidateArchmageSingleReceipt(nv, r3, MonsterDiceModel.TierMagicExileDamage,
+                            postDist, flatRed, vulnS, out victimDied, out dtl);
+                        if (evalRes != CraneDamageAuditOutcome.Mismatch) break;
+                    }
+                    if (evalRes == CraneDamageAuditOutcome.Mismatch)
+                    {
+                        lastFailDetail = $"tier 3 victim={nv.VictimId}: {dtl}";
+                        continue;
+                    }
+                    if (evalRes == CraneDamageAuditOutcome.Unresolved)
+                        nextUnres = true;
+
+                    if (nv.ShieldCount > 0) nv.ShieldCount--;
+                    nv.Hp = victimDied ? 0 : Math.Max(0, r3.SteppedHp);
+                    if (r3.SteppedMaxHp > 0) nv.MaxHp = r3.SteppedMaxHp;
+                    nv.HasAmbiguousHp = r3.SteppedAmbiguous;
+                    SyncArchmageRoomPlayer(nextRoom, nv.VictimId, nv.NodeId, nv.Hp > 0);
+
+                    TryMatchArchmageStep(exp, stepNo + 1, maxTier, nextState, nextRoom, idx + 1, receipts, incompleteAllowed, nextUnres,
+                        ref anyPlausible, ref anyCleanMatch, ref lastFailDetail);
+                }
+            }
+
+            private void FinalizeArchmageSubstepExpectation(
+                DirectDamageTurnExpectation exp,
+                MechanicAuditCounter counter,
+                bool asUnresolved)
+            {
+                var receipts = exp.OrderedReceipts;
+                int count = receipts?.Count ?? 0;
+                bool incompleteAllowed = exp.MidTurnDecodeCorrupt || asUnresolved;
+
+                if (count == 0 && incompleteAllowed)
+                {
+                    counter.RecordUnresolved();
+                    return;
+                }
+
+                bool anyPlausible = false;
+                bool anyCleanMatch = false;
+                bool allTiersAcceptZero = true;
+                string lastFailDetail = null;
+
+                for (int tier = exp.ArchmageMinTier; tier <= exp.ArchmageMaxTier; tier++)
+                {
+                    bool tierPlausible = false;
+                    bool tierClean = false;
+                    TryMatchArchmageStep(
+                        exp, 1, tier,
+                        exp.ArchmageInitialPlayers, exp.ArchmageAllRoomPlayers,
+                        0, receipts, incompleteAllowed, false,
+                        ref tierPlausible, ref tierClean, ref lastFailDetail);
+                    if (tierPlausible) anyPlausible = true;
+                    else allTiersAcceptZero = false;
+                    if (tierClean) anyCleanMatch = true;
+                }
+
+                if (!anyPlausible)
+                {
+                    counter.RecordMismatch($"{_replayId} map={_mapId} diff={_difficulty} R{_curRound} h=1078 observed {count} receipt(s) failed tier [{exp.ArchmageMinTier}..{exp.ArchmageMaxTier}] substep audit ({lastFailDetail})");
+                    return;
+                }
+
+                if (count == 0)
+                {
+                    if (allTiersAcceptZero && anyCleanMatch)
+                        counter.RecordMatch("negInRange5Safe");
+                    else
+                        counter.RecordUnresolved();
+                    return;
+                }
+
+                if (incompleteAllowed || !anyCleanMatch)
+                {
+                    counter.RecordUnresolved();
+                    return;
+                }
+
+                for (int i = 0; i < count; i++)
+                    counter.RecordMatch("hitMatch");
             }
 
             private void BeginPinataTurn(UnitSim m, BoardGraph board, Dictionary<long, UnitSim> players, int curLayoutGen)

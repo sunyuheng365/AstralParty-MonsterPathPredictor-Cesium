@@ -28,7 +28,7 @@ namespace MonsterPathPredictor.Core
                 : (summary.CraneTeleportUncertain ? "鹤传?" : string.Empty);
 
             string directShort = hideDirectDamage
-                ? string.Empty
+                ? FormatExileWarning(summary)
                 : FormatCompactDirectDamageShort(summary, !string.IsNullOrEmpty(craneShort));
             string hazardParts = string.Empty;
             if (!string.IsNullOrEmpty(craneShort)) hazardParts = craneShort;
@@ -116,6 +116,46 @@ namespace MonsterPathPredictor.Core
             return prefix + (string.IsNullOrEmpty(core) ? OverlayTokens.SeverityLabel(summary.Severity) : core);
         }
 
+        internal static string FormatExileWarning(LandingTileThreatSummary summary)
+        {
+            return HasNonCraneExile(summary, out bool certain) ? (certain ? "放逐!" : "放逐?") : string.Empty;
+        }
+
+        private static bool HasNonCraneExile(LandingTileThreatSummary summary, out bool certain)
+        {
+            certain = false;
+            if (summary == null) return false;
+            certain = summary.ActorExileCertain;
+            bool any = false;
+            if (summary.DirectDamageEntries != null)
+            {
+                for (int i = 0; i < summary.DirectDamageEntries.Count; i++)
+                {
+                    var de = summary.DirectDamageEntries[i];
+                    if (de.HeroId != MonsterDiceModel.HeroIdCrane_1045 && de.TeleportsToBorn)
+                    {
+                        any = true;
+                        if (de.TeleportsToBornCertain) certain = true;
+                    }
+                }
+            }
+            // Tile-wide guarantee across multi-exit portals when different casters exile the actor at different exits.
+            if (any && !certain && summary.PortalExitSummaries != null && summary.PortalExitSummaries.Count > 0)
+            {
+                bool allExitsCertain = true;
+                for (int ei = 0; ei < summary.PortalExitSummaries.Count; ei++)
+                {
+                    if (!HasNonCraneExile(summary.PortalExitSummaries[ei], out bool exitCert) || !exitCert)
+                    {
+                        allExitsCertain = false;
+                        break;
+                    }
+                }
+                if (allExitsCertain) certain = true;
+            }
+            return any;
+        }
+
         internal static bool HasAnyUnresolvedDirectDamageUpperBound(LandingTileThreatSummary summary)
         {
             if (summary == null || summary.DirectDamageEntries == null) return false;
@@ -130,29 +170,32 @@ namespace MonsterPathPredictor.Core
         {
             if (summary == null || !summary.HasAnyDirectDamage) return string.Empty;
             bool hasNonCraneEntry = false;
+            bool hasNonCraneExile = HasNonCraneExile(summary, out bool nonCraneExileCertain);
             if (summary.DirectDamageEntries != null)
             {
                 for (int i = 0; i < summary.DirectDamageEntries.Count; i++)
                 {
-                    if (summary.DirectDamageEntries[i].HeroId != MonsterDiceModel.HeroIdCrane_1045)
+                    var de = summary.DirectDamageEntries[i];
+                    if (de.HeroId != MonsterDiceModel.HeroIdCrane_1045)
                     {
                         hasNonCraneEntry = true;
-                        break;
                     }
                 }
             }
             if (!hasNonCraneEntry && hasCraneShort) return string.Empty;
+            string exileSuffix = hasNonCraneExile ? (nonCraneExileCertain ? " 放逐!" : " 放逐?") : string.Empty;
             if (HasAnyUnresolvedDirectDamageUpperBound(summary))
             {
-                return "直伤" + summary.TotalDirectDamageMin + "~?";
+                return "直伤" + summary.TotalDirectDamageMin + "~?" + exileSuffix;
             }
             if (summary.TotalDirectDamageMax > 0)
             {
                 if (summary.TotalDirectDamageMin == summary.TotalDirectDamageMax && !summary.HasUncertainDirectDamage)
-                    return "直伤" + summary.TotalDirectDamageMin + "!";
+                    return "直伤" + summary.TotalDirectDamageMin + "!" + exileSuffix;
                 return "直伤" + summary.TotalDirectDamageMin + "~" + summary.TotalDirectDamageMax +
-                       (summary.HasUncertainDirectDamage ? "?" : "!");
+                       (summary.HasUncertainDirectDamage ? "?" : "!") + exileSuffix;
             }
+            if (hasNonCraneExile) return nonCraneExileCertain ? "放逐!" : "放逐?";
             if (summary.DirectDamageEntries != null)
             {
                 for (int i = 0; i < summary.DirectDamageEntries.Count; i++)
@@ -198,6 +241,21 @@ namespace MonsterPathPredictor.Core
             string spacedSeat = isTeammate ? (" " + compactSeat) : string.Empty;
             if (summary != null)
             {
+                string exile = FormatExileWarning(summary);
+                if (exile.Length > 0 && (summary.WillBeTeleportedByCrane || summary.CraneTeleportUncertain))
+                {
+                    string craneFlag = summary.WillBeTeleportedByCrane ? "!" : "?";
+                    string both = "鹤传" + craneFlag + " " + exile;
+                    string shortBoth = "鹤" + craneFlag + exile.Substring(1);
+                    AddUnique("[" + tag + "]" + spacedSeat + " " + both);
+                    AddUnique("[" + tag + "]" + compactSeat + shortBoth);
+                    if (!hasVisibleLegend) { AddUnique(compactSeat + both); AddUnique(shortBoth); }
+                }
+                else if (hideDirectDamage && exile.Length > 0)
+                {
+                    AddUnique("[" + tag + "]" + spacedSeat + " " + exile);
+                    if (!hasVisibleLegend) AddUnique(exile);
+                }
                 if (summary.IsSafe)
                 {
                     // A10: Reuse canonical safe label (e.g. 【P2 保障点 安全】) and drop the numeric index FIRST.
@@ -257,7 +315,15 @@ namespace MonsterPathPredictor.Core
                 }
                 else if (!hideDirectDamage && summary.HasAnyDirectDamage && HasAnyUnresolvedDirectDamageUpperBound(summary))
                 {
+                    bool hasExile = HasNonCraneExile(summary, out bool exileCert);
+                    string exileTag = hasExile ? (exileCert ? "放逐!" : "放逐?") : string.Empty;
                     string uncSuffix = summary.HasReachableUnplacedCombatant ? " 未落位?" : string.Empty;
+                    if (hasExile)
+                    {
+                        AddUnique("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMin + "~? " + exileTag + uncSuffix);
+                        AddUnique("[" + tag + "]" + spacedSeat + " " + exileTag);
+                        if (!hasVisibleLegend) { AddUnique(compactSeat + exileTag); AddUnique(exileTag); }
+                    }
                     AddUnique("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMin + "~?" + uncSuffix);
                     if (summary.HasReachableUnplacedCombatant)
                     {
@@ -271,11 +337,20 @@ namespace MonsterPathPredictor.Core
                 }
                 else if (!hideDirectDamage && summary.HasAnyDirectDamage && summary.TotalDirectDamageMax > 0)
                 {
+                    bool hasExile = HasNonCraneExile(summary, out bool exileCert);
+                    string exileTag = hasExile ? (exileCert ? "放逐!" : "放逐?") : string.Empty;
                     // R6-M4: Preserve damage range (or explicit upper-bound qualifier) on squeezed badges
                     // instead of collapsing e.g. 3..4 into an exact-looking "直伤4!".
                     string ddSuffix = (summary.HasUncertainDirectDamage || summary.HasReachableUnplacedCombatant) ? "?" : "!";
                     if (summary.TotalDirectDamageMin != summary.TotalDirectDamageMax)
                     {
+                        if (hasExile)
+                        {
+                            AddUnique("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMin + "~" + summary.TotalDirectDamageMax + ddSuffix + " " + exileTag);
+                            AddUnique("[" + tag + "]" + spacedSeat + " 直伤≤" + summary.TotalDirectDamageMax + ddSuffix + " " + exileTag);
+                            AddUnique("[" + tag + "]" + spacedSeat + " " + exileTag);
+                            if (!hasVisibleLegend) { AddUnique(compactSeat + exileTag); AddUnique(exileTag); }
+                        }
                         AddUnique("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMin + "~" + summary.TotalDirectDamageMax + ddSuffix);
                         AddUnique("[" + tag + "]" + spacedSeat + " 直伤≤" + summary.TotalDirectDamageMax + ddSuffix);
                         if (summary.HasReachableUnplacedCombatant)
@@ -284,11 +359,23 @@ namespace MonsterPathPredictor.Core
                     }
                     else
                     {
+                        if (hasExile)
+                        {
+                            AddUnique("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMax + ddSuffix + " " + exileTag);
+                            AddUnique("[" + tag + "]" + spacedSeat + " " + exileTag);
+                            if (!hasVisibleLegend) { AddUnique(compactSeat + exileTag); AddUnique(exileTag); }
+                        }
                         AddUnique("[" + tag + "]" + spacedSeat + " 直伤" + summary.TotalDirectDamageMax + ddSuffix);
                         if (summary.HasReachableUnplacedCombatant)
                             AppendUnplacedCombatantFallbacks(tag, spacedSeat, summary, AddUnique);
                         if (!hasVisibleLegend) AddUnique(compactSeat + "直伤" + summary.TotalDirectDamageMax + ddSuffix);
                     }
+                }
+                else if (!hideDirectDamage && summary.HasAnyDirectDamage && HasNonCraneExile(summary, out bool zeroDmgExileCert))
+                {
+                    string exileTag = zeroDmgExileCert ? "放逐!" : "放逐?";
+                    AddUnique("[" + tag + "]" + spacedSeat + " " + exileTag);
+                    if (!hasVisibleLegend) { AddUnique(compactSeat + exileTag); AddUnique(exileTag); }
                 }
                 else if (summary.Severity == LandingThreatSeverity.High)
                 {

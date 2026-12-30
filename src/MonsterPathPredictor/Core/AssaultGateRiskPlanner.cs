@@ -379,6 +379,16 @@ namespace MonsterPathPredictor.Core
             {
                 return true;
             }
+            if (target.HeroId == MonsterDiceModel.HeroIdSecurityOfficer_1018 &&
+                (!target.HasHp || target.MaxHp <= 0 || !MonsterDiceModel.IsBelowHalfHpStrict(target.Hp, target.MaxHp)))
+            {
+                return true;
+            }
+            if (target.HeroId == MonsterDiceModel.HeroIdActingDean_1019 &&
+                (!target.HasHp || target.MaxHp <= 0 || (long)target.Hp * 100L >= (long)target.MaxHp * 45L))
+            {
+                return true;
+            }
             return false;
         }
 

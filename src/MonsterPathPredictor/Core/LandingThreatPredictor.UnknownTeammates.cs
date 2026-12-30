@@ -392,11 +392,15 @@ namespace MonsterPathPredictor.Core
                         {
                             case MonsterDiceModel.HeroIdPinata_1040: radius = Math.Max(radius, 4); break;
                             case MonsterDiceModel.HeroIdCollectorBear_1073: radius = Math.Max(radius, MonsterDiceModel.CollectorBearRange); break;
+                            case MonsterDiceModel.HeroIdJellyDuelist_1077: radius = Math.Max(radius, MonsterDiceModel.DuelMissileRange); break;
                             case MonsterDiceModel.HeroIdHalberd_1010: radius = Math.Max(radius, MonsterDiceModel.HalberdRange); break;
                             case MonsterDiceModel.HeroIdFirecracker_1016: radius = Math.Max(radius, MonsterDiceModel.FirecrackerRange); break;
                             case MonsterDiceModel.HeroIdJellyMage_1022:
                             case MonsterDiceModel.HeroIdTrendyMage_1076:
                                 radius = Math.Max(radius, board.Count); break;
+                            case MonsterDiceModel.HeroIdJellyArchmage_1078:
+                            case MonsterDiceModel.HeroIdActingDean_1019:
+                                return activeNodes;
                             case MonsterDiceModel.HeroIdDreamAzusa_1026: radius = Math.Max(radius, MonsterDiceModel.DreamDiscardRange); break;
                             case MonsterDiceModel.HeroIdLoudmouth_1031: radius = Math.Max(radius, MonsterDiceModel.LoudmouthRange); break;
                             case MonsterDiceModel.HeroIdCrane_1045: radius = Math.Max(radius, MonsterDiceModel.CraneTeleportRange); break;
@@ -463,6 +467,10 @@ namespace MonsterPathPredictor.Core
                             else if (hid == MonsterDiceModel.HeroIdCollectorBear_1073)
                             {
                                 sb.Append(validD && d <= MonsterDiceModel.CollectorBearRange ? d : -1).Append(',');
+                            }
+                            else if (hid == MonsterDiceModel.HeroIdJellyDuelist_1077)
+                            {
+                                sb.Append(validD && d <= MonsterDiceModel.DuelMissileRange ? d : -1).Append(',');
                             }
                             else
                             {
@@ -613,6 +621,9 @@ namespace MonsterPathPredictor.Core
             return dist;
         }
 
+        [ThreadStatic]
+        private static bool s_insideTeammateBornSplit;
+
         /// <summary>
         /// v1.4.1 (S1–S5): Holds unplaced living teammates fixed at concrete board tiles OUTSIDE pursuit, skill,
         /// Crane, Piñata, and portal evaluation using exact symmetry quotients and lossless tile compression
@@ -639,6 +650,9 @@ namespace MonsterPathPredictor.Core
             int? overrideBrewHeal,
             bool suppressLandTypeEffects)
         {
+            // The outer placement pass already priced the full Born product. Fixing a
+            // single assignment inside that split must not reopen rejected enumeration.
+            if (s_insideTeammateBornSplit) return null;
             if (board == null || players == null || eligibleMonsters == null || eligibleMonsters.Count == 0)
                 return null;
 
@@ -701,7 +715,8 @@ namespace MonsterPathPredictor.Core
                 board, eligibleMonsters, actor, candidateSpec.LandId, difficulty,
                 splitKnownBorns, activeNodes.Count, tileLandTypes, suppressLandTypeEffects);
             long nestedTmBornFactor = 1L;
-            if (splitKnownBorns != null && splitKnownBorns.Count > 1 && HasAnyPossibleCraneCaster(eligibleMonsters, difficulty))
+            bool exilePossible = CanAnyPossibleArchmage1078ExileActor(board, eligibleMonsters, includeUnplaced: true);
+            if (splitKnownBorns != null && splitKnownBorns.Count > 1 && (exilePossible || HasAnyPossibleCraneCaster(eligibleMonsters, difficulty)))
             {
                 for (int pi = 0; pi < players.Count; pi++)
                 {
@@ -709,7 +724,7 @@ namespace MonsterPathPredictor.Core
                     var tm = players[pi];
                     if (tm == null || !tm.IsAlive || tm.IsConfirmedAbsent || tm.IsPresenceQuarantined || !tm.IsSkillTargetable) continue;
                     if (tm.BornLandId >= 0 && board.Contains(tm.BornLandId)) continue;
-                    if (board.Contains(tm.LandId) && !CanAnyPossibleCraneReachTile(board, eligibleMonsters, difficulty, tm.LandId))
+                    if (!exilePossible && board.Contains(tm.LandId) && !CanAnyPossibleCraneReachTile(board, eligibleMonsters, difficulty, tm.LandId))
                         continue;
                     if (nestedTmBornFactor > 64L / splitKnownBorns.Count) { nestedTmBornFactor = 64L; break; }
                     nestedTmBornFactor *= splitKnownBorns.Count;
@@ -791,9 +806,10 @@ namespace MonsterPathPredictor.Core
             if (actor.BornLandId >= 0 && board.Contains(actor.BornLandId)) return 1L;
             if (knownBornTiles != null && knownBornTiles.Count == 1) return 1L;
 
-            bool actorCanBeCraned = CanAnyPossibleCraneReachLand(
-                board, eligibleMonsters, difficulty, candidateLandId, includeUnplacedCranes: true);
-            if (!actorCanBeCraned && !suppressLandTypeEffects &&
+            bool actorCanBeTeleported =
+                CanAnyPossibleCraneReachLand(board, eligibleMonsters, difficulty, candidateLandId, includeUnplacedCranes: true) ||
+                CanAnyPossibleArchmage1078ExileActor(board, eligibleMonsters, includeUnplaced: true);
+            if (!actorCanBeTeleported && !suppressLandTypeEffects &&
                 tileLandTypes != null &&
                 tileLandTypes.TryGetValue(candidateLandId, out int candLt) &&
                 candLt == LandingEvaluationContext.LandTypePortal)
@@ -803,12 +819,12 @@ namespace MonsterPathPredictor.Core
                     if (kv.Value == LandingEvaluationContext.LandTypePortal && kv.Key != candidateLandId &&
                         CanAnyPossibleCraneReachLand(board, eligibleMonsters, difficulty, kv.Key, includeUnplacedCranes: true))
                     {
-                        actorCanBeCraned = true;
+                        actorCanBeTeleported = true;
                         break;
                     }
                 }
             }
-            if (!actorCanBeCraned) return 1L;
+            if (!actorCanBeTeleported) return 1L;
             return (knownBornTiles != null && knownBornTiles.Count > 0)
                 ? knownBornTiles.Count
                 : Math.Max(1L, Math.Min(activeBoardCount, 256));
@@ -841,7 +857,9 @@ namespace MonsterPathPredictor.Core
         {
             if (board == null || players == null || eligibleMonsters == null || eligibleMonsters.Count == 0)
                 return null;
-            if (!HasAnyPossibleCraneCaster(eligibleMonsters, difficulty))
+            bool hasPossibleCrane = HasAnyPossibleCraneCaster(eligibleMonsters, difficulty);
+            bool hasPossibleArchmageExile = CanAnyPossibleArchmage1078ExileActor(board, eligibleMonsters, includeUnplaced: true);
+            if (!hasPossibleCrane && !hasPossibleArchmageExile)
                 return null;
 
             var knownBornTiles = CollectKnownBornTiles(board, tileStops);
@@ -858,8 +876,10 @@ namespace MonsterPathPredictor.Core
                 if (!tm.IsSkillTargetable) continue;
                 if (!board.Contains(tm.LandId)) unplacedSkillTmCount++;
                 if (tm.BornLandId >= 0 && board.Contains(tm.BornLandId)) continue;
-                // Only split teammates that at least one possible Crane can actually hit!
-                if (board.Contains(tm.LandId) && !CanAnyPossibleCraneReachTile(board, eligibleMonsters, difficulty, tm.LandId))
+                // Only split teammates that at least one possible Crane or 1078 Exile can actually hit!
+                if (board.Contains(tm.LandId) &&
+                    !hasPossibleArchmageExile &&
+                    !CanAnyPossibleCraneReachTile(board, eligibleMonsters, difficulty, tm.LandId))
                     continue;
                 unkBornIndices.Add(pi);
             }
@@ -913,7 +933,10 @@ namespace MonsterPathPredictor.Core
                 bornPlayers[pi] = origTm;
             }
 
-            Recurse(0);
+            bool wasInside = s_insideTeammateBornSplit;
+            s_insideTeammateBornSplit = true;
+            try { Recurse(0); }
+            finally { s_insideTeammateBornSplit = wasInside; }
             if (bornSummaries.Count == 0) return null;
             if (bornSummaries.Count == 1) return bornSummaries[0];
 
@@ -1235,7 +1258,8 @@ namespace MonsterPathPredictor.Core
                 skillProvenanceNote: existing?.SkillProvenanceNote,
                 evaluatesAfterCraneTeleport: evaluatesAfterCraneTeleport)
             {
-                SourceMonsterIndex = item.SourceMonsterIndex
+                SourceMonsterIndex = item.SourceMonsterIndex,
+                CustomActionLabel = existing?.CustomActionLabel
             };
         }
 

@@ -786,11 +786,19 @@ namespace MonsterPathPredictor.Runtime
             {
                 if (!CanPublishLocked(entryEpoch)) return;
                 ProbeConsumedSkillMoveTilesLocked();
-                // A later walk can update LastNodeId before this checkpoint is drained.
+                // A later walk can update LastNodeId/TargetNodeId before this checkpoint is drained.
+                // Prefer the in-flight protocol walk target (which tracks End=true destinations too).
                 foreach (var kv in _protocolMoveStepsByPlayer)
                 {
                     if (!snapshotPlayers.TryGetValue(kv.Key, out var player)) continue;
                     player.ProtocolNodeAtReceipt = kv.Value.LastNodeId;
+                    snapshotPlayers[kv.Key] = player;
+                }
+                foreach (var kv in _inFlightProtocolWalkByPlayer)
+                {
+                    if (kv.Value.LayoutGeneration != _layoutGeneration || kv.Value.TargetNodeId < 0) continue;
+                    if (!snapshotPlayers.TryGetValue(kv.Key, out var player)) continue;
+                    player.ProtocolNodeAtReceipt = kv.Value.TargetNodeId;
                     snapshotPlayers[kv.Key] = player;
                 }
                 long snapSeq = EnqueuePresenceEventLocked(
@@ -817,6 +825,24 @@ namespace MonsterPathPredictor.Runtime
                     snapshotModityNums: snapshotModityNums);
                 if (isReplaySnapshotSeek || (snapshotRound > 0 && snapshotRound < Math.Max(_latestQueuedRound, _roundTracker.LastObservedRound)))
                     _pendingCombatSnapshotSeq = snapSeq;
+                // Reset serial-number watermarks at receipt, before replayed lower SNs arrive.
+                if (snapshotRound > 0 && IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen))
+                {
+                    bool backward = snapshotRound < Math.Max(_latestQueuedRound, _roundTracker.LastObservedRound);
+                    if (backward || (isReplaySnapshotSeek && RewindsCompletedMonsterLocked(snapshotRound, snapshotMonsters)))
+                        ResetReplayPlaybackMoveTrackingLocked(snapSeq);
+
+                    // Several checkpoints can arrive before a single drain. Compare each with its
+                    // immediate predecessor and ignore lagging snapshots of a provisional round.
+                    if (backward || snapshotRound >= _completedReplayRound)
+                    {
+                        _completedReplayRound = snapshotRound;
+                        _completedForReplay.Clear();
+                        foreach (var sm in snapshotMonsters)
+                            if (sm.UnitId > 0 && sm.HasActionEnd && sm.ActionEnd)
+                                _completedForReplay[sm.UnitId] = (sm.HeroId, sm.MonsterIndex, sm.UniqueNum);
+                    }
+                }
                 if (room.LandBuffs != null)
                 {
                     int snapLayoutGen = AtomicRead(ref _layoutGeneration);
@@ -922,8 +948,12 @@ namespace MonsterPathPredictor.Runtime
             {
                 if (!CanPublishLocked(entryEpoch)) return;
                 ProbeConsumedSkillMoveTilesLocked();
-                if (isEnd && (_latestQueuedActionStartActorId == 0 || playerId == _latestQueuedActionStartActorId))
+                bool hadPairedRaw5028 = TryDequeueUnpairedRaw5028SeqLocked(playerId, out long rawMoveSeq);
+                if (isEnd && !hadPairedRaw5028 &&
+                    (_latestQueuedActionStartActorId == 0 || playerId == _latestQueuedActionStartActorId))
+                {
                     _queuedMoveEndedActorId = playerId;
+                }
                 long seq = ++_nextEventSeq;
                 if (seq > AtomicRead(ref _latestQueuedMovementSeq)) AtomicWrite(ref _latestQueuedMovementSeq, seq);
                 if (_moveWalkQueue.Count >= MaxQueuedEvents) _moveWalkQueue.Dequeue();
@@ -938,7 +968,14 @@ namespace MonsterPathPredictor.Runtime
                     LayoutGeneration = layoutGen,
                     TimestampSec = recvSec
                 });
-                EnqueueMovePromptClearLocked(playerId, matchRoomId, matchStartTime, matchGen, layoutGen);
+                long maxPromptSeqToClear = hadPairedRaw5028 ? rawMoveSeq : 0L;
+                EnqueueMovePromptClearLocked(
+                    playerId,
+                    matchRoomId,
+                    matchStartTime,
+                    matchGen,
+                    layoutGen,
+                    maxPromptSeqToClear: maxPromptSeqToClear);
             }
         }
 
@@ -1289,10 +1326,15 @@ namespace MonsterPathPredictor.Runtime
             {
                 if (CanPublishLocked(entryEpoch) && IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen))
                 {
-                    if (mv.End && (_latestQueuedActionStartActorId == 0 || mv.PlayerId == _latestQueuedActionStartActorId))
-                        _queuedMoveEndedActorId = mv.PlayerId;
-                    AtomicWrite(ref _latestQueuedMovementSeq, ++_nextEventSeq);
-                    RecordV13MoveS2CStepsLocked(mv, layoutGen, matchRoomId, matchStartTime, matchGen);
+                    if (!IsDuplicateOrStaleRaw5028Locked(mv, layoutGen, ev.Sn))
+                    {
+                        if (mv.End && (_latestQueuedActionStartActorId == 0 || mv.PlayerId == _latestQueuedActionStartActorId))
+                            _queuedMoveEndedActorId = mv.PlayerId;
+                        long moveSeq = ++_nextEventSeq;
+                        AtomicWrite(ref _latestQueuedMovementSeq, moveSeq);
+                        RecordRawMove5028TrackingLocked(mv, moveSeq, layoutGen, ev.Sn);
+                        RecordV13MoveS2CStepsLocked(mv, layoutGen, matchRoomId, matchStartTime, matchGen, ev.Sn);
+                    }
                 }
             }
             if (mv.NodeIds == null || mv.NodeIds.Count == 0) return;

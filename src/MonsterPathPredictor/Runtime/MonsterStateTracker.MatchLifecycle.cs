@@ -273,6 +273,7 @@ namespace MonsterPathPredictor.Runtime
                     if (!isInteractiveReplayJump) _battleRegistry.Reset();
                     ResetReplayMapLocked(snapshotMapIndex, snapshotTransitionVersion);
                     InvalidateDelayedSitesThroughSeqLocked(resetSeq);
+                    ResetReplayPlaybackMoveTrackingLocked(resetSeq);
                 }
                 _heldTransitionRelocations.Clear();
                 _heldTransitionPlaces.Clear();

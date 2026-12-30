@@ -197,6 +197,12 @@ namespace MonsterPathPredictor.Core
         public bool HasLiveAttack { get; set; }
         /// <summary>True when 1071 (孩子王嘎呜) carries high-difficulty passive buff 10711301 (unconditional &lt;=60% HP 3 dmg).</summary>
         public bool Has1071HighDiffPassive { get; set; }
+        /// <summary>Stack count of buff 10781102 (【强化魔法】) on 1078 (果冻大法师): &gt;=2 adds chain lightning, &gt;=5 adds exile.</summary>
+        public int EnhancedMagic1078Stacks { get; set; }
+        /// <summary>True when 1018 (危机统辖安全官) carries Extreme passive buff 10181201 (「戒严」 end-of-turn ranged challenge).</summary>
+        public bool Has1018ExtremeMartialLawPassive { get; set; }
+        /// <summary>True when 1019 (众望所归大院长) carries Extreme passive buff 10191201 (「临界反击」 end-of-turn &lt;50% HP lightning).</summary>
+        public bool Has1019ExtremeCounterPassive { get; set; }
         /// <summary>True when 1026 (天川真梦梓) took a single hit &gt; 20 dmg this round (passive 102611 disables 102601).</summary>
         public bool ActiveSkillDisabledThisRound { get; set; }
     }

@@ -452,6 +452,7 @@ namespace MonsterPathPredictor.Runtime
             public long ClearForPlayerId; // 0 = clear unconditionally
             public long ClearForActionSn; // > 0 = only clear matching ActionSn (R1-M11)
             public ActiveMovePromptKind ClearForKind; // None = any kind; StopOrContinue/Move = kind-scoped (R2-M11)
+            public long MaxPromptSeqToClear; // > 0 = only clear prompts opened at or before this raw 5028 seq
             public long ActorPlayerId;
             public ActiveMovePromptKind Kind;
             public long ActionSn;
@@ -854,7 +855,7 @@ namespace MonsterPathPredictor.Runtime
             }
             // R4-M7: Preserve same-match unreceipted stop-prompt tracking across snapshot boundaries so a delayed
             // unnumbered 5078 from a pre-snapshot stop prompt can NEVER clear a newer post-snapshot prompt!
-            if (_activeMovePrompt.IsActive)
+            if (_activeMovePrompt.IsActive && !IsContinuousWalkPrompt(_activeMovePrompt.ActorPlayerId, _activeMovePrompt.EventSeq, resetSeq))
             {
                 if (_activeMovePrompt.Kind == ActiveMovePromptKind.StopOrContinue && _activeMovePrompt.ActorPlayerId > 0)
                 {
@@ -869,6 +870,18 @@ namespace MonsterPathPredictor.Runtime
                 AtomicWrite(ref _lastAppliedRoundEventSeq, resetSeq);
             }
             _appliedStateRevision++;
+        }
+
+        private bool IsContinuousWalkPrompt(long playerId, long seq, long checkpoint)
+        {
+            if (checkpoint <= 0 || playerId <= 0 || playerId != _continuousReplayActorId ||
+                _latestAcceptedTurnOrRoundBoundarySeq > checkpoint) return false;
+            lock (_eventOrderLock)
+            {
+                return _inFlightProtocolWalkByPlayer.TryGetValue(playerId, out var walk) &&
+                    walk.LayoutGeneration == _layoutGeneration && !walk.IsEnd && walk.EventSeq < seq &&
+                    walk.EventSeq <= checkpoint;
+            }
         }
 
         private void ReadAuthoritativeHpForProjection(
@@ -1048,7 +1061,8 @@ namespace MonsterPathPredictor.Runtime
             //    layout gating, exact ActionSn & PromptKind matching (R2-M11), and cross-round unreceipted tracking (R3-M7)!
             var prevPrompt = _activeMovePrompt;
             if (_activeMovePrompt.IsActive && _latestAcceptedTurnOrRoundBoundarySeq > 0 &&
-                _activeMovePrompt.EventSeq <= _latestAcceptedTurnOrRoundBoundarySeq)
+                _activeMovePrompt.EventSeq <= _latestAcceptedTurnOrRoundBoundarySeq &&
+                !IsContinuousWalkPrompt(_activeMovePrompt.ActorPlayerId, _activeMovePrompt.EventSeq, activeCutoffSeq))
             {
                 if (_activeMovePrompt.Kind == ActiveMovePromptKind.StopOrContinue && _activeMovePrompt.ActorPlayerId > 0)
                 {
@@ -1071,7 +1085,8 @@ namespace MonsterPathPredictor.Runtime
                 bool supersededByBoundary =
                     (activeCutoffSeq > 0 && rec.EventSeq <= activeCutoffSeq) ||
                     (_latestAcceptedTurnOrRoundBoundarySeq > 0 && rec.EventSeq <= _latestAcceptedTurnOrRoundBoundarySeq);
-                if (supersededByBoundary)
+                if (supersededByBoundary && !IsContinuousWalkPrompt(
+                    rec.IsClear ? rec.ClearForPlayerId : rec.ActorPlayerId, rec.EventSeq, activeCutoffSeq))
                 {
                     // R3-M7 + R4-M7: Even if a StopOrContinue open & snapshot/round advance arrive in the same drain,
                     // preserve the unreceipted stop occurrence so a delayed post-boundary unnumbered 5078 won't clear a newer prompt!
@@ -1112,7 +1127,8 @@ namespace MonsterPathPredictor.Runtime
                     bool kindMatches = rec.ClearForKind == ActiveMovePromptKind.None || _activeMovePrompt.Kind == rec.ClearForKind;
                     bool snMatches = rec.ClearForActionSn <= 0 || _activeMovePrompt.ActionSn <= 0 || _activeMovePrompt.ActionSn == rec.ClearForActionSn;
                     bool seqAfterOpen = rec.EventSeq <= 0 || _activeMovePrompt.EventSeq <= 0 || rec.EventSeq > _activeMovePrompt.EventSeq;
-                    if (playerMatches && kindMatches && snMatches && seqAfterOpen)
+                    bool withinMaxClearSeq = rec.MaxPromptSeqToClear <= 0 || _activeMovePrompt.EventSeq <= 0 || _activeMovePrompt.EventSeq <= rec.MaxPromptSeqToClear;
+                    if (playerMatches && kindMatches && snMatches && seqAfterOpen && withinMaxClearSeq)
                     {
                         if (_activeMovePrompt.Kind == ActiveMovePromptKind.StopOrContinue &&
                             rec.ClearForActionSn > 0 &&
@@ -1682,6 +1698,12 @@ namespace MonsterPathPredictor.Runtime
                         kind);
                     return;
                 }
+                // R2-12: Deduplicate rebroadcast positive open prompt SNs so an older rebroadcast 5027/5077
+                // never acquires a fresh EventSeq and overwrites a newer active prompt!
+                if (ev.Sn > 0 && IsDuplicateOpenPromptSnLocked(ev.PlayerId, ev.Sn))
+                {
+                    return;
+                }
                 long seq = ++_nextEventSeq;
                 if (_movePromptQueue.Count >= MaxQueuedEvents) _movePromptQueue.Dequeue();
                 _movePromptQueue.Enqueue(new MovePromptEventRecord
@@ -1707,7 +1729,8 @@ namespace MonsterPathPredictor.Runtime
             int matchGen,
             int layoutGen,
             long clearForActionSn = 0,
-            ActiveMovePromptKind clearForKind = ActiveMovePromptKind.None)
+            ActiveMovePromptKind clearForKind = ActiveMovePromptKind.None,
+            long maxPromptSeqToClear = 0)
         {
             long seq = ++_nextEventSeq;
             if (_movePromptQueue.Count >= MaxQueuedEvents) _movePromptQueue.Dequeue();
@@ -1721,7 +1744,8 @@ namespace MonsterPathPredictor.Runtime
                 IsClear = true,
                 ClearForPlayerId = clearForPlayerId,
                 ClearForActionSn = clearForActionSn,
-                ClearForKind = clearForKind
+                ClearForKind = clearForKind,
+                MaxPromptSeqToClear = maxPromptSeqToClear
             });
         }
 
@@ -1970,7 +1994,7 @@ namespace MonsterPathPredictor.Runtime
 
                 // R4-M7: Preserve same-match unreceipted stop-prompt tracking across snapshots so a delayed
                 // unnumbered 5078 from a pre-snapshot stop prompt can NEVER clear a newer post-snapshot prompt!
-                if (_activeMovePrompt.IsActive)
+                if (_activeMovePrompt.IsActive && !IsContinuousWalkPrompt(_activeMovePrompt.ActorPlayerId, _activeMovePrompt.EventSeq, resetSeq))
                 {
                     if (_activeMovePrompt.Kind == ActiveMovePromptKind.StopOrContinue && _activeMovePrompt.ActorPlayerId > 0)
                     {

@@ -281,6 +281,8 @@ namespace MonsterPathPredictor.Core
         public bool EvaluatesAfterCraneTeleport { get; }
         public IReadOnlyList<LandingThreatDistanceBreakdown> DistanceBreakdowns { get; }
         internal int SourceMonsterIndex { get; set; } = -1;
+        /// <summary>Optional non-pursuit combat label (e.g. "远程挑战" for 107701 or "戒严·远程挑战" for 101812).</summary>
+        internal string CustomActionLabel { get; set; }
 
         /// <summary>Binary-compatible v1.1.6 constructor forwarding overload (R2-M17).</summary>
         public LandingMonsterThreatEntry(
@@ -591,6 +593,14 @@ namespace MonsterPathPredictor.Core
             get => _minDamageLong ?? MinDamage;
             set => _minDamageLong = value < 0L ? 0L : value;
         }
+
+        private bool? _teleportsToBornCertain;
+        /// <summary>True only when EVERY feasible history/exit exiles the actor to Born (independent of damage certainty).</summary>
+        internal bool TeleportsToBornCertain
+        {
+            get => _teleportsToBornCertain ?? (TeleportsToBorn && IsCertain && !IsUncertain);
+            set => _teleportsToBornCertain = TeleportsToBorn && value;
+        }
     }
 
     /// <summary>
@@ -676,6 +686,7 @@ namespace MonsterPathPredictor.Core
         internal bool HasOtherUnresolvedThreats { get; set; }
         internal bool IsPortalLanding { get; set; }
         internal double CraneTeleportProbability { get; set; } = -1.0;
+        internal bool ActorExileCertain { get; set; }
         internal int? EffectiveActorMaxLandingHeal { get; set; }
         internal IReadOnlyList<LandingTileThreatSummary> PortalExitSummaries { get; set; }
 
@@ -838,6 +849,7 @@ namespace MonsterPathPredictor.Core
                 CraneTeleportProbability = CraneTeleportProbability,
                 EffectiveActorMaxLandingHeal = EffectiveActorMaxLandingHeal,
                 PortalExitSummaries = PortalExitSummaries,
+                ActorExileCertain = ActorExileCertain,
                 ExpectedAttackCountMinOverride = ExpectedAttackCountMinOverride,
                 ExpectedAttackCountMaxOverride = ExpectedAttackCountMaxOverride
             };

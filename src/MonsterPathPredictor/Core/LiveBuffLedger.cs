@@ -70,6 +70,9 @@ namespace MonsterPathPredictor.Core
         public int SkillDamageVulnStacks { get; }
         public int SkillDamageFlatReduction { get; }
         public bool HasPartner306ReduceBuff { get; }
+        public int EnhancedMagic1078Stacks { get; }
+        public bool Has1018ExtremeMartialLawPassive { get; }
+        public bool Has1019ExtremeCounterPassive { get; }
 
         /// <summary>
         /// Preserved 9-argument constructor for binary compatibility with precompiled consumers.
@@ -233,7 +236,10 @@ namespace MonsterPathPredictor.Core
             bool hasGawuHighDiffPassiveBuff = false,
             int skillDamageVulnStacks = 0,
             int skillDamageFlatReduction = 0,
-            bool hasPartner306ReduceBuff = false)
+            bool hasPartner306ReduceBuff = false,
+            int enhancedMagic1078Stacks = 0,
+            bool has1018ExtremeMartialLawPassive = false,
+            bool has1019ExtremeCounterPassive = false)
             : this(
                 hasConfirmedData,
                 hasProblemStudent,
@@ -269,6 +275,9 @@ namespace MonsterPathPredictor.Core
             SkillDamageVulnStacks = skillDamageVulnStacks > 0 ? skillDamageVulnStacks : (hasSkillDamageVuln ? 1 : 0);
             SkillDamageFlatReduction = skillDamageFlatReduction > 0 ? skillDamageFlatReduction : 0;
             HasPartner306ReduceBuff = hasPartner306ReduceBuff;
+            EnhancedMagic1078Stacks = enhancedMagic1078Stacks > 0 ? enhancedMagic1078Stacks : 0;
+            Has1018ExtremeMartialLawPassive = has1018ExtremeMartialLawPassive;
+            Has1019ExtremeCounterPassive = has1019ExtremeCounterPassive;
         }
     }
 
@@ -772,6 +781,9 @@ namespace MonsterPathPredictor.Core
             bool hasHero106VirtualLowHp = false;
             int relicShield50060Stacks = 0;
             bool hasPartner306Reduce = false;
+            int enhancedMagic1078Stacks = 0;
+            bool has1018MartialLawPassive = false;
+            bool has1019CounterPassive = false;
 
             foreach (var kv in _byUniqueId)
             {
@@ -799,6 +811,10 @@ namespace MonsterPathPredictor.Core
                 else if (b.BuffId == MonsterDiceModel.BuffIdRelicShieldMinusTwoPerStack_5006001 && b.Progress > 0)
                     relicShield50060Stacks += b.Progress;
                 else if (b.BuffId == MonsterDiceModel.BuffIdPartner306Reduce_3061301) hasPartner306Reduce = true;
+                else if (b.BuffId == MonsterDiceModel.BuffIdEnhancedMagic_10781102 && b.Progress > 0)
+                    enhancedMagic1078Stacks += b.Progress;
+                else if (b.BuffId == MonsterDiceModel.BuffIdMartialLawPassive_10181201) has1018MartialLawPassive = true;
+                else if (b.BuffId == MonsterDiceModel.BuffIdCriticalCounterPassive_10191201) has1019CounterPassive = true;
                 switch (b.BuffId)
                 {
                     case 2101001: ps = true; break;
@@ -862,7 +878,10 @@ namespace MonsterPathPredictor.Core
                 hasGawuHighDiffPassiveBuff: gawuHighDiffPassive,
                 skillDamageVulnStacks: vulnStacks,
                 skillDamageFlatReduction: flatRed,
-                hasPartner306ReduceBuff: hasPartner306Reduce);
+                hasPartner306ReduceBuff: hasPartner306Reduce,
+                enhancedMagic1078Stacks: enhancedMagic1078Stacks,
+                has1018ExtremeMartialLawPassive: has1018MartialLawPassive,
+                has1019ExtremeCounterPassive: has1019CounterPassive);
         }
     }
 

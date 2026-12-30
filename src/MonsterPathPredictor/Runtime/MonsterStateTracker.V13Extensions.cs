@@ -16,9 +16,24 @@ namespace MonsterPathPredictor.Runtime
             public int InitialMovePoint;
             public int LayoutGeneration;
             public int LastNodeId;
+            public int LastFromNodeId;
             public int[] LastPacketNodeIds;
             public long RollEventSeq;
             public bool Valid;
+        }
+
+        private struct InFlightProtocolWalkState
+        {
+            public int TargetNodeId;
+            public int FromNodeId;
+            public int LayoutGeneration;
+            public long EventSeq;
+            public long PacketSn;
+            public bool IsEnd;
+            public bool LastPacketEnd;
+            public bool AwaitingLoopPlayback;
+            public int[] LastPacketNodeIds;
+            public List<int[]> EarlierUnnumberedSegments;
         }
 
         private readonly Dictionary<int, (LandType Type, long Seq)> _protocolLandTypeByLand = new Dictionary<int, (LandType, long)>(16);
@@ -113,6 +128,47 @@ namespace MonsterPathPredictor.Runtime
         private readonly Queue<ProtocolTurnEvent> _v13DiceTurnQueue = new Queue<ProtocolTurnEvent>(16);
         private readonly Dictionary<long, (int Round, int SkillId)> _last1040RecordedCastByMonster = new Dictionary<long, (int, int)>(8);
         private readonly Dictionary<long, ProtocolMoveStepState> _protocolMoveStepsByPlayer = new Dictionary<long, ProtocolMoveStepState>(8);
+        private readonly Dictionary<long, InFlightProtocolWalkState> _inFlightProtocolWalkByPlayer = new Dictionary<long, InFlightProtocolWalkState>(8);
+        private readonly Dictionary<long, Queue<long>> _unpairedRaw5028SeqsByPlayer = new Dictionary<long, Queue<long>>(8);
+        private readonly Dictionary<long, long> _lastSeenRaw5028SnByPlayer = new Dictionary<long, long>(8);
+        private readonly Dictionary<long, HashSet<long>> _seenRaw5028SnsByPlayer = new Dictionary<long, HashSet<long>>(8);
+        private readonly Dictionary<long, HashSet<long>> _seenOpenPromptSnsByPlayer = new Dictionary<long, HashSet<long>>(8);
+        private readonly Dictionary<long, long> _latestWalkSupersedeSeqByPlayer = new Dictionary<long, long>(8);
+        // Receipt can run on another thread. Publish the completed identities under the packet
+        // lock so a same-round rewind can accept its first lower SN before the next drain.
+        private readonly Dictionary<long, (int HeroId, int MonsterIndex, int UniqueNum)> _completedForReplay =
+            new Dictionary<long, (int, int, int)>();
+        private int _completedReplayRound;
+
+        private void PublishCompletedMonsterIdentities()
+        {
+            lock (_eventOrderLock)
+            {
+                if (_pendingCombatSnapshotSeq > _lastDrainedPresenceSeq) return;
+                _completedReplayRound = _roundTracker.EffectiveRoundNumber;
+                _completedForReplay.Clear();
+                foreach (var kv in _lastMonsterIncarnationByUnit)
+                {
+                    if (_roundTracker.HasActedThisRound(kv.Key) ||
+                        (kv.Key == _roundTracker.EffectiveActiveActorId && _roundTracker.HasActiveActorConfirmedActionEnd))
+                        _completedForReplay[kv.Key] = kv.Value;
+                }
+            }
+        }
+
+        private bool RewindsCompletedMonsterLocked(int round, List<SnapshotMonsterExpectation> monsters)
+        {
+            if (round != _completedReplayRound || monsters == null) return false;
+            foreach (var sm in monsters)
+            {
+                if (sm.HasActionEnd && !sm.ActionEnd && _completedForReplay.TryGetValue(sm.UnitId, out var prior) &&
+                    AreIncarnationIdentitiesCompatible(prior, sm.HeroId, sm.MonsterIndex, sm.UniqueNum))
+                    return true;
+            }
+            return false;
+        }
+
+        private long _lastMoveRewindSeq;
         private readonly List<long> _v13TurnOrRoundBoundarySeqsThisDrain = new List<long>(8);
         private int _lastAcceptedRoundAdvanceRound;
         private long _lastAcceptedRoundAdvanceSeq;
@@ -149,6 +205,15 @@ namespace MonsterPathPredictor.Runtime
                 _v13DiceTurnQueue.Clear();
                 _last1040RecordedCastByMonster.Clear();
                 _protocolMoveStepsByPlayer.Clear();
+                _inFlightProtocolWalkByPlayer.Clear();
+                _unpairedRaw5028SeqsByPlayer.Clear();
+                _lastSeenRaw5028SnByPlayer.Clear();
+                _seenRaw5028SnsByPlayer.Clear();
+                _completedForReplay.Clear();
+                _completedReplayRound = 0;
+                _lastMoveRewindSeq = 0;
+                _seenOpenPromptSnsByPlayer.Clear();
+                _latestWalkSupersedeSeqByPlayer.Clear();
                 _lastAcceptedRoundAdvanceRound = 0;
                 _lastAcceptedRoundAdvanceSeq = 0;
                 _knownMonsterHeroIdByUnit.Clear();
@@ -319,6 +384,14 @@ namespace MonsterPathPredictor.Runtime
                 _last1040RecordedCastByMonster.Remove(unitId);
                 if (cutoffSeq <= 0 || (_protocolMoveStepsByPlayer.TryGetValue(unitId, out var ms) && ms.RollEventSeq <= cutoffSeq))
                     _protocolMoveStepsByPlayer.Remove(unitId);
+                if (cutoffSeq <= 0 || (_inFlightProtocolWalkByPlayer.TryGetValue(unitId, out var fw) && fw.EventSeq <= cutoffSeq))
+                    _inFlightProtocolWalkByPlayer.Remove(unitId);
+                if (cutoffSeq <= 0)
+                {
+                    _unpairedRaw5028SeqsByPlayer.Remove(unitId);
+                    _lastSeenRaw5028SnByPlayer.Remove(unitId);
+                    _seenRaw5028SnsByPlayer.Remove(unitId);
+                }
             }
         }
 
@@ -390,7 +463,65 @@ namespace MonsterPathPredictor.Runtime
                     }
                 }
                 _protocolMoveStepsByPlayer.Clear();
+                _inFlightProtocolWalkByPlayer.Clear();
+                _unpairedRaw5028SeqsByPlayer.Clear();
+                _lastSeenRaw5028SnByPlayer.Clear();
+                _seenRaw5028SnsByPlayer.Clear();
+                _completedForReplay.Clear();
+                _completedReplayRound = 0;
+                _lastMoveRewindSeq = 0;
+                _seenOpenPromptSnsByPlayer.Clear();
+                _latestWalkSupersedeSeqByPlayer.Clear();
             }
+        }
+
+        private void ResetReplayPlaybackMoveTrackingLocked(long cutoffSeq = 0)
+        {
+            if (cutoffSeq > 0 && cutoffSeq <= _lastMoveRewindSeq) return;
+            if (cutoffSeq <= 0)
+            {
+                _completedReplayRound = 0;
+                _completedForReplay.Clear();
+            }
+            _lastMoveRewindSeq = cutoffSeq;
+            // A same-round seek may only become apparent at drain time. Do not erase later walks.
+            if (cutoffSeq > 0 && _nextEventSeq > cutoffSeq)
+            {
+                ClearV13MoveStepsBeforeSeqLocked(cutoffSeq);
+                foreach (var queue in _unpairedRaw5028SeqsByPlayer.Values)
+                    while (queue.Count > 0 && queue.Peek() <= cutoffSeq) queue.Dequeue();
+                _lastSeenRaw5028SnByPlayer.Clear();
+                _seenRaw5028SnsByPlayer.Clear();
+                _seenOpenPromptSnsByPlayer.Clear();
+                _latestWalkSupersedeSeqByPlayer.Clear();
+                foreach (var kv in _inFlightProtocolWalkByPlayer)
+                {
+                    _latestWalkSupersedeSeqByPlayer[kv.Key] = kv.Value.EventSeq;
+                    if (kv.Value.PacketSn > 0) _lastSeenRaw5028SnByPlayer[kv.Key] = kv.Value.PacketSn;
+                }
+                return;
+            }
+            _protocolMoveStepsByPlayer.Clear();
+            _inFlightProtocolWalkByPlayer.Clear();
+            _unpairedRaw5028SeqsByPlayer.Clear();
+            _lastSeenRaw5028SnByPlayer.Clear();
+            _seenRaw5028SnsByPlayer.Clear();
+            _seenOpenPromptSnsByPlayer.Clear();
+            _latestWalkSupersedeSeqByPlayer.Clear();
+        }
+
+        private bool IsDuplicateOpenPromptSnLocked(long playerId, long actionSn)
+        {
+            if (playerId <= 0 || actionSn <= 0) return false;
+            if (!_seenOpenPromptSnsByPlayer.TryGetValue(playerId, out var seen) || seen == null)
+            {
+                seen = new HashSet<long>();
+                _seenOpenPromptSnsByPlayer[playerId] = seen;
+            }
+            if (seen.Contains(actionSn)) return true;
+            if (seen.Count >= 64) seen.Clear();
+            seen.Add(actionSn);
+            return false;
         }
 
         private void OnLandTypeChangeNotify(LandTypeChangeS2C msg)
@@ -707,12 +838,22 @@ namespace MonsterPathPredictor.Runtime
         {
             lock (_eventOrderLock)
             {
-                if (!_protocolMoveStepsByPlayer.TryGetValue(id, out var roll) || roll.RollEventSeq > resetSeq) return;
                 int lastNode = player.ProtocolNodeAtReceipt;
                 if (lastNode < 0 && _snapshotPlayers != null && _snapshotPlayers.TryGetValue(id, out var prior))
                     lastNode = prior.NodeId;
-                if (roll.LayoutGeneration != _layoutGeneration || (_snapshotPlayerMapIndex >= 0 && mapIndex != _snapshotPlayerMapIndex) ||
-                    player.NodeId < 0 || (lastNode >= 0 && lastNode != player.NodeId))
+                bool mapMismatch = _snapshotPlayerMapIndex >= 0 && mapIndex != _snapshotPlayerMapIndex;
+                bool posMismatch = player.NodeId < 0 || (lastNode >= 0 && lastNode != player.NodeId);
+
+                if (_inFlightProtocolWalkByPlayer.TryGetValue(id, out var fw) && fw.EventSeq <= resetSeq)
+                {
+                    bool walkMismatch = fw.LayoutGeneration != _layoutGeneration || mapMismatch || posMismatch ||
+                                        (player.NodeId >= 0 && fw.TargetNodeId >= 0 && fw.TargetNodeId != player.NodeId);
+                    if (walkMismatch)
+                        _inFlightProtocolWalkByPlayer.Remove(id);
+                }
+
+                if (!_protocolMoveStepsByPlayer.TryGetValue(id, out var roll) || roll.RollEventSeq > resetSeq) return;
+                if (roll.LayoutGeneration != _layoutGeneration || mapMismatch || posMismatch)
                 {
                     _protocolMoveStepsByPlayer.Remove(id);
                     return;
@@ -758,6 +899,7 @@ namespace MonsterPathPredictor.Runtime
             // V13-R1-M17: Any dice-only turn by another player (even MovePoint == 0!) clears prior turns'
             // consumed-roll tombstones (e.g. P20) so P20's next genuine roll of the same value is never dropped!
             ClearV13MoveStepsBeforeSeqLocked(eventSeq, keepActorId: playerId);
+            _inFlightProtocolWalkByPlayer.Remove(playerId);
             int standLand = -1;
             var ctx = AtomicRead(ref _combatCaptureContext);
             if (ctx != null && ctx.LayoutGeneration == layoutGen && ctx.UnitLandIds != null)
@@ -771,6 +913,7 @@ namespace MonsterPathPredictor.Runtime
                 InitialMovePoint = movePoint,
                 LayoutGeneration = layoutGen,
                 LastNodeId = standLand,
+                LastFromNodeId = -1,
                 LastPacketNodeIds = null,
                 RollEventSeq = eventSeq,
                 Valid = movePoint > 0
@@ -782,7 +925,8 @@ namespace MonsterPathPredictor.Runtime
             int layoutGen,
             long matchRoomId,
             long matchStartTime,
-            int matchGen)
+            int matchGen,
+            long actionSn = 0)
         {
             if (mv == null || mv.PlayerId <= 0) return;
             if (!IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen)) return;
@@ -802,9 +946,10 @@ namespace MonsterPathPredictor.Runtime
             for (int i = 0; i < mv.NodeIds.Count; i++) curPacketNodes[i] = mv.NodeIds[i];
             int firstNode = curPacketNodes[0];
             int lastNode = curPacketNodes[curPacketNodes.Length - 1];
-            // R2-M3: Compare the FULL ordered NodeIds sequence (not just count + endpoints!) so distinct equal-length
-            // loops such as [0,1,2,0] and [0,3,4,0] each consume their own edges while exact retransmissions deduplicate!
-            if (st.LastPacketNodeIds != null &&
+            // R2-M3 + R2-16: When actionSn <= 0 (no SN deduplication), compare the full ordered NodeIds sequence
+            // so exact retransmissions deduplicate; distinct positive SNs already passed SN dedup and may revisit a loop!
+            if (actionSn <= 0 &&
+                st.LastPacketNodeIds != null &&
                 AreIntArraysEqual(st.LastPacketNodeIds, curPacketNodes) &&
                 st.LastNodeId == lastNode)
             {
@@ -813,6 +958,7 @@ namespace MonsterPathPredictor.Runtime
 
             int consumed = 0;
             int prev = st.LastNodeId;
+            int lastFrom = st.LastFromNodeId;
             if (prev < 0)
             {
                 if (curPacketNodes.Length <= 1)
@@ -829,6 +975,7 @@ namespace MonsterPathPredictor.Runtime
                     int nid = curPacketNodes[i];
                     if (nid != prev)
                     {
+                        lastFrom = prev;
                         consumed++;
                         prev = nid;
                     }
@@ -840,6 +987,7 @@ namespace MonsterPathPredictor.Runtime
                 {
                     int nid = curPacketNodes[i];
                     if (nid == prev) continue;
+                    lastFrom = prev;
                     consumed++;
                     prev = nid;
                 }
@@ -850,6 +998,7 @@ namespace MonsterPathPredictor.Runtime
             {
                 st.RemainingSteps = Math.Max(0, st.RemainingSteps - consumed);
                 st.LastNodeId = prev;
+                st.LastFromNodeId = lastFrom;
                 if (st.RemainingSteps <= 0) st.Valid = false;
                 _protocolMoveStepsByPlayer[mv.PlayerId] = st;
             }
@@ -874,30 +1023,226 @@ namespace MonsterPathPredictor.Runtime
                 st.Valid = false;
                 _protocolMoveStepsByPlayer[playerId] = st;
             }
+            if (_inFlightProtocolWalkByPlayer.TryGetValue(playerId, out var fw) && fw.EventSeq <= orderSeq)
+            {
+                _inFlightProtocolWalkByPlayer.Remove(playerId);
+            }
+        }
+
+        private bool IsDuplicateOrStaleRaw5028Locked(MoveS2C mv, int layoutGen, long actionSn)
+        {
+            if (mv == null || mv.PlayerId <= 0) return true;
+            if (actionSn > 0)
+            {
+                if (_seenRaw5028SnsByPlayer.TryGetValue(mv.PlayerId, out var seenSet) && seenSet.Contains(actionSn))
+                    return true;
+                if (_lastSeenRaw5028SnByPlayer.TryGetValue(mv.PlayerId, out long lastSn) && actionSn <= lastSn)
+                    return true;
+            }
+
+            bool hasPrevWalk = _inFlightProtocolWalkByPlayer.TryGetValue(mv.PlayerId, out var prev);
+            if (!hasPrevWalk || prev.LayoutGeneration != layoutGen)
+                return false;
+
+            if (mv.NodeIds == null || mv.NodeIds.Count == 0)
+                return actionSn <= 0 && prev.IsEnd == mv.End;
+
+            if (actionSn <= 0 && prev.IsEnd && !mv.End && prev.EarlierUnnumberedSegments != null)
+            {
+                foreach (var prior in prev.EarlierUnnumberedSegments)
+                {
+                    if (prior.Length != mv.NodeIds.Count) continue;
+                    int i = 0;
+                    while (i < prior.Length && prior[i] == mv.NodeIds[i]) i++;
+                    if (i == prior.Length) return true;
+                }
+            }
+            if (prev.LastPacketEnd != mv.End) return false;
+            if (prev.LastPacketNodeIds == null || prev.LastPacketNodeIds.Length != mv.NodeIds.Count)
+                return false;
+            for (int i = 0; i < prev.LastPacketNodeIds.Length; i++)
+            {
+                if (prev.LastPacketNodeIds[i] != mv.NodeIds[i])
+                    return false;
+            }
+            return actionSn <= 0 || prev.PacketSn == actionSn;
+        }
+
+        private void RecordRawMove5028TrackingLocked(MoveS2C mv, long moveSeq, int layoutGen, long actionSn)
+        {
+            if (mv == null || mv.PlayerId <= 0) return;
+            if (actionSn > 0)
+            {
+                if (!_seenRaw5028SnsByPlayer.TryGetValue(mv.PlayerId, out var seenSet) || seenSet == null)
+                {
+                    seenSet = new HashSet<long>();
+                    _seenRaw5028SnsByPlayer[mv.PlayerId] = seenSet;
+                }
+                if (seenSet.Count >= 64) seenSet.Clear();
+                seenSet.Add(actionSn);
+                if (!_lastSeenRaw5028SnByPlayer.TryGetValue(mv.PlayerId, out long prevLastSn) || actionSn > prevLastSn)
+                    _lastSeenRaw5028SnByPlayer[mv.PlayerId] = actionSn;
+            }
+
+            int[] nodes = null;
+            int targetNodeId = -1;
+            int fromNodeId = -1;
+            if (mv.NodeIds != null && mv.NodeIds.Count > 0)
+            {
+                nodes = new int[mv.NodeIds.Count];
+                for (int i = 0; i < mv.NodeIds.Count; i++) nodes[i] = mv.NodeIds[i];
+                targetNodeId = nodes[nodes.Length - 1];
+                for (int i = nodes.Length - 2; i >= 0; i--)
+                {
+                    if (nodes[i] >= 0 && nodes[i] != targetNodeId)
+                    {
+                        fromNodeId = nodes[i];
+                        break;
+                    }
+                }
+            }
+
+            bool hasPrevWalk = _inFlightProtocolWalkByPlayer.TryGetValue(mv.PlayerId, out var prev);
+            if (targetNodeId >= 0)
+            {
+                int segmentOrigin = -1;
+                List<int[]> earlier = null;
+                if (hasPrevWalk && prev.LayoutGeneration == layoutGen && !prev.IsEnd)
+                {
+                    segmentOrigin = prev.TargetNodeId;
+                    earlier = prev.EarlierUnnumberedSegments;
+                    if (prev.PacketSn <= 0 && prev.LastPacketNodeIds != null)
+                    {
+                        if (earlier == null) earlier = new List<int[]>(4);
+                        if (earlier.Count >= 64) earlier.RemoveAt(0);
+                        earlier.Add(prev.LastPacketNodeIds);
+                    }
+                }
+                else if (_protocolMoveStepsByPlayer.TryGetValue(mv.PlayerId, out var roll) &&
+                         roll.Valid && roll.LayoutGeneration == layoutGen)
+                    segmentOrigin = roll.LastNodeId;
+                if (segmentOrigin < 0)
+                {
+                    var ctx = AtomicRead(ref _combatCaptureContext);
+                    if (ctx != null && ctx.LayoutGeneration == layoutGen && ctx.UnitLandIds != null &&
+                        ctx.UnitLandIds.TryGetValue(mv.PlayerId, out int ctxLand))
+                        segmentOrigin = ctxLand;
+                }
+                if (fromNodeId < 0 && segmentOrigin >= 0 && segmentOrigin != targetNodeId)
+                    fromNodeId = segmentOrigin;
+
+                _inFlightProtocolWalkByPlayer[mv.PlayerId] = new InFlightProtocolWalkState
+                {
+                    TargetNodeId = targetNodeId,
+                    FromNodeId = fromNodeId,
+                    LayoutGeneration = layoutGen,
+                    EventSeq = moveSeq,
+                    PacketSn = actionSn,
+                    IsEnd = mv.End,
+                    LastPacketEnd = mv.End,
+                    EarlierUnnumberedSegments = earlier,
+                    AwaitingLoopPlayback = nodes.Length > 1 && fromNodeId >= 0 &&
+                        (nodes[0] == targetNodeId || segmentOrigin == targetNodeId),
+                    LastPacketNodeIds = nodes
+                };
+            }
+            else if (mv.End && hasPrevWalk && prev.LayoutGeneration == layoutGen && prev.TargetNodeId >= 0)
+            {
+                prev.IsEnd = true;
+                prev.EventSeq = moveSeq;
+                if (actionSn > 0) prev.PacketSn = actionSn;
+                _inFlightProtocolWalkByPlayer[mv.PlayerId] = prev;
+            }
+
+            if (!_latestWalkSupersedeSeqByPlayer.TryGetValue(mv.PlayerId, out long prevSup) || moveSeq > prevSup)
+                _latestWalkSupersedeSeqByPlayer[mv.PlayerId] = moveSeq;
+
+            if (!_unpairedRaw5028SeqsByPlayer.TryGetValue(mv.PlayerId, out var q) || q == null)
+            {
+                q = new Queue<long>(4);
+                _unpairedRaw5028SeqsByPlayer[mv.PlayerId] = q;
+            }
+            if (q.Count >= 16) q.Dequeue();
+            q.Enqueue(moveSeq);
+        }
+
+        private bool TryDequeueUnpairedRaw5028SeqLocked(long playerId, out long rawMoveSeq)
+        {
+            rawMoveSeq = 0;
+            if (playerId <= 0 || !_unpairedRaw5028SeqsByPlayer.TryGetValue(playerId, out var q) || q == null || q.Count == 0)
+                return false;
+            rawMoveSeq = q.Dequeue();
+            if (q.Count == 0) _unpairedRaw5028SeqsByPlayer.Remove(playerId);
+            return rawMoveSeq > 0;
+        }
+
+        internal bool TryGetInFlightProtocolMove(
+            long playerId,
+            int curLayoutGen,
+            out int targetNodeId,
+            out int fromNodeId,
+            out bool isEnd)
+        {
+            targetNodeId = -1;
+            fromNodeId = -1;
+            isEnd = false;
+            if (playerId <= 0) return false;
+            lock (_eventOrderLock)
+            {
+                if (_inFlightProtocolWalkByPlayer.TryGetValue(playerId, out var st) &&
+                    st.LayoutGeneration == curLayoutGen &&
+                    st.TargetNodeId >= 0)
+                {
+                    targetNodeId = st.TargetNodeId;
+                    fromNodeId = st.FromNodeId;
+                    isEnd = st.IsEnd;
+                    return true;
+                }
+                return false;
+            }
+        }
+
+        internal bool TryGetInFlightProtocolMoveTarget(long playerId, int curLayoutGen, out int targetNodeId)
+        {
+            return TryGetInFlightProtocolMove(playerId, curLayoutGen, out targetNodeId, out _, out _);
         }
 
         private void ClearV13MoveStepsBeforeSeqLocked(long boundarySeq, long keepActorId = 0)
         {
-            if (_protocolMoveStepsByPlayer.Count == 0) return;
             if (boundarySeq <= 0 && keepActorId <= 0)
             {
                 _protocolMoveStepsByPlayer.Clear();
+                ResetReplayPlaybackMoveTrackingLocked();
                 return;
             }
-            var toRemove = new List<long>(_protocolMoveStepsByPlayer.Count);
-            foreach (var kv in _protocolMoveStepsByPlayer)
+            if (_protocolMoveStepsByPlayer.Count > 0)
             {
-                // V13-R1-M17: Retain keepActorId's consumed-roll tombstone (!Valid) across duplicate same-actor 1026!
-                if (keepActorId > 0 && kv.Key == keepActorId) continue;
-                if (boundarySeq <= 0 || kv.Value.RollEventSeq <= boundarySeq)
-                    toRemove.Add(kv.Key);
+                var toRemove = new List<long>(_protocolMoveStepsByPlayer.Count);
+                foreach (var kv in _protocolMoveStepsByPlayer)
+                {
+                    // V13-R1-M17: Retain keepActorId's consumed-roll tombstone (!Valid) across duplicate same-actor 1026!
+                    if (keepActorId > 0 && kv.Key == keepActorId) continue;
+                    if (boundarySeq <= 0 || kv.Value.RollEventSeq <= boundarySeq)
+                        toRemove.Add(kv.Key);
+                }
+                for (int i = 0; i < toRemove.Count; i++) _protocolMoveStepsByPlayer.Remove(toRemove[i]);
             }
-            for (int i = 0; i < toRemove.Count; i++) _protocolMoveStepsByPlayer.Remove(toRemove[i]);
+            if (_inFlightProtocolWalkByPlayer.Count > 0)
+            {
+                var toRemoveWalk = new List<long>(_inFlightProtocolWalkByPlayer.Count);
+                foreach (var kv in _inFlightProtocolWalkByPlayer)
+                {
+                    if (keepActorId > 0 && kv.Key == keepActorId) continue;
+                    if (boundarySeq <= 0 || kv.Value.EventSeq <= boundarySeq)
+                        toRemoveWalk.Add(kv.Key);
+                }
+                for (int i = 0; i < toRemoveWalk.Count; i++) _inFlightProtocolWalkByPlayer.Remove(toRemoveWalk[i]);
+            }
         }
 
         private void ClearV13MoveStepsForTurnChangeLocked(long matchRoomId, long matchStartTime, int matchGen, long boundarySeq = 0, long keepActorId = 0)
         {
-            if (_protocolMoveStepsByPlayer.Count == 0) return;
+            if (_protocolMoveStepsByPlayer.Count == 0 && _inFlightProtocolWalkByPlayer.Count == 0) return;
             if (!IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen)) return;
             ClearV13MoveStepsBeforeSeqLocked(boundarySeq, keepActorId);
         }
@@ -907,28 +1252,149 @@ namespace MonsterPathPredictor.Runtime
         internal bool TryGetAtomicProtocolMovePromptSnapshot(int layoutGeneration, out ActiveMovePrompt prompt,
             out int remainingSteps, out int protocolNodeId, out long movementSequence)
         {
+            return TryGetAtomicProtocolMovePromptSnapshot(
+                layoutGeneration, out prompt, out remainingSteps, out protocolNodeId, out _, out movementSequence);
+        }
+
+        internal bool TryGetAtomicProtocolMovePromptSnapshot(int layoutGeneration, out ActiveMovePrompt prompt,
+            out int remainingSteps, out int protocolNodeId, out int protocolFromNodeId, out long movementSequence)
+        {
             lock (_eventOrderLock)
             {
-                prompt = default;
-                remainingSteps = protocolNodeId = -1;
-                movementSequence = _latestQueuedMovementSeq;
-                if (!IsMainThreadOrUnbound() || layoutGeneration != _layoutGeneration ||
-                    _pendingMapLayoutTransition || _movePromptQueue.Count != 0 || _protocolTurnQueue.Count != 0 ||
-                    _v13DiceTurnQueue.Count != 0 || _presenceEventQueue.Count != 0 || !_activeMovePrompt.IsActive)
-                    return false;
-                prompt = _activeMovePrompt;
-                movementSequence = Math.Max(movementSequence, prompt.EventSeq);
-                if (_protocolMoveStepsByPlayer.TryGetValue(prompt.ActorPlayerId, out var roll) &&
-                    roll.LayoutGeneration == layoutGeneration)
+                return TryGetAtomicProtocolMovePromptSnapshotLocked(
+                    layoutGeneration, out prompt, out remainingSteps, out protocolNodeId, out protocolFromNodeId, out movementSequence);
+            }
+        }
+
+        private bool TryGetAtomicProtocolMovePromptSnapshotLocked(int layoutGeneration, out ActiveMovePrompt prompt,
+            out int remainingSteps, out int protocolNodeId, out int protocolFromNodeId, out long movementSequence)
+        {
+            prompt = default;
+            remainingSteps = protocolNodeId = protocolFromNodeId = -1;
+            movementSequence = _latestQueuedMovementSeq;
+            if (!IsMainThreadOrUnbound() || layoutGeneration != _layoutGeneration ||
+                _pendingMapLayoutTransition || _protocolTurnQueue.Count != 0 ||
+                _v13DiceTurnQueue.Count != 0 || _presenceEventQueue.Count != 0 || !_activeMovePrompt.IsActive)
+                return false;
+            var candidate = _activeMovePrompt;
+            foreach (var pending in _movePromptQueue)
+            {
+                // The paired callback for an older segment cannot clear this prompt.
+                if (!pending.IsClear || pending.MaxPromptSeqToClear <= 0 ||
+                    pending.MaxPromptSeqToClear >= candidate.EventSeq) return false;
+            }
+            bool hasActorWalk = _inFlightProtocolWalkByPlayer.TryGetValue(candidate.ActorPlayerId, out var fw) &&
+                                fw.LayoutGeneration == layoutGeneration;
+            bool supersededByCutoff = _latestWalkSupersedeSeqByPlayer.TryGetValue(candidate.ActorPlayerId, out long supSeq) &&
+                                      supSeq > candidate.EventSeq;
+            // Reject prompts superseded by a genuinely newer non-retransmitted 5028 walk segment
+            // (persists even if Place or ThrowDice subsequently removed the in-flight walk entry!).
+            if ((hasActorWalk && fw.EventSeq > candidate.EventSeq) || supersededByCutoff)
+                return false;
+
+            prompt = candidate;
+            movementSequence = Math.Max(movementSequence, prompt.EventSeq);
+            if (_protocolMoveStepsByPlayer.TryGetValue(prompt.ActorPlayerId, out var roll) &&
+                roll.LayoutGeneration == layoutGeneration)
+            {
+                movementSequence = Math.Max(movementSequence, roll.RollEventSeq);
+                if (roll.Valid)
                 {
-                    movementSequence = Math.Max(movementSequence, roll.RollEventSeq);
-                    if (roll.Valid)
+                    remainingSteps = roll.RemainingSteps;
+                    protocolNodeId = roll.LastNodeId;
+                    protocolFromNodeId = roll.LastFromNodeId;
+                }
+            }
+            if (hasActorWalk && protocolFromNodeId < 0 &&
+                (protocolNodeId < 0 || fw.TargetNodeId == protocolNodeId))
+            {
+                if (protocolNodeId < 0) protocolNodeId = fw.TargetNodeId;
+                protocolFromNodeId = fw.FromNodeId;
+            }
+            return true;
+        }
+
+        internal void ReadAtomicLandingProtocolState(
+            int layoutGeneration,
+            long curHeroId,
+            out ActiveMovePrompt prompt,
+            out bool hasPromptSnapshot,
+            out bool hasPendingTeammatePrompt,
+            out int remainingSteps,
+            out int protocolNodeId,
+            out int protocolFromNodeId,
+            out bool hasProtoWalk,
+            out int protoWalkTarget,
+            out int protoWalkFrom,
+            out bool protoWalkIsEnd)
+        {
+            ReadAtomicLandingProtocolState(layoutGeneration, curHeroId, out prompt, out hasPromptSnapshot,
+                out hasPendingTeammatePrompt, out remainingSteps, out protocolNodeId, out protocolFromNodeId,
+                out hasProtoWalk, out protoWalkTarget, out protoWalkFrom, out protoWalkIsEnd, false, out _);
+        }
+
+        internal void ReadAtomicLandingProtocolState(
+            int layoutGeneration, long curHeroId, out ActiveMovePrompt prompt, out bool hasPromptSnapshot,
+            out bool hasPendingTeammatePrompt, out int remainingSteps, out int protocolNodeId,
+            out int protocolFromNodeId, out bool hasProtoWalk, out int protoWalkTarget,
+            out int protoWalkFrom, out bool protoWalkIsEnd, bool visuallyMoving, out bool pendingLoop)
+        {
+            pendingLoop = false;
+            lock (_eventOrderLock)
+            {
+                hasProtoWalk = false;
+                protoWalkTarget = -1;
+                protoWalkFrom = -1;
+                protoWalkIsEnd = false;
+                if (curHeroId > 0 &&
+                    _inFlightProtocolWalkByPlayer.TryGetValue(curHeroId, out var heroWalk) &&
+                    heroWalk.LayoutGeneration == layoutGeneration &&
+                    heroWalk.TargetNodeId >= 0)
+                {
+                    hasProtoWalk = true;
+                    protoWalkTarget = heroWalk.TargetNodeId;
+                    protoWalkFrom = heroWalk.FromNodeId;
+                    protoWalkIsEnd = heroWalk.IsEnd;
+                    if (heroWalk.AwaitingLoopPlayback && visuallyMoving)
                     {
-                        remainingSteps = roll.RemainingSteps;
-                        protocolNodeId = roll.LastNodeId;
+                        heroWalk.AwaitingLoopPlayback = false;
+                        _inFlightProtocolWalkByPlayer[curHeroId] = heroWalk;
+                    }
+                    pendingLoop = heroWalk.AwaitingLoopPlayback;
+                }
+
+                hasPromptSnapshot = TryGetAtomicProtocolMovePromptSnapshotLocked(
+                    layoutGeneration, out prompt, out remainingSteps, out protocolNodeId, out protocolFromNodeId, out _);
+
+                // A raw segment supersedes the old prompt immediately. Its own valid roll
+                // remains usable while the next prompt is in transit or queued.
+                if (!hasPromptSnapshot && hasProtoWalk && !protoWalkIsEnd &&
+                    !_pendingMapLayoutTransition && layoutGeneration == _layoutGeneration &&
+                    _protocolMoveStepsByPlayer.TryGetValue(curHeroId, out var walkRoll) &&
+                    walkRoll.Valid && walkRoll.LayoutGeneration == layoutGeneration &&
+                    walkRoll.LastNodeId == protoWalkTarget)
+                {
+                    remainingSteps = walkRoll.RemainingSteps;
+                    protocolNodeId = protoWalkTarget;
+                    protocolFromNodeId = protoWalkFrom;
+                }
+
+                hasPendingTeammatePrompt = false;
+                if (!hasPromptSnapshot && _activeMovePrompt.IsActive &&
+                    _activeMovePrompt.ActorPlayerId > 0 &&
+                    _activeMovePrompt.ActorPlayerId != _localPlayerId)
+                {
+                    bool supersededByWalk =
+                        (_inFlightProtocolWalkByPlayer.TryGetValue(_activeMovePrompt.ActorPlayerId, out var actorWalk) &&
+                         actorWalk.LayoutGeneration == layoutGeneration &&
+                         actorWalk.EventSeq > _activeMovePrompt.EventSeq) ||
+                        (_latestWalkSupersedeSeqByPlayer.TryGetValue(_activeMovePrompt.ActorPlayerId, out long supSeq) &&
+                         supSeq > _activeMovePrompt.EventSeq);
+                    if (!supersededByWalk)
+                    {
+                        hasPendingTeammatePrompt = true;
                     }
                 }
-                return true;
             }
         }
 

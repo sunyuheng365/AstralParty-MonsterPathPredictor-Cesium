@@ -222,6 +222,13 @@ namespace MonsterPathPredictor.Core
             return specs;
         }
 
+        internal static bool IsOptionalStop(IReadOnlyDictionary<int, TileStopFlags> stops, int node, int born)
+        {
+            return node >= 0 && stops != null && stops.TryGetValue(node, out var flags) &&
+                ((flags & TileStopFlags.OptionalFillingStation) != 0 ||
+                 (node == born && (flags & TileStopFlags.BornTile) != 0));
+        }
+
         /// <summary>
         /// Resolves candidates for an active <c>StopOrContinue</c> (<c>5077</c>) prompt: always includes the
         /// standing tile as <see cref="LandingCandidateKind.CurrentStopPrompt"/>, plus all reachable downstream
@@ -1945,6 +1952,178 @@ namespace MonsterPathPredictor.Core
                 _lastConfirmedFirstRef = firstSearchRef;
                 _lastConfirmedLastRef = lastSearchRef;
             }
+        }
+    }
+
+    /// <summary>
+    /// Pure, engine-neutral mid-walk suppression and idle-card exclusion rules derived directly from
+    /// <c>Core.Unit.CharacterMove</c> (<c>ExecuteMove</c> / <c>Move</c> / <c>GetNextLandId</c> /
+    /// <c>MoveToPositionAsync</c>) and <c>5028 MoveS2C</c> wire semantics.
+    /// </summary>
+    internal static class MidWalkLandingGuard
+    {
+        /// <summary>
+        /// Returns <c>true</c> while a character is physically mid-walk between tiles:
+        /// either <c>CharacterMove.pathQueue</c> still has queued tiles, or the final tile tween
+        /// is in flight (<c>nextStandLand != standLand</c> and <c>GetNextLandId</c> has already set
+        /// the transient self-loop <c>fromLandId == standLand.Id</c> prior to <c>ResetStandLand</c>).
+        /// Returns <c>false</c> immediately on normal arrival, <c>isCancel</c> snap, or <c>SendCharacter</c>.
+        /// </summary>
+        public static bool IsCharacterMovingState(
+            int pathQueueCount,
+            int standLandId,
+            int nextStandLandId,
+            int fromLandId)
+        {
+            if (pathQueueCount > 0) return true;
+            return standLandId >= 0 &&
+                   nextStandLandId >= 0 &&
+                   nextStandLandId != standLandId &&
+                   fromLandId == standLandId;
+        }
+
+        /// <summary>
+        /// Returns <c>true</c> when a <c>5028 MoveS2C</c> segment has already arrived on the wire for
+        /// this actor (including during <c>SwitchCamera()</c> before <c>ExecuteMove</c> populates
+        /// <c>pathQueue</c>) and the character's visual <c>standLand</c> has not yet reached the
+        /// segment's destination node.
+        /// </summary>
+        public static bool IsProtocolWalkInFlight(
+            BoardGraph board,
+            int visualStandId,
+            int protocolTargetNodeId)
+        {
+            if (board == null || visualStandId < 0 || protocolTargetNodeId < 0)
+                return false;
+            if (!board.Contains(protocolTargetNodeId))
+                return false;
+            return protocolTargetNodeId != visualStandId;
+        }
+
+        /// <summary>
+        /// Resolves the authoritative upcoming fork/stop origin and incoming edge while an actor is
+        /// physically mid-walk toward <paramref name="protocolNodeId"/>, avoiding lagging visual
+        /// <c>standLand</c> tiles and <c>CharacterMove.GetNextLandId</c>'s transient self-loop
+        /// (<c>fromLandId == standLand.Id</c>).
+        /// </summary>
+        public static bool TryResolveMidWalkProtocolOrigin(
+            BoardGraph board,
+            int visualStandId,
+            int visualFromLandId,
+            bool forceDir,
+            int protocolNodeId,
+            int protocolFromNodeId,
+            out int resolvedOriginId,
+            out int resolvedFromId)
+        {
+            resolvedOriginId = -1;
+            resolvedFromId = -1;
+            if (board == null || protocolNodeId < 0 || !board.Contains(protocolNodeId))
+                return false;
+
+            resolvedOriginId = protocolNodeId;
+            if (forceDir)
+            {
+                resolvedFromId = -1;
+                return true;
+            }
+
+            if (protocolFromNodeId >= 0 &&
+                protocolFromNodeId != protocolNodeId &&
+                board.IsValidNeighbor(protocolFromNodeId, protocolNodeId))
+            {
+                resolvedFromId = protocolFromNodeId;
+                return true;
+            }
+
+            // Single-step move whose 5028 payload only named the destination tile:
+            // the actor's current visual stand tile is the exact incoming neighbor.
+            if (visualStandId >= 0 &&
+                visualStandId != protocolNodeId &&
+                board.IsValidNeighbor(visualStandId, protocolNodeId))
+            {
+                resolvedFromId = visualStandId;
+                return true;
+            }
+
+            // 1-frame arrival overlap where visual stand already reached protocolNodeId with clean facing.
+            if (visualStandId == protocolNodeId &&
+                visualFromLandId >= 0 &&
+                visualFromLandId != protocolNodeId &&
+                board.IsValidNeighbor(visualFromLandId, protocolNodeId))
+            {
+                resolvedFromId = visualFromLandId;
+                return true;
+            }
+
+            resolvedOriginId = -1;
+            return false;
+        }
+
+        /// <summary>
+        /// Decides whether a confirmed final mid-walk destination (<c>5028 End=true</c>) must be
+        /// evaluated directly through the full landing context (<c>SuppressLandingTileEffects=false</c>)
+        /// so portals, brew heals, and BloodLoss tiles behave identically regardless of idle settings,
+        /// and whether other stationary players' idle cards should be appended alongside it.
+        /// </summary>
+        public static bool ResolveConfirmedWalkDestinationPolicy(
+            bool showLandingThreatHints,
+            bool showIdleAllPlayerThreats,
+            bool hideIdleThreatsOnTeammateMove,
+            long localPlayerId,
+            long currentTurnHeroId,
+            bool hasProjectedDestination,
+            bool protocolWalkIsEnd,
+            out bool appendOtherPlayersIdleCards)
+        {
+            appendOtherPlayersIdleCards = false;
+            if (!showLandingThreatHints || !hasProjectedDestination || !protocolWalkIsEnd || currentTurnHeroId <= 0)
+                return false;
+            bool isTeammateActor = currentTurnHeroId != localPlayerId;
+            appendOtherPlayersIdleCards = showIdleAllPlayerThreats && !(isTeammateActor && hideIdleThreatsOnTeammateMove);
+            return true;
+        }
+
+        /// <summary>
+        /// Resolves whether stationary idle threat cards should be shown when no active choice is
+        /// rendered, whether the moving player should be projected directly onto their protocol
+        /// destination tile (so their landing box stays steady on the true destination rather than
+        /// jumping intermediate tiles or disappearing), and which player ID (if any) must be excluded.
+        /// </summary>
+        public static bool ResolveIdleFallbackPolicy(
+            bool showIdleAllPlayerThreats,
+            bool hideIdleThreatsOnTeammateMove,
+            long localPlayerId,
+            long currentTurnHeroId,
+            bool currentHeroMidWalk,
+            bool hasActiveTeammatePrompt,
+            bool hasProjectedDestination,
+            out long excludePlayerId,
+            out bool useProjectedDestinationForMovingHero)
+        {
+            excludePlayerId = 0L;
+            useProjectedDestinationForMovingHero = false;
+            if (!showIdleAllPlayerThreats)
+                return false;
+
+            bool isTeammateMidWalk = currentHeroMidWalk &&
+                                     currentTurnHeroId > 0 &&
+                                     currentTurnHeroId != localPlayerId;
+            if ((hasActiveTeammatePrompt || isTeammateMidWalk) && hideIdleThreatsOnTeammateMove)
+                return false;
+
+            if (currentHeroMidWalk && currentTurnHeroId > 0)
+            {
+                if (hasProjectedDestination)
+                {
+                    useProjectedDestinationForMovingHero = true;
+                }
+                else
+                {
+                    excludePlayerId = currentTurnHeroId;
+                }
+            }
+            return true;
         }
     }
 }

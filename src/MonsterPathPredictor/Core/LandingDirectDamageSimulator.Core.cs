@@ -25,6 +25,9 @@ namespace MonsterPathPredictor.Core
             return LandingCandidateSpec.GetBrewHealAmount(candidateKind);
         }
 
+        [ThreadStatic]
+        internal static bool ExactProblemStudentMarksOverride;
+
         public static DirectDamageSimulationContext CreateContext(
             BoardGraph board,
             TrackedPlayer actor,
@@ -145,6 +148,10 @@ namespace MonsterPathPredictor.Core
                     HandMax = p.HasHandCardCount ? Math.Max(0, p.HandCardCount) : int.MaxValue,
                     CrimeMin = p.HasCrimeNum ? Math.Max(0, p.CrimeNum) : 0,
                     CrimeMax = (p.HasCrimeNum && p.HasRawCrimeNum && p.HasCompleteBuffInventory) ? Math.Max(0, p.CrimeNum) : int.MaxValue,
+                    CanHaveProblemStudent = ExactProblemStudentMarksOverride
+                        ? p.HasProblemStudentMark
+                        : (p.HasProblemStudentMark || !p.HasCompleteBuffInventory),
+                    MustHaveProblemStudent = p.HasProblemStudentMark,
                     PossibleDead = !initAlive,
                     DirectDamagePossibleDead = false,
                     DirectDamageGuaranteedDead = false
@@ -421,6 +428,7 @@ namespace MonsterPathPredictor.Core
             public readonly bool ActorHasKnownBornFallback;
             public readonly int RequiredOwnSkillMonsterIdx;
             public readonly HashSet<int> RequiredOwnSkillOrigins;
+            public readonly bool RouteByMarks;
             public readonly bool HasCrimeMaskConstraint;
             public readonly uint RequiredCrimePosMask;
             public readonly uint OrigCrimePosMask;
@@ -451,13 +459,15 @@ namespace MonsterPathPredictor.Core
                 bool worldActorMaxPos = false,
                 bool worldActorMinExact = false,
                 bool worldActorMaxExact = false,
-                bool worldHasExtraMinReduction = false)
+                bool worldHasExtraMinReduction = false,
+                bool routeByMarks = false)
             {
                 PlayerTiles = playerTiles;
                 Encounters = encounters;
                 ActorHasKnownBornFallback = actorHasKnownBornFallback;
                 RequiredOwnSkillMonsterIdx = requiredOwnSkillMonsterIdx;
                 RequiredOwnSkillOrigins = requiredOwnSkillOrigins;
+                RouteByMarks = routeByMarks;
                 HasCrimeMaskConstraint = hasCrimeMaskConstraint;
                 RequiredCrimePosMask = requiredCrimePosMask;
                 OrigCrimePosMask = origCrimePosMask;
@@ -551,6 +561,11 @@ namespace MonsterPathPredictor.Core
                     var dps = h.Players[ddIdx];
                     if (!dps.CanBeAlive) continue;
                     bool wantPos = (w.RequiredCrimePosMask & (1u << bit)) != 0u;
+                    if (w.RouteByMarks)
+                    {
+                        if (wantPos ? !dps.CanHaveProblemStudent : dps.MustHaveProblemStudent) return false;
+                        continue;
+                    }
                     if (!dps.CrimeMutated)
                     {
                         bool origPos = (w.OrigCrimePosMask & (1u << bit)) != 0u;
@@ -678,8 +693,21 @@ namespace MonsterPathPredictor.Core
                 double noEncProb = hasExactWeights ? Math.Max(0.0, 1.0 - sumEncProb) : 0.0;
                 bool emitNoEncBranch = hasExactWeights && noEncProb > 1e-12;
 
-                void CreditActorEncounter(DirectDamageHistory targetH, bool actorHit, double encProb)
+                void CreditActorEncounter(DirectDamageHistory targetH, ExternalCombatEncounter contact)
                 {
+                    bool actorHit = contact.ActorHit;
+                    double encProb = contact.Probability;
+                    if (combatAttackerHeroId == MonsterDiceModel.HeroIdActingDean_1019 && hasExactWeights)
+                    {
+                        for (int pi = 0; pi < targetH.Players.Length; pi++)
+                        {
+                            if (pi == 0 ? !actorHit : (contact.GuaranteedTeammateMask & (1UL << (pi - 1))) == 0) continue;
+                            var defender = targetH.Players[pi];
+                            if (!defender.HasPositionUnknown && defender.IsGuaranteedAlive)
+                                targetH.DeanCombatLandId = defender.EffectiveLandId;
+                            break;
+                        }
+                    }
                     if (!recordExpectedAttacks || !actorHit) return;
                     double addMax = hasExactWeights
                         ? 1.0
@@ -755,6 +783,7 @@ namespace MonsterPathPredictor.Core
                         var hNo = hCur.Clone();
                         hNo.ProbabilityWeight = hCur.ProbabilityWeight * noEncProb;
                         hNo.StochasticProb = hCur.StochasticProb * noEncProb;
+                        if (combatAttackerHeroId == MonsterDiceModel.HeroIdActingDean_1019) hNo.DeanCombatLandId = -2;
                         branched.Add(hNo);
                     }
                     double encSplitW = hCur.ProbabilityWeight / encs.Count;
@@ -784,7 +813,7 @@ namespace MonsterPathPredictor.Core
                                 eh.EpistemicPath = AppendEpistemicStep(basePath, hpForkId, hp - 1);
                                 eh.HasWorldUncertainty = true;
                                 eh.ActorCombatPossible = true;
-                                CreditActorEncounter(eh, true, enc.Probability);
+                                CreditActorEncounter(eh, enc);
                                 eh.Players[0].MinHp = hp;
                                 eh.Players[0].MaxHp = hp;
                                 eh.Players[0].HasFiniteMaxHp = true;
@@ -804,7 +833,7 @@ namespace MonsterPathPredictor.Core
                             eh.StochasticProb = sThis;
                             eh.EpistemicPath = basePath;
                             if (enc.ActorHit) eh.ActorCombatPossible = true;
-                            CreditActorEncounter(eh, enc.ActorHit, enc.Probability);
+                            CreditActorEncounter(eh, enc);
                             if (enc.ActorHit)
                             {
                                 if (eh.Players[0].MinHp > 1)
@@ -831,7 +860,7 @@ namespace MonsterPathPredictor.Core
                     bool definiteActorSteal = hasExactWeights && hCur.Players[0].IsGuaranteedAlive;
                     ulong definiteTmSteal = hasExactWeights ? enc.GuaranteedTeammateMask : 0UL;
                     if (enc.ActorHit) hCur.ActorCombatPossible = true;
-                    CreditActorEncounter(hCur, enc.ActorHit, enc.Probability);
+                    CreditActorEncounter(hCur, enc);
                     if (enc.ActorHit)
                     {
                         if (hCur.Players[0].MinHp > 1)
@@ -859,6 +888,7 @@ namespace MonsterPathPredictor.Core
                     var hNo = hCur.Clone();
                     hNo.ProbabilityWeight = hCur.ProbabilityWeight * noEncProb;
                     hNo.StochasticProb = hCur.StochasticProb * noEncProb;
+                    if (combatAttackerHeroId == MonsterDiceModel.HeroIdActingDean_1019) hNo.DeanCombatLandId = -2;
                     branched.Add(hNo);
                 }
                 double splitW = hCur.ProbabilityWeight / encs.Count;
@@ -874,7 +904,7 @@ namespace MonsterPathPredictor.Core
                     eh.StochasticProb = sThis;
                     if (multiForkId > 0) eh.EpistemicPath = AppendEpistemicStep(hCur.EpistemicPath, multiForkId, mi);
                     if (enc.ActorHit) eh.ActorCombatPossible = true;
-                    CreditActorEncounter(eh, enc.ActorHit, enc.Probability);
+                    CreditActorEncounter(eh, enc);
                     bool definiteActorSteal = hasExactWeights && hCur.Players[0].IsGuaranteedAlive;
                     ulong definiteTmSteal = hasExactWeights ? enc.GuaranteedTeammateMask : 0UL;
                     if (enc.ActorHit)
@@ -968,8 +998,14 @@ namespace MonsterPathPredictor.Core
                                     int ddIdx = mw.CrimeMaskDdPlayerIndices[bit];
                                     if (ddIdx < 0 || ddIdx >= hw.Players.Length) continue;
                                     ref var dps = ref hw.Players[ddIdx];
-                                    if (!dps.CanBeAlive || !dps.CrimeMutated) continue;
+                                    if (!dps.CanBeAlive) continue;
                                     bool wantPos = (mw.RequiredCrimePosMask & (1u << bit)) != 0u;
+                                    if (mw.RouteByMarks)
+                                    {
+                                        dps.CanHaveProblemStudent = dps.MustHaveProblemStudent = wantPos;
+                                        continue;
+                                    }
+                                    if (!dps.CrimeMutated) continue;
                                     if (wantPos)
                                     {
                                         if (dps.CrimeMin < 1) dps.CrimeMin = 1;
@@ -1030,6 +1066,12 @@ namespace MonsterPathPredictor.Core
                 if (ps.CrimeMin > 0) ps.CrimeMin--;
                 if (definiteSteal && ps.CrimeMax > 0 && ps.CrimeMax < int.MaxValue) ps.CrimeMax--;
                 if (ps.CrimeMin != prevMin || ps.CrimeMax != prevMax) ps.CrimeMutated = true;
+            }
+            else if (attackerHeroId == MonsterDiceModel.HeroIdSecurityOfficer_1018 && ps.CanHaveProblemStudent)
+            {
+                // 101811 removes 【问题学生】 (Buff 2101001) from the challenged target after combat.
+                ps.MustHaveProblemStudent = false;
+                if (definiteSteal) ps.CanHaveProblemStudent = false;
             }
         }
 
@@ -1649,6 +1691,8 @@ namespace MonsterPathPredictor.Core
                 folded.ActorAnyHit |= o.ActorAnyHit;
                 folded.ActorHasUnboundedDamage |= o.ActorHasUnboundedDamage;
                 folded.ActorCraneAnyHit |= o.ActorCraneAnyHit;
+                folded.ActorExiled &= o.ActorExiled;
+                if (folded.DeanCombatLandId != o.DeanCombatLandId) folded.DeanCombatLandId = -1;
                 folded.ActorCranePossibleLethal |= o.ActorCranePossibleLethal;
                 folded.ActorCraneGuaranteedLethal &= o.ActorCraneGuaranteedLethal;
                 folded.ActorCombatPossible |= o.ActorCombatPossible;
@@ -1703,6 +1747,8 @@ namespace MonsterPathPredictor.Core
                     dst.CrimeMin = Math.Min(dst.CrimeMin, src.CrimeMin);
                     dst.CrimeMax = Math.Max(dst.CrimeMax, src.CrimeMax);
                     dst.CrimeMutated |= src.CrimeMutated;
+                    dst.CanHaveProblemStudent |= src.CanHaveProblemStudent;
+                    dst.MustHaveProblemStudent &= src.MustHaveProblemStudent;
                 }
             }
         }
@@ -1721,6 +1767,7 @@ namespace MonsterPathPredictor.Core
                 a.ActorAnyHit != b.ActorAnyHit ||
                 a.ActorHasUnboundedDamage != b.ActorHasUnboundedDamage ||
                 a.ActorCraneAnyHit != b.ActorCraneAnyHit ||
+                a.ActorExiled != b.ActorExiled || a.DeanCombatLandId != b.DeanCombatLandId ||
                 a.ActorCranePossibleLethal != b.ActorCranePossibleLethal ||
                 a.ActorCraneGuaranteedLethal != b.ActorCraneGuaranteedLethal ||
                 a.ActorCombatPossible != b.ActorCombatPossible ||

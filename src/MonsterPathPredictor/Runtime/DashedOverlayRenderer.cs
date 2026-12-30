@@ -3040,6 +3040,7 @@ namespace MonsterPathPredictor.Runtime
                 a.IsTeammateActor != b.IsTeammateActor ||
                 a.WillBeTeleportedByCrane != b.WillBeTeleportedByCrane ||
                 a.CraneTeleportUncertain != b.CraneTeleportUncertain ||
+                !string.Equals(LandingBadgeFormatter.FormatExileWarning(a), LandingBadgeFormatter.FormatExileWarning(b), StringComparison.Ordinal) ||
                 a.HasAnyDirectDamage != b.HasAnyDirectDamage ||
                 a.TotalDirectDamageMin != b.TotalDirectDamageMin ||
                 a.TotalDirectDamageMax != b.TotalDirectDamageMax ||

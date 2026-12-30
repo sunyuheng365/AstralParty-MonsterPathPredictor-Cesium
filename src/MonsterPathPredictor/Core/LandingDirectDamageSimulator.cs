@@ -24,6 +24,8 @@ namespace MonsterPathPredictor.Core
         public int CrimeMin;
         public int CrimeMax;
         public bool CrimeMutated;
+        public bool CanHaveProblemStudent;
+        public bool MustHaveProblemStudent;
         public bool PossibleDead;
         public bool DirectDamagePossibleDead;
         public bool DirectDamageGuaranteedDead;
@@ -53,6 +55,8 @@ namespace MonsterPathPredictor.Core
                CrimeMin == other.CrimeMin &&
                CrimeMax == other.CrimeMax &&
                CrimeMutated == other.CrimeMutated &&
+               CanHaveProblemStudent == other.CanHaveProblemStudent &&
+               MustHaveProblemStudent == other.MustHaveProblemStudent &&
                PossibleDead == other.PossibleDead &&
                DirectDamagePossibleDead == other.DirectDamagePossibleDead &&
                DirectDamageGuaranteedDead == other.DirectDamageGuaranteedDead;
@@ -80,6 +84,8 @@ namespace MonsterPathPredictor.Core
                 h = (h * 397) ^ CrimeMin;
                 h = (h * 397) ^ CrimeMax;
                 h = (h * 397) ^ (CrimeMutated ? 256 : 0);
+                h = (h * 397) ^ (CanHaveProblemStudent ? 512 : 0);
+                h = (h * 397) ^ (MustHaveProblemStudent ? 1024 : 0);
                 return h;
             }
         }
@@ -125,9 +131,18 @@ namespace MonsterPathPredictor.Core
         public bool HasWorldUncertainty;
         public bool HasAnyUncertainty => HasUncertainty || HasWorldUncertainty;
         public bool HitByCurrentMonster;
+        public double LastStepRangedCombatLo;
+        public double LastStepRangedCombatHi;
+        public bool LastStepRangedCombatLoPos;
+        public bool LastStepRangedCombatHiPos;
+        public bool LastStepRangedCombatLoExact;
+        public bool LastStepRangedCombatHiExact;
         public bool ActorAnyHit;
         public bool ActorHasUnboundedDamage;
         public bool ActorCraneAnyHit;
+        public bool ActorExiled;
+        // -1 unknown, -2 exact no-contact roll, otherwise the Dean's encounter tile.
+        public int DeanCombatLandId = -1;
         public bool ActorCranePossibleLethal;
         public bool ActorCraneGuaranteedLethal;
         public bool ActorCombatPossible;
@@ -162,9 +177,17 @@ namespace MonsterPathPredictor.Core
                 HasUncertainty = HasUncertainty,
                 HasWorldUncertainty = HasWorldUncertainty,
                 HitByCurrentMonster = HitByCurrentMonster,
+                LastStepRangedCombatLo = LastStepRangedCombatLo,
+                LastStepRangedCombatHi = LastStepRangedCombatHi,
+                LastStepRangedCombatLoPos = LastStepRangedCombatLoPos,
+                LastStepRangedCombatHiPos = LastStepRangedCombatHiPos,
+                LastStepRangedCombatLoExact = LastStepRangedCombatLoExact,
+                LastStepRangedCombatHiExact = LastStepRangedCombatHiExact,
                 ActorAnyHit = ActorAnyHit,
                 ActorHasUnboundedDamage = ActorHasUnboundedDamage,
                 ActorCraneAnyHit = ActorCraneAnyHit,
+                ActorExiled = ActorExiled,
+                DeanCombatLandId = DeanCombatLandId,
                 ActorCranePossibleLethal = ActorCranePossibleLethal,
                 ActorCraneGuaranteedLethal = ActorCraneGuaranteedLethal,
                 ActorCombatPossible = ActorCombatPossible,
@@ -202,6 +225,7 @@ namespace MonsterPathPredictor.Core
         public bool AppliesAttentionMark;
         public bool IsUnconditionalLowHpGawu;
         public bool TeleportsToBorn;
+        public bool AnyNonTeleportLeaf;
         public string ConditionNote = string.Empty;
     }
 
@@ -227,6 +251,38 @@ namespace MonsterPathPredictor.Core
         public bool HasUnexpandedUnknownHpInterval;
     }
 
+    internal readonly struct RangedCombatStepBounds
+    {
+        public readonly bool HasThreat;
+        public readonly double MinProb;
+        public readonly double MaxProb;
+        public readonly bool MinPos;
+        public readonly bool MaxPos;
+        public readonly bool MinExact;
+        public readonly bool MaxExact;
+        public readonly string ActionLabel;
+
+        public RangedCombatStepBounds(
+            bool hasThreat,
+            double minProb,
+            double maxProb,
+            bool minPos,
+            bool maxPos,
+            bool minExact,
+            bool maxExact,
+            string actionLabel)
+        {
+            HasThreat = hasThreat;
+            MinProb = minProb < 0.0 ? 0.0 : (minProb > 1.0 ? 1.0 : minProb);
+            MaxProb = maxProb < MinProb ? MinProb : (maxProb > 1.0 ? 1.0 : maxProb);
+            MinPos = minPos || MinProb > 0.0;
+            MaxPos = maxPos || MaxProb > 0.0;
+            MinExact = minExact && MinProb >= 1.0 - 1e-12;
+            MaxExact = maxExact && MaxProb >= 1.0 - 1e-12;
+            ActionLabel = actionLabel ?? string.Empty;
+        }
+    }
+
     internal readonly struct DirectDamageStepFeedback
     {
         public readonly ulong GuaranteedKoTeammateMask;
@@ -243,6 +299,7 @@ namespace MonsterPathPredictor.Core
         public readonly bool PreStepActorHasHp;
         public readonly bool PreStepActorMayHaveShield;
         public readonly IReadOnlyDictionary<int, (int MaxHp, bool MayHaveShield)> PreStepActorBoundsByLand;
+        public readonly RangedCombatStepBounds PreMoveRangedCombat;
 
         public DirectDamageStepFeedback(
             ulong guaranteedKoMask,
@@ -258,7 +315,8 @@ namespace MonsterPathPredictor.Core
             double actorMinAliveProbability = -1.0,
             double actorMaxAliveProbability = -1.0,
             double actorMinAliveGivenActorCombat = -1.0,
-            double actorMinAliveAndHadCombatProbability = 0.0)
+            double actorMinAliveAndHadCombatProbability = 0.0,
+            RangedCombatStepBounds preMoveRangedCombat = default)
         {
             GuaranteedKoTeammateMask = guaranteedKoMask;
             PossibleKoTeammateMask = possibleKoMask;
@@ -280,6 +338,7 @@ namespace MonsterPathPredictor.Core
             PreStepActorHasHp = preStepActorHasHp;
             PreStepActorMayHaveShield = preStepActorMayHaveShield;
             PreStepActorBoundsByLand = preStepActorBoundsByLand;
+            PreMoveRangedCombat = preMoveRangedCombat;
         }
     }
 
@@ -297,6 +356,7 @@ namespace MonsterPathPredictor.Core
         public bool HasUnresolved;
         public int ActorBrewHealApplied;
         public int ActorMaxLandingHeal;
+        public bool ActorExileCertain;
         public bool HasCraneHit;
         public bool CraneWillTeleport;
         public bool CranePossibleTeleport;

@@ -1702,6 +1702,9 @@ namespace MonsterPathPredictor.Runtime
                     LiveAttack = liveAttack,
                     HasLiveAttack = hasLiveAttack,
                     Has1071HighDiffPassive = monsterBuffSummary.HasGawuHighDiffPassiveBuff,
+                    EnhancedMagic1078Stacks = monsterBuffSummary.EnhancedMagic1078Stacks,
+                    Has1018ExtremeMartialLawPassive = monsterBuffSummary.Has1018ExtremeMartialLawPassive,
+                    Has1019ExtremeCounterPassive = monsterBuffSummary.Has1019ExtremeCounterPassive,
                     ActiveSkillDisabledThisRound = IsAzusa1026DisabledThisRound(mid, heroId),
                     IsNormalAggressive = isNormalAggressive,
                     IsThief = isThief,
@@ -2137,6 +2140,7 @@ namespace MonsterPathPredictor.Runtime
             _latestThreatRosterIncomplete = threatRosterIncomplete;
 
             RecordRosterObservations(curLayoutGen, preProjectionRevision, conflictingUnitIds.Count > 0, curActorId, acceptedRound, turnSeq);
+            PublishCompletedMonsterIdentities();
             PublishCombatCaptureContext(players, logicalMonsters, curLayoutGen, curActorId, acceptedRound);
             _snapshotArrowReadsByMonster.Clear();
             RecordUnappliedBundleWatermarks(hpBaselineObservedSeq);
@@ -2742,6 +2746,10 @@ namespace MonsterPathPredictor.Runtime
                     MaxHp = m.LastMaxHp,
                     HasHp = m.LastHasHp,
                     Has1071HighDiffPassive = phBuff.HasGawuHighDiffPassiveBuff,
+                    EnhancedMagic1078Stacks = phBuff.EnhancedMagic1078Stacks,
+                    Has1018ExtremeMartialLawPassive = phBuff.Has1018ExtremeMartialLawPassive,
+                    Has1019ExtremeCounterPassive = phBuff.Has1019ExtremeCounterPassive,
+                    HasCompleteBuffInventory = phHasCompleteBuffs,
                     ActiveSkillDisabledThisRound = IsAzusa1026DisabledThisRound(mid, m.LastHeroId),
                     IsNormalAggressive = m.LastIsNormalAggressive,
                     IsThief = m.LastIsThief,
@@ -2812,7 +2820,8 @@ namespace MonsterPathPredictor.Runtime
                         bool keepOffBoardSkillCaster =
                             aliveUpcomingNonDormant &&
                             (MonsterDiceModel.HasUpcomingModeledActiveSkill(lm.State.HeroId) ||
-                             MonsterDiceModel.HasModeledDirectDamageAbility(lm.State.HeroId));
+                             MonsterDiceModel.HasModeledDirectDamageAbility(lm.State.HeroId) ||
+                             lm.State.HeroId == MonsterDiceModel.HeroIdSecurityOfficer_1018);
                         // R6-H2: Retain identified living upcoming off-board combatants at their exact action rank
                         // EVEN when HasUnresolvedCombatState is true (e.g. unknown move points) so earlier unplaced
                         // Guards still widen HP bounds before subsequent skills (like Pirate), while ALSO setting
@@ -2926,14 +2935,7 @@ namespace MonsterPathPredictor.Runtime
 
         private static bool CanOffBoardCasterTriggerSkillThisTurn(MonsterState st, int difficulty)
         {
-            if (st == null || st.IsDormantSleeping) return false;
-            if (st.HeroId == MonsterDiceModel.HeroIdSwallow_1043)
-                return LandingThreatSkillSimulator.ResolveSwallowCastCertainty(st, difficulty) != SkillCastCertainty.WillNotCast;
-            if (st.HeroId == MonsterDiceModel.HeroIdCrane_1045)
-                return LandingThreatSkillSimulator.ResolveCraneCastCertainty(st, difficulty) != SkillCastCertainty.WillNotCast;
-            if (MonsterDiceModel.HasModeledDirectDamageAbility(st.HeroId))
-                return LandingDirectDamageSimulator.ResolveDirectDamageCastCertainty(st, difficulty) != SkillCastCertainty.WillNotCast;
-            return MonsterDiceModel.HasUpcomingModeledActiveSkill(st.HeroId);
+            return LandingThreatPredictor.CanOffBoardMonsterTriggerSkillOrPassive(st, difficulty);
         }
 
         private static bool ShouldFlagOffBoardMonsterIncomplete(MonsterState st)

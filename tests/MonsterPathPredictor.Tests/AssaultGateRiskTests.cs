@@ -668,6 +668,28 @@ namespace MonsterPathPredictor.Tests
             var r69 = AssaultGateRiskPlanner.EvaluateMonsters(line25, new[] { dupNameA, dupNameB }, cleanSelf, 1, new long[] { 90 });
             Assert.True(r69.ContainsKey(90));
             Assert.Equal(LandingThreatSeverity.Safe, r69[90].Severity);
+
+            // R2 #07: Selected duel on unacted Extreme Acting Dean 1019 at 61/100 HP can drop it <50% and unlock Counter -> Uncertain!
+            var line14 = BuildLineBoard(14);
+            var dean61 = new MonsterState
+            {
+                MonsterId = 190, HeroId = MonsterDiceModel.HeroIdActingDean_1019, CurrentLandId = 1, TurnStartLandId = 1,
+                FromLandId = -1, FrontNodeIds = new[] { 2 }, HasActedThisRound = false,
+                IsNormalAggressive = false, InitiatesMovementCombat = false,
+                HasHp = true, Hp = 61, MaxHp = 100, HasCompleteBuffInventory = true,
+                Has1019ExtremeCounterPassive = true
+            };
+            var actorAt14 = new[]
+            {
+                new TrackedPlayer
+                {
+                    PlayerId = 1, Slot = 0, LandId = 14, IsAlive = true, IsTargetable = true, IsSkillTargetable = true,
+                    CanBeAttacked = true, HasHp = true, Hp = 12, MaxHp = 12, HasCompleteBuffInventory = true
+                }
+            };
+            var r07 = AssaultGateRiskPlanner.EvaluateMonsters(
+                line14, new[] { dean61 }, actorAt14, 1, new long[] { 190 }, mapId: 82012, difficulty: 4);
+            Assert.Equal(LandingThreatSeverity.Uncertain, r07[190].Severity);
         }
 
         [Fact]

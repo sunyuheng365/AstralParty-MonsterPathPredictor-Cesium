@@ -1131,6 +1131,182 @@ namespace MonsterPathPredictor.Core
                 return;
             }
 
+            // 4b. 果冻大法师 (1078) 「位阶魔法」Tier 3 异界放逐 (>=5层 10781102): teleports nearest living skill-targetable player to Born before rolling.
+            if (m.HeroId == MonsterDiceModel.HeroIdJellyArchmage_1078 &&
+                !(m.ActiveSkillCooldownKnown && m.ActiveSkillCooldownRemaining > 0) &&
+                !(m.HasHp && m.Hp <= 0) &&
+                m.CurrentLandId >= 0 && board.Contains(m.CurrentLandId))
+            {
+                bool cdCertainReady = m.ActiveSkillCooldownKnown && m.ActiveSkillCooldownRemaining <= 0;
+                bool tier3Certain = cdCertainReady && m.EnhancedMagic1078Stacks >= MonsterDiceModel.TierMagicExileMinStacks;
+                bool tier3Possible = m.EnhancedMagic1078Stacks >= MonsterDiceModel.TierMagicExileMinStacks || !m.HasCompleteBuffInventory;
+                if (tier3Possible)
+                {
+                    var archDist = BuildDistribution(m.DiceMode, baseAdd, baseDec);
+                    var fwd = ComputeDirectedForwardDistances(board, m.CurrentLandId);
+                    var cands = new List<(int Key, int MinD, int MaxD, bool Guaranteed)>(8);
+                    // Key: -1 = actor, 0..29 = tracked teammate idx, -2 = other untracked living player
+                    var handledIds = new HashSet<long>();
+                    if (actor != null)
+                    {
+                        handledIds.Add(actor.PlayerId);
+                        if (actor.IsSkillTargetable)
+                        {
+                            if (!state.IsActorTeleportDestinationUnknown && actorLandBefore >= 0 && fwd.TryGetValue(actorLandBefore, out int ad))
+                                cands.Add((-1, ad, ad, true));
+                            else if (state.IsActorTeleportDestinationUnknown)
+                                cands.Add((-1, 0, int.MaxValue / 2, false));
+                        }
+                    }
+                    if (trackedTeammates != null)
+                    {
+                        int maxReachD = -1;
+                        foreach (var kv in fwd) if (kv.Value > maxReachD) maxReachD = kv.Value;
+                        for (int ti = 0; ti < trackedTeammates.Count && ti < 30; ti++)
+                        {
+                            var tm = trackedTeammates[ti];
+                            if (tm == null) continue;
+                            handledIds.Add(tm.PlayerId);
+                            if ((state.AliveTeammatesMask & (1UL << ti)) == 0UL || !tm.IsSkillTargetable) continue;
+                            if (state.IsTeammateTeleportDestinationUnknown(ti))
+                            {
+                                cands.Add((ti, 0, int.MaxValue / 2, false));
+                            }
+                            else
+                            {
+                                int tl = ResolvePlayerEffectiveLand(board, tm, tm.LandId, state.IsTeammateTeleported(ti));
+                                if (tl >= 0 && board.Contains(tl))
+                                {
+                                    if (fwd.TryGetValue(tl, out int td))
+                                        cands.Add((ti, td, td, true));
+                                }
+                                else if (maxReachD >= 0)
+                                {
+                                    // Unplaced skill-targetable teammate can occupy any reachable board tile and compete for nearest Exile!
+                                    cands.Add((ti, 0, maxReachD, false));
+                                }
+                            }
+                        }
+                    }
+                    if (allHypotheticalPlayers != null)
+                    {
+                        int maxReachD = -1;
+                        foreach (var kv in fwd) if (kv.Value > maxReachD) maxReachD = kv.Value;
+                        for (int pi = 0; pi < allHypotheticalPlayers.Count; pi++)
+                        {
+                            var p = allHypotheticalPlayers[pi];
+                            if (p == null || handledIds.Contains(p.PlayerId)) continue;
+                            if (!p.IsAlive || (p.HasHp && p.Hp <= 0) || p.IsConfirmedAbsent || p.IsPresenceQuarantined || !p.IsSkillTargetable) continue;
+                            if (p.LandId >= 0 && board.Contains(p.LandId))
+                            {
+                                if (fwd.TryGetValue(p.LandId, out int pd))
+                                    cands.Add((-2, pd, pd, true));
+                            }
+                            else if (maxReachD >= 0)
+                            {
+                                cands.Add((-2, 0, maxReachD, false));
+                            }
+                        }
+                    }
+
+                    if (cands.Count > 0)
+                    {
+                        var winners = new List<(int Key, bool Guaranteed)>(4);
+                        bool anyGuar = false;
+                        for (int a = 0; a < cands.Count; a++)
+                        {
+                            var pa = cands[a];
+                            if (pa.Guaranteed) anyGuar = true;
+                            bool blocked = false;
+                            for (int b = 0; b < cands.Count; b++)
+                            {
+                                if (a == b) continue;
+                                var pb = cands[b];
+                                if (pb.Guaranteed && pb.MaxD < pa.MinD) { blocked = true; break; }
+                            }
+                            if (!blocked) winners.Add((pa.Key, pa.Guaranteed));
+                        }
+
+                        bool needNoExileBranch = !tier3Certain || !anyGuar;
+                        bool anyOtherWinner = false;
+                        for (int wi = 0; wi < winners.Count; wi++)
+                            if (winners[wi].Key == -2) anyOtherWinner = true;
+                        if (anyOtherWinner) needNoExileBranch = true;
+
+                        bool emittedPrimary = false;
+                        if (needNoExileBranch)
+                        {
+                            string noExileProv = BuildProvenance(gainedSwallow, 0, false, state.IsActorTeleported || state.IsActorTeleportDestinationUnknown);
+                            branches.Add(new TurnPreRollBranch(
+                                state, archDist, actorLandBefore, false, false, false, 0u,
+                                hasUnresolvedPreRoll: forceUnresolved || !tier3Certain,
+                                isPrimaryBaseline: allowPrimary, noExileProv, string.Empty,
+                                branchCauseLabel: inheritedSwallowCause ?? "位阶魔法放逐分支",
+                                gainedSwallowHaste: gainedSwallow));
+                            emittedPrimary = true;
+                        }
+
+                        var seenState = new HashSet<SkillSimulationState>();
+                        if (needNoExileBranch) seenState.Add(state);
+                        for (int wi = 0; wi < winners.Count; wi++)
+                        {
+                            int key = winners[wi].Key;
+                            if (key == -2) continue;
+                            uint nextTp = state.TeleportedPlayersBits;
+                            uint nextUnkTm = state.UnknownTeleportTeammatesBits;
+                            bool missingBorn = false;
+                            if (key == -1)
+                            {
+                                bool actorHasBorn = actor != null && actor.BornLandId >= 0 && board.Contains(actor.BornLandId);
+                                nextTp |= 1u;
+                                if (!actorHasBorn)
+                                {
+                                    nextTp = SkillSimulationState.WithActorTeleportDestUnknown(nextTp);
+                                    missingBorn = true;
+                                }
+                            }
+                            else
+                            {
+                                var tm = trackedTeammates[key];
+                                bool tmHasBorn = tm != null && tm.BornLandId >= 0 && board.Contains(tm.BornLandId);
+                                nextTp |= (1u << (key + 1));
+                                if (!tmHasBorn)
+                                {
+                                    nextUnkTm |= (1u << key);
+                                    missingBorn = true;
+                                }
+                            }
+                            var postExile = new SkillSimulationState(
+                                state.AliveTeammatesMask, nextTp, state.SwallowCertainFuture, state.SwallowUncertainFuture,
+                                state.ActorCraneStrikes, state.TeammateCraneStrikeNibbles, nextUnkTm,
+                                state.ActorCraneStrikesMaxRisk, state.ActorUnknownBornCraneTiles, state.ActorUnplacedCraneStrikes,
+                                state.UnplacedTeammateMissedCraneLands);
+                            if (!seenState.Add(postExile)) continue;
+
+                            int actorLandAfter = ResolvePlayerEffectiveLand(board, actor, actorCandidateLandId, postExile.IsActorTeleported);
+                            string exileProv = key == -1
+                                ? "经果冻大法师放逐至出生点后"
+                                : BuildProvenance(gainedSwallow, 0, false, postExile.IsActorTeleported || postExile.IsActorTeleportDestinationUnknown);
+                            bool isPrim = allowPrimary && !emittedPrimary;
+                            emittedPrimary = true;
+                            branches.Add(new TurnPreRollBranch(
+                                postExile, archDist, actorLandAfter,
+                                actorTeleportedThisTurn: false,
+                                actorTeleportUncertainThisTurn: false,
+                                actorTeleportLethalRisk: false,
+                                craneStruckTeammateBits: 0u,
+                                hasUnresolvedPreRoll: forceUnresolved || !tier3Certain || winners.Count > 1 || missingBorn,
+                                isPrimaryBaseline: isPrim,
+                                skillProvenanceNote: exileProv,
+                                craneCasterName: string.Empty,
+                                branchCauseLabel: "果冻大法师异界放逐",
+                                gainedSwallowHaste: gainedSwallow));
+                        }
+                        if (branches.Count > 0) return;
+                    }
+                }
+            }
+
             // 5. All other monsters: apply any swallow haste gained earlier in this monster phase.
             var normalDist = BuildDistribution(m.DiceMode, baseAdd, baseDec);
             string normalProv = BuildProvenance(gainedSwallow, 0, false, state.IsActorTeleported);
@@ -1884,6 +2060,8 @@ namespace MonsterPathPredictor.Core
                     case MonsterDiceModel.HeroIdPirateBoss_1004: return "海盗王嘎呜";
                     case MonsterDiceModel.HeroIdHalberd_1010: return "长戟灵体";
                     case MonsterDiceModel.HeroIdFirecracker_1016: return "爆竹呱呱";
+                    case MonsterDiceModel.HeroIdSecurityOfficer_1018: return "学院安全官";
+                    case MonsterDiceModel.HeroIdActingDean_1019: return "代理院长";
                     case MonsterDiceModel.HeroIdJellyMage_1022: return "果冻巫师";
                     case MonsterDiceModel.HeroIdDreamAzusa_1026: return "天川真梦梓";
                     case MonsterDiceModel.HeroIdLoudmouth_1031: return "大嗓门";
@@ -1898,6 +2076,8 @@ namespace MonsterPathPredictor.Core
                     case MonsterDiceModel.HeroIdToyDino_1072: return "玩具恐龙";
                     case MonsterDiceModel.HeroIdCollectorBear_1073: return "采集小熊";
                     case MonsterDiceModel.HeroIdTrendyMage_1076: return "潮流巫师";
+                    case MonsterDiceModel.HeroIdJellyDuelist_1077: return "果冻决斗者";
+                    case MonsterDiceModel.HeroIdJellyArchmage_1078: return "果冻大法师";
                 }
                 if (m.NameOrdinal > 0) return "未知怪物 " + m.NameOrdinal;
             }
@@ -2129,7 +2309,7 @@ namespace MonsterPathPredictor.Core
             }
         }
 
-        private static MonsterStepDistribution BuildDistribution(MonsterDiceMode mode, long extraAdd, long extraDec)
+        internal static MonsterStepDistribution BuildDistribution(MonsterDiceMode mode, long extraAdd, long extraDec)
         {
             long net = extraAdd - extraDec;
             switch (mode)

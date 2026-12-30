@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using CesiumLoader.SDK.Engine;
 using Core;
 using Core.Unit;
@@ -51,6 +52,12 @@ namespace MonsterPathPredictor.Runtime
             typeof(FairyGUI.EventListener).GetField("_bridge", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo EventBridgeCallback1Field =
             typeof(FairyGUI.EventBridge).GetField("_callback1", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo CharacterMoveField =
+            typeof(Character).GetField("move", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        private static readonly FieldInfo CharacterMovePathQueueField =
+            typeof(CharacterMove).GetField("pathQueue", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        private static readonly FieldInfo CharacterMoveNextStandLandField =
+            typeof(CharacterMove).GetField("nextStandLand", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
         private static FieldInfo _cachedArrowActionSnField;
         private static Type _cachedArrowClosureType;
 
@@ -82,6 +89,391 @@ namespace MonsterPathPredictor.Runtime
         {
             ClearResolvedCacheOnly();
             _generationGuard.Reset();
+        }
+
+        internal static void ClearResolvedCacheForMidWalk()
+        {
+            ClearResolvedCacheOnly();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool ReadCharacterMoveSnapshotNoInline(
+            Character ch,
+            out int pathQueueCount,
+            out int standLandId,
+            out int nextStandLandId,
+            out int fromLandId)
+        {
+            pathQueueCount = 0;
+            standLandId = -1;
+            nextStandLandId = -1;
+            fromLandId = -1;
+            if (ch == null || !UnityObject.IsAlive(ch)) return false;
+
+            var standLand = ch.standLand;
+            if (standLand != null && UnityObject.IsAlive(standLand))
+                standLandId = standLand.Id;
+            fromLandId = ch.fromLandId;
+
+            var move = CharacterMoveField != null ? CharacterMoveField.GetValue(ch) as CharacterMove : null;
+            if (move != null)
+            {
+                if (CharacterMovePathQueueField != null &&
+                    CharacterMovePathQueueField.GetValue(move) is Queue<int> q)
+                {
+                    pathQueueCount = q.Count;
+                }
+                if (CharacterMoveNextStandLandField != null &&
+                    CharacterMoveNextStandLandField.GetValue(move) is UnitLand nextLand &&
+                    nextLand != null && UnityObject.IsAlive(nextLand))
+                {
+                    nextStandLandId = nextLand.Id;
+                }
+            }
+            return true;
+        }
+
+        internal static bool IsCharacterActivelyMoving(Character ch)
+        {
+            try
+            {
+                if (!ReadCharacterMoveSnapshotNoInline(
+                        ch, out int pathQueueCount, out int standLandId, out int nextStandLandId, out int fromLandId))
+                    return false;
+                return MidWalkLandingGuard.IsCharacterMovingState(
+                    pathQueueCount, standLandId, nextStandLandId, fromLandId);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool ReadCurrentTurnHeroMoveStateNoInline(
+            BattleLogic battle,
+            out long curHeroId,
+            out int visualStandLandId,
+            out int visualFromLandId,
+            out bool isVisuallyMoving)
+        {
+            curHeroId = 0L;
+            visualStandLandId = -1;
+            visualFromLandId = -1;
+            isVisuallyMoving = false;
+            if (battle == null) return false;
+            long curPlayerId = battle.curPlayerId;
+            if (curPlayerId <= 0) return false;
+            // Keep the actor identity through camera switches even when the visual object is not bound.
+            curHeroId = curPlayerId;
+            var curPd = battle.GetCurrentPlayer();
+            if (curPd == null) return false;
+            if (curPd.characterType != CharacterType.Hero)
+            {
+                curHeroId = 0L;
+                return false;
+            }
+            var liveChar = curPd.CharacterInst;
+            if (liveChar == null || !UnityObject.IsAlive(liveChar) || liveChar.player == null || liveChar.player.Id != curPlayerId)
+                return false;
+            if (!ReadCharacterMoveSnapshotNoInline(
+                    liveChar, out int pathQueueCount, out int standLandId, out int nextStandLandId, out int fromLandId))
+                return false;
+            visualStandLandId = standLandId;
+            visualFromLandId = fromLandId;
+            isVisuallyMoving = MidWalkLandingGuard.IsCharacterMovingState(
+                pathQueueCount, standLandId, nextStandLandId, fromLandId);
+            return true;
+        }
+
+        internal static bool TryReadCurrentTurnHeroMoveState(
+            BattleLogic battle,
+            out long curHeroId,
+            out int visualStandLandId,
+            out int visualFromLandId,
+            out bool isVisuallyMoving)
+        {
+            curHeroId = 0L;
+            try
+            {
+                return ReadCurrentTurnHeroMoveStateNoInline(
+                    battle, out curHeroId, out visualStandLandId, out visualFromLandId, out isVisuallyMoving);
+            }
+            catch
+            {
+                visualStandLandId = -1;
+                visualFromLandId = -1;
+                isVisuallyMoving = false;
+                return false;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool CollectLegalFirstEdgesByLandIdNoInline(
+            BoardGraph board,
+            int originId,
+            int fromId,
+            bool forceDir)
+        {
+            if (SimpleSingletonProvider<LandManager>.hasInstance)
+            {
+                var lm = SimpleSingletonProvider<LandManager>.inst;
+                var originLand = lm != null ? lm.GetLandById(originId) : null;
+                if (originLand != null && UnityObject.IsAlive(originLand))
+                {
+                    var legal = originLand.CanSelectedLandId(forceDir ? -1 : fromId);
+                    if (legal != null && legal.Count > 0)
+                    {
+                        for (int i = 0; i < legal.Count; i++)
+                        {
+                            int endId = legal[i];
+                            if (board.IsValidNeighbor(originId, endId) && !_firstEdgesScratch.Contains(endId))
+                                _firstEdgesScratch.Add(endId);
+                        }
+                    }
+                }
+            }
+            if (_firstEdgesScratch.Count == 0)
+            {
+                var fallback = forceDir ? board.GetValidNeighbors(originId) : board.GetForwardNeighbors(originId, fromId);
+                for (int i = 0; i < fallback.Count; i++)
+                {
+                    if (!_firstEdgesScratch.Contains(fallback[i])) _firstEdgesScratch.Add(fallback[i]);
+                }
+            }
+            return _firstEdgesScratch.Count > 0;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool ResolveMidWalkActorMetaNoInline(
+            BattleLogic battle,
+            long localPlayerId,
+            IReadOnlyList<TrackedPlayer> players,
+            BoardGraph board,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            out long curPlayerId,
+            out bool isLocalActor,
+            out Character liveChar,
+            out string actorLabel,
+            out int actorBornLandId,
+            out bool actorIgnoresRoadblocks)
+        {
+            curPlayerId = 0L;
+            isLocalActor = false;
+            liveChar = null;
+            actorLabel = string.Empty;
+            actorBornLandId = -1;
+            actorIgnoresRoadblocks = false;
+
+            curPlayerId = battle.curPlayerId;
+            if (curPlayerId <= 0) return false;
+
+            isLocalActor = localPlayerId > 0 && curPlayerId == localPlayerId;
+            if (isLocalActor && SimpleSingletonProvider<GameLogicManager>.hasInstance)
+            {
+                var gm = SimpleSingletonProvider<GameLogicManager>.inst;
+                if (gm != null && gm.account != null && !gm.account.IsSelf(localPlayerId))
+                    isLocalActor = false;
+            }
+
+            TrackedPlayer actorPlayer = FindTrackedPlayer(players, curPlayerId);
+            if (!isLocalActor && (actorPlayer == null || !actorPlayer.IsAlive || actorPlayer.IsConfirmedAbsent || actorPlayer.IsPresenceQuarantined))
+                return false;
+
+            actorBornLandId = actorPlayer != null ? actorPlayer.BornLandId : -1;
+            actorIgnoresRoadblocks = actorPlayer != null && actorPlayer.IgnoresRoadblocks;
+            actorLabel = actorPlayer != null
+                ? (!string.IsNullOrEmpty(actorPlayer.SeatTag) ? actorPlayer.SeatTag : actorPlayer.Name)
+                : string.Empty;
+
+            var curPd = battle.GetCurrentPlayer();
+            liveChar = curPd != null ? curPd.CharacterInst : null;
+            if (liveChar == null || !UnityObject.IsAlive(liveChar) || liveChar.player == null || liveChar.player.Id != curPlayerId)
+                return false;
+
+            if (actorBornLandId < 0)
+                actorBornLandId = ResolveValidatedBornLandId(curPd, curPd.player, board, tileStops);
+            return true;
+        }
+
+        /// <summary>
+        /// While the current hero is physically mid-walk toward an upcoming fork (<c>5027</c>) or
+        /// special stop (<c>5077</c>), computes the exact landing choice candidates directly from the
+        /// protocol-known arrival origin and incoming edge (<paramref name="protocolNodeId"/>,
+        /// <paramref name="protocolFromNodeId"/>, <paramref name="protocolRemainingSteps"/>) so threat
+        /// cards remain visible and rock-solid on their true destinations without jumping along
+        /// intermediate walked tiles.
+        /// </summary>
+        internal static bool TryReadMidWalkProtocolChoice(
+            BoardGraph board,
+            BattleLogic battle,
+            long localPlayerId,
+            IReadOnlyList<TrackedPlayer> players,
+            ActiveMovePrompt activePrompt,
+            int currentLayoutGen,
+            IReadOnlyDictionary<int, TileStopFlags> tileStops,
+            long tileStopRevision,
+            int visualStandId,
+            int visualFromLandId,
+            int protocolRemainingSteps,
+            int protocolNodeId,
+            int protocolFromNodeId,
+            ActiveLandingChoice outChoice,
+            out bool hasActiveTeammatePrompt, bool awaitingPrompt = false)
+        {
+            const ulong MidWalkProtocolFingerprint = 0x4D494457414C4B50UL;
+            hasActiveTeammatePrompt = false;
+            if (outChoice == null) return false;
+            outChoice.Clear();
+            if (board == null || battle == null)
+            {
+                ClearResolvedCacheOnly();
+                return false;
+            }
+
+            try
+            {
+                if (!ResolveMidWalkActorMetaNoInline(
+                        battle, localPlayerId, players, board, tileStops,
+                        out long curPlayerId, out bool isLocalActor, out var liveChar,
+                        out string actorLabel, out int actorBornLandId, out bool actorIgnoresRoadblocks))
+                {
+                    ClearResolvedCacheOnly();
+                    return false;
+                }
+
+                bool hasMatchingPrompt = activePrompt.IsActive &&
+                                         activePrompt.ActorPlayerId == curPlayerId &&
+                                         activePrompt.LayoutGeneration == currentLayoutGen;
+                hasActiveTeammatePrompt = !isLocalActor && (hasMatchingPrompt || awaitingPrompt);
+                if (!hasMatchingPrompt && !awaitingPrompt)
+                {
+                    ClearResolvedCacheOnly();
+                    return false;
+                }
+
+                if (activePrompt.Kind == ActiveMovePromptKind.StopOrContinue ||
+                    (awaitingPrompt && LandingChoiceResolver.IsOptionalStop(tileStops, protocolNodeId, actorBornLandId)))
+                {
+                    int stopOriginId = (protocolNodeId >= 0 && board.Contains(protocolNodeId)) ? protocolNodeId : -1;
+                    if (stopOriginId < 0)
+                    {
+                        ClearResolvedCacheOnly();
+                        return false;
+                    }
+                    int effectiveStopSteps = (protocolRemainingSteps > 0 && protocolRemainingSteps <= 40)
+                        ? protocolRemainingSteps
+                        : 0;
+                    _firstEdgesScratch.Clear();
+                    if (effectiveStopSteps > 0 &&
+                        MidWalkLandingGuard.TryResolveMidWalkProtocolOrigin(
+                            board, visualStandId, visualFromLandId, forceDir: false,
+                            protocolNodeId, protocolFromNodeId,
+                            out int resolvedStopOrigin, out int resolvedStopFrom) &&
+                        resolvedStopOrigin == stopOriginId)
+                    {
+                        CollectLegalFirstEdgesByLandIdNoInline(board, stopOriginId, resolvedStopFrom, forceDir: false);
+                        _firstEdgesScratch.Sort();
+                    }
+                    else
+                    {
+                        // Preserve guaranteed CurrentStopPrompt (Stay) even when remaining budget or incoming edge is unavailable.
+                        effectiveStopSteps = 0;
+                    }
+                    if (MatchesResolvedCache(
+                        board, liveChar, stopOriginId, effectiveStopSteps, activePrompt.ActionSn, _firstEdgesScratch,
+                        0, MidWalkProtocolFingerprint, null, null, tileStopRevision, actorBornLandId,
+                        actorIgnoresRoadblocks, ActiveMovePromptKind.StopOrContinue, !isLocalActor))
+                    {
+                        if (_cachedWasRejected || _cachedSpecResult.Length == 0) return false;
+                        PopulateChoice(outChoice, curPlayerId, !isLocalActor, actorLabel, _cachedSpecResult);
+                        return true;
+                    }
+                    var resolvedStop = LandingChoiceResolver.ResolveStopPromptCandidates(
+                        board, stopOriginId, effectiveStopSteps, _firstEdgesScratch, tileStops, actorBornLandId, actorIgnoresRoadblocks);
+                    if (resolvedStop.Count == 0)
+                    {
+                        CacheChoiceResult(
+                            board, liveChar, stopOriginId, effectiveStopSteps, activePrompt.ActionSn, _firstEdgesScratch,
+                            0, MidWalkProtocolFingerprint, null, null, tileStopRevision, actorBornLandId,
+                            actorIgnoresRoadblocks, ActiveMovePromptKind.StopOrContinue, !isLocalActor,
+                            Array.Empty<LandingCandidateSpec>(), rejected: true);
+                        return false;
+                    }
+                    var stopArr = resolvedStop.ToArray();
+                    CacheChoiceResult(
+                        board, liveChar, stopOriginId, effectiveStopSteps, activePrompt.ActionSn, _firstEdgesScratch,
+                        0, MidWalkProtocolFingerprint, null, null, tileStopRevision, actorBornLandId,
+                        actorIgnoresRoadblocks, ActiveMovePromptKind.StopOrContinue, !isLocalActor,
+                        stopArr, rejected: false);
+                    PopulateChoice(outChoice, curPlayerId, !isLocalActor, actorLabel, stopArr);
+                    return true;
+                }
+
+                bool forceDir = activePrompt.Kind == ActiveMovePromptKind.Move && activePrompt.ForceDir;
+                if (!MidWalkLandingGuard.TryResolveMidWalkProtocolOrigin(
+                        board, visualStandId, visualFromLandId, forceDir,
+                        protocolNodeId, protocolFromNodeId,
+                        out int originId, out int originFromId))
+                {
+                    ClearResolvedCacheOnly();
+                    return false;
+                }
+
+                if (awaitingPrompt || activePrompt.Kind == ActiveMovePromptKind.Move)
+                {
+                    if ((!awaitingPrompt && activePrompt.ActionSn <= 0) || protocolRemainingSteps <= 0 || protocolRemainingSteps > 40)
+                    {
+                        ClearResolvedCacheOnly();
+                        return false;
+                    }
+                    _firstEdgesScratch.Clear();
+                    if (!CollectLegalFirstEdgesByLandIdNoInline(board, originId, originFromId, activePrompt.ForceDir))
+                    {
+                        ClearResolvedCacheOnly();
+                        return false;
+                    }
+                    _firstEdgesScratch.Sort();
+
+                    if (MatchesResolvedCache(
+                        board, liveChar, originId, protocolRemainingSteps, activePrompt.ActionSn, _firstEdgesScratch,
+                        0, MidWalkProtocolFingerprint, null, null, tileStopRevision, actorBornLandId,
+                        actorIgnoresRoadblocks, ActiveMovePromptKind.Move, !isLocalActor))
+                    {
+                        if (_cachedWasRejected || _cachedSpecResult.Length == 0) return false;
+                        PopulateChoice(outChoice, curPlayerId, !isLocalActor, actorLabel, _cachedSpecResult);
+                        return true;
+                    }
+                    var resolvedMove = LandingChoiceResolver.ResolveTeammateMoveCandidates(
+                        board, originId, protocolRemainingSteps, _firstEdgesScratch, tileStops, actorBornLandId, actorIgnoresRoadblocks);
+                    if (resolvedMove.Count == 0)
+                    {
+                        CacheChoiceResult(
+                            board, liveChar, originId, protocolRemainingSteps, activePrompt.ActionSn, _firstEdgesScratch,
+                            0, MidWalkProtocolFingerprint, null, null, tileStopRevision, actorBornLandId,
+                            actorIgnoresRoadblocks, ActiveMovePromptKind.Move, !isLocalActor,
+                            Array.Empty<LandingCandidateSpec>(), rejected: true);
+                        return false;
+                    }
+                    var moveArr = resolvedMove.ToArray();
+                    CacheChoiceResult(
+                        board, liveChar, originId, protocolRemainingSteps, activePrompt.ActionSn, _firstEdgesScratch,
+                        0, MidWalkProtocolFingerprint, null, null, tileStopRevision, actorBornLandId,
+                        actorIgnoresRoadblocks, ActiveMovePromptKind.Move, !isLocalActor,
+                        moveArr, rejected: false);
+                    PopulateChoice(outChoice, curPlayerId, !isLocalActor, actorLabel, moveArr);
+                    return true;
+                }
+
+                ClearResolvedCacheOnly();
+                return false;
+            }
+            catch
+            {
+                ClearResolvedCacheOnly();
+                outChoice.Clear();
+                return false;
+            }
         }
 
         private static void ClearResolvedCacheOnly()
@@ -288,7 +680,8 @@ namespace MonsterPathPredictor.Runtime
             ActiveLandingChoice outChoice,
             int protocolRemainingSteps,
             out bool hasActiveTeammatePrompt,
-            int protocolNodeId = -1)
+            int protocolNodeId = -1,
+            int protocolFromNodeId = -1)
         {
             hasActiveTeammatePrompt = false;
             if (outChoice == null) return false;
@@ -350,6 +743,11 @@ namespace MonsterPathPredictor.Runtime
                     ClearResolvedCacheOnly();
                     return false;
                 }
+                if (IsCharacterActivelyMoving(liveChar))
+                {
+                    ClearResolvedCacheOnly();
+                    return false;
+                }
                 if (actorBornLandId < 0)
                 {
                     actorBornLandId = ResolveValidatedBornLandId(curPd, curPd.player, board, tileStops);
@@ -361,7 +759,7 @@ namespace MonsterPathPredictor.Runtime
                     return TryReadStopOrContinueChoice(
                         board, liveChar, curPlayerId, !isLocalActor, actorLabel,
                         activePrompt.ActionSn, tileStops, tileStopRevision,
-                        actorBornLandId, actorIgnoresRoadblocks, protocolRemainingSteps, protocolNodeId, outChoice);
+                        actorBornLandId, actorIgnoresRoadblocks, protocolRemainingSteps, protocolNodeId, protocolFromNodeId, outChoice);
                 }
 
                 bool localSelectDir = isLocalActor &&
@@ -398,7 +796,7 @@ namespace MonsterPathPredictor.Runtime
                     return TryReadTeammateMoveGraphFallback(
                         board, liveChar, curPlayerId, actorLabel,
                         activePrompt, tileStops, tileStopRevision,
-                        actorBornLandId, actorIgnoresRoadblocks, protocolRemainingSteps, protocolNodeId, outChoice);
+                        actorBornLandId, actorIgnoresRoadblocks, protocolRemainingSteps, protocolNodeId, protocolFromNodeId, outChoice);
                 }
 
                 if (roadMgr == null || !ReferenceEquals(runningChar, liveChar)) { ClearResolvedCacheOnly(); return false; }
@@ -428,9 +826,18 @@ namespace MonsterPathPredictor.Runtime
                 else
                 {
                     // Teammate Move (5027): validate legal exits from CanSelectedLandId(ForceDir ? -1 : fromLandId) (Codex #1).
+                    // R2-19: On same-tile loop arrivals where visual fromLandId is stale, prefer valid protocolFromNodeId.
                     choiceActionSn = activePrompt.ActionSn;
                     hasBoundActionSn = choiceActionSn > 0;
-                    if (!hasBoundActionSn || !CollectLegalFirstEdgesForMove(board, standLand, runningChar, standId, activePrompt.ForceDir))
+                    bool useProtoFrom = !activePrompt.ForceDir &&
+                        protocolNodeId == standId &&
+                        protocolFromNodeId >= 0 &&
+                        protocolFromNodeId != standId &&
+                        board.IsValidNeighbor(protocolFromNodeId, standId);
+                    bool gotEdges = useProtoFrom
+                        ? CollectLegalFirstEdgesByLandIdNoInline(board, standId, protocolFromNodeId, forceDir: false)
+                        : CollectLegalFirstEdgesForMove(board, standLand, runningChar, standId, activePrompt.ForceDir);
+                    if (!hasBoundActionSn || !gotEdges)
                     {
                         ClearResolvedCacheOnly();
                         return false;
@@ -462,7 +869,7 @@ namespace MonsterPathPredictor.Runtime
                         return TryReadTeammateMoveGraphFallback(
                             board, liveChar, curPlayerId, actorLabel,
                             activePrompt, tileStops, tileStopRevision,
-                            actorBornLandId, actorIgnoresRoadblocks, protocolRemainingSteps, protocolNodeId, outChoice);
+                            actorBornLandId, actorIgnoresRoadblocks, protocolRemainingSteps, protocolNodeId, protocolFromNodeId, outChoice);
                     }
                     ClearResolvedCacheOnly();
                     return false;
@@ -575,6 +982,7 @@ namespace MonsterPathPredictor.Runtime
             bool actorIgnoresRoadblocks,
             int protocolRemainingSteps,
             int protocolNodeId,
+            int protocolFromNodeId,
             ActiveLandingChoice outChoice)
         {
             const ulong TeammateGraphFallbackFingerprint = 0x5445414D47524150UL;
@@ -589,7 +997,17 @@ namespace MonsterPathPredictor.Runtime
             if (effCanStep <= 0 || effCanStep > 40) { ClearResolvedCacheOnly(); return false; }
 
             _firstEdgesScratch.Clear();
-            if (!CollectLegalFirstEdgesForMove(board, standLand, liveChar, standId, activePrompt.ForceDir))
+            // R2-19: On same-tile loop arrivals (protocolNodeId == standId) where visual fromLandId is still stale,
+            // prefer the protocol incoming edge (protocolFromNodeId) when it is a valid neighbor of standId!
+            bool useProtocolPredecessor = !activePrompt.ForceDir &&
+                protocolNodeId == standId &&
+                protocolFromNodeId >= 0 &&
+                protocolFromNodeId != standId &&
+                board.IsValidNeighbor(protocolFromNodeId, standId);
+            bool collectedEdges = useProtocolPredecessor
+                ? CollectLegalFirstEdgesByLandIdNoInline(board, standId, protocolFromNodeId, forceDir: false)
+                : CollectLegalFirstEdgesForMove(board, standLand, liveChar, standId, activePrompt.ForceDir);
+            if (!collectedEdges)
             {
                 ClearResolvedCacheOnly();
                 return false;
@@ -641,6 +1059,7 @@ namespace MonsterPathPredictor.Runtime
             bool actorIgnoresRoadblocks,
             int protocolRemainingSteps,
             int protocolNodeId,
+            int protocolFromNodeId,
             ActiveLandingChoice outChoice)
         {
             var standLand = liveChar.standLand;
@@ -648,11 +1067,15 @@ namespace MonsterPathPredictor.Runtime
             if (!ValidatePromptOrigin(board, standId, isTeammate, protocolRemainingSteps, protocolNodeId))
                 return false;
 
-            int canStep = (isTeammate && protocolRemainingSteps > 0) ? protocolRemainingSteps : liveChar.canStep;
+            bool matchingArrival = protocolNodeId == standId;
+            int canStep = matchingArrival && protocolRemainingSteps > 0 ? protocolRemainingSteps : liveChar.canStep;
             _firstEdgesScratch.Clear();
             if (canStep > 0)
             {
-                CollectLegalFirstEdgesForMove(board, standLand, liveChar, standId, forceDir: false);
+                if (matchingArrival && protocolFromNodeId != standId && board.IsValidNeighbor(protocolFromNodeId, standId))
+                    CollectLegalFirstEdgesByLandIdNoInline(board, standId, protocolFromNodeId, forceDir: false);
+                else
+                    CollectLegalFirstEdgesForMove(board, standLand, liveChar, standId, forceDir: false);
                 _firstEdgesScratch.Sort();
             }
 

@@ -36,6 +36,30 @@ namespace MonsterPathPredictor.Core
                     if (m.ActiveSkillCooldownKnown && m.ActiveSkillCooldownRemaining > 0) return SkillCastCertainty.WillNotCast;
                     return SkillCastCertainty.WillCast;
 
+                case MonsterDiceModel.HeroIdActingDean_1019:
+                {
+                    bool extremeConfirmed = m.Has1019ExtremeCounterPassive || difficulty >= MonsterDiceModel.MagicAcademyExtremeDifficulty;
+                    bool extremeInactive = !extremeConfirmed &&
+                        ((difficulty >= 0 && difficulty < MonsterDiceModel.MagicAcademyExtremeDifficulty) || m.HasCompleteBuffInventory);
+                    if (extremeInactive) return SkillCastCertainty.WillNotCast;
+                    if (m.HasHp && m.MaxHp > 0)
+                    {
+                        // >=60% HP cannot cross strictly <50% even after 101911 (-10% MaxHp sugar loss).
+                        if ((long)m.Hp * 10L >= (long)m.MaxHp * 6L) return SkillCastCertainty.WillNotCast;
+                        // <45% HP stays <50% even after 101902 self-summon+absorb (+5% MaxHp).
+                        if ((long)m.Hp * 100L < (long)m.MaxHp * 45L)
+                            return extremeConfirmed ? SkillCastCertainty.WillCast : SkillCastCertainty.Uncertain;
+                        return SkillCastCertainty.Uncertain;
+                    }
+                    return SkillCastCertainty.Uncertain;
+                }
+
+                case MonsterDiceModel.HeroIdJellyDuelist_1077:
+                case MonsterDiceModel.HeroIdJellyArchmage_1078:
+                    // Even a non-displacing cast can change the next highest-HP target.
+                    if (!m.ActiveSkillCooldownKnown) return SkillCastCertainty.Uncertain;
+                    return m.ActiveSkillCooldownRemaining > 0 ? SkillCastCertainty.WillNotCast : SkillCastCertainty.WillCast;
+
                 default:
                     if (m.ActiveSkillCooldownKnown && m.ActiveSkillCooldownRemaining > 0) return SkillCastCertainty.WillNotCast;
                     return SkillCastCertainty.WillCast;
@@ -95,9 +119,17 @@ namespace MonsterPathPredictor.Core
             // R6-M1: Clear any previous monster's transient unplaced-origin bucket and per-monster hit flag!
             for (int hi = 0; hi < ctx.Frontier.Count; hi++)
             {
-                ctx.Frontier[hi].LastUnplacedSkillMonsterIdx = -1;
-                ctx.Frontier[hi].LastUnplacedSkillOrigins = null;
-                ctx.Frontier[hi].HitByCurrentMonster = false;
+                var fh = ctx.Frontier[hi];
+                fh.DeanCombatLandId = -1;
+                fh.LastUnplacedSkillMonsterIdx = -1;
+                fh.LastUnplacedSkillOrigins = null;
+                fh.HitByCurrentMonster = false;
+                fh.LastStepRangedCombatLo = 0.0;
+                fh.LastStepRangedCombatHi = 0.0;
+                fh.LastStepRangedCombatLoPos = false;
+                fh.LastStepRangedCombatHiPos = false;
+                fh.LastStepRangedCombatLoExact = false;
+                fh.LastStepRangedCombatHiExact = false;
             }
             // V13-R1-H1: Capture exact cumulative pre-step actor HP & shield bounds from ctx.Frontier BEFORE
             // advancing this monster (already reflecting landing brew heal + all earlier monsters' skills!).
@@ -153,6 +185,10 @@ namespace MonsterPathPredictor.Core
 
             var castCert = ResolveDirectDamageCastCertainty(monster, ctx.Difficulty);
             if (castCert == SkillCastCertainty.WillNotCast)
+                return BuildStepFeedback(ctx, stepUncertain: false, includeTeammateDirectKo: false, preMaxHp, preHasHp, preMayShield, preBoundsByLand);
+
+            // 101912 (临界反击) fires at end of 1019's turn AFTER movement; handled in AdvanceEndOfTurnDirectDamage101912.
+            if (monster.HeroId == MonsterDiceModel.HeroIdActingDean_1019)
                 return BuildStepFeedback(ctx, stepUncertain: false, includeTeammateDirectKo: false, preMaxHp, preHasHp, preMayShield, preBoundsByLand);
 
             int preTmCount = Math.Min(Math.Max(0, ctx.PlayerMeta.Length - 1), 63);
@@ -242,8 +278,11 @@ namespace MonsterPathPredictor.Core
                     EmitConservativePinataOverflowHits(ctx, acc, nextFrontier, omittedOrigins: omittedPinataOrigins, fixedCasterLandId: -1);
                 }
                 acc.AnyUncertain = true;
+                var unplacedRanged = monster.HeroId == MonsterDiceModel.HeroIdJellyDuelist_1077
+                    ? ReduceRangedCombatStepBounds(nextFrontier, "远程挑战", conservative: true)
+                    : default;
                 CompressFrontier(ctx, nextFrontier);
-                return BuildStepFeedback(ctx, stepUncertain: true, true, preMaxHp, preHasHp, preMayShield, preBoundsByLand);
+                return BuildStepFeedback(ctx, stepUncertain: true, true, preMaxHp, preHasHp, preMayShield, preBoundsByLand, preMoveRangedCombat: unplacedRanged);
             }
 
             DispatchPlacedSkillTransition(ctx, monster, castCert, acc, allHypotheticalPlayers, nextFrontier, ref stepUncertain);
@@ -258,8 +297,11 @@ namespace MonsterPathPredictor.Core
                     acc.WorldHitAllExact = wAllExact;
                 }
             }
+            var placedRanged = monster.HeroId == MonsterDiceModel.HeroIdJellyDuelist_1077
+                ? ReduceRangedCombatStepBounds(nextFrontier, "远程挑战", conservative: ctx.FrontierOverflowUnresolved)
+                : default;
             CompressFrontier(ctx, nextFrontier);
-            return BuildStepFeedback(ctx, stepUncertain, true, preMaxHp, preHasHp, preMayShield, preBoundsByLand);
+            return BuildStepFeedback(ctx, stepUncertain, true, preMaxHp, preHasHp, preMayShield, preBoundsByLand, preMoveRangedCombat: placedRanged);
         }
 
         private static void DispatchPlacedSkillTransition(
@@ -290,6 +332,14 @@ namespace MonsterPathPredictor.Core
             else if (monster.HeroId == MonsterDiceModel.HeroIdCollectorBear_1073)
             {
                 AdvanceCollectorBear1073(ctx, monster, castCert, acc, nextFrontier, ref stepUncertain);
+            }
+            else if (monster.HeroId == MonsterDiceModel.HeroIdJellyDuelist_1077)
+            {
+                AdvanceJellyDuelist1077(ctx, monster, castCert, acc, nextFrontier, ref stepUncertain);
+            }
+            else if (monster.HeroId == MonsterDiceModel.HeroIdJellyArchmage_1078)
+            {
+                AdvanceJellyArchmage1078(ctx, monster, castCert, acc, nextFrontier, ref stepUncertain);
             }
             else
             {
@@ -337,6 +387,9 @@ namespace MonsterPathPredictor.Core
                 LiveAttack = m.LiveAttack,
                 HasLiveAttack = m.HasLiveAttack,
                 Has1071HighDiffPassive = m.Has1071HighDiffPassive,
+                EnhancedMagic1078Stacks = m.EnhancedMagic1078Stacks,
+                Has1018ExtremeMartialLawPassive = m.Has1018ExtremeMartialLawPassive,
+                Has1019ExtremeCounterPassive = m.Has1019ExtremeCounterPassive,
                 ActiveSkillDisabledThisRound = m.ActiveSkillDisabledThisRound
             };
         }
@@ -356,7 +409,8 @@ namespace MonsterPathPredictor.Core
                 return result;
 
             int playerCount = ctx.PlayerMeta != null ? Math.Min(ctx.PlayerMeta.Length, 8) : 0;
-            bool isBear = monster.HeroId == MonsterDiceModel.HeroIdCollectorBear_1073;
+            bool isBear = monster.HeroId == MonsterDiceModel.HeroIdCollectorBear_1073 ||
+                          monster.HeroId == MonsterDiceModel.HeroIdJellyDuelist_1077;
             bool isPinata = monster.HeroId == MonsterDiceModel.HeroIdPinata_1040;
             bool isCrane = monster.HeroId == MonsterDiceModel.HeroIdCrane_1045;
             int actorBorn = (isCrane && ctx.PlayerMeta != null && ctx.PlayerMeta.Length > 0) ? ctx.PlayerMeta[0].BornLandId : -1;
@@ -3296,6 +3350,7 @@ namespace MonsterPathPredictor.Core
                 case MonsterDiceModel.HeroIdGawuKid_1071: return MonsterDiceModel.GawuRange;
                 case MonsterDiceModel.HeroIdToyDino_1072: return MonsterDiceModel.ToyDinoRange;
                 case MonsterDiceModel.HeroIdCollectorBear_1073: return MonsterDiceModel.CollectorBearRange;
+                case MonsterDiceModel.HeroIdJellyDuelist_1077: return MonsterDiceModel.DuelMissileRange;
                 default: return -1;
             }
         }
@@ -3315,6 +3370,9 @@ namespace MonsterPathPredictor.Core
                 case MonsterDiceModel.HeroIdGawuKid_1071: return dist <= MonsterDiceModel.GawuRange;
                 case MonsterDiceModel.HeroIdToyDino_1072: return dist <= MonsterDiceModel.ToyDinoRange;
                 case MonsterDiceModel.HeroIdCollectorBear_1073: return dist <= MonsterDiceModel.CollectorBearRange;
+                case MonsterDiceModel.HeroIdJellyDuelist_1077: return dist <= MonsterDiceModel.DuelMissileRange;
+                case MonsterDiceModel.HeroIdJellyArchmage_1078: return dist > MonsterDiceModel.TierMagicMinExclusiveRange;
+                case MonsterDiceModel.HeroIdActingDean_1019: return dist > MonsterDiceModel.CriticalCounterMinExclusiveRange;
                 default: return true;
             }
         }
@@ -3356,6 +3414,9 @@ namespace MonsterPathPredictor.Core
                 case MonsterDiceModel.HeroIdGawuKid_1071: baseMin = baseMax = MonsterDiceModel.GawuDamage; return;
                 case MonsterDiceModel.HeroIdToyDino_1072: baseMin = baseMax = MonsterDiceModel.ToyDinoDamage; return;
                 case MonsterDiceModel.HeroIdCollectorBear_1073: baseMin = baseMax = MonsterDiceModel.CollectorBearDamage; return;
+                case MonsterDiceModel.HeroIdJellyDuelist_1077: baseMin = baseMax = MonsterDiceModel.DuelMissileDamage; return;
+                case MonsterDiceModel.HeroIdJellyArchmage_1078: baseMin = MonsterDiceModel.TierMagicSummonDamage; baseMax = MonsterDiceModel.TierMagicSummonDamage + MonsterDiceModel.TierMagicLightningDamage + MonsterDiceModel.TierMagicExileDamage; return;
+                case MonsterDiceModel.HeroIdActingDean_1019: baseMin = baseMax = MonsterDiceModel.CriticalCounterDamage; return;
                 default: baseMin = baseMax = 0; return;
             }
         }
@@ -3375,6 +3436,9 @@ namespace MonsterPathPredictor.Core
                 case MonsterDiceModel.HeroIdChaos_1039: return isUncertain ? "冷却/改造待确认" : "全局改造目标";
                 case MonsterDiceModel.HeroIdCrane_1045: return isUncertain ? "难度/冷却待确认·3格内传送" : "3格内传送至出生点";
                 case MonsterDiceModel.HeroIdToyDino_1072: return "2格内全体";
+                case MonsterDiceModel.HeroIdJellyDuelist_1077: return isUncertain ? "冷却待确认·6格内最近+问题学生远程挑战" : "6格内最近(+问题学生远程挑战)";
+                case MonsterDiceModel.HeroIdJellyArchmage_1078: return isUncertain ? "位阶魔法(强化层数/目标待确认)" : "位阶魔法";
+                case MonsterDiceModel.HeroIdActingDean_1019: return isUncertain ? "临界反击(<50%回合末·位置/血量待确认)" : "临界反击(<50%回合末·5格外4格闪电链)";
                 default: return string.Empty;
             }
         }
@@ -3397,6 +3461,10 @@ namespace MonsterPathPredictor.Core
                     skillId = gawuHighConfirmed
                         ? MonsterDiceModel.SkillIdGawuHighDiff_107113
                         : (gawuLowConfirmed ? MonsterDiceModel.SkillIdGawuLowDiff_107111 : 0);
+                }
+                else if (m.HeroId == MonsterDiceModel.HeroIdActingDean_1019)
+                {
+                    skillId = MonsterDiceModel.SkillIdCriticalCounter_101912;
                 }
                 else
                 {
@@ -3492,6 +3560,7 @@ namespace MonsterPathPredictor.Core
             if (isUncertain) acc.AnyUncertain = true;
             if (fromUncertainHistory) acc.AnyHitFromUncertainHistory = true;
             if (teleportsToBorn) acc.TeleportsToBorn = true;
+            else acc.AnyNonTeleportLeaf = true;
             if (appliesAttention) acc.AppliesAttentionMark = true;
             if (isUncondGawu) acc.IsUnconditionalLowHpGawu = true;
             if (isPassThrough) acc.IsPassThrough = true;
@@ -4026,7 +4095,8 @@ namespace MonsterPathPredictor.Core
             out bool minExact,
             out bool maxExact,
             out Dictionary<uint, double> exactSingleWorldMaskWeights,
-            bool conservative = false)
+            bool conservative = false,
+            bool routeByMarks = false)
         {
             minProb = 0.0;
             maxProb = 0.0;
@@ -4059,13 +4129,14 @@ namespace MonsterPathPredictor.Core
                     }
                     var dps = h.Players[ddIdx];
                     if (!dps.CanBeAlive) continue;
-                    if (!dps.CrimeMutated)
+                    if (!routeByMarks && !dps.CrimeMutated)
                     {
                         if ((origCrimeMask & (1u << bit)) != 0u) fixedPosMask |= (1u << bit);
                         continue;
                     }
-                    bool canZ = dps.CrimeMin <= 0;
-                    bool canP = dps.CrimeMax > 0;
+                    bool canZ = routeByMarks ? !dps.MustHaveProblemStudent : dps.CrimeMin <= 0;
+                    // Officers remove existing marks. Only the outer inventory split can add one.
+                    bool canP = routeByMarks ? dps.CanHaveProblemStudent && (origCrimeMask & (1u << bit)) != 0u : dps.CrimeMax > 0;
                     if (canP && !canZ)
                     {
                         fixedPosMask |= (1u << bit);
@@ -4198,7 +4269,8 @@ namespace MonsterPathPredictor.Core
             int preStepActorMaxHp = -1,
             bool preStepActorHasHp = false,
             bool preStepActorMayHaveShield = true,
-            IReadOnlyDictionary<int, (int MaxHp, bool MayHaveShield)> preStepActorBoundsByLand = null)
+            IReadOnlyDictionary<int, (int MaxHp, bool MayHaveShield)> preStepActorBoundsByLand = null,
+            RangedCombatStepBounds preMoveRangedCombat = default)
         {
             ulong guaranteedKo = 0UL;
             ulong possibleKo = 0UL;
@@ -4311,7 +4383,8 @@ namespace MonsterPathPredictor.Core
                 actorMinAliveProb,
                 actorMaxAliveProb,
                 actorMinAliveGivenCombat,
-                actorMinAliveAndHadCombat);
+                actorMinAliveAndHadCombat,
+                preMoveRangedCombat);
         }
 
         public static DirectDamageSimulationResult FinalizeResult(DirectDamageSimulationContext ctx)
@@ -4406,6 +4479,8 @@ namespace MonsterPathPredictor.Core
                 }
                 bool certainHit = !acc.AnyUncertain && hasExactProb && !acc.AnyMiss && hitProb >= 1.0 - 1e-12 && hitProbMin >= 1.0 - 1e-12;
                 bool certain = !uncertain && !acc.AnyMiss && hitProb >= 1.0 - 1e-12 && hitProbMin >= 1.0 - 1e-12;
+                bool teleportsCertain = acc.TeleportsToBorn && !acc.AnyNonTeleportLeaf && !acc.AnyMiss &&
+                    !ctx.FrontierOverflowUnresolved && hitProbMin >= 1.0 - 1e-12;
                 int dist = acc.MinDist == int.MaxValue ? -1 : acc.MinDist;
 
                 res.Entries.Add(new LandingDirectDamageEntry(
@@ -4431,7 +4506,8 @@ namespace MonsterPathPredictor.Core
                     conditionNote: acc.ConditionNote)
                 {
                     SourceMonsterIndex = orderedKeys[ki],
-                    MinDamageLong = acc.MinDmgWhenHitLong == long.MaxValue ? minD : acc.MinDmgWhenHitLong
+                    MinDamageLong = acc.MinDmgWhenHitLong == long.MaxValue ? minD : acc.MinDmgWhenHitLong,
+                    TeleportsToBornCertain = teleportsCertain
                 });
 
                 // V13-R1-L1: Guaranteed 0-damage strikes with no teleport/attention stay informational and do not raise threat!

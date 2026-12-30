@@ -5677,6 +5677,17 @@ namespace MonsterPathPredictor.ReplayCertifier
                 s135.DirectDamageAudit.Skills["trendy1076"].RecordMatch("hitMatch");
                 s135.DirectDamageAudit.Skills["trendy1076"].RecordMatch("hitTieMatch");
                 s135.DirectDamageAudit.Skills["trendy1076"].RecordMatch("negInRange6Safe");
+                var evMissingExtreme = ReportWriter.EvaluateGates(s135, new GateThresholds { RequireAllGates = true });
+                if (evMissingExtreme.DirectDamageGate != GateStatus.InsufficientSample || evMissingExtreme.AllGatesPassed || evMissingExtreme.Passed)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 135-extreme): Gate 5 passed without 1077/1078/1019 coverage ({evMissingExtreme.DirectDamageGate}, all={evMissingExtreme.AllGatesPassed}).");
+                    return 1;
+                }
+                s135.DirectDamageAudit.Skills["duelist1077"].RecordMatch("hitMatch");
+                s135.DirectDamageAudit.Skills["duelist1077"].RecordMatch("negOutOfRange");
+                s135.DirectDamageAudit.Skills["archmage1078"].RecordMatch("hitMatch");
+                s135.DirectDamageAudit.Skills["dean1019"].RecordMatch("hitMatch");
+                s135.DirectDamageAudit.Skills["dean1019"].RecordMatch("negNonExtreme");
                 var evPass = ReportWriter.EvaluateGates(s135, new GateThresholds { RequireAllGates = true });
                 if (evPass.DirectDamageGate != GateStatus.Pass || !evPass.AllGatesPassed || !evPass.Passed)
                 {
@@ -10132,8 +10143,194 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
             }
 
+            // Test 186 (Extreme Magic Academy Gate 5 Direct Damage Audit: 107701, 107801, 101912):
+            {
+                var cat186 = BuildTestCatalog(82012,
+                    "{\"id\":0,\"land_type\":0,\"neighbors\":[1]}," +
+                    "{\"id\":1,\"land_type\":0,\"neighbors\":[0,2]}," +
+                    "{\"id\":2,\"land_type\":0,\"neighbors\":[1,3]}," +
+                    "{\"id\":3,\"land_type\":0,\"neighbors\":[2,4]}," +
+                    "{\"id\":4,\"land_type\":0,\"neighbors\":[3,5]}," +
+                    "{\"id\":5,\"land_type\":0,\"neighbors\":[4,6]}," +
+                    "{\"id\":6,\"land_type\":0,\"neighbors\":[5,7]}," +
+                    "{\"id\":7,\"land_type\":1,\"neighbors\":[6,8]}," +
+                    "{\"id\":8,\"land_type\":0,\"neighbors\":[7,9]}," +
+                    "{\"id\":9,\"land_type\":0,\"neighbors\":[8,10]}," +
+                    "{\"id\":10,\"land_type\":0,\"neighbors\":[9,11]}," +
+                    "{\"id\":11,\"land_type\":0,\"neighbors\":[10,12]}," +
+                    "{\"id\":12,\"land_type\":0,\"neighbors\":[11]}");
+                var dec186 = new StubDecoder();
+                var p4 = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 4, BeBornNodeId = 0, Hp = 12, MaxHp = 12 } };
+                var p6 = new StubUnit { Id = 3, Slot = 2, Hero = new StubHero { HeroId = 103, NodeId = 6, BeBornNodeId = 0, Hp = 12, MaxHp = 12 } };
+                var p7 = new StubUnit { Id = 2, Slot = 1, Hero = new StubHero { HeroId = 102, NodeId = 7, BeBornNodeId = 0, Hp = 12, MaxHp = 12 } };
+                var p7Shield = new StubUnit
+                {
+                    Id = 2,
+                    Slot = 1,
+                    Hero = new StubHero
+                    {
+                        HeroId = 102, NodeId = 7, BeBornNodeId = 0, Hp = 12, MaxHp = 12,
+                        Buffs = new Dictionary<int, object> { [1071] = new StubBuffInfo { UniqueId = 1071, BuffId = MonsterDiceModel.BuffIdSkillDamageInvuln_107 } }
+                    }
+                };
+                var m1077 = new StubUnit { Id = 77, Hero = new StubHero { HeroId = 1077, MonsterType = 11, NodeId = 0, Hp = 30, MaxHp = 30 } };
+                var m1078 = new StubUnit { Id = 78, Hero = new StubHero { HeroId = 1078, MonsterType = 11, NodeId = 0, Hp = 40, MaxHp = 40 } };
+                var m1078TwoStack = new StubUnit
+                {
+                    Id = 78,
+                    Hero = new StubHero
+                    {
+                        HeroId = 1078, MonsterType = 11, NodeId = 0, Hp = 40, MaxHp = 40,
+                        Buffs = new Dictionary<int, object>
+                        {
+                            [7801] = new StubBuffInfo { UniqueId = 7801, BuffId = MonsterDiceModel.BuffIdEnhancedMagic_10781102, Progress = 2 }
+                        }
+                    }
+                };
+                var m1019Low = new StubUnit { Id = 19, Hero = new StubHero { HeroId = 1019, MonsterType = 11, NodeId = 0, Hp = 40, MaxHp = 100 } };
+                var m1019LowAt3 = new StubUnit { Id = 19, Hero = new StubHero { HeroId = 1019, MonsterType = 11, NodeId = 3, Hp = 40, MaxHp = 100 } };
+                var m1019Half = new StubUnit { Id = 19, Hero = new StubHero { HeroId = 1019, MonsterType = 11, NodeId = 0, Hp = 50, MaxHp = 100 } };
+                int run77 = dec186.Register(new StubRunning { Room = new StubRoom { Id = 18601, StartTime = 1700018601, MapId = 82012, Difficulty = 4, MapDifficultyId = 82012, Round = 1, Players = new List<StubUnit> { p4 }, Monsters = new List<StubUnit> { m1077 } } });
+                int run77Far = dec186.Register(new StubRunning { Room = new StubRoom { Id = 18602, StartTime = 1700018602, MapId = 82012, Difficulty = 4, MapDifficultyId = 82012, Round = 1, Players = new List<StubUnit> { p7 }, Monsters = new List<StubUnit> { m1077 } } });
+                int run78 = dec186.Register(new StubRunning { Room = new StubRoom { Id = 18603, StartTime = 1700018603, MapId = 82012, Difficulty = 4, MapDifficultyId = 82012, Round = 1, Players = new List<StubUnit> { p7 }, Monsters = new List<StubUnit> { m1078 } } });
+                int run78Shield2 = dec186.Register(new StubRunning { Room = new StubRoom { Id = 18606, StartTime = 1700018606, MapId = 82012, Difficulty = 4, MapDifficultyId = 82012, Round = 1, Players = new List<StubUnit> { p7Shield }, Monsters = new List<StubUnit> { m1078TwoStack } } });
+                int run78Tie = dec186.Register(new StubRunning { Room = new StubRoom { Id = 18607, StartTime = 1700018607, MapId = 82012, Difficulty = 4, MapDifficultyId = 82012, Round = 1, Players = new List<StubUnit> { p6, p7 }, Monsters = new List<StubUnit> { m1078 } } });
+                int run19Ext = dec186.Register(new StubRunning { Room = new StubRoom { Id = 18604, StartTime = 1700018604, MapId = 82012, Difficulty = 4, MapDifficultyId = 82012, Round = 1, Players = new List<StubUnit> { p7 }, Monsters = new List<StubUnit> { m1019Low } } });
+                int run19Norm = dec186.Register(new StubRunning { Room = new StubRoom { Id = 18605, StartTime = 1700018605, MapId = 82012, Difficulty = 2, MapDifficultyId = 82012, Round = 1, Players = new List<StubUnit> { p7 }, Monsters = new List<StubUnit> { m1019Low } } });
+                int run19Half = dec186.Register(new StubRunning { Room = new StubRoom { Id = 18608, StartTime = 1700018608, MapId = 82012, Difficulty = 4, MapDifficultyId = 82012, Round = 1, Players = new List<StubUnit> { p7 }, Monsters = new List<StubUnit> { m1019Half } } });
+                int run19Close = dec186.Register(new StubRunning { Room = new StubRoom { Id = 18609, StartTime = 1700018609, MapId = 82012, Difficulty = 4, MapDifficultyId = 82012, Round = 1, Players = new List<StubUnit> { p4 }, Monsters = new List<StubUnit> { m1019Low } } });
+                int run19At3 = dec186.Register(new StubRunning { Room = new StubRoom { Id = 18610, StartTime = 1700018610, MapId = 82012, Difficulty = 4, MapDifficultyId = 82012, Round = 1, Players = new List<StubUnit> { p7 }, Monsters = new List<StubUnit> { m1019LowAt3 } } });
+                int act77 = dec186.Register(new StubActionStart { PlayerId = 77 });
+                int cast77 = dec186.Register(new StubUseEffectCard { PlayerId = 77, UseSkill = true, SkillId = 107701, SkillCds = new Dictionary<int, int> { [107701] = 2 } });
+                int dmg77Ok = dec186.Register(new StubAttr { PlayerId = 77, Cause = new StubCause { S = 1, Id = 107701 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, ChangeHp = -2, RealChangeHp = -2, CurrHp = 10, RealHp = 10, MaxHp = 12 } } } });
+                int dmg77Bad = dec186.Register(new StubAttr { PlayerId = 77, Cause = new StubCause { S = 1, Id = 107701 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, ChangeHp = -9, RealChangeHp = -9, CurrHp = 3, RealHp = 3, MaxHp = 12 } } } });
+                int roll77 = dec186.Register(new StubThrowDice { PlayerId = 77 });
+                int act78 = dec186.Register(new StubActionStart { PlayerId = 78 });
+                int cast78 = dec186.Register(new StubUseEffectCard { PlayerId = 78, UseSkill = true, SkillId = 107801, SkillCds = new Dictionary<int, int> { [107801] = 1 } });
+                int dmg78Ok = dec186.Register(new StubAttr { PlayerId = 78, Cause = new StubCause { S = 1, Id = 107801 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 2, Hp = new StubHp { PlayerId = 2, ChangeHp = -2, RealChangeHp = -2, CurrHp = 10, RealHp = 10, MaxHp = 12 } } } });
+                int dmg78Bad = dec186.Register(new StubAttr { PlayerId = 78, Cause = new StubCause { S = 1, Id = 107801 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 2, Hp = new StubHp { PlayerId = 2, ChangeHp = -9, RealChangeHp = -9, CurrHp = 3, RealHp = 3, MaxHp = 12 } } } });
+                int dmg78Shield0 = dec186.Register(new StubAttr { PlayerId = 78, Cause = new StubCause { S = 1, Id = 107801 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 2, Hp = new StubHp { PlayerId = 2, ChangeHp = 0, RealChangeHp = 0, CurrHp = 12, RealHp = 12, MaxHp = 12 } } } });
+                int dmg78Tier2_3 = dec186.Register(new StubAttr { PlayerId = 78, Cause = new StubCause { S = 1, Id = 107801 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 2, Hp = new StubHp { PlayerId = 2, ChangeHp = -3, RealChangeHp = -3, CurrHp = 9, RealHp = 9, MaxHp = 12 } } } });
+                int dmg78TieP6Only = dec186.Register(new StubAttr { PlayerId = 78, Cause = new StubCause { S = 1, Id = 107801 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 3, Hp = new StubHp { PlayerId = 3, ChangeHp = -2, RealChangeHp = -2, CurrHp = 10, RealHp = 10, MaxHp = 12 } } } });
+                int dmg78TieBothRev = dec186.Register(new StubAttr { PlayerId = 78, Cause = new StubCause { S = 1, Id = 107801 }, EffectDatas = new List<StubEffect> {
+                    new StubEffect { PlayerId = 2, Hp = new StubHp { PlayerId = 2, ChangeHp = -2, RealChangeHp = -2, CurrHp = 10, RealHp = 10, MaxHp = 12 } },
+                    new StubEffect { PlayerId = 3, Hp = new StubHp { PlayerId = 3, ChangeHp = -2, RealChangeHp = -2, CurrHp = 10, RealHp = 10, MaxHp = 12 } }
+                } });
+                int roll78 = dec186.Register(new StubThrowDice { PlayerId = 78 });
+                int act19 = dec186.Register(new StubActionStart { PlayerId = 19 });
+                int mv19To3 = dec186.Register(new StubMove { PlayerId = 19, NodeIds = new[] { 0, 1, 2, 3 }, End = true });
+                int mv19To0 = dec186.Register(new StubMove { PlayerId = 19, NodeIds = new[] { 3, 2, 1, 0 }, End = true });
+                int dmg19Ok = dec186.Register(new StubAttr { PlayerId = 19, Cause = new StubCause { S = 7, Id = 101912 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 2, Hp = new StubHp { PlayerId = 2, ChangeHp = -3, RealChangeHp = -3, CurrHp = 9, RealHp = 9, MaxHp = 12 } } } });
+                int dmg19OnP4 = dec186.Register(new StubAttr { PlayerId = 19, Cause = new StubCause { S = 7, Id = 101912 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, ChangeHp = -3, RealChangeHp = -3, CurrHp = 9, RealHp = 9, MaxHp = 12 } } } });
+                int dmg19Bad = dec186.Register(new StubAttr { PlayerId = 19, Cause = new StubCause { S = 7, Id = 101912 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 2, Hp = new StubHp { PlayerId = 2, ChangeHp = -9, RealChangeHp = -9, CurrHp = 3, RealHp = 3, MaxHp = 12 } } } });
+                int roll19 = dec186.Register(new StubThrowDice { PlayerId = 19 });
+                int fin186 = dec186.Register(new StubFinish());
+
+                var r77Ok = ReplayEvaluator.EvaluateBytes("ext-1077-ok", ConcatFrames(MakeFrame(1003, run77), MakeFrame(1026, act77), MakeFrame(5056, cast77), MakeFrame(1040, dmg77Ok), MakeFrame(5022, roll77), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["duelist1077"];
+                var r77Bad = ReplayEvaluator.EvaluateBytes("ext-1077-bad", ConcatFrames(MakeFrame(1003, run77), MakeFrame(1026, act77), MakeFrame(5056, cast77), MakeFrame(1040, dmg77Bad), MakeFrame(5022, roll77), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["duelist1077"];
+                var r77Far = ReplayEvaluator.EvaluateBytes("ext-1077-far", ConcatFrames(MakeFrame(1003, run77Far), MakeFrame(1026, act77), MakeFrame(5022, roll77), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["duelist1077"];
+                var r78Ok = ReplayEvaluator.EvaluateBytes("ext-1078-ok", ConcatFrames(MakeFrame(1003, run78), MakeFrame(1026, act78), MakeFrame(5056, cast78), MakeFrame(1040, dmg78Ok), MakeFrame(5022, roll78), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["archmage1078"];
+                var r78Bad = ReplayEvaluator.EvaluateBytes("ext-1078-bad", ConcatFrames(MakeFrame(1003, run78), MakeFrame(1026, act78), MakeFrame(5056, cast78), MakeFrame(1040, dmg78Bad), MakeFrame(5022, roll78), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["archmage1078"];
+                var r78ShieldOk = ReplayEvaluator.EvaluateBytes("ext-1078-sh-ok", ConcatFrames(MakeFrame(1003, run78Shield2), MakeFrame(1026, act78), MakeFrame(5056, cast78), MakeFrame(1040, dmg78Shield0), MakeFrame(1040, dmg78Tier2_3), MakeFrame(5022, roll78), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["archmage1078"];
+                var r78ShieldReuseBad = ReplayEvaluator.EvaluateBytes("ext-1078-sh-bad", ConcatFrames(MakeFrame(1003, run78Shield2), MakeFrame(1026, act78), MakeFrame(5056, cast78), MakeFrame(1040, dmg78Shield0), MakeFrame(1040, dmg78Shield0), MakeFrame(5022, roll78), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["archmage1078"];
+                var r78TieOneBad = ReplayEvaluator.EvaluateBytes("ext-1078-tie-one", ConcatFrames(MakeFrame(1003, run78Tie), MakeFrame(1026, act78), MakeFrame(5056, cast78), MakeFrame(1040, dmg78TieP6Only), MakeFrame(5022, roll78), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["archmage1078"];
+                var r78TieBothOk = ReplayEvaluator.EvaluateBytes("ext-1078-tie-both", ConcatFrames(MakeFrame(1003, run78Tie), MakeFrame(1026, act78), MakeFrame(5056, cast78), MakeFrame(1040, dmg78TieBothRev), MakeFrame(5022, roll78), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["archmage1078"];
+                var r19Ok = ReplayEvaluator.EvaluateBytes("ext-1019-ok", ConcatFrames(MakeFrame(1003, run19Ext), MakeFrame(1026, act19), MakeFrame(5022, roll19), MakeFrame(1040, dmg19Ok), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["dean1019"];
+                var r19Bad = ReplayEvaluator.EvaluateBytes("ext-1019-bad", ConcatFrames(MakeFrame(1003, run19Ext), MakeFrame(1026, act19), MakeFrame(5022, roll19), MakeFrame(1040, dmg19Bad), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["dean1019"];
+                var r19Norm = ReplayEvaluator.EvaluateBytes("ext-1019-norm", ConcatFrames(MakeFrame(1003, run19Norm), MakeFrame(1026, act19), MakeFrame(5022, roll19), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["dean1019"];
+                var r19HalfBad = ReplayEvaluator.EvaluateBytes("ext-1019-half-bad", ConcatFrames(MakeFrame(1003, run19Half), MakeFrame(1026, act19), MakeFrame(5022, roll19), MakeFrame(1040, dmg19Ok), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["dean1019"];
+                var r19HalfNeg = ReplayEvaluator.EvaluateBytes("ext-1019-half-neg", ConcatFrames(MakeFrame(1003, run19Half), MakeFrame(1026, act19), MakeFrame(5022, roll19), MakeFrame(5028, mv19To3), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["dean1019"];
+                var r19CloseBad = ReplayEvaluator.EvaluateBytes("ext-1019-close-bad", ConcatFrames(MakeFrame(1003, run19Close), MakeFrame(1026, act19), MakeFrame(5022, roll19), MakeFrame(1040, dmg19OnP4), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["dean1019"];
+                var r19PostMoveCloseBad = ReplayEvaluator.EvaluateBytes("ext-1019-mv-bad", ConcatFrames(MakeFrame(1003, run19Ext), MakeFrame(1026, act19), MakeFrame(5022, roll19), MakeFrame(5028, mv19To3), MakeFrame(1040, dmg19Ok), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["dean1019"];
+                var r19PostMoveFarOk = ReplayEvaluator.EvaluateBytes("ext-1019-mv-ok", ConcatFrames(MakeFrame(1003, run19At3), MakeFrame(1026, act19), MakeFrame(5022, roll19), MakeFrame(5028, mv19To0), MakeFrame(1040, dmg19Ok), MakeFrame(1016, fin186)), dec186, cat186).DirectDamageAudit.Skills["dean1019"];
+
+                var replaySnapshot = dec186.Register(new StubSnap { PlayerId = 19, Room = new StubRoom {
+                    Id = 18604, StartTime = 1700018604, MapId = 82012, Difficulty = 4, MapDifficultyId = 82012,
+                    Players = new List<StubUnit> { p7 }, Monsters = new List<StubUnit> { m1019Low } } });
+                MechanicAuditCounter AuditExtreme(string skill, params (short Command, int Payload)[] frames)
+                {
+                    var data = frames.Select(f => MakeFrame(f.Command, f.Payload)).ToList();
+                    data.Add(MakeFrame(1016, fin186));
+                    return ReplayEvaluator.EvaluateBytes("ext-order-" + skill, ConcatFrames(data.ToArray()), dec186, cat186).DirectDamageAudit.Skills[skill];
+                }
+                var early = AuditExtreme("dean1019", (1003, run19Ext), (1026, act19), (5022, roll19), (1040, dmg19Ok), (5028, mv19To3));
+                var diceOnly = AuditExtreme("dean1019", (1003, run19Ext), (5022, roll19),
+                    (5028, dec186.Register(new StubMove { PlayerId = 19, NodeIds = new[] { 0 }, End = true })), (1040, dmg19Bad));
+                var refreshed = AuditExtreme("dean1019", (1003, run19Ext), (1026, act19), (5022, roll19), (1113, replaySnapshot), (5028, mv19To3));
+                int RunWith(StubUnit actor, params StubUnit[] party) => dec186.Register(new StubRunning { Room = new StubRoom {
+                    Id = 18612, StartTime = 1700018612, MapId = 82012, MapDifficultyId = 82012, Difficulty = 4,
+                    Players = party.ToList(), Monsters = new List<StubUnit> { actor } } });
+                int noTarget = RunWith(m1077, new StubUnit { Id = 1, Hero = new StubHero { HeroId = 101, NodeId = 7, NotSelect = true } });
+                var absent = AuditExtreme("duelist1077", (1003, noTarget), (1026, act77), (5056, cast77), (5022, roll77));
+                int runHealed = RunWith(m1078TwoStack, p7, new StubUnit { Id = 4, Slot = 3,
+                    Hero = new StubHero { HeroId = 104, NodeId = 12, Hp = 11, MaxHp = 12 } });
+                StubEffect Health(int delta, int hp) => new StubEffect { PlayerId = 2, Hp = new StubHp { PlayerId = 2,
+                    ChangeHp = delta, RealChangeHp = delta, RealHp = hp, CurrHp = hp, MaxHp = 12, DamageType = delta > 0 ? 7 : 0 } };
+                int Tier(params StubEffect[] effects) => dec186.Register(new StubAttr { PlayerId = 78,
+                    Cause = new StubCause { S = 1, Id = 107801 }, EffectDatas = effects.ToList() });
+                var healed = AuditExtreme("archmage1078", (1003, runHealed), (1026, act78), (5056, cast78),
+                    (1040, Tier(Health(-2, 10), Health(2, 12), Health(-3, 9))), (5022, roll78));
+                var exileMage = new StubUnit { Id = 78, Hero = new StubHero { HeroId = 1078, MonsterType = 11, NodeId = 0,
+                    Buffs = new Dictionary<int, object> { [7801] = new StubBuffInfo {
+                        UniqueId = 7801, BuffId = MonsterDiceModel.BuffIdEnhancedMagic_10781102, Progress = 5 } } } };
+                int runExile = RunWith(exileMage, new StubUnit { Id = 2, Hero = new StubHero {
+                    HeroId = 102, NodeId = 1, BeBornNodeId = 7, Hp = 12, MaxHp = 12 } });
+                StubEffect PlaceAt(int tile) => new StubEffect { PlayerId = 2,
+                    Place = new StubPlace { PlayerId = 2, Place = new StubPlaceInner { NodeId = tile } } };
+                MechanicAuditCounter Exile(params StubEffect[] effects) => AuditExtreme("archmage1078",
+                    (1003, runExile), (1026, act78), (5056, cast78), (1040, Tier(effects)), (5022, roll78));
+                var validExile = Exile(PlaceAt(7), Health(-3, 9));
+                var duplicate = Exile(PlaceAt(2), PlaceAt(7), Health(-3, 9));
+                var reversed = Exile(Health(-3, 9), PlaceAt(7));
+                var reduced = new StubUnit { Id = 2, Hero = new StubHero { HeroId = 102, NodeId = 1,
+                    BeBornNodeId = -1, Hp = 12, MaxHp = 12, Buffs = new Dictionary<int, object> {
+                        [3061] = new StubBuffInfo { UniqueId = 3061, BuffId = MonsterDiceModel.BuffIdPartner306Reduce_3061301 } } } };
+                var partner = new StubUnit { Id = 3, Slot = 1, Hero = new StubHero { HeroId = 306, NodeId = 2, Hp = 12, MaxHp = 12 } };
+                var falsePlace = AuditExtreme("archmage1078", (1003, RunWith(m1078, reduced)), (1026, act78),
+                    (5056, cast78), (1040, Tier(PlaceAt(7))), (5022, roll78));
+                var unknownBorn = AuditExtreme("archmage1078", (1003, RunWith(exileMage, reduced, partner)), (1026, act78),
+                    (5056, cast78), (1040, Tier(Health(-3, 9))), (5022, roll78));
+                if (falsePlace.Mismatches == 0 || unknownBorn.Mismatches != 0 || unknownBorn.Unresolved == 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (186 Exile evidence) place={falsePlace.Mismatches} unknown={unknownBorn.Mismatches}/{unknownBorn.Unresolved}");
+                    return 1;
+                }
+                if (early.Mismatches == 0 || diceOnly.Mismatches == 0 || refreshed.Mismatches != 0 ||
+                    !refreshed.SubMatches.ContainsKey("negInRange5Safe") || absent.SubMatches.ContainsKey("negOutOfRange") ||
+                    !healed.SubMatches.TryGetValue("hitMatch", out long healedHits) || healedHits != 2 ||
+                    !validExile.SubMatches.ContainsKey("hitMatch") || duplicate.Mismatches == 0 || reversed.Mismatches == 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (186 order) early={early.Mismatches} dice={diceOnly.Mismatches} snapshot={refreshed.Mismatches}/{string.Join(",", refreshed.SubMatches.Keys)} noTarget={string.Join(",", absent.SubMatches.Keys)} heal={healed.Mismatches}/{string.Join(",", healed.SubMatches.Values)} exile={validExile.Mismatches}/{string.Join(",", validExile.SubMatches.Values)}/{duplicate.Mismatches}/{reversed.Mismatches}");
+                    return 1;
+                }
+
+                r77Ok.SubMatches.TryGetValue("hitMatch", out long hm77);
+                r77Far.SubMatches.TryGetValue("negOutOfRange", out long far77);
+                r78Ok.SubMatches.TryGetValue("hitMatch", out long hm78);
+                r78ShieldOk.SubMatches.TryGetValue("hitMatch", out long hm78Sh);
+                r78TieBothOk.SubMatches.TryGetValue("hitMatch", out long hm78Tie);
+                r19Ok.SubMatches.TryGetValue("hitMatch", out long hm19);
+                r19Norm.SubMatches.TryGetValue("negNonExtreme", out long norm19);
+                r19HalfNeg.SubMatches.TryGetValue("negHighHp", out long halfNeg19);
+                r19PostMoveFarOk.SubMatches.TryGetValue("hitMatch", out long hm19Mv);
+                if (r77Ok.Mismatches != 0 || hm77 != 1 || r77Bad.Mismatches == 0 ||
+                    r77Far.Mismatches != 0 || far77 != 1 ||
+                    r78Ok.Mismatches != 0 || hm78 != 1 || r78Bad.Mismatches == 0 ||
+                    r78ShieldOk.Mismatches != 0 || hm78Sh != 2 || r78ShieldReuseBad.Mismatches == 0 ||
+                    r78TieOneBad.Mismatches == 0 || r78TieBothOk.Mismatches != 0 || hm78Tie != 2 ||
+                    r19Ok.Mismatches != 0 || hm19 != 1 || r19Bad.Mismatches == 0 ||
+                    r19Norm.Mismatches != 0 || norm19 != 1 ||
+                    r19HalfBad.Mismatches == 0 || r19HalfNeg.Mismatches != 0 || halfNeg19 != 1 ||
+                    r19CloseBad.Mismatches == 0 || r19PostMoveCloseBad.Mismatches == 0 ||
+                    r19PostMoveFarOk.Mismatches != 0 || hm19Mv != 1)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 186): Extreme Magic Academy Gate 5 audit failed (77={hm77}/{r77Bad.Mismatches}/{far77}, 78={hm78}/{r78Bad.Mismatches}/sh={hm78Sh}:{r78ShieldReuseBad.Mismatches}/tie={r78TieOneBad.Mismatches}:{hm78Tie}, 19={hm19}/{r19Bad.Mismatches}/{norm19}/half={r19HalfBad.Mismatches}:{halfNeg19}/close={r19CloseBad.Mismatches}/mv={r19PostMoveCloseBad.Mismatches}:{hm19Mv}).");
+                    return 1;
+                }
+            }
+
             if (failures != 0) return 1;
-            Console.WriteLine($"ReplayCertifier self-tests PASSED ({185 + regressions}/{185 + regressions}).");
+            Console.WriteLine($"ReplayCertifier self-tests PASSED ({186 + regressions}/{186 + regressions}).");
             return 0;
         }
     }

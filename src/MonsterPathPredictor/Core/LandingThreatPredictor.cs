@@ -277,12 +277,17 @@ namespace MonsterPathPredictor.Core
                 if (!m.ActiveSkillCooldownKnown && m.ActiveSkillCooldownRemaining <= 0)
                 {
                     if ((m.HeroId == MonsterDiceModel.HeroIdCrane_1045 && (difficulty < 0 || difficulty >= MonsterDiceModel.CraneTeleportMinDifficulty)) ||
-                        (m.HeroId == MonsterDiceModel.HeroIdSwallow_1043 && difficulty != 0))
+                        (m.HeroId == MonsterDiceModel.HeroIdSwallow_1043 && difficulty != 0) ||
+                        (m.HeroId == MonsterDiceModel.HeroIdJellyArchmage_1078 &&
+                         (m.EnhancedMagic1078Stacks >= MonsterDiceModel.TierMagicExileMinStacks || !m.HasCompleteBuffInventory)))
                         hasUnknownCdSkill = true;
                 }
                 if (m.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 && (!m.HasHp || m.Hp <= 0 || m.MaxHp <= 0) && !(m.HasHp && m.Hp == 1))
                     hasUnknownPhoenixHp = true;
-                if (m.ChasesProblemStudent || m.HeroId == 1018) has1018 = true;
+                if (m.ChasesProblemStudent ||
+                    m.HeroId == MonsterDiceModel.HeroIdSecurityOfficer_1018 ||
+                    m.HeroId == MonsterDiceModel.HeroIdJellyDuelist_1077)
+                    has1018 = true;
                 if (m.ChasesMandarinDuckMark || m.HeroId == 1047) has1047 = true;
                 if (m.RequiresCrimeTarget) hasCrimeRestricted = true;
                 if (HasUnreadableFacing(eligibleMonsters[i])) hasUnreadableFacing = true;
@@ -343,7 +348,9 @@ namespace MonsterPathPredictor.Core
                     var m = eligibleMonsters[i].EvalState;
                     bool isCand = !m.ActiveSkillCooldownKnown && m.ActiveSkillCooldownRemaining <= 0 &&
                         ((m.HeroId == MonsterDiceModel.HeroIdCrane_1045 && (difficulty < 0 || difficulty >= MonsterDiceModel.CraneTeleportMinDifficulty)) ||
-                         (m.HeroId == MonsterDiceModel.HeroIdSwallow_1043 && difficulty != 0));
+                         (m.HeroId == MonsterDiceModel.HeroIdSwallow_1043 && difficulty != 0) ||
+                         (m.HeroId == MonsterDiceModel.HeroIdJellyArchmage_1078 &&
+                          (m.EnhancedMagic1078Stacks >= MonsterDiceModel.TierMagicExileMinStacks || !m.HasCompleteBuffInventory)));
                     if (!isCand) continue;
                     var altM = CloneForUpcomingTurn(m, eligibleMonsters[i].DisplayName, eligibleMonsters[i].CanInitiateCombat);
                     altM.ActiveSkillCooldownKnown = true;
@@ -395,18 +402,33 @@ namespace MonsterPathPredictor.Core
                     return "待定（队友状态未完整，可能无法阻挡怪物追击）";
             }
 
-            // R6-3b: Incomplete player buff inventory cannot certify absence of 1018/1047 chase marks.
+            // R6-3b: Incomplete player buff inventory cannot certify absence of 1018/1077/1047 chase or ranged-challenge marks.
             if (hasUnmarkedIncomplete1018)
             {
                 factorCount++;
+                int unmarkedCount = 0;
                 for (int i = 0; i < players.Count; i++)
                 {
                     var p = players[i];
                     if (p == null || !p.IsAlive || p.HasProblemStudentMark || p.HasCompleteBuffInventory) continue;
+                    unmarkedCount++;
                     var altPlayers = ClonePlayersList(players);
                     altPlayers[i].HasProblemStudentMark = true;
                     if (RaisesThreat(eligibleMonsters, altPlayers))
                         return "待定（玩家标记状态未完整，怪物可能转向追击）";
+                }
+                // Extreme 101812 Martial Law depends on the total marked count across multiple players.
+                if (unmarkedCount >= 2)
+                {
+                    var allMarkedPlayers = ClonePlayersList(players);
+                    for (int i = 0; i < allMarkedPlayers.Count; i++)
+                    {
+                        var p = allMarkedPlayers[i];
+                        if (p != null && p.IsAlive && !p.HasProblemStudentMark && !p.HasCompleteBuffInventory)
+                            p.HasProblemStudentMark = true;
+                    }
+                    if (RaisesThreat(eligibleMonsters, allMarkedPlayers))
+                        return "待定（玩家标记状态未完整，怪物可能触发追击或戒严）";
                 }
             }
             if (hasUnmarkedIncomplete1047)
@@ -476,7 +498,9 @@ namespace MonsterPathPredictor.Core
                     var m = eligibleMonsters[i].EvalState;
                     bool modCd = !m.ActiveSkillCooldownKnown && m.ActiveSkillCooldownRemaining <= 0 &&
                         ((m.HeroId == MonsterDiceModel.HeroIdCrane_1045 && (difficulty < 0 || difficulty >= MonsterDiceModel.CraneTeleportMinDifficulty)) ||
-                         (m.HeroId == MonsterDiceModel.HeroIdSwallow_1043 && difficulty != 0));
+                         (m.HeroId == MonsterDiceModel.HeroIdSwallow_1043 && difficulty != 0) ||
+                         (m.HeroId == MonsterDiceModel.HeroIdJellyArchmage_1078 &&
+                          (m.EnhancedMagic1078Stacks >= MonsterDiceModel.TierMagicExileMinStacks || !m.HasCompleteBuffInventory)));
                     bool modPh = m.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 && (!m.HasHp || m.Hp <= 0 || m.MaxHp <= 0) && !(m.HasHp && m.Hp == 1);
                     if (!modCd && !modPh) continue;
                     var altM = CloneForUpcomingTurn(m, eligibleMonsters[i].DisplayName, eligibleMonsters[i].CanInitiateCombat);
@@ -491,11 +515,11 @@ namespace MonsterPathPredictor.Core
                     var p = combPlayers[i];
                     if (p == null || !p.IsAlive) continue;
                     if (i != localPlayerIdx && p.CanBeAttacked && !p.HasCompleteBuffInventory) p.CanBeAttacked = false;
+                    if (has1018 && !p.HasProblemStudentMark && !p.HasCompleteBuffInventory) p.HasProblemStudentMark = true;
                 }
                 var clp = combPlayers[localPlayerIdx];
                 if (clp != null)
                 {
-                    if (has1018 && !clp.HasProblemStudentMark && !clp.HasCompleteBuffInventory) clp.HasProblemStudentMark = true;
                     if (has1047 && !clp.HasMandarinDuckMark && !clp.HasCompleteBuffInventory) clp.HasMandarinDuckMark = true;
                 }
                 if (RaisesThreat(combMonsters, combPlayers) || FacingRaisesThreat(combMonsters, combPlayers) ||
@@ -595,7 +619,7 @@ namespace MonsterPathPredictor.Core
 
         // Piñata deals damage along its route without initiating combat.
         private static bool HasRouteDependentThreat(int heroId, bool canInitiateCombat) =>
-            canInitiateCombat || heroId == MonsterDiceModel.HeroIdPinata_1040;
+            canInitiateCombat || heroId == MonsterDiceModel.HeroIdPinata_1040 || heroId == MonsterDiceModel.HeroIdActingDean_1019;
 
         internal readonly struct EligibleMonsterEval
         {
@@ -690,6 +714,25 @@ namespace MonsterPathPredictor.Core
             return list;
         }
 
+        internal static bool CanOffBoardMonsterTriggerSkillOrPassive(MonsterState st, int difficulty)
+        {
+            if (st == null || st.IsDormantSleeping || st.ActiveSkillDisabledThisRound) return false;
+            if (st.HeroId == MonsterDiceModel.HeroIdSwallow_1043)
+                return LandingThreatSkillSimulator.ResolveSwallowCastCertainty(st, difficulty) != SkillCastCertainty.WillNotCast;
+            if (st.HeroId == MonsterDiceModel.HeroIdCrane_1045)
+                return LandingThreatSkillSimulator.ResolveCraneCastCertainty(st, difficulty) != SkillCastCertainty.WillNotCast;
+            if (st.HeroId == MonsterDiceModel.HeroIdSecurityOfficer_1018)
+            {
+                return st.Has1018ExtremeMartialLawPassive ||
+                       difficulty >= MonsterDiceModel.MagicAcademyExtremeDifficulty ||
+                       (difficulty < 0 && !st.HasCompleteBuffInventory);
+            }
+            if (MonsterDiceModel.HasModeledDirectDamageAbility(st.HeroId))
+                return LandingDirectDamageSimulator.ResolveDirectDamageCastCertainty(st, difficulty) != SkillCastCertainty.WillNotCast;
+            return MonsterDiceModel.HasUpcomingModeledActiveSkill(st.HeroId) &&
+                   (!st.ActiveSkillCooldownKnown || st.ActiveSkillCooldownRemaining <= 0);
+        }
+
         private static void TryAddEligibleMonster(
             BoardGraph board,
             MonsterState m,
@@ -710,10 +753,7 @@ namespace MonsterPathPredictor.Core
                                    MonsterDiceModel.HasModeledDirectDamageAbility(m.HeroId);
             if (m.CurrentLandId < 0 || !board.Contains(m.CurrentLandId))
             {
-                bool offBoardSkillCanTrigger = hasModeledSkill &&
-                    !m.IsDormantSleeping &&
-                    !m.ActiveSkillDisabledThisRound &&
-                    (!m.ActiveSkillCooldownKnown || m.ActiveSkillCooldownRemaining <= 0);
+                bool offBoardSkillCanTrigger = CanOffBoardMonsterTriggerSkillOrPassive(m, difficulty);
                 if (m.HasUnresolvedCombatState || offBoardSkillCanTrigger)
                 {
                     hasUnresolvedMonsterFields = true;
@@ -735,7 +775,11 @@ namespace MonsterPathPredictor.Core
                              MonsterDiceModel.CanInitiateMovementCombat(m.HeroId, m.IsNormalAggressive, m.IsThief, m.DiceMode);
             bool canCastCrimeSkill = m.HeroId == MonsterDiceModel.HeroIdLibraryWarden_1067 &&
                                      (!m.RequiresCrimeTarget || !m.HasCompleteBuffInventory);
-            if (!canCombat && !hasModeledSkill && !canCastCrimeSkill) return;
+            bool canCastMartialLaw = m.HeroId == MonsterDiceModel.HeroIdSecurityOfficer_1018 &&
+                                     (m.Has1018ExtremeMartialLawPassive ||
+                                      difficulty >= MonsterDiceModel.MagicAcademyExtremeDifficulty ||
+                                      (difficulty < 0 && !m.HasCompleteBuffInventory));
+            if (!canCombat && !hasModeledSkill && !canCastCrimeSkill && !canCastMartialLaw) return;
 
             var dist = MonsterDiceModel.GetDistribution(m);
             // Keep zero-step combat monsters too because an earlier 1043 (迎宾燕) or turn-start 1048/1053 passive
@@ -759,6 +803,10 @@ namespace MonsterPathPredictor.Core
                                b.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 ||
                                a.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 ||
                                b.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 ||
+                               a.HeroId == MonsterDiceModel.HeroIdSecurityOfficer_1018 ||
+                               b.HeroId == MonsterDiceModel.HeroIdSecurityOfficer_1018 ||
+                               a.HeroId == MonsterDiceModel.HeroIdActingDean_1019 ||
+                               b.HeroId == MonsterDiceModel.HeroIdActingDean_1019 ||
                                (a.HeroId == 1068 && a.RequiresCrimeTarget) ||
                                (b.HeroId == 1068 && b.RequiresCrimeTarget);
             bool phoenixHpChanged = hpSensitive &&
@@ -806,6 +854,9 @@ namespace MonsterPathPredictor.Core
                 a.HasLiveAttack != b.HasLiveAttack ||
                 a.LiveAttack != b.LiveAttack ||
                 a.Has1071HighDiffPassive != b.Has1071HighDiffPassive ||
+                a.EnhancedMagic1078Stacks != b.EnhancedMagic1078Stacks ||
+                a.Has1018ExtremeMartialLawPassive != b.Has1018ExtremeMartialLawPassive ||
+                a.Has1019ExtremeCounterPassive != b.Has1019ExtremeCounterPassive ||
                 a.ActiveSkillDisabledThisRound != b.ActiveSkillDisabledThisRound)
             {
                 return false;
@@ -852,6 +903,14 @@ namespace MonsterPathPredictor.Core
                 clone.MaxHp = maxHp;
                 clone.Hp = Math.Max(1, maxHp / 2);
             }
+            else if (src.HeroId == MonsterDiceModel.HeroIdSecurityOfficer_1018 ||
+                     src.HeroId == MonsterDiceModel.HeroIdActingDean_1019)
+            {
+                int maxHp = src.MaxHp >= 3 ? src.MaxHp : 10;
+                clone.HasHp = true;
+                clone.MaxHp = maxHp;
+                clone.Hp = 1; // Strictly < 45% and < 50% while surviving the duel.
+            }
             return clone;
         }
 
@@ -880,6 +939,9 @@ namespace MonsterPathPredictor.Core
                 LiveAttack = src.LiveAttack,
                 HasLiveAttack = src.HasLiveAttack,
                 Has1071HighDiffPassive = src.Has1071HighDiffPassive,
+                EnhancedMagic1078Stacks = src.EnhancedMagic1078Stacks,
+                Has1018ExtremeMartialLawPassive = src.Has1018ExtremeMartialLawPassive,
+                Has1019ExtremeCounterPassive = src.Has1019ExtremeCounterPassive,
                 ActiveSkillDisabledThisRound = src.ActiveSkillDisabledThisRound,
                 ActionWeight = src.ActionWeight,
                 SpawnSequence = src.SpawnSequence,
@@ -1139,6 +1201,10 @@ namespace MonsterPathPredictor.Core
                     entry.HasPositiveSupport,
                     entry.IsExactCertain);
             }
+            if (!string.IsNullOrEmpty(entry.CustomActionLabel))
+            {
+                return name + " " + entry.CustomActionLabel + "：" + probText;
+            }
             AppendDistanceSpec(entry.DistanceSteps, entry.DistanceBreakdowns, out string distText, out _);
             return name + " 追 " + distText + " 格：" + probText;
         }
@@ -1208,7 +1274,10 @@ namespace MonsterPathPredictor.Core
                     probSuffix = " (可能)";
                 }
             }
-            return "!" + name + " 直伤 " + dmgStr + probSuffix;
+            string exileTag = (dd.TeleportsToBorn && dd.HeroId != MonsterDiceModel.HeroIdCrane_1045)
+                ? (dd.TeleportsToBornCertain ? " [放逐]" : " [可能放逐]")
+                : string.Empty;
+            return "!" + name + " 直伤 " + dmgStr + probSuffix + exileTag;
         }
 
         private static string FormatDirectDamageSummaryLine(LandingTileThreatSummary summary)
@@ -1294,6 +1363,11 @@ namespace MonsterPathPredictor.Core
                 {
                     lines.Add(ddLines[i]);
                 }
+            }
+            else
+            {
+                string exile = LandingBadgeFormatter.FormatExileWarning(summary);
+                if (exile.Length > 0) lines.Add(exile);
             }
             for (int i = 0; i < summary.Entries.Count; i++)
             {
@@ -1624,6 +1698,7 @@ namespace MonsterPathPredictor.Core
                 CraneTeleportProbability = s.CraneTeleportProbability,
                 EffectiveActorMaxLandingHeal = s.EffectiveActorMaxLandingHeal,
                 PortalExitSummaries = s.PortalExitSummaries,
+                ActorExileCertain = s.ActorExileCertain,
                 ExpectedAttackCountMinOverride = s.ExpectedAttackCountMinOverride,
                 ExpectedAttackCountMaxOverride = s.ExpectedAttackCountMaxOverride
             };
@@ -1858,9 +1933,14 @@ namespace MonsterPathPredictor.Core
                       .Append(m.HasLiveAttack ? '1' : '0').Append(':')
                       .Append(m.LiveAttack).Append(':')
                       .Append(m.Has1071HighDiffPassive ? '1' : '0')
+                      .Append(m.Has1018ExtremeMartialLawPassive ? '1' : '0')
+                      .Append(m.Has1019ExtremeCounterPassive ? '1' : '0').Append(':')
+                      .Append(m.EnhancedMagic1078Stacks).Append(':')
                       .Append(m.ActiveSkillDisabledThisRound ? '1' : '0').Append(':');
                     if (m.HeroId == MonsterDiceModel.HeroIdPhoenix_1053 ||
                         m.HeroId == MonsterDiceModel.HeroIdGawuKid_1071 ||
+                        m.HeroId == MonsterDiceModel.HeroIdSecurityOfficer_1018 ||
+                        m.HeroId == MonsterDiceModel.HeroIdActingDean_1019 ||
                         (m.HeroId == 1068 && m.RequiresCrimeTarget))
                     {
                         sb.Append(m.HasHp ? '1' : '0').Append(':').Append(m.Hp).Append(':').Append(m.MaxHp).Append(':');

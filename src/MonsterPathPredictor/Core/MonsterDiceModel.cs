@@ -211,6 +211,42 @@ namespace MonsterPathPredictor.Core
         public const int HeroIdLibraryGuard_1068 = 1068;
         public const int HeroIdSinTeapot_1069 = 1069;
 
+        public const int MagicAcademyExtremeDifficulty = 4;
+
+        public const int HeroIdSecurityOfficer_1018 = 1018;
+        public const int SkillIdUltimateOrder_101802 = 101802;
+        public const int SkillIdMartialLaw_101812 = 101812;
+        public const int BuffIdMartialLawPassive_10181201 = 10181201;
+        public const int MartialLawBaseThreshold = 3;
+        public const int MartialLawLowHpThreshold = 2;
+
+        public const int HeroIdActingDean_1019 = 1019;
+        public const int SkillIdTeaParty_101902 = 101902;
+        public const int SkillIdCriticalCounter_101912 = 101912;
+        public const int BuffIdCriticalCounterPassive_10191201 = 10191201;
+        public const int CriticalCounterMinExclusiveRange = 5;
+        public const int CriticalCounterAoeRadius = 4;
+        public const int CriticalCounterDamage = 3;
+
+        public const int HeroIdJellyDuelist_1077 = 1077;
+        public const int SkillIdDuelMissile_107701 = 107701;
+        public const int DuelMissileRange = 6;
+        public const int DuelMissileDamage = 2;
+        public const int DuelMissileCooldown = 2;
+
+        public const int HeroIdJellyArchmage_1078 = 1078;
+        public const int SkillIdTierMagic_107801 = 107801;
+        public const int BuffIdEnhancedMagic_10781102 = 10781102;
+        public const int TierMagicMinExclusiveRange = 5;
+        public const int TierMagicSummonAoeRadius = 3;
+        public const int TierMagicSummonDamage = 2;
+        public const int TierMagicLightningMinStacks = 2;
+        public const int TierMagicLightningAoeRadius = 4;
+        public const int TierMagicLightningDamage = 3;
+        public const int TierMagicExileMinStacks = 5;
+        public const int TierMagicExileDamage = 3;
+        public const int TierMagicCooldown = 1;
+
         public const int BuffIdRoadblock_210001 = 210001;
         public const int BuffIdReinforcedRoadblock_210101 = 210101;
         public const int BuffIdGourdDrink_1301204 = 1301204;
@@ -238,6 +274,16 @@ namespace MonsterPathPredictor.Core
         public static bool IsGawuLowHpUnconditionalActive(int monsterHp, int monsterMaxHp)
         {
             return monsterHp > 0 && monsterMaxHp > 0 && (long)monsterHp * 5L <= (long)monsterMaxHp * 3L;
+        }
+
+        public static bool IsBelowHalfHpStrict(int monsterHp, int monsterMaxHp)
+        {
+            return monsterHp > 0 && monsterMaxHp > 0 && (long)monsterHp * 2L < (long)monsterMaxHp;
+        }
+
+        public static bool IsAboveHalfHpStrict(int monsterHp, int monsterMaxHp)
+        {
+            return monsterHp > 0 && monsterMaxHp > 0 && (long)monsterHp * 2L > (long)monsterMaxHp;
         }
 
         /// <summary>
@@ -763,6 +809,7 @@ namespace MonsterPathPredictor.Core
                 case HeroIdPirateBoss_1004:
                 case HeroIdHalberd_1010:
                 case HeroIdFirecracker_1016:
+                case HeroIdActingDean_1019:
                 case HeroIdJellyMage_1022:
                 case HeroIdDreamAzusa_1026:
                 case HeroIdLoudmouth_1031:
@@ -774,6 +821,8 @@ namespace MonsterPathPredictor.Core
                 case HeroIdToyDino_1072:
                 case HeroIdCollectorBear_1073:
                 case HeroIdTrendyMage_1076:
+                case HeroIdJellyDuelist_1077:
+                case HeroIdJellyArchmage_1078:
                     return true;
                 default:
                     return false;
@@ -802,6 +851,8 @@ namespace MonsterPathPredictor.Core
                 case HeroIdToyDino_1072: return ToyDinoCooldown;
                 case HeroIdCollectorBear_1073: return CollectorBearCooldown;
                 case HeroIdTrendyMage_1076: return ShadowMissileCooldown;
+                case HeroIdJellyDuelist_1077: return DuelMissileCooldown;
+                case HeroIdJellyArchmage_1078: return TierMagicCooldown;
                 default: return 0;
             }
         }
@@ -823,6 +874,8 @@ namespace MonsterPathPredictor.Core
                 case HeroIdToyDino_1072: return SkillIdToyDino_107201;
                 case HeroIdCollectorBear_1073: return SkillIdCollectorBear_107301;
                 case HeroIdTrendyMage_1076: return SkillIdShadowMissile_107601;
+                case HeroIdJellyDuelist_1077: return SkillIdDuelMissile_107701;
+                case HeroIdJellyArchmage_1078: return SkillIdTierMagic_107801;
                 default: return 0;
             }
         }
@@ -843,6 +896,8 @@ namespace MonsterPathPredictor.Core
                 case SkillIdToyDino_107201:
                 case SkillIdCollectorBear_107301:
                 case SkillIdShadowMissile_107601:
+                case SkillIdDuelMissile_107701:
+                case SkillIdTierMagic_107801:
                     return true;
                 default:
                     return false;
@@ -866,6 +921,8 @@ namespace MonsterPathPredictor.Core
                 case SkillIdToyDino_107201: return HeroIdToyDino_1072;
                 case SkillIdCollectorBear_107301: return HeroIdCollectorBear_1073;
                 case SkillIdShadowMissile_107601: return HeroIdTrendyMage_1076;
+                case SkillIdDuelMissile_107701: return HeroIdJellyDuelist_1077;
+                case SkillIdTierMagic_107801: return HeroIdJellyArchmage_1078;
                 default: return 0; // 103701 is shared by 1038 & 1039 -> requires casterHeroIdHint!
             }
         }

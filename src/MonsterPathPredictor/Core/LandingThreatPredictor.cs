@@ -181,7 +181,8 @@ namespace MonsterPathPredictor.Core
             if (baseline == null) return true;
             if (LandingTileThreatSummary.SeverityRank(alt.Severity) > LandingTileThreatSummary.SeverityRank(baseline.Severity))
                 return true;
-            if (alt.AnyAttackProbability > baseline.AnyAttackProbability + 1e-9)
+            if (alt.AnyAttackProbability > baseline.AnyAttackProbability + 1e-9 ||
+                alt.ExpectedAttackCount > baseline.ExpectedAttackCount + 1e-9)
                 return true;
             if (alt.HasAnyPositiveSupport && !baseline.HasAnyPositiveSupport)
                 return true;
@@ -294,6 +295,19 @@ namespace MonsterPathPredictor.Core
             }
 
             var localP = players[localPlayerIdx];
+            // Missing Float or Iron Maiden can keep a teammate from blocking even
+            // when a duel or Martial Law would remove their observed stealth.
+            bool CouldLoseBlock(TrackedPlayer player) =>
+                !player.HasCompleteBuffInventory && (player.CanBeAttacked ||
+                    (has1018 && LandingDirectDamageSimulator.HasBreakableStealth(player) &&
+                     !LandingDirectDamageSimulator.IsPermanentlyUnattackableInMovement(player)));
+
+            void AssumeMovementImmunity(TrackedPlayer player)
+            {
+                player.CanBeAttacked = false;
+                player.HasUnbreakableMovementImmunity = true;
+            }
+
             bool hasIncompleteTeammateBlocker = false;
             bool hasUnmarkedIncomplete1018 = has1018 && localP != null && !localP.HasProblemStudentMark && !localP.HasCompleteBuffInventory;
             bool hasUnmarkedIncomplete1047 = has1047 && localP != null && !localP.HasMandarinDuckMark && !localP.HasCompleteBuffInventory;
@@ -305,7 +319,7 @@ namespace MonsterPathPredictor.Core
                 if (hasCrimeRestricted && p.CrimeNum <= 0 && (!p.HasCrimeNum || !p.HasCompleteBuffInventory))
                     unknownCrime.Add(i);
                 if (i == localPlayerIdx) continue;
-                if (p.CanBeAttacked && !p.HasCompleteBuffInventory) hasIncompleteTeammateBlocker = true;
+                if (CouldLoseBlock(p)) hasIncompleteTeammateBlocker = true;
                 if (has1018 && !p.HasProblemStudentMark && !p.HasCompleteBuffInventory) hasUnmarkedIncomplete1018 = true;
                 if (has1047 && !p.HasMandarinDuckMark && !p.HasCompleteBuffInventory) hasUnmarkedIncomplete1047 = true;
             }
@@ -395,8 +409,8 @@ namespace MonsterPathPredictor.Core
                 for (int i = 0; i < altPlayers.Count; i++)
                 {
                     var p = altPlayers[i];
-                    if (p != null && i != localPlayerIdx && p.IsAlive && p.CanBeAttacked && !p.HasCompleteBuffInventory)
-                        p.CanBeAttacked = false;
+                    if (p != null && i != localPlayerIdx && p.IsAlive && CouldLoseBlock(p))
+                        AssumeMovementImmunity(p);
                 }
                 if (RaisesThreat(eligibleMonsters, altPlayers))
                     return "待定（队友状态未完整，可能无法阻挡怪物追击）";
@@ -514,7 +528,7 @@ namespace MonsterPathPredictor.Core
                 {
                     var p = combPlayers[i];
                     if (p == null || !p.IsAlive) continue;
-                    if (i != localPlayerIdx && p.CanBeAttacked && !p.HasCompleteBuffInventory) p.CanBeAttacked = false;
+                    if (i != localPlayerIdx && CouldLoseBlock(p)) AssumeMovementImmunity(p);
                     if (has1018 && !p.HasProblemStudentMark && !p.HasCompleteBuffInventory) p.HasProblemStudentMark = true;
                 }
                 var clp = combPlayers[localPlayerIdx];
@@ -1089,6 +1103,9 @@ namespace MonsterPathPredictor.Core
                 HasRawCrimeNum = p.HasRawCrimeNum,
                 HasProblemStudentMark = p.HasProblemStudentMark,
                 HasMandarinDuckMark = p.HasMandarinDuckMark,
+                MarkNum = p.MarkNum,
+                HasUnchallengeableStealth = p.HasUnchallengeableStealth,
+                HasUnbreakableMovementImmunity = p.HasUnbreakableMovementImmunity,
                 IsPresenceQuarantined = p.IsPresenceQuarantined
             };
         }
@@ -1504,8 +1521,7 @@ namespace MonsterPathPredictor.Core
                 hasLines = true;
                 hasBodyLines = true;
             }
-            else if (hasBodyLines && summary.HasUnresolvedThreats && summary.HasOtherUnresolvedThreats &&
-                     !string.IsNullOrEmpty(summary.QualificationNote))
+            else if (hasBodyLines && ShowQualification(summary))
             {
                 if (hasLines) sb.Append('\n');
                 sb.Append('!').Append(summary.QualificationNote);
@@ -1605,12 +1621,18 @@ namespace MonsterPathPredictor.Core
             {
                 sb.Append('\n').Append(FormatCombinedSummaryLine(summary));
             }
+            if (ShowQualification(summary)) sb.Append("\n!").Append(summary.QualificationNote);
             if (summary.IsPortalLanding)
             {
                 sb.Append("\n传送门");
             }
             return sb.ToString();
         }
+
+        private static bool ShowQualification(LandingTileThreatSummary summary) =>
+            !string.IsNullOrEmpty(summary.QualificationNote) &&
+            !(summary.IsPortalLanding && summary.QualificationNote == "传送门") &&
+            ((summary.HasUnresolvedThreats && summary.HasOtherUnresolvedThreats) || summary.IsConditionalOnCurrentStatus);
 
         private static string FormatCombinedSummaryLine(LandingTileThreatSummary summary)
         {
@@ -1699,6 +1721,7 @@ namespace MonsterPathPredictor.Core
                 EffectiveActorMaxLandingHeal = s.EffectiveActorMaxLandingHeal,
                 PortalExitSummaries = s.PortalExitSummaries,
                 ActorExileCertain = s.ActorExileCertain,
+                ForcedCombat = s.ForcedCombat,
                 ExpectedAttackCountMinOverride = s.ExpectedAttackCountMinOverride,
                 ExpectedAttackCountMaxOverride = s.ExpectedAttackCountMaxOverride
             };
@@ -1887,8 +1910,10 @@ namespace MonsterPathPredictor.Core
                       .Append(p.HasProblemStudentMark ? '1' : '0')
                       .Append(p.HasMandarinDuckMark ? '1' : '0')
                       .Append(p.HasCrimeNum ? '1' : '0')
-                      .Append(p.HasRawCrimeNum ? '1' : '0').Append(':')
-                      .Append(p.Gold).Append(':').Append(p.CrimeNum).Append(';');
+                      .Append(p.HasRawCrimeNum ? '1' : '0')
+                      .Append(p.HasUnchallengeableStealth ? '1' : '0')
+                      .Append(p.HasUnbreakableMovementImmunity ? '1' : '0').Append(':')
+                      .Append(p.Gold).Append(':').Append(p.CrimeNum).Append(':').Append(p.MarkNum).Append(';');
                 }
             }
 

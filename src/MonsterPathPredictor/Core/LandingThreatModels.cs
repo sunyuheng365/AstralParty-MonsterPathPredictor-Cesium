@@ -4,6 +4,11 @@ using System.Collections.ObjectModel;
 
 namespace MonsterPathPredictor.Core
 {
+    internal enum ForcedCombatOutcome
+    {
+        None, PossibleBreak, CertainBreak, PossibleBypass, CertainBypass
+    }
+
     public enum LandingThreatSeverity
     {
         Safe = 0,
@@ -655,6 +660,7 @@ namespace MonsterPathPredictor.Core
         public bool HasUnresolvedThreats { get; }
         public bool IsConditionalOnCurrentStatus { get; }
         public string QualificationNote { get; }
+        internal ForcedCombatOutcome ForcedCombat { get; set; }
         public string FormattedCardText { get; }
         /// <summary>Cached unlimited-entry card text reused by the overlay renderer without reformatting per frame (Structural Opt #3).</summary>
         public string FullCardText { get; }
@@ -800,7 +806,11 @@ namespace MonsterPathPredictor.Core
                 : (!string.IsNullOrEmpty(reasonNote)
                     ? reasonNote
                     : (Severity == LandingThreatSeverity.Safe ? "待定（怪物快照未完整）" : "仅含已知状态，实际风险待确认"));
-            if (HasUnresolvedThreats && HasOtherUnresolvedThreats && !string.IsNullOrEmpty(QualificationNote))
+            if (ForcedCombat != ForcedCombatOutcome.None && !string.IsNullOrEmpty(reasonNote) &&
+                !note.Contains(reasonNote))
+                note += "；" + reasonNote;
+            if (HasUnresolvedThreats && HasOtherUnresolvedThreats && !string.IsNullOrEmpty(QualificationNote) &&
+                note == QualificationNote)
                 return this;
             bool exactCertain = IsAnyAttackExactCertain && AnyAttackProbability >= 1.0 - 1e-12;
             var copy = new LandingTileThreatSummary(
@@ -850,6 +860,7 @@ namespace MonsterPathPredictor.Core
                 EffectiveActorMaxLandingHeal = EffectiveActorMaxLandingHeal,
                 PortalExitSummaries = PortalExitSummaries,
                 ActorExileCertain = ActorExileCertain,
+                ForcedCombat = ForcedCombat,
                 ExpectedAttackCountMinOverride = ExpectedAttackCountMinOverride,
                 ExpectedAttackCountMaxOverride = ExpectedAttackCountMaxOverride
             };

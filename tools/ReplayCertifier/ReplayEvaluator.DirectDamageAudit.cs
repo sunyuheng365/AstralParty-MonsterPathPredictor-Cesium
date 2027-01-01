@@ -7,7 +7,7 @@ namespace MonsterPathPredictor.ReplayCertifier
 {
     internal static partial class ReplayEvaluator
     {
-        private sealed partial class ReplayMechanicAuditor
+        internal sealed partial class ReplayMechanicAuditor
         {
             private sealed class ExpectedDdVictim
             {
@@ -47,8 +47,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                 public bool AllowUnobsMap;
                 public int ExtraFlatRed;
                 public int VulnStacks;
+                public bool HasMarkNumVulnerability;
 
-                public void ComputeBoundsForHp(int effPreHp, int effMaxHp, out int minDmg, out int maxDmg, int effPreHpMax = -1)
+                public void ComputeBoundsForHp(int effPreHp, int effMaxHp, out int minDmg, out int maxDmg, int effPreHpMax = -1, bool? marked = null)
                 {
                     int minBase = (BaseDamageMin >= 0 && BaseDamageMin < BaseDamage) ? BaseDamageMin : BaseDamage;
                     MonsterDiceModel.GetFeasibleSkillDamageBounds(
@@ -69,10 +70,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                         hasTrueCulpritPlusTwo10671302: HasTrueCulprit,
                         allowUnobservedTrueCulprit: AllowUnobsTc,
                         allowUnobservedMapMinusTwo: AllowUnobsMap,
-                        extraFlatReduction: ExtraFlatRed,
+                        extraFlatReductionMin: ExtraFlatRed,
+                        extraFlatReductionMax: ExtraFlatRed,
                         vulnPlusOneStacks: VulnStacks,
                         out minDmg,
-                        out maxDmg);
+                        out maxDmg,
+                        out _,
+                        hasMarkNumVulnerability: marked ?? HasMarkNumVulnerability);
                     if (minBase < BaseDamage)
                     {
                         MonsterDiceModel.GetFeasibleSkillDamageBounds(
@@ -93,10 +97,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                             hasTrueCulpritPlusTwo10671302: HasTrueCulprit,
                             allowUnobservedTrueCulprit: AllowUnobsTc,
                             allowUnobservedMapMinusTwo: AllowUnobsMap,
-                            extraFlatReduction: ExtraFlatRed,
+                            extraFlatReductionMin: ExtraFlatRed,
+                            extraFlatReductionMax: ExtraFlatRed,
                             vulnPlusOneStacks: VulnStacks,
                             out _,
-                            out maxDmg);
+                            out maxDmg,
+                            out _,
+                            hasMarkNumVulnerability: marked ?? HasMarkNumVulnerability);
                     }
                 }
             }
@@ -108,6 +115,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 public int ShadowPreHp;
                 public int ShadowMaxHp;
                 public bool ShadowAmbiguous;
+                public bool Marked;
                 public int SteppedHp;
                 public int SteppedMaxHp;
                 public bool SteppedAmbiguous;
@@ -183,6 +191,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 public bool DeferredEndOfTurnDean1019;
                 public bool Dean1019TriggerFrozen;
                 public bool Dean1019HpAmbiguous;
+                public (int Hp, int MaxHp)? Dean101911Crossing;
                 public UnitSim DeanActorRef;
                 public BoardGraph BoardRef;
                 public Dictionary<long, UnitSim> PlayersRef;
@@ -400,7 +409,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                              monsters != null && monsters.TryGetValue(effectiveActorId, out var dean) &&
                              dean.Incarnation == _ddTurn.Incarnation)
                     {
-                        // SyncRoom rebuilt the objects while retaining this turn.
+                        // A same-actor replay snapshot can rewind the self-burn within this turn.
+                        if (_ddTurn.Dean101911Crossing is { } burn &&
+                            (dean.Hp != burn.Hp || dean.MaxHp != burn.MaxHp || dean.HasAmbiguousHp))
+                            _ddTurn.Dean101911Crossing = null;
                         _ddTurn.DeanActorRef = dean;
                         _ddTurn.BoardRef = board;
                         _ddTurn.PlayersRef = players;
@@ -629,7 +641,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                     AllowUnobsTc = allowUnobsTc,
                     AllowUnobsMap = allowUnobsMap,
                     ExtraFlatRed = extraFlatRed,
-                    VulnStacks = vulnStacks
+                    VulnStacks = vulnStacks,
+                    HasMarkNumVulnerability = victim.MarkNum > 0
                 };
                 expected.ComputeBoundsForHp(victim.Hp, victim.MaxHp, out expected.MinDmg, out expected.MaxDmg);
                 return expected;
@@ -641,6 +654,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 dynamic hpObj,
                 UnitSim victim,
                 ExpectedDdVictim exp,
+                bool marked,
                 out string detail,
                 out bool victimDied,
                 int shadowPreHp = -1,
@@ -662,7 +676,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 {
                     return EvaluateAmbiguousSkillHpReceipt(
                         (object)hpObj, victim, exp.HasShield1071101, exp.PreMaxHp, shadowMaxHp,
-                        (int pMin, int mHp, int pMax, out int dMin, out int dMax) => exp.ComputeBoundsForHp(pMin, mHp, out dMin, out dMax, pMax),
+                        (int pMin, int mHp, int pMax, out int dMin, out int dMax) => exp.ComputeBoundsForHp(pMin, mHp, out dMin, out dMax, pMax, marked),
                         out detail, out victimDied);
                 }
 
@@ -685,9 +699,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                 int effMax = hasRawMaxHp
                     ? auditMaxHp
                     : (shadowMaxHp > 0 ? shadowMaxHp : (exp.PreMaxHp > 0 ? exp.PreMaxHp : victim.MaxHp));
-                if (preHp != exp.PreHp || effMax != exp.PreMaxHp)
+                if (preHp != exp.PreHp || effMax != exp.PreMaxHp || marked != exp.HasMarkNumVulnerability)
                 {
-                    exp.ComputeBoundsForHp(preHp, effMax, out effMinDmg, out effMaxDmg);
+                    exp.ComputeBoundsForHp(preHp, effMax, out effMinDmg, out effMaxDmg, marked: marked);
                 }
 
                 return ValidateSkillHpReceiptAgainstBounds(
@@ -1692,6 +1706,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 // R2-M1 + R4-F7: Step a per-player intra-packet shadow (Hp, MaxHp, Ambiguous) across EVERY eff.Hp
                 // (including dmgType=7 heals!) so a damage receipt following a same-packet heal or authoritative
                 // receipt validates against the updated post-heal HP and live ambiguity!
+                Dictionary<long, bool> marks = null;
                 Dictionary<long, (int Hp, int MaxHp, bool Ambiguous)> shadowHpByPlayer = null;
                 foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
                 {
@@ -1719,9 +1734,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                             exp.ExilePlace = (placePid, placedNode, exp.OrderedReceipts?.Count ?? 0);
                         }
                     }
-                    if (eff.Hp == null) continue;
                     long pid = 0;
                     try { pid = (long)eff.PlayerId; } catch { }
+                    bool marked = StepMarkBeforeHit((object)eff, pid, players, ref marks);
+                    if (eff.Hp == null) continue;
                     if (pid <= 0 || !players.TryGetValue(pid, out var victim)) continue;
 
                     shadowHpByPlayer ??= new Dictionary<long, (int Hp, int MaxHp, bool Ambiguous)>(4);
@@ -1763,6 +1779,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             ShadowPreHp = curShadow.Hp,
                             ShadowMaxHp = curShadow.MaxHp,
                             ShadowAmbiguous = curShadow.Ambiguous,
+                            Marked = marked,
                             SteppedHp = steppedHp,
                             SteppedMaxHp = steppedMaxHp,
                             SteppedAmbiguous = nextAmbiguous,
@@ -1775,7 +1792,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (exp.ExpectedVictims.TryGetValue(pid, out var vExp))
                     {
                         vExp.ReceiptCount++;
-                        var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vExp, out string detail, out bool victimDied, curShadow.Hp, curShadow.MaxHp, curShadow.Ambiguous);
+                        var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vExp, marked, out string detail, out bool victimDied, curShadow.Hp, curShadow.MaxHp, curShadow.Ambiguous);
                         if (victimDied) vExp.VictimDiedFromHit = true;
                         if (outcome == CraneDamageAuditOutcome.Match) vExp.Matched = true;
                         else if (outcome == CraneDamageAuditOutcome.Mismatch) { vExp.Mismatched = true; vExp.Detail = detail; }
@@ -1786,7 +1803,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         // V13-R1-M21: Even when hit vs miss is unknown (e.g. unknown hand), an observed damage
                         // receipt MUST still obey the exact feasible damage bounds if hit (never permitting e.g. 8 dmg)!
                         vAmb.ReceiptCount++;
-                        var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vAmb, out string detail, out bool victimDied, curShadow.Hp, curShadow.MaxHp, curShadow.Ambiguous);
+                        var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vAmb, marked, out string detail, out bool victimDied, curShadow.Hp, curShadow.MaxHp, curShadow.Ambiguous);
                         if (victimDied) vAmb.VictimDiedFromHit = true;
                         if (outcome == CraneDamageAuditOutcome.Match) vAmb.Matched = true;
                         else if (outcome == CraneDamageAuditOutcome.Mismatch) { vAmb.Mismatched = true; vAmb.Detail = detail; }
@@ -1801,6 +1818,42 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
             }
 
+            // The counter can be evaluated just before or just after the end-of-turn self-burn.
+            // Only an actual crossing on this incarnation can explain a missing counter.
+            private static void ObserveDeanSelfBurn(DirectDamageTurnExpectation exp, IEnumerable effects,
+                long causeId, int source, long casterId, Dictionary<long, UnitSim> monsters)
+            {
+                if (exp == null || !exp.DeferredEndOfTurnDean1019 || exp.Dean1019TriggerFrozen) return;
+
+                object hp = null;
+                foreach (dynamic effect in effects)
+                {
+                    if (effect?.Hp == null || (long)effect.PlayerId != exp.ActorId) continue;
+                    exp.Dean101911Crossing = null;
+                    // Multiple self-HP effects do not establish a single isolated burn.
+                    if (hp != null) return;
+                    hp = effect.Hp;
+                }
+
+                if (hp == null || !exp.SawPostSkillPhase || causeId != MonsterDiceModel.SkillIdDeanSelfBurn_101911 ||
+                    !IsCompatibleDirectDamageCauseSource(source, exp.HeroId) || casterId != exp.ActorId ||
+                    monsters == null || !monsters.TryGetValue(exp.ActorId, out var dean) ||
+                    dean.Incarnation != exp.Incarnation || dean.HasAmbiguousHp || dean.MaxHp <= 0 ||
+                    MonsterDiceModel.IsBelowHalfHpStrict(dean.Hp, dean.MaxHp))
+                    return;
+
+                if (!TryParseAndValidateSkillHpHeader(hp, dean, out int before, out int cap, out int after,
+                        out int change, out int realChange, out bool realSchema, out int loss,
+                        out _, out _, out _, out _) ||
+                    cap != dean.MaxHp || after <= 0 || !MonsterDiceModel.IsBelowHalfHpStrict(after, cap) ||
+                    loss != cap / 10)
+                    return;
+
+                if (ValidateSkillHpReceiptAgainstBounds(false, loss, loss, before, after, loss,
+                        change, realChange, realSchema, out _) == CraneDamageAuditOutcome.Match)
+                    exp.Dean101911Crossing = (after, cap);
+            }
+
             private void OnDirectDamageAttrEffectsBeforeApply(
                 dynamic attr,
                 long rawCauseId,
@@ -1813,6 +1866,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 int currentFrameIdx = -1)
             {
                 if (attr?.EffectDatas == null) return;
+                ObserveDeanSelfBurn(_ddTurn, (IEnumerable)attr.EffectDatas, rawCauseId, rawCauseSource, casterId, monsters);
 
                 if ((rawCauseId == MonsterDiceModel.SkillIdPinataPass_104011 &&
                      IsCompatibleDirectDamageCauseSource(rawCauseSource, MonsterDiceModel.HeroIdPinata_1040)) ||
@@ -1923,6 +1977,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 // attributable damage receipts still contradict negative expectations or flag duplicates!
                 if (_ddTurn != null && !_ddTurn.Finalized && _ddTurn.ActorId == actorId)
                 {
+                    _ddTurn.Dean101911Crossing = null;
                     _ddTurn.SawPostSkillPhase = true;
                 }
                 if (_pinataTurnActive && actorId == _pinataActorId)
@@ -1942,17 +1997,27 @@ namespace MonsterPathPredictor.ReplayCertifier
                 // V13-R1-H11: Keep _ddTurn open past 5028 until the actor's turn occurrence closes!
                 if (_ddTurn != null && !_ddTurn.Finalized && _ddTurn.ActorId == actorId)
                 {
-                    if (_ddTurn.DeferredEndOfTurnDean1019 && _ddTurn.Dean1019TriggerFrozen &&
-                        nodeIds != null && monsters.TryGetValue(actorId, out var dean))
+                    // A repeated End can arrive after 101911. Even a path returning to the
+                    // current tile counts as movement if any intermediate node differs.
+                    bool repeatedStationaryEnd = false;
+                    if (_ddTurn.DeferredEndOfTurnDean1019 && nodeIds != null &&
+                        monsters.TryGetValue(actorId, out var dean))
                     {
+                        repeatedStationaryEnd = isEnd && _ddTurn.SawTerminalMoveEnd &&
+                            dean.Incarnation == _ddTurn.Incarnation && dean.LayoutGeneration == curLayoutGen;
                         for (int i = 0; i < nodeIds.Length; i++)
                         {
                             if (nodeIds[i] == dean.NodeId) continue;
-                            _ddTurn.UnexpectedVictimObserved = true;
-                            _ddTurn.UnexpectedDetail = "101912 damage preceded movement in the same turn";
+                            repeatedStationaryEnd = false;
+                            if (_ddTurn.Dean1019TriggerFrozen)
+                            {
+                                _ddTurn.UnexpectedVictimObserved = true;
+                                _ddTurn.UnexpectedDetail = "101912 damage preceded movement in the same turn";
+                            }
                             break;
                         }
                     }
+                    if (!repeatedStationaryEnd) _ddTurn.Dean101911Crossing = null;
                     _ddTurn.SawPostSkillPhase = true;
                     if (isEnd) _ddTurn.SawTerminalMoveEnd = true;
                 }
@@ -2017,6 +2082,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                     exp.ExpectedCast = false;
                     exp.ExpectsZeroPlayerDamage = true;
                     exp.NegativeSubKey = "negHighHp";
+                    return;
+                }
+                else if (!triggerObserved && exp.Dean101911Crossing is { } burn &&
+                         burn.Hp == m.Hp && burn.MaxHp == m.MaxHp)
+                {
+                    // Go-map buff iteration evaluated 10191201 while Dean was still >=50% HP before 101911 burned -10% MaxHp.
+                    exp.ExpectedCast = false;
+                    exp.ExpectsZeroPlayerDamage = true;
+                    exp.NegativeSubKey = "negHighHpPre101911Order";
                     return;
                 }
 
@@ -2355,7 +2429,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                             break;
                         }
                         var evalRes = EvaluateDirectDamageHpReceipt(
-                            r.RawHpObj, r.VictimRef, vExp, out string dtl, out _,
+                            r.RawHpObj, r.VictimRef, vExp, r.Marked, out string dtl, out _,
                             r.ShadowPreHp, r.ShadowMaxHp, r.ShadowAmbiguous);
                         if (evalRes == CraneDamageAuditOutcome.Mismatch)
                         {
@@ -2452,11 +2526,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                     AllowUnobsTc = v.AllowUnobsTc,
                     AllowUnobsMap = v.AllowUnobsMap,
                     ExtraFlatRed = extraFlatRed,
-                    VulnStacks = vulnStacks
+                    VulnStacks = vulnStacks,
+                    HasMarkNumVulnerability = r.Marked
                 };
                 vExp.ComputeBoundsForHp(v.Hp, v.MaxHp, out vExp.MinDmg, out vExp.MaxDmg);
                 return EvaluateDirectDamageHpReceipt(
-                    r.RawHpObj, v.VictimRef, vExp, out detail, out victimDied,
+                    r.RawHpObj, v.VictimRef, vExp, r.Marked, out detail, out victimDied,
                     r.ShadowPreHp, r.ShadowMaxHp, r.ShadowAmbiguous);
             }
 
@@ -3097,12 +3172,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
 
                 // R2-M1 + R4-F7: Step intra-packet shadow (Hp, MaxHp, Ambiguous) on Pinata 104011 packets too!
+                Dictionary<long, bool> marks = null;
                 Dictionary<long, (int Hp, int MaxHp, bool Ambiguous)> pinataShadowHpByPlayer = null;
                 foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
                 {
-                    if (eff == null || eff.Hp == null) continue;
+                    if (eff == null) continue;
                     long pid = 0;
                     try { pid = (long)eff.PlayerId; } catch { }
+                    bool marked = StepMarkBeforeHit((object)eff, pid, players, ref marks);
+                    if (eff.Hp == null) continue;
                     if (pid <= 0 || !players.TryGetValue(pid, out var victim)) continue;
 
                     pinataShadowHpByPlayer ??= new Dictionary<long, (int Hp, int MaxHp, bool Ambiguous)>(4);
@@ -3144,7 +3222,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         _pinataCurrentTileExp.ExpectedVictims.TryGetValue(pid, out var vExp))
                     {
                         vExp.ReceiptCount++;
-                        var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vExp, out string detail, out bool _, curPShadow.Hp, curPShadow.MaxHp, curPShadow.Ambiguous);
+                        var outcome = EvaluateDirectDamageHpReceipt(eff.Hp, victim, vExp, marked, out string detail, out bool _, curPShadow.Hp, curPShadow.MaxHp, curPShadow.Ambiguous);
                         if (outcome == CraneDamageAuditOutcome.Mismatch) { vExp.Mismatched = true; vExp.Detail = detail; }
                         else if (casterId <= 0)
                         {

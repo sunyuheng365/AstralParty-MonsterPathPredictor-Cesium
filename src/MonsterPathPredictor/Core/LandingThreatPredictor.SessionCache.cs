@@ -14,19 +14,22 @@ namespace MonsterPathPredictor.Core
             public readonly int L0, L1, L2, L3, L4, L5, L6, L7;
             public readonly byte CrimePosMask;
             public readonly byte ProblemStudentMask;
+            public readonly byte CanBeAttackedMask;
 
-            public RoutingPlayersKey(int l0, int l1, int l2, int l3, int l4, int l5, int l6, int l7, byte crimePosMask, byte problemStudentMask)
+            public RoutingPlayersKey(int l0, int l1, int l2, int l3, int l4, int l5, int l6, int l7, byte crimePosMask, byte problemStudentMask, byte canBeAttackedMask)
             {
                 L0 = l0; L1 = l1; L2 = l2; L3 = l3;
                 L4 = l4; L5 = l5; L6 = l6; L7 = l7;
                 CrimePosMask = crimePosMask;
                 ProblemStudentMask = problemStudentMask;
+                CanBeAttackedMask = canBeAttackedMask;
             }
 
             public bool Equals(RoutingPlayersKey other) =>
                 L0 == other.L0 && L1 == other.L1 && L2 == other.L2 && L3 == other.L3 &&
                 L4 == other.L4 && L5 == other.L5 && L6 == other.L6 && L7 == other.L7 &&
-                CrimePosMask == other.CrimePosMask && ProblemStudentMask == other.ProblemStudentMask;
+                CrimePosMask == other.CrimePosMask && ProblemStudentMask == other.ProblemStudentMask &&
+                CanBeAttackedMask == other.CanBeAttackedMask;
 
             public override bool Equals(object obj) => obj is RoutingPlayersKey other && Equals(other);
 
@@ -44,6 +47,7 @@ namespace MonsterPathPredictor.Core
                     h = (h * 397) ^ L7;
                     h = (h * 397) ^ CrimePosMask;
                     h = (h * 397) ^ ProblemStudentMask;
+                    h = (h * 397) ^ CanBeAttackedMask;
                     return h;
                 }
             }
@@ -184,6 +188,7 @@ namespace MonsterPathPredictor.Core
                 int l4 = SlotAbsent, l5 = SlotAbsent, l6 = SlotAbsent, l7 = SlotAbsent;
                 byte crimePosMask = 0;
                 byte problemStudentMask = 0;
+                byte canBeAttackedMask = 0;
                 int nBase = _basePlayerIds.Length;
                 for (int i = 0; i < players.Count; i++)
                 {
@@ -201,6 +206,8 @@ namespace MonsterPathPredictor.Core
                     if (val != SlotDead && p.CrimeNum > 0) crimePosMask |= (byte)(1 << idx);
                     // 1018 can reverse facing on the same tiles in a different mark assignment.
                     if (val != SlotDead && p.HasProblemStudentMark) problemStudentMask |= (byte)(1 << idx);
+                    // 107701/101812 can strip Bonnie stealth (1270202), flipping CanBeAttacked from false -> true.
+                    if (val != SlotDead && p.CanBeAttacked) canBeAttackedMask |= (byte)(1 << idx);
                     switch (idx)
                     {
                         case 0: l0 = val; break;
@@ -213,7 +220,7 @@ namespace MonsterPathPredictor.Core
                         case 7: l7 = val; break;
                     }
                 }
-                key = new RoutingPlayersKey(l0, l1, l2, l3, l4, l5, l6, l7, crimePosMask, problemStudentMask);
+                key = new RoutingPlayersKey(l0, l1, l2, l3, l4, l5, l6, l7, crimePosMask, problemStudentMask, canBeAttackedMask);
                 return true;
             }
 
@@ -266,10 +273,14 @@ namespace MonsterPathPredictor.Core
                           .Append(p.LandId).Append(':')
                           .Append(p.BornLandId).Append(':')
                           .Append(p.IsAlive ? '1' : '0')
+                          .Append(p.CanBeAttacked ? '1' : '0')
+                          .Append(p.HasUnchallengeableStealth ? '1' : '0')
+                          .Append(p.HasUnbreakableMovementImmunity ? '1' : '0')
                           .Append(p.HasProblemStudentMark ? '1' : '0')
                           .Append(p.HasHp ? '1' : '0').Append(':')
                           .Append(p.HasHp ? p.Hp : -1).Append(':')
-                          .Append(p.MaxHp).Append(';');
+                          .Append(p.MaxHp).Append(':')
+                          .Append(p.MarkNum).Append(';');
                     }
                 }
                 return sb.ToString();
@@ -307,6 +318,7 @@ namespace MonsterPathPredictor.Core
                   .Append(ddKey.L4).Append(',').Append(ddKey.L5).Append(',').Append(ddKey.L6).Append(',').Append(ddKey.L7).Append('|')
                   .Append(baseKey.CrimePosMask).Append('|').Append(ddKey.CrimePosMask).Append('|')
                   .Append(baseKey.ProblemStudentMask).Append('|').Append(ddKey.ProblemStudentMask).Append('|')
+                  .Append(baseKey.CanBeAttackedMask).Append('|').Append(ddKey.CanBeAttackedMask).Append('|')
                   .Append(postState.AliveTeammatesMask).Append('|')
                   .Append(postState.TeleportedPlayersBits).Append('|')
                   .Append(postState.UnknownTeleportTeammatesBits).Append('|');

@@ -25,6 +25,63 @@ namespace MonsterPathPredictor.Core
             return LandingCandidateSpec.GetBrewHealAmount(candidateKind);
         }
 
+        internal static bool HasBreakableStealth(TrackedPlayer p)
+        {
+            if (p == null || !p.IsSkillTargetable) return false;
+            if (p.HasUnchallengeableStealth) return true;
+            // Backward-compat for callers/tests modeling Bonnie 1270202 stealth as CanBeAttacked=false, IsSkillTargetable=true
+            // without setting HasUnbreakableMovementImmunity or IgnoresRoadblocks (3050101 Float).
+            return !p.CanBeAttacked && !p.HasUnbreakableMovementImmunity && !p.IgnoresRoadblocks;
+        }
+
+        internal static bool IsPermanentlyUnattackableInMovement(TrackedPlayer p)
+        {
+            if (p == null) return true;
+            return p.HasUnbreakableMovementImmunity ||
+                   (!p.CanBeAttacked && !HasBreakableStealth(p));
+        }
+
+        internal static void InspectStealthState(
+            DirectDamageSimulationContext ctx,
+            out bool actorStealthMayBeBroken,
+            out bool actorStealthAlwaysBroken,
+            out bool anyStealthMayBeBroken)
+        {
+            actorStealthMayBeBroken = false;
+            actorStealthAlwaysBroken = false;
+            anyStealthMayBeBroken = false;
+            if (ctx == null || ctx.PlayerMeta == null || ctx.Frontier == null || ctx.Frontier.Count == 0)
+                return;
+
+            for (int pi = 0; pi < ctx.PlayerMeta.Length; pi++)
+            {
+                var meta = ctx.PlayerMeta[pi];
+                if (!HasBreakableStealth(meta) || IsPermanentlyUnattackableInMovement(meta)) continue;
+                bool anyAlive = false;
+                bool anyBroken = false;
+                bool anyIntact = false;
+                for (int hi = 0; hi < ctx.Frontier.Count; hi++)
+                {
+                    var h = ctx.Frontier[hi];
+                    if (pi >= h.Players.Length) continue;
+                    var dps = h.Players[pi];
+                    if (!dps.CanBeAlive) continue;
+                    anyAlive = true;
+                    if (!dps.MustHaveStealth) anyBroken = true;
+                    if (dps.CanHaveStealth) anyIntact = true;
+                }
+                if (anyAlive && anyBroken)
+                {
+                    anyStealthMayBeBroken = true;
+                    if (pi == 0)
+                    {
+                        actorStealthMayBeBroken = true;
+                        actorStealthAlwaysBroken = !anyIntact;
+                    }
+                }
+            }
+        }
+
         [ThreadStatic]
         internal static bool ExactProblemStudentMarksOverride;
 
@@ -127,6 +184,7 @@ namespace MonsterPathPredictor.Core
                         p, totalConfirmedHeal, optionalLandHeal, possibleLandDamage,
                         out hpMin, out hpMax, out _, out _);
                 }
+                bool initBreakableStealth = HasBreakableStealth(p);
                 initPlayers[i] = new DirectDamagePlayerSim
                 {
                     MinHp = hpMin,
@@ -152,6 +210,8 @@ namespace MonsterPathPredictor.Core
                         ? p.HasProblemStudentMark
                         : (p.HasProblemStudentMark || !p.HasCompleteBuffInventory),
                     MustHaveProblemStudent = p.HasProblemStudentMark,
+                    CanHaveStealth = initBreakableStealth,
+                    MustHaveStealth = initBreakableStealth,
                     PossibleDead = !initAlive,
                     DirectDamagePossibleDead = false,
                     DirectDamageGuaranteedDead = false
@@ -201,6 +261,12 @@ namespace MonsterPathPredictor.Core
                 AddInitialWorld(healed);
             }
             AddInitialWorld(rootHistory);
+            foreach (var world in ctx.Frontier)
+            {
+                var initial = world.Players[0];
+                if (initial.MinHp == initial.MaxHp && initial.MinHp > 0)
+                    world.ActorDirectDamageToZero = (long)initial.MinHp + initBloodLossDmg;
+            }
             return ctx;
         }
 
@@ -430,6 +496,8 @@ namespace MonsterPathPredictor.Core
             public readonly HashSet<int> RequiredOwnSkillOrigins;
             public readonly bool RouteByMarks;
             public readonly bool HasCrimeMaskConstraint;
+            public readonly bool HasRoutingMask;
+            public readonly uint BreakableStealthBits;
             public readonly uint RequiredCrimePosMask;
             public readonly uint OrigCrimePosMask;
             public readonly int[] CrimeMaskDdPlayerIndices;
@@ -460,7 +528,9 @@ namespace MonsterPathPredictor.Core
                 bool worldActorMinExact = false,
                 bool worldActorMaxExact = false,
                 bool worldHasExtraMinReduction = false,
-                bool routeByMarks = false)
+                bool routeByMarks = false,
+                bool hasRoutingMask = true,
+                uint breakableStealthBits = 0u)
             {
                 PlayerTiles = playerTiles;
                 Encounters = encounters;
@@ -469,6 +539,8 @@ namespace MonsterPathPredictor.Core
                 RequiredOwnSkillOrigins = requiredOwnSkillOrigins;
                 RouteByMarks = routeByMarks;
                 HasCrimeMaskConstraint = hasCrimeMaskConstraint;
+                HasRoutingMask = hasCrimeMaskConstraint && hasRoutingMask;
+                BreakableStealthBits = hasCrimeMaskConstraint ? breakableStealthBits : 0u;
                 RequiredCrimePosMask = requiredCrimePosMask;
                 OrigCrimePosMask = origCrimePosMask;
                 CrimeMaskDdPlayerIndices = crimeMaskDdPlayerIndices;
@@ -560,6 +632,12 @@ namespace MonsterPathPredictor.Core
                     if (ddIdx < 0 || ddIdx >= h.Players.Length) continue;
                     var dps = h.Players[ddIdx];
                     if (!dps.CanBeAlive) continue;
+                    if ((w.BreakableStealthBits & (1u << bit)) != 0u)
+                    {
+                        bool wantBroken = (w.RequiredCrimePosMask & (1u << (8 + bit))) != 0u;
+                        if (wantBroken ? dps.MustHaveStealth : !dps.CanHaveStealth) return false;
+                    }
+                    if (!w.HasRoutingMask) continue;
                     bool wantPos = (w.RequiredCrimePosMask & (1u << bit)) != 0u;
                     if (w.RouteByMarks)
                     {
@@ -812,7 +890,7 @@ namespace MonsterPathPredictor.Core
                                 eh.StochasticProb = sThis;
                                 eh.EpistemicPath = AppendEpistemicStep(basePath, hpForkId, hp - 1);
                                 eh.HasWorldUncertainty = true;
-                                eh.ActorCombatPossible = true;
+                                eh.RecordActorCombat();
                                 CreditActorEncounter(eh, enc);
                                 eh.Players[0].MinHp = hp;
                                 eh.Players[0].MaxHp = hp;
@@ -832,7 +910,7 @@ namespace MonsterPathPredictor.Core
                             eh.ProbabilityWeight = wThis;
                             eh.StochasticProb = sThis;
                             eh.EpistemicPath = basePath;
-                            if (enc.ActorHit) eh.ActorCombatPossible = true;
+                            if (enc.ActorHit) eh.RecordActorCombat();
                             CreditActorEncounter(eh, enc);
                             if (enc.ActorHit)
                             {
@@ -859,7 +937,7 @@ namespace MonsterPathPredictor.Core
                     var enc = encs[0];
                     bool definiteActorSteal = hasExactWeights && hCur.Players[0].IsGuaranteedAlive;
                     ulong definiteTmSteal = hasExactWeights ? enc.GuaranteedTeammateMask : 0UL;
-                    if (enc.ActorHit) hCur.ActorCombatPossible = true;
+                    if (enc.ActorHit) hCur.RecordActorCombat();
                     CreditActorEncounter(hCur, enc);
                     if (enc.ActorHit)
                     {
@@ -903,7 +981,7 @@ namespace MonsterPathPredictor.Core
                     eh.ProbabilityWeight = wThis;
                     eh.StochasticProb = sThis;
                     if (multiForkId > 0) eh.EpistemicPath = AppendEpistemicStep(hCur.EpistemicPath, multiForkId, mi);
-                    if (enc.ActorHit) eh.ActorCombatPossible = true;
+                    if (enc.ActorHit) eh.RecordActorCombat();
                     CreditActorEncounter(eh, enc);
                     bool definiteActorSteal = hasExactWeights && hCur.Players[0].IsGuaranteedAlive;
                     ulong definiteTmSteal = hasExactWeights ? enc.GuaranteedTeammateMask : 0UL;
@@ -999,6 +1077,12 @@ namespace MonsterPathPredictor.Core
                                     if (ddIdx < 0 || ddIdx >= hw.Players.Length) continue;
                                     ref var dps = ref hw.Players[ddIdx];
                                     if (!dps.CanBeAlive) continue;
+                                    if ((mw.BreakableStealthBits & (1u << bit)) != 0u)
+                                    {
+                                        bool wantBroken = (mw.RequiredCrimePosMask & (1u << (8 + bit))) != 0u;
+                                        dps.CanHaveStealth = dps.MustHaveStealth = !wantBroken;
+                                    }
+                                    if (!mw.HasRoutingMask) continue;
                                     bool wantPos = (mw.RequiredCrimePosMask & (1u << bit)) != 0u;
                                     if (mw.RouteByMarks)
                                     {
@@ -1126,7 +1210,7 @@ namespace MonsterPathPredictor.Core
                         if (h.Players[0].MinHp > 1)
                         {
                             h.Players[0].MinHp = 1;
-                            h.ActorCombatPossible = true;
+                            h.RecordActorCombat();
                         }
                     }
                 }
@@ -1330,12 +1414,111 @@ namespace MonsterPathPredictor.Core
             bool unboundedUpper = false,
             bool assumeSurvivesRound = true)
         {
+            ApplyHitWithHpEndpoints(meta, ref ps, baseDamageMin, baseDamageMax, distanceSteps, mapId,
+                out minDmg, out maxDmg, out minDmgLong, extraPartnerReduceMin, extraPartnerReduceMax,
+                unboundedUpper, assumeSurvivesRound);
+        }
+
+        // Accumulate each hit, including individual hits of a multi-stage skill.
+        // The card still uses the per-hit range independently of the correlated total.
+        private static DirectDamageSubtotal ApplyHistoryHit(
+            DirectDamageSimulationContext ctx, DirectDamageHistory history, int victimIndex,
+            int baseMin, int baseMax, int distance, out int minDmg, out int maxDmg, out long minDmgLong,
+            int partnerMin, int partnerMax, bool unboundedUpper = false,
+            bool assumeSurvivesRound = true, bool mayMiss = false,
+            DirectDamageSubtotal? subtotal = null, bool isCrane = false)
+        {
+            ref var victim = ref history.Players[victimIndex];
+            int priorMinHp = victim.MinHp;
+            int priorMaxHp = victim.MaxHp;
+            var endpoints = ApplyHitWithHpEndpoints(ctx.PlayerMeta[victimIndex], ref victim,
+                baseMin, baseMax, distance, ctx.MapId, out minDmg, out maxDmg, out minDmgLong,
+                partnerMin, partnerMax, unboundedUpper, assumeSurvivesRound);
+            if (victimIndex != 0) return subtotal.GetValueOrDefault();
+
+            long lower = history.ActorCumMinDmgLong;
+            int upper = history.ActorCumMaxDmg;
+            long hitMin = minDmgLong;
+            int hitMax = maxDmg;
+            long hpBudget = history.ActorDirectDamageToZero;
+            if (hpBudget > 0 && !unboundedUpper && !history.ActorHasUnboundedDamage)
+            {
+                // Without combat, every HP lost so far is direct damage. Whetstone
+                // changes the next hit by at most one at its half-HP threshold.
+                if (!history.ActorCombatPossible)
+                {
+                    lower = Math.Max(lower, hpBudget - priorMaxHp);
+                    hitMin = endpoints.MinAtMaxHp;
+                }
+
+                // Combat may reduce HP further, never raise it. A prior total that
+                // already reached half HP cannot precede an unmitigated hit.
+                if (priorMinHp > 1) upper = (int)Math.Min(upper, Math.Max(0L, hpBudget - priorMinHp));
+                if (hpBudget - upper <= victim.MaxHpCap / 2) hitMax = endpoints.MaxAtMinHp;
+            }
+            history.ActorCumMinDmgLong = mayMiss ? lower : SaturatingAddLong(lower, hitMin);
+            history.ActorCumMinDmg = (int)Math.Min(int.MaxValue, history.ActorCumMinDmgLong);
+            history.ActorCumMaxDmg = SaturatingAdd(upper, hitMax);
+
+            int threshold = victim.MaxHpCap / 2;
+            int BoundedHp(int hp, int fallback) => hp == 0
+                ? fallback : Math.Max(priorMinHp, Math.Min(hp, priorMaxHp));
+            long floor = minDmgLong;
+            int ceiling = maxDmg;
+            long LeastDamage(int hp) => mayMiss ? 0L : (hp > threshold ? endpoints.MinAtMaxHp : floor);
+            int MostDamage(int hp) => hp <= threshold ? endpoints.MaxAtMinHp : ceiling;
+            int Remaining(int hp, long damage) => damage >= hp ? 1 : hp - (int)damage;
+
+            // Between Cranes the smallest subtotal follows the largest intervening
+            // hit and vice versa. Evaluate that hit at the HP on its own path.
+            if (history.ActorCraneAnyHit)
+                history.CraneDamage.ConstrainToHp(priorMinHp, priorMaxHp);
+            if (!isCrane && history.ActorCraneAnyHit)
+            {
+                ref var crane = ref history.CraneDamage;
+                int minPath = BoundedHp(crane.HpAtMin, priorMinHp);
+                long maxPath = Math.Min(crane.HpAtMax ?? priorMaxHp, priorMaxHp);
+                crane.HpAtMin = unboundedUpper ? 1 : Remaining(minPath, MostDamage(minPath));
+                crane.HpAtMax = maxPath - LeastDamage((int)Math.Max(1L, maxPath));
+            }
+            if (!isCrane && !subtotal.HasValue) return default;
+            var sum = isCrane ? history.CraneDamage : subtotal.Value;
+            if (!isCrane) sum.ConstrainToHp(priorMinHp, priorMaxHp);
+            int low = BoundedHp(sum.HpAtMin, priorMinHp);
+            long high = Math.Min(sum.HpAtMax ?? priorMaxHp, priorMaxHp);
+            long min = LeastDamage(low);
+            int max = MostDamage((int)Math.Max(1L, high));
+            sum.MinLong = SaturatingAddLong(sum.MinLong, min);
+            sum.Max = SaturatingAdd(sum.Max, max);
+            sum.HpAtMin = Remaining(low, min);
+            sum.HpAtMax = high - max;
+            if (isCrane) history.CraneDamage = sum;
+            return sum;
+        }
+
+        // Whetstone can make the minimum per-hit damage occur at the lowest HP.
+        // The opposite endpoints bound cumulative damage when earlier damage determined HP.
+        private static (long MinAtMaxHp, int MaxAtMinHp) ApplyHitWithHpEndpoints(
+            TrackedPlayer meta,
+            ref DirectDamagePlayerSim ps,
+            int baseDamageMin,
+            int baseDamageMax,
+            int distanceSteps,
+            int mapId,
+            out int minDmg,
+            out int maxDmg,
+            out long minDmgLong,
+            int extraPartnerReduceMin = 0,
+            int extraPartnerReduceMax = 0,
+            bool unboundedUpper = false,
+            bool assumeSurvivesRound = true)
+        {
             minDmgLong = 0L;
             if (baseDamageMax <= 0 && !unboundedUpper)
             {
                 minDmg = 0;
                 maxDmg = 0;
-                return;
+                return default;
             }
             int effBaseMin = baseDamageMin > 0 ? baseDamageMin : 0;
             int effBaseMax = baseDamageMax >= effBaseMin ? baseDamageMax : effBaseMin;
@@ -1347,7 +1530,7 @@ namespace MonsterPathPredictor.Core
                 ps.ShieldConsumed = true;
                 minDmg = 0;
                 maxDmg = 0;
-                return;
+                return default;
             }
 
             bool allowUnobsTc = !meta.HasCompleteBuffInventory && (mapId <= 0 || mapId == 82016);
@@ -1388,7 +1571,8 @@ namespace MonsterPathPredictor.Core
                 vulnPlusOneStacks: vulnStacks,
                 out minDmg,
                 out maxDmg,
-                out long rawMinDmgLong);
+                out long rawMinDmgLong,
+                hasMarkNumVulnerability: meta.MarkNum > 0);
 
             if (effBaseMax != effBaseMin)
             {
@@ -1414,7 +1598,9 @@ namespace MonsterPathPredictor.Core
                     extraFlatReductionMax: totalExtraFlatRedMax,
                     vulnPlusOneStacks: vulnStacks,
                     out _,
-                    out maxDmg);
+                    out maxDmg,
+                    out _,
+                    hasMarkNumVulnerability: meta.MarkNum > 0);
             }
 
             bool forceZeroMin = false;
@@ -1448,6 +1634,7 @@ namespace MonsterPathPredictor.Core
             int whetThresh = straddlesWhetstone ? (ps.MaxHpCap / 2) : 0;
             int lowMaxDmg = maxDmg;
             int highMinDmg = minDmg;
+            long highMinDmgLong = minDmgLong;
             if (straddlesWhetstone)
             {
                 MonsterDiceModel.GetFeasibleSkillDamageBounds(
@@ -1472,7 +1659,9 @@ namespace MonsterPathPredictor.Core
                     extraFlatReductionMax: totalExtraFlatRedMax,
                     vulnPlusOneStacks: vulnStacks,
                     out _,
-                    out lowMaxDmg);
+                    out lowMaxDmg,
+                    out _,
+                    hasMarkNumVulnerability: meta.MarkNum > 0);
                 if (!forceZeroMin && effPreHpMax > whetThresh)
                 {
                     MonsterDiceModel.GetFeasibleSkillDamageBounds(
@@ -1497,7 +1686,9 @@ namespace MonsterPathPredictor.Core
                         extraFlatReductionMax: totalExtraFlatRedMax,
                         vulnPlusOneStacks: vulnStacks,
                         out highMinDmg,
-                        out _);
+                        out _,
+                        out highMinDmgLong,
+                        hasMarkNumVulnerability: meta.MarkNum > 0);
                 }
             }
 
@@ -1576,6 +1767,7 @@ namespace MonsterPathPredictor.Core
                     }
                 }
             }
+            return (highMinDmgLong, lowMaxDmg);
         }
 
         internal static void CompressFrontier(DirectDamageSimulationContext ctx, List<DirectDamageHistory> next)
@@ -1632,25 +1824,28 @@ namespace MonsterPathPredictor.Core
             // 2. Conservative bound-widening overflow fold (Codex #2): never fabricate certainty!
             ctx.FrontierOverflowUnresolved = true;
             dedup.Sort((a, b) => b.ProbabilityWeight.CompareTo(a.ProbabilityWeight));
-            // Reserve one representative per joint crime state before folding HP
-            // histories. A shared Warden cast must never turn into independent bits.
-            uint CrimeSupport(DirectDamageHistory history)
+            // Reserve one representative per joint crime/stealth/mark state before folding HP
+            // histories. A shared Warden/1018/1077 event must never turn into independent bits.
+            ulong CrimeSupport(DirectDamageHistory history)
             {
-                uint key = 0;
+                ulong key = 0UL;
                 for (int pi = 0; pi < history.Players.Length && pi < 8; pi++)
                 {
                     var p = history.Players[pi];
-                    uint state = !p.CrimeMutated ? 0u : p.CrimeMax == 0 ? 1u : p.CrimeMin > 0 ? 2u : 3u;
-                    key |= state << (pi * 2);
+                    ulong crimeState = !p.CrimeMutated ? 0UL : p.CrimeMax == 0 ? 1UL : p.CrimeMin > 0 ? 2UL : 3UL;
+                    ulong stealthState = (p.CanHaveStealth ? 1UL : 0UL) | (p.MustHaveStealth ? 2UL : 0UL);
+                    ulong markState = (p.CanHaveProblemStudent ? 1UL : 0UL) | (p.MustHaveProblemStudent ? 2UL : 0UL);
+                    ulong state = crimeState | (stealthState << 2) | (markState << 4);
+                    key |= state << (pi * 6);
                 }
                 return key;
             }
 
-            var representatives = new Dictionary<uint, DirectDamageHistory>();
+            var representatives = new Dictionary<ulong, DirectDamageHistory>();
             var rest = new List<DirectDamageHistory>();
             foreach (var candidate in dedup)
             {
-                uint key = CrimeSupport(candidate);
+                ulong key = CrimeSupport(candidate);
                 if (representatives.ContainsKey(key) || ctx.Frontier.Count == DirectDamageSimulationContext.MaxFrontierHistories)
                 {
                     rest.Add(candidate);
@@ -1662,7 +1857,7 @@ namespace MonsterPathPredictor.Core
             }
             foreach (var o in rest)
             {
-                uint key = CrimeSupport(o);
+                ulong key = CrimeSupport(o);
                 if (ctx.Frontier.Count < DirectDamageSimulationContext.MaxFrontierHistories)
                 {
                     var copy = o.Clone();
@@ -1682,12 +1877,15 @@ namespace MonsterPathPredictor.Core
                 folded.ActorMovementHitMaxPos |= o.ActorMovementHitMaxPos;
                 folded.ActorMovementHitMinExact &= o.ActorMovementHitMinExact;
                 folded.ActorMovementHitMaxExact &= o.ActorMovementHitMaxExact;
+                if (folded.ActorDirectDamageToZero != o.ActorDirectDamageToZero)
+                    folded.ActorDirectDamageToZero = 0;
                 folded.ActorCumMinDmg = Math.Min(folded.ActorCumMinDmg, o.ActorCumMinDmg);
                 folded.ActorCumMinDmgLong = Math.Min(folded.ActorCumMinDmgLong, o.ActorCumMinDmgLong);
                 folded.ActorCumMaxDmg = Math.Max(folded.ActorCumMaxDmg, o.ActorCumMaxDmg);
-                folded.ActorCraneCumMinDmg = Math.Min(folded.ActorCraneCumMinDmg, o.ActorCraneCumMinDmg);
-                folded.ActorCraneCumMinDmgLong = Math.Min(folded.ActorCraneCumMinDmgLong, o.ActorCraneCumMinDmgLong);
-                folded.ActorCraneCumMaxDmg = Math.Max(folded.ActorCraneCumMaxDmg, o.ActorCraneCumMaxDmg);
+                folded.CraneDamage.MinLong = Math.Min(folded.CraneDamage.MinLong, o.CraneDamage.MinLong);
+                folded.CraneDamage.Max = Math.Max(folded.CraneDamage.Max, o.CraneDamage.Max);
+                folded.CraneDamage.HpAtMin = 0;
+                folded.CraneDamage.HpAtMax = null;
                 folded.ActorAnyHit |= o.ActorAnyHit;
                 folded.ActorHasUnboundedDamage |= o.ActorHasUnboundedDamage;
                 folded.ActorCraneAnyHit |= o.ActorCraneAnyHit;
@@ -1749,6 +1947,8 @@ namespace MonsterPathPredictor.Core
                     dst.CrimeMutated |= src.CrimeMutated;
                     dst.CanHaveProblemStudent |= src.CanHaveProblemStudent;
                     dst.MustHaveProblemStudent &= src.MustHaveProblemStudent;
+                    dst.CanHaveStealth |= src.CanHaveStealth;
+                    dst.MustHaveStealth &= src.MustHaveStealth;
                 }
             }
         }
@@ -1758,12 +1958,14 @@ namespace MonsterPathPredictor.Core
             if (a.HasUncertainty != b.HasUncertainty ||
                 a.HasWorldUncertainty != b.HasWorldUncertainty ||
                 !EpistemicPathEquals(a.EpistemicPath, b.EpistemicPath) ||
+                a.ActorDirectDamageToZero != b.ActorDirectDamageToZero ||
                 a.ActorCumMinDmg != b.ActorCumMinDmg ||
                 a.ActorCumMinDmgLong != b.ActorCumMinDmgLong ||
                 a.ActorCumMaxDmg != b.ActorCumMaxDmg ||
-                a.ActorCraneCumMinDmg != b.ActorCraneCumMinDmg ||
-                a.ActorCraneCumMinDmgLong != b.ActorCraneCumMinDmgLong ||
-                a.ActorCraneCumMaxDmg != b.ActorCraneCumMaxDmg ||
+                a.CraneDamage.MinLong != b.CraneDamage.MinLong ||
+                a.CraneDamage.Max != b.CraneDamage.Max ||
+                a.CraneDamage.HpAtMin != b.CraneDamage.HpAtMin ||
+                a.CraneDamage.HpAtMax != b.CraneDamage.HpAtMax ||
                 a.ActorAnyHit != b.ActorAnyHit ||
                 a.ActorHasUnboundedDamage != b.ActorHasUnboundedDamage ||
                 a.ActorCraneAnyHit != b.ActorCraneAnyHit ||

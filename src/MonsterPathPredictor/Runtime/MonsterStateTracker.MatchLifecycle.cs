@@ -56,6 +56,12 @@ namespace MonsterPathPredictor.Runtime
             Dictionary<long, SnapshotPlayerExpectation> snapshotPlayers = null,
             int snapshotTransitionVersion = -1)
         {
+            var priorPlayers = _snapshotPlayers;
+            if (priorPlayers == null && snapshotPlayers != null && _confirmedHeroFields.Count > 0)
+            {
+                priorPlayers = new Dictionary<long, SnapshotPlayerExpectation>();
+                CopyAttachedPlayers(priorPlayers);
+            }
             _rosterSnapshotGeneration++;
             if (resetSeq > _lastFullSnapshotResetSeq) _lastFullSnapshotResetSeq = resetSeq;
             _lastFullSnapshotResetWasInferred = isInferredReconnect;
@@ -65,6 +71,11 @@ namespace MonsterPathPredictor.Runtime
                 _inferredReplacementHeroRefByUnit.Clear();
                 _inferredAmbiguousReseedUnits.Clear();
             }
+            long previousActor = _roundTracker.EffectiveActiveActorId;
+            bool activePlayerSurvives = previousActor > 0 && snapshotPlayers != null &&
+                snapshotPlayers.TryGetValue(previousActor, out var player) &&
+                (priorPlayers == null || (priorPlayers.TryGetValue(previousActor, out var priorPlayer) &&
+                    SamePlayerIncarnation(priorPlayer, player)));
             lock (_eventOrderLock)
             {
                 // R10-H5: Only an authoritative snapshot whose sequence strictly exceeds the highest
@@ -81,7 +92,14 @@ namespace MonsterPathPredictor.Runtime
                 }
                 if (resetSeq > 0 && resetSeq >= _latestQueuedActionStartSeq)
                 {
-                    _latestQueuedActionStartActorId = 0;
+                    // A same-turn SyncRoom still owns the previous 1026. Its latest ActionEnd
+                    // can release the next start, but draining the sync alone must not do so.
+                    bool samePlayerTurn = !isReplaySnapshotSeek && !isInferredReconnect && !isInteractiveReplayJump &&
+                        activePlayerSurvives && _latestQueuedActionStartActorId == previousActor &&
+                        snapshotRound > 0 && snapshotRound == _roundTracker.EffectiveRoundNumber &&
+                        !_pendingMapLayoutTransition && (_snapshotPlayerMapIndex < 0 || snapshotMapIndex == _snapshotPlayerMapIndex) &&
+                        IsMatchingEventStamp(_latestQueuedActionStartRoomId, _latestQueuedActionStartTime, _latestQueuedActionStartGen);
+                    if (!samePlayerTurn) _latestQueuedActionStartActorId = 0;
                 }
                 if (snapshotMapIndex >= 0)
                 {
@@ -154,13 +172,12 @@ namespace MonsterPathPredictor.Runtime
                 _roundTracker.IsMonsterPhaseFrozen &&
                 (snapshotRound <= 0 || prevEffectiveRoundBeforeSnapshot <= 0 || snapshotRound == prevEffectiveRoundBeforeSnapshot);
             bool isContinuousSameRoundReplayCheckpoint = false;
-            long previousActor = _roundTracker.EffectiveActiveActorId;
-            bool activePlayerSurvives = previousActor > 0 && snapshotPlayers != null &&
-                snapshotPlayers.TryGetValue(previousActor, out var player) &&
-                (_snapshotPlayers == null || (_snapshotPlayers.TryGetValue(previousActor, out var priorPlayer) &&
-                    priorPlayer.HeroId == player.HeroId &&
-                    (priorPlayer.UniqueNum <= 0 || player.UniqueNum <= 0 || priorPlayer.UniqueNum == player.UniqueNum)));
             int previousTurnSequence = _roundTracker.TurnSequence;
+            // Reconciliation consumes the ordered 5022 and can advance the turn
+            // sequence when the presentation poll has not yet seen its owner.
+            long pendingRollOwner = _roundTracker.PendingRollActorId;
+            bool rollOwnerSurvives = false;
+            bool pendingRollEnded = pendingRollOwner > 0 && _roundTracker.HasConfirmedPlayerActionEnd(pendingRollOwner);
             if (isReplaySnapshotSeek)
             {
                 if (isLaggingConfirmedSnapshotDuringProvisional)
@@ -178,7 +195,8 @@ namespace MonsterPathPredictor.Runtime
                         snapshotRound > 0 &&
                         prevEffectiveRoundBeforeSnapshot > 0 &&
                         snapshotRound == prevEffectiveRoundBeforeSnapshot &&
-                        snapshotMonsters != null;
+                        snapshotMonsters != null &&
+                        !RewindsCompletedPlayer(priorPlayers, snapshotPlayers, _roundTracker);
                     if (isContinuousSameRoundReplayCheckpoint)
                     {
                         long effActiveId = _roundTracker.EffectiveActiveActorId;
@@ -198,12 +216,37 @@ namespace MonsterPathPredictor.Runtime
                     }
                     if (isContinuousSameRoundReplayCheckpoint)
                     {
+                        // A 5022 can identify the actor before either a 1026 or the
+                        // first poll. Even a completed roll must bind the right actor,
+                        // but only an unfinished roll can carry pending effects forward.
+                        if (pendingRollOwner > 0 && (snapshotActorId == 0 || snapshotActorId == pendingRollOwner) &&
+                            !_pendingMapLayoutTransition && snapshotMapIndex >= 0 &&
+                            snapshotMapIndex == (_snapshotPlayerMapIndex >= 0 ? _snapshotPlayerMapIndex : _capturedMapIndex))
+                        {
+                            if (priorPlayers != null && priorPlayers.TryGetValue(pendingRollOwner, out var priorOwner) &&
+                                snapshotPlayers != null && snapshotPlayers.TryGetValue(pendingRollOwner, out var owner) &&
+                                SamePlayerIncarnation(priorOwner, owner))
+                            {
+                                rollOwnerSurvives = true;
+                                pendingRollEnded |= owner.ActionEnd;
+                            }
+                            else if (previousKnownMonsterIds.Contains(pendingRollOwner) &&
+                                     sameIncarnationSnapshotIds.Contains(pendingRollOwner))
+                            {
+                                rollOwnerSurvives = true;
+                                foreach (var monster in snapshotMonsters)
+                                    if (monster.UnitId == pendingRollOwner)
+                                        pendingRollEnded |= monster.ActionEnd;
+                            }
+                            if (rollOwnerSurvives) snapshotActorId = pendingRollOwner;
+                        }
                         _roundTracker.ReconcileContinuousReplayCheckpoint(
                             snapshotRound,
                             sameIncarnationSnapshotIds,
                             changedIncarnationIds,
                             snapshotActorId,
                             activePlayerSurvives);
+                        if (rollOwnerSurvives) _roundTracker.ConfirmCheckpointRoll(pendingRollOwner);
                     }
                     else
                     {
@@ -289,10 +332,35 @@ namespace MonsterPathPredictor.Runtime
                 previousTurnSequence == _roundTracker.TurnSequence &&
                 (activePlayerSurvives || sameIncarnationSnapshotIds.Contains(_roundTracker.EffectiveActiveActorId))
                 ? _roundTracker.EffectiveActiveActorId : 0;
-            if (activePlayerSurvives && _continuousReplayActorId == previousActor)
-                ReconcilePlayerRollAtCheckpoint(previousActor, snapshotPlayers[previousActor], snapshotMapIndex, resetSeq);
+            if (isContinuousSameRoundReplayCheckpoint)
+            {
+                // Keep the accepted roll and its tile counters together when
+                // reconciliation advances past an older presentation actor.
+                if (pendingRollOwner > 0)
+                    _continuousReplayActorId = rollOwnerSurvives ? pendingRollOwner : 0;
+                // The last roll still identifies a retransmission after an end.
+                // Unreached tiles expire as soon as the actor has finished.
+                long skillActor = pendingRollEnded ? 0 : _continuousReplayActorId;
+                RetainPendingSkillCounters(resetSeq, snapshotMapIndex, skillActor, snapshotMonsters,
+                    previousKnownMonsterIds, sameIncarnationSnapshotIds, snapshotPlayers, priorPlayers);
+                if (_continuousReplayActorId > 0 && snapshotPlayers != null &&
+                    snapshotPlayers.TryGetValue(_continuousReplayActorId, out var rollingPlayer))
+                    ReconcilePlayerRollAtCheckpoint(_continuousReplayActorId, rollingPlayer, snapshotMapIndex, resetSeq);
+            }
             if (!isLaggingConfirmedSnapshotDuringProvisional)
             {
+                if (!isContinuousSameRoundReplayCheckpoint)
+                    _roundTracker.ResetPlayerTurnsAtSnapshot();
+                if (snapshotPlayers != null)
+                {
+                    foreach (var entry in snapshotPlayers)
+                    {
+                        if (entry.Value.ActionEnd) _roundTracker.ConfirmPlayerActionEnd(entry.Key);
+                        else if (priorPlayers != null && priorPlayers.TryGetValue(entry.Key, out var prior) &&
+                                 !SamePlayerIncarnation(prior, entry.Value))
+                            _roundTracker.ForgetPlayerTurn(entry.Key);
+                    }
+                }
                 _snapshotPlayers = snapshotPlayers;
                 _snapshotPlayerMapIndex = snapshotMapIndex;
             }
@@ -472,6 +540,7 @@ namespace MonsterPathPredictor.Runtime
             _eventMaxHpByUnit.Clear();
             _eventGoldByUnit.Clear();
             _eventCrimeByUnit.Clear();
+            _eventMarkByUnit.Clear();
             _eventNotSelectByUnit.Clear();
             _eventAddMoveByUnit.Clear();
             _cachedLiveAddMoveByUnit.Clear();
@@ -481,10 +550,12 @@ namespace MonsterPathPredictor.Runtime
             _lastLethalEventHpOrderSeqByUnit.Clear();
             _eventGoldOrderSeqByUnit.Clear();
             _eventCrimeOrderSeqByUnit.Clear();
+            _eventMarkOrderSeqByUnit.Clear();
             _eventNotSelectOrderSeqByUnit.Clear();
             _eventAddMoveOrderSeqByUnit.Clear();
             _pendingEventGoldUnits.Clear();
             _pendingEventCrimeUnits.Clear();
+            _pendingMarkReseedUnits.Clear();
             _pendingEventNotSelectUnits.Clear();
             _snapshotArrowReadsByMonster.Clear();
             _preRetiredFlushedBundlesBuf.Clear();
@@ -501,13 +572,18 @@ namespace MonsterPathPredictor.Runtime
             _lastHeroProtoNodeId.Clear();
             _preLayoutHeroProtoNodeId.Clear();
             _retiredZeroHpWardenIds.Clear();
-            _skillMoveBundles.RemoveWhere(b => resetSeq <= 0 || b.BundleSeq <= resetSeq);
+            _skillMoveBundles.RemoveWhere(b => resetSeq <= 0 ||
+                (b.BundleSeq <= resetSeq && b.CountersConfirmedAtSnapshot != resetSeq));
             lock (_eventOrderLock)
             {
                 for (int i = _activeSkillMoveWatches.Count - 1; i >= 0; i--)
                 {
-                    if (resetSeq <= 0 || _activeSkillMoveWatches[i].BundleSeq <= resetSeq)
-                        _activeSkillMoveWatches.RemoveAt(i);
+                    var watch = _activeSkillMoveWatches[i];
+                    if (resetSeq > 0 && watch.BundleSeq > resetSeq) continue;
+                    if (_skillMoveBundles.TryGetBundle(watch.MoverId, out var kept) &&
+                        kept.BundleSeq == watch.BundleSeq && ReferenceEquals(kept.RawMsgRef, watch.RawMsgRef))
+                        continue;
+                    _activeSkillMoveWatches.RemoveAt(i);
                 }
             }
 
@@ -1184,6 +1260,7 @@ namespace MonsterPathPredictor.Runtime
             _eventMaxHpByUnit.Remove(unitId);
             _eventGoldByUnit.Remove(unitId);
             _eventCrimeByUnit.Remove(unitId);
+            _eventMarkByUnit.Remove(unitId);
             _eventNotSelectByUnit.Remove(unitId);
             if (retirementCutoffSeq < 0 || !_eventAddMoveOrderSeqByUnit.TryGetValue(unitId, out long moveOrder) ||
                 moveOrder <= retirementCutoffSeq)
@@ -1196,9 +1273,12 @@ namespace MonsterPathPredictor.Runtime
             _lastLethalEventHpOrderSeqByUnit.Remove(unitId);
             _eventGoldOrderSeqByUnit.Remove(unitId);
             _eventCrimeOrderSeqByUnit.Remove(unitId);
+            _eventMarkOrderSeqByUnit.Remove(unitId);
             _eventNotSelectOrderSeqByUnit.Remove(unitId);
             _pendingEventGoldUnits.Remove(unitId);
             _pendingEventCrimeUnits.Remove(unitId);
+            _pendingMarkReseedUnits.Remove(unitId);
+            _roundTracker.ForgetPlayerTurn(unitId);
             _pendingEventNotSelectUnits.Remove(unitId);
             _latestLogicalLandByUnit.Remove(unitId);
             _pendingLogicalRelocByUnit.Remove(unitId);
@@ -1388,6 +1468,7 @@ namespace MonsterPathPredictor.Runtime
             _eventMaxHpByUnit.Clear();
             _eventGoldByUnit.Clear();
             _eventCrimeByUnit.Clear();
+            _eventMarkByUnit.Clear();
             _eventNotSelectByUnit.Clear();
             _eventAddMoveByUnit.Clear();
             _cachedLiveAddMoveByUnit.Clear();
@@ -1397,10 +1478,12 @@ namespace MonsterPathPredictor.Runtime
             _lastLethalEventHpOrderSeqByUnit.Clear();
             _eventGoldOrderSeqByUnit.Clear();
             _eventCrimeOrderSeqByUnit.Clear();
+            _eventMarkOrderSeqByUnit.Clear();
             _eventNotSelectOrderSeqByUnit.Clear();
             _eventAddMoveOrderSeqByUnit.Clear();
             _pendingEventGoldUnits.Clear();
             _pendingEventCrimeUnits.Clear();
+            _pendingMarkReseedUnits.Clear();
             _pendingEventNotSelectUnits.Clear();
             _snapshotArrowReadsByMonster.Clear();
             _deferredBatchBuf.Clear();

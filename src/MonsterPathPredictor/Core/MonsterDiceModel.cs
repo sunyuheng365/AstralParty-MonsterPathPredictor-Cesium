@@ -95,6 +95,9 @@ namespace MonsterPathPredictor.Core
         public const int BuffIdLonelyPassive_1048 = 10481101;
         public const int BuffIdLonelyHaste_1048 = 10481102;
         public const int BuffIdFloatingPass_305 = 3050101;
+        public const int BuffIdStealth_1270202 = 1270202;
+        public const int BuffIdIronMaiden_1030101 = 1030101;
+        public const int BuffIdIronMaidenEnhanced_1030201 = 1030201;
 
         public const int HeroIdSwallow_1043 = 1043;
         public const int SkillIdSwallowHaste_104301 = 104301;
@@ -222,6 +225,7 @@ namespace MonsterPathPredictor.Core
 
         public const int HeroIdActingDean_1019 = 1019;
         public const int SkillIdTeaParty_101902 = 101902;
+        public const int SkillIdDeanSelfBurn_101911 = 101911;
         public const int SkillIdCriticalCounter_101912 = 101912;
         public const int BuffIdCriticalCounterPassive_10191201 = 10191201;
         public const int CriticalCounterMinExclusiveRange = 5;
@@ -561,7 +565,8 @@ namespace MonsterPathPredictor.Core
             int vulnPlusOneStacks,
             out int minDmg,
             out int maxDmg,
-            out long minDmgLong)
+            out long minDmgLong,
+            bool hasMarkNumVulnerability = false)
         {
             if (baseDamage <= 0)
             {
@@ -604,12 +609,15 @@ namespace MonsterPathPredictor.Core
             if (nancyPossible || !hasCompleteBuffInventory) minusMax = SaturatingAddLong(minusMax, 1L);
             if (!hasCompleteBuffInventory) minusMax = SaturatingAddLong(minusMax, 4L); // Unobserved 5006001 (-2*k) / 5007002 (-1) / 3061301 (-1)
 
+            // Universal Hero.MarkNum (标记, e.g. 60159 广域标记) adds +1 direct damage vulnerability when > 0,
+            // stacking additively with 2000801 (+1/stack) and 10671302 (+2), before flat reductions and 1071101 shield.
+            long markVuln = hasMarkNumVulnerability ? 1L : 0L;
             long effVulnStacks = Math.Max(hasVulnPlusOne2000801 ? 1L : 0L, vulnPlusOneStacks > 0 ? (long)vulnPlusOneStacks : 0L);
-            long vulnMin = SaturatingAddLong(effVulnStacks, hasTrueCulpritPlusTwo10671302 ? 2L : 0L);
+            long vulnMin = SaturatingAddLong(SaturatingAddLong(effVulnStacks, markVuln), hasTrueCulpritPlusTwo10671302 ? 2L : 0L);
             // V13-R1-M8: Partial inventory allows multi-stack unobserved 2000801 (empirically observed up to 2 stacks).
             long maxVulnStacks = !hasCompleteBuffInventory ? Math.Max(SaturatingAddLong(effVulnStacks, 1L), 2L) : effVulnStacks;
             long vulnMax = SaturatingAddLong(
-                maxVulnStacks,
+                SaturatingAddLong(maxVulnStacks, markVuln),
                 (hasTrueCulpritPlusTwo10671302 || (!hasCompleteBuffInventory && allowUnobservedTrueCulprit)) ? 2L : 0L);
 
             int invStart = hasActiveShield1071101 ? 1 : 0;
@@ -755,7 +763,9 @@ namespace MonsterPathPredictor.Core
                 extraFlatReductionMax: extraFlatMax,
                 vulnPlusOneStacks: vulnStacks,
                 out minDmg,
-                out maxDmg);
+                out maxDmg,
+                out _,
+                hasMarkNumVulnerability: player.MarkNum > 0);
         }
 
         /// <summary>

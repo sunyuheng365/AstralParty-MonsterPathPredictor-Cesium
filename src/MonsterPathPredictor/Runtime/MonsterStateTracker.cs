@@ -147,6 +147,7 @@ namespace MonsterPathPredictor.Runtime
             public int UniqueNum;
             public int NodeId;
             public int ProtocolNodeAtReceipt;
+            public bool ActionEnd;
             public int Hp;
             public int MaxHp;
         }
@@ -339,6 +340,11 @@ namespace MonsterPathPredictor.Runtime
             public int Gold = -1;
             public bool HasCrimeNum;
             public int CrimeNum;
+            public bool HasMarkNum;
+            public int MarkNum;
+            public bool? LastPlayerActionEnd;
+            public int LastPlayerActionEndTurnSeq;
+            public bool HasUnbreakableMovementImmunity;
             public bool HasProblemStudentMark;
             public bool HasMandarinDuckMark;
             public object LastHeroRef;
@@ -356,6 +362,11 @@ namespace MonsterPathPredictor.Runtime
                 Gold = -1;
                 HasCrimeNum = false;
                 CrimeNum = 0;
+                HasMarkNum = false;
+                MarkNum = 0;
+                LastPlayerActionEnd = null;
+                LastPlayerActionEndTurnSeq = -1;
+                HasUnbreakableMovementImmunity = false;
                 HasRawNotSelect = false;
                 RawNotSelect = false;
                 HasBuffRead = false;
@@ -579,7 +590,7 @@ namespace MonsterPathPredictor.Runtime
         private struct ProtocolTurnEvent
         {
             public long Seq;
-            public int Kind; // 1 = ActionStart(1026), 2 = RoundChange(1015/1117), 3 = FullSnapshot, 4 = Azusa, 5 = DelayedSite250001Freeze
+            public int Kind; // 1 = ActionStart(1026), 2 = RoundChange(1015/1117), 3 = FullSnapshot, 4 = Azusa, 5 = DelayedSite250001Freeze, 6 = PlayerActionEnd
             public bool PreviousMoveEnded;
             public long ActorId;
             public int Round;
@@ -633,6 +644,10 @@ namespace MonsterPathPredictor.Runtime
             public int ChangeGold;
             public bool HasCrimeNum;
             public int CrimeNum;
+            public bool HasMarkNum;
+            public int MarkNum;
+            public bool HasCd;
+            public int CurrCd;
             public bool HasNotSelect;
             public bool NotSelect;
             public bool HasAddMove;
@@ -694,6 +709,22 @@ namespace MonsterPathPredictor.Runtime
             public WeakReference CrimeHeroRef;
             public bool HasCrimeHeroRef;
 
+            public bool HasMarkNum;
+            public long MarkSeq;
+            public long MarkOrderSeq;
+            public bool MarkFromDeferred;
+            public int MarkNum;
+            public WeakReference MarkHeroRef;
+            public bool HasMarkHeroRef;
+
+            public bool HasCd;
+            public long CdSeq;
+            public long CdOrderSeq;
+            public bool CdFromDeferred;
+            public int CurrCd;
+            public WeakReference CdHeroRef;
+            public bool HasCdHeroRef;
+
             public bool HasNotSelect;
             public long NotSelectSeq;
             public long NotSelectOrderSeq;
@@ -744,6 +775,7 @@ namespace MonsterPathPredictor.Runtime
 
         private sealed class DeferredDrainBatch
         {
+            public long BeforeSnapshotSeq;
             public readonly List<LiveAttrEvent> Attrs = new List<LiveAttrEvent>(16);
             public readonly List<UnitRelocationEvent> Relocs = new List<UnitRelocationEvent>(4);
             public readonly List<QueuedPresenceEvent> Presence = new List<QueuedPresenceEvent>(4);
@@ -753,6 +785,7 @@ namespace MonsterPathPredictor.Runtime
 
             public void Clear()
             {
+                BeforeSnapshotSeq = 0;
                 Attrs.Clear();
                 Relocs.Clear();
                 Presence.Clear();
@@ -971,6 +1004,7 @@ namespace MonsterPathPredictor.Runtime
         private readonly Dictionary<long, int> _eventMaxHpByUnit = new Dictionary<long, int>();
         private readonly Dictionary<long, int> _eventGoldByUnit = new Dictionary<long, int>();
         private readonly Dictionary<long, int> _eventCrimeByUnit = new Dictionary<long, int>();
+        private readonly Dictionary<long, int> _eventMarkByUnit = new Dictionary<long, int>();
         private readonly Dictionary<long, bool> _eventNotSelectByUnit = new Dictionary<long, bool>();
         private readonly Dictionary<long, (int Add, int Minus)> _eventAddMoveByUnit = new Dictionary<long, (int, int)>();
         private readonly Dictionary<long, (bool HasAdd, int Add, bool HasMinus, int Minus)> _cachedLiveAddMoveByUnit =
@@ -983,10 +1017,12 @@ namespace MonsterPathPredictor.Runtime
         private readonly Dictionary<long, long> _lastLethalEventHpOrderSeqByUnit = new Dictionary<long, long>();
         private readonly Dictionary<long, long> _eventGoldOrderSeqByUnit = new Dictionary<long, long>();
         private readonly Dictionary<long, long> _eventCrimeOrderSeqByUnit = new Dictionary<long, long>();
+        private readonly Dictionary<long, long> _eventMarkOrderSeqByUnit = new Dictionary<long, long>();
         private readonly Dictionary<long, long> _eventNotSelectOrderSeqByUnit = new Dictionary<long, long>();
         private readonly Dictionary<long, long> _eventAddMoveOrderSeqByUnit = new Dictionary<long, long>();
         private readonly HashSet<long> _pendingEventGoldUnits = new HashSet<long>();
         private readonly HashSet<long> _pendingEventCrimeUnits = new HashSet<long>();
+        private readonly HashSet<long> _pendingMarkReseedUnits = new HashSet<long>();
         private readonly HashSet<long> _pendingEventNotSelectUnits = new HashSet<long>();
         private readonly List<LiveBuffEntry> _liveBuffScratchBuf = new List<LiveBuffEntry>(8);
 
@@ -1524,6 +1560,7 @@ namespace MonsterPathPredictor.Runtime
             _eventMaxHpByUnit.Clear();
             _eventGoldByUnit.Clear();
             _eventCrimeByUnit.Clear();
+            _eventMarkByUnit.Clear();
             _eventNotSelectByUnit.Clear();
             _eventAddMoveByUnit.Clear();
             _cachedLiveAddMoveByUnit.Clear();
@@ -1533,10 +1570,12 @@ namespace MonsterPathPredictor.Runtime
             _lastLethalEventHpOrderSeqByUnit.Clear();
             _eventGoldOrderSeqByUnit.Clear();
             _eventCrimeOrderSeqByUnit.Clear();
+            _eventMarkOrderSeqByUnit.Clear();
             _eventNotSelectOrderSeqByUnit.Clear();
             _eventAddMoveOrderSeqByUnit.Clear();
             _pendingEventGoldUnits.Clear();
             _pendingEventCrimeUnits.Clear();
+            _pendingMarkReseedUnits.Clear();
             _pendingEventNotSelectUnits.Clear();
             _snapshotArrowReadsByMonster.Clear();
             _deferredBatchBuf.Clear();

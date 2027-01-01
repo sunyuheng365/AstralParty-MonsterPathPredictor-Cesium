@@ -27,6 +27,7 @@ namespace MonsterPathPredictor.Core
             public int BaseRemaining;
             public int BaseRound;
             public int CastRound;
+            public int LiveUpdateRound;
             public long LastAppliedSeq;
             public int IncarnationToken;
             public bool Known;
@@ -63,7 +64,7 @@ namespace MonsterPathPredictor.Core
         }
 
         /// <summary>
-        /// V13-R1-M13: Drops only pre-snapshot entries cast in <paramref name="snapshotRound"/> (or later) before
+        /// Drops entries cast or changed by a live CD update in <paramref name="snapshotRound"/> (or later) before
         /// an omitted-key snapshot of <paramref name="snapshotRound"/>, preserving earlier-round casts (e.g. R5 -> R6
         /// Pirate CD 3 -> 2 -> 2 even when another unit rolls or mutates in R6 before the first forward R6 1113).
         /// </summary>
@@ -82,7 +83,8 @@ namespace MonsterPathPredictor.Core
                 // CastRound = snapshotRound and can still be invalidated by a later pre-cast rewind snapshot!
                 if (explicitSnapshotKnownUnitIds != null && explicitSnapshotKnownUnitIds.Contains(kv.Key))
                     continue;
-                if (e != null && e.CastRound >= snapshotRound && (cutoffSeq <= 0 || e.LastAppliedSeq <= cutoffSeq))
+                if (e != null && Math.Max(e.CastRound, e.LiveUpdateRound) >= snapshotRound &&
+                    (cutoffSeq <= 0 || e.LastAppliedSeq <= cutoffSeq))
                 {
                     if (toRemove == null) toRemove = new List<long>(4);
                     toRemove.Add(kv.Key);
@@ -208,8 +210,12 @@ namespace MonsterPathPredictor.Core
                     }
                     if (!IsUnitOverflowedUnknown(sm.MonsterId) &&
                         _entries.TryGetValue(sm.MonsterId, out var prev) &&
-                        prev != null && prev.Known && prev.HeroId == sm.HeroId &&
-                        prev.BaseRemaining >= 0 && prev.BaseRound <= normRound)
+                        prev != null && prev.HeroId == sm.HeroId && prev.BaseRound <= normRound &&
+                        (sm.SkillId <= 0 || prev.SkillId == sm.SkillId) &&
+                        // A same-round explicit sentinel still rules out a duplicate
+                        // cast's default cooldown when a checkpoint omits the key.
+                        (prev.Known ? prev.BaseRemaining >= 0 :
+                            prev.LastCastExplicitPayload && prev.CastRound == normRound))
                     {
                         if (preservedForOmittedKey == null) preservedForOmittedKey = new Dictionary<long, Entry>(2);
                         preservedForOmittedKey[sm.MonsterId] = prev;
@@ -217,29 +223,9 @@ namespace MonsterPathPredictor.Core
                 }
             }
 
-            // R3 Known #2 (Recheck): Preserve BOTH CastRound AND LastCastExplicitPayload across same-incarnation
-            // snapshots (including BOTH ExplicitKnown CD confirmation AND ExplicitSentinel confirmation!) so an
-            // empty-SkillCds duplicate 5056 arriving after a mid-round 1113 snapshot never overwrites explicit CD/sentinel!
-            var prevCastStateByMonster = _entries.Count > 0
-                ? new Dictionary<long, (int CastRound, bool Known, int ExpectedAtSnap, bool ExplicitPayload)>(_entries.Count)
-                : null;
-            if (prevCastStateByMonster != null)
-            {
-                foreach (var kv in _entries)
-                {
-                    var prev = kv.Value;
-                    if (prev != null && prev.CastRound > 0 && prev.CastRound <= normRound)
-                    {
-                        int expectedAtSnap = prev.Known
-                            ? Math.Max(0, prev.BaseRemaining - Math.Max(0, normRound - prev.BaseRound))
-                            : -1;
-                        if ((prev.Known && expectedAtSnap > 0) || (!prev.Known && (prev.LastCastExplicitPayload || prev.CastRound == normRound)))
-                        {
-                            prevCastStateByMonster[kv.Key] = (prev.CastRound, prev.Known, expectedAtSnap, prev.LastCastExplicitPayload);
-                        }
-                    }
-                }
-            }
+            // Keep provenance across explicit confirmations. A later rewind with an omitted
+            // key must still invalidate a same-round cast or live CD change.
+            var previous = _entries.Count > 0 ? new Dictionary<long, Entry>(_entries) : null;
 
             _lastFullSnapshotSeq = snapshotSeq;
             _wildcardOverflowMaxLostSeq = 0;
@@ -259,31 +245,34 @@ namespace MonsterPathPredictor.Core
                     continue;
                 }
                 int inheritedCastRound = 0;
+                int inheritedUpdateRound = 0;
                 bool inheritedExplicit = false;
-                if (sm.SameIncarnation && prevCastStateByMonster != null &&
-                    prevCastStateByMonster.TryGetValue(sm.MonsterId, out var pcr))
+                int skillId = sm.SkillId > 0 ? sm.SkillId : MonsterDiceModel.GetModeledActiveSkillId(sm.HeroId);
+                if (sm.SameIncarnation && previous != null && previous.TryGetValue(sm.MonsterId, out var prior) &&
+                    prior.HeroId == sm.HeroId && prior.SkillId == skillId && prior.BaseRound <= normRound)
                 {
-                    if (valid && sm.RemainingCd > 0 &&
-                        ((pcr.Known && sm.RemainingCd == pcr.ExpectedAtSnap) ||
-                         (pcr.CastRound == normRound && sm.PayloadKind == SnapshotSkillCdPayloadKind.ExplicitKnown)))
+                    int expected = prior.Known ? Math.Max(0, prior.BaseRemaining - (normRound - prior.BaseRound)) : -1;
+                    bool explicitKnown = sm.PayloadKind == SnapshotSkillCdPayloadKind.ExplicitKnown;
+                    bool explicitSentinel = sm.PayloadKind == SnapshotSkillCdPayloadKind.ExplicitSentinel;
+                    if (prior.LiveUpdateRound == normRound && (explicitKnown || explicitSentinel))
+                        inheritedUpdateRound = normRound;
+                    bool matchesAgedCast = valid && sm.RemainingCd > 0 && sm.RemainingCd == expected;
+                    bool confirmsSameRoundCast = prior.CastRound == normRound &&
+                        (explicitSentinel || (explicitKnown && (sm.RemainingCd > 0 || inheritedUpdateRound > 0)));
+                    if (prior.CastRound > 0 && (matchesAgedCast || confirmsSameRoundCast))
                     {
-                        inheritedCastRound = pcr.CastRound;
-                        inheritedExplicit = pcr.ExplicitPayload || sm.PayloadKind == SnapshotSkillCdPayloadKind.ExplicitKnown;
-                    }
-                    else if (!valid && sm.PayloadKind == SnapshotSkillCdPayloadKind.ExplicitSentinel &&
-                             pcr.CastRound == normRound)
-                    {
-                        inheritedCastRound = pcr.CastRound;
-                        inheritedExplicit = true;
+                        inheritedCastRound = prior.CastRound;
+                        inheritedExplicit = prior.LastCastExplicitPayload || explicitKnown || explicitSentinel;
                     }
                 }
                 _entries[sm.MonsterId] = new Entry
                 {
                     HeroId = sm.HeroId,
-                    SkillId = sm.SkillId > 0 ? sm.SkillId : MonsterDiceModel.GetModeledActiveSkillId(sm.HeroId),
+                    SkillId = skillId,
                     BaseRemaining = valid ? sm.RemainingCd : -1,
                     BaseRound = normRound,
                     CastRound = inheritedCastRound,
+                    LiveUpdateRound = inheritedUpdateRound,
                     LastAppliedSeq = snapshotSeq,
                     IncarnationToken = 1,
                     Known = valid,
@@ -387,7 +376,9 @@ namespace MonsterPathPredictor.Core
             bool isExplicitPayload = true)
         {
             if (monsterId <= 0) return false;
-            if (eventSeq > 0 && eventSeq < _lastFullSnapshotSeq) return false;
+            if (eventSeq > 0 && eventSeq <= _lastFullSnapshotSeq) return false;
+            if (_entries.TryGetValue(monsterId, out var prior) && prior.HeroId > 0 &&
+                heroId > 0 && prior.HeroId != heroId) return false;
 
             int expectedSkill = MonsterDiceModel.GetModeledActiveSkillId(heroId);
             if (expectedSkill > 0 && castSkillId > 0 && castSkillId != expectedSkill) return false;
@@ -407,6 +398,7 @@ namespace MonsterPathPredictor.Core
                     {
                         return false;
                     }
+                    sEntry.LiveUpdateRound = 0;
                     sEntry.BaseRemaining = -1;
                     sEntry.BaseRound = normCastRound;
                     sEntry.CastRound = normCastRound;
@@ -454,6 +446,7 @@ namespace MonsterPathPredictor.Core
                 }
                 existing.HeroId = heroId > 0 ? heroId : existing.HeroId;
                 existing.SkillId = expectedSkill > 0 ? expectedSkill : (castSkillId > 0 ? castSkillId : existing.SkillId);
+                existing.LiveUpdateRound = 0;
                 existing.BaseRemaining = resolvedCd;
                 existing.BaseRound = castNormRound;
                 existing.CastRound = castNormRound;
@@ -480,6 +473,55 @@ namespace MonsterPathPredictor.Core
             return true;
         }
 
+        /// <summary>
+        /// Applies an authoritative live <c>1040 UpdateHeroAttrS2C</c> <c>HeroCdChangeS2C</c> update
+        /// (e.g. Mutator 60006 狂风 reducing a monster's active skill CD by 1 after rolling &gt; 10 steps).
+        /// </summary>
+        public bool TryApplyLiveCooldownUpdate(
+            long monsterId,
+            int heroId,
+            int newRemainingCd,
+            int round,
+            long eventSeq)
+        {
+            // 1040 has no skill ID. Never retarget another hero's entry, even if the
+            // heroes share an active skill (1038 and 1039 both use 103701).
+            if (monsterId <= 0 || eventSeq <= _lastFullSnapshotSeq || round <= 0) return false;
+            int expectedSkill = MonsterDiceModel.GetModeledActiveSkillId(heroId);
+            if (expectedSkill <= 0 || !IsLiveCooldownPayload(newRemainingCd)) return false;
+            if (eventSeq <= _wildcardOverflowMaxLostSeq ||
+                (_overflowedUnknownUnits.TryGetValue(monsterId, out long lostThrough) && eventSeq <= lostThrough))
+                return false;
+
+            if (_entries.TryGetValue(monsterId, out var entry))
+            {
+                if (entry.HeroId != heroId || entry.SkillId != expectedSkill ||
+                    eventSeq <= entry.LastAppliedSeq || round < entry.BaseRound) return false;
+            }
+            else
+            {
+                entry = new Entry { HeroId = heroId, SkillId = expectedSkill, IncarnationToken = 1 };
+                _entries[monsterId] = entry;
+            }
+
+            // A sentinel is still an ordered update, including when it is the first
+            // receipt. It blocks stale data but cannot recover a lost baseline.
+            entry.Known = newRemainingCd < SentinelCooldownThreshold;
+            entry.BaseRemaining = entry.Known ? newRemainingCd : -1;
+            entry.BaseRound = round;
+            entry.LiveUpdateRound = round;
+            entry.LastAppliedSeq = eventSeq;
+            entry.LastCastExplicitPayload = true;
+            if (entry.Known) _overflowedUnknownUnits.Remove(monsterId);
+            return true;
+        }
+
+        internal static bool IsLiveCooldownPayload(int cd) =>
+            (cd >= 0 && cd <= MaxPlausibleCooldown) || cd >= SentinelCooldownThreshold;
+
+        internal int GetTrackedHeroId(long monsterId) =>
+            _entries.TryGetValue(monsterId, out var entry) ? entry.HeroId : 0;
+
         internal int GetIncarnationToken(long monsterId)
         {
             return monsterId > 0 && _entries.TryGetValue(monsterId, out var entry) ? entry.IncarnationToken : 0;
@@ -501,7 +543,8 @@ namespace MonsterPathPredictor.Core
             if (appliedCd <= 0 || appliedCd > MaxPlausibleCooldown || appliedCd >= SentinelCooldownThreshold)
                 return false;
             if (!_entries.TryGetValue(monsterId, out var existing)) return false;
-            if (existing.Known || existing.LastAppliedSeq != castEventSeq) return false;
+            if (existing.Known || existing.LastAppliedSeq != castEventSeq || existing.HeroId != heroId ||
+                existing.LiveUpdateRound == existing.BaseRound) return false;
             int expectedSkill = MonsterDiceModel.GetModeledActiveSkillId(heroId);
             if (expectedSkill > 0 && castSkillId > 0 && castSkillId != expectedSkill) return false;
 

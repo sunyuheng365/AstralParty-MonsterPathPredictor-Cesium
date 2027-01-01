@@ -56,18 +56,102 @@ namespace MonsterPathPredictor.Runtime
             }
         }
 
+        // The first explicit spawn does not close an earlier incarnation in
+        // the general event gate, but a pending 1096 cannot bind to that spawn.
+        private bool IsSkillMoveSuperseded(long unitId, long receiptSeq)
+        {
+            return _incarnationGate.IsSupersededByClosure(unitId, receiptSeq) ||
+                (unitId > 0 && receiptSeq > 0 && _lastExplicitSpawnByUnit.TryGetValue(unitId, out var spawn) &&
+                    receiptSeq < spawn.Seq);
+        }
+
+        private long FindMoveEndBeforeBoundary(long moverId, long bundleSeq, int layoutGeneration,
+            long boundarySeq, long recordedEndSeq = 0)
+        {
+            long endSeq = recordedEndSeq > bundleSeq && recordedEndSeq < boundarySeq ? recordedEndSeq : 0;
+            // The walk pass runs after snapshots and turn changes. Check this drain
+            // as well as Move.End already recorded by an earlier walk pass.
+            foreach (var move in _drainWalksBuf)
+            {
+                if (move.IsMoveEnd && move.UnitId == moverId && move.Seq > bundleSeq &&
+                    move.Seq < boundarySeq && (endSeq == 0 || move.Seq < endSeq) &&
+                    move.LayoutGeneration == layoutGeneration &&
+                    IsMatchingEventStamp(move.MatchRoomId, move.MatchStartTime, move.MatchGeneration))
+                    endSeq = move.Seq;
+            }
+            return endSeq;
+        }
+
+        private void RetainPendingSkillCounters(long resetSeq, int mapIndex, long actorId,
+            List<SnapshotMonsterExpectation> monsters, HashSet<long> priorMonsters, HashSet<long> sameMonsters,
+            Dictionary<long, SnapshotPlayerExpectation> players, Dictionary<long, SnapshotPlayerExpectation> priorPlayers)
+        {
+            // A mid-match attach can capture the board before its first roster snapshot.
+            // The advertised map already reflects the incoming checkpoint.
+            int priorMap = _snapshotPlayerMapIndex >= 0 ? _snapshotPlayerMapIndex : _capturedMapIndex;
+            if (_skillMoveBundles.Count == 0 || actorId <= 0 || resetSeq <= 0 ||
+                _pendingMapLayoutTransition || mapIndex < 0 || mapIndex != priorMap) return;
+
+            var survivors = new Dictionary<long, (int Node, bool Ended)>();
+            if (players != null && priorPlayers != null)
+            {
+                foreach (var kv in players)
+                {
+                    if (priorPlayers.TryGetValue(kv.Key, out var prior) && SamePlayerIncarnation(prior, kv.Value))
+                        survivors[kv.Key] = (kv.Value.NodeId, kv.Value.ActionEnd);
+                }
+            }
+            foreach (var m in monsters)
+            {
+                if (priorMonsters.Contains(m.UnitId) && sameMonsters.Contains(m.UnitId))
+                    survivors[m.UnitId] = (m.NodeId, m.ActionEnd);
+            }
+            if (!survivors.TryGetValue(actorId, out var actor) || actor.Ended) return;
+
+            foreach (var b in _skillMoveBundles.ActiveBundles)
+            {
+                if (b.BundleSeq >= resetSeq || b.BundleSeq < _lastEffectiveRoundAdvanceSeq ||
+                    b.BundleSeq < _lastAcceptedActionStartSeq || b.MoveEndRpcReceived || b.DuringPendingTransition ||
+                    b.LayoutGeneration != AtomicRead(ref _layoutGeneration) ||
+                    !IsMatchingEventStamp(b.MatchRoomId, b.MatchStartTime, b.MatchGeneration) ||
+                    IsSkillMoveSuperseded(b.MoverId, b.BundleSeq) ||
+                    !survivors.TryGetValue(b.MoverId, out var mover) || mover.Node < 0) continue;
+
+                for (int i = b.OrderedLandIds.Count - 1; i >= 0; i--)
+                {
+                    int node = b.OrderedLandIds[i];
+                    var kept = new UpdateHeroAttrS2C();
+                    if (node != mover.Node)
+                    {
+                        foreach (var msg in b.RemainingByLandId[node])
+                        foreach (var effect in msg.EffectDatas)
+                        {
+                            if ((effect.Cd != null || effect.MarkNum != null) && survivors.ContainsKey(effect.PlayerId) &&
+                                !IsSkillMoveSuperseded(effect.PlayerId, b.BundleSeq))
+                                kept.EffectDatas.Add(effect);
+                        }
+                    }
+                    if (kept.EffectDatas.Count == 0) b.RemoveTile(node);
+                    else b.RemainingByLandId[node] = new List<UpdateHeroAttrS2C>(1) { kept };
+                }
+                b.CountersConfirmedAtSnapshot = resetSeq;
+            }
+        }
+
         private bool IsSkillMoveBundleValid(
             SkillMoveBundle<List<UpdateHeroAttrS2C>> b,
             int curLayoutGen,
             bool preValidatedBeforeMoverClosure = false,
             bool allowEmptyRemaining = false)
         {
-            if (b == null || b.MoverId <= 0 || (!allowEmptyRemaining && b.RemainingByLandId.Count == 0)) return false;
+            if (b == null || b.MoverId < 0 || (!allowEmptyRemaining && b.RemainingByLandId.Count == 0)) return false;
             if (b.LayoutGeneration != curLayoutGen) return false;
             if (!IsMatchingEventStamp(b.MatchRoomId, b.MatchStartTime, b.MatchGeneration)) return false;
-            if (!preValidatedBeforeMoverClosure && _incarnationGate.IsSupersededByClosure(b.MoverId, b.BundleSeq)) return false;
-            if (!preValidatedBeforeMoverClosure && _lastAcceptedActionStartSeq > 0 && b.BundleSeq < _lastAcceptedActionStartSeq) return false;
-            if (_lastFullSnapshotResetSeq > 0 && b.BundleSeq <= _lastFullSnapshotResetSeq) return false;
+            if (!preValidatedBeforeMoverClosure && IsSkillMoveSuperseded(b.MoverId, b.BundleSeq)) return false;
+            if (!preValidatedBeforeMoverClosure && b.MoverId > 0 &&
+                (b.BundleSeq < _lastAcceptedActionStartSeq || b.BundleSeq < _lastEffectiveRoundAdvanceSeq)) return false;
+            if (_lastFullSnapshotResetSeq > 0 && b.BundleSeq <= _lastFullSnapshotResetSeq &&
+                b.CountersConfirmedAtSnapshot != _lastFullSnapshotResetSeq) return false;
             if (!preValidatedBeforeMoverClosure &&
                 b.MoverSpawnSequence > 0 &&
                 _memories.TryGetValue(b.MoverId, out var moverMem) &&
@@ -89,11 +173,36 @@ namespace MonsterPathPredictor.Runtime
             int overrideMapTransitionVersion = -1)
         {
             if (b == null || attrs == null || attrs.Count == 0) return false;
+            // A tile arrival or global flush has its own sequence. A retirement
+            // inferred from Move.End alone cannot safely replay arbitrary effects.
+            bool inferredEnd = b.MoveEndSeq > 0 && overrideOrderSeq == b.MoveEndSeq;
             bool any = false;
             for (int i = 0; i < attrs.Count; i++)
             {
                 var attr = attrs[i];
                 if (attr == null) continue;
+                if (targetBatch != null && (inferredEnd || targetBatch.BeforeSnapshotSeq > 0 ||
+                    b.CountersConfirmedAtSnapshot > 0 || b.MoverId == 0))
+                {
+                    // Across checkpoints retain only the two scalar fields. The original
+                    // receipt still fences replacements, even after a later arrival.
+                    foreach (var effect in attr.EffectDatas)
+                    {
+                        if (effect == null || (effect.Cd == null && effect.MarkNum == null) ||
+                            IsSkillMoveSuperseded(effect.PlayerId, b.BundleSeq)) continue;
+                        // HeroAttrEffect uses a protobuf oneof. Assigning the other
+                        // field even to null would clear the selected payload.
+                        var counters = new HeroAttrEffect { PlayerId = effect.PlayerId };
+                        if (effect.Cd != null) counters.Cd = effect.Cd;
+                        else if (targetBatch.BeforeSnapshotSeq == 0) counters.MarkNum = effect.MarkNum;
+                        else continue;
+                        long receipt = b.CountersConfirmedAtSnapshot > 0 ? overrideOrderSeq : b.BundleSeq;
+                        AppendDeferredAttrDeltas(counters, b.MatchRoomId, b.MatchStartTime, b.MatchGeneration,
+                            receipt, true, cutoffSeq, overrideOrderSeq, 0, targetBatch);
+                        any = true;
+                    }
+                    continue;
+                }
                 IngestHeroAttrEffects(
                     attr,
                     allowThiefSteal: false,
@@ -202,6 +311,8 @@ namespace MonsterPathPredictor.Runtime
             for (int i = 0; i < _snapshottedConsumedTilesBuf.Count; i++)
             {
                 var snap = _snapshottedConsumedTilesBuf[i];
+                if (targetBatch.BeforeSnapshotSeq > 0 && snap.Stamp.OrderSeq >= targetBatch.BeforeSnapshotSeq)
+                    continue;
                 if (!_skillMoveBundles.TryGetBundle(snap.MoverId, out var b) ||
                     b == null ||
                     b.BundleSeq != snap.BundleSeq ||

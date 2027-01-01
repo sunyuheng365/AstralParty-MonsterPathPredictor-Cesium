@@ -138,15 +138,66 @@ namespace MonsterPathPredictor.Runtime
         // lock so a same-round rewind can accept its first lower SN before the next drain.
         private readonly Dictionary<long, (int HeroId, int MonsterIndex, int UniqueNum)> _completedForReplay =
             new Dictionary<long, (int, int, int)>();
+        private readonly Dictionary<long, SnapshotPlayerExpectation> _playersForReplay =
+            new Dictionary<long, SnapshotPlayerExpectation>();
         private int _completedReplayRound;
+        // 1113 temporarily clears the duplicate-start guard, but 1040 still needs
+        // the active actor. Zero allows first-event attachment, -1 rejects stale turns.
+        private long _actorForPlayerEnds;
+
+        // A mid-turn attach or interactive seek can precede the first player roster.
+        // Copy only identities observed on the main thread since the last reset.
+        private void CopyAttachedPlayers(Dictionary<long, SnapshotPlayerExpectation> players)
+        {
+            foreach (var entry in _confirmedHeroFields)
+            {
+                if (entry.Value.SnapshotGen != _rosterSnapshotGeneration ||
+                    !(entry.Value.LastHeroRef is party.model.Hero hero)) continue;
+                players[entry.Key] = new SnapshotPlayerExpectation
+                {
+                    HeroId = hero.HeroId,
+                    UniqueNum = hero.UniqueNum,
+                    ActionEnd = _roundTracker.HasConfirmedPlayerActionEnd(entry.Key)
+                };
+            }
+        }
+
+        private long OrderedActorForPlayerEnds()
+        {
+            if (_roundTracker.PendingRollActorId > 0) return _roundTracker.PendingRollActorId;
+            if (_roundTracker.ActiveActorId == 0) return 0;
+            return _roundTracker.EffectiveActiveActorId > 0 ? _roundTracker.EffectiveActiveActorId : -1;
+        }
 
         private void PublishCompletedMonsterIdentities()
         {
             lock (_eventOrderLock)
             {
-                if (_pendingCombatSnapshotSeq > _lastDrainedPresenceSeq) return;
+                if (_v13DiceTurnQueue.Count > 0 || _pendingCombatSnapshotSeq > _lastDrainedPresenceSeq ||
+                    _confirmedPlayerEndSeq > _lastDrainedPresenceSeq ||
+                    _latestQueuedPlayerSnapshotSeq > _lastDrainedPresenceSeq ||
+                    _latestQueuedActionStartSeq > _lastDrainedPresenceSeq ||
+                    _latestQueuedRoundSeq > _lastDrainedPresenceSeq) return;
+                _actorForPlayerEnds = OrderedActorForPlayerEnds();
+                if (_confirmedPlayerEndSeq > 0 && !_roundTracker.HasConfirmedPlayerActionEnd(_actorForPlayerEnds))
+                    _confirmedPlayerEndSeq = 0;
                 _completedReplayRound = _roundTracker.EffectiveRoundNumber;
                 _completedForReplay.Clear();
+                _playersForReplay.Clear();
+                // Identity and map survive a round advance. ActionRoundTracker clears
+                // prior completions and may already hold an end before the first sync.
+                _latestQueuedPlayerSnapshotMapIndex = _snapshotPlayerMapIndex;
+                if (_snapshotPlayers == null)
+                    CopyAttachedPlayers(_playersForReplay);
+                else
+                {
+                    foreach (var entry in _snapshotPlayers)
+                    {
+                        var player = entry.Value;
+                        player.ActionEnd = _roundTracker.HasConfirmedPlayerActionEnd(entry.Key);
+                        _playersForReplay[entry.Key] = player;
+                    }
+                }
                 foreach (var kv in _lastMonsterIncarnationByUnit)
                 {
                     if (_roundTracker.HasActedThisRound(kv.Key) ||
@@ -154,6 +205,31 @@ namespace MonsterPathPredictor.Runtime
                         _completedForReplay[kv.Key] = kv.Value;
                 }
             }
+        }
+
+        private static bool SamePlayerIncarnation(SnapshotPlayerExpectation prior, SnapshotPlayerExpectation current) =>
+            prior.HeroId == current.HeroId &&
+            (prior.UniqueNum <= 0 || current.UniqueNum <= 0 || prior.UniqueNum == current.UniqueNum);
+
+        private static bool RewindsCompletedPlayer(
+            Dictionary<long, SnapshotPlayerExpectation> priorPlayers,
+            Dictionary<long, SnapshotPlayerExpectation> players,
+            ActionRoundTracker rounds = null,
+            long endedActorBeforeRoster = 0)
+        {
+            if (players == null) return false;
+            foreach (var entry in players)
+            {
+                if (entry.Value.ActionEnd) continue;
+                bool ended = rounds != null ? rounds.HasConfirmedPlayerActionEnd(entry.Key) : entry.Key == endedActorBeforeRoster;
+                if (priorPlayers != null && priorPlayers.TryGetValue(entry.Key, out var prior))
+                {
+                    if (!SamePlayerIncarnation(prior, entry.Value)) continue;
+                    if (rounds == null) ended = prior.ActionEnd;
+                }
+                if (ended) return true;
+            }
+            return false;
         }
 
         private bool RewindsCompletedMonsterLocked(int round, List<SnapshotMonsterExpectation> monsters)
@@ -172,6 +248,7 @@ namespace MonsterPathPredictor.Runtime
         private readonly List<long> _v13TurnOrRoundBoundarySeqsThisDrain = new List<long>(8);
         private int _lastAcceptedRoundAdvanceRound;
         private long _lastAcceptedRoundAdvanceSeq;
+        private long _lastEffectiveRoundAdvanceSeq;
         private int _currentMapId = -1;
 
         public int CurrentMapId => _currentMapId;
@@ -210,12 +287,15 @@ namespace MonsterPathPredictor.Runtime
                 _lastSeenRaw5028SnByPlayer.Clear();
                 _seenRaw5028SnsByPlayer.Clear();
                 _completedForReplay.Clear();
+                _playersForReplay.Clear();
                 _completedReplayRound = 0;
+                _actorForPlayerEnds = 0;
                 _lastMoveRewindSeq = 0;
                 _seenOpenPromptSnsByPlayer.Clear();
                 _latestWalkSupersedeSeqByPlayer.Clear();
                 _lastAcceptedRoundAdvanceRound = 0;
                 _lastAcceptedRoundAdvanceSeq = 0;
+                _lastEffectiveRoundAdvanceSeq = 0;
                 _knownMonsterHeroIdByUnit.Clear();
                 _currentMapId = -1;
             }
@@ -468,7 +548,9 @@ namespace MonsterPathPredictor.Runtime
                 _lastSeenRaw5028SnByPlayer.Clear();
                 _seenRaw5028SnsByPlayer.Clear();
                 _completedForReplay.Clear();
+                _playersForReplay.Clear();
                 _completedReplayRound = 0;
+                _actorForPlayerEnds = 0;
                 _lastMoveRewindSeq = 0;
                 _seenOpenPromptSnsByPlayer.Clear();
                 _latestWalkSupersedeSeqByPlayer.Clear();
@@ -481,7 +563,9 @@ namespace MonsterPathPredictor.Runtime
             if (cutoffSeq <= 0)
             {
                 _completedReplayRound = 0;
+                _actorForPlayerEnds = 0;
                 _completedForReplay.Clear();
+                _playersForReplay.Clear();
             }
             _lastMoveRewindSeq = cutoffSeq;
             // A same-round seek may only become apparent at drain time. Do not erase later walks.
@@ -846,16 +930,30 @@ namespace MonsterPathPredictor.Runtime
 
                 if (_inFlightProtocolWalkByPlayer.TryGetValue(id, out var fw) && fw.EventSeq <= resetSeq)
                 {
-                    bool walkMismatch = fw.LayoutGeneration != _layoutGeneration || mapMismatch || posMismatch ||
+                    bool walkMismatch = fw.LayoutGeneration != _layoutGeneration || mapMismatch || posMismatch || player.ActionEnd ||
                                         (player.NodeId >= 0 && fw.TargetNodeId >= 0 && fw.TargetNodeId != player.NodeId);
                     if (walkMismatch)
                         _inFlightProtocolWalkByPlayer.Remove(id);
                 }
 
                 if (!_protocolMoveStepsByPlayer.TryGetValue(id, out var roll) || roll.RollEventSeq > resetSeq) return;
-                if (roll.LayoutGeneration != _layoutGeneration || mapMismatch || posMismatch)
+                if (roll.LayoutGeneration != _layoutGeneration || mapMismatch)
                 {
                     _protocolMoveStepsByPlayer.Remove(id);
+                    return;
+                }
+                if (posMismatch || player.ActionEnd)
+                {
+                    // A position correction invalidates the walking budget, but
+                    // the accepted roll still distinguishes a new turn from a repeat.
+                    _protocolMoveStepsByPlayer[id] = new ProtocolMoveStepState
+                    {
+                        RollEventSeq = roll.RollEventSeq,
+                        InitialMovePoint = roll.InitialMovePoint,
+                        LayoutGeneration = roll.LayoutGeneration,
+                        LastNodeId = player.NodeId,
+                        LastFromNodeId = -1
+                    };
                     return;
                 }
                 if (roll.LastNodeId < 0)
@@ -884,6 +982,15 @@ namespace MonsterPathPredictor.Runtime
         {
             if (playerId <= 0) return;
             if (!IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen)) return;
+            // Only accepted rolls reach here. A handoff can precede 1026 and the
+            // first actor poll, including when no player roster has arrived.
+            _actorForPlayerEnds = playerId;
+            _confirmedPlayerEndSeq = 0;
+            if (_playersForReplay.TryGetValue(playerId, out var player))
+            {
+                player.ActionEnd = false;
+                _playersForReplay[playerId] = player;
+            }
             // V13-R1-M19: Enqueue dice-only turn transition to merge in strict unified Seq order during drain!
             if (_v13DiceTurnQueue.Count >= MaxQueuedEvents) _v13DiceTurnQueue.Dequeue();
             _v13DiceTurnQueue.Enqueue(new ProtocolTurnEvent
@@ -891,6 +998,10 @@ namespace MonsterPathPredictor.Runtime
                 Seq = eventSeq,
                 Kind = 4,
                 ActorId = playerId,
+                // The previous roll stays in the protocol map until a turn
+                // boundary. An identical retransmission was already filtered.
+                PreviousMoveEnded = _protocolMoveStepsByPlayer.TryGetValue(playerId, out var priorRoll) &&
+                    priorRoll.LayoutGeneration == layoutGen && priorRoll.RollEventSeq > 0,
                 Round = -1,
                 MatchRoomId = matchRoomId,
                 MatchStartTime = matchStartTime,

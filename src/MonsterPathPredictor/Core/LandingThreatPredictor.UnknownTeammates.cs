@@ -245,6 +245,8 @@ namespace MonsterPathPredictor.Core
               .Append(tm.HasProblemStudentMark ? '1' : '0')
               .Append(tm.HasMandarinDuckMark ? '1' : '0')
               .Append(tm.IgnoresRoadblocks ? '1' : '0')
+              .Append(tm.HasUnchallengeableStealth ? '1' : '0')
+              .Append(tm.HasUnbreakableMovementImmunity ? '1' : '0')
               .Append('|').Append(specialId)
               .Append('|').Append(slotKey)
               .Append('|').Append(hasThief ? tm.Gold : 0L)
@@ -271,6 +273,7 @@ namespace MonsterPathPredictor.Core
                   .Append('|').Append(tm.HasCrimeNum ? Math.Max(0, tm.CrimeNum) : -1)
                   .Append(tm.HasRawCrimeNum ? '1' : '0')
                   .Append(tm.HasPartner306ReduceBuff ? '1' : '0')
+                  .Append(':').Append(tm.MarkNum)
                   .Append(':').Append(tm.SkillDamageVulnStacks)
                   .Append(':').Append(tm.SkillDamageExtraFlatReduction);
             }
@@ -301,6 +304,21 @@ namespace MonsterPathPredictor.Core
             // even when !IsTargetable && !CanBeAttacked — NEVER compress its domain via skill-only or blocker-only rules!
             if (IsPlayerSpecialMonsterTarget(eligibleMonsters, tm.PlayerId))
                 return activeNodes;
+
+            // A challenge can turn a skill-only target into a blocker. Equidistant
+            // tiles on opposite sides of the caster then have different walk outcomes.
+            if (LandingDirectDamageSimulator.HasBreakableStealth(tm) &&
+                !LandingDirectDamageSimulator.IsPermanentlyUnattackableInMovement(tm) &&
+                (tm.HasProblemStudentMark || !tm.HasCompleteBuffInventory) && eligibleMonsters != null)
+            {
+                for (int i = 0; i < eligibleMonsters.Count; i++)
+                {
+                    var monster = eligibleMonsters[i].EvalState;
+                    if (monster != null && (monster.HeroId == MonsterDiceModel.HeroIdSecurityOfficer_1018 ||
+                        monster.HeroId == MonsterDiceModel.HeroIdJellyDuelist_1077))
+                        return activeNodes;
+                }
+            }
 
             // Case 1: Pure skill-only teammate (cannot attract pursuit, cannot block movement, not Partner306).
             if (!tm.IsTargetable && !tm.CanBeAttacked && tm.HeroId != MonsterDiceModel.HeroIdPartner306)

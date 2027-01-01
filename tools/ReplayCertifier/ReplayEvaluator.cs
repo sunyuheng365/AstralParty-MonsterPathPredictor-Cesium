@@ -20,6 +20,7 @@ namespace MonsterPathPredictor.ReplayCertifier
         private sealed class PendingMoveEffectBundle
         {
             public int Incarnation;
+            public int LastIncarnationAtReceipt;
             public int TurnSeq;
             public Dictionary<int, List<dynamic>> ByTile = new();
             public List<int> OrderedTileIds = new();
@@ -88,6 +89,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             public int Gold;
             public int CrimeNum;
             public int CrimeBuffProgress;
+            public int MarkNum;
             public bool NotSelect;
             public bool IsConfirmedAbsent;
             public long AbsorbedByCasterId;
@@ -105,9 +107,15 @@ namespace MonsterPathPredictor.ReplayCertifier
             public long BossTargetId;
             public BossTargetLockState BossLock;
             public bool IsLaunchFight;
+            public bool ConfirmedActionEnd;
             public bool WardenRevealed;
             public HashSet<int> BuffIds = new();
             public LiveBuffMap BuffMap = new();
+
+            public bool SameIncarnation(int heroId, int uniqueNum, int monsterIndex = 0) =>
+                HeroId == heroId &&
+                (UniqueNum <= 0 || uniqueNum <= 0 || UniqueNum == uniqueNum) &&
+                (MonsterIndex <= 0 || monsterIndex <= 0 || MonsterIndex == monsterIndex);
 
             public void SyncBuffSummary()
             {
@@ -393,7 +401,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 bool preserveSameLayoutEffects = preservePendingEffects && !layoutChanged;
                 bool preserveSameLayoutHops = preserveDisplacementHops && !layoutChanged;
                 if (!preserveSameLayoutEffects) pendingMoveEffects.Clear();
-                var prevPlayerMeta = new Dictionary<long, (int HeroId, int Incarnation, List<(int From, int To)> Hops, int PreBack, int PreLanding, int RemainingRollSteps, int LastNodeId)>();
+                var prevPlayerMeta = new Dictionary<long, (int HeroId, int UniqueNum, int Incarnation, List<(int From, int To)> Hops, int PreBack, int PreLanding, int RemainingRollSteps, int LastNodeId)>();
                 var prevValidatedBornByPlayer = new Dictionary<long, int>();
                 var prevMonsterMeta = new Dictionary<long, (int HeroId, int Incarnation, bool WardenRevealed, BossTargetLockState BossLock, List<(int From, int To)> Hops, SkillMoveKind Kind, int Land, int PushDir, int PushFrom, long SpawnHash, int SpawnNodeId, int SpawnBackNodeId, int SpawnHp, int SpawnMaxHp, int[] SpawnFrontNodeIds, int MonsterIndex, int UniqueNum, int LiveAttack, bool HasLiveAttack, bool AzusaNextTurnDisabled)>();
                 foreach (var kv in players)
@@ -404,7 +412,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     int preBack = !layoutChanged ? kv.Value.PreTeleportBackNodeId : -1;
                     int preLand = !layoutChanged ? kv.Value.PreTeleportLandingNodeId : -1;
                     int remRoll = preserveSameLayoutEffects ? kv.Value.RemainingRollSteps : -1;
-                    prevPlayerMeta[kv.Key] = (kv.Value.HeroId, kv.Value.Incarnation, hops, preBack, preLand, remRoll, kv.Value.NodeId);
+                    prevPlayerMeta[kv.Key] = (kv.Value.HeroId, kv.Value.UniqueNum, kv.Value.Incarnation, hops, preBack, preLand, remRoll, kv.Value.NodeId);
                     if (!layoutChanged && kv.Value.BornNodeId >= 0)
                         prevValidatedBornByPlayer[kv.Key] = kv.Value.BornNodeId;
                 }
@@ -435,10 +443,17 @@ namespace MonsterPathPredictor.ReplayCertifier
                         if (pid != 0) registeredRoomIds.Add(pid);
                         if (p.Hero != null)
                         {
-                            int heroId = (int)p.Hero.HeroId;
-                            bool sameInc = prevPlayerMeta.TryGetValue(pid, out var pm) && pm.HeroId == heroId;
-                            int inc = sameInc ? pm.Incarnation : nextIncarnation++;
-                            UnitSim u = BuildUnit(p, false, curLayoutGen, inc);
+                            UnitSim u = BuildUnit((object)p, false, curLayoutGen, incarnation: 0);
+                            bool sameInc = prevPlayerMeta.TryGetValue(pid, out var pm) &&
+                                           u.SameIncarnation(pm.HeroId, pm.UniqueNum);
+                            u.Incarnation = sameInc ? pm.Incarnation : nextIncarnation++;
+                            // A snapshot can omit UniqueNum between two reports of the same HeroId.
+                            if (sameInc && u.UniqueNum <= 0 && pm.UniqueNum > 0) u.UniqueNum = pm.UniqueNum;
+                            if (!sameInc)
+                            {
+                                pendingMoveEffects.Remove(pid);
+                                prevValidatedBornByPlayer.Remove(pid);
+                            }
                             ValidateUnitPlacement(u, "SyncRoom.Player");
                             if (sameInc && pm.Hops.Count > 0 && u.NodeId == pm.Hops[^1].To)
                             {
@@ -467,18 +482,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                         if (mid != 0) registeredRoomIds.Add(mid);
                         if (m.Hero != null)
                         {
-                            int heroId = (int)m.Hero.HeroId;
-                            int incMonsterIndex = 0, incUniqueNum = 0;
-                            try { incMonsterIndex = (int)m.Hero.MonsterIndex; } catch { }
-                            try { incUniqueNum = (int)m.Hero.UniqueNum; } catch { }
-                            // R3-M11: Compare incoming UniqueNum and MonsterIndex BEFORE setting sameInc so a new
-                            // incarnation of the SAME HeroId opens a new Incarnation and resets ongoing turn state!
+                            UnitSim u = BuildUnit((object)m, true, curLayoutGen, incarnation: 0);
                             bool sameInc = prevMonsterMeta.TryGetValue(mid, out var mm) &&
-                                           mm.HeroId == heroId &&
-                                           (mm.UniqueNum <= 0 || incUniqueNum <= 0 || mm.UniqueNum == incUniqueNum) &&
-                                           (mm.MonsterIndex <= 0 || incMonsterIndex <= 0 || mm.MonsterIndex == incMonsterIndex);
-                            int inc = sameInc ? mm.Incarnation : nextIncarnation++;
-                            UnitSim u = BuildUnit(m, true, curLayoutGen, inc);
+                                           u.SameIncarnation(mm.HeroId, mm.UniqueNum, mm.MonsterIndex);
+                            u.Incarnation = sameInc ? mm.Incarnation : nextIncarnation++;
                             ValidateUnitPlacement(u, "SyncRoom.Monster");
                             if (sameInc)
                             {
@@ -622,6 +629,15 @@ namespace MonsterPathPredictor.ReplayCertifier
                         }
                         continue;
                     }
+                    if (cmd == 1018)
+                    {
+                        if (!IsValidSetupMonsterRefresh(decoder, bytes, fOff, fLen))
+                        {
+                            decodeFailed = true;
+                            break;
+                        }
+                        continue;
+                    }
                     if (isStateFrame) { decodeFailed = true; break; }
                     continue;
                 }
@@ -680,6 +696,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                     int nextRound = (int)rMsg.Round;
                     if (ReplayBoundaryRules.ShouldAcceptExplicitRoundAdvance(curRound, nextRound))
                     {
+                        // A new 1096 could flush pending effects before the next 1026 arrives.
+                        pendingMoveEffects.Clear();
                         ClearAzusaDisableIfTurnEnded();
                         ClearAllPlayerRemainingRollSteps();
                         ExpirePendingAlanaShieldAttentionAllUnits();
@@ -694,6 +712,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                         curTurnReceivedDice = false;
                         curTurnInitialMovePoint = -1;
                         curTurnMoveEnded = false;
+                        foreach (var player in players.Values) player.ConfirmedActionEnd = false;
+                        foreach (var monster in monsters.Values) monster.ConfirmedActionEnd = false;
                         ClearTileScopedTurnFlags();
                     }
                 }
@@ -711,9 +731,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     if (actActor != 0)
                     {
-                        // V13-R1-M22: Ignore duplicate retransmitted 1026 for the SAME active actor mid-turn
-                        // (before movement has ended) so a retransmitted 1026 + 5022 cannot reset RemainingRollSteps!
-                        if (curTurnActorValid && curTurnActor == actActor && !curTurnMoveEnded &&
+                        // A direct 1040 or a snapshot can confirm completion before the next
+                        // same-ID 1026. Consume it once, preserving duplicates within a turn.
+                        if (!players.TryGetValue(actActor, out var incoming)) monsters.TryGetValue(actActor, out incoming);
+                        if (curTurnActorValid && curTurnActor == actActor && !curTurnMoveEnded && incoming?.ConfirmedActionEnd != true &&
                             (curTurnReceivedDice || actorAwaitingFirstDice))
                         {
                             continue;
@@ -730,6 +751,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         pendingMoveEffects.Clear();
                         turnSeq++;
                         curTurnActor = actActor;
+                        if (incoming != null) incoming.ConfirmedActionEnd = false;
                         curTurnActorValid = true;
                         actorAwaitingFirstDice = true;
                         curTurnOpenedBy1026 = true;
@@ -942,7 +964,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                         (!curTurnActorValid || snapActor != curTurnActor) &&
                         ((snapRound == lastSnapshotRound && snapshotActorsSeenThisRound.Contains(snapActor)) ||
                          (snapRound == curRound && actedActorsThisRound.Contains(snapActor)));
-                    bool isSameRoundRewind = isDifferentEarlierActorRewind || isSameActorStateRewind;
+                    bool actionEndRewind = snapRound > 0 && snapRound == curRound &&
+                        (RewindsCompletedUnit((IEnumerable)snap.Room.Players, players) ||
+                         RewindsCompletedUnit((IEnumerable)snap.Room.Monsters, monsters));
+                    bool isSameRoundRewind = isDifferentEarlierActorRewind || isSameActorStateRewind || actionEndRewind;
                     bool isAnySeek = isBackwardSeek || isSameRoundRewind;
                     if (isAnySeek) battleRegistry.Reset();
                     bool preserveLiveHints = !isAnySeek && snapRound >= lastSnapshotRound;
@@ -957,7 +982,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                         ClearAzusaDisableIfTurnEnded();
                     }
                     SyncRoom(snap.Room, preservePendingEffects: tentativeSameTurn && !isAnySeek, preserveDisplacementHops: !isTurnSwitch && !isAnySeek, preserveLiveRuntimeHints: preserveLiveHints, excludedLiveHintMonsterIds: excludedHintIds);
-                    if (isTurnSwitch || isBackwardSeek || isDifferentEarlierActorRewind)
+                    if (isTurnSwitch || isBackwardSeek || isDifferentEarlierActorRewind || actionEndRewind)
                     {
                         hintMutatedMonsterIdsDuringCurTurn.Clear();
                     }
@@ -1034,23 +1059,29 @@ namespace MonsterPathPredictor.ReplayCertifier
                     // Swallow 22 on the same round/layout closes the old opportunity and reseeds the replacement!
                     int nextActorHeroId = 0;
                     int nextActorIncarnation = 0;
+                    bool snapshotActorEnded = false;
                     if (effectiveSnapActor != 0)
                     {
                         if (monsters.TryGetValue(effectiveSnapActor, out var nextMon))
                         {
                             nextActorHeroId = nextMon.HeroId;
                             nextActorIncarnation = nextMon.Incarnation;
+                            snapshotActorEnded = nextMon.ConfirmedActionEnd;
                         }
                         else if (players.TryGetValue(effectiveSnapActor, out var nextPl))
                         {
                             nextActorHeroId = nextPl.HeroId;
                             nextActorIncarnation = nextPl.Incarnation;
+                            snapshotActorEnded = nextPl.ConfirmedActionEnd;
                         }
                     }
                     bool sameActorIdentity = (prevActorHeroId == 0 && nextActorHeroId == 0) ||
                                              (prevActorHeroId == nextActorHeroId && prevActorIncarnation == nextActorIncarnation);
                     bool sameOngoingTurn = tentativeSameTurn && !isAnySeek && nextActorValid && effectiveSnapActor == curTurnActor && sameActorIdentity;
-                    if (!sameOngoingTurn || isAnySeek)
+                    // Only the active actor's ActionEnd closes pending 1096 effects. Keep the
+                    // existing audit window for any final receipts on the same turn.
+                    if (!sameOngoingTurn || snapshotActorEnded) pendingMoveEffects.Clear();
+                    if (!sameOngoingTurn)
                     {
                         ClearAllPlayerRemainingRollSteps();
                         ExpirePendingAlanaShieldAttentionAllUnits();
@@ -1114,26 +1145,27 @@ namespace MonsterPathPredictor.ReplayCertifier
                     {
                         if (mapIndex == prevMapIndex)
                         {
-                            void ReconcileSnapshotTileEffects(UnitSim unit)
+                            // A missing mover has no surviving bundle at this checkpoint, even
+                            // when the next 1096 would otherwise flush an absent mover's effects.
+                            foreach (long moverId in pendingMoveEffects.Keys.ToArray())
                             {
-                                if (unit == null || unit.NodeId < 0) return;
-                                if (!pendingMoveEffects.TryGetValue(unit.Id, out var bundle)) return;
-                                if (bundle.Incarnation != unit.Incarnation)
+                                var bundle = pendingMoveEffects[moverId];
+                                if ((!players.TryGetValue(moverId, out var unit) && !monsters.TryGetValue(moverId, out unit)) ||
+                                    unit.NodeId < 0 || bundle.Incarnation != unit.Incarnation)
                                 {
-                                    pendingMoveEffects.Remove(unit.Id);
-                                    return;
+                                    pendingMoveEffects.Remove(moverId);
+                                    continue;
                                 }
-                                if (!bundle.ByTile.TryGetValue(unit.NodeId, out var list)) return;
+                                if (!bundle.ByTile.TryGetValue(unit.NodeId, out var list)) continue;
                                 for (int i = list.Count - 1; i >= 0; i--)
                                 {
-                                    if (!HasSelfMoveAwayFromTile(list[i], unit.Id, unit.NodeId))
-                                        list.RemoveAt(i);
+                                    var displacement = PendingSelfDisplacement((object)list[i], unit.Id, unit.NodeId);
+                                    if (displacement == null) list.RemoveAt(i);
+                                    else list[i] = displacement;
                                 }
                                 if (list.Count == 0) bundle.RemoveTile(unit.NodeId);
-                                if (bundle.ByTile.Count == 0) pendingMoveEffects.Remove(unit.Id);
+                                if (bundle.ByTile.Count == 0) pendingMoveEffects.Remove(moverId);
                             }
-                            foreach (var pUnit in players.Values) ReconcileSnapshotTileEffects(pUnit);
-                            foreach (var mUnit in monsters.Values) ReconcileSnapshotTileEffects(mUnit);
 
                             if (!stepped && prevActorTile >= 0 &&
                                 monsters.TryGetValue(curTurnActor, out var snapMonster) &&
@@ -1240,18 +1272,19 @@ namespace MonsterPathPredictor.ReplayCertifier
                         decodeFailed = true;
                         break;
                     }
+                    // Zero is a real roll for duplicate detection, even though it supplies
+                    // no walking budget. Reserve -1 for a missing or invalid MovePoint.
                     int mpVal = -1;
-                    try { int mvpt = (int)td.MovePoint; if (mvpt > 0) mpVal = mvpt; } catch { }
+                    try { int mvpt = (int)td.MovePoint; if (mvpt >= 0) mpVal = mvpt; } catch { }
                     bool forceDir = false;
                     try { forceDir = (bool)td.ForceDir; } catch { }
 
                     // R8-H1 + R9-H5 + V13-R1-H11 + V13-R1-M22:
                     // Deduplicate a retransmitted same-actor 5022 within the same accepted turn BEFORE mutating
                     // RemainingRollSteps or opening a fake dice-only turn that would prematurely close _ddTurn!
-                    bool coalesceFirstOwnedRoll = curTurnActorValid && curTurnActor == actorId && actorAwaitingFirstDice;
                     bool sameMovePoint = (mpVal <= 0 && curTurnInitialMovePoint <= 0) ||
                                          (mpVal > 0 && curTurnInitialMovePoint == mpVal) ||
-                                         (mpVal <= 0 && curTurnOpenedBy1026);
+                                         (mpVal < 0 && curTurnOpenedBy1026);
                     bool actorHasNotStepped = players.ContainsKey(actorId) ? !playerSteppedThisTurn : !stepped;
                     bool isDuplicateRetransmittedRoll =
                         curTurnActorValid && curTurnActor == actorId && !actorAwaitingFirstDice && curTurnReceivedDice &&
@@ -1269,6 +1302,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     if (monsters.TryGetValue(actorId, out var diceMonster)) diceMonster.PendingDisplacementHops.Clear();
 
+                    // A confirmed player end closes the earlier 1026 even if no roll arrived.
+                    // Only a newly accepted 5022 can open the next turn and consume that end.
+                    bool coalesceFirstOwnedRoll = curTurnActorValid && curTurnActor == actorId &&
+                        actorAwaitingFirstDice && dicePlayer?.ConfirmedActionEnd != true;
                     if (coalesceFirstOwnedRoll)
                     {
                         actorAwaitingFirstDice = false;
@@ -1310,6 +1347,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                         pendingMoveEffects.Clear();
                         turnSeq++;
                         curTurnActor = actorId;
+                        if (dicePlayer != null) dicePlayer.ConfirmedActionEnd = false;
+                        if (diceMonster != null) diceMonster.ConfirmedActionEnd = false;
                         curTurnActorValid = true;
                         actorAwaitingFirstDice = false;
                         curTurnOpenedBy1026 = false;
@@ -1361,7 +1400,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                         ref pendingCraneSplitCast, preAppliedHpEffectsByFrame, deferredOuterBuffOpsAfterFrame,
                         out var skipOuterBuffEffIndices, out var craneForceUnresolvedVictims);
                     auditor.OnAttrEffectsBeforeApply(attr, board, players, monsters, curLayoutGen, skipHpEffIndices, cranePreDamageBuffOverrides, craneForceUnresolvedVictims, fi);
-                    bool stole = ApplyAttr(attr, board, players, monsters, false, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool curActorLeftTile, curLandTypes, curRound, intraPacketPriorAtks, skipHpEffIndices, skipOuterBuffEffIndices, fi);
+                    bool stole = ApplyAttr((object)attr, board, players, monsters, false, curTurnActorValid ? curTurnActor : 0L,
+                        curLayoutGen, summary, out bool curActorLeftTile, curLandTypes, curRound, intraPacketPriorAtks,
+                        skipHpEffIndices, skipOuterBuffEffIndices, fi, auditor);
                     if (deferredOuterBuffOpsAfterFrame.Remove(fi, out var deferredBuffOps))
                     {
                         for (int db = 0; db < deferredBuffOps.Count; db++)
@@ -1449,13 +1490,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                         foreach (dynamic kv in (IEnumerable)sm.EffectData)
                         {
                             hasAnyMapKeys = true;
-                            if (kv?.Value?.Effects == null) continue;
+                            if (moverId < 0 || kv?.Value?.Effects == null) continue;
                             int triggerTile = Convert.ToInt32(kv.Key);
                             if (triggerTile < 0) continue;
                             List<dynamic> tileList = null;
                             foreach (dynamic attr in (IEnumerable)kv.Value.Effects)
                             {
-                                if (moverUnit == null)
+                                if (moverId == 0)
                                 {
                                     immediateAttrs.Add(attr);
                                 }
@@ -1473,15 +1514,23 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                         if (hasAnyMapKeys && pendingMoveEffects.Count > 0)
                         {
-                            FlushAllPendingMoveEffects(pendingMoveEffects, board, players, monsters, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool flushLeft, curLandTypes, curRound, fi);
+                            FlushAllPendingMoveEffects(pendingMoveEffects, board, players, monsters, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool flushLeft, auditor, curLandTypes, curRound, fi);
                             if (flushLeft) ClearTileScopedTurnFlags();
                         }
 
-                        if (moverUnit != null && newTileEntries.Count > 0)
+                        if (newTileEntries.Count > 0)
                         {
-                            if (!pendingMoveEffects.TryGetValue(moverId, out var bundle) || bundle.Incarnation != moverUnit.Incarnation)
+                            // A positive ID still binds the bundle while the mover is absent.
+                            // Incarnation zero permits a global flush but cannot match a later spawn.
+                            int moverIncarnation = moverUnit?.Incarnation ?? 0;
+                            if (!pendingMoveEffects.TryGetValue(moverId, out var bundle) || bundle.Incarnation != moverIncarnation)
                             {
-                                bundle = new PendingMoveEffectBundle { Incarnation = moverUnit.Incarnation, TurnSeq = turnSeq };
+                                bundle = new PendingMoveEffectBundle
+                                {
+                                    Incarnation = moverIncarnation,
+                                    LastIncarnationAtReceipt = nextIncarnation - 1,
+                                    TurnSeq = turnSeq
+                                };
                                 pendingMoveEffects[moverId] = bundle;
                             }
                             else
@@ -1497,7 +1546,9 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                         for (int i = 0; i < immediateAttrs.Count; i++)
                         {
-                            ApplyAttr(immediateAttrs[i], board, players, monsters, true, curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool immLeft, curLandTypes, curRound, currentFrameIdx: fi);
+                            ApplyAttr((object)immediateAttrs[i], board, players, monsters, true,
+                                curTurnActorValid ? curTurnActor : 0L, curLayoutGen, summary, out bool immLeft,
+                                curLandTypes, curRound, currentFrameIdx: fi, auditor: auditor);
                             if (immLeft) ClearTileScopedTurnFlags();
                         }
 

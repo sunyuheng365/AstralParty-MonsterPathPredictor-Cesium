@@ -73,6 +73,7 @@ namespace MonsterPathPredictor.Core
         public int EnhancedMagic1078Stacks { get; }
         public bool Has1018ExtremeMartialLawPassive { get; }
         public bool Has1019ExtremeCounterPassive { get; }
+        public bool HasIronMaidenImmunity { get; }
 
         /// <summary>
         /// Preserved 9-argument constructor for binary compatibility with precompiled consumers.
@@ -239,7 +240,8 @@ namespace MonsterPathPredictor.Core
             bool hasPartner306ReduceBuff = false,
             int enhancedMagic1078Stacks = 0,
             bool has1018ExtremeMartialLawPassive = false,
-            bool has1019ExtremeCounterPassive = false)
+            bool has1019ExtremeCounterPassive = false,
+            bool hasIronMaidenImmunity = false)
             : this(
                 hasConfirmedData,
                 hasProblemStudent,
@@ -278,6 +280,7 @@ namespace MonsterPathPredictor.Core
             EnhancedMagic1078Stacks = enhancedMagic1078Stacks > 0 ? enhancedMagic1078Stacks : 0;
             Has1018ExtremeMartialLawPassive = has1018ExtremeMartialLawPassive;
             Has1019ExtremeCounterPassive = has1019ExtremeCounterPassive;
+            HasIronMaidenImmunity = hasIronMaidenImmunity;
         }
     }
 
@@ -300,6 +303,17 @@ namespace MonsterPathPredictor.Core
         private bool _hasObservedProtocolOps;
         private LiveBuffEntry? _pendingAlanaShieldAttention;
 
+        // After a replay jump the roster may not be known yet. Keep the direct updates
+        // only if an unbound movement effect could belong to a different incarnation.
+        internal sealed class FirstSpawnBaseline
+        {
+            internal LiveBuffMap Direct { get; set; }
+            internal long LastFullSeq { get; set; }
+            internal long PendingReseedSeq { get; set; }
+        }
+
+        internal FirstSpawnBaseline BeforeUnboundMovement;
+
         public bool HasConfirmedState => _hasConfirmedState;
         public bool HasCompleteInventory => _hasCompleteInventory;
         public bool WardenRevealedLatched => _wardenRevealedLatched;
@@ -311,6 +325,7 @@ namespace MonsterPathPredictor.Core
 
         public void ClearAll()
         {
+            BeforeUnboundMovement = null;
             _byUniqueId.Clear();
             _attentionExpiredThrough = 0;
             _pendingIncrementalOps.Clear();
@@ -396,6 +411,7 @@ namespace MonsterPathPredictor.Core
 
         public void ExpirePendingAlanaShieldAttention()
         {
+            BeforeUnboundMovement?.Direct?.ExpirePendingAlanaShieldAttention();
             // A turn or unrelated effect can expire an insertion before the shield baseline arrives.
             if (!_hasCompleteInventory && _pendingIncrementalOps.Count > 0)
                 _attentionExpiredThrough = _pendingIncrementalOps.Count;
@@ -784,6 +800,7 @@ namespace MonsterPathPredictor.Core
             int enhancedMagic1078Stacks = 0;
             bool has1018MartialLawPassive = false;
             bool has1019CounterPassive = false;
+            bool hasIronMaidenImmunity = false;
 
             foreach (var kv in _byUniqueId)
             {
@@ -859,6 +876,10 @@ namespace MonsterPathPredictor.Core
                     case MonsterDiceModel.BuffIdFloatingPass_305:
                         floatingPass = true;
                         break;
+                    case MonsterDiceModel.BuffIdIronMaiden_1030101:
+                    case MonsterDiceModel.BuffIdIronMaidenEnhanced_1030201:
+                        hasIronMaidenImmunity = true;
+                        break;
                 }
             }
             if (wardenRev) _wardenRevealedLatched = true;
@@ -881,7 +902,8 @@ namespace MonsterPathPredictor.Core
                 hasPartner306ReduceBuff: hasPartner306Reduce,
                 enhancedMagic1078Stacks: enhancedMagic1078Stacks,
                 has1018ExtremeMartialLawPassive: has1018MartialLawPassive,
-                has1019ExtremeCounterPassive: has1019CounterPassive);
+                has1019ExtremeCounterPassive: has1019CounterPassive,
+                hasIronMaidenImmunity: hasIronMaidenImmunity);
         }
     }
 
@@ -989,6 +1011,9 @@ namespace MonsterPathPredictor.Core
         public bool MoveEndRpcReceived;
         public long MoveEndSeq;
         public long LastConfirmedUnappliedSeq;
+        // A continuous replay checkpoint can retain only pending CDs and marks.
+        // Keep BundleSeq unchanged for consumption stamps and incarnation gates.
+        internal long CountersConfirmedAtSnapshot { get; set; }
         public readonly Dictionary<int, TAttr> RemainingByLandId = new Dictionary<int, TAttr>(4);
         public readonly List<int> OrderedLandIds = new List<int>(4);
 

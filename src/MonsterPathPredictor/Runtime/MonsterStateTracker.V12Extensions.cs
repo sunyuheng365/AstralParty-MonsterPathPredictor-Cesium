@@ -680,6 +680,8 @@ namespace MonsterPathPredictor.Runtime
             new Dictionary<long, (int CastRound, int SkillId, int IncarnationToken, bool IsExplicitPayload)>(8);
         private readonly Dictionary<long, (int SkillId, int Cap, int BaseRemaining, int BaseRound, bool NeedsLiveCapRead)> _extraDisplaySkillCdByMonster =
             new Dictionary<long, (int SkillId, int Cap, int BaseRemaining, int BaseRound, bool NeedsLiveCapRead)>(8);
+        private readonly Dictionary<long, (int HeroId, long Seq)> _extraDisplayCdSource =
+            new Dictionary<long, (int, long)>(8);
         private long _lastAppliedRoundEventSeq;
         private int _cooldownIncarnationCounter = 1;
         private int _currentDifficulty = -1;
@@ -705,6 +707,11 @@ namespace MonsterPathPredictor.Runtime
         private readonly Queue<MovePromptEventRecord> _movePromptQueue = new Queue<MovePromptEventRecord>(16);
         private readonly List<MovePromptEventRecord> _drainMovePromptsBuf = new List<MovePromptEventRecord>(16);
         private readonly List<MovePromptEventRecord> _parkedOtherMatchMovePrompts = new List<MovePromptEventRecord>(8);
+        private enum CooldownEventKind : byte { Overflow, Cast, Update }
+        private readonly List<(long Seq, CooldownEventKind Kind, int Index)> _cooldownTimeline =
+            new List<(long, CooldownEventKind, int)>(16);
+        private int _nextCooldownEvent;
+        private int _indexedCooldownAttributes;
         private readonly List<SkillCastRecord> _drainSkillCastsBuf = new List<SkillCastRecord>(16);
         private readonly List<SkillCastRecord> _pendingDisplacementSkillCastsBuf = new List<SkillCastRecord>(16);
         private readonly List<(long Seq, int Round)> _roundTimelineThisDrain = new List<(long Seq, int Round)>(8);
@@ -742,6 +749,7 @@ namespace MonsterPathPredictor.Runtime
             _unkeyedCastInfoByMonster.Clear();
             _lastKeyedCastByMonster.Clear();
             _extraDisplaySkillCdByMonster.Clear();
+            _extraDisplayCdSource.Clear();
             _cooldownIncarnationCounter = 1;
             _currentDifficulty = -1;
             _protocolRoadblockByLand.Clear();
@@ -774,6 +782,8 @@ namespace MonsterPathPredictor.Runtime
             _drainMovePromptsBuf.Clear();
             _drainSkillCastsBuf.Clear();
             _pendingDisplacementSkillCastsBuf.Clear();
+            _cooldownTimeline.Clear();
+            _nextCooldownEvent = 0;
             _drainSkillOverflowsBuf.Clear();
             _drainLandBuffOverflowsBuf.Clear();
             _drainTurnOverflowsBuf.Clear();
@@ -818,7 +828,11 @@ namespace MonsterPathPredictor.Runtime
                     for (int i = 0; i < snapshotMonsters.Count; i++)
                     {
                         var sm = snapshotMonsters[i];
-                        if (sm.UnitId > 0 && (sm.ActiveSkillCdKnown || sm.ActiveSkillCdPayloadKind == MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind.ExplicitSentinel))
+                        // A checkpoint within the same accepted action or after this
+                        // monster finished it is not a rewind to its pre-cast state.
+                        if (sm.UnitId > 0 && (sm.ActiveSkillCdKnown ||
+                            sm.ActiveSkillCdPayloadKind == MonsterSkillCooldownTracker.SnapshotSkillCdPayloadKind.ExplicitSentinel ||
+                            _continuousReplayActorId == sm.UnitId || (sm.HasActionEnd && sm.ActionEnd)))
                         {
                             if (explicitKnownUnits == null) explicitKnownUnits = new HashSet<long>();
                             explicitKnownUnits.Add(sm.UnitId);
@@ -833,6 +847,7 @@ namespace MonsterPathPredictor.Runtime
             _unkeyedCastInfoByMonster.Clear();
             _lastKeyedCastByMonster.Clear();
             _extraDisplaySkillCdByMonster.Clear();
+            _extraDisplayCdSource.Clear();
             _protocolRoadblockByLand.Clear();
             _protocolBrewHealByLand.Clear();
             _hasProtocolLandBuffBaseline = false;
@@ -928,30 +943,112 @@ namespace MonsterPathPredictor.Runtime
             while (_movePromptQueue.Count > 0) _drainMovePromptsBuf.Add(_movePromptQueue.Dequeue());
         }
 
+        // Snapshot replacement must see the same cooldown history whether or not a drain
+        // occurred between packets. Use indices so attributes with other fields retain
+        // their original place in the later HP/buff/combat pass.
+        private void PrepareCooldownTimeline()
+        {
+            _cooldownTimeline.Clear();
+            _nextCooldownEvent = 0;
+            _indexedCooldownAttributes = 0;
+            for (int i = 0; i < _drainSkillOverflowsBuf.Count; i++)
+            {
+                var ov = _drainSkillOverflowsBuf[i];
+                if (IsMatchingEventStamp(ov.MatchRoomId, ov.MatchStartTime, ov.MatchGeneration))
+                    _cooldownTimeline.Add((ov.MaxLostSeq, CooldownEventKind.Overflow, i));
+                else if (IsIncomingOtherMatchStamp(ov.MatchRoomId, ov.MatchStartTime))
+                    RecordStreamOverflowLocked(_parkedSkillOverflows, ov.MaxLostSeq, ov.MatchRoomId, ov.MatchStartTime, ov.MatchGeneration, ov.UnitId);
+            }
+            for (int i = 0; i < _drainSkillCastsBuf.Count; i++)
+            {
+                var sk = _drainSkillCastsBuf[i];
+                if (sk == null) continue;
+                if (IsMatchingEventStamp(sk.MatchRoomId, sk.MatchStartTime, sk.MatchGeneration))
+                    _cooldownTimeline.Add((sk.EventSeq, CooldownEventKind.Cast, i));
+                else if (IsIncomingOtherMatchStamp(sk.MatchRoomId, sk.MatchStartTime))
+                    ParkOtherMatchRecord(_parkedOtherMatchSkills, sk);
+            }
+        }
+
+        private bool ApplyCooldownTimelineThrough(long throughSeq)
+        {
+            // A 1096 tile can be consumed or globally flushed between a cast and the
+            // next snapshot. Index its updates at consumption, keeping the last
+            // eligible value when multiple effects share an order sequence.
+            Dictionary<(long UnitId, long Order), int> deferred = null;
+            for (int i = _indexedCooldownAttributes; i < _drainAttrsBuf.Count; i++)
+            {
+                var attr = _drainAttrsBuf[i];
+                if (!attr.HasCd || !MonsterSkillCooldownTracker.IsLiveCooldownPayload(attr.CurrCd) ||
+                    !IsMatchingEventStamp(attr.MatchRoomId, attr.MatchStartTime, attr.MatchGeneration))
+                    continue;
+                long order = attr.OrderSeq > 0 ? attr.OrderSeq : attr.Seq;
+                if (attr.FromDeferredEffect)
+                {
+                    if (attr.Seq <= _lastFullSnapshotResetSeq || IsSkillMoveSuperseded(attr.UnitId, attr.Seq))
+                        continue;
+                    if (deferred == null) deferred = new Dictionary<(long, long), int>();
+                    deferred[(attr.UnitId, order)] = i;
+                }
+                else _cooldownTimeline.Add((order, CooldownEventKind.Update, i));
+            }
+            _indexedCooldownAttributes = _drainAttrsBuf.Count;
+            if (deferred != null)
+                foreach (var item in deferred)
+                    _cooldownTimeline.Add((item.Key.Order, CooldownEventKind.Update, item.Value));
+            if (_nextCooldownEvent > 0)
+            {
+                _cooldownTimeline.RemoveRange(0, _nextCooldownEvent);
+                _nextCooldownEvent = 0;
+            }
+            if (_cooldownTimeline.Count > 1) _cooldownTimeline.Sort();
+
+            bool changed = false;
+            while (_nextCooldownEvent < _cooldownTimeline.Count && _cooldownTimeline[_nextCooldownEvent].Seq <= throughSeq)
+            {
+                var item = _cooldownTimeline[_nextCooldownEvent++];
+                if (item.Seq <= _lastFullSnapshotResetSeq) continue;
+                if (item.Kind == CooldownEventKind.Overflow)
+                {
+                    var ov = _drainSkillOverflowsBuf[item.Index];
+                    if (ov.UnitId > 0) _skillCooldownTracker.MarkQueueOverflowForUnit(ov.UnitId, ov.MaxLostSeq);
+                    else _skillCooldownTracker.MarkQueueOverflow(ov.MaxLostSeq);
+                    changed = true;
+                }
+                else if (item.Kind == CooldownEventKind.Cast)
+                {
+                    var sk = _drainSkillCastsBuf[item.Index];
+                    if (!_incarnationGate.IsSupersededByClosure(sk.CasterPlayerId, item.Seq))
+                        changed |= RecordV12SkillCast(sk, ResolveRoundAtEventSeq(item.Seq, sk.CapturedRound));
+                    if (throughSeq == long.MaxValue) _pendingDisplacementSkillCastsBuf.Add(sk);
+                }
+                else
+                {
+                    var attr = _drainAttrsBuf[item.Index];
+                    // Leave ambiguous spawns and inferred-reconnect records for the normal
+                    // attribute pass, which owns their buffering and reference checks.
+                    if (attr.Seq <= _lastFullSnapshotResetSeq || _incarnationGate.IsSupersededByClosure(attr.UnitId, attr.Seq))
+                        continue;
+                    changed |= ApplyLiveCooldown(attr.UnitId, attr.CurrCd, item.Seq);
+                    attr.HasCd = false;
+                    _drainAttrsBuf[item.Index] = attr;
+                }
+            }
+            return changed;
+        }
+
+        private void FinishCooldownTimeline()
+        {
+            if (ApplyCooldownTimelineThrough(long.MaxValue)) _appliedStateRevision++;
+            _cooldownTimeline.Clear();
+            _drainSkillOverflowsBuf.Clear();
+            _drainSkillCastsBuf.Clear();
+        }
+
         private void ApplyDetachedV12StreamsAfterTurnsAndPresence(int curLayoutGen)
         {
             long activeCutoffSeq = _lastFullSnapshotResetSeq;
             bool anyEffectiveStateChange = false;
-
-            // R1-M9 + R2-M7 + R4-M5: Apply ONLY match-scoped overflow stamps belonging to the active room and newer
-            // than BOTH the full-snapshot cutoff AND the affected unit's accepted incarnation baseline!
-            for (int i = 0; i < _drainSkillOverflowsBuf.Count; i++)
-            {
-                var ov = _drainSkillOverflowsBuf[i];
-                if (!IsMatchingEventStamp(ov.MatchRoomId, ov.MatchStartTime, ov.MatchGeneration))
-                {
-                    if (IsIncomingOtherMatchStamp(ov.MatchRoomId, ov.MatchStartTime))
-                        RecordStreamOverflowLocked(_parkedSkillOverflows, ov.MaxLostSeq, ov.MatchRoomId, ov.MatchStartTime, ov.MatchGeneration, ov.UnitId);
-                    continue;
-                }
-                if (ov.MaxLostSeq > activeCutoffSeq)
-                {
-                    if (ov.UnitId > 0) _skillCooldownTracker.MarkQueueOverflowForUnit(ov.UnitId, ov.MaxLostSeq);
-                    else _skillCooldownTracker.MarkQueueOverflow(ov.MaxLostSeq);
-                    anyEffectiveStateChange = true;
-                }
-            }
-            _drainSkillOverflowsBuf.Clear();
 
             for (int i = 0; i < _drainTurnOverflowsBuf.Count; i++)
             {
@@ -989,26 +1086,6 @@ namespace MonsterPathPredictor.Runtime
                 }
             }
             _drainLandBuffOverflowsBuf.Clear();
-
-            // 1. Apply drained skill casts using ordered round timeline (R1-M7/R2-M18) and unified cutoff BEFORE BOTH consumers (R2-M6)!
-            for (int i = 0; i < _drainSkillCastsBuf.Count; i++)
-            {
-                var sk = _drainSkillCastsBuf[i];
-                if (sk == null) continue;
-                if (!IsMatchingEventStamp(sk.MatchRoomId, sk.MatchStartTime, sk.MatchGeneration))
-                {
-                    if (IsIncomingOtherMatchStamp(sk.MatchRoomId, sk.MatchStartTime))
-                        ParkOtherMatchRecord(_parkedOtherMatchSkills, sk);
-                    continue;
-                }
-                if (activeCutoffSeq > 0 && sk.EventSeq > 0 && sk.EventSeq <= activeCutoffSeq)
-                    continue;
-                int resolvedRound = ResolveRoundAtEventSeq(sk.EventSeq, sk.CapturedRound);
-                if (RecordV12SkillCast(sk, resolvedRound))
-                    anyEffectiveStateChange = true;
-                _pendingDisplacementSkillCastsBuf.Add(sk);
-            }
-            _drainSkillCastsBuf.Clear();
 
             // 2. Apply drained LandBuffsS2C (R1-H5, R1-H6, R2-M16).
             for (int i = 0; i < _drainLandBuffsBuf.Count; i++)
@@ -1281,6 +1358,7 @@ namespace MonsterPathPredictor.Runtime
             _unkeyedCastInfoByMonster.Clear();
             _lastKeyedCastByMonster.Clear();
             _extraDisplaySkillCdByMonster.Clear();
+            _extraDisplayCdSource.Clear();
             _currentDifficulty = -1;
             _protocolRoadblockByLand.Clear();
             _protocolBrewHealByLand.Clear();
@@ -2131,6 +2209,8 @@ namespace MonsterPathPredictor.Runtime
             _lastMonsterIncarnationByUnit[unitId] = (heroId, monsterIndex, uniqueNum);
             _unkeyedCastInfoByMonster.Remove(unitId);
             _lastKeyedCastByMonster.Remove(unitId);
+            _extraDisplaySkillCdByMonster.Remove(unitId);
+            _extraDisplayCdSource.Remove(unitId);
 
             if (MonsterDiceModel.HasUpcomingModeledActiveSkill(heroId))
             {
@@ -2158,6 +2238,7 @@ namespace MonsterPathPredictor.Runtime
                 _unkeyedCastInfoByMonster.Remove(unitId);
                 _lastKeyedCastByMonster.Remove(unitId);
                 _extraDisplaySkillCdByMonster.Remove(unitId);
+                _extraDisplayCdSource.Remove(unitId);
                 _skillCooldownTracker.Remove(unitId);
                 _lonelyHasteTracker.Remove(unitId);
                 ClearV13UnitState(unitId, cutoffSeq);
@@ -2392,6 +2473,34 @@ namespace MonsterPathPredictor.Runtime
             return false;
         }
 
+        private bool ApplyLiveCooldown(long unitId, int cd, long orderSeq)
+        {
+            if (unitId <= 0 || orderSeq <= _lastFullSnapshotResetSeq ||
+                !MonsterSkillCooldownTracker.IsLiveCooldownPayload(cd)) return false;
+            int heroId = ResolveCachedMonsterHeroId(unitId);
+            if (heroId <= 0) heroId = _skillCooldownTracker.GetTrackedHeroId(unitId);
+            int round = ResolveRoundAtEventSeq(orderSeq, _roundTracker.EffectiveRoundNumber);
+            if (MonsterDiceModel.HasUpcomingModeledActiveSkill(heroId))
+            {
+                if (!_skillCooldownTracker.TryApplyLiveCooldownUpdate(unitId, heroId, cd, round, orderSeq))
+                    return false;
+                _unkeyedCastInfoByMonster.Remove(unitId);
+                return true;
+            }
+
+            if (!_extraDisplaySkillCdByMonster.TryGetValue(unitId, out var extra) || round < extra.BaseRound)
+                return false;
+            if (_extraDisplayCdSource.TryGetValue(unitId, out var source) &&
+                (orderSeq <= source.Seq || (source.HeroId > 0 && heroId != source.HeroId))) return false;
+            extra.BaseRemaining = cd >= MonsterSkillCooldownTracker.SentinelCooldownThreshold ? -1 : cd;
+            extra.Cap = Math.Max(extra.Cap, extra.BaseRemaining);
+            extra.BaseRound = round;
+            extra.NeedsLiveCapRead = false;
+            _extraDisplaySkillCdByMonster[unitId] = extra;
+            _extraDisplayCdSource[unitId] = (heroId, orderSeq);
+            return true;
+        }
+
         private bool RecordV12SkillCast(SkillCastRecord sk, int resolvedRound)
         {
             if (sk == null || sk.CasterPlayerId <= 0) return false;
@@ -2407,12 +2516,15 @@ namespace MonsterPathPredictor.Runtime
                 // v1.4.0: Track non-modeled active-skill casts for F10 monster list CD display (matching CombatOddsMod).
                 if (sk.SkillId > 0)
                 {
+                    if (_extraDisplayCdSource.TryGetValue(sk.CasterPlayerId, out var previous) &&
+                        previous.Seq >= sk.EventSeq) return false;
                     int cap = 0;
                     if (!sk.IsSentinelCd && sk.AppliedCd > 0 && sk.AppliedCd <= MonsterSkillCooldownTracker.MaxPlausibleCooldown)
                         cap = sk.AppliedCd;
                     else if (TryReadSkillConfigRound(sk.SkillId, out int cfgR))
                         cap = cfgR;
                     _extraDisplaySkillCdByMonster[sk.CasterPlayerId] = (sk.SkillId, cap, cap, round, !sk.FromRawProtocol || cap <= 0);
+                    _extraDisplayCdSource[sk.CasterPlayerId] = (ResolveCachedMonsterHeroId(sk.CasterPlayerId), sk.EventSeq);
                 }
                 return false;
             }
@@ -2532,7 +2644,8 @@ namespace MonsterPathPredictor.Runtime
                     : MonsterDiceModel.GetDefaultModeledSkillCooldown(heroId);
                 cdCap = defaultCap;
 
-                if (_skillCooldownTracker.TryGetRemaining(monsterId, curRound, out int tracked))
+                if (_skillCooldownTracker.GetTrackedHeroId(monsterId) == heroId &&
+                    _skillCooldownTracker.TryGetRemaining(monsterId, curRound, out int tracked))
                 {
                     remainingCd = tracked;
                     cdKnown = true;
@@ -2625,6 +2738,12 @@ namespace MonsterPathPredictor.Runtime
 
             if (_extraDisplaySkillCdByMonster.TryGetValue(monsterId, out var extra) && extra.SkillId == activeSkillId)
             {
+                if (extra.BaseRemaining < 0 || curRound < extra.BaseRound ||
+                    (_extraDisplayCdSource.TryGetValue(monsterId, out var source) && source.HeroId > 0 && source.HeroId != heroId))
+                {
+                    cdCap = extraCap;
+                    return;
+                }
                 if (extra.NeedsLiveCapRead && curRound == extra.BaseRound)
                 {
                     int liveProp = TryReadLivePropertyActiveCd(pd);

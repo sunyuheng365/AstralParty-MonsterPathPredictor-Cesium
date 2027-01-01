@@ -36,12 +36,14 @@ namespace MonsterPathPredictor.ReplayCertifier
             public int MaxHp { get; set; } = 10;
             public int Gold { get; set; } = 10;
             public int CrimeNum { get; set; }
+            public int MarkNum { get; set; }
             public bool NotSelect { get; set; }
             public long BossTargetId { get; set; }
             public int BeBornNodeId { get; set; } = -1;
             public int AppendMovePoint1 { get; set; }
             public int MonsterIndex { get; set; }
             public int UniqueNum { get; set; }
+            public bool ActionEnd { get; set; }
             public int Attack { get; set; }
             public int ModityNum { get; set; }
             public List<int> Cards { get; set; }
@@ -78,13 +80,15 @@ namespace MonsterPathPredictor.ReplayCertifier
         public sealed class StubAddMove { public long PlayerId { get; set; } public int CurrAddMove { get; set; } }
         public sealed class StubLandTypeChange { public int NodeId { get; set; } public int OldLandType { get; set; } public int NewLandType { get; set; } }
         public sealed class StubAtk { public long PlayerId { get; set; } public int CurrAtk { get; set; } }
-        public sealed class StubModifyNum { public long PlayerId { get; set; } public int CurrNum { get; set; } }
+        public sealed class StubModifyNum { public long PlayerId { get; set; } public int CurrNum { get; set; } public bool IsActionEnd { get; set; } }
+        public sealed class StubMarkNum { public long PlayerId { get; set; } public int CurrNum { get; set; } }
+        public sealed class StubCd { public long PlayerId { get; set; } public int Cd { get; set; } }
         public sealed class StubCard { public long PlayerId { get; set; } public int Op { get; set; } public List<int> Cards { get; set; } }
         public sealed class StubBossSleep { public long PlayerId { get; set; } }
         public sealed class StubMapEvent { public int EventId { get; set; } }
         public sealed class StubStopOrContinue { public long PlayerId { get; set; } public bool Stop { get; set; } = true; }
         public sealed class StubNotSelect { public bool NotSelect { get; set; } }
-        public sealed class StubEffect { public long PlayerId { get; set; } public object Hp { get; set; } public StubGold Gold { get; set; } public object CrimeNum { get; set; } public StubNotSelect NotSelect { get; set; } public object Disappear { get; set; } public object Buff { get; set; } public StubPlace Place { get; set; } public StubAddMove AddMove { get; set; } public StubLandTypeChange LandTypeChange { get; set; } public StubAtk Atk { get; set; } public StubModifyNum ModifyNum { get; set; } public StubCard Card { get; set; } }
+        public sealed class StubEffect { public long PlayerId { get; set; } public object Hp { get; set; } public StubGold Gold { get; set; } public object CrimeNum { get; set; } public StubMarkNum MarkNum { get; set; } public StubCd Cd { get; set; } public StubNotSelect NotSelect { get; set; } public object Disappear { get; set; } public object Buff { get; set; } public StubPlace Place { get; set; } public StubAddMove AddMove { get; set; } public StubLandTypeChange LandTypeChange { get; set; } public StubAtk Atk { get; set; } public StubModifyNum ModifyNum { get; set; } public StubCard Card { get; set; } }
         public sealed class StubCause { public int S { get; set; } = 1; public long Id { get; set; } }
         public sealed class StubBuffSource { public int Id { get; set; } }
         public sealed class StubBuffInfo { public long UniqueId { get; set; } public int BuffId { get; set; } public int Progress { get; set; } public StubBuffSource Source { get; set; } }
@@ -4000,6 +4004,32 @@ namespace MonsterPathPredictor.ReplayCertifier
                     Console.Error.WriteLine($"SELF-TEST FAILED (Test 96b): R3-L2 empty-HP Crane payload did not record Unresolved (unres={r96Empty.MechanicAudit.Mechanics["crane1045"].Unresolved}, mis={r96Empty.MechanicAudit.Mechanics["crane1045"].Mismatches}).");
                     return 1;
                 }
+
+                MechanicAuditCounter AuditMarkedCrane(int loss, bool markFirst)
+                {
+                    var mark = new StubEffect { PlayerId = 1, MarkNum = new StubMarkNum { PlayerId = 961, CurrNum = 2 } };
+                    var hit = new StubEffect
+                    {
+                        PlayerId = 1, Place = new StubPlace { Place = new StubPlaceInner { NodeId = 0 } },
+                        Hp = new StubHp { PlayerId = 1, OriHp = 10, CurrHp = 10 - loss, RealHp = 10 - loss,
+                            ChangeHp = -loss, RealChangeHp = -loss, MaxHp = 10 }
+                    };
+                    int attr = dec96.Register(new StubAttr
+                    {
+                        PlayerId = 961, Cause = new StubCause { Id = 104501 },
+                        EffectDatas = markFirst ? new List<StubEffect> { mark, hit } : new List<StubEffect> { hit, mark }
+                    });
+                    return ReplayEvaluator.EvaluateBytes("crane-mark",
+                        ConcatFrames(MakeFrame(1003, run96), MakeFrame(1026, act96), MakeFrame(5056, cast96),
+                            MakeFrame(1040, attr), MakeFrame(5022, roll96), MakeFrame(1016, fin96)),
+                        dec96, catV12).MechanicAudit.Mechanics["crane1045"];
+                }
+                var markedCrane = AuditMarkedCrane(3, markFirst: true);
+                CheckRegression("Crane reads the outer victim's pre-hit mark once for two stacks",
+                    markedCrane.Mismatches == 0 && markedCrane.SubMatches.ContainsKey("tpAndDamage") &&
+                    AuditMarkedCrane(2, markFirst: true).Mismatches > 0);
+                CheckRegression("a mark after teleport damage cannot raise that hit",
+                    AuditMarkedCrane(2, markFirst: false).SubMatches.ContainsKey("tpAndDamage"));
             }
 
             // Test 97 (R2-H7): Unrelated -2 AddMove while 10481102 remains held MUST fail BOTH expiry AND diceAddMoveCheck!
@@ -10329,8 +10359,422 @@ namespace MonsterPathPredictor.ReplayCertifier
                 }
             }
 
+            // Test 187: v1.5.3 mutator & Extreme Magic Academy replay-certification regressions:
+            //   187a: Pre-1003 valid 1018 (mutator monster spawn 60201/60202) passes; corrupt pre-1003 1018 & post-1016 1018 fail.
+            //   187b: MarkNum > 0 (60159 广域标记) adds +1 direct skill damage vulnerability (102201 deals 4 ok, 3 mismatches).
+            //   187c: 101911 self-burn crossing <50% HP (135->109/260) skipping 101912 matches negHighHpPre101911Order;
+            //         already <50% (120->94/260) skipping 101912 still mismatches!
+            //   187d: Mutator 60006 (狂风) live 1040 ed.Cd reduces 1077 CD 2 -> 1 in R1 so R2 cast passes without CD mismatch.
+            {
+                var cat187 = BuildTestCatalog(82012,
+                    "{\"id\":0,\"land_type\":0,\"neighbors\":[1]}," +
+                    "{\"id\":1,\"land_type\":0,\"neighbors\":[0,2]}," +
+                    "{\"id\":2,\"land_type\":0,\"neighbors\":[1,3]}," +
+                    "{\"id\":3,\"land_type\":0,\"neighbors\":[2,4]}," +
+                    "{\"id\":4,\"land_type\":0,\"neighbors\":[3,5]}," +
+                    "{\"id\":5,\"land_type\":0,\"neighbors\":[4,6]}," +
+                    "{\"id\":6,\"land_type\":0,\"neighbors\":[5,7]}," +
+                    "{\"id\":7,\"land_type\":0,\"neighbors\":[6]}");
+                var dec187 = new StubDecoder();
+                var pMarked = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, NodeId = 7, Hp = 12, MaxHp = 12, MarkNum = 2 } };
+                var pNear = new StubUnit { Id = 1, Slot = 0, Hero = new StubHero { HeroId = 101, UniqueNum = 7, NodeId = 4, Hp = 12, MaxHp = 12 } };
+                var m1022 = new StubUnit { Id = 22, Hero = new StubHero { HeroId = 1022, MonsterType = 11, NodeId = 0, Hp = 20, MaxHp = 20 } };
+                var m1019High = new StubUnit { Id = 19, Hero = new StubHero { HeroId = 1019, MonsterType = 11, NodeId = 0, Hp = 135, MaxHp = 260 } };
+                var m1019Low = new StubUnit { Id = 19, Hero = new StubHero { HeroId = 1019, MonsterType = 11, NodeId = 0, Hp = 120, MaxHp = 260 } };
+                var m1077 = new StubUnit { Id = 77, Hero = new StubHero { HeroId = 1077, MonsterType = 11, NodeId = 0, Hp = 30, MaxHp = 30 } };
+                int preSpawn1018 = dec187.Register(new StubMonsterRefresh { Monster = m1022 });
+                int run1022 = dec187.Register(new StubRunning { Room = new StubRoom { Id = 18701, StartTime = 1700018701, MapId = 82012, Difficulty = 4, MapDifficultyId = 82012, Round = 1, Players = new List<StubUnit> { pMarked }, Monsters = new List<StubUnit> { m1022 } } });
+                int run1019High = dec187.Register(new StubRunning { Room = new StubRoom { Id = 18702, StartTime = 1700018702, MapId = 82012, Difficulty = 4, MapDifficultyId = 82012, Round = 1, Players = new List<StubUnit> { pMarked }, Monsters = new List<StubUnit> { m1019High } } });
+                int run1019Low = dec187.Register(new StubRunning { Room = new StubRoom { Id = 18703, StartTime = 1700018703, MapId = 82012, Difficulty = 4, MapDifficultyId = 82012, Round = 1, Players = new List<StubUnit> { pMarked }, Monsters = new List<StubUnit> { m1019Low } } });
+                int run1077 = dec187.Register(new StubRunning { Room = new StubRoom { Id = 18704, StartTime = 1700018704, MapId = 82012, Difficulty = 4, MapDifficultyId = 82012, Round = 1, Players = new List<StubUnit> { pNear }, Monsters = new List<StubUnit> { m1077, m1022 } } });
+                int act22 = dec187.Register(new StubActionStart { PlayerId = 22 });
+                int cast22 = dec187.Register(new StubUseEffectCard { PlayerId = 22, UseSkill = true, SkillId = 102201, SkillCds = new Dictionary<int, int> { [102201] = 1 } });
+                int dmg22_4 = dec187.Register(new StubAttr { PlayerId = 22, Cause = new StubCause { S = 1, Id = 102201 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, ChangeHp = -4, RealChangeHp = -4, CurrHp = 8, RealHp = 8, MaxHp = 12 } } } });
+                int dmg22_3 = dec187.Register(new StubAttr { PlayerId = 22, Cause = new StubCause { S = 1, Id = 102201 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, ChangeHp = -3, RealChangeHp = -3, CurrHp = 9, RealHp = 9, MaxHp = 12 } } } });
+                int roll22 = dec187.Register(new StubThrowDice { PlayerId = 22 });
+                int act19 = dec187.Register(new StubActionStart { PlayerId = 19 });
+                int roll19 = dec187.Register(new StubThrowDice { PlayerId = 19 });
+                int mv19 = dec187.Register(new StubMove { PlayerId = 19, NodeIds = new[] { 0 }, End = true });
+                int burn19High = dec187.Register(new StubAttr { PlayerId = 19, Cause = new StubCause { S = 7, Id = 101911 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 19, Hp = new StubHp { PlayerId = 19, OriHp = 135, ChangeHp = -26, RealChangeHp = -26, CurrHp = 109, RealHp = 109, MaxHp = 260 } } } });
+                int burn19Low = dec187.Register(new StubAttr { PlayerId = 19, Cause = new StubCause { S = 7, Id = 101911 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 19, Hp = new StubHp { PlayerId = 19, OriHp = 120, ChangeHp = -26, RealChangeHp = -26, CurrHp = 94, RealHp = 94, MaxHp = 260 } } } });
+                int act77 = dec187.Register(new StubActionStart { PlayerId = 77 });
+                int cast77 = dec187.Register(new StubUseEffectCard { PlayerId = 77, UseSkill = true, SkillId = 107701, SkillCds = new Dictionary<int, int> { [107701] = 2 } });
+                int dmg77 = dec187.Register(new StubAttr { PlayerId = 77, Cause = new StubCause { S = 1, Id = 107701 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, OriHp = 12, ChangeHp = -2, RealChangeHp = -2, CurrHp = 10, RealHp = 10, MaxHp = 12 } } } });
+                int dmg77R2 = dec187.Register(new StubAttr { PlayerId = 77, Cause = new StubCause { S = 1, Id = 107701 }, EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Hp = new StubHp { PlayerId = 1, OriHp = 10, ChangeHp = -2, RealChangeHp = -2, CurrHp = 8, RealHp = 8, MaxHp = 12 } } } });
+                int roll77 = dec187.Register(new StubThrowDice { PlayerId = 77 });
+                StubAttr ChangeCd(int remaining) => new StubAttr
+                {
+                    PlayerId = 77, Cause = new StubCause { S = 7, Id = 60006 },
+                    EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 77, Cd = new StubCd { PlayerId = 77, Cd = remaining } } }
+                };
+                int cd60006 = dec187.Register(ChangeCd(1));
+                int round2 = dec187.Register(new StubRoundNotify { Round = 2, PlayerId = 77 });
+                int fin187 = dec187.Register(new StubFinish());
+
+                // 187a: Pre-1003 valid 1018 passes; invalid pre-1003 1018 (token 999999) and post-1016 1018 fail.
+                byte[] pre1018Ok = ConcatFrames(MakeFrame(1018, preSpawn1018), MakeFrame(1003, run1022), MakeFrame(1016, fin187));
+                byte[] pre1018Corrupt = ConcatFrames(MakeFrame(1018, 999999), MakeFrame(1003, run1022), MakeFrame(1016, fin187));
+                byte[] post1018Bad = ConcatFrames(MakeFrame(1003, run1022), MakeFrame(1016, fin187), MakeFrame(1018, preSpawn1018));
+                var rPreOk = ReplayEvaluator.EvaluateBytes("187a-ok", pre1018Ok, dec187, cat187);
+                var rPreBad = ReplayEvaluator.EvaluateBytes("187a-bad", pre1018Corrupt, dec187, cat187);
+                var rPostBad = ReplayEvaluator.EvaluateBytes("187a-post", post1018Bad, dec187, cat187);
+                if (!ReplayEvaluator.HasValidFrameStream(pre1018Ok, dec187) || rPreOk.TruncatedOrCorrupt != 0 ||
+                    ReplayEvaluator.HasValidFrameStream(pre1018Corrupt, dec187) || rPreBad.TruncatedOrCorrupt == 0 ||
+                    ReplayEvaluator.HasValidFrameStream(post1018Bad, dec187) || rPostBad.TruncatedOrCorrupt == 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 187a): Pre-1003 1018 lifecycle gating failed (ok={rPreOk.TruncatedOrCorrupt}, corrupt={rPreBad.TruncatedOrCorrupt}, post={rPostBad.TruncatedOrCorrupt}).");
+                    return 1;
+                }
+
+                foreach (var malformed in new[]
+                {
+                    new StubMonsterRefresh(),
+                    new StubMonsterRefresh { Monster = new StubUnit { Id = 22 } },
+                    new StubMonsterRefresh { Monster = new StubUnit { Id = 22, Hero = new StubHero() } }
+                })
+                {
+                    byte[] setup = ConcatFrames(MakeFrame(1018, dec187.Register(malformed)), MakeFrame(1003, run1022), MakeFrame(1016, fin187));
+                    CheckRegression("decoded pre-1003 monster refresh missing a valid hero",
+                        !ReplayEvaluator.HasValidFrameStream(setup, dec187) &&
+                        ReplayEvaluator.EvaluateBytes("187a-empty", setup, dec187, cat187).TruncatedOrCorrupt > 0);
+                }
+
+                // 187b: MarkNum > 0 adds +1 direct damage vulnerability on 102201 (4 ok, 3 mismatches).
+                var rMarkOk = ReplayEvaluator.EvaluateBytes("187b-ok", ConcatFrames(MakeFrame(1003, run1022), MakeFrame(1026, act22), MakeFrame(5056, cast22), MakeFrame(1040, dmg22_4), MakeFrame(5022, roll22), MakeFrame(1016, fin187)), dec187, cat187).DirectDamageAudit.Skills["jelly1022"];
+                var rMarkBad = ReplayEvaluator.EvaluateBytes("187b-bad", ConcatFrames(MakeFrame(1003, run1022), MakeFrame(1026, act22), MakeFrame(5056, cast22), MakeFrame(1040, dmg22_3), MakeFrame(5022, roll22), MakeFrame(1016, fin187)), dec187, cat187).DirectDamageAudit.Skills["jelly1022"];
+                if (rMarkOk.Mismatches != 0 || !rMarkOk.SubMatches.ContainsKey("hitMatch") || rMarkBad.Mismatches == 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 187b): MarkNum +1 skill damage audit failed (ok={rMarkOk.Mismatches}, bad={rMarkBad.Mismatches}).");
+                    return 1;
+                }
+
+                int clearMark = dec187.Register(new StubAttr
+                {
+                    PlayerId = 22, EffectDatas = new List<StubEffect> {
+                        new StubEffect { PlayerId = 1, MarkNum = new StubMarkNum { PlayerId = 22, CurrNum = 0 } }
+                    }
+                });
+                MechanicAuditCounter AuditClearedMark(int hit) => ReplayEvaluator.EvaluateBytes("187b-clear",
+                    ConcatFrames(MakeFrame(1003, run1022), MakeFrame(1026, act22), MakeFrame(5056, cast22),
+                        MakeFrame(1040, clearMark), MakeFrame(1040, hit), MakeFrame(5022, roll22), MakeFrame(1016, fin187)),
+                    dec187, cat187).DirectDamageAudit.Skills["jelly1022"];
+                CheckRegression("1040 clears the outer victim's mark between cast and damage",
+                    AuditClearedMark(dmg22_3).SubMatches.ContainsKey("hitMatch") && AuditClearedMark(dmg22_4).Mismatches > 0);
+
+                // 187c: 101911 crossing <50% HP (135->109) skipping 101912 passes as negHighHpPre101911Order; 120->94 mismatches.
+                var r19BurnOk = ReplayEvaluator.EvaluateBytes("187c-ok", ConcatFrames(MakeFrame(1003, run1019High), MakeFrame(1026, act19), MakeFrame(5022, roll19), MakeFrame(5028, mv19), MakeFrame(1040, burn19High), MakeFrame(1016, fin187)), dec187, cat187).DirectDamageAudit.Skills["dean1019"];
+                var r19BurnBad = ReplayEvaluator.EvaluateBytes("187c-bad", ConcatFrames(MakeFrame(1003, run1019Low), MakeFrame(1026, act19), MakeFrame(5022, roll19), MakeFrame(5028, mv19), MakeFrame(1040, burn19Low), MakeFrame(1016, fin187)), dec187, cat187).DirectDamageAudit.Skills["dean1019"];
+                if (r19BurnOk.Mismatches != 0 || !r19BurnOk.SubMatches.ContainsKey("negHighHpPre101911Order") || r19BurnBad.Mismatches == 0)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 187c): 101911 vs 101912 Go-map order audit failed (ok={r19BurnOk.Mismatches}, bad={r19BurnBad.Mismatches}).");
+                    return 1;
+                }
+
+                byte[] Tile187(long mover, int tile, params StubAttr[] effects) =>
+                    MakeFrame(1096, dec187.Register(new StubSkillMoveEffect
+                    {
+                        PlayerId = mover,
+                        EffectData = { [tile] = new StubMoveEffectBucket { Effects = effects.ToList() } }
+                    }));
+                int DeanHp(int source, int cause, int before, int after, int? statedBefore = null) =>
+                    dec187.Register(DeanEffect(source, cause, before, after, statedBefore));
+                StubAttr DeanEffect(int source, int cause, int before, int after, int? statedBefore = null)
+                {
+                    int delta = after - before;
+                    return new StubAttr
+                    {
+                        PlayerId = 19, Cause = new StubCause { S = source, Id = cause },
+                        EffectDatas = new List<StubEffect> { new StubEffect
+                        {
+                            PlayerId = 19,
+                            Hp = new StubHp { PlayerId = 19, OriHp = statedBefore ?? before, MaxHp = 260,
+                                ChangeHp = delta, RealChangeHp = delta, RealHp = after, CurrHp = after }
+                        } }
+                    };
+                }
+                MechanicAuditCounter AuditBurn(params byte[][] events)
+                {
+                    var frames187 = new List<byte[]> { MakeFrame(1003, run1019High), MakeFrame(1026, act19), MakeFrame(5022, roll19) };
+                    frames187.AddRange(events);
+                    frames187.Add(MakeFrame(1016, fin187));
+                    return ReplayEvaluator.EvaluateBytes("187c-evidence", ConcatFrames(frames187.ToArray()),
+                        dec187, cat187).DirectDamageAudit.Skills["dean1019"];
+                }
+                var endMove = MakeFrame(5028, mv19);
+                var cross = MakeFrame(1040, burn19High);
+                CheckRegression("Battle/101911 is not self-burn evidence",
+                    AuditBurn(endMove, MakeFrame(1040, DeanHp(12, 101911, 135, 109))).Mismatches > 0);
+                byte[] Terminal19(params int[] nodes) => MakeFrame(5028, dec187.Register(new StubMove
+                    { PlayerId = 19, NodeIds = nodes, End = true }));
+                CheckRegression("a duplicate stationary terminal 5028 preserves the 101911 crossing",
+                    AuditBurn(endMove, cross, endMove).SubMatches.ContainsKey("negHighHpPre101911Order") &&
+                    AuditBurn(endMove, cross, Terminal19()).SubMatches.ContainsKey("negHighHpPre101911Order"));
+                CheckRegression("101911 cannot precede the first movement end",
+                    AuditBurn(cross, endMove).Mismatches > 0);
+                CheckRegression("moving after 101911 invalidates the crossing even on return to the same tile",
+                    AuditBurn(endMove, cross, Terminal19(0, 1)).Mismatches > 0 &&
+                    AuditBurn(endMove, cross, Terminal19(0, 1, 0)).Mismatches > 0);
+                CheckRegression("101911 requires consistent pre-HP and ten percent loss",
+                    AuditBurn(endMove, MakeFrame(1040, DeanHp(7, 101911, 135, 109, 150))).Mismatches > 0 &&
+                    AuditBurn(endMove, MakeFrame(1040, DeanHp(7, 101911, 135, 100))).Mismatches > 0);
+                CheckRegression("later HP changes invalidate prior crossing even when final HP agrees",
+                    AuditBurn(endMove, cross, MakeFrame(1040, DeanHp(12, 0, 109, 135)),
+                        MakeFrame(1040, DeanHp(12, 0, 135, 109))).Mismatches > 0);
+                CheckRegression("1096 HP changes invalidate burn evidence even if the actor ends at the same HP",
+                    AuditBurn(endMove, cross, Tile187(19, 0, DeanEffect(12, 0, 109, 135), DeanEffect(12, 0, 135, 109)))
+                        .Mismatches > 0);
+                int restored = dec187.Register(new StubSnap
+                {
+                    PlayerId = 19,
+                    Room = new StubRoom { Id = 18702, StartTime = 1700018702, MapId = 82012, Difficulty = 4,
+                        MapDifficultyId = 82012, Round = 1, Players = new List<StubUnit> { pMarked },
+                        Monsters = new List<StubUnit> { m1019High } }
+                });
+                CheckRegression("same-actor 1113 does not preserve stale high HP across a later low-HP burn",
+                    AuditBurn(endMove, cross, MakeFrame(1113, restored), MakeFrame(1040, DeanHp(12, 0, 135, 120)),
+                        MakeFrame(1040, burn19Low)).Mismatches > 0);
+                CheckRegression("a Skill self-burn from exactly half HP can explain a missing counter",
+                    AuditBurn(endMove, MakeFrame(1040, DeanHp(12, 0, 135, 130)), MakeFrame(1040, DeanHp(1, 101911, 130, 104)))
+                        .SubMatches.ContainsKey("negHighHpPre101911Order"));
+
+                // 187d: Mutator 60006 live 1040 ed.Cd reduces 1077 CD 2 -> 1 in R1 -> R2 cast succeeds without mismatch!
+                MechanicAuditCounter AuditCd(params byte[][] updates) => ReplayEvaluator.EvaluateBytes("187d", ConcatFrames(
+                    MakeFrame(1003, run1077), MakeFrame(1026, act77), MakeFrame(5056, cast77), MakeFrame(1040, dmg77),
+                    MakeFrame(5022, roll77), ConcatFrames(updates), MakeFrame(1015, round2),
+                    MakeFrame(1026, act77), MakeFrame(5056, cast77), MakeFrame(1040, dmg77R2), MakeFrame(5022, roll77),
+                    MakeFrame(1016, fin187)), dec187, cat187).DirectDamageAudit.Skills["duelist1077"];
+                var rCdOk = AuditCd(MakeFrame(1040, cd60006));
+                int wrongRecipient = dec187.Register(new StubAttr
+                {
+                    PlayerId = 77, Cause = new StubCause { S = 7, Id = 60006 },
+                    EffectDatas = new List<StubEffect> { new StubEffect { PlayerId = 1, Cd = new StubCd { PlayerId = 77, Cd = 1 } } }
+                });
+                CheckRegression("a player CD update cannot ready 1077 through a nested ID",
+                    AuditCd(MakeFrame(1040, wrongRecipient)).Mismatches > 0);
+
+                bool BothCastsHit(params byte[][] updates)
+                {
+                    var counter = AuditCd(updates);
+                    return counter.Mismatches == 0 && counter.SubMatches.GetValueOrDefault("hitMatch") == 2;
+                }
+                var step77 = MakeFrame(5028, dec187.Register(new StubMove { PlayerId = 77, NodeIds = new[] { 0, 1 }, End = true }));
+                var deferredCd = Tile187(77, 1, ChangeCd(1));
+                CheckRegression("1096 applies CD on arrival, after intervening 1040",
+                    BothCastsHit(deferredCd, MakeFrame(1040, dec187.Register(ChangeCd(2))), step77));
+                CheckRegression("unconsumed 1096 CD cannot ready 1077 early", AuditCd(deferredCd).Mismatches > 0);
+                CheckRegression("1096 flushes CD at move end", BothCastsHit(Tile187(77, 2, ChangeCd(1)), step77));
+                CheckRegression("a new 1096 flushes prior tile CDs in order",
+                    BothCastsHit(Tile187(77, 2, ChangeCd(2), ChangeCd(1), ChangeCd(-1)), Tile187(77, 3)));
+                CheckRegression("1096 applies unbound movement effects immediately", BothCastsHit(Tile187(0, 0, ChangeCd(1))));
+
+                byte[] Snapshot77(int tile, int playerUniqueNum = 7, long actorId = 77, long endedActorId = 0, StubUnit otherMonster = null)
+                {
+                    var room = new StubRoom
+                    {
+                        Id = 18704, StartTime = 1700018704, MapId = 82012, Difficulty = 4, MapDifficultyId = 82012, Round = 1,
+                        Players = { new StubUnit { Id = 1, Hero = new StubHero { HeroId = 101, UniqueNum = playerUniqueNum, ActionEnd = endedActorId == 1, NodeId = 4, Hp = 10, MaxHp = 12 } } },
+                        Monsters = { new StubUnit { Id = 77, Hero = new StubHero { HeroId = 1077, MonsterType = 11,
+                            ActionEnd = endedActorId == 77, NodeId = tile, Hp = 30, MaxHp = 30, SkillCds = new Dictionary<int, int> { [107701] = 2 } } } }
+                    };
+                    if (otherMonster != null) room.Monsters.Add(otherMonster);
+                    return MakeFrame(1113, dec187.Register(new StubSnap { PlayerId = actorId, Room = room }));
+                }
+                CheckRegression("1113 before arrival preserves pending CD, arrival snapshot supersedes it",
+                    BothCastsHit(deferredCd, Snapshot77(0), step77) &&
+                    AuditCd(deferredCd, Snapshot77(1), step77).Mismatches > 0);
+                CheckRegression("backward 1113 discards both applied and pending future CDs",
+                    AuditCd(Tile187(77, 0, ChangeCd(1)), deferredCd, MakeFrame(1015, round2), Snapshot77(0), step77)
+                        .Mismatches > 0);
+                var replacement77 = MakeFrame(1018, dec187.Register(new StubMonsterRefresh
+                {
+                    Monster = new StubUnit { Id = 77, Hero = new StubHero { HeroId = 1077, MonsterType = 11,
+                        NodeId = 0, Hp = 32, MaxHp = 32, SkillCds = new Dictionary<int, int> { [107701] = 2 } } }
+                }));
+                var playerArrives = MakeFrame(5028, dec187.Register(new StubMove { PlayerId = 1, NodeIds = new[] { 4, 3 }, End = true }));
+                var playerCd = Tile187(1, 3, ChangeCd(1));
+                CheckRegression("another mover's queued CD cannot change a replacement monster with the same ID",
+                    AuditCd(playerCd, replacement77, playerArrives).Mismatches > 0);
+                CheckRegression("same player hero with a new UniqueNum loses its pending 1096 CD",
+                    AuditCd(playerCd, Snapshot77(0, 8), playerArrives).Mismatches > 0);
+                CheckRegression("matching and omitted player UniqueNum both preserve pending 1096 CD",
+                    BothCastsHit(playerCd, Snapshot77(0, 7), playerArrives) &&
+                    BothCastsHit(playerCd, Snapshot77(0, 0), playerArrives));
+                CheckRegression("an omitted player UniqueNum cannot hide a later replacement",
+                    AuditCd(playerCd, Snapshot77(0, 0), Snapshot77(0, 8), playerArrives).Mismatches > 0);
+
+                var startPlayer187 = MakeFrame(1026, dec187.Register(new StubActionStart { PlayerId = 1 }));
+                var flush187 = Tile187(1, 3);
+                CheckRegression("replacing the active player discards another mover's pending 1096 CD",
+                    AuditCd(startPlayer187, deferredCd, Snapshot77(0, 8, actorId: 1), flush187).Mismatches > 0);
+                CheckRegression("same active player preserves another mover's pending 1096 CD",
+                    BothCastsHit(startPlayer187, deferredCd, Snapshot77(0, 7, actorId: 1), flush187));
+
+                CheckRegression("1113 ActionEnd of the active monster retires deferred CDs",
+                    AuditCd(deferredCd, Snapshot77(0, endedActorId: 77), flush187).Mismatches > 0);
+                CheckRegression("1113 ActionEnd of the active player retires another mover's deferred CD",
+                    AuditCd(startPlayer187, deferredCd, Snapshot77(0, actorId: 1, endedActorId: 1), flush187).Mismatches > 0);
+                CheckRegression("an unrelated player's ActionEnd leaves the active monster's pending CD intact",
+                    BothCastsHit(deferredCd, Snapshot77(0, endedActorId: 1), flush187));
+
+                var completed187 = Snapshot77(0, actorId: 1, endedActorId: 1);
+                CheckRegression("1026 after 1113 ActionEnd opens another turn for the same player",
+                    AuditCd(startPlayer187, completed187, deferredCd, startPlayer187, flush187).Mismatches > 0);
+                CheckRegression("a still-active player's repeated 1026 preserves pending effects",
+                    BothCastsHit(startPlayer187, Snapshot77(0, actorId: 1), deferredCd, startPlayer187, flush187));
+                CheckRegression("checkpoint completion is consumed by the first new action",
+                    BothCastsHit(startPlayer187, completed187, startPlayer187, deferredCd, startPlayer187, flush187));
+
+                StubAttr Modify187(long outer, long nested, bool ended = true) => new StubAttr
+                {
+                    PlayerId = 1, Cause = new StubCause(),
+                    EffectDatas = { new StubEffect { PlayerId = outer,
+                        ModifyNum = new StubModifyNum { PlayerId = nested, IsActionEnd = ended } } }
+                };
+                var end1040ForPlayer1 = MakeFrame(1040, dec187.Register(Modify187(77, 1)));
+                var unfinished187 = Snapshot77(0, actorId: 1);
+                CheckRegression("1040 ModifyNum end opens the next same-player turn using nested or fallback ID",
+                    AuditCd(startPlayer187, deferredCd, end1040ForPlayer1, startPlayer187, flush187).Mismatches > 0 &&
+                    AuditCd(startPlayer187, deferredCd, MakeFrame(1040, dec187.Register(Modify187(1, 0))),
+                        startPlayer187, flush187).Mismatches > 0);
+                CheckRegression("a new turn consumes 1040 completion before duplicate starts and checkpoints",
+                    BothCastsHit(startPlayer187, end1040ForPlayer1, startPlayer187, deferredCd,
+                        startPlayer187, unfinished187, flush187));
+                var rollPlayer187 = MakeFrame(5022, dec187.Register(new StubThrowDice { PlayerId = 1, MovePoint = 3 }));
+                CheckRegression("an accepted 5022 after 1040 completion consumes the end before the next 1026",
+                    BothCastsHit(startPlayer187, end1040ForPlayer1, rollPlayer187, deferredCd, startPlayer187, flush187));
+                CheckRegression("an accepted 5022 clears player completion before an unfinished 1113",
+                    BothCastsHit(startPlayer187, end1040ForPlayer1, rollPlayer187, deferredCd, unfinished187, flush187) &&
+                    BothCastsHit(startPlayer187, completed187, rollPlayer187, deferredCd, unfinished187, flush187));
+                CheckRegression("an accepted 5022 after completion expires the prior turn's queued CD",
+                    AuditCd(startPlayer187, deferredCd, end1040ForPlayer1, rollPlayer187, flush187).Mismatches > 0);
+                CheckRegression("a duplicate 5022 after 1040 leaves completion for the next 1026",
+                    AuditCd(startPlayer187, rollPlayer187, end1040ForPlayer1, rollPlayer187,
+                        deferredCd, startPlayer187, flush187).Mismatches > 0);
+                CheckRegression("a normal first 5022 retains CD queued after 1026",
+                    BothCastsHit(startPlayer187, deferredCd, rollPlayer187, flush187));
+
+                var rollZero187 = MakeFrame(5022, dec187.Register(new StubThrowDice { PlayerId = 1, MovePoint = 0 }));
+                var rollMissing187 = MakeFrame(5022, dec187.Register(new { PlayerId = 1L, ForceDir = false }));
+                CheckRegression("a change from three to zero after 1040 expires the previous roll's deferred CD",
+                    AuditCd(startPlayer187, rollPlayer187, deferredCd, end1040ForPlayer1, rollZero187, flush187)
+                        .Mismatches > 0);
+                CheckRegression("a new zero-point roll consumes the earlier 1040 completion",
+                    BothCastsHit(startPlayer187, rollPlayer187, end1040ForPlayer1, rollZero187,
+                        deferredCd, startPlayer187, flush187));
+                CheckRegression("a changed MovePoint retires the previous roll even without a 1040",
+                    AuditCd(startPlayer187, rollPlayer187, deferredCd, rollZero187, flush187).Mismatches > 0 &&
+                    AuditCd(startPlayer187, rollZero187, deferredCd, rollPlayer187, flush187).Mismatches > 0);
+                CheckRegression("repeated zero-point 5022 preserves the queue and the 1040 completion",
+                    BothCastsHit(startPlayer187, rollZero187, deferredCd, end1040ForPlayer1, rollZero187, flush187) &&
+                    AuditCd(startPlayer187, rollZero187, end1040ForPlayer1, rollZero187,
+                        deferredCd, startPlayer187, flush187).Mismatches > 0);
+                CheckRegression("a synthetic 5022 without MovePoint does not establish a changed roll",
+                    BothCastsHit(startPlayer187, rollPlayer187, deferredCd, end1040ForPlayer1, rollMissing187, flush187) &&
+                    BothCastsHit(startPlayer187, rollPlayer187, deferredCd, rollMissing187, flush187));
+
+                CheckRegression("unrelated, unfinished and deferred ModifyNum do not end the active player's turn",
+                    BothCastsHit(startPlayer187, deferredCd, MakeFrame(1040, dec187.Register(Modify187(1, 77))),
+                        startPlayer187, flush187) &&
+                    BothCastsHit(startPlayer187, deferredCd, MakeFrame(1040, dec187.Register(Modify187(1, 1, false))),
+                        startPlayer187, flush187) &&
+                    BothCastsHit(startPlayer187, Tile187(1, 4, Modify187(1, 1)), deferredCd, startPlayer187, flush187));
+                CheckRegression("1113 rewinds a player completed by snapshot or direct 1040",
+                    AuditCd(startPlayer187, completed187, deferredCd, unfinished187, flush187).Mismatches > 0 &&
+                    AuditCd(startPlayer187, end1040ForPlayer1, deferredCd, unfinished187, flush187).Mismatches > 0);
+                var priorPlayerEnd = Snapshot77(0, endedActorId: 1);
+                CheckRegression("a completed player's rewind during another turn requires the same incarnation",
+                    AuditCd(priorPlayerEnd, deferredCd, Snapshot77(0), flush187).Mismatches > 0 &&
+                    AuditCd(priorPlayerEnd, deferredCd, Snapshot77(0, 0), flush187).Mismatches > 0 &&
+                    BothCastsHit(priorPlayerEnd, deferredCd, Snapshot77(0, 8), flush187));
+                CheckRegression("non-actor 1040 cannot manufacture a player rewind",
+                    BothCastsHit(end1040ForPlayer1, deferredCd, Snapshot77(0), flush187));
+
+                var completed77 = Snapshot77(0, actorId: 1, endedActorId: 77);
+                CheckRegression("1113 rewinding a completed monster during a player's turn discards deferred CD",
+                    AuditCd(startPlayer187, completed77, deferredCd, unfinished187, flush187).Mismatches > 0 &&
+                    BothCastsHit(startPlayer187, completed77, deferredCd, completed77, flush187));
+                // Keep both the active player and the CD recipient unchanged while monster 22 changes.
+                byte[] Snapshot22(bool ended, int unique = 7, int index = 4, int hero = 1022) =>
+                    Snapshot77(0, actorId: 1, otherMonster: new StubUnit
+                    {
+                        Id = 22, Hero = new StubHero { HeroId = hero, MonsterType = 11, NodeId = 0, Hp = 20,
+                            MaxHp = 20, ActionEnd = ended, UniqueNum = unique, MonsterIndex = index }
+                    });
+                var completed22 = Snapshot22(true);
+                CheckRegression("same or omitted monster identity permits an ActionEnd rewind",
+                    AuditCd(startPlayer187, completed22, deferredCd, Snapshot22(false), flush187).Mismatches > 0 &&
+                    AuditCd(startPlayer187, completed22, deferredCd, Snapshot22(false, 0, 0), flush187).Mismatches > 0);
+                CheckRegression("a new monster using the completed monster's ID does not rewind another mover",
+                    BothCastsHit(startPlayer187, completed22, deferredCd, Snapshot22(false, unique: 8), flush187) &&
+                    BothCastsHit(startPlayer187, completed22, deferredCd, Snapshot22(false, index: 5), flush187) &&
+                    BothCastsHit(startPlayer187, completed22, deferredCd, Snapshot22(false, hero: 1023), flush187));
+
+                CheckRegression("negative mover IDs cannot apply unbound or deferred effects",
+                    AuditCd(Tile187(-1, 3, ChangeCd(1)), flush187).Mismatches > 0);
+                var absentMoverCd = Tile187(101, 3, ChangeCd(1));
+                var spawn101 = MakeFrame(1018, dec187.Register(new StubMonsterRefresh
+                {
+                    Monster = new StubUnit { Id = 101, Hero = new StubHero { HeroId = 1022, MonsterType = 11,
+                        NodeId = 3, Hp = 30, MaxHp = 30 } }
+                }));
+                CheckRegression("an absent positive mover waits for the next nonempty 1096",
+                    AuditCd(absentMoverCd).Mismatches > 0 && BothCastsHit(absentMoverCd, flush187));
+                CheckRegression("an absent mover's pending CD expires on spawn or turn change",
+                    AuditCd(absentMoverCd, spawn101, flush187).Mismatches > 0 &&
+                    AuditCd(absentMoverCd, startPlayer187, flush187).Mismatches > 0);
+
+                var removedMoverCd = Tile187(22, 1, ChangeCd(1));
+                CheckRegression("a mover absent from 1113 cannot later flush its pending CD",
+                    BothCastsHit(removedMoverCd, flush187) &&
+                    AuditCd(removedMoverCd, Snapshot77(0), flush187).Mismatches > 0);
+
+                var mixed187 = ChangeCd(1);
+                mixed187.EffectDatas.Add(new StubEffect
+                {
+                    PlayerId = 77,
+                    Place = new StubPlace { PlayerId = 77, Place = new StubPlaceInner { NodeId = 2 } }
+                });
+                var mixedMove187 = Tile187(77, 1, mixed187);
+                CheckRegression("arrival snapshot supersedes the CD sharing a packet with a pending displacement",
+                    AuditCd(mixedMove187, Snapshot77(1), flush187).Mismatches > 0);
+                CheckRegression("arrival snapshot preserves the displacement to tile 2",
+                    BothCastsHit(mixedMove187, Snapshot77(1), flush187, Tile187(77, 2, ChangeCd(1))));
+                CheckRegression("snapshot reconciliation leaves the original 1096 packet reusable",
+                    mixed187.EffectDatas.Count == 2 && mixed187.EffectDatas[0].Cd?.Cd == 1 &&
+                    BothCastsHit(mixedMove187, flush187));
+
+                var mixedMark187 = new StubAttr
+                {
+                    PlayerId = 77, EffectDatas = {
+                        new StubEffect { PlayerId = 1, MarkNum = new StubMarkNum { PlayerId = 1, CurrNum = 2 },
+                            Place = new StubPlace { PlayerId = 77, Place = new StubPlaceInner { NodeId = 2 } } }
+                    }
+                };
+                CheckRegression("arrival snapshot supersedes a mark while keeping the move to tile 2",
+                    BothCastsHit(Tile187(77, 1, mixedMark187), Snapshot77(1), flush187, Tile187(77, 2, ChangeCd(1))) &&
+                    mixedMark187.EffectDatas[0].MarkNum?.CurrNum == 2);
+
+                int round1Again = dec187.Register(new StubRoundNotify { Round = 1, PlayerId = 77 });
+                var queuedReady = Tile187(77, 1, ChangeCd(0));
+                foreach (short roundCmd in new short[] { 1015, 1117 })
+                {
+                    CheckRegression($"advancing {roundCmd} retires deferred CD before the next action",
+                        AuditCd(queuedReady, MakeFrame(roundCmd, round2), flush187).Mismatches > 0);
+                    CheckRegression($"duplicate {roundCmd} preserves deferred CD",
+                        BothCastsHit(queuedReady, MakeFrame(roundCmd, round1Again), flush187));
+                }
+
+                long cdHits = 0;
+                rCdOk.SubMatches.TryGetValue("hitMatch", out cdHits);
+                if (rCdOk.Mismatches != 0 || cdHits != 2)
+                {
+                    Console.Error.WriteLine($"SELF-TEST FAILED (Test 187d): 60006 live CD reduction audit failed (mis={rCdOk.Mismatches}, hits={cdHits}).");
+                    return 1;
+                }
+            }
+
             if (failures != 0) return 1;
-            Console.WriteLine($"ReplayCertifier self-tests PASSED ({186 + regressions}/{186 + regressions}).");
+            Console.WriteLine($"ReplayCertifier self-tests PASSED ({187 + regressions}/{187 + regressions}).");
             return 0;
         }
     }

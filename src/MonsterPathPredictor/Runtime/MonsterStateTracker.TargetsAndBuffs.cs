@@ -136,6 +136,7 @@ namespace MonsterPathPredictor.Runtime
                 bool hasMandarinDuck = false;
                 bool hasUnchallengeableStealth = false;
                 bool hasFloatingRoadblockPass = false;
+                bool hasIronMaidenImmunity = false;
                 bool hasSkillDamageInvuln = false;
                 bool hasSkillDamageMinusOne = false;
                 bool hasWhetstoneLowHpBuff = false;
@@ -174,6 +175,7 @@ namespace MonsterPathPredictor.Runtime
                     isTrueCulprit = summary.IsTrueCulprit;
                     hasUnchallengeableStealth = summary.HasUnchallengeableStealth;
                     hasFloatingRoadblockPass = summary.HasFloatingRoadblockPass;
+                    hasIronMaidenImmunity = summary.HasIronMaidenImmunity;
                     hasSkillDamageInvuln = summary.HasSkillDamageInvuln;
                     hasSkillDamageMinusOne = summary.HasSkillDamageMinusOne;
                     hasWhetstoneLowHpBuff = summary.HasWhetstoneLowHpBuff;
@@ -230,6 +232,7 @@ namespace MonsterPathPredictor.Runtime
                         isTrueCulprit = summary.IsTrueCulprit;
                         hasUnchallengeableStealth = summary.HasUnchallengeableStealth;
                         hasFloatingRoadblockPass = summary.HasFloatingRoadblockPass;
+                        hasIronMaidenImmunity = summary.HasIronMaidenImmunity;
                         hasSkillDamageInvuln = summary.HasSkillDamageInvuln;
                         hasSkillDamageMinusOne = summary.HasSkillDamageMinusOne;
                         hasWhetstoneLowHpBuff = summary.HasWhetstoneLowHpBuff;
@@ -262,6 +265,7 @@ namespace MonsterPathPredictor.Runtime
                             isTrueCulprit = summary.IsTrueCulprit;
                             hasUnchallengeableStealth = summary.HasUnchallengeableStealth;
                             hasFloatingRoadblockPass = summary.HasFloatingRoadblockPass;
+                            hasIronMaidenImmunity = summary.HasIronMaidenImmunity;
                             hasSkillDamageInvuln = summary.HasSkillDamageInvuln;
                             hasSkillDamageMinusOne = summary.HasSkillDamageMinusOne;
                             hasWhetstoneLowHpBuff = summary.HasWhetstoneLowHpBuff;
@@ -296,6 +300,10 @@ namespace MonsterPathPredictor.Runtime
                                 hasMandarinDuck = summary.HasMandarinDuck || (cache.HasMandarinDuckMark && !Rm(10470101));
                                 hasUnchallengeableStealth = summary.HasUnchallengeableStealth || (!cache.CanBeAttacked && !Rm(1270202));
                                 hasFloatingRoadblockPass = summary.HasFloatingRoadblockPass || (cache.IgnoresRoadblocks && !Rm(MonsterDiceModel.BuffIdFloatingPass_305));
+                                hasIronMaidenImmunity = summary.HasIronMaidenImmunity ||
+                                    (cache.HasUnbreakableMovementImmunity && !cache.IgnoresRoadblocks &&
+                                     !Rm(MonsterDiceModel.BuffIdIronMaiden_1030101) &&
+                                     !Rm(MonsterDiceModel.BuffIdIronMaidenEnhanced_1030201));
                                 hasSkillDamageInvuln = summary.HasSkillDamageInvuln || (cache.HasSkillDamageInvuln && !Rm(MonsterDiceModel.BuffIdSkillDamageInvuln_107));
                                 hasWhetstoneLowHpBuff = summary.HasWhetstoneLowHpBuff || (cache.HasWhetstoneLowHpBuff && !Rm(MonsterDiceModel.BuffIdWhetstoneLowHpMinusOne_50082));
                                 hasWhetstoneActiveBuff = summary.HasWhetstoneActiveBuff ||
@@ -335,6 +343,7 @@ namespace MonsterPathPredictor.Runtime
                                 hasMandarinDuck = summary.HasMandarinDuck;
                                 hasUnchallengeableStealth = summary.HasUnchallengeableStealth;
                                 hasFloatingRoadblockPass = summary.HasFloatingRoadblockPass;
+                                hasIronMaidenImmunity = summary.HasIronMaidenImmunity;
                                 hasSkillDamageInvuln = summary.HasSkillDamageInvuln;
                                 hasSkillDamageMinusOne = summary.HasSkillDamageMinusOne;
                                 hasWhetstoneLowHpBuff = summary.HasWhetstoneLowHpBuff;
@@ -365,6 +374,7 @@ namespace MonsterPathPredictor.Runtime
                     cache.HasMandarinDuckMark = hasMandarinDuck;
                     cache.CanBeAttacked = !hasUnchallengeableStealth;
                     cache.IgnoresRoadblocks = hasFloatingRoadblockPass;
+                    cache.HasUnbreakableMovementImmunity = hasFloatingRoadblockPass || hasIronMaidenImmunity;
                     cache.HasSkillDamageInvuln = hasSkillDamageInvuln;
                     cache.HasSkillDamageMinusOne = hasSkillDamageMinusOne;
                     cache.HasWhetstoneLowHpBuff = hasWhetstoneLowHpBuff;
@@ -388,6 +398,7 @@ namespace MonsterPathPredictor.Runtime
                     hasMandarinDuck = cache.HasMandarinDuckMark;
                     hasUnchallengeableStealth = !cache.CanBeAttacked;
                     hasFloatingRoadblockPass = cache.IgnoresRoadblocks;
+                    hasIronMaidenImmunity = cache.HasUnbreakableMovementImmunity && !cache.IgnoresRoadblocks;
                     hasSkillDamageInvuln = cache.HasSkillDamageInvuln;
                     hasSkillDamageMinusOne = cache.HasSkillDamageMinusOne;
                     hasWhetstoneLowHpBuff = cache.HasWhetstoneLowHpBuff;
@@ -479,7 +490,34 @@ namespace MonsterPathPredictor.Runtime
                 bool hasRawCrimeNum = crimeOpt.HasValue || cache.HasCrimeNum;
                 int rawCrimeBaseline = crimeOpt ?? (cache.HasCrimeNum ? cache.CrimeNum : 0);
                 int crimeNum = MonsterProjectionRules.ResolveEffectiveCrimeNum(rawCrimeBaseline, crimeFromBuff);
-                if (!awaitingHeroReplacement && liveNotSelectReadOk && anyBuffSourceRead && crimeOpt.HasValue)
+
+                int? markOpt = TryReadMarkNumLiveFirst(pd, p.Id, cache, awaitingHeroReplacement);
+                if (markOpt.HasValue && !awaitingHeroReplacement)
+                {
+                    cache.HasMarkNum = true;
+                    cache.MarkNum = markOpt.Value;
+                }
+                if (!awaitingHeroReplacement && SafeActionEnd(pd) is bool ended)
+                {
+                    // Snapshot flags were applied at their ordered boundary. A carried true
+                    // cannot finish another turn or undo a later explicit action start.
+                    int turn = _roundTracker.TurnSequence;
+                    bool endedThisTurn = cache.LastPlayerActionEnd == false &&
+                        cache.LastPlayerActionEndTurnSeq == turn && p.Id == _roundTracker.EffectiveActiveActorId;
+                    bool inferredSnapshot = !cache.LastPlayerActionEnd.HasValue && _hasSeenFreshFullSnapshot &&
+                        _snapshotPlayers == null && _lastSnapshotBoundaryRound == _roundTracker.EffectiveRoundNumber &&
+                        (_lastSnapshotBoundaryTurnSeq == turn ||
+                         (_roundTracker.IsPlayerSnapshotBindingTurn && p.Id == _roundTracker.EffectiveActiveActorId));
+                    if (ended && (endedThisTurn || inferredSnapshot))
+                    {
+                        _roundTracker.ConfirmPlayerActionEnd(p.Id);
+                        if (endedThisTurn) PublishLivePlayerActionEnd(p.Id);
+                    }
+                    cache.LastPlayerActionEnd = ended;
+                    cache.LastPlayerActionEndTurnSeq = turn;
+                }
+                if (!awaitingHeroReplacement && liveNotSelectReadOk && anyBuffSourceRead && crimeOpt.HasValue &&
+                    !_pendingMarkReseedUnits.Contains(p.Id))
                 {
                     _inferredAmbiguousReseedUnits.Remove(p.Id);
                 }
@@ -580,6 +618,7 @@ namespace MonsterPathPredictor.Runtime
                      (hasWhetstoneLowHpBuff && (!playerHasHp || !playerHasMaxHp || playerMaxHp <= 0)));
 
                 if (confirmedAbsent) isTrueCulprit = false;
+                bool hasUnbreakableMovementImmunity = hasFloatingRoadblockPass || hasIronMaidenImmunity;
                 return new TrackedPlayer
                 {
                     PlayerId = p.Id,
@@ -617,12 +656,16 @@ namespace MonsterPathPredictor.Runtime
                     // user-configured excludedPlayerBuffIds AND 1270202 unchallengeable stealth!).
                     IsSkillTargetable = !rawNotSelect && !quarantined && !confirmedAbsent,
                     // User-configured excludedPlayerBuffIds only excludes pursuit (IsTargetable),
-                    // whereas genuine raw NotSelect and unchallengeable stealth exclude combat contact (D1-H3).
-                    CanBeAttacked = !rawNotSelect && !hasUnchallengeableStealth && !quarantined && !confirmedAbsent,
+                    // whereas genuine raw NotSelect, breakable 1270202 stealth, and unbreakable 3050101/1030101/1030201
+                    // exclude normal movement combat contact (107701/101812 forced ranged combat bypasses stealth/float/maiden!).
+                    CanBeAttacked = !rawNotSelect && !hasUnchallengeableStealth && !hasUnbreakableMovementImmunity && !quarantined && !confirmedAbsent,
+                    HasUnchallengeableStealth = hasUnchallengeableStealth,
+                    HasUnbreakableMovementImmunity = hasUnbreakableMovementImmunity,
                     Gold = gold,
                     CrimeNum = crimeNum,
                     HasCrimeNum = hasRawCrimeNum || crimeFromBuff > 0,
                     HasRawCrimeNum = hasRawCrimeNum,
+                    MarkNum = markOpt ?? 0,
                     HasProblemStudentMark = hasProblemStudent,
                     HasMandarinDuckMark = hasMandarinDuck,
                     // Preserve quarantine independently of HP so unseen hidden HP=0 heroes remain quarantined
@@ -739,6 +782,69 @@ namespace MonsterPathPredictor.Runtime
             }
             catch { }
             return null;
+        }
+
+        private static int? TryReadLiveMarkProperty(BattlePlayerData pd)
+        {
+            try
+            {
+                // BattleProperty seeds MarkCount from Hero.MarkNum and updates it during play.
+                var live = pd?.Property?.MarkCount?.property;
+                if (live != null) return Math.Max(0, live.Value);
+            }
+            catch { }
+            return null;
+        }
+
+        private int? TryReadMarkNumLiveFirst(BattlePlayerData pd, long unitId, ConfirmedHeroCache cache, bool awaitingHeroReplacement = false)
+        {
+            if (_eventMarkByUnit.TryGetValue(unitId, out int evMark))
+                return evMark;
+            int? liveProp = !awaitingHeroReplacement ? TryReadLiveMarkProperty(pd) : null;
+            if (liveProp.HasValue)
+            {
+                _pendingMarkReseedUnits.Remove(unitId);
+                return liveProp.Value;
+            }
+            // A discarded 1096 invalidated this field. A frozen Hero value cannot reseed it.
+            if (_pendingMarkReseedUnits.Contains(unitId)) return null;
+            if (cache != null && cache.HasMarkNum) return cache.MarkNum;
+            if (!awaitingHeroReplacement && _hasSeenFreshFullSnapshot)
+            {
+                try
+                {
+                    if (pd.player != null && pd.player.Hero != null) return Math.Max(0, pd.player.Hero.MarkNum);
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        private void ProjectMonsterPhaseMarks(List<TrackedPlayer> players)
+        {
+            // Use this snapshot's complete roster, even when the current player appears last.
+            // Do not project back into the raw protocol, presentation or cache values.
+            long activeId = _roundTracker.EffectiveActiveActorId;
+            bool monsterPhase = _roundTracker.IsMonsterPhaseFrozen ||
+                _roundTracker.HasAnyMonsterActedThisRound || (activeId > 0 && _memories.ContainsKey(activeId));
+            int activeSlot = -1;
+            for (int i = 0; i < players.Count; i++)
+            {
+                if (players[i].PlayerId == activeId)
+                {
+                    activeSlot = players[i].Slot;
+                    break;
+                }
+            }
+            for (int i = 0; i < players.Count; i++)
+            {
+                var player = players[i];
+                if (!player.IsAlive) player.MarkNum = 0;
+                else if (player.MarkNum > 0 && !monsterPhase &&
+                         !_roundTracker.HasPlayerFinishedTurn(player.PlayerId) &&
+                         !(player.Slot >= 0 && player.Slot < activeSlot))
+                    player.MarkNum--;
+            }
         }
 
         private int? TryReadCrimeNumLiveFirst(BattlePlayerData pd, long unitId, ConfirmedHeroCache cache, bool awaitingHeroReplacement = false)

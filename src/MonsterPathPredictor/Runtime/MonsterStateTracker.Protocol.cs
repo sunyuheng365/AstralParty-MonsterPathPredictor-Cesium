@@ -79,6 +79,28 @@ namespace MonsterPathPredictor.Runtime
             _protocolTurnQueue.Enqueue(ev);
         }
 
+        // Same-round SyncRoom refreshes player flags without advancing the round clock.
+        // This sequence belongs to the player snapshot accepted under _eventOrderLock.
+        private long _latestQueuedPlayerSnapshotSeq;
+        private int _latestQueuedPlayerSnapshotMapIndex = -1;
+        private long _confirmedPlayerEndSeq;
+
+        private void PublishLivePlayerActionEnd(long actorId)
+        {
+            lock (_eventOrderLock)
+            {
+                // The poll belongs to the drained turn. Never release a newer 1026 or
+                // overwrite a checkpoint that arrived while the live roster was read.
+                if (!_acceptEvents || _latestQueuedActionStartActorId != actorId ||
+                    _latestQueuedActionStartSeq > _lastDrainedPresenceSeq ||
+                    _latestQueuedPlayerSnapshotSeq > _lastDrainedPresenceSeq ||
+                    _latestQueuedRoundSeq > _lastDrainedPresenceSeq ||
+                    !IsMatchingEventStamp(_latestQueuedActionStartRoomId, _latestQueuedActionStartTime,
+                        _latestQueuedActionStartGen)) return;
+                _confirmedPlayerEndSeq = Math.Max(_confirmedPlayerEndSeq, _latestQueuedActionStartSeq);
+            }
+        }
+
         private void OnActionStartNotify(ActionStartNotifyS2C msg)
         {
             int entryEpoch = AtomicRead(ref _collectionEpoch);
@@ -88,12 +110,26 @@ namespace MonsterPathPredictor.Runtime
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
-                bool previousMoveEnded = _queuedMoveEndedActorId == msg.PlayerId;
-                if (_latestQueuedActionStartActorId == msg.PlayerId && !previousMoveEnded &&
-                    MatchesQueuedTurnIdentity(_latestQueuedActionStartRoomId, _latestQueuedActionStartTime, _latestQueuedActionStartGen,
-                        matchRoomId, matchStartTime, matchGen)) return;
+                // A 1003 or 1113 can confirm the end of the checkpoint actor. Only the
+                // first matching 1026 may consume it, before or after the checkpoint drains.
+                bool sameReplayPlayer = _playersForReplay.TryGetValue(msg.PlayerId, out var replayPlayer) &&
+                    _completedReplayRound > 0 && _completedReplayRound == _latestQueuedRound &&
+                    IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen) &&
+                    MatchesQueuedTurnIdentity(_latestQueuedRoundRoomId, _latestQueuedRoundTime, _latestQueuedRoundGen,
+                        matchRoomId, matchStartTime, matchGen);
+                bool sameQueuedActor = _latestQueuedActionStartActorId == msg.PlayerId &&
+                    MatchesQueuedTurnIdentity(_latestQueuedActionStartRoomId, _latestQueuedActionStartTime,
+                        _latestQueuedActionStartGen, matchRoomId, matchStartTime, matchGen);
+                bool previousMoveEnded = _queuedMoveEndedActorId == msg.PlayerId ||
+                    (_actorForPlayerEnds == msg.PlayerId && _confirmedPlayerEndSeq > 0 &&
+                     _confirmedPlayerEndSeq >= _latestQueuedActionStartSeq &&
+                     IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen)) ||
+                    (sameReplayPlayer && replayPlayer.ActionEnd &&
+                     _latestQueuedActionStartSeq <= Math.Max(_latestQueuedRoundSeq, _latestQueuedPlayerSnapshotSeq));
+                if (sameQueuedActor && !previousMoveEnded) return;
                 ProbeBeforeTurnLocked();
                 _queuedMoveEndedActorId = 0;
+                _confirmedPlayerEndSeq = 0;
                 long seq = ++_nextEventSeq;
                 EnqueueProtocolTurnLocked(new ProtocolTurnEvent
                 {
@@ -108,6 +144,12 @@ namespace MonsterPathPredictor.Runtime
                 });
                 // R10-H3: Record latest queued action start so a combat receipt arriving before the next poll
                 // binds to the new actor instead of an obsolete actor in CombatCaptureContext!
+                if (sameReplayPlayer)
+                {
+                    replayPlayer.ActionEnd = false;
+                    _playersForReplay[msg.PlayerId] = replayPlayer;
+                }
+                if (IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen)) _actorForPlayerEnds = msg.PlayerId;
                 _latestQueuedActionStartActorId = msg.PlayerId;
                 _latestQueuedActionStartSeq = seq;
                 _latestQueuedActionStartRoomId = matchRoomId;
@@ -128,6 +170,7 @@ namespace MonsterPathPredictor.Runtime
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
+                ProbeBeforeTurnLocked();
                 long seq = ++_nextEventSeq;
                 EnqueueProtocolTurnLocked(new ProtocolTurnEvent
                 {
@@ -162,6 +205,7 @@ namespace MonsterPathPredictor.Runtime
             lock (_eventOrderLock)
             {
                 if (!CanPublishLocked(entryEpoch)) return;
+                ProbeBeforeTurnLocked();
                 long seq = ++_nextEventSeq;
                 EnqueueProtocolTurnLocked(new ProtocolTurnEvent
                 {
@@ -211,6 +255,23 @@ namespace MonsterPathPredictor.Runtime
                 _latestQueuedRoundRoomId = roomId;
                 _latestQueuedRoundTime = startTime;
                 _latestQueuedRoundGen = matchGen;
+                // A round start, player end and replay rewind can all precede one drain.
+                // Retain identities so 1040 can flag the new round's end before a lower
+                // replayed 5028 serial arrives. Never carry prior-round completions.
+                if (round > _completedReplayRound &&
+                    IsMatchingEventStamp(roomId, startTime, matchGen))
+                {
+                    _completedReplayRound = round;
+                    _completedForReplay.Clear();
+                    _confirmedPlayerEndSeq = 0;
+                    if (_actorForPlayerEnds > 0) _actorForPlayerEnds = -1;
+                    foreach (long id in new List<long>(_playersForReplay.Keys))
+                    {
+                        var player = _playersForReplay[id];
+                        player.ActionEnd = false;
+                        _playersForReplay[id] = player;
+                    }
+                }
                 if (_latestQueuedActionStartRoomId == roomId &&
                     _latestQueuedActionStartTime == startTime &&
                     _latestQueuedActionStartGen == matchGen)
@@ -703,6 +764,7 @@ namespace MonsterPathPredictor.Runtime
                     UniqueNum = hero.UniqueNum,
                     NodeId = hero.NodeId,
                     ProtocolNodeAtReceipt = -1,
+                    ActionEnd = hero.ActionEnd,
                     Hp = hero.Hp,
                     MaxHp = hero.MaxHp
                 };
@@ -801,6 +863,21 @@ namespace MonsterPathPredictor.Runtime
                     player.ProtocolNodeAtReceipt = kv.Value.TargetNodeId;
                     snapshotPlayers[kv.Key] = player;
                 }
+                // An omitted identity in a continuous checkpoint must not hide a later
+                // same-hero replacement or make it look like the previous player rewound.
+                if (snapshotRound > 0 && snapshotRound == _completedReplayRound &&
+                    IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen))
+                {
+                    foreach (var prior in _playersForReplay)
+                    {
+                        if (!isReplaySnapshotSeek && (prior.Key != _latestQueuedActionStartActorId ||
+                            _pendingMapLayoutTransition || _latestQueuedPlayerSnapshotMapIndex != snapshotMapIndex)) continue;
+                        if (prior.Value.UniqueNum <= 0 || !snapshotPlayers.TryGetValue(prior.Key, out var current) ||
+                            current.UniqueNum > 0 || current.HeroId != prior.Value.HeroId) continue;
+                        current.UniqueNum = prior.Value.UniqueNum;
+                        snapshotPlayers[prior.Key] = current;
+                    }
+                }
                 long snapSeq = EnqueuePresenceEventLocked(
                     PresenceEventKind.FullSnapshotReset,
                     0,
@@ -829,15 +906,47 @@ namespace MonsterPathPredictor.Runtime
                 if (snapshotRound > 0 && IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen))
                 {
                     bool backward = snapshotRound < Math.Max(_latestQueuedRound, _roundTracker.LastObservedRound);
-                    if (backward || (isReplaySnapshotSeek && RewindsCompletedMonsterLocked(snapshotRound, snapshotMonsters)))
+                    if (backward || (isReplaySnapshotSeek &&
+                        (RewindsCompletedMonsterLocked(snapshotRound, snapshotMonsters) ||
+                         (snapshotRound == _completedReplayRound &&
+                          RewindsCompletedPlayer(_playersForReplay, snapshotPlayers,
+                              endedActorBeforeRoster: _confirmedPlayerEndSeq > 0 ? _actorForPlayerEnds : 0)))))
                         ResetReplayPlaybackMoveTrackingLocked(snapSeq);
 
                     // Several checkpoints can arrive before a single drain. Compare each with its
                     // immediate predecessor and ignore lagging snapshots of a provisional round.
                     if (backward || snapshotRound >= _completedReplayRound)
                     {
+                        // A 1026 may follow this SyncRoom before drain. A replacement or
+                        // layout change must be able to start even with the same player ID.
+                        long actor = _latestQueuedActionStartActorId;
+                        if (!isReplaySnapshotSeek && actor > 0 &&
+                            MatchesQueuedTurnIdentity(_latestQueuedActionStartRoomId, _latestQueuedActionStartTime,
+                                _latestQueuedActionStartGen, matchRoomId, matchStartTime, matchGen))
+                        {
+                            bool wasPlayer = _playersForReplay.TryGetValue(actor, out var prior);
+                            bool isPlayer = snapshotPlayers.TryGetValue(actor, out var current);
+                            bool replaced = wasPlayer && (!SamePlayerIncarnation(prior, current) ||
+                                (_latestQueuedPlayerSnapshotMapIndex >= 0 && _latestQueuedPlayerSnapshotMapIndex != snapshotMapIndex));
+                            if ((wasPlayer || isPlayer) && (!isPlayer || snapshotRound != _latestQueuedRound ||
+                                _pendingMapLayoutTransition || replaced))
+                                _latestQueuedActionStartActorId = 0;
+                        }
+                        if (isReplaySnapshotSeek)
+                        {
+                            if (replayActorId > 0 && snapshotUnitIds.Contains(replayActorId))
+                                _actorForPlayerEnds = replayActorId;
+                            else if (snapshotRound != _completedReplayRound || !snapshotUnitIds.Contains(_actorForPlayerEnds))
+                                _actorForPlayerEnds = 0;
+                        }
                         _completedReplayRound = snapshotRound;
+                        _confirmedPlayerEndSeq = 0;
+                        _latestQueuedPlayerSnapshotSeq = snapSeq;
+                        _latestQueuedPlayerSnapshotMapIndex = snapshotMapIndex;
                         _completedForReplay.Clear();
+                        _playersForReplay.Clear();
+                        foreach (var entry in snapshotPlayers)
+                            _playersForReplay[entry.Key] = entry.Value;
                         foreach (var sm in snapshotMonsters)
                             if (sm.UnitId > 0 && sm.HasActionEnd && sm.ActionEnd)
                                 _completedForReplay[sm.UnitId] = (sm.HeroId, sm.MonsterIndex, sm.UniqueNum);
@@ -2061,6 +2170,19 @@ namespace MonsterPathPredictor.Runtime
                     rec.CrimeNum = Math.Max(0, eff.CrimeNum.CurrNum);
                     anyPrimary = true;
                 }
+                if (eff.MarkNum != null)
+                {
+                    rec.HasMarkNum = true;
+                    rec.MarkNum = Math.Max(0, eff.MarkNum.CurrNum);
+                    anyPrimary = true;
+                }
+                // Invalid values must not evict the last usable CD in an overflow bucket.
+                if (eff.Cd != null && MonsterSkillCooldownTracker.IsLiveCooldownPayload(eff.Cd.Cd))
+                {
+                    rec.HasCd = true;
+                    rec.CurrCd = eff.Cd.Cd;
+                    anyPrimary = true;
+                }
                 if (eff.NotSelect != null)
                 {
                     rec.HasNotSelect = true;
@@ -2285,6 +2407,26 @@ namespace MonsterPathPredictor.Runtime
                 bucket.CrimeHeroRef = dropped.ObservedHeroRefAtReceipt;
                 bucket.HasCrimeHeroRef = dropped.HasObservedHeroRefAtReceipt;
             }
+            if (dropped.HasMarkNum && (!bucket.HasMarkNum || dOrder >= bucket.MarkOrderSeq))
+            {
+                bucket.HasMarkNum = true;
+                bucket.MarkSeq = dropped.Seq;
+                bucket.MarkOrderSeq = dOrder;
+                bucket.MarkFromDeferred = dropped.FromDeferredEffect;
+                bucket.MarkNum = dropped.MarkNum;
+                bucket.MarkHeroRef = dropped.ObservedHeroRefAtReceipt;
+                bucket.HasMarkHeroRef = dropped.HasObservedHeroRefAtReceipt;
+            }
+            if (dropped.HasCd && (!bucket.HasCd || dOrder >= bucket.CdOrderSeq))
+            {
+                bucket.HasCd = true;
+                bucket.CdSeq = dropped.Seq;
+                bucket.CdOrderSeq = dOrder;
+                bucket.CdFromDeferred = dropped.FromDeferredEffect;
+                bucket.CurrCd = dropped.CurrCd;
+                bucket.CdHeroRef = dropped.ObservedHeroRefAtReceipt;
+                bucket.HasCdHeroRef = dropped.HasObservedHeroRefAtReceipt;
+            }
             if (dropped.HasNotSelect && (!bucket.HasNotSelect || dOrder >= bucket.NotSelectOrderSeq))
             {
                 bucket.HasNotSelect = true;
@@ -2334,6 +2476,39 @@ namespace MonsterPathPredictor.Runtime
             long linglingCaster = 0)
         {
             // Caller MUST already hold _eventOrderLock so attr + Disappear publish atomically!
+            // A direct 1040 ModifyNum can explicitly signal end-of-turn. A MarkNum decrease
+            // alone has no such meaning. Keep this signal ordered with action starts and snapshots.
+            if (!fromDeferredEffect && eff.ModifyNum != null && eff.ModifyNum.IsActionEnd)
+            {
+                long actor = eff.ModifyNum.PlayerId > 0 ? eff.ModifyNum.PlayerId : eff.PlayerId;
+                if (actor > 0)
+                {
+                    EnqueueProtocolTurnLocked(new ProtocolTurnEvent
+                    {
+                        Kind = 6,
+                        ActorId = actor,
+                        Round = -1,
+                        MatchRoomId = matchRoomId,
+                        MatchStartTime = matchStartTime,
+                        MatchGeneration = matchGen
+                    });
+                    // Match the ordered drain's active-actor check even while 1113
+                    // leaves the duplicate-start guard unbound. An unfinished sync can
+                    // supersede this end independently of a real Move.End.
+                    if ((_actorForPlayerEnds == 0 || _actorForPlayerEnds == actor) &&
+                        IsMatchingEventStamp(matchRoomId, matchStartTime, matchGen))
+                    {
+                        _confirmedPlayerEndSeq = _nextEventSeq;
+                        // Another 1113 can arrive before this end reaches the ordered drain.
+                        if (_completedReplayRound == _latestQueuedRound &&
+                            _playersForReplay.TryGetValue(actor, out var replayPlayer))
+                        {
+                            replayPlayer.ActionEnd = true;
+                            _playersForReplay[actor] = replayPlayer;
+                        }
+                    }
+                }
+            }
             long targetId = eff.PlayerId;
             if (TryExtractLiveAttrEvents(eff, matchRoomId, matchStartTime, matchGen, out var rec, out bool hasSepBuff, out var buffRec))
             {

@@ -294,6 +294,12 @@ namespace MonsterPathPredictor.Core
         /// without destroying the user's virtual overrides or undo stack.
         /// </summary>
         public bool IsPresenceQuarantined { get; set; }
+        /// <summary>Universal Mark stacks (Hero.MarkNum, 标记, e.g. from 60159 广域标记); adds +1 direct skill damage vulnerability when &gt; 0.</summary>
+        public int MarkNum { get; set; }
+        /// <summary>True when the player holds breakable Bonnie stealth (Buff 1270202 隐匿), which 107701/101812 forced combat strips.</summary>
+        public bool HasUnchallengeableStealth { get; set; }
+        /// <summary>True when the player holds non-breakable movement combat immunity (e.g. 3050101 飘浮 or 1030101/1030201 铁处女) that persists across 107701/101812.</summary>
+        public bool HasUnbreakableMovementImmunity { get; set; }
 
         public string SeatTag => "P" + (Slot + 1);
 
@@ -357,6 +363,9 @@ namespace MonsterPathPredictor.Core
             HasRawCrimeNum = src.HasRawCrimeNum;
             HasProblemStudentMark = src.HasProblemStudentMark;
             HasMandarinDuckMark = src.HasMandarinDuckMark;
+            MarkNum = src.MarkNum;
+            HasUnchallengeableStealth = src.HasUnchallengeableStealth;
+            HasUnbreakableMovementImmunity = src.HasUnbreakableMovementImmunity;
         }
     }
 

@@ -865,6 +865,17 @@ namespace MonsterPathPredictor.Runtime
                         if (_confirmedHeroFields.TryGetValue(uid, out var hc)) hc.HasCrimeNum = false;
                         _inferredAmbiguousReseedUnits.Add(uid);
                     }
+                    if (eff.MarkNum != null && uid > 0 &&
+                        (!_eventMarkOrderSeqByUnit.TryGetValue(uid, out long mkOrd) || mkOrd <= eventSeq))
+                    {
+                        _eventMarkByUnit.Remove(uid);
+                        // Keep the rejected bundle's cutoff until a strictly newer mark arrives.
+                        // Older 1040s may still be buffered when this invalidation runs.
+                        _eventMarkOrderSeqByUnit[uid] = eventSeq;
+                        _pendingMarkReseedUnits.Add(uid);
+                        if (_confirmedHeroFields.TryGetValue(uid, out var hc)) hc.HasMarkNum = false;
+                        _inferredAmbiguousReseedUnits.Add(uid);
+                    }
                     if (eff.Gold != null && uid > 0 &&
                         (!_eventGoldOrderSeqByUnit.TryGetValue(uid, out long gOrd) || gOrd <= eventSeq))
                     {

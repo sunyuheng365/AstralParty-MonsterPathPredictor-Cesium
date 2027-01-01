@@ -49,6 +49,16 @@ namespace MonsterPathPredictor.Core
         private readonly HashSet<long> _provisionalDeferredToNextRoundMonsters = new HashSet<long>();
         private readonly HashSet<long> _provisionalExplicitBaseCohortMonsters = new HashSet<long>();
 
+        // Player completions must never participate in monster queue freezing or rollover detection.
+        // The active player can already be finished while presentation waits for the next actor.
+        // An inferred switch alone cannot prove a rewind. A confirmed end after
+        // a buffered roll must also survive that owner's first delayed poll.
+        private enum PlayerTurnEnd { Inferred, Confirmed, ConfirmedAfterRoll }
+        private readonly Dictionary<long, PlayerTurnEnd> _completedPlayerTurns = new Dictionary<long, PlayerTurnEnd>();
+        private int _playerSnapshotBindingTurnSeq = -1;
+        private bool _awaitingPlayerSnapshotPoll;
+        internal long PendingRollActorId { get; private set; }
+
         private long _activeActorId;
         private int _activeActorStartedRound = -1;
         private int _lastObservedRound = -1;
@@ -101,6 +111,7 @@ namespace MonsterPathPredictor.Core
             long checkpointActorId = 0,
             bool activePlayerSurvives = false)
         {
+            PendingRollActorId = 0;
             bool sameTurn = checkpointRound == EffectiveRoundNumber && EffectiveActiveActorId > 0 &&
                 (activePlayerSurvives || survivingSameIncarnationIds == null || survivingSameIncarnationIds.Contains(EffectiveActiveActorId)) &&
                 (changedIncarnationIds == null || !changedIncarnationIds.Contains(EffectiveActiveActorId));
@@ -298,6 +309,9 @@ namespace MonsterPathPredictor.Core
             _serverActedMonsterIdsThisRound.Clear();
             _provisionalInferredActedSawServerTrue.Clear();
             _serverActionEndHistory.Clear();
+            _completedPlayerTurns.Clear();
+            PendingRollActorId = 0;
+            _awaitingPlayerSnapshotPoll = false;
             _lastActedTurnSeqByMonster.Clear();
             _provisionalLastActedTurnSeqByMonster.Clear();
             _tailAppendOrderByMonster.Clear();
@@ -323,6 +337,7 @@ namespace MonsterPathPredictor.Core
             _provisionalMonsterPhaseFrozen = false;
             _provisionalNextTailAppendOrder = 0;
             _turnSequence = 0;
+            _playerSnapshotBindingTurnSeq = -1;
             _lastConsumedDiceEpoch = currentDiceEpoch;
         }
 
@@ -337,6 +352,9 @@ namespace MonsterPathPredictor.Core
             _serverActedMonsterIdsThisRound.Clear();
             _provisionalInferredActedSawServerTrue.Clear();
             _serverActionEndHistory.Clear();
+            _completedPlayerTurns.Clear();
+            PendingRollActorId = 0;
+            _awaitingPlayerSnapshotPoll = false;
             _lastActedTurnSeqByMonster.Clear();
             _provisionalLastActedTurnSeqByMonster.Clear();
             bool preserveFrozen = preserveFrozenQueueForUnitIds != null;
@@ -384,6 +402,68 @@ namespace MonsterPathPredictor.Core
             _provisionalMonsterPhaseFrozen = false;
             _provisionalNextTailAppendOrder = 0;
             _turnSequence++;
+        }
+
+        public bool HasPlayerFinishedTurn(long playerId) => _completedPlayerTurns.ContainsKey(playerId);
+        internal bool HasConfirmedPlayerActionEnd(long playerId) =>
+            _completedPlayerTurns.TryGetValue(playerId, out var end) && end != PlayerTurnEnd.Inferred;
+        internal bool HasEndedPendingRoll(long playerId) =>
+            _completedPlayerTurns.TryGetValue(playerId, out var end) && end == PlayerTurnEnd.ConfirmedAfterRoll;
+        internal bool IsPlayerSnapshotBindingTurn => _playerSnapshotBindingTurnSeq == _turnSequence;
+
+        // A deduplicated 5022 establishes who may end the turn before the
+        // presentation poll consumes the roll. Keep movement and turn counting
+        // on their existing poll path.
+        internal void ObserveOrderedRoll(long actorId)
+        {
+            // A completed action cannot absorb the next roll as its first.
+            // The consuming poll must advance the turn before sampling live flags.
+            if (actorId == EffectiveActiveActorId && HasConfirmedPlayerActionEnd(actorId))
+                _actorAwaitingFirstDice = false;
+            PendingRollActorId = actorId;
+            _completedPlayerTurns.Remove(actorId);
+        }
+
+        internal void ConfirmCheckpointRoll(long actorId)
+        {
+            // The snapshot retired the buffered roll before its first poll.
+            // A later distinct roll must advance the turn.
+            if (actorId > 0 && actorId == EffectiveActiveActorId)
+                _actorAwaitingFirstDice = false;
+        }
+
+        public void ConfirmPlayerActionEnd(long playerId)
+        {
+            if (playerId > 0) _completedPlayerTurns[playerId] = PendingRollActorId == playerId
+                ? PlayerTurnEnd.ConfirmedAfterRoll : PlayerTurnEnd.Confirmed;
+        }
+
+        public void ForgetPlayerTurn(long playerId) => _completedPlayerTurns.Remove(playerId);
+
+        public void ResetPlayerTurnsAtSnapshot()
+        {
+            _completedPlayerTurns.Clear();
+            PendingRollActorId = 0;
+            _awaitingPlayerSnapshotPoll = true;
+            _playerSnapshotBindingTurnSeq = -1;
+        }
+
+        private void BeginActorTurn(long incomingId, bool outgoingWasMonster, bool startsProvisionalRound)
+        {
+            if (startsProvisionalRound)
+            {
+                _completedPlayerTurns.Clear();
+            }
+            else if (!outgoingWasMonster && EffectiveActiveActorId > 0 &&
+                     (_activeActorStartedRound < 0 || _activeActorStartedRound == EffectiveRoundNumber))
+            {
+                // During a burst of 1026s the roster may not have arrived yet. Only a subsequent
+                // player lookup can consume this evidence, even if the actor's role was unknown.
+                if (!_completedPlayerTurns.ContainsKey(_activeActorId))
+                    _completedPlayerTurns[_activeActorId] = PlayerTurnEnd.Inferred;
+            }
+            // An extra turn (including a same-actor roll) makes the player pending again.
+            _completedPlayerTurns.Remove(incomingId);
         }
 
         public bool HasActedThisRound(long monsterId)
@@ -739,6 +819,9 @@ namespace MonsterPathPredictor.Core
                 else _deferredToNextRoundMonsters.Remove(actorId);
             }
 
+            _awaitingPlayerSnapshotPoll = false;
+            PendingRollActorId = 0;
+            BeginActorTurn(actorId, outgoingWasAliveMonster, looksLikeEarlyNextRound);
             if (actorChanged && _activeActorId > 0) _outgoingActorsAwaitingPoll.Add(_activeActorId);
             _turnSequence++;
             _activeActorId = actorId;
@@ -807,6 +890,8 @@ namespace MonsterPathPredictor.Core
             _serverActedMonsterIdsThisRound.Remove(monsterId);
             _provisionalInferredActedSawServerTrue.Remove(monsterId);
             _serverActionEndHistory.Remove(monsterId);
+            _completedPlayerTurns.Remove(monsterId);
+            if (PendingRollActorId == monsterId) PendingRollActorId = 0;
             _lastActedTurnSeqByMonster.Remove(monsterId);
             _provisionalLastActedTurnSeqByMonster.Remove(monsterId);
             _tailAppendOrderByMonster.Remove(monsterId);
@@ -817,8 +902,14 @@ namespace MonsterPathPredictor.Core
             _provisionalExplicitBaseCohortMonsters.Remove(monsterId);
         }
 
-        private void ClearActedSetsForNewRound()
+        private void ClearActedSetsForNewRound(bool preservePlayerTurns = false)
         {
+            if (!preservePlayerTurns)
+            {
+                _completedPlayerTurns.Clear();
+                PendingRollActorId = 0;
+                _awaitingPlayerSnapshotPoll = false;
+            }
             _inferredActedSawServerTrue.Clear();
             _serverActedMonsterIdsThisRound.Clear();
             _lastActedTurnSeqByMonster.Clear();
@@ -831,7 +922,7 @@ namespace MonsterPathPredictor.Core
 
         private void PromoteProvisionalRound(int acceptedRound)
         {
-            ClearActedSetsForNewRound();
+            ClearActedSetsForNewRound(preservePlayerTurns: _hasProvisionalNextRound && acceptedRound == _provisionalNextRoundNumber);
             if (acceptedRound == _provisionalNextRoundNumber)
             {
                 foreach (var kv in _provisionalInferredActedSawServerTrue)
@@ -989,6 +1080,11 @@ namespace MonsterPathPredictor.Core
                 ? _provisionalNextRoundNumber
                 : (acceptedRound >= 0 ? acceptedRound : _lastObservedRound);
             int remainingRolls = hasCurrentActor ? Math.Max(0, ownedNewRollsForActor) : 0;
+            // A newer actor's roll can arrive before this poll without reopening
+            // the earlier owner's completed turn or consuming the newer roll.
+            bool endedAfterRoll = remainingRolls > 0 && HasEndedPendingRoll(curActorId);
+            if (endedAfterRoll) _completedPlayerTurns[curActorId] = PlayerTurnEnd.Confirmed;
+            if (remainingRolls > 0 && PendingRollActorId == curActorId) PendingRollActorId = 0;
             if (roundChanged || _staleActorRoundPending || _activeActorIncarnationRetired || remainingRolls > 0 || !actorChanged)
                 _outgoingActorsAwaitingPoll.Clear();
             else if (_outgoingActorsAwaitingPoll.Contains(curActorId))
@@ -1009,6 +1105,11 @@ namespace MonsterPathPredictor.Core
             {
                 FreezeForConfirmedMonsterInActiveRound(curActorId);
             }
+
+            // The first valid actor poll after a reconnect binds the snapshot actor, even
+            // when the old presentation still had a different actor before the snapshot.
+            bool bindsSnapshot = _awaitingPlayerSnapshotPoll && hasCurrentActor && !isStaleSameActorRoundAdvance;
+            if (bindsSnapshot) _awaitingPlayerSnapshotPoll = false;
 
             // Coalesce an actor's very first owned dice roll that arrives slightly AFTER actorChanged,
             // recovery, or provisional-round promotion. If 2+ owned rolls arrived between polls
@@ -1125,8 +1226,16 @@ namespace MonsterPathPredictor.Core
                 else _deferredToNextRoundMonsters.Remove(curActorId);
             }
 
+            if ((_activeActorId > 0 && !bindsSnapshot) || hasNewOwnedDice || looksLikeEarlyNextRound)
+                BeginActorTurn(curActorId, outgoingWasAliveMonster, looksLikeEarlyNextRound);
+            // A later 1040 is newer than the roll that just opened this turn.
+            if (endedAfterRoll) ConfirmPlayerActionEnd(curActorId);
             _outgoingActorsAwaitingPoll.Clear();
             _turnSequence += Math.Max(1, remainingRolls);
+            // An interactive seek can rebuild the room without a 1113. Only the initial
+            // actor binding can inherit the rebuilt roster's end flag across a turn increment.
+            if (bindsSnapshot && !hasNewOwnedDice && !looksLikeEarlyNextRound)
+                _playerSnapshotBindingTurnSeq = _turnSequence;
             _activeActorId = hasCurrentActor ? curActorId : 0;
             int nextActorRound = _hasProvisionalNextRound ? _provisionalNextRoundNumber : effectiveRound;
             _activeActorStartedRound = hasCurrentActor ? nextActorRound : -1;

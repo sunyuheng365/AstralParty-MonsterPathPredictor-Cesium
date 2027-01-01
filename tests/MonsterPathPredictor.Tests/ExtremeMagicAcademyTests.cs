@@ -179,12 +179,20 @@ namespace MonsterPathPredictor.Tests
                 board, new[] { duelist }, new[] { p1Far }, localPlayerId: 1, candidateLandId: 12, context: ctx);
             Assert.True(sumFar.IsSafe);
 
-            // Stealth/unchallengeable target -> still takes 2 direct dmg, no ranged challenge.
+            // Empirical 3,052-replay server truth: 107701 bypasses Bonnie stealth (1270202) and forces ranged combat,
+            // while an untargetable player (IsSkillTargetable=false) takes neither damage nor ranged challenge.
             var p1Stealth = MakePlayer(1, 0, landId: 2, problemStudent: true, canBeAttacked: false);
             var sumStealth = LandingThreatPredictor.EvaluateCandidate(
                 board, new[] { duelist }, new[] { p1Stealth }, localPlayerId: 1, candidateLandId: 2, context: ctx);
             Assert.Equal(2, sumStealth.TotalDirectDamageMin);
-            Assert.Empty(sumStealth.Entries);
+            Assert.Single(sumStealth.Entries);
+            Assert.Equal(1.0, sumStealth.AnyAttackProbability, 6);
+
+            var p1Untargetable = MakePlayer(1, 0, landId: 2, problemStudent: true, canBeAttacked: false);
+            p1Untargetable.IsSkillTargetable = false;
+            var sumUntargetable = LandingThreatPredictor.EvaluateCandidate(
+                board, new[] { duelist }, new[] { p1Untargetable }, localPlayerId: 1, candidateLandId: 2, context: ctx);
+            Assert.True(sumUntargetable.IsSafe);
         }
 
         [Fact]
@@ -1142,6 +1150,28 @@ namespace MonsterPathPredictor.Tests
                 MakePlayer(3, 2, -1, hp: 1), MakePlayer(4, 3, -1, hp: 2) };
             var result = LandingThreatPredictor.EvaluateCandidate(new BoardGraph(nodes), new[] { dean }, players, 1, 27, context: Extreme);
             Assert.Equal(3, result.TotalDirectDamageMax);
+        }
+
+        [Theory]
+        [InlineData(1, false, 3, 3)]
+        [InlineData(1, true, 0, 3)]
+        [InlineData(6, false, 2, 5)]
+        public void DeanCounter_UsesStealthAfterDuelInEachHistory(
+            int duelistTile, bool permanentImmunity, int expectedMin, int expectedMax)
+        {
+            var duelist = MakeMonster(11, 1077, "Duelist", duelistTile, 1, diceMode: MonsterDiceMode.ImmovableZero);
+            var dean = MakeMonster(12, 1019, "Dean", 0, 2, hp: 40);
+            var teammate = MakePlayer(2, 1, 3, problemStudent: true, canBeAttacked: false);
+            teammate.HasUnchallengeableStealth = true;
+            teammate.HasUnbreakableMovementImmunity = permanentImmunity;
+
+            // Challenging P2 caps the Dean's walk at tile 3 unless permanent immunity remains.
+            // From tile 6 the Duelist can instead hit P1 for 2, leaving P2 hidden and the path open.
+            var result = LandingThreatPredictor.EvaluateCandidate(BuildLineBoard(12),
+                new[] { duelist, dean }, new[] { MakePlayer(1, 0, 9), teammate }, 1, 9, context: Extreme);
+
+            Assert.Equal(expectedMin, result.TotalDirectDamageMin);
+            Assert.Equal(expectedMax, result.TotalDirectDamageMax);
         }
 
         [Fact]

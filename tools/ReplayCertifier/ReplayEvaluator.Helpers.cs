@@ -201,6 +201,12 @@ namespace MonsterPathPredictor.ReplayCertifier
                             return false;
                         continue;
                     }
+                    if (state == StreamLifecycleState.Unstarted && cmd == 1018)
+                    {
+                        if (decoder != null && !IsValidSetupMonsterRefresh(decoder, bytes, f.Offset, f.Length))
+                            return false;
+                        continue;
+                    }
                     if (isState) return false;
                     continue;
                 }
@@ -244,6 +250,14 @@ namespace MonsterPathPredictor.ReplayCertifier
             return state == StreamLifecycleState.Finished;
         }
 
+        // Mutators can spawn monsters before 1003. Validate the payload but let the room snapshot
+        // initialise the roster. Protobuf also successfully parses messages containing only unknown fields.
+        private static bool IsValidSetupMonsterRefresh(IProtocolDecoder decoder, byte[] bytes, int offset, int length)
+        {
+            dynamic refresh = decoder.TryDecode("party.protocol.MonsterRefreshS2C", bytes, offset, length);
+            return refresh?.Monster?.Hero != null && (long)refresh.Monster.Id > 0 && (int)refresh.Monster.Hero.HeroId > 0;
+        }
+
         private static bool CanDecodeRunningStateFrame(int cmd, byte[] bytes, int offset, int length, IProtocolDecoder decoder, int expectedMapId)
         {
             switch (cmd)
@@ -273,12 +287,71 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
         }
 
+        private static bool TryGetMarkChange(dynamic effect, out int markNum)
+        {
+            markNum = 0;
+            try
+            {
+                if (effect.MarkNum == null) return false;
+                markNum = Math.Max(0, (int)effect.MarkNum.CurrNum);
+                return true;
+            }
+            catch (Microsoft.CSharp.RuntimeBinder.RuntimeBinderException) { return false; }
+        }
+
+        private static int TryReadMarkNum(dynamic hero)
+        {
+            if (hero == null) return 0;
+            try
+            {
+                int m = (int)hero.MarkNum;
+                return m > 0 ? m : 0;
+            }
+            catch
+            {
+                return 0;
+            }
+        }
+
         private static int[] ToIntArray(IEnumerable items)
         {
             if (items == null) return Array.Empty<int>();
             var list = new List<int>();
             foreach (var x in items) list.Add(Convert.ToInt32(x));
             return list.ToArray();
+        }
+
+        private static int ReadUniqueNum(dynamic hero)
+        {
+            try { return (int)hero.UniqueNum; } catch { return 0; }
+        }
+
+        private static int ReadMonsterIndex(dynamic hero)
+        {
+            try { return (int)hero.MonsterIndex; } catch { return 0; }
+        }
+
+        private static bool RewindsCompletedUnit(IEnumerable snapshotUnits, Dictionary<long, UnitSim> units)
+        {
+            if (snapshotUnits == null) return false;
+            foreach (dynamic unit in snapshotUnits)
+            {
+                if (unit?.Hero == null) continue;
+                if (!units.TryGetValue((long)unit.Id, out var prior) || !prior.ConfirmedActionEnd)
+                    continue;
+                // Completion can regress even while another unit is acting. A replacement
+                // with the same ID starts unfinished without rewinding the active turn.
+                try
+                {
+                    dynamic hero = unit.Hero;
+                    if (!(bool)hero.ActionEnd &&
+                        prior.SameIncarnation((int)hero.HeroId, ReadUniqueNum((object)hero),
+                            prior.IsMonster ? ReadMonsterIndex((object)hero) : 0))
+                        return true;
+                }
+                catch (Microsoft.CSharp.RuntimeBinder.RuntimeBinderException) { }
+            }
+            return false;
         }
 
         private static UnitSim BuildUnit(dynamic unitObj, bool isMonster, int layoutGeneration, int incarnation)
@@ -291,13 +364,8 @@ namespace MonsterPathPredictor.ReplayCertifier
             }
             int initMaxHp = 0;
             try { initMaxHp = (int)h.MaxHp; } catch { }
-            int initMonsterIndex = 0;
-            int initUniqueNum = 0;
-            if (isMonster)
-            {
-                try { initMonsterIndex = (int)h.MonsterIndex; } catch { }
-                try { initUniqueNum = (int)h.UniqueNum; } catch { }
-            }
+            int initMonsterIndex = isMonster ? ReadMonsterIndex((object)h) : 0;
+            int initUniqueNum = ReadUniqueNum((object)h);
             int initHeroId = (int)h.HeroId;
             int initNodeId = (int)h.NodeId;
             int initBackNodeId = (int)h.BackNodeId;
@@ -330,12 +398,14 @@ namespace MonsterPathPredictor.ReplayCertifier
                 MaxHp = initMaxHp,
                 Gold = (int)h.Gold,
                 CrimeNum = (int)h.CrimeNum,
+                MarkNum = TryReadMarkNum(h),
                 NotSelect = (bool)h.NotSelect,
                 IsConfirmedAbsent = false,
                 LayoutGeneration = layoutGeneration,
                 Incarnation = incarnation,
                 BossLock = new BossTargetLockState { LastEvaluatedTurnSequence = -1, ClearedTurnSequence = -1 }
             };
+            try { u.ConfirmedActionEnd = (bool)h.ActionEnd; } catch (Microsoft.CSharp.RuntimeBinder.RuntimeBinderException) { }
             if (isMonster)
             {
                 try { u.BossTargetId = (long)h.BossTargetId; } catch { }
@@ -728,7 +798,13 @@ namespace MonsterPathPredictor.ReplayCertifier
             return !TryExtractCapOnlyMaxHp(hpObjRaw, out _) && currHp > 0;
         }
 
-        internal static bool ApplyAttr(dynamic attr, BoardGraph board, Dictionary<long, UnitSim> players, Dictionary<long, UnitSim> monsters, bool fromSkillMove, long curTurnActor, int curLayoutGen, CertificationSummary summary, out bool curActorLeftTile, Dictionary<int, int> curLandTypes = null, int curRound = 0, Dictionary<long, List<int>> intermediatePriorAtksByMonster = null, HashSet<int> skipHpEffIndices = null, HashSet<int> skipBuffEffIndices = null, int currentFrameIdx = -1)
+        internal static bool ApplyAttr(dynamic attr, BoardGraph board,
+            Dictionary<long, UnitSim> players, Dictionary<long, UnitSim> monsters, bool fromSkillMove,
+            long curTurnActor, int curLayoutGen, CertificationSummary summary, out bool curActorLeftTile,
+            Dictionary<int, int> curLandTypes = null, int curRound = 0,
+            Dictionary<long, List<int>> intermediatePriorAtksByMonster = null, HashSet<int> skipHpEffIndices = null,
+            HashSet<int> skipBuffEffIndices = null, int currentFrameIdx = -1,
+            ReplayMechanicAuditor auditor = null, int lastIncarnationAtReceipt = int.MaxValue)
         {
             bool thiefStole = false;
             curActorLeftTile = false;
@@ -755,6 +831,8 @@ namespace MonsterPathPredictor.ReplayCertifier
                 long pid = (long)eff.PlayerId;
                 UnitSim target = null;
                 if (!players.TryGetValue(pid, out target)) monsters.TryGetValue(pid, out target);
+                // The mover can survive a replacement of a different 1096 recipient.
+                if (target != null && target.Incarnation > lastIncarnationAtReceipt) target = null;
 
                 if (curLandTypes != null)
                 {
@@ -804,6 +882,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                         if (players.TryGetValue(modPid, out var modTarget))
                         {
                             modTarget.ModityNum = (int)eff.ModifyNum.CurrNum;
+                            // Deferred 1096 data and another actor's end are not turn boundaries.
+                            if (!fromSkillMove && modPid > 0 && (curTurnActor == 0 || curTurnActor == modPid) &&
+                                (bool)eff.ModifyNum.IsActionEnd)
+                                modTarget.ConfirmedActionEnd = true;
                         }
                     }
                 }
@@ -862,6 +944,10 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (actorIsThief && !target.IsMonster && chg < 0) thiefStole = true;
                 }
                 if (target != null && eff.CrimeNum != null) target.CrimeNum = Math.Max(0, (int)eff.CrimeNum.CurrNum);
+                if (target != null && TryGetMarkChange((object)eff, out int markNum))
+                    target.MarkNum = markNum;
+                if (target != null && target.IsMonster)
+                    auditor?.OnMonsterEffectApplied(target, (object)eff, fromSkillMove);
                 if (target != null && eff.NotSelect != null) target.NotSelect = (bool)eff.NotSelect.NotSelect;
                 try
                 {

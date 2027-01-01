@@ -26,6 +26,8 @@ namespace MonsterPathPredictor.Core
         public bool CrimeMutated;
         public bool CanHaveProblemStudent;
         public bool MustHaveProblemStudent;
+        public bool CanHaveStealth;
+        public bool MustHaveStealth;
         public bool PossibleDead;
         public bool DirectDamagePossibleDead;
         public bool DirectDamageGuaranteedDead;
@@ -57,6 +59,8 @@ namespace MonsterPathPredictor.Core
                CrimeMutated == other.CrimeMutated &&
                CanHaveProblemStudent == other.CanHaveProblemStudent &&
                MustHaveProblemStudent == other.MustHaveProblemStudent &&
+               CanHaveStealth == other.CanHaveStealth &&
+               MustHaveStealth == other.MustHaveStealth &&
                PossibleDead == other.PossibleDead &&
                DirectDamagePossibleDead == other.DirectDamagePossibleDead &&
                DirectDamageGuaranteedDead == other.DirectDamageGuaranteedDead;
@@ -86,6 +90,8 @@ namespace MonsterPathPredictor.Core
                 h = (h * 397) ^ (CrimeMutated ? 256 : 0);
                 h = (h * 397) ^ (CanHaveProblemStudent ? 512 : 0);
                 h = (h * 397) ^ (MustHaveProblemStudent ? 1024 : 0);
+                h = (h * 397) ^ (CanHaveStealth ? 2048 : 0);
+                h = (h * 397) ^ (MustHaveStealth ? 4096 : 0);
                 return h;
             }
         }
@@ -107,15 +113,47 @@ namespace MonsterPathPredictor.Core
         public override int GetHashCode() => unchecked((ForkId * 397) ^ ChoiceId);
     }
 
+    // The HP associated with the minimum subtotal can differ from the lowest
+    // surviving HP. Track both damage endpoints through consecutive hits.
+    internal struct DirectDamageSubtotal
+    {
+        public long MinLong;
+        public int Min => (int)Math.Min(int.MaxValue, MinLong);
+        public int Max;
+        public int HpAtMin;
+        // Retain the pre-floor HP, including overkill. Null means no
+        // prior endpoint. A zero here means the hit was exactly lethal.
+        public long? HpAtMax;
+
+        // A target choice or exact post-combat HP can rule out a prior
+        // endpoint. Each extra HP retained costs at least one damage, even
+        // when Whetstone absorbs a point on the lower-HP path.
+        public void ConstrainToHp(int minHp, int maxHp)
+        {
+            if (minHp > 1 && HpAtMax.HasValue && HpAtMax.Value < minHp)
+            {
+                if (Max < int.MaxValue)
+                    Max = (int)Math.Max(Min, Max - (minHp - HpAtMax.Value));
+                HpAtMax = minHp;
+            }
+            if (maxHp > 0 && HpAtMin > maxHp)
+            {
+                if (MinLong < Max)
+                    MinLong = Math.Min(Max, MinLong + (HpAtMin - maxHp));
+                HpAtMin = maxHp;
+            }
+        }
+    }
+
     internal sealed class DirectDamageHistory
     {
         public DirectDamagePlayerSim[] Players; // [0] = actor, [1..n-1] = teammates
+        // Exact post-landing HP plus any landing damage already credited, or 0 for an interval.
+        public long ActorDirectDamageToZero;
         public int ActorCumMinDmg;
         public long ActorCumMinDmgLong;
         public int ActorCumMaxDmg;
-        public int ActorCraneCumMinDmg;
-        public long ActorCraneCumMinDmgLong;
-        public int ActorCraneCumMaxDmg;
+        public DirectDamageSubtotal CraneDamage;
         public double ProbabilityWeight;
         public double StochasticProb = 1.0;
         public double ActorCumExpectedAttacksMin;
@@ -146,6 +184,14 @@ namespace MonsterPathPredictor.Core
         public bool ActorCranePossibleLethal;
         public bool ActorCraneGuaranteedLethal;
         public bool ActorCombatPossible;
+
+        public void RecordActorCombat()
+        {
+            ActorCombatPossible = true;
+            // A fight can lower HP independently of prior Crane damage.
+            CraneDamage.HpAtMin = 0;
+        }
+
         public ulong PreStepTmDeadMask;
         public int LastUnplacedSkillMonsterIdx = -1;
         public HashSet<int> LastUnplacedSkillOrigins;
@@ -157,12 +203,11 @@ namespace MonsterPathPredictor.Core
             return new DirectDamageHistory
             {
                 Players = copy,
+                ActorDirectDamageToZero = ActorDirectDamageToZero,
                 ActorCumMinDmg = ActorCumMinDmg,
                 ActorCumMinDmgLong = ActorCumMinDmgLong,
                 ActorCumMaxDmg = ActorCumMaxDmg,
-                ActorCraneCumMinDmg = ActorCraneCumMinDmg,
-                ActorCraneCumMinDmgLong = ActorCraneCumMinDmgLong,
-                ActorCraneCumMaxDmg = ActorCraneCumMaxDmg,
+                CraneDamage = CraneDamage,
                 ProbabilityWeight = ProbabilityWeight,
                 StochasticProb = StochasticProb,
                 ActorCumExpectedAttacksMin = ActorCumExpectedAttacksMin,

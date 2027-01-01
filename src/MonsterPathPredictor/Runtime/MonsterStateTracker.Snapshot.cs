@@ -1776,6 +1776,9 @@ namespace MonsterPathPredictor.Runtime
                 });
             }
 
+            // All player slots and monster ActionEnd flags are now available.
+            ProjectMonsterPhaseMarks(players);
+
             // Sort players by seat slot ASC (P1-P4) so virtual-move UI is always cleanly ordered.
             players.Sort((a, b) =>
             {

@@ -35,7 +35,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                 for (int j = 0; j < attrs.Count; j++)
                 {
                     auditor?.OnSkillMoveAttrBeforeApply(mover, orderedTiles[i], attrs[j], board, players, monsters, curLayoutGen, currentFrameIdx);
-                    ApplyAttr(attrs[j], board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left, curLandTypes, curRound, currentFrameIdx: currentFrameIdx);
+                    ApplyAttr((object)attrs[j], board, players, monsters, true, curTurnActor, curLayoutGen, summary,
+                        out bool left, curLandTypes, curRound, currentFrameIdx: currentFrameIdx,
+                        auditor: auditor, lastIncarnationAtReceipt: bundle.LastIncarnationAtReceipt);
                     if (left) curActorLeftTile = true;
                 }
             }
@@ -50,6 +52,7 @@ namespace MonsterPathPredictor.ReplayCertifier
             int curLayoutGen,
             CertificationSummary summary,
             out bool curActorLeftTile,
+            ReplayMechanicAuditor auditor,
             Dictionary<int, int> curLandTypes = null,
             int curRound = 0,
             int currentFrameIdx = -1)
@@ -75,7 +78,9 @@ namespace MonsterPathPredictor.ReplayCertifier
                     if (!bundle.ByTile.TryGetValue(orderedTiles[tIdx], out var attrs)) continue;
                     for (int j = 0; j < attrs.Count; j++)
                     {
-                        ApplyAttr(attrs[j], board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left, curLandTypes, curRound, currentFrameIdx: currentFrameIdx);
+                        ApplyAttr((object)attrs[j], board, players, monsters, true, curTurnActor, curLayoutGen, summary,
+                            out bool left, curLandTypes, curRound, currentFrameIdx: currentFrameIdx,
+                            auditor: auditor, lastIncarnationAtReceipt: bundle.LastIncarnationAtReceipt);
                         if (left) curActorLeftTile = true;
                     }
                 }
@@ -111,7 +116,9 @@ namespace MonsterPathPredictor.ReplayCertifier
             foreach (var attr in attrs)
             {
                 auditor?.OnSkillMoveAttrBeforeApply(mover, tileId, attr, board, players, monsters, curLayoutGen, currentFrameIdx);
-                ApplyAttr(attr, board, players, monsters, true, curTurnActor, curLayoutGen, summary, out bool left, curLandTypes, curRound, currentFrameIdx: currentFrameIdx);
+                ApplyAttr((object)attr, board, players, monsters, true, curTurnActor, curLayoutGen, summary,
+                    out bool left, curLandTypes, curRound, currentFrameIdx: currentFrameIdx,
+                    auditor: auditor, lastIncarnationAtReceipt: bundle.LastIncarnationAtReceipt);
                 if (left) curActorLeftTile = true;
             }
             return true;
@@ -381,19 +388,33 @@ namespace MonsterPathPredictor.ReplayCertifier
             return true;
         }
 
-        private static bool HasSelfMoveAwayFromTile(dynamic attr, long unitId, int currentNodeId)
+        // The arrival snapshot already includes this tile's counters. Only the mover's
+        // departure can remain pending. Keep the decoded packet intact for subsequent reads.
+        private static object PendingSelfDisplacement(dynamic attr, long unitId, int currentNodeId)
         {
-            if (attr?.EffectDatas == null) return false;
+            if (attr?.EffectDatas == null) return null;
+            dynamic retained = null;
+            int pendingNode = currentNodeId;
             foreach (dynamic eff in (IEnumerable)attr.EffectDatas)
             {
-                if (eff == null) continue;
-                if ((long)eff.PlayerId == unitId && eff.Place?.Place != null)
+                if (eff?.Place?.Place == null) continue;
+                long recipient = (long)eff.PlayerId;
+                try { long nested = (long)eff.Place.PlayerId; if (nested > 0) recipient = nested; } catch { }
+                int destination = (int)eff.Place.Place.NodeId;
+                if (recipient != unitId || destination < 0 || destination == pendingNode) continue;
+                pendingNode = destination;
+                if (retained == null)
                 {
-                    int dst = (int)eff.Place.Place.NodeId;
-                    if (dst >= 0 && dst != currentNodeId) return true;
+                    retained = Activator.CreateInstance(((object)attr).GetType());
+                    retained.PlayerId = attr.PlayerId;
+                    retained.Cause = attr.Cause;
                 }
+                dynamic movement = Activator.CreateInstance(((object)eff).GetType());
+                movement.PlayerId = eff.PlayerId;
+                movement.Place = eff.Place;
+                retained.EffectDatas.Add(movement);
             }
-            return false;
+            return retained;
         }
 
         private static int StripSkillDisplacementPrefix(UnitSim u, int[] nodeIds, BoardGraph board)

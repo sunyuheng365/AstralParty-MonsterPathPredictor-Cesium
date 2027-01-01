@@ -7,7 +7,7 @@ namespace MonsterPathPredictor.ReplayCertifier
 {
     internal static partial class ReplayEvaluator
     {
-        private sealed partial class ReplayMechanicAuditor
+        internal sealed partial class ReplayMechanicAuditor
         {
             private enum CraneDamageAuditOutcome
             {
@@ -1601,6 +1601,18 @@ namespace MonsterPathPredictor.ReplayCertifier
                 return CraneDamageAuditOutcome.Mismatch;
             }
 
+            // ApplyAttr writes HP before MarkNum within one effect. Later effects in the same
+            // 1040 must see that mark update, even though the live units have not been mutated yet.
+            private static bool StepMarkBeforeHit(object effect, long pid, Dictionary<long, UnitSim> players,
+                ref Dictionary<long, bool> marks)
+            {
+                if (players == null || !players.TryGetValue(pid, out var victim)) return false;
+                bool marked = marks != null && marks.TryGetValue(pid, out bool prior) ? prior : victim.MarkNum > 0;
+                if (TryGetMarkChange(effect, out int markNum))
+                    (marks ??= new Dictionary<long, bool>())[pid] = markNum > 0;
+                return marked;
+            }
+
             private CraneDamageAuditOutcome TryAuditCraneHpDamage(
                 UnitSim victim,
                 int postTeleportDistance,
@@ -1609,6 +1621,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                 BoardGraph board,
                 int curLayoutGen,
                 object hpObjRaw,
+                bool marked,
                 out string detail,
                 LiveBuffMap preDamageBuffOverride = null,
                 Dictionary<long, int> playerNodeOverride = null,
@@ -1659,10 +1672,13 @@ namespace MonsterPathPredictor.ReplayCertifier
                         hasTrueCulpritPlusTwo10671302: hasTrueCulprit,
                         allowUnobservedTrueCulprit: _mapId == 82016 && !effectiveBuffMap.HasCompleteInventory,
                         allowUnobservedMapMinusTwo: _mapId == 82017 && !effectiveBuffMap.HasCompleteInventory,
-                        extraFlatReduction: extraFlatRed,
+                        extraFlatReductionMin: extraFlatRed,
+                        extraFlatReductionMax: extraFlatRed,
                         vulnPlusOneStacks: vulnStacks,
                         out minDmg,
-                        out maxDmg);
+                        out maxDmg,
+                        out _,
+                        hasMarkNumVulnerability: marked);
                 }
 
                 // R5-F2: When victim.HasAmbiguousHp is true, never raise a hard preHp contradiction against the
@@ -1687,6 +1703,24 @@ namespace MonsterPathPredictor.ReplayCertifier
 
                 return ValidateSkillHpReceiptAgainstBounds(
                     hasInvuln, expectedMinDmg, expectedMaxDmg, preHp, nextHp, effectiveLoss, changeHp, realChangeHp, hasRealFields, out detail);
+            }
+
+            // Both 1040 and 1096 target the outer recipient. A deferred update becomes
+            // authoritative only when its tile is consumed or the bundle is flushed.
+            public void OnMonsterEffectApplied(UnitSim monster, dynamic effect, bool fromSkillMove)
+            {
+                if (fromSkillMove && _ddTurn?.ActorId == monster.Id && effect.Hp != null)
+                    _ddTurn.Dean101911Crossing = null;
+
+                int remaining;
+                try
+                {
+                    if (effect.Cd == null) return;
+                    remaining = (int)effect.Cd.Cd;
+                }
+                catch (Microsoft.CSharp.RuntimeBinder.RuntimeBinderException) { return; }
+                _cdTracker.TryApplyLiveCooldownUpdate(monster.Id, monster.HeroId, remaining,
+                    _curRound > 0 ? _curRound : 1, ++_seq);
             }
 
             public void OnAttrEffectsBeforeApply(
@@ -2289,6 +2323,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     _turnWrongModeledSkillCast = true;
                 }
 
+                Dictionary<long, bool> craneMarks = null;
                 Dictionary<long, int> craneSimPlayerNode = null;
                 Dictionary<long, bool> craneSimPlayerAlive = null;
                 if (rawCauseId == (long)MonsterDiceModel.SkillIdCraneTeleport_104501 && players != null)
@@ -2394,6 +2429,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                     }
                     else if (rawCauseId == (long)MonsterDiceModel.SkillIdCraneTeleport_104501)
                     {
+                        bool marked = StepMarkBeforeHit((object)eff, pid, players, ref craneMarks);
                         // Track sequential player positions & liveness in effect order (Place runs before Hp on server)
                         // so Partner306 4-tile reduction sees exact post-effect positions and liveness for later victims.
                         if (craneSimPlayerNode != null)
@@ -2443,7 +2479,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                                         : -1;
                                     LiveBuffMap craneBuffOvr = null;
                                     cranePreDamageBuffOverrides?.TryGetValue(hpPid, out craneBuffOvr);
-                                    var outcome = TryAuditCraneHpDamage(hpP, postTpDist, postTpNode >= 0 ? postTpNode : hpP.NodeId, players, board, curLayoutGen, (object)hpObj, out string dmgDetail, craneBuffOvr, craneSimPlayerNode, craneSimPlayerAlive);
+                                    var outcome = TryAuditCraneHpDamage(hpP, postTpDist, postTpNode >= 0 ? postTpNode : hpP.NodeId, players, board, curLayoutGen, (object)hpObj, marked, out string dmgDetail, craneBuffOvr, craneSimPlayerNode, craneSimPlayerAlive);
                                     if (outcome == CraneDamageAuditOutcome.Match &&
                                         craneForceUnresolvedVictims != null &&
                                         craneForceUnresolvedVictims.Contains(hpPid))
@@ -2490,7 +2526,7 @@ namespace MonsterPathPredictor.ReplayCertifier
                                     : -1;
                                 LiveBuffMap craneBuffOvrOut = null;
                                 cranePreDamageBuffOverrides?.TryGetValue(hpPid, out craneBuffOvrOut);
-                                var outOutcome = TryAuditCraneHpDamage(hpPOut, postTpDistOut, postTpNodeOut >= 0 ? postTpNodeOut : hpPOut.NodeId, players, board, curLayoutGen, (object)hpObj, out string outDetail, craneBuffOvrOut, craneSimPlayerNode, craneSimPlayerAlive);
+                                var outOutcome = TryAuditCraneHpDamage(hpPOut, postTpDistOut, postTpNodeOut >= 0 ? postTpNodeOut : hpPOut.NodeId, players, board, curLayoutGen, (object)hpObj, marked, out string outDetail, craneBuffOvrOut, craneSimPlayerNode, craneSimPlayerAlive);
                                 if (outOutcome == CraneDamageAuditOutcome.Match &&
                                     craneForceUnresolvedVictims != null &&
                                     craneForceUnresolvedVictims.Contains(hpPid))

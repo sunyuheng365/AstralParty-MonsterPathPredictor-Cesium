@@ -360,8 +360,10 @@ namespace MonsterPathPredictor.Tests
             Assert.Equal(3, jellyEntry.MaxDamage);
         }
 
-        [Fact]
-        public void TrendyMage1076_OverflowWidening_CountsPreCrane1069Steal_AndRespectsDiameter6()
+        [Theory]
+        [InlineData(0)]
+        [InlineData(1)]
+        public void TrendyMage1076_OverflowWidening_CountsPreCrane1069Steal_AndRespectsDiameter6(int mark)
         {
             var combine = typeof(LandingThreatPredictor).GetMethod(
                 "CombineUnknownActorBornSummaries",
@@ -371,6 +373,7 @@ namespace MonsterPathPredictor.Tests
 
             var board8 = BuildLineBoard(9);
             var actorC3 = MakePlayer(1, 0, 0, hp: 10, maxHp: 10, crime: 3, bornLandId: 0);
+            actorC3.MarkNum = mark;
             var crane = MakeMonster(45, 1045, 0, rank: 2);
             var mage = MakeMonster(76, 1076, 0, rank: 3);
             var sample0 = LandingThreatPredictor.EvaluateCandidate(
@@ -384,7 +387,7 @@ namespace MonsterPathPredictor.Tests
                 actorC3, spec, new List<int> { 0 }, 2, 6, false, "P1",
                 true, new[] { actorC3 }, null, null, null, null, false, null, false, null, false
             });
-            Assert.Equal(3, noTeapot.DirectDamageEntries.Single(e => e.HeroId == 1076).MaxDamage);
+            Assert.Equal(3 + mark, noTeapot.DirectDamageEntries.Single(e => e.HeroId == 1076).MaxDamage);
 
             // With pre-Crane 1069 (oi=0 < firstCraneIdx=1): crimeMin = 3 - 1 = 2 -> baseMax = 4!
             var teapot = MakeMonster(69, 1069, 2, rank: 1, combat: true);
@@ -394,7 +397,7 @@ namespace MonsterPathPredictor.Tests
                 actorC3, spec, new List<int> { 0 }, 2, 6, false, "P1",
                 true, new[] { actorC3 }, null, null, null, null, false, null, false, null, false
             });
-            Assert.Equal(4, withTeapot.DirectDamageEntries.Single(e => e.HeroId == 1076).MaxDamage);
+            Assert.Equal(4 + mark, withTeapot.DirectDamageEntries.Single(e => e.HeroId == 1076).MaxDamage);
 
             // Diameter-6 board (0..6): unplaced 1076 (>6) must NOT widen on overflow!
             var diam6 = BuildLineBoard(7);
